@@ -163,8 +163,12 @@ impl Interpreter {
         program: impl Into<super::ProgramBytes>,
         coverage: &mut Coverage,
     ) -> Completion {
+        if self.terminating {
+            return Completion::Throw(JsValue::Undefined);
+        }
         let program = program.into();
         self.programs.push(program.clone());
+        let outermost = self.depth == 0;
         let index = (self.programs.len() - 1) as u32;
         let outer_program = core::mem::replace(&mut self.current_program, index);
         let artifact = match Artifact::open(&program) {
@@ -203,6 +207,16 @@ impl Interpreter {
         }
         self.current_program = outer_program;
         self.drain_jobs();
+        if self.terminating {
+            return Completion::Throw(JsValue::Undefined);
+        }
+        if outermost {
+            if let Some(error) = self.job_error.take() {
+                if !completion.is_abrupt() {
+                    return Completion::Throw(error);
+                }
+            }
+        }
         completion
     }
 
@@ -216,6 +230,9 @@ impl Interpreter {
     ) -> Completion {
         let mut last = JsValue::Undefined;
         for node in body {
+            if self.terminating {
+                return Completion::Throw(JsValue::Undefined);
+            }
             match self.statement_node(artifact, node, scope, coverage) {
                 Completion::Normal(value) => {
                     if !completes_empty_node(node) {
@@ -323,6 +340,9 @@ impl Interpreter {
                     Ok(handler) => handler,
                     Err(_) => return self.host_error("unreadable catch clause"),
                 };
+                if self.terminating {
+                    return completion;
+                }
                 if let (Completion::Throw(thrown), Some(handler)) = (&completion, &handler) {
                     let thrown = thrown.clone();
                     let mut h = handler.fields();
@@ -349,6 +369,9 @@ impl Interpreter {
                     completion = self.statement_nodes(artifact, &body, &block_scope, coverage);
                 }
 
+                if self.terminating {
+                    return completion;
+                }
                 match f.bool() {
                     Ok(true) => {
                         let Ok(finalizer) = collect_body(&mut f) else {
@@ -766,7 +789,7 @@ impl Interpreter {
                     return self.host_error("unreadable string blob");
                 };
                 let units: Vec<u16> = units.collect();
-                Completion::Normal(JsValue::String(crate::JsString::from_units(&units)))
+                Completion::Normal(JsValue::String(crate::JsString::from_unit_vec(units)))
             }
             Tag::ExprParenthesized => {
                 coverage.walked += 1;
@@ -866,11 +889,13 @@ impl Interpreter {
                             };
                             let value =
                                 normal!(self.expression_node(artifact, &inner, scope, coverage));
-                            let _ = self.create_data_property(
+                            if let Err(abrupt) = self.create_data_property(
                                 id,
                                 crate::object::PropertyKey::from_str(&index.to_string()),
                                 value,
-                            );
+                            ) {
+                                return abrupt;
+                            }
                             index += 1;
                         }
                         Tag::ElemSpread => {
@@ -884,11 +909,13 @@ impl Interpreter {
                                 Err(abrupt) => return abrupt,
                             };
                             for value in values {
-                                let _ = self.create_data_property(
+                                if let Err(abrupt) = self.create_data_property(
                                     id,
                                     crate::object::PropertyKey::from_str(&index.to_string()),
                                     value,
-                                );
+                                ) {
+                                    return abrupt;
+                                }
                                 index += 1;
                             }
                         }
@@ -1170,10 +1197,14 @@ impl Interpreter {
                 let Ok(expressions) = collect_body(&mut f) else {
                     return self.host_error("unreadable template interpolations");
                 };
-                let mut out = crate::string_value::JsString::new();
+                let mut out = crate::string_value::JsStringBuilder::new();
                 for (index, quasi) in quasis.iter().enumerate() {
                     match read_template_cooked(artifact, quasi) {
-                        Ok(Some(cooked)) => out.extend_from(&cooked),
+                        Ok(Some(cooked)) => {
+                            if let Err(abrupt) = self.append_units(&mut out, cooked.units()) {
+                                return abrupt;
+                            }
+                        }
                         Ok(None) => {
                             return self
                                 .throw("SyntaxError", "an invalid escape has no cooked value")
@@ -1183,13 +1214,16 @@ impl Interpreter {
                     if let Some(expression) = expressions.get(index) {
                         let value =
                             normal!(self.expression_node(artifact, expression, scope, coverage));
-                        match self.to_string_value(&value) {
-                            Ok(text) => out.extend_from(&text),
+                        let text = match self.to_string_value(&value) {
+                            Ok(text) => text,
                             Err(abrupt) => return abrupt,
+                        };
+                        if let Err(abrupt) = self.append_units(&mut out, text.units()) {
+                            return abrupt;
                         }
                     }
                 }
-                Completion::Normal(JsValue::String(out))
+                Completion::Normal(JsValue::String(out.finish()))
             }
             Tag::ExprTagged => {
                 coverage.walked += 1;
@@ -1349,7 +1383,9 @@ impl Interpreter {
                                 }
                             };
                             self.name_if_anonymous(artifact, &value_node, &value, &name);
-                            let _ = self.create_data_property(id, key, value);
+                            if let Err(abrupt) = self.create_data_property(id, key, value) {
+                                return abrupt;
+                            }
                         }
                         Tag::ObjMethod => {
                             let (Ok(_span), Ok(key_node), Ok(function)) =
@@ -1381,6 +1417,11 @@ impl Interpreter {
                             match kind {
                                 MethodKind::Get | MethodKind::Set => {
                                     let existing = self.object(id).own(&key).cloned();
+                                    if existing.is_none() {
+                                        if let Err(abrupt) = self.make_room_for_property(id, &key) {
+                                            return abrupt;
+                                        }
+                                    }
                                     let (mut get, mut set) = match existing.map(|p| p.kind) {
                                         Some(crate::object::PropertyKind::Accessor { get, set }) => {
                                             (get, set)
@@ -1405,7 +1446,9 @@ impl Interpreter {
                                     );
                                 }
                                 MethodKind::Normal => {
-                                    let _ = self.create_data_property(id, key, value);
+                                    if let Err(abrupt) = self.create_data_property(id, key, value) {
+                                        return abrupt;
+                                    }
                                 }
                             }
                         }
@@ -2554,8 +2597,10 @@ impl Interpreter {
     /// `delete`, reading the operand's SHAPE to decide which kind of reference it is.
     ///
     /// **DELETING A NON-REFERENCE IS `true`, NOT AN ERROR.** `delete 1` and `delete f()` are both
-    /// legal and both report success without anything being removed -- so `true` is right for every
-    /// operand that is not a member expression, and was wrong as a blanket answer.
+    /// legal and both report success without anything being removed -- so `true` is right, once
+    /// the operand has been evaluated, for every operand that is neither a member expression nor an
+    /// identifier, and wrong as a blanket answer: an identifier answers what deleting its binding
+    /// answers.
     ///
     /// **BUT `true` IS STEP 3, AND IT IS ONLY REACHED BECAUSE STEP 1 ALREADY RAN.** 13.5.1.2
     /// opens *"Let ref be ? Evaluation of UnaryExpression"* and only then *"If ref is not a
@@ -3112,7 +3157,10 @@ impl Interpreter {
                         return Err(self.host_error("unreadable argument expression"));
                     };
                     match self.expression_node(artifact, &inner, scope, coverage) {
-                        Completion::Normal(value) => values.push(value),
+                        Completion::Normal(value) => {
+                            self.grow(&mut values, 1)?;
+                            values.push(value);
+                        }
                         abrupt => return Err(abrupt),
                     }
                 }
@@ -3124,7 +3172,9 @@ impl Interpreter {
                         Completion::Normal(source) => source,
                         abrupt => return Err(abrupt),
                     };
-                    values.extend(crate::iterator::iterate_to_list(self, &source)?);
+                    let spread = crate::iterator::iterate_to_list(self, &source)?;
+                    self.grow(&mut values, spread.len())?;
+                    values.extend(spread);
                 }
                 _ => return Err(self.host_error("not an argument")),
             }

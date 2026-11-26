@@ -44,8 +44,8 @@ pub mod product_id {
     pub const V3S: u16 = 0x374f;
     /// The second id for an STLINK-V3 with bridge functions (TN1235).
     ///
-    /// This was previously named for carrying two virtual COM ports, which is a CONSEQUENCE of
-    /// being a bridge-capable standalone probe rather than what the id means.
+    /// Named for the bridge functions rather than for the second virtual COM port, which is a
+    /// CONSEQUENCE of being a bridge-capable standalone probe rather than what the id means.
     pub const V3_BRIDGE_ALT: u16 = 0x3753;
     /// STLINK-V3PWR: a V3-family debug probe with an energy-measurement channel.
     ///
@@ -53,21 +53,19 @@ pub mod product_id {
     /// COM port names itself `STLink Virtual COM Port PWR`, which is the probe stating what it is.
     /// The DEBUG interface is an ordinary V3 one, so nothing above this constant changes.
     ///
-    /// IT REPORTS MAJOR VERSION **4**, NOT 3, AND THAT IS CORRECT. A V3 reported `4` when read
-    /// and it was recorded as a suspected mis-decode of the APIv3 version reply; TN1235 settles it
-    /// the other way -- the major version ID is "4 for STLINK-V3PWR". Both gates that read this
-    /// field test `>=`, so the behaviour was right either way, but the doubt is retired: a V3PWR
-    /// really is a later major version than the rest of the V3 family.
+    /// IT REPORTS MAJOR VERSION **4**, NOT 3, AND THAT IS CORRECT. TN1235 gives the major version
+    /// ID as "4 for STLINK-V3PWR", so a `4` here is not a mis-decode of the APIv3 version reply: a
+    /// V3PWR really is a later major version than the rest of the V3 family. Both gates that read
+    /// this field test `>=`, so they answer the same either way.
     pub const V3PWR: u16 = 0x3757;
 
     /// Every V3-generation product id, so a caller can search the family rather than one member.
     ///
-    /// DECLARED ONCE BECAUSE THE ALTERNATIVE ALREADY WENT WRONG TWICE. `--v3` once meant `V3E`
-    /// alone and answered "no ST-Link found on the USB bus -- plug one in" at a V3S that was
-    /// plugged in and enumerating; the list then lived in one example while the crate held the
-    /// constants, and a newly released V3PWR was invisible to every tool that had its own
-    /// copy. A family is a fact about the hardware, so it belongs beside the ids and not beside a
-    /// command-line flag.
+    /// DECLARED ONCE, BECAUSE A FAMILY KEPT ANYWHERE ELSE DRIFTS. A filter on `V3E` alone answers
+    /// "no ST-Link found on the USB bus -- plug one in" at a V3S that is plugged in and
+    /// enumerating, and a tool with a private copy of the list misses the next member, as a V3PWR
+    /// is missed by any list written before it. A family is a fact about the hardware, so it
+    /// belongs beside the ids and not beside a command-line flag.
     pub const V3_FAMILY: [u16; 5] = [V3E, V3_NO_BRIDGE_ALT, V3S, V3_BRIDGE_ALT, V3PWR];
 
     /// Every product id above: each ST-Link this crate speaks to, so a listing can recognize all of
@@ -594,8 +592,8 @@ impl StLink {
     /// reply to `DEBUG_READMEM_32BIT` carries no success indication at all, so an AP fault -- an
     /// unmapped address, a powered-down bus, a target in reset -- returns the probe's PREVIOUS
     /// buffer contents. That failure is silent, data-dependent and maximally misleading: the bytes
-    /// are a real register value, just the wrong one, so they do not look wrong. It reached us as a
-    /// stall triage where four fault registers all read back as the DHCSR sampled just before them.
+    /// are a real register value, just the wrong one, so they do not look wrong: four fault
+    /// registers read after a stall can all hold the DHCSR sampled just before them.
     pub fn read_mem32(&mut self, address: u32, byte_len: u16) -> Result<Vec<u8>, ProbeError> {
         if address % 4 != 0 || byte_len % 4 != 0 {
             return Err(ProbeError::Debugger("32-bit memory access must be word-aligned in address and length"));
@@ -638,9 +636,9 @@ impl StLink {
     /// `GETLASTRWSTATUS` unconditionally looks like a choice not worth a version check, and is not:
     /// **an ST-Link/V3 answers the older form with `0x42` -- to a good read, to a failed read, and
     /// before any transfer has happened at all.**
-    /// Every memory access through a V3 therefore returned correct data and was then thrown away by
-    /// this function, which is how "the V3 cannot read memory on an H7" came to be believed. It
-    /// could read it the whole time; nothing on the wire was ever wrong.
+    /// Sent the older form, a V3 answers `0x42` even to a successful read, and this function would
+    /// reject it and discard the correct data it returned: a probe that reads memory perfectly well
+    /// would look as if it cannot.
     ///
     /// AND THE OLD FORM CANNOT BE LEFT IN AS A HARMLESS FALLBACK FOR A V3, because a constant
     /// answer fails in BOTH directions: `0x42` is not `OK`, so good transfers are rejected -- and

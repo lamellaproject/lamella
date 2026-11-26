@@ -36,15 +36,17 @@ namespace Lamella.Net.WiFi
     /// </para>
     /// <para>
     /// The radio is off until a join asks for it, unless the board's stored network joins in the
-    /// background when the board starts. A join powers a radio that is off, and the radio's start,
+    /// background when a program starts. A join powers a radio that is off, and the radio's start,
     /// about a second, counts against the join's timeout. Reading the state or the stored network, and
-    /// storing or erasing a network, do not power it.
+    /// storing or erasing a network, do not power it. When a program ends, is stopped or fails, the
+    /// board leaves the network and powers the radio off, so every program finds the radio as the
+    /// first one after the board's start did.
     /// </para>
     /// <para>
     /// Three settings decide how the board uses a network. Whether it is stored is chosen at the join
     /// (<see cref="WiFiPersistence"/>). <see cref="SetBootConnection"/> says whether the board joins the
-    /// stored network in the background when it starts -- a join that keeps trying until the network
-    /// is there -- or only when the program asks. <see cref="WiFiReconnectionKind"/> says what the radio
+    /// stored network in the background when each program starts -- a join that keeps trying until the
+    /// network is there -- or only when the program asks. <see cref="WiFiReconnectionKind"/> says what the radio
     /// does after a working link drops, and only then: join again by itself, or leave the next join to
     /// the program. A program's own Connect call, including one that reads the stored record, returns
     /// InvalidCredential as soon as the radio reports a refusal. A background join keeps trying with
@@ -55,7 +57,8 @@ namespace Lamella.Net.WiFi
     /// rest's duration, with its spread rounded up to seconds; it is not a countdown.
     /// The common setups: connect just
     /// this once (<see cref="WiFiPersistence.Temporary"/> with <see cref="WiFiReconnectionKind.Manual"/>);
-    /// remember the network and stay on it, the default (<see cref="WiFiPersistence.Persistent"/>,
+    /// remember the network and stay on it while each program runs, joining it again as each program
+    /// starts, the default (<see cref="WiFiPersistence.Persistent"/>,
     /// <see cref="WiFiBootConnection.Background"/> and <see cref="WiFiReconnectionKind.Automatic"/>);
     /// or join only when the program has data (stored, with <see cref="WiFiBootConnection.OnConnect"/>).
     /// </para>
@@ -325,10 +328,10 @@ namespace Lamella.Net.WiFi
         }
 
         /// <summary>
-        /// Changes what the stored network does when the board starts. The rest of the stored network
+        /// Changes what the stored network does when a program starts. The rest of the stored network
         /// is kept, and the copy it replaces is erased.
         /// </summary>
-        /// <param name="boot">What the stored network does when the board starts.</param>
+        /// <param name="boot">What the stored network does when a program starts.</param>
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="boot"/> is not a <see cref="WiFiBootConnection"/> value.</exception>
         /// <exception cref="InvalidOperationException">No network is stored on the board.</exception>
         /// <exception cref="IOException">The board could not store the change.</exception>

@@ -1,9 +1,11 @@
 //! The radio as a language runtime reaches it: a [`Station`] behind the Wi-Fi seam
 //! ([`WifiControl`]), with the stored network beside it.
 //!
-//! The radio is off until something asks for it ([`RadioState`]): a join, or the board's start when
-//! its stored network joins in the background. Reading the state, the stored network or whether a
-//! radio is fitted, and writing the stored network, never power it.
+//! The radio is off until something asks for it ([`RadioState`]): a join, or a program's start when
+//! the stored network joins in the background ([`Controller::program_start`]). Reading the state, the
+//! stored network or whether a radio is fitted, and writing the stored network, never power it. A
+//! program's end leaves the network and takes the radio's power away again
+//! ([`Controller::power_off`]).
 //!
 //! A join is a short sequence the controller walks one step at a time while the station is pumped:
 //! bring the radio up when it is off, and wait for it while it starts; drop the network held, ask
@@ -30,6 +32,17 @@ use smoltcp::time::Instant;
 
 use crate::record::{self, Record, RecordStore};
 use crate::{BringUp, Control, Images, Receive, Station, Transmit};
+
+/// The longest a power-off waits for the network held to be left: the polls inside it carry the
+/// disassociation out, and the power line is lowered at its end whatever the driver answered.
+pub const LEAVE_BOUND_US: Micros = 250_000;
+
+/// The most passes a power-off's wait makes while its clock does not move, so a clock that stopped
+/// cannot hold the wait for ever. The number is this crate's choice: each pass reads the clock and
+/// calls the driver, so 100,000 passes of even 100 processor cycles are 10 million cycles, which a
+/// microsecond clock counts about 67,000 times on the RP2350's system clock of up to 150 MHz (RP2350
+/// datasheet, 1.1). A clock that runs is never cut short by it.
+const STILL_PASSES: u32 = 100_000;
 
 /// What the radio is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +288,100 @@ impl<'b, R: Control<'b>, C: Clock, S: RecordStore, K: CredentialSlot<'b>> Contro
         self.stored_request(true)
     }
 
+    /// What a program's start asks of the radio: the stored network's start setting, applied at
+    /// every program's start as at the board's. Joining at start begins the background join of the
+    /// stored network, which powers the radio; joining on request, or no network stored that this
+    /// firmware can use, leaves the radio off until the program joins one. Returns the join's number
+    /// when one began.
+    pub fn program_start(&mut self) -> Option<u32> {
+        match self.stored_boot()?.in_effect() {
+            BootConnection::OnConnect => None,
+            _ => self.begin_stored(),
+        }
+    }
+
+    /// Leaves the network held, waiting at most [`LEAVE_BOUND_US`] for the driver to say it has,
+    /// then takes the radio's power away whatever the driver answered, and puts the controller back
+    /// as a fresh start has it: the radio off, no network held, no join and no failure to report. A
+    /// later join powers the radio again, when the controller has the images to bring it up. A radio
+    /// that has not started since it was last powered off, and is not up, is not touched.
+    ///
+    /// Within the bound, a frame the program's stack staged goes out first, since the driver's
+    /// disconnect drops it; a disconnect the program asked for, which the driver took and has not yet
+    /// sent, is carried out; and a disconnect the driver cannot take yet is asked again.
+    pub fn power_off(&mut self) {
+        self.power_off_with(&mut || {});
+    }
+
+    /// [`Controller::power_off`], running `meanwhile` on every pass of its wait: work of the board's
+    /// own that cannot stop for the quarter of a second the wait may take, such as reading a serial
+    /// line. The RP2350's UART receive queue holds 32 characters (RP2350 datasheet, 12.1.2.5), under
+    /// 3 ms at 115,200 baud, and a character that arrives while it is full is lost (12.1.3.2.4).
+    pub fn power_off_with(&mut self, meanwhile: &mut dyn FnMut()) {
+        if self.station.started() {
+            self.leave_within(LEAVE_BOUND_US, meanwhile);
+            self.station.power_off();
+        }
+        self.wipe();
+        self.phase = Phase::Idle;
+        self.dropping = false;
+        self.pending = None;
+        self.ssid = [0; SSID_MAX];
+        self.ssid_len = 0;
+        self.request = 0;
+        self.in_force = 0;
+        self.source = CredentialSource::None;
+        self.reconnection = Reconnection::Automatic;
+        self.background = false;
+        self.rssi = None;
+        self.channel = None;
+        self.bssid = None;
+        self.join = 0;
+        self.join_outcome = None;
+        self.join_failure = None;
+        self.last_failure = None;
+    }
+
+    /// Leaves the network held and pumps the station until nothing is held and no disassociation is
+    /// left to send, a refusal stops the driver, or `bound_us` has passed; `meanwhile` runs on every
+    /// pass. A frame the stack staged is given the first half of the bound to go out before the
+    /// network is dropped. The controller's own steps are not taken meanwhile: the join is over
+    /// whatever the driver answers.
+    fn leave_within(&mut self, bound_us: Micros, meanwhile: &mut dyn FnMut()) {
+        let start = self.station.clock.now_us();
+        let deadline = start.saturating_add(bound_us);
+        let frame_deadline = start.saturating_add(bound_us / 2);
+        let (mut last, mut still) = (start, 0u32);
+        loop {
+            if self.station.refusal().is_some() {
+                return;
+            }
+            let now = self.station.clock.now_us();
+            if now >= deadline {
+                return;
+            }
+            if now == last {
+                still += 1;
+                if still >= STILL_PASSES {
+                    return;
+                }
+            } else {
+                (last, still) = (now, 0);
+            }
+            let link = self.station.link();
+            let staged = self.station.sending() && link == LinkState::Up && now < frame_deadline;
+            if !staged {
+                if link != LinkState::Detached {
+                    self.station.disconnect();
+                } else if !self.station.leaving() {
+                    return;
+                }
+            }
+            self.station.service();
+            meanwhile();
+        }
+    }
+
     fn stored_request(&mut self, background: bool) -> Option<u32> {
         let (_, stored) = record::load(&mut self.records)?;
         Some(self.begin_request(
@@ -287,8 +394,8 @@ impl<'b, R: Control<'b>, C: Clock, S: RecordStore, K: CredentialSlot<'b>> Contro
         ))
     }
 
-    /// The boot setting of the stored network as the record holds it, the retired
-    /// [`BootConnection::BeforeMain`] included; `None` when none is stored that this firmware can use.
+    /// The boot setting of the stored network as the record holds it, [`BootConnection::BeforeMain`]
+    /// included; `None` when none is stored that this firmware can use.
     pub fn stored_boot(&mut self) -> Option<BootConnection> {
         record::load(&mut self.records).map(|(_, stored)| stored.boot)
     }

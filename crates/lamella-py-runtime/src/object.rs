@@ -3014,8 +3014,8 @@ impl ObjectModel {
 }
 
 /// The share of the object heap withheld for a `MemoryError` handler by default: a sixteenth. See
-/// [`ObjectModel::set_handler_reserve`] for why it is a share, and `tests/handler_reserve.rs` for
-/// what a handler measurably costs against what a sixteenth provides.
+/// [`ObjectModel::set_handler_reserve`] for why it is a share, and for what a handler measurably
+/// costs against what a sixteenth provides.
 const HANDLER_RESERVE_SHARE: usize = 16;
 
 /// The floor under [`default_handler_reserve`]: what a sixteenth comes to on the 4 KiB object heap a
@@ -3800,15 +3800,13 @@ impl ObjectModel {
     /// The WTF-8 bytes if `value` is a `str`, else `None` -- **"is this a `str`", and NOTHING ELSE.**
     ///
     /// This answers `Some` for EVERY `str`, including one holding a surrogate, and that totality is
-    /// the whole point of the accessor's shape. The accessor it replaced returned `Option<&str>`,
-    /// which would have made `None` mean BOTH "this is not a `str`" AND "this is a `str` you cannot
-    /// have as a `&str`" -- across every call site, all of which read it as the first. A
-    /// surrogate-bearing string would then be silently treated as NOT A STRING: a wrong answer rather
-    /// than a refusal, and the wrong answer would surface somewhere else entirely.
+    /// the whole point of the accessor's shape. An accessor returning `Option<&str>` would make
+    /// `None` mean BOTH "this is not a `str`" AND "this is a `str` you cannot have as a `&str`" --
+    /// across every call site, all of which read it as the first. A surrogate-bearing string would
+    /// then be silently treated as NOT A STRING: a wrong answer rather than a refusal, and the wrong
+    /// answer would surface somewhere else entirely.
     ///
-    /// **That exact shape has arisen before**: `find_dunder` answered `None` to "absent" and
-    /// to "present but not a function" alike, and the fix was to ask the two questions separately.
-    /// [`Self::str_text`] is the other question.
+    /// So the two questions are asked separately, and [`Self::str_text`] is the other question.
     #[must_use]
     pub fn str_bytes(&self, value: Value) -> Option<&[u8]> {
         let reference = value.as_ref()?;
@@ -10744,7 +10742,7 @@ impl ObjectModel {
     /// reserved instance -- and it is why this is withheld capacity rather than a bigger object.
     ///
     /// **A SHARE of the heap by default, and the measurement behind that is worth having in front of
-    /// you.** `tests/handler_reserve.rs` runs the handler shapes a program actually writes -- print a
+    /// you.** The measurement runs the handler shapes a program actually writes -- print a
     /// constant, format a count into a message, drop what was held and carry on -- against a heap
     /// swept from 4 KiB to 256 KiB: none survives a reserve of nothing, all survive 32 bytes, and the
     /// figure does not move with the heap, because a `str` header is eight bytes wherever it is
@@ -10953,8 +10951,8 @@ impl ObjectModel {
     /// correct.
     ///
     /// **Reachable but not offered.** A diagnostic counter is not part of what an embedder is handed,
-    /// and the reason it is `pub` at all is that the rows holding that bound live in `tests/`, which
-    /// is a separate crate. Hiding it from the published documentation is what keeps the two apart. A
+    /// and the reason it is `pub` at all is that the bound on it is held from outside the crate.
+    /// Hiding it from the published documentation is what keeps the two apart. A
     /// build feature would do the same job and cost more than it saves: it would add a combination
     /// that no default build selects, and a feature nothing selects is compiled by no gate.
     #[cfg(feature = "gc-collect")]
@@ -11320,10 +11318,6 @@ impl ObjectModel {
     /// lesson the drive-nesting counter came from. The quantity a trigger actually needs is the arena's
     /// own frontier, which an embedder can answer exactly and in constant time; a number reconstructed
     /// here could at best agree with it.
-    ///
-    /// Held to the system allocator by `tests/footprint_accounting.rs`, which weighs a program's run on
-    /// a scale this model does not control: a table added and not accounted for shows up there as an
-    /// allocator delta with no matching footprint delta, without anyone having thought of the table.
     #[must_use]
     pub fn footprint(&self) -> Footprint {
         let freed = |list: &Vec<u32>| list.capacity() * size_of::<u32>();

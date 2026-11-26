@@ -716,6 +716,14 @@ impl<'a> Assembly<'a> {
         taken
     }
 
+    /// A core library defines the class `System.Object` with no base type (ECMA-335 6th ed
+    /// II.22.37).
+    #[must_use]
+    pub fn is_core_library(&self) -> bool {
+        self.find_type("System", "Object")
+            .is_some_and(|object| !object.is_interface() && object.extends().row() == 0)
+    }
+
     /// This assembly's own simple name (the `Assembly` row, II.22.2), if present.
     #[must_use]
     pub fn assembly_name(&self) -> Option<&'a str> {
@@ -2006,16 +2014,42 @@ impl<'a> TypeDef<'a> {
         flags::type_is_sealed(self.flags())
     }
 
-    /// Whether the type is a value type -- it extends `System.ValueType` or `System.Enum`.
-    /// Reference types (classes) extend `System.Object` or another class, so this is how the
-    /// backend tells a `newobj` of a struct (built in place) from one of a class (heap-allocated).
+    /// Whether the base class chain reaches `System.Delegate` or `System.MulticastDelegate`.
+    #[must_use]
+    pub fn is_delegate(&self) -> bool {
+        let mut base = self.extends();
+        for _ in 0..64 {
+            if base.row() == 0 {
+                return false;
+            }
+            let Some(name) = self.assembly.type_token_name(base) else {
+                return false;
+            };
+            if name.namespace == "System" && matches!(name.name, "MulticastDelegate" | "Delegate") {
+                return true;
+            }
+            if base.table() != table::TYPE_DEF {
+                return false;
+            }
+            let Some(parent) = self.assembly.type_def(base.row()) else {
+                return false;
+            };
+            base = parent.extends();
+        }
+        false
+    }
+
+    /// A value type extends `System.ValueType` or `System.Enum`. The abstract class
+    /// `System.Enum` itself takes a reference receiver (ECMA-335 6th ed II.10.1.3).
     #[must_use]
     pub fn is_value_type(&self) -> bool {
-        self.assembly
-            .type_token_name(self.extends())
-            .is_some_and(|base| {
-                base.namespace == "System" && matches!(base.name, "ValueType" | "Enum")
-            })
+        let enum_base = TypeName { namespace: "System", name: "Enum" };
+        match self.assembly.type_token_name(self.extends()) {
+            Some(TypeName { namespace: "System", name: "ValueType" }) => {
+                self.name() != Some(enum_base) || !self.assembly.is_core_library()
+            }
+            base => base == Some(enum_base),
+        }
     }
 
     /// The type's fields.

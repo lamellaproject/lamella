@@ -764,10 +764,10 @@ mod reset_tests {
     /// * assert enable, then the strap, then release enable -- a real reset, with the strap asserted
     ///   at the instant the part samples it.
     ///
-    /// The first shape was this crate's original derivation and it produced no output whatsoever from a
-    /// real part. So the test is not "the sequence contains these actions" but **"enable is asserted at
-    /// a moment when the strap is not, and the strap is asserted before enable is released"** -- the two
-    /// facts the board actually cares about.
+    /// The first arrangement resets nothing, so the part is never reset into download mode. So the
+    /// test is not "the sequence contains these actions" but **"enable is asserted at a moment when
+    /// the strap is not, and the strap is asserted before enable is released"** -- the two facts the
+    /// board actually cares about.
     #[test]
     fn the_bridge_download_sequence_pulls_enable_before_it_asserts_the_strap() {
         let actions = reset_sequence(Connector::UartBridge, ResetInto::DownloadMode);
@@ -797,10 +797,10 @@ mod reset_tests {
 
     /// **THE RED PROOF, kept in the tree rather than performed once.**
     ///
-    /// The refuted sequence is spelled out here so the property above is shown to REJECT it. Without
-    /// this, the test above passes for the shipped sequence and nobody can tell whether it would have
-    /// caught the shape that failed on silicon -- and the refuted shape is the one a reader deriving
-    /// from the wiring description will write again.
+    /// The refuted sequence -- strap first, then enable, which resets nothing -- is spelled out here
+    /// so the property above is shown to REJECT it. Without this, the test above passes for the
+    /// shipped sequence and nobody can tell whether it would catch that shape -- and the refuted
+    /// shape is the one a reader deriving from the wiring description will write.
     #[test]
     fn the_property_rejects_the_shape_that_produced_no_reset() {
         let refuted = alloc::vec![

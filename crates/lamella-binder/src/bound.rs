@@ -12,7 +12,7 @@ use crate::symbols::{
     Accessibility, BaseClassChain, EventSymbol, MethodSymbol, Model, ParameterMode,
     PropertySymbol, TypeInfo, TypeKind, unmangled_type_name,
 };
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use lamella_syntax::version::{Feature, FeatureGate, LanguageVersion};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -31,10 +31,10 @@ use lamella_syntax::ast::{
 use lamella_syntax::span::Span;
 use lamella_syntax::token::{IntegerSuffix, RealSuffix};
 
+pub(crate) mod conditional_methods;
 mod delegate_signature;
+mod fixed_address;
 mod foreach;
-mod interface_mapping;
-use interface_mapping::InterfaceTypeParameters;
 #[cfg(test)]
 mod explicit_property_tests;
 mod method_group;
@@ -62,19 +62,21 @@ impl ImplicitArrayElement {
     }
 }
 
-/// Why a class does or does not implement one interface method. Three of the four outcomes are
-/// failures, and csc gives each its own code because each names a different repair: declare the
-/// member (`CS0535`), make it public (`CS0737`), or fix its return type (`CS0738`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The result of mapping one interface declaration to a class member.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum InterfaceMemberStatus {
     /// A public member of the right signature and return type provides it.
     Implemented,
+    /// The implicit provider is a conditional method.
+    Conditional { owner: TypeSymbol, index: usize },
     /// Nothing of that name and parameter list exists.
     Missing,
     /// A member matches, but it is not public, so it cannot implement anything.
     NotPublic,
     /// A public member matches by signature but returns a different type.
     WrongReturnType,
+    /// The corresponding method type parameters have different constraints.
+    WrongConstraints(usize),
 }
 
 /// The base slot an `override` property or indexer resolved to, reduced to the facts the
@@ -249,9 +251,8 @@ pub struct FieldReference {
 /// empty and a field's type living in a member called `return_type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldInstantiation {
-    /// The declaring TYPE's own type parameter names, in declaration order. A name's POSITION is
-    /// the `n` of the `!n` its signature spells it with (II.23.1.16).
-    pub type_parameters: Vec<Box<str>>,
+    /// The declaring type parameters in metadata order.
+    pub type_parameters: Vec<TypeParameterSymbol>,
     /// The field's type BEFORE substitution -- `T` for `Box<T>.item`, and plainly `int` for a
     /// `Counter<T>.Total` that never mentions `T`. **The second case is not the trivial one:** its
     /// signature is identical open and closed, so nothing about the SIGNATURE reveals whether the
@@ -315,11 +316,8 @@ pub struct MethodReference {
 /// emitted before this type existed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeInstantiation {
-    /// The declaring TYPE's own type parameter names, in declaration order -- `["T"]` for
-    /// `Box<T>`, never the method's. A name's POSITION here is the `n` of the `!n` a metadata
-    /// signature spells it with (II.23.1.16), because the binder substitutes BY NAME and metadata
-    /// numbers instead.
-    pub type_parameters: Vec<Box<str>>,
+    /// The declaring type parameters in metadata order.
+    pub type_parameters: Vec<TypeParameterSymbol>,
     /// The member's parameter types BEFORE substitution -- `[T]` for `Box<T>.Box(T value)`.
     pub parameters: Vec<TypeSymbol>,
     /// The member's return type before substitution -- `T` for `Box<T>.Get()`.
@@ -354,11 +352,8 @@ pub struct MethodInstantiation {
     /// The type arguments named at the call site, in order -- `[int]` for `Id<int>(x)`. Never
     /// empty: a call with no type argument list has no instantiation at all.
     pub arguments: Vec<TypeSymbol>,
-    /// The method's OWN type parameter names, in declaration order -- `["T"]` for `T Id<T>(T)`,
-    /// never the declaring type's. The binder substitutes BY NAME, so this is what maps a `T` in
-    /// the open signature below onto the `!!0` a metadata signature spells it with. Always the
-    /// same length as `arguments`, which the arity filter (14.5.5.1) guarantees.
-    pub type_parameters: Vec<Box<str>>,
+    /// The type parameters declared by the method, in metadata order.
+    pub type_parameters: Vec<TypeParameterSymbol>,
     /// The definition's parameter types BEFORE substitution -- `[T]` for `T Id<T>(T)`.
     pub parameters: Vec<TypeSymbol>,
     /// The definition's return type before substitution.
@@ -419,7 +414,6 @@ fn more_specific(left: &[TypeSymbol], right: &[TypeSymbol]) -> bool {
 
 /// The per-type half of [`more_specific`].
 fn type_more_specific(left: &TypeSymbol, right: &TypeSymbol) -> bool {
-    let is_parameter = |ty: &TypeSymbol| matches!(ty, TypeSymbol::Named(parts) if parts.len() == 1);
     match (left, right) {
         (
             TypeSymbol::Array {
@@ -445,7 +439,8 @@ fn type_more_specific(left: &TypeSymbol, right: &TypeSymbol) -> bool {
         {
             more_specific(left_arguments, right_arguments)
         }
-        _ => !is_parameter(left) && is_parameter(right),
+        (_, TypeSymbol::Parameter(_)) => !matches!(left, TypeSymbol::Parameter(_)),
+        _ => false,
     }
 }
 
@@ -650,9 +645,11 @@ pub enum BoundExprKind {
         /// The property name.
         name: Box<str>,
     },
-    /// A method group named through a receiver (14.5.4) -- not a value on its own,
-    /// only the target of an invocation, so its type is the error type.
+    /// A method group retains its receiver and name until a call or conversion selects a
+    /// method. Its error-type placeholder does not describe a value.
     MethodGroup {
+        /// Whether a source member access supplies the receiver explicitly.
+        receiver_is_explicit: bool,
         /// The receiver the method is called on.
         receiver: Box<BoundExpr>,
         /// The method name.
@@ -1090,6 +1087,8 @@ pub(crate) struct LambdaFrame {
 #[derive(Debug, Default)]
 pub struct Binder {
     diagnostics: Vec<Diagnostic>,
+    fixed_addresses: BTreeMap<ScopeId, BTreeMap<Box<str>, fixed_address::LocalAddresses>>,
+    conditional_methods: BTreeMap<(usize, u32), Vec<conditional_methods::SourceMethod>>,
     /// The dialect being compiled -- `/langversion`, or [`LanguageVersion::DEFAULT`] when no driver
     /// parsed one. Read only through [`Binder::gate_feature`], so the two-bit rule lives in one
     /// place rather than at each construct.
@@ -1178,15 +1177,10 @@ pub struct Binder {
     /// The outermost scope of the method last bound -- its parameters' -- which the closure
     /// lowering reads after binding ends, when `method_body_scopes` has been cleared.
     method_root: Option<ScopeId>,
-    /// The type parameters currently in scope, innermost last, each with the constraints its
-    /// declaration wrote. Pushed by [`Binder::enter_type_parameters`] and popped by
-    /// [`Binder::exit_type_parameters`], so it tracks the SAME scope the type table does.
-    ///
-    /// **A type parameter is not a row in the model** -- it is a shadowing entry in the type table
-    /// and nothing more ([`Binder::enter_type_parameters`] explains why it is not its own
-    /// `TypeSymbol` variant). So "is this name a type parameter, and what was promised about it"
-    /// is a question nothing else in the binder could answer, which is what CS0304 needs.
-    type_parameters_in_scope: Vec<(Box<str>, crate::symbols::TypeParameterConstraints)>,
+    /// The source unit containing the declaration or body being bound.
+    pub(crate) source_unit: usize,
+    /// The active declarations and their constraints, innermost last.
+    type_parameters_in_scope: Vec<(TypeParameterSymbol, crate::symbols::TypeParameterConstraints)>,
     /// The instantiations whose type arguments [`Binder::check_type_argument_constraints`] is
     /// checking, outermost first.
     ///
@@ -1343,10 +1337,9 @@ pub struct Binder {
     /// For each open `finally`, the loop+switch depth OUTSIDE it, so a `break` can be told from
     /// one that binds to a loop opened within the finally and never leaves it.
     finally_floor: Vec<u32>,
-    /// The locals the LANGUAGE owns rather than the body: a `foreach` iteration variable and a
-    /// `using` resource. Assigning to either is `CS1656`, and the entry carries the kind csc
-    /// names. A stack, since these nest and an inner name may shadow an outer.
-    readonly_locals: Vec<(Box<str>, &'static str)>,
+    /// Read-only locals in enclosing statements, with the description used in diagnostics.
+    /// A fixed pointer records its declaring scope because a nested function can reuse its name.
+    readonly_locals: Vec<(Box<str>, &'static str, Option<ScopeId>)>,
     /// The preprocessor symbols defined for this compilation (from `#define`), so a call to a
     /// `[Conditional("X")]` method with no `X` here is omitted (24.4.2). Empty by default.
     defined_symbols: alloc::collections::BTreeSet<Box<str>>,
@@ -1626,55 +1619,128 @@ impl Binder {
         }
     }
 
-    /// Brings a generic declaration's type parameters into scope AS TYPES, for the duration of its
-    /// body, and returns the names actually added so they can be withdrawn again.
-    ///
-    /// **Why the type table rather than a `TypeSymbol` variant.** A type parameter IS a type inside
-    /// its declaration, and `resolve_type` already answers "is this name a type" from this table --
-    /// so scoping the name is the whole change. The alternative, a dedicated `TypeSymbol` variant,
-    /// reaches **662 sites across 17 files**, and the largest consumers carry wildcard arms
-    /// (`bound.rs` 67, `program.rs` 35) that would ABSORB it silently rather than failing to
-    /// compile. Under bake-time lowering a parameter becomes a concrete type anyway; what the
-    /// binder needs is for `T` to resolve, not for it to be a new kind of thing.
-    ///
-    /// **THE PARAMETER SHADOWS A REAL TYPE OF THE SAME NAME**, and the displaced entry is carried
-    /// in the returned scope so [`Binder::exit_type_parameters`] can put it back. The rule itself
-    /// is stated once, on [`TypeTable::shadow`]; this is its use site, not a second copy of it.
-    ///
-    /// the parameter inside the declaration, so `class T {} class Box<T> { T Value; }` gave
-    /// `Value` the CLASS. That is not a message difference -- it binds a different type, and every
-    /// signature built from it is wrong. `shadow`/`unshadow` gets both halves.
-    /// **PUBLIC BECAUSE THE EMITTER RE-BINDS BODIES AND MUST DO IT IN THE SAME SCOPE.**
-    /// `lamella-assemble`'s `emit_type` binds every method body a second time; without entering
-    /// this scope there, `T` resolved in the diagnostic pass and became the ERROR type at emit --
-    /// two phases, two answers, and the emit-side diagnostic reaches no one.
-    ///
-    /// **`clauses` IS A REQUIRED ARGUMENT AND NOT AN OPTION, WHICH IS THE POINT.** A caller that
-    /// entered a scope without them would leave every parameter looking unconstrained, and the
-    /// CS0304 check reads exactly that -- so `new T()` under a written `where T : new()` would be
-    /// refused. Making it a parameter means the four call sites had to supply it rather than
-    /// acquire it later; an empty slice is the honest answer where there is no syntax to read.
+    /// Selects the source unit for method and local function declarations in this walk.
+    pub fn set_source_unit(&mut self, unit: usize) -> usize {
+        core::mem::replace(&mut self.source_unit, unit)
+    }
+
+    /// The parameters declared by this method or local function in the current source unit.
+    #[must_use]
+    pub fn method_type_parameters(&self, parameters: &[TypeParameter]) -> Vec<TypeParameterSymbol> {
+        TypeParameterOwner::source_method(self.source_unit, parameters)
+    }
+
+    /// Enters a method or local function's type parameters for its signature and body.
     pub fn enter_type_parameters(
         &mut self,
         parameters: &[TypeParameter],
         clauses: &[TypeParameterConstraintClause],
     ) -> Vec<(Box<str>, Shadowed)> {
-        let names: Vec<Box<str>> = parameters
-            .iter()
-            .map(|parameter| parameter.name.clone())
-            .collect();
-        let constraints = crate::declaration::constraints_by_parameter(&names, clauses);
-        let entered: Vec<(Box<str>, Shadowed)> = parameters
-            .iter()
-            .map(|parameter| {
-                let displaced = self.world.shadow("", &parameter.name);
-                (parameter.name.clone(), displaced)
-            })
-            .collect();
-        let first = self.type_parameters_in_scope.len();
-        for (name, constraint) in names.into_iter().zip(constraints) {
-            self.type_parameters_in_scope.push((name, constraint));
+        let symbols = self.method_type_parameters(parameters);
+        if let Some((namespace, name, index)) = symbols.first()
+            .and_then(|p| self.model.inherited_methods.get(&p.owner))
+            && let Some(method) = self.model.get(namespace, name).and_then(|info| info.methods.get(*index))
+        {
+            let constraints = method.type_parameter_constraints.clone();
+            return self.enter_model_type_parameters(&symbols, &constraints);
         }
+        self.enter_written_parameters(parameters, clauses, &symbols)
+    }
+
+    /// Checks clauses on an override or explicit implementation in its inherited parameter scope.
+    pub(crate) fn check_inherited_constraint_clauses(
+        &mut self,
+        parameters: &[TypeParameter],
+        clauses: &[TypeParameterConstraintClause],
+    ) {
+        use lamella_syntax::ast::TypeParameterConstraint::{ReferenceType, ValueType};
+        let slots = self.method_type_parameters(parameters);
+        for clause in clauses {
+            // From C# 8, a method can restate a class or struct constraint to interpret U?.
+            let value_type = match clause.constraints.as_slice() {
+                [ReferenceType { question: None, .. }] if self.language_version >= LanguageVersion::CSharp8 => false,
+                [ValueType(_)] if self.language_version >= LanguageVersion::CSharp8 => true,
+                _ => {
+                    self.report(Diagnostic::new(DiagnosticKind::InheritedMethodConstraints, clause.span));
+                    continue;
+                }
+            };
+            let Some(slot) = slots.iter().find(|slot| slot.name == clause.parameter) else { continue };
+            if !self.model.inherited_methods.contains_key(&slot.owner) {
+                continue;
+            }
+            let parameter = slot.as_type();
+            let matches = if value_type {
+                self.satisfies_value_type_constraint(&parameter)
+            } else {
+                self.satisfies_reference_type_constraint(&parameter)
+            };
+            if !matches {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::InheritedConstraintMismatch { parameter: slot.name.clone(), value_type },
+                    clause.span,
+                ));
+            }
+        }
+    }
+
+    /// Resolves inherited constraints after qualifying the signatures in every source unit.
+    /// Each bound names the type arguments of the base and the method parameters of the
+    /// implementation (ECMA-334 4th ed 25.6.2).
+    pub(crate) fn link_inherited_method_constraints(&mut self) {
+        let mut inherited = Vec::new();
+        for (namespace, name) in self.model.type_keys() {
+            let Some(info) = self.model.get(namespace, name).filter(|info| !info.is_external) else {
+                continue;
+            };
+            let declaring = type_symbol_in(namespace, name);
+            for (index, method) in info.methods.iter().enumerate() {
+                let Some(first) = method.type_parameters.first() else { continue };
+                if !method.is_override && method.explicit_interface.is_none() {
+                    continue;
+                }
+                let parameters: Vec<_> = method.parameters.iter().cloned().map(fold_builtins_deep).collect();
+                let arguments: Vec<_> = method.type_parameters.iter().map(TypeParameterSymbol::as_type).collect();
+                let rebind = |target: &MethodSymbol| -> Vec<_> {
+                    target.type_parameter_constraints.iter()
+                        .map(|bounds| bounds.substituted(&target.type_parameters, &arguments))
+                        .collect()
+                };
+                let bounds = if let Some(interface) = &method.explicit_interface {
+                    let member = method.name.rsplit('.').next().unwrap_or(&method.name);
+                    self.model.get_by_symbol(interface).and_then(|base| {
+                        Self::matching_method(&base, member, &parameters, &method.type_parameters).map(rebind)
+                    })
+                } else {
+                    self.model.base_class_chain(&declaring).resolved().skip(1).find_map(|(ty, base)| {
+                        let target = Self::matching_method(&base, &method.name, &parameters, &method.type_parameters)?;
+                        ((!target.is_override || base.is_external)
+                            && self.accessible_from(&declaring, &ty, target.accessibility))
+                            .then(|| rebind(target))
+                    })
+                };
+                if let Some(bounds) = bounds {
+                    inherited.push((first.owner.clone(), namespace.to_string(), name.to_string(), index, bounds));
+                }
+            }
+        }
+        for (owner, namespace, name, index, bounds) in inherited {
+            if let Some(info) = self.model.info_mut(&namespace, &name) {
+                info.methods[index].type_parameter_constraints = bounds;
+                self.model.inherited_methods.insert(owner, (namespace, name, index));
+            }
+        }
+    }
+
+    fn enter_written_parameters(
+        &mut self,
+        parameters: &[TypeParameter],
+        clauses: &[TypeParameterConstraintClause],
+        symbols: &[TypeParameterSymbol],
+    ) -> Vec<(Box<str>, Shadowed)> {
+        let constraints = crate::declaration::constraints_by_parameter(symbols, clauses);
+        let first = self.type_parameters_in_scope.len();
+        let entered = self.enter_model_type_parameters(symbols, &constraints);
         for slot in first..self.type_parameters_in_scope.len() {
             let written = core::mem::take(&mut self.type_parameters_in_scope[slot].1.types);
             let resolved = written.iter().map(|ty| self.canonicalize(ty)).collect();
@@ -1745,8 +1811,10 @@ impl Binder {
         parameters: &[TypeParameter],
         clauses: &[TypeParameterConstraintClause],
     ) -> Vec<(Box<str>, Shadowed)> {
+        let full_name = Self::type_scope_key(declaring).unwrap_or_default();
+        let symbols = TypeParameterOwner::source_type(&full_name, parameters);
         let entered = self.in_type_header(declaring, |binder| {
-            binder.enter_type_parameters(parameters, clauses)
+            binder.enter_written_parameters(parameters, clauses, &symbols)
         });
         let adopted: Vec<(usize, crate::symbols::TypeParameterConstraints)> =
             match self.model.get_by_symbol(declaring) {
@@ -1835,11 +1903,14 @@ impl Binder {
         &self,
         name: &str,
     ) -> Option<&crate::symbols::TypeParameterConstraints> {
-        self.type_parameters_in_scope
-            .iter()
-            .rev()
-            .find(|(parameter, _)| &**parameter == name)
-            .map(|(_, constraints)| constraints)
+        self.lookup_type_parameter(name).map(|(_, constraints)| constraints)
+    }
+
+    fn lookup_type_parameter(
+        &self, name: &str,
+    ) -> Option<&(TypeParameterSymbol, crate::symbols::TypeParameterConstraints)> {
+        self.type_parameters_in_scope.iter().rev()
+            .find(|(parameter, _)| &*parameter.name == name)
     }
 
     /// The type a member lookup on `ty` actually searches: `System.Array` for an array, a TYPE
@@ -1853,11 +1924,11 @@ impl Binder {
     /// nothing is written, `System.ValueType` under `where T : struct`, and the named class when
     /// there is one.
     ///
-    /// **IT IS A METHOD RATHER THAN A FREE FUNCTION BECAUSE THE ANSWER NEEDS THE SCOPE**, and it
-    /// replaced a free `member_lookup_type` at TEN call sites for that reason: a rule with ten
-    /// implementations gains a new case in none of them, and this case had to reach every walk that
-    /// resolves a member -- methods, fields, properties, events, extension lookup and the accessor
-    /// declarers -- or a constrained call would work in one position and refuse in the next.
+    /// **IT IS A METHOD RATHER THAN A FREE FUNCTION BECAUSE THE ANSWER NEEDS THE SCOPE**, and it is
+    /// the one place every walk that resolves a member asks: a rule with ten implementations gains a
+    /// new case in none of them, and this case has to reach every such walk -- methods, fields,
+    /// properties, events, extension lookup and the accessor declarers -- or a constrained call would
+    /// work in one position and refuse in the next.
     ///
     /// **INTERFACE CONSTRAINTS ARE NOT SEARCHED: `where T : IFoo` then `t.Foo()` is refused.** Only
     /// the effective base class is consulted, so a member reached through an interface constraint
@@ -1919,6 +1990,9 @@ impl Binder {
         let Some(constraints) = self.constraints_of_type_parameter(parameter) else {
             return type_symbol_in("System", "Object");
         };
+        if constraints.value_type {
+            return type_symbol_in("System", "ValueType");
+        }
         let Some(fuel) = fuel.checked_sub(1) else {
             return type_symbol_in("System", "Object");
         };
@@ -1926,6 +2000,12 @@ impl Binder {
         for constraint in &constraints.types {
             if self.constraints_of_type_parameter(constraint).is_some() {
                 candidates.push(self.effective_base_class(constraint, fuel));
+            } else if matches!(constraint, TypeSymbol::Array { .. }) {
+                candidates.push(type_symbol_in("System", "Array"));
+            } else if self.is_enum_type(constraint) {
+                candidates.push(type_symbol_in("System", "Enum"));
+            } else if self.is_value_type(constraint) {
+                candidates.push(type_symbol_in("System", "ValueType"));
             } else if self
                 .type_info_of(constraint)
                 .is_some_and(|info| info.kind != TypeKind::Interface)
@@ -1944,40 +2024,33 @@ impl Binder {
             .or_else(|| (!candidates.is_empty()).then_some(0));
         match chosen {
             Some(index) => candidates.swap_remove(index),
-            None if constraints.value_type => type_symbol_in("System", "ValueType"),
             None => type_symbol_in("System", "Object"),
         }
     }
 
-    /// Enters type parameters BY NAME, with no written constraints -- for a pass that walks the
-    /// MODEL's members (which record parameter names only, [`MethodSymbol::type_parameters`])
-    /// rather than syntax. Shadows the world exactly as [`Binder::enter_type_parameters`] does,
-    /// so a scoped lookup cannot capture a model type spelled like the parameter; exit through
-    /// [`Binder::exit_type_parameters`].
-    pub fn enter_type_parameter_names(&mut self, names: &[Box<str>]) -> Vec<(Box<str>, Shadowed)> {
-        self.enter_type_parameter_names_with(names, &[])
+    /// Enters all parameters of a qualified type definition, including the enclosing types'
+    /// parameters that occupy the first slots of a nested type's signature.
+    pub fn enter_type_signature(&mut self, declaring: &TypeSymbol) -> Vec<(Box<str>, Shadowed)> {
+        let Some(info) = self.model.get_by_symbol(declaring) else {
+            return Vec::new();
+        };
+        let parameters = info.type_parameters.clone();
+        let constraints = info.type_parameter_constraints.clone();
+        self.enter_model_type_parameters(&parameters, &constraints)
     }
 
-    /// [`Self::enter_type_parameter_names`] with each parameter's constraints, where the model has
-    /// them, entered beside it -- `constraints` in the same order and at most as long (a missing
-    /// entry is "nothing known", as [`crate::symbols::MethodSymbol::type_parameter_constraints`]
-    /// allows). Signature qualification needs them: `T?` over a `struct` parameter is
-    /// `Nullable<T>`, and over any other an annotation.
-    pub fn enter_type_parameter_names_with(
+    /// Enters the declarations and constraints stored in a generic member's signature.
+    pub(crate) fn enter_model_type_parameters(
         &mut self,
-        names: &[Box<str>],
+        parameters: &[TypeParameterSymbol],
         constraints: &[crate::symbols::TypeParameterConstraints],
     ) -> Vec<(Box<str>, Shadowed)> {
-        let entered: Vec<(Box<str>, Shadowed)> = names
-            .iter()
-            .map(|name| {
-                let displaced = self.world.shadow("", name);
-                (name.clone(), displaced)
-            })
-            .collect();
-        for (index, name) in names.iter().enumerate() {
+        let mut entered = Vec::with_capacity(parameters.len());
+        for (index, parameter) in parameters.iter().enumerate() {
             let constraint = constraints.get(index).cloned().unwrap_or_default();
-            self.type_parameters_in_scope.push((name.clone(), constraint));
+            let displaced = self.world.shadow("", &parameter.name);
+            entered.push((parameter.name.clone(), displaced));
+            self.type_parameters_in_scope.push((parameter.clone(), constraint));
         }
         entered
     }
@@ -2231,7 +2304,7 @@ impl Binder {
                 if index > 0 {
                     rendered.push(',');
                 }
-                rendered.push_str(parameter);
+                rendered.push_str(&parameter.name);
             }
             rendered.push('>');
         }
@@ -2505,21 +2578,16 @@ impl Binder {
     /// a cycle (`where T : U where U : T`, CS0454) cannot loop.
     fn nullable_underlying_within(&self, underlying: &TypeSymbol, visible: usize) -> NullableUnderlying {
         match underlying {
+            TypeSymbol::Parameter(parameter) => self.type_parameters_in_scope[..visible]
+                .iter().rposition(|(declared, _)| declared == parameter.as_ref())
+                .map_or(NullableUnderlying::TypeParameter { known_non_nullable_reference: false },
+                    |index| self.type_parameter_nullable_underlying(index)),
             TypeSymbol::Special(SpecialType::Object | SpecialType::String)
             | TypeSymbol::Array { .. } => NullableUnderlying::ReferenceType,
             TypeSymbol::Special(SpecialType::Void | SpecialType::Null) => NullableUnderlying::Unknown,
             TypeSymbol::Special(_) => NullableUnderlying::ValueType,
             TypeSymbol::Pointer(_) | TypeSymbol::ByRef(_) | TypeSymbol::Error => {
                 NullableUnderlying::Unknown
-            }
-            TypeSymbol::Named(parts) if parts.len() == 1 => {
-                let found = self.type_parameters_in_scope[..visible]
-                    .iter()
-                    .rposition(|(parameter, _)| *parameter == parts[0]);
-                match found {
-                    Some(index) => self.type_parameter_nullable_underlying(index),
-                    None => self.declared_nullable_underlying(underlying),
-                }
             }
             TypeSymbol::Named(_) | TypeSymbol::Instantiation { .. } => {
                 self.declared_nullable_underlying(underlying)
@@ -2682,7 +2750,7 @@ impl Binder {
     /// `O4.Mid.Deep`, and a top-level one `Pico2`.
     ///
     fn inaccessible_type_display(&self, resolved: &TypeSymbol, info: &TypeInfo) -> Box<str> {
-        let parameter = |name: &Box<str>| TypeSymbol::Named([name.clone()].into());
+        let parameter = TypeParameterSymbol::as_type;
         let TypeSymbol::Named(parts) = definition_of(resolved) else {
             return info.name.clone();
         };
@@ -2857,7 +2925,7 @@ impl Binder {
         }
         let mut arguments: Vec<TypeSymbol> = info.type_parameters[..inherited]
             .iter()
-            .map(|parameter| TypeSymbol::Named([parameter.clone()].into()))
+            .map(TypeParameterSymbol::as_type)
             .collect();
         arguments.extend(written.iter().cloned());
         Some(arguments)
@@ -2946,42 +3014,9 @@ impl Binder {
                 TypeSymbol::Special(special) => self.resolve_special_type(special, span),
                 resolved => resolved,
             };
-        self.refuse_type_named_like_type_parameter(&resolved, span);
         Some(resolved)
     }
 
-    /// Refuses, as LAM0001, a type reached through `global::` or a `using` alias whose name is a
-    /// single identifier that a type parameter in scope also has: `Base<global::Foo>` in
-    /// `class Mid<Foo>`. Model symbols spell a type parameter by its simple name, so constructing
-    /// the declaration would substitute its argument for that type as well, and the program would
-    /// be checked and emitted against the wrong type.
-    ///
-    /// Only the report is added; the resolution is returned unchanged. A caller that resolves
-    /// without reporting (an attribute's name, for one) answers as it did before, while every
-    /// reporting caller fails the compilation, so nothing is emitted against the collision.
-    fn refuse_type_named_like_type_parameter(&mut self, resolved: &TypeSymbol, span: Span) {
-        let TypeSymbol::Named(parts) = resolved else {
-            return;
-        };
-        let [name] = &parts[..] else {
-            return;
-        };
-        if self.type_parameter_in_scope(name).is_none() {
-            return;
-        }
-        self.report(Diagnostic::new(
-            DiagnosticKind::FeatureNotInThisBuild {
-                feature: alloc::format!(
-                    "naming the type `{name}` through `global::` or an alias inside the scope of a \
-                     type parameter also named `{name}`"
-                )
-                .into(),
-                permitted_by: self.language_version,
-                instead: Some("Rename the type parameter."),
-            },
-            span,
-        ));
-    }
 
     /// The namespace a `using` alias's target names, when it names one rather than a type:
     /// `using IO = System.IO;` names `System.IO`, and a target written `global::N` names `N`.
@@ -3150,9 +3185,11 @@ impl Binder {
         if let TypeSymbol::Named(parts) = ty {
             if parts.len() == 1 {
                 let name: &str = &parts[0];
+                if let Some((parameter, _)) = self.lookup_type_parameter(name) {
+                    return parameter.as_type();
+                }
                 if let Some(target) = self.visible_alias_target(name) {
                     let target = target.fold_builtin();
-                    self.refuse_type_named_like_type_parameter(&target, span);
                     return target;
                 }
                 if let Some(symbol) = self.named_type_in_scope(name) {
@@ -3290,7 +3327,7 @@ impl Binder {
             let Some(constraints) = info.constraints_on(index) else {
                 continue;
             };
-            let parameter: Box<str> = info.type_parameters[index].clone();
+            let parameter: Box<str> = info.type_parameters[index].name.clone();
             let constraints = constraints.substituted(&info.type_parameters, arguments);
             self.check_one_type_argument(argument, &constraints, &parameter, &declaration, span);
         }
@@ -3441,17 +3478,16 @@ impl Binder {
     ///
     /// The `None` arm is the discriminator every 25.7.1 test switches on: a type argument that is
     /// not a type parameter is decided by what it IS, and one that is, by what it PROMISES.
-    fn constraints_of_type_parameter(
+    pub(crate) fn constraints_of_type_parameter(
         &self,
         ty: &TypeSymbol,
     ) -> Option<&crate::symbols::TypeParameterConstraints> {
-        let TypeSymbol::Named(parts) = ty else {
+        let TypeSymbol::Parameter(parameter) = ty else {
             return None;
         };
-        let [only] = &parts[..] else {
-            return None;
-        };
-        self.type_parameter_in_scope(only)
+        self.type_parameters_in_scope.iter().rev()
+            .find(|(declared, _)| declared == parameter.as_ref())
+            .map(|(_, constraints)| constraints)
     }
 
     /// 25.7.1's value-type bullet: a NON-NULLABLE struct or enum type, or a type parameter that
@@ -3469,7 +3505,7 @@ impl Binder {
 
     /// 25.7.1's reference-type bullet: an interface, class, delegate or array type, or a type
     /// parameter KNOWN TO BE ONE (25.7).
-    fn satisfies_reference_type_constraint(&self, argument: &TypeSymbol) -> bool {
+    pub(crate) fn satisfies_reference_type_constraint(&self, argument: &TypeSymbol) -> bool {
         match self.constraints_of_type_parameter(argument) {
             Some(_) => self.known_to_be_reference_type(argument),
             None => crate::conversion::is_reference_type(&self.model, argument),
@@ -3512,8 +3548,10 @@ impl Binder {
         argument: &TypeSymbol,
         constraint: &TypeSymbol,
     ) -> bool {
-        crate::conversion::converts(&self.model, argument, constraint)
-            || self.type_parameter_converts_to(argument, constraint, self.type_parameters_in_scope.len())
+        if self.is_value_type(constraint) {
+            return argument == constraint;
+        }
+        self.builtin_implicit_conversion(argument, constraint)
     }
 
     /// 25.7.4's conversions out of a type parameter: to any type in its effective base class chain
@@ -3537,10 +3575,19 @@ impl Binder {
         let Some(fuel) = fuel.checked_sub(1) else {
             return false;
         };
+        let base = self.effective_base_class(argument, fuel + 1);
+        if base == *constraint
+            || (!matches!(constraint, TypeSymbol::Parameter(_)) && converts(&self.model, &base, constraint))
+        {
+            return true;
+        }
         own.types.iter().any(|written| {
-            written == constraint
-                || crate::conversion::converts(&self.model, written, constraint)
-                || self.type_parameter_converts_to(written, constraint, fuel)
+            if matches!(written, TypeSymbol::Parameter(_)) {
+                written == constraint || self.type_parameter_converts_to(written, constraint, fuel)
+            } else {
+                self.type_info_of(written).is_some_and(|info| info.kind == TypeKind::Interface)
+                    && (written == constraint || converts(&self.model, written, constraint))
+            }
         })
     }
 
@@ -3654,12 +3701,8 @@ impl Binder {
         match ty {
             TypeSymbol::Named(parts) if parts.len() == 1 => {
                 let name: &str = &parts[0];
-                if self
-                    .type_parameters_in_scope
-                    .iter()
-                    .any(|(parameter, _)| &**parameter == name)
-                {
-                    return ty.clone();
+                if let Some((parameter, _)) = self.lookup_type_parameter(name) {
+                    return parameter.as_type();
                 }
                 if let Some(target) = self.visible_alias_target(name) {
                     return target.fold_builtin();
@@ -3785,10 +3828,15 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     }
 }
 
-/// Whether `from` implicitly converts to `to`, including reference conversions
+    pub(crate) fn builtin_implicit_conversion(&self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+        converts(&self.model, from, to)
+            || self.type_parameter_converts_to(from, to, self.type_parameters_in_scope.len())
+    }
+
+    /// Whether `from` implicitly converts to `to`, including reference conversions
     /// that walk the model's inheritance graph (13.1).
     pub(crate) fn converts(&self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
-        converts(&self.model, from, to)
+        self.builtin_implicit_conversion(from, to)
             || !matches!(
                 self.find_user_conversion(from, to, "op_Implicit", false, None),
                 Ok(None)
@@ -3897,12 +3945,16 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if target.is_error() {
             return;
         }
+        // A method group converts to a compatible delegate type in C# 2-7.3
+        // (ECMA-334 4th ed 13.6; C# 3.0 spec, 6.6; C# 4.0 spec, 6.6;
+        // ECMA-334 5th ed 11.8; 6th ed 10.8; 7th ed 10.8). C# 1 permits method groups
+        // only in invocations and delegate creation (ECMA-334 2nd ed 14.1).
         if let BoundExprKind::MethodGroup { name, .. } = &value.kind {
             let to_delegate = self
                 .type_info_of(target)
                 .is_some_and(|info| info.kind == TypeKind::Delegate);
             if to_delegate {
-                if let Err(kind) = self.method_group_target(value, target) {
+                if let Err(kind) = self.method_group_conversion_target(value, target) {
                     self.report(Diagnostic::new(kind, span));
                 }
             } else {
@@ -4032,10 +4084,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let mut candidates = Vec::new();
         for owner in [from, to] {
             for name in names {
-                for method in self.methods_in_chain(owner, name) {
-                    if method.parameters.len() != 1 {
-                        continue;
-                    }
+                for method in self.unary_operators_in_chain(owner, name) {
                     // 13.4.4 permits a standard explicit conversion on either side of
                     // either operator kind in a cast. Assignment uses only implicit
                     // prefixes and suffixes (13.4.3).
@@ -4053,8 +4102,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     {
                         continue;
                     }
-                    let declaring_type =
-                        self.declaring_type_in_chain(owner, name, &method.parameters);
+                    let declaring_type = self.operator_declaring_type(owner, &method);
                     let declaring_instantiation =
                         self.declaring_instantiation_of(&declaring_type, name, &method.parameters);
                     let reference = MethodReference {
@@ -4221,7 +4269,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         value: &BoundExpr,
         target: &TypeSymbol,
     ) -> Option<DiagnosticKind> {
-        if converts(&self.model, &value.ty, target)
+        if self.builtin_implicit_conversion(&value.ty, target)
             || self.implicit_constant_conversion(value, target)
             || self.enum_from_zero(value, target)
         {
@@ -4327,6 +4375,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     || self.enum_from_zero(&expr, underlying))
             {
                 let value = self.convert_implicit(expr, underlying, allow_user_defined);
+                let nullable_parameters = self.model.get("System", "Nullable`1")
+                    .map(|info| info.type_parameters.clone()).filter(|parameters| parameters.len() == 1)
+                    .unwrap_or_else(|| TypeParameterOwner::SourceType("System.Nullable`1".into())
+                        .parameters(0, core::iter::once("T")));
                 return BoundExpr {
                     ty: target.clone(),
                     kind: BoundExprKind::ObjectCreation {
@@ -4341,10 +4393,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                             instantiation: None,
                             declaring_instantiation: Some(alloc::boxed::Box::new(
                                 TypeInstantiation {
-                                    type_parameters: alloc::vec!["T".into()],
-                                    parameters: alloc::vec![TypeSymbol::Named(
-                                        ["T".into()].into()
-                                    )],
+                                    parameters: alloc::vec![nullable_parameters[0].as_type()],
+                                    type_parameters: nullable_parameters,
                                     return_type: TypeSymbol::Special(SpecialType::Void),
                                     return_required_modifiers: Vec::new(),
                                 },
@@ -4379,7 +4429,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 };
             }
         }
-        if converts(&self.model, &expr.ty, target) {
+        if self.builtin_implicit_conversion(&expr.ty, target) {
+            if matches!((&expr.ty, target), (TypeSymbol::Parameter(_), TypeSymbol::Parameter(_))) {
+                return BoundExpr {
+                    ty: target.clone(),
+                    kind: BoundExprKind::Cast { operand: Box::new(expr), checked: false },
+                };
+            }
             let conversion = self.conversion_kind(&expr.ty, target);
             return BoundExpr {
                 kind: BoundExprKind::Conversion {
@@ -4447,6 +4503,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         at_initializer: bool,
     ) -> Option<BoundExpr> {
         match &expr.kind {
+            // A field declaration checks the shape before its constructor assignment is bound.
+            ExprKind::ArrayInitializer(elements) if self.in_field_initializer && !at_initializer => {
+                self.report_nested_vector_initializers(elements, target).then(error_expr)
+            }
             ExprKind::Lambda {
                 parameters,
                 body,
@@ -4972,16 +5032,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             }
             TypeSymbol::Pointer(_) | TypeSymbol::Error => ManagedKind::Unmanaged,
             TypeSymbol::Array { .. } | TypeSymbol::ByRef(_) => ManagedKind::Managed,
-            TypeSymbol::Named(parts)
-                if matches!(&parts[..], [name] if self.type_parameter_in_scope(name).is_some()) =>
-            {
-                let [name] = &parts[..] else {
-                    return ManagedKind::Managed;
-                };
-                // `struct` alone admits a value type with references in it, so only `unmanaged`
-                // makes a type parameter unmanaged. It is not constructed, whatever its argument.
-                if self
-                    .type_parameter_in_scope(name)
+            TypeSymbol::Parameter(_) => {
+                if self.constraints_of_type_parameter(ty)
                     .is_some_and(|constraints| constraints.unmanaged)
                 {
                     ManagedKind::Unmanaged
@@ -5233,6 +5285,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let ExprKind::ArrayInitializer(elements) = &init.kind else {
             return Vec::new();
         };
+        self.report_nested_vector_initializers(elements, array_ty);
         let element_ty = match array_ty {
             TypeSymbol::Array { element, .. } => (**element).clone(),
             _ => TypeSymbol::Error,
@@ -5250,6 +5303,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 self.convert(bound, &element_ty)
             })
             .collect()
+    }
+
+    fn report_nested_vector_initializers(&mut self, elements: &[Expr], target: &TypeSymbol) -> bool {
+        if !matches!(target, TypeSymbol::Array { rank: 1, .. }) {
+            return false;
+        }
+        let mut reported = false;
+        for element in elements {
+            if let ExprKind::ArrayInitializer(items) = &element.kind {
+                self.report_nested_vector_initializers(items, target);
+                self.report(Diagnostic::new(DiagnosticKind::UnexpectedArrayInitializer, element.span));
+                reported = true;
+            }
+        }
+        reported
     }
 
     /// An implicit array supplies its own element type (ECMA-334 fifth edition 12.7.11.5).
@@ -5487,9 +5555,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         Some((lengths, elements))
     }
 
-    /// Descends one nesting level of a rectangular initializer (19.6): fixes `dimensions[depth]`
+    /// Descends one nesting level of a rectangular initializer: fixes `dimensions[depth]`
     /// from this level's sub-list count on first encounter, then recurses into each sub-list
     /// until the leaf level (`depth + 1 == rank`), where each item is a bound, converted element.
+    /// As in a single-dimensional initializer, each leaf element must be assignment
+    /// compatible with the element type in C# 1-4 (ECMA-334 2nd ed 19.6, 4th ed 19.7,
+    /// C# 3.0 spec, 12.6 and C# 4.0 spec, 12.6), and implicitly convertible to it in
+    /// C# 5-7.3 (ECMA-334 5th ed 17.7, 6th ed 16.7 and 7th ed 17.7).
     fn flatten_rectangular_level(
         &mut self,
         init: &Expr,
@@ -5515,6 +5587,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if depth + 1 == rank {
             for item in items {
                 let bound = self.bind_expression(item);
+                self.check_assignable(&bound, element_ty, item.span);
                 elements.push(self.convert(bound, element_ty));
             }
         } else {
@@ -5597,13 +5670,14 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
-    /// Whether two types have a PREDEFINED `==`/`!=` (14.9), asked only after a user-defined
-    /// operator has been looked for and not found.
-    ///
-    ///
-    /// Enums keep theirs (14.9.5), the predefined types keep theirs, and a struct that DECLARES
-    /// `operator ==` never reaches here -- `bind_binary` resolves that first.
-    ///
+    /// Whether a predefined `==` or `!=` applies after `bind_binary_operands` handles
+    /// user-defined operators, delegates, pointers, and nullable operands. In C# 1-7.3, numeric,
+    /// Boolean, and enumeration operands use their respective operators (ECMA-334
+    /// 2nd ed 14.9.1-14.9.5; 4th ed 14.9.1-14.9.5; C# 3.0 spec, 7.9.1-7.9.5;
+    /// C# 4.0 spec, 7.10.1-7.10.5; ECMA-334 5th ed 12.11.2-12.11.6;
+    /// 6th ed 11.11.2-11.11.6; 7th ed 12.12.2-12.12.6). Other structs have no
+    /// predefined equality operator; `reference_equality_comparable` requires
+    /// reference operands.
     fn equality_comparable(&self, left: &TypeSymbol, right: &TypeSymbol) -> bool {
         if let (Some(left), Some(right)) = (as_special(left), as_special(right)) {
             if left.is_numeric() && right.is_numeric() {
@@ -5613,11 +5687,77 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 return true;
             }
         }
-        if left == right {
-            return !matches!(self.declared_kind(left), Some(TypeKind::Struct));
+        if left == right && self.declared_kind(left) == Some(TypeKind::Enum) {
+            return true;
         }
-        let object = |ty: &TypeSymbol| matches!(ty, TypeSymbol::Special(SpecialType::Object));
-        (object(left) && !self.is_value_type(right)) || (object(right) && !self.is_value_type(left))
+        self.reference_equality_comparable(left, right)
+    }
+
+    /// Whether the operand types admit predefined reference equality. For C# 1, ECMA-334 2nd ed
+    /// 14.9.6 requires reference operands and a standard implicit conversion in either
+    /// direction. For C# 2, ECMA-334 4th ed 14.9.6 replaces a type parameter known to be
+    /// a reference type by its effective base class (ECMA-334 4th ed 25.7), then requires an identity
+    /// or reference conversion, implicit or explicit, in both directions. For operator
+    /// selection, interfaces, delegates, System.Delegate, and string map to object;
+    /// arrays map to System.Array. One resulting class must convert implicitly to the
+    /// other, whose operator applies. `null_equality_result` handles null operands first.
+    /// In C# 3-7.3, two type-parameter operands require a conversion between their own
+    /// types (C# 3.0 spec, 7.9.6; C# 4.0 spec, 7.10.6; ECMA-334 5th ed 12.11.7;
+    /// 6th ed 11.11.7; 7th ed 12.12.7). For parameters known to be reference types,
+    /// identity (C# 3.0 spec, 6.1.1; C# 4.0 spec, 6.1.1; ECMA-334 5th ed 11.2.2;
+    /// 6th ed 10.2.2; 7th ed 10.2.2) or a dependency supplies that conversion in one
+    /// direction (C# 3.0 spec, 6.1.9; C# 4.0 spec, 6.2.7; ECMA-334 5th ed 11.3.8; 6th ed 10.3.8;
+    /// 7th ed 10.3.9); a shared effective base class does not.
+    fn reference_equality_comparable(&self, left: &TypeSymbol, right: &TypeSymbol) -> bool {
+        let reference_type = |ty: &TypeSymbol| crate::conversion::is_reference_type(&self.model, ty);
+        let implicit = |from: &TypeSymbol, to: &TypeSymbol| {
+            crate::conversion::converts(&self.model, from, to)
+        };
+        if self.language_version < LanguageVersion::CSharp2 {
+            return reference_type(left)
+                && reference_type(right)
+                && (implicit(left, right) || implicit(right, left));
+        }
+        if self.language_version >= LanguageVersion::CSharp3
+            && self.language_version < LanguageVersion::CSharp8
+            && self.constraints_of_type_parameter(left).is_some()
+            && self.constraints_of_type_parameter(right).is_some()
+        {
+            return self.known_to_be_reference_type(left)
+                && self.known_to_be_reference_type(right)
+                && (self.standard_implicit_conversion(left, right)
+                    || self.standard_implicit_conversion(right, left));
+        }
+        let effective = |ty: &TypeSymbol| {
+            if self.constraints_of_type_parameter(ty).is_some() {
+                self.known_to_be_reference_type(ty)
+                    .then(|| fold_primitive_name(&self.lookup_type_of(ty)))
+            } else {
+                reference_type(ty).then(|| ty.clone())
+            }
+        };
+        let (Some(left), Some(right)) = (effective(left), effective(right)) else {
+            return false;
+        };
+        if !crate::conversion::reference_equality_conversion(&self.model, &left, &right)
+            || !crate::conversion::reference_equality_conversion(&self.model, &right, &left)
+        {
+            return false;
+        }
+        let operator_class = |ty: TypeSymbol| {
+            if matches!(self.declared_kind(&ty), Some(TypeKind::Interface | TypeKind::Delegate))
+                || ty == TypeSymbol::Special(SpecialType::String)
+                || ty == type_symbol_in("System", "Delegate")
+            {
+                TypeSymbol::Special(SpecialType::Object)
+            } else if matches!(ty, TypeSymbol::Array { .. }) {
+                type_symbol_in("System", "Array")
+            } else {
+                ty
+            }
+        };
+        let (left, right) = (operator_class(left), operator_class(right));
+        implicit(&left, &right) || implicit(&right, &left)
     }
 
     /// Whether a type is a value type (boxed when converted to `object`).
@@ -5632,7 +5772,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
 
     fn has_open_type_parameter(&self, ty: &TypeSymbol) -> bool {
         match ty {
-            TypeSymbol::Named(_) => self.constraints_of_type_parameter(ty).is_some(),
+            TypeSymbol::Parameter(_) => true,
             TypeSymbol::Instantiation { arguments, .. } => arguments
                 .iter()
                 .any(|argument| self.has_open_type_parameter(argument)),
@@ -5645,6 +5785,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
 
     pub(crate) fn is_value_type(&self, ty: &TypeSymbol) -> bool {
         match ty {
+            TypeSymbol::Parameter(_) => false,
             TypeSymbol::Special(
                 SpecialType::Object | SpecialType::String | SpecialType::Null,
             ) => false,
@@ -6287,11 +6428,32 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         self.next_method_initializer_statements = count;
     }
 
-    /// Binds a method body end to end: the enclosing type is in scope for `this`
-    /// and unqualified names, the parameters are declared as locals, and `return`
-    /// statements are checked against `return_type` (15.9.4). Returns the bound
-    /// body.
+    /// Resolves the written parameter and return types in the enclosing type, then binds the body.
     pub fn bind_method(
+        &mut self,
+        enclosing_type: Option<TypeSymbol>,
+        name: &str,
+        return_type: TypeSymbol,
+        parameters: &[(Box<str>, TypeSymbol, Vec<Option<Box<str>>>)],
+        out_parameters: &[Box<str>],
+        is_static: bool,
+        is_async: bool,
+        body: &lamella_syntax::ast::Stmt,
+    ) -> crate::statement::BoundStmt {
+        let previous = core::mem::replace(&mut self.current_type, enclosing_type);
+        let return_type = self.canonicalize(&return_type);
+        let parameters: Vec<_> = parameters.iter().map(|(name, ty, elements)| {
+            (name.clone(), self.canonicalize(ty), elements.clone())
+        }).collect();
+        let enclosing_type = core::mem::replace(&mut self.current_type, previous);
+        self.bind_resolved_method(
+            enclosing_type, name, return_type, &parameters, out_parameters, is_static, is_async, body,
+        )
+    }
+
+    /// Binds a body against its resolved signature. A global type can share its name with
+    /// a parameter in this scope, so its symbol passes directly into the body's local declarations.
+    pub fn bind_resolved_method(
         &mut self,
         enclosing_type: Option<TypeSymbol>,
         name: &str,
@@ -6309,7 +6471,6 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             self.gate_feature(Feature::AsyncFunction, body_span);
         }
         let outer_type = core::mem::replace(&mut self.current_type, enclosing_type);
-        let return_type = self.canonicalize(&return_type);
         if is_async && is_system_task_of_t(&return_type) {
             returns_value = true;
         }
@@ -6327,6 +6488,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 .collect(),
         });
         self.enter_scope();
+        self.record_fixed_reference_parameters();
         self.case_label_uses.clear();
         self.const_locals.clear();
         self.local_tuple_names.clear();
@@ -6341,7 +6503,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         self.method_local_functions.clear();
         let first_local_function = self.next_local_function_id;
         for (parameter, ty, tuple_names) in parameters {
-            self.declare_local(parameter, self.canonicalize(ty));
+            self.declare_local(parameter, ty.clone());
             self.record_local_tuple_names(parameter, tuple_names.clone());
         }
         self.method_body_scopes = [
@@ -6361,7 +6523,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         self.body_initializer_statements = 0;
         self.gate_local_function_closures(first_local_function);
         self.exit_scope();
-        if returns_value && !crate::flow::method_body_always_exits(&bound) {
+        if returns_value && !crate::flow::method_body_always_exits(&bound, &self.model) {
             let method = if name == lamella_syntax::ast::TOP_LEVEL_ENTRY_POINT {
                 lamella_syntax::ast::TOP_LEVEL_ENTRY_POINT_DISPLAY
             } else {
@@ -6391,6 +6553,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             &bound,
             &self.case_label_uses,
             &unused_functions,
+            &self.model,
         ));
         self.diagnostics
             .extend(crate::flow::check_unreachable(&bound));
@@ -6658,7 +6821,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             )?
         } else {
             match resolve_overload(
-                &self.model,
+                self,
                 &accessible,
                 &argument_types,
                 &arg_constants,
@@ -6669,7 +6832,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 failure => {
                     if accessible.len() != constructors.len()
                         && let OverloadResult::Resolved(inaccessible) = resolve_overload(
-                            &self.model,
+                            self,
                             &constructors,
                             &argument_types,
                             &arg_constants,
@@ -6778,11 +6941,16 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let diagnostics_before = self.diagnostics.len();
         let value = self.bind_initializer_value(&enclosing, field_type, initializer);
         self.current_type = Some(enclosing.clone());
+        let was_in_initializer = core::mem::replace(&mut self.in_field_initializer, true);
         self.check_assignable(&value, field_type, initializer.span);
+        self.in_field_initializer = was_in_initializer;
         self.current_type = None;
         if !is_const {
             self.mark_body_phase(diagnostics_before);
         }
+        // A constant field initializer must be a constant expression (ECMA-334 2nd ed 17.3;
+        // 4th ed 17.3; C# 3.0 spec, 10.4; C# 4.0 spec, 10.4; ECMA-334 5th ed 15.4;
+        // 6th ed 14.4; 7th ed 15.4).
         let initializer_failed = self.diagnostics[diagnostics_before..]
             .iter()
             .any(|diagnostic| {
@@ -6793,14 +6961,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         } else {
             None
         };
-        if constant_required && !initializer_failed && folded.is_none() {
+        let non_null_reference =
+            constant_required && self.non_null_reference_constant(&value, field_type);
+        if constant_required && !initializer_failed && (non_null_reference || folded.is_none()) {
             let field = alloc::format!("{enclosing}.{field_name}");
-            self.diagnostics.push(Diagnostic::new(
+            let kind = if non_null_reference {
+                DiagnosticKind::NonNullReferenceConstant {
+                    name: field.into(),
+                    ty: alloc::format!("{field_type}").into(),
+                }
+            } else {
                 DiagnosticKind::NonConstantFieldInitializer {
                     field: field.into(),
-                },
-                initializer.span,
-            ));
+                }
+            };
+            self.diagnostics.push(Diagnostic::new(kind, initializer.span));
         }
         let initializer_referenced_self = self.diagnostics[diagnostics_before..]
             .iter()
@@ -6834,6 +7009,20 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let was_in_initializer = core::mem::replace(&mut self.in_field_initializer, true);
         let value = match self.bind_target_typed(initializer, field_type) {
             Some(bound) => bound,
+            None if matches!(initializer.kind, ExprKind::ArrayInitializer(_))
+                && matches!(field_type, TypeSymbol::Array { .. }) =>
+            {
+                // Bind the elements while the field-initializer restrictions are active.
+                let (lengths, elements) = self
+                    .bind_rectangular_array(initializer, field_type, &[])
+                    .unwrap_or_else(|| {
+                        (Vec::new(), self.bind_array_initializer(initializer, field_type))
+                    });
+                BoundExpr {
+                    kind: BoundExprKind::ArrayCreation { lengths, elements },
+                    ty: field_type.clone(),
+                }
+            }
             None => self.bind_expression(initializer),
         };
         self.in_field_initializer = was_in_initializer;
@@ -7044,9 +7233,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         None
     }
 
-    /// The constant value of an initializer WHERE THE LANGUAGE REQUIRES ONE, with the version
-    /// gate that admitting it needs. Every constant-required position asks through here: the
-    /// `const` field and local, the `enum` member, the attribute argument and the `case` label.
+    /// Checks the constant value and its version gate for a `const` field or local, an
+    /// `enum` member, a `case` label, or `goto case`. Attribute arguments use
+    /// [`Self::required_attribute_value`].
     ///
     /// **THE FOLD AND THE PERMISSION ARE TWO DIFFERENT THINGS.** `$"plain"` folds to a literal at
     /// every rung, but STANDING where a constant is required is a C# 10 feature -- so the value
@@ -7065,6 +7254,39 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             );
         }
         self.constant_value(bound)
+    }
+
+    /// Whether a reference constant's initializer supplies a known non-null value.
+    /// Constants of reference types other than string can only be null (ECMA-334
+    /// 2nd ed 17.3; 4th ed 17.3; C# 3.0 spec, 10.4; C# 4.0 spec, 10.4;
+    /// ECMA-334 5th ed 15.4; 6th ed 14.4; 7th ed 15.4). C# 1 limits constant
+    /// expression types to its listed types or the null type (ECMA-334 2nd ed 14.15).
+    /// C# 2-7.3 exclude boxing and non-null reference conversions from constant
+    /// conversions (ECMA-334 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+    /// ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23).
+    /// Reference conversions are inspected only to select CS0134; their operands
+    /// do not become the value of the reference constant.
+    pub(crate) fn non_null_reference_constant(&self, value: &BoundExpr, target: &TypeSymbol) -> bool {
+        if matches!(fold_primitive_name(target), TypeSymbol::Special(SpecialType::String))
+            || !crate::conversion::is_reference_type(&self.model, target)
+        {
+            return false;
+        }
+        let mut operand = value;
+        loop {
+            operand = match &operand.kind {
+                BoundExprKind::Cast { operand: inner, .. }
+                | BoundExprKind::Conversion { operand: inner, .. }
+                    if crate::conversion::is_reference_type(&self.model, &operand.ty) =>
+                {
+                    inner
+                }
+                BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => inner,
+                _ => {
+                    return self.constant_value(operand).is_some_and(|value| value != Literal::Null);
+                }
+            };
+        }
     }
 
     /// The attribute class an attribute name names (21.3): the name as written, or the name with
@@ -7260,13 +7482,37 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         })
     }
 
-    /// The value an attribute argument holds (21.3), from the argument already converted to `ty`,
-    /// its parameter's or named member's type. `None` when it holds none: it is not a constant, a
-    /// `typeof` or an array of such values.
-    ///
-    /// **AN `object` ARGUMENT KEEPS ITS OWN TYPE**, because the blob writes that type before the
-    /// value (II.23.3) and a reader cannot decode the value without it: `[O(E.A)]` is the enum `E`
-    /// and the integer 1, not the integer alone. So the conversion to `object` is looked through.
+    /// Resolves an attribute argument's value and checks the constant-interpolation version gate.
+    /// An attribute argument may resolve to a constant value through a conversion to `object`;
+    /// it need not be a constant expression (ECMA-334 2nd ed 24.1.3 and 24.2; 4th ed 24.1.3
+    /// and 24.2; C# 3.0 spec, 17.1.3 and 17.2; C# 4.0 spec, 17.1.3 and 17.2;
+    /// ECMA-334 5th ed 22.2.4 and 22.3; 6th ed 21.2.4 and 21.3; 7th ed 22.2.4 and 22.3).
+    pub(crate) fn required_attribute_value(
+        &mut self,
+        syntax: &Expr,
+        bound: &BoundExpr,
+    ) -> Option<AttributeValue> {
+        let mut syntax = syntax;
+        while let ExprKind::Parenthesized(operand)
+        | ExprKind::Cast { operand, .. }
+        | ExprKind::Checked(operand)
+        | ExprKind::Unchecked(operand) = &syntax.kind
+        {
+            syntax = operand;
+        }
+        if is_interpolated_string(syntax) {
+            self.gate_feature(
+                Feature::ConstantInterpolatedStrings,
+                Span::empty_at(syntax.span.start),
+            );
+        }
+        self.attribute_value(bound, &bound.ty)
+    }
+
+    /// Resolves a constant, `typeof` or array value at an attribute parameter's or member's type.
+    /// An `object` argument retains its value's own type: ECMA-335 6th ed II.23.3 writes the
+    /// actual type's FieldOrPropType before the unboxed value. Numeric and enum conversions
+    /// still determine that value's type and width.
     fn attribute_value(&self, value: &BoundExpr, ty: &TypeSymbol) -> Option<AttributeValue> {
         let ty = self.resolve_type(ty);
         if let TypeSymbol::Array { element, rank: 1 } = &ty {
@@ -7289,7 +7535,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 return Some(AttributeValue::Constant(Literal::Null));
             }
             let own = self.resolve_type(&operand.ty);
-            if own == TypeSymbol::Special(SpecialType::Object) {
+            if own == TypeSymbol::Special(SpecialType::Object)
+                || !crate::program::is_valid_attribute_parameter_type(&self.model, &own)
+            {
                 return None;
             }
             let inner = self.attribute_value(operand, &own)?;
@@ -7591,7 +7839,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
-    /// Refuses a `ref`/`out` operand that names no assignable storage, with csc's three codes.
+    /// Checks whether an operand names storage usable in its reference position.
     ///
     ///
     /// The three codes are not interchangeable and each was measured at 7.2:
@@ -7629,6 +7877,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 method: Some(method),
                 ..
             } if self.is_indexer_read(method) => Self::non_ref_property_code(position),
+            // Class `this` is a value (ECMA-334 2nd ed 18.3.6 and 4th ed 18.3.6,
+            // C# 3.0 spec, 11.3.6, C# 4.0 spec, 11.3.6, ECMA-334 5th ed 12.7.8,
+            // 6th ed 11.7.12 and 7th ed 12.8.13).
+            BoundExprKind::This if !self.is_value_type(&operand.ty) => {
+                let kind = match position {
+                    RefPosition::Argument => DiagnosticKind::ReadOnlyThisByReference,
+                    RefPosition::Return | RefPosition::ReadOnlyInitializer => {
+                        DiagnosticKind::CannotReturnThisByReference
+                    }
+                    RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
+                    RefPosition::ByValueInitializer => return,
+                };
+                self.report(Diagnostic::new(kind, without_parentheses(syntax).span));
+                return;
+            }
             BoundExprKind::FieldAccess { field: None, .. }
             | BoundExprKind::ElementAccess { .. }
             | BoundExprKind::Dereference { .. }
@@ -7645,9 +7908,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// return additionally asks the storage to outlive the frame and csc says so in one message.
     fn no_storage_code(position: RefPosition) -> DiagnosticKind {
         match position {
-            RefPosition::Argument | RefPosition::Reassignment => {
-                DiagnosticKind::RefOperandNotAssignable
-            }
+            RefPosition::Argument
+            | RefPosition::ReadOnlyInitializer
+            | RefPosition::ByValueInitializer
+            | RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
             RefPosition::Return => DiagnosticKind::ExpressionCannotBeReturnedByReference,
         }
     }
@@ -7660,7 +7924,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// expression distinguishes them -- only the position does.
     fn non_ref_property_code(position: RefPosition) -> DiagnosticKind {
         match position {
-            RefPosition::Argument => DiagnosticKind::RefOperandNonRefProperty,
+            RefPosition::Argument
+            | RefPosition::ReadOnlyInitializer
+            | RefPosition::ByValueInitializer => DiagnosticKind::RefOperandNonRefProperty,
             RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
             RefPosition::Return => DiagnosticKind::ExpressionCannotBeReturnedByReference,
         }
@@ -8198,6 +8464,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             context.out_parameter_names = named(ParameterMode::Out);
             context.parameter_names = symbol.parameters.iter().map(|(name, _)| name.clone()).collect();
         }
+        self.record_fixed_reference_parameters();
         self.merge_next_scope_into_current();
         outer
     }
@@ -8212,6 +8479,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
 
     /// Closes the innermost scope.
     pub fn exit_scope(&mut self) {
+        if let Some(scope) = self.innermost_scope_id() {
+            self.finish_fixed_addresses(scope);
+        }
         if let (Some(names), Some(id)) = (self.scopes.last(), self.scope_ids.last().copied()) {
             if !names.is_empty() {
                 let canonical = self.canonical_scope(id);
@@ -8308,18 +8578,29 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// Enters / leaves a construct that OWNS a local -- a `foreach` body or a `using` -- so an
     /// assignment to it is CS1656. `kind` is the noun csc puts in the message.
     pub(crate) fn enter_readonly_local(&mut self, name: &str, kind: &'static str) {
-        self.readonly_locals.push((name.into(), kind));
+        self.readonly_locals.push((name.into(), kind, None));
+    }
+    pub(crate) fn enter_fixed_variable(&mut self, name: &str) {
+        let scope = self.innermost_scope_id();
+        self.readonly_locals.push((name.into(), "fixed variable", scope));
     }
     pub(crate) fn exit_readonly_local(&mut self) {
         self.readonly_locals.pop();
     }
     /// What owns `name`, if anything in scope does.
     pub(crate) fn readonly_local_kind(&self, name: &str) -> Option<&'static str> {
-        self.readonly_locals
+        let (_, kind, scope) = self
+            .readonly_locals
             .iter()
             .rev()
-            .find(|(held, _)| **held == *name)
-            .map(|(_, kind)| *kind)
+            .find(|(held, _, _)| **held == *name)?;
+        if let Some(scope) = scope {
+            let (depth, _) = self.lookup_local_depth(name)?;
+            if self.scope_ids.get(depth) != Some(scope) {
+                return None;
+            }
+        }
+        Some(*kind)
     }
     /// Enters a `finally` block, remembering how many loops and switches were open OUTSIDE it.
     /// A `break` that binds to one of those leaves the finally; one that binds to a loop opened
@@ -8659,6 +8940,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             if frame.captures.iter().any(|seen| &*seen.name == name) {
                 continue;
             }
+            self.fixed_addresses
+                .entry(scope)
+                .or_default()
+                .entry(name.into())
+                .or_default()
+                .captured = true;
             frame.captures.push(Capture {
                 name: Box::from(name),
                 ty: ty.clone(),
@@ -9472,11 +9759,23 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             }
             (true, false) => {
                 let right = self.bind_expression(right_expr);
-                (self.default_literal(&right.ty, left_expr.span), right)
+                // A method group supplies no target type for a default literal
+                // (ECMA-334 7th ed 12.2.1, 10.8 and 12.8.20). Keep the literal untyped so
+                // operator resolution can diagnose the inapplicable operands.
+                let left = if matches!(right.kind, BoundExprKind::MethodGroup { .. }) {
+                    self.bind_argument_expression(left_expr)
+                } else {
+                    self.default_literal(&right.ty, left_expr.span)
+                };
+                (left, right)
             }
             (false, true) => {
                 let left = self.bind_expression(left_expr);
-                let right = self.default_literal(&left.ty, right_expr.span);
+                let right = if matches!(left.kind, BoundExprKind::MethodGroup { .. }) {
+                    self.bind_argument_expression(right_expr)
+                } else {
+                    self.default_literal(&left.ty, right_expr.span)
+                };
                 (left, right)
             }
             (false, false) => (self.bind_expression(left_expr), self.bind_expression(right_expr)),
@@ -9484,8 +9783,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         self.bind_binary_operands(operator, left, right, span)
     }
 
-    /// `left op right` over two operands already bound: everything [`Binder::bind_binary`] decides
-    /// once the syntax has given it its operands, for a caller that bound them itself.
+    /// Binds `left op right` after [`Binder::bind_binary`] supplies the operands.
+    /// In C# 1-7.3, user-defined operators precede predefined operators (ECMA-334 2nd ed 14.2.4;
+    /// 4th ed 14.2.4; C# 3.0 spec, 7.2.4; C# 4.0 spec, 7.3.4; ECMA-334 5th ed 12.4.5;
+    /// 6th ed 11.4.5; 7th ed 12.4.5). `bind_contextual_delegate_equality` applies the
+    /// version's delegate applicability rules before `bind_delegate_equality` lowers
+    /// the selected operator to a call.
     fn bind_binary_operands(
         &mut self,
         operator: BinaryOperator,
@@ -9518,12 +9821,20 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if let Some(bound) = self.bind_lifted_binary(operator, left.clone(), right.clone(), span) {
             return bound;
         }
-        if !left.ty.is_error() && !right.ty.is_error() {
-            if self.user_operator_first(operator, &left.ty, &right.ty) {
-                if let Some(call) = self.bind_user_binary_operator(operator, &left, &right, span) {
-                    return call;
-                }
+        let has_binding_error = |operand: &BoundExpr| {
+            operand.ty.is_error() && !matches!(operand.kind, BoundExprKind::MethodGroup { .. })
+        };
+        if !has_binding_error(&left) && !has_binding_error(&right)
+            && self.user_operator_first(operator, &left.ty, &right.ty)
+        {
+            if let Some(call) = self.bind_user_binary_operator(operator, &left, &right, span) {
+                return call;
             }
+        }
+        if let Some(bound) = self.bind_contextual_delegate_equality(operator, &left, &right, span) {
+            return bound;
+        }
+        if !left.ty.is_error() && !right.ty.is_error() {
             let delegate = |ty: &TypeSymbol| {
                 matches!(
                     self.type_info_of(ty).map(|info| info.kind),
@@ -9581,6 +9892,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             ));
             TypeSymbol::Error
         };
+        // In C# 1-7.3, integral constant arithmetic that overflows is a compile-time
+        // error unless explicitly unchecked (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18;
+        // C# 4.0 spec, 7.19; ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23).
+        // Evaluate operands with the same model and language version used to compute their
+        // constant values, before promotion, then check the mathematical result at the result type.
         if matches!(
             operator,
             BinaryOperator::Add
@@ -9588,15 +9904,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 | BinaryOperator::Multiply
                 | BinaryOperator::Divide
         ) {
-            let fold = |operand: &BoundExpr| {
-                constant_literal_value(operand).and_then(|literal| literal_int_value(&literal))
-            };
-            if let (Some(left_value), Some(right_value)) = (fold(&left), fold(&right)) {
-                let (left_value, right_value) = (i128::from(left_value), i128::from(right_value));
+            if let (Some(left_value), Some(right_value)) =
+                (self.constant_integral_value(&left), self.constant_integral_value(&right))
+            {
                 let value = match operator {
                     BinaryOperator::Add => Some(left_value + right_value),
                     BinaryOperator::Subtract => Some(left_value - right_value),
-                    BinaryOperator::Multiply => Some(left_value * right_value),
+                    BinaryOperator::Multiply => Some(left_value.saturating_mul(right_value)),
                     BinaryOperator::Divide => left_value.checked_div(right_value),
                     _ => unreachable!(),
                 };
@@ -9629,19 +9943,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
-    /// Applies a binary operator's constant expression conversion (13.1.7): when one operand is
-    /// `uint` and the other a fitting `int` constant, the constant is `uint` too, so the operation
-    /// stays unsigned rather than promoting `uint op <signed>` to `long` (14.2.6.2). `uint` is the
-    /// only case that diverges -- every other unsigned type already promotes to itself or to `int`.
-    /// Any other operand pair is returned unchanged, so numeric promotion proceeds as before.
-    /// Reports CS0220 when a constant integer `+`/`-`/`*`/`/` (or unary `-`) overflows its result
-    /// type in a checked context. Constant expressions are checked by DEFAULT (14.16), so this
-    /// fires unless an explicit `unchecked` context suppresses it. `ty` is the operation's own
-    /// result type (the binder's numeric promotion), and `value` its true mathematical result in
-    /// i128 -- so a fitting constant is never flagged and this cannot misfire on a valid program
-    /// (a valid program has no overflowing constant). sbyte/short never reach here (they promote
-    /// to int for arithmetic); ulong is not folded (its range exceeds i64), a deliberate
-    /// under-report; a checked CAST overflow is CS0221, a separate rule left untouched.
+    /// Reports CS0220 when a constant integral arithmetic result is outside `ty`'s range.
+    /// Overflow is a compile-time error unless explicitly unchecked in C# 1-7.3
+    /// (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+    /// ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23).
+    /// A product exceeding i128 is saturated before this check; even that bound is
+    /// outside every supported integral result type.
     fn report_constant_overflow(&mut self, value: i128, ty: &TypeSymbol, span: Span) {
         if self.unchecked_context {
             return;
@@ -9653,6 +9960,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             SpecialType::Int32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
             SpecialType::UInt32 => (0, i128::from(u32::MAX)),
             SpecialType::Int64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+            SpecialType::UInt64 => (0, i128::from(u64::MAX)),
             _ => return,
         };
         if value < min || value > max {
@@ -9663,6 +9971,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
+    /// Retypes a fitting `int` constant as `uint` beside a `uint` operand.
+    /// The implicit constant expression conversions permit this conversion (ECMA-334
+    /// 2nd ed 13.1.6; 4th ed 13.1.7; C# 3.0 spec, 6.1.8; C# 4.0 spec, 6.1.9;
+    /// ECMA-334 5th ed 11.2.10; 6th ed 10.2.11; 7th ed 10.2.11).
+    /// Other operand pairs remain unchanged for binary numeric promotion (ECMA-334
+    /// 2nd ed 14.2.6.2; 4th ed 14.2.6.2; C# 3.0 spec, 7.2.6.2; C# 4.0 spec, 7.3.6.2;
+    /// ECMA-334 5th ed 12.4.7.3; 6th ed 11.4.7.3; 7th ed 12.4.7.3).
     fn adjust_binary_constant(
         &self,
         operator: BinaryOperator,
@@ -9759,6 +10074,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let mut spilled = Vec::new();
         let spilled_target = spill_target_operands(target.clone(), &mut spilled);
         let call = self.bind_user_binary_operator(binary_op, &spilled_target, value, span)?;
+        if call.ty.is_error() {
+            return Some(call);
+        }
         if !self.assignable(&call, &spilled_target.ty) {
             self.report_no_implicit_conversion(&call.ty, &spilled_target.ty, span);
             return Some(error_expr());
@@ -9787,38 +10105,208 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     ) -> Option<BoundExpr> {
         let name = operator.overload_method_name()?;
         let argument_types = [left.ty.clone(), right.ty.clone()];
-        for owner in [&left.ty, &right.ty] {
-            let candidates = self.methods_in_chain(owner, name);
-            if let OverloadResult::Resolved(method) =
-                resolve_overload(&self.model, &candidates, &argument_types, &[], &[], self.language_version)
-            {
-                let declaring_type = self.declaring_type_in_chain(owner, name, &method.parameters);
-                let declaring_instantiation =
-                    self.declaring_instantiation_of(&declaring_type, name, &method.parameters);
-                self.check_assignable(left, &method.parameters[0], span);
-                self.check_assignable(right, &method.parameters[1], span);
-                let left_arg = self.convert(left.clone(), &method.parameters[0]);
-                let right_arg = self.convert(right.clone(), &method.parameters[1]);
-                return Some(BoundExpr {
-                    ty: method.return_type.clone(),
-                    kind: BoundExprKind::Call {
-                        callee: Box::new(error_expr()),
-                        arguments: alloc::vec![left_arg, right_arg],
-                        method: Some(MethodReference {
-                            declaring_type,
-                            name: name.into(),
-                            parameters: method.parameters,
-                            return_type: method.return_type,
-                            is_static: true,
-                            is_vararg: false,
-                            instantiation: None,
-                            declaring_instantiation,
-                        }),
-                    },
-                });
+        let method_group_arguments = [left, right].iter()
+            .any(|operand| matches!(operand.kind, BoundExprKind::MethodGroup { .. }))
+            .then(|| [left.clone(), right.clone()]);
+        // ECMA-334 2nd ed 13.1 has no implicit method-group conversion; 4th ed 13.6
+        // introduces it. C# 3-7.3 retain that conversion (C# 3.0 spec, 6.6; C# 4.0 spec,
+        // 6.6; ECMA-334 5th ed 11.8; 6th ed 10.8; 7th ed 10.8). Explicit delegate
+        // construction already supplies a typed value.
+        if method_group_arguments.is_some() && self.language_version == LanguageVersion::CSharp1 {
+            return None;
+        }
+        // Each operand supplies the first base-chain tier with applicable operators.
+        // Resolve their union once, counting a shared declaration only once (ECMA-334
+        // 2nd ed 14.2.4-14.2.5, 4th ed 14.2.4-14.2.5, C# 3.0 spec, 7.2.4-7.2.5,
+        // C# 4.0 spec, 7.3.4-7.3.5, ECMA-334 5th ed 12.4.5-12.4.6,
+        // 6th ed 11.4.5-11.4.6, 7th ed 12.4.5-12.4.6).
+        let owners = if left.ty == right.ty { &argument_types[..1] } else { &argument_types[..] };
+        let chains: Vec<_> = owners.iter()
+            .map(|owner| self.methods_in_chain_walk(owner, name, Some(2)))
+            .collect();
+        let mut candidates: Vec<(TypeSymbol, Judged<'_>)> = Vec::new();
+        for (owner, chain) in owners.iter().zip(&chains) {
+            for tier in chain {
+                let mut applicable = tier.iter().filter_map(|method| {
+                    if let Some(arguments) = &method_group_arguments {
+                        self.judge_method_group_call(method, arguments, &[None, None], &[])
+                    } else if is_applicable_at(
+                        self, method, &argument_types, &[], self.language_version,
+                    ) {
+                        Some(Judged::positional(
+                            self, method, &argument_types, &[], self.language_version,
+                        ))
+                    } else {
+                        None
+                    }
+                }).peekable();
+                if applicable.peek().is_none() {
+                    continue;
+                }
+                for candidate in applicable {
+                    let declaring = self.operator_declaring_type(owner, candidate.method);
+                    if !candidates.iter().any(|(ty, other)| {
+                        *ty == declaring && other.method.parameters == candidate.method.parameters
+                    }) {
+                        candidates.push((declaring, candidate));
+                    }
+                }
+                break;
             }
         }
-        None
+        if candidates.is_empty() {
+            return None;
+        }
+        let best = candidates.iter().find(|(_, candidate)| {
+            candidates.iter().all(|(_, other)| {
+                core::ptr::eq(candidate, other) || match &method_group_arguments {
+                    Some(arguments) => self.better_method_group_call(candidate, other, arguments),
+                    None => candidate.is_better_than(
+                        &self.model, other, &argument_types, self.language_version,
+                    ),
+                }
+            })
+        });
+        let Some((declaring_type, best)) = best else {
+            self.report(Diagnostic::new(
+                DiagnosticKind::AmbiguousCall { method: name.into() }, span,
+            ));
+            return Some(error_expr());
+        };
+        let declaring_type = declaring_type.clone();
+        let method = best.method.clone();
+        let declaring_instantiation =
+            self.declaring_instantiation_of(&declaring_type, name, &method.parameters);
+        // Binary operator overload resolution selects the operator, and each operand
+        // converts to its parameter type (ECMA-334 2nd ed 14.2.4, 14.4.1;
+        // 4th ed 14.2.4, 14.4.1; C# 3.0 spec, 7.2.4, 7.4.1;
+        // C# 4.0 spec, 7.3.4, 7.5.1.2; ECMA-334 5th ed 12.4.5, 12.6.2.3;
+        // 6th ed 11.4.5, 11.6.2.3; 7th ed 12.4.5, 12.6.2.3).
+        // A decimal operator therefore receives an int operand through the implicit
+        // decimal conversion. Passing int32 directly to a decimal parameter violates
+        // the call's stack requirements (ECMA-335 1st ed III.3.19; 4th ed III.3.19).
+        // An operand already of the parameter type needs no conversion instruction.
+        self.check_assignable(left, &method.parameters[0], span);
+        self.check_assignable(right, &method.parameters[1], span);
+        let left_arg = self.convert(left.clone(), &method.parameters[0]);
+        let right_arg = self.convert(right.clone(), &method.parameters[1]);
+        Some(BoundExpr {
+            ty: method.return_type.clone(),
+            kind: BoundExprKind::Call {
+                callee: Box::new(error_expr()),
+                arguments: alloc::vec![left_arg, right_arg],
+                method: Some(MethodReference {
+                    declaring_type,
+                    name: name.into(),
+                    parameters: method.parameters,
+                    return_type: method.return_type,
+                    is_static: true,
+                    is_vararg: false,
+                    instantiation: None,
+                    declaring_instantiation,
+                }),
+            },
+        })
+    }
+
+    /// Applies the version's delegate equality restrictions. Among C# 1-7.3, only C# 2
+    /// gives each delegate type D the operators ==(D, D) and !=(D, D), considered when
+    /// an operand has type D, so a method group operand converts to D. C# 2 also makes
+    /// the System.Delegate operators inapplicable to two distinct delegate types
+    /// (ECMA-334 4th ed 14.9.8).
+    /// C# 1, 3, and 4 supply System.Delegate parameters without that exclusion (ECMA-334
+    /// 2nd ed 14.9.8; C# 3.0 spec, 7.9.8; C# 4.0 spec, 7.10.8).
+    /// In C# 5-7.3, two delegate operand types must have an identity conversion (ECMA-334
+    /// 5th ed 12.11.9, 6th ed 11.11.9, and 7th ed 12.12.9).
+    /// From C# 8, a method group converts to the other operand's delegate type.
+    /// Distinct delegate types related by an implicit conversion compare invocation
+    /// lists. If only an explicit variance conversion exists, they compare references.
+    fn bind_contextual_delegate_equality(
+        &mut self,
+        operator: BinaryOperator,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        if !matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+            return None;
+        }
+        let delegate = |ty: &TypeSymbol| {
+            self.is_delegate_type(ty)
+                && *ty != type_symbol_in("System", "Delegate")
+                && *ty != type_symbol_in("System", "MulticastDelegate")
+        };
+        let references = crate::conversion::ReferenceConversions::in_scope(self);
+        let distinct = delegate(&left.ty)
+            && delegate(&right.ty)
+            && left.ty != right.ty
+            && (self.language_version == LanguageVersion::CSharp2
+                || (LanguageVersion::CSharp5..=LanguageVersion::CSharp7_3)
+                    .contains(&self.language_version)
+                || (self.language_version >= LanguageVersion::CSharp8
+                    && !references.implicit(&left.ty, &right.ty)
+                    && !references.implicit(&right.ty, &left.ty)));
+        if distinct && self.language_version >= LanguageVersion::CSharp8
+            && references.explicit(&left.ty, &right.ty)
+        {
+            // With only an explicit variance conversion, equality compares the two references.
+            self.report(Diagnostic::new(DiagnosticKind::DelegateReferenceComparison, span));
+            return Some(BoundExpr {
+                kind: BoundExprKind::Binary {
+                    operator,
+                    left: Box::new(left.clone()),
+                    right: Box::new(right.clone()),
+                    checked: false,
+                },
+                ty: TypeSymbol::Special(SpecialType::Boolean),
+            });
+        }
+        let left_group = matches!(left.kind, BoundExprKind::MethodGroup { .. });
+        let right_group = matches!(right.kind, BoundExprKind::MethodGroup { .. });
+        if (left.ty.is_error() && !left_group) || (right.ty.is_error() && !right_group) {
+            return None;
+        }
+        let contextual = (left_group && delegate(&right.ty))
+            || (right_group && delegate(&left.ty));
+        if !distinct && !left_group && !right_group {
+            return None;
+        }
+        if contextual
+            && (self.language_version == LanguageVersion::CSharp2
+                || self.language_version >= LanguageVersion::CSharp8)
+        {
+            let (group, target) = if left_group { (left, right) } else { (right, left) };
+            if self.assignable(group, &target.ty) {
+                // In C# 2, conversion of an applicable method group requires one best
+                // method consistent with the delegate type, with a valid receiver context
+                // and accessibility (ECMA-334 4th ed 13.6, 14.3, 14.5.5.1, 14.5.10.3
+                // and 22.1). From C# 8 the same checks apply.
+                self.check_assignable(group, &target.ty, span);
+                let converted = self.convert(group.clone(), &target.ty);
+                let (left, right) = if left_group {
+                    (converted, right.clone())
+                } else {
+                    (left.clone(), converted)
+                };
+                return Some(self.bind_delegate_equality(operator, left, right));
+            }
+        }
+        let operand_name = |operand: &BoundExpr| {
+            if matches!(operand.kind, BoundExprKind::MethodGroup { .. }) {
+                "method group".into()
+            } else {
+                operand.ty.to_string().into()
+            }
+        };
+        self.report(Diagnostic::new(
+            DiagnosticKind::OperatorNotApplicable {
+                operator: operator_symbol(operator).into(),
+                left: operand_name(left),
+                right: operand_name(right),
+            },
+            span,
+        ));
+        Some(error_expr())
     }
 
     /// Lowers `==` / `!=` on two delegate operands to a call of `System.Delegate`'s
@@ -9982,24 +10470,26 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// The integral type a constant of type `ty` is held at: `ty` itself for an integral type or
     /// `char`, and an enum's underlying type for an enum. `None` for every other type.
     pub(crate) fn integral_constant_type(&self, ty: &TypeSymbol) -> Option<SpecialType> {
-        match ty {
-            TypeSymbol::Special(_) => special_integral_type(ty),
-            _ => match self.enum_underlying_type(ty)? {
-                underlying @ TypeSymbol::Special(_) => special_integral_type(&underlying),
-                _ => None,
-            },
-        }
+        model_integral_type(ty, &self.model)
     }
 
-    /// The compile-time value of `expr` (14.15), as [`constant_literal_value`] computes it, with
-    /// every enum's operations computed at its underlying type.
-    pub(crate) fn constant_value(&self, expr: &BoundExpr) -> Option<Literal> {
-        constant_value_in(expr, &|ty| self.integral_constant_type(ty))
+    /// The compile-time value of `expr`, with every enum's operations computed at its
+    /// underlying type and the model supplying the language version's constant rules
+    /// (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+    /// ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23, covering C# 1-7.3).
+    pub fn constant_value(&self, expr: &BoundExpr) -> Option<Literal> {
+        constant_value(expr, &self.model)
     }
 
     /// An integral constant's low 64 bits, with enum operations evaluated at their underlying type.
     fn constant_int_value(&self, expr: &BoundExpr) -> Option<i64> {
         self.constant_value(expr).as_ref().and_then(literal_int_value)
+    }
+
+    /// An integral constant's mathematical value, decoded at its own type or enum underlying type.
+    fn constant_integral_value(&self, expr: &BoundExpr) -> Option<i128> {
+        let ty = self.integral_constant_type(&expr.ty)?;
+        crate::integral_constant::value(&self.constant_value(expr)?, ty)
     }
 
     /// Whether `ty` is an enum type declared in the model.
@@ -10160,6 +10650,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 return Self::spilling(assignment, spilled);
             }
         }
+        // The literal immediately after unary minus can form the signed minimum:
+        // -9223372036854775808 is long.MinValue and -2147483648 is int.MinValue
+        // (ECMA-334 2nd ed 9.4.4.2; 4th ed 9.4.4.2; C# 3.0 spec, 2.4.4.2;
+        // C# 4.0 spec, 2.4.4.2; ECMA-334 5th ed 7.4.5.3; 6th ed 6.4.5.3; 7th ed 6.4.5.3).
         if operator == UnaryOperator::Minus && matches!(&operand_expr.kind, ExprKind::Literal(_)) {
             if let BoundExprKind::Literal(literal) = &operand.kind {
                 if let Some((folded, ty)) =
@@ -10172,6 +10666,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 }
             }
         }
+        // Lifted unary operators follow ECMA-334 4th ed 14.2.7; C# 3.0 spec, 7.2.7;
+        // C# 4.0 spec, 7.3.7; ECMA-334 5th ed 12.4.8; 6th ed 11.4.8; 7th ed 12.4.8.
         if let Some(bound) = self.bind_lifted_unary(operator, operand.clone(), span) {
             return bound;
         }
@@ -10187,12 +10683,18 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             UnaryOperator::PreIncrement | UnaryOperator::PreDecrement
         ) && matches!(operand.ty, TypeSymbol::Pointer(_))
         {
+            // Pointer ++/-- steps by sizeof(T) (ECMA-334 2nd ed 25.5.5; 4th ed 27.5.5;
+            // C# 3.0 spec, 18.5.5; C# 4.0 spec, 18.5.5; ECMA-334 5th ed 23.6.6;
+            // 6th ed 22.6.6; 7th ed 23.6.6).
             operand.ty.clone()
         } else if matches!(
             operator,
             UnaryOperator::PreIncrement | UnaryOperator::PreDecrement
         ) && self.is_enum_type(&operand.ty)
         {
+            // Enum ++/-- changes the value by one (ECMA-334 2nd ed 14.6.5; 4th ed 14.6.5;
+            // C# 3.0 spec, 7.6.5; C# 4.0 spec, 7.7.5; ECMA-334 5th ed 12.8.6;
+            // 6th ed 11.8.6; 7th ed 12.9.6).
             operand.ty.clone()
         } else if matches!(
             operator,
@@ -10217,11 +10719,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if self.lowers_to_checked_negation(operator, &operand, &ty) {
             return self.checked_negation(operand, ty);
         }
+        // Negation uses the same constant evaluator as binary arithmetic. Integral constant
+        // overflow is an error unless explicitly unchecked (ECMA-334 2nd ed 14.15;
+        // 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19; ECMA-334 5th ed 12.20;
+        // 6th ed 11.20; 7th ed 12.23).
         if operator == UnaryOperator::Minus {
-            if let Some(value) =
-                constant_literal_value(&operand).and_then(|literal| literal_int_value(&literal))
-            {
-                self.report_constant_overflow(-i128::from(value), &ty, span);
+            if let Some(value) = self.constant_integral_value(&operand) {
+                self.report_constant_overflow(-value, &ty, span);
             }
         }
         let operand = self.promoted_negation_operand(operator, operand, &ty);
@@ -10271,11 +10775,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     ) -> Option<BoundExpr> {
         let name = operator.overload_method_name()?;
         let argument_types = [operand.ty.clone()];
-        let candidates = self.methods_in_chain(&operand.ty, name);
+        let candidates = self.unary_operators_in_chain(&operand.ty, name);
         if let OverloadResult::Resolved(method) =
-            resolve_overload(&self.model, &candidates, &argument_types, &[], &[], self.language_version)
+            resolve_overload(self, &candidates, &argument_types, &[], &[], self.language_version)
         {
-            let declaring_type = self.declaring_type_in_chain(&operand.ty, name, &method.parameters);
+            let declaring_type = self.operator_declaring_type(&operand.ty, &method);
             let declaring_instantiation =
                 self.declaring_instantiation_of(&declaring_type, name, &method.parameters);
             return Some(BoundExpr {
@@ -10303,13 +10807,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// expression needs (14.11.2). `None` when the type declares no `op_True`, so the caller
     /// falls back to the ordinary conversion-to-`bool` requirement.
     pub(crate) fn bind_operator_true(&mut self, operand: &BoundExpr) -> Option<BoundExpr> {
-        let candidates = self.methods_in_chain(&operand.ty, "op_True");
+        let candidates = self.unary_operators_in_chain(&operand.ty, "op_True");
         let argument_types = [operand.ty.clone()];
         if let OverloadResult::Resolved(method) =
-            resolve_overload(&self.model, &candidates, &argument_types, &[], &[], self.language_version)
+            resolve_overload(self, &candidates, &argument_types, &[], &[], self.language_version)
         {
-            let declaring_type =
-                self.declaring_type_in_chain(&operand.ty, "op_True", &method.parameters);
+            let declaring_type = self.operator_declaring_type(&operand.ty, &method);
             let declaring_instantiation =
                 self.declaring_instantiation_of(&declaring_type, "op_True", &method.parameters);
             return Some(BoundExpr {
@@ -10489,6 +10992,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 callee: Box::new(BoundExpr {
                     ty: TypeSymbol::Error,
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(receiver.clone()),
                         name: getter.name.clone(),
                     },
@@ -10576,10 +11080,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// Whether `ty` declares a user-defined `op_Increment`/`op_Decrement` (named by
     /// `step`) -- a static method taking and returning `ty`.
     fn has_step_operator(&self, ty: &TypeSymbol, step: &str) -> bool {
-        self.methods_in_chain(ty, step).iter().any(|method| {
-            method.parameters.len() == 1
-                && &method.parameters[0] == ty
-                && &method.return_type == ty
+        self.unary_operators_in_chain(ty, step).iter().any(|method| {
+            &method.parameters[0] == ty && &method.return_type == ty
         })
     }
 
@@ -10587,12 +11089,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// wins over the lifted `S -> S` signature (ECMA-334 fourth edition 14.4.2.2).
     fn explicit_nullable_step(&self, ty: &TypeSymbol, step: &str) -> Option<MethodReference> {
         let underlying = crate::conversion::nullable_underlying(ty)?;
-        let method = self.methods_in_chain(underlying, step).into_iter().find(|method| {
-            method.is_static
-                && method.parameters.as_slice() == core::slice::from_ref(ty)
-                && &method.return_type == ty
+        let method = self.unary_operators_in_chain(underlying, step).into_iter().find(|method| {
+            &method.parameters[0] == ty && &method.return_type == ty
         })?;
-        let declaring_type = self.declaring_type_in_chain(underlying, step, &method.parameters);
+        let declaring_type = self.operator_declaring_type(underlying, &method);
         let declaring_instantiation =
             self.declaring_instantiation_of(&declaring_type, step, &method.parameters);
         Some(MethodReference {
@@ -10628,10 +11128,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         ty: &TypeSymbol,
         step: &str,
     ) -> Option<(MethodReference, Option<MethodReference>)> {
-        for method in self.methods_in_chain(ty, step) {
-            if method.parameters.len() != 1
-                || (&method.parameters[0] == ty && &method.return_type == ty)
-            {
+        for method in self.unary_operators_in_chain(ty, step) {
+            if &method.parameters[0] == ty && &method.return_type == ty {
                 continue;
             }
             if !self.converts(ty, &method.parameters[0]) {
@@ -10646,7 +11144,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             } else {
                 continue;
             };
-            let declaring_type = self.declaring_type_in_chain(ty, step, &method.parameters);
+            let declaring_type = self.operator_declaring_type(ty, &method);
             let declaring_instantiation =
                 self.declaring_instantiation_of(&declaring_type, step, &method.parameters);
             let operator = MethodReference {
@@ -11973,6 +12471,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 }
             }
         };
+        if inner.ty.is_error() {
+            return Some(inner);
+        }
         if (comparison || relational) && inner.ty != boolean {
             return None;
         }
@@ -12183,15 +12684,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         })
     }
 
-    /// Binds a LIFTED unary operator (14.2.7): `-a`, `+a`, `~a` and `!a` over a `T?`, whose result
-    /// is `S?` for the underlying operator's `S`.
-    ///
-    /// One operand, so one presence term and no comparison shapes: `a.HasValue ? new S?(op a.V) :
-    /// null`. `++`/`--` are lifted too but are not here -- they READ, operate and WRITE BACK, so
-    /// they belong to the compound-assignment lowering rather than to this value path.
-    /// Whether a unary `operator` over `operand`, whose result is `ty`, is a checked integer `-x`
-    /// that [`Self::checked_negation`] lowers. A constant operand is not: its overflow is a
-    /// compile-time error rather than a run-time throw.
+    /// Whether checked integer negation requires run-time overflow checking. A constant operand
+    /// instead receives compile-time validation (ECMA-334 2nd ed 14.15; 4th ed 14.16;
+    /// C# 3.0 spec, 7.18; C# 4.0 spec, 7.19; ECMA-334 5th ed 12.20; 6th ed 11.20;
+    /// 7th ed 12.23), using the same model and language version as constant value computation.
     fn lowers_to_checked_negation(
         &self,
         operator: UnaryOperator,
@@ -12201,11 +12697,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         operator == UnaryOperator::Minus
             && self.checked_context
             && matches!(ty, TypeSymbol::Special(SpecialType::Int32 | SpecialType::Int64))
-            && constant_literal_value(operand).is_none()
+            && self.constant_value(operand).is_none()
     }
 
-    /// The operand of a unary minus, converted to its promoted type when the promotion widens it: a
-    /// `uint` negates as a `long` (14.6.2). Anything else, and any constant, is returned unchanged.
+    /// The operand of unary minus at its promoted width: a `uint` converts to `long`
+    /// before negation (ECMA-334 2nd ed 14.6.2; 4th ed 14.6.2; C# 3.0 spec, 7.6.2;
+    /// C# 4.0 spec, 7.7.2; ECMA-334 5th ed 12.8.3; 6th ed 11.8.3; 7th ed 12.9.3).
+    /// A constant uses a literal at that width; a variable needs a run-time conversion.
     fn promoted_negation_operand(
         &mut self,
         operator: UnaryOperator,
@@ -12215,9 +12713,17 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if operator == UnaryOperator::Minus
             && matches!(operand.ty, TypeSymbol::Special(SpecialType::UInt32))
             && matches!(ty, TypeSymbol::Special(SpecialType::Int64))
-            && constant_literal_value(&operand).is_none()
         {
-            self.convert(operand, ty)
+            match self
+                .constant_value(&operand)
+                .and_then(|value| cast_constant(&value, SpecialType::Int64))
+            {
+                Some(value) => BoundExpr {
+                    kind: BoundExprKind::Literal(value),
+                    ty: ty.clone(),
+                },
+                None => self.convert(operand, ty),
+            }
         } else {
             operand
         }
@@ -12249,6 +12755,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
+    /// Binds lifted unary `-`, `+`, `~`, and `!` over `T?`, producing `S?` for the
+    /// underlying operator's result type `S` (ECMA-334 4th ed 14.2.7; C# 3.0 spec,
+    /// 7.2.7; C# 4.0 spec, 7.3.7; ECMA-334 5th ed 12.4.8; 6th ed 11.4.8; 7th ed 12.4.8).
+    ///
+    /// One presence test selects `a.HasValue ? new S?(op a.Value) : null`. Increment
+    /// and decrement also lift, but they read, operate, and write back, so their
+    /// lowering belongs to the assignment path instead of this value path.
     fn bind_lifted_unary(
         &mut self,
         operator: UnaryOperator,
@@ -12446,7 +12959,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     info.methods
                         .iter()
                         .filter(|m| {
-                            (&*m.name == "op_Explicit" || &*m.name == "op_Implicit")
+                            m.is_operator && matches!(&*m.name, "op_Explicit" | "op_Implicit")
                                 && m.parameters.len() == 1
                                 && m.return_type == ty
                                 && self
@@ -12465,8 +12978,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     span,
                 );
                 if matches!(as_delegate.kind, BoundExprKind::DelegateCreation { .. }) {
-                    let declaring_type =
-                        self.declaring_type_in_chain(&ty, &op_name, &method.parameters);
+                    let declaring_type = self.operator_declaring_type(&ty, &method);
                     let declaring_instantiation = self.declaring_instantiation_of(
                         &declaring_type,
                         &op_name,
@@ -12518,6 +13030,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                             kind: BoundExprKind::Call {
                                 callee: Box::new(BoundExpr {
                                     kind: BoundExprKind::MethodGroup {
+                                        receiver_is_explicit: false,
                                         receiver: Box::new(operand),
                                         name: getter.name.clone(),
                                     },
@@ -12639,6 +13152,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             kind: BoundExprKind::Call {
                 callee: Box::new(BoundExpr {
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(operand),
                         name: method.name.clone(),
                     },
@@ -12896,8 +13410,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     }
 
     /// Lowers an event subscription `receiver.E += h` (or `-=`) from outside the declaring
-    /// type to a call of the event's `add_E`/`remove_E` accessor (17.7), the handler
-    /// converted to the event's delegate type.
+    /// type to a call of the event's `add_E`/`remove_E` accessor, with the handler
+    /// converted to the event's delegate type (ECMA-334 2nd ed 14.13.3; 4th ed 14.14.3;
+    /// C# 3.0 spec, 7.16.3; C# 4.0 spec, 7.17.3; ECMA-334 5th ed 12.18.4;
+    /// 6th ed 11.18.4; 7th ed 12.21.5).
     fn bind_event_subscription(
         &mut self,
         receiver: BoundExpr,
@@ -12912,6 +13428,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 .unwrap_or_else(error_expr),
             None => self.bind_expression(value_expr),
         };
+        self.check_assignable(&value, &event.ty, value_expr.span);
         let handler = self.convert(value, &event.ty);
         let prefix = if matches!(operator, AssignmentOperator::Add) {
             "add_"
@@ -12946,6 +13463,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let callee = BoundExpr {
             ty: TypeSymbol::Error,
             kind: BoundExprKind::MethodGroup {
+                receiver_is_explicit: false,
                 receiver: Box::new(receiver),
                 name: accessor.into(),
             },
@@ -13274,6 +13792,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             } else {
                 "Remove"
             };
+            self.check_assignable(&value, &delegate_ty, value_expr.span);
             let operand = self.convert(value, &delegate_ty);
             let method = MethodReference {
                 declaring_instantiation: None,
@@ -13288,6 +13807,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let callee = BoundExpr {
                 ty: TypeSymbol::Error,
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: false,
                     receiver: Box::new(BoundExpr {
                         ty: delegate_base.clone(),
                         kind: BoundExprKind::TypeReference(delegate_base.clone()),
@@ -13435,7 +13955,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         {
             self.diagnostics
                 .push(Diagnostic::new(DiagnosticKind::NotAssignable, target_span));
-        } else if !target.ty.is_error() && !value.ty.is_error() {
+        } else if !target.ty.is_error()
+            && (!value.ty.is_error() || matches!(value.kind, BoundExprKind::MethodGroup { .. }))
+        {
             self.check_assignment(operator, &target.ty, &value, span);
             if matches!(operator, AssignmentOperator::Assign) && !self.assignable(&value, &target.ty)
             {
@@ -13901,6 +14423,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             }
             MemberResolution::MethodGroup => BoundExpr {
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: true,
                     receiver: Box::new(receiver),
                     name: name.into(),
                 },
@@ -13990,6 +14513,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if !hidden_by_delegate && !self.methods_in_chain(&receiver_ty, name).is_empty() {
             return BoundExpr {
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: true,
                     receiver: Box::new(recv),
                     name: name.clone(),
                 },
@@ -14050,7 +14574,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             if self
                 .type_parameters_in_scope
                 .iter()
-                .any(|(parameter, _)| parameter == name)
+                .any(|(parameter, _)| parameter.name == *name)
             {
                 return BoundExpr {
                     kind: BoundExprKind::Literal(Literal::String(
@@ -14100,10 +14624,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// The second row is semantics rather than an optimization: `$"{s}"` for a null `s` is the
     /// empty string, not null.
     ///
-    /// Constant string holes are folded into the text around them, at every rung: `$"a{S}b"` for
-    /// a `const string S` is one `ldstr` at C# 6 exactly as at C# 11. That fold is not the C# 10
-    /// feature -- see [`Feature::ConstantInterpolatedStrings`], which is the separate claim that
-    /// the RESULT may stand where a constant is required, and is not built.
+    /// A constant string hole without alignment or a format is folded into the surrounding text.
+    /// Where a constant is required, [`Self::required_constant`] and
+    /// [`Self::required_attribute_value`] check [`Feature::ConstantInterpolatedStrings`].
     ///
     fn bind_interpolated_string(&mut self, parts: &[InterpolationPart], span: Span) -> BoundExpr {
         let string = self.resolve_special_type(SpecialType::String, span);
@@ -14142,7 +14665,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     let alignment = alignment
                         .as_deref()
                         .map(|expr| self.bind_interpolation_alignment(expr));
-                    let constant = match constant_literal_value(&value) {
+                    let constant = match self.constant_value(&value) {
                         Some(Literal::String(units))
                             if alignment.is_none()
                                 && format.is_none()
@@ -14314,14 +14837,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         )
     }
 
-    /// Binds an interpolation's alignment -- the `10` of `$"{n,10}"` -- to the `int` constant csc
-    /// requires. A non-constant or out-of-range one draws the ordinary constant diagnostics
-    /// (`CS0150`, `CS0266`), which is what csc reports for `$"{n,99999999999}"`, measured.
+    /// Binds an interpolation's alignment. The language requires a constant expression with
+    /// an implicit conversion to `int` (ECMA-334 6th ed 11.7.3 and 7th ed 12.8.3). Constant
+    /// evaluation follows the selected version (ECMA-334 6th ed 11.20 and 7th ed 12.23).
     fn bind_interpolation_alignment(&mut self, expr: &Expr) -> i32 {
         let bound = self.bind_expression(expr);
-        let constant = constant_literal_value(&bound)
-            .as_ref()
-            .and_then(literal_int_value);
+        let constant = self.constant_int_value(&bound);
         if let Some(value) = constant {
             if let Ok(value) = i32::try_from(value) {
                 return value;
@@ -14427,6 +14948,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             BoundExpr {
                 ty: TypeSymbol::Error,
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: false,
                     receiver: Box::new(callee),
                     name: "Invoke".into(),
                 },
@@ -14452,7 +14974,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             .map(|argument| self.bind_argument_value(&argument.value))
             .collect();
         let group = match &callee.kind {
-            BoundExprKind::MethodGroup { receiver, name } => {
+            BoundExprKind::MethodGroup { receiver, name, .. } => {
                 Some((receiver.ty.clone(), name.clone()))
             }
             _ => None,
@@ -14490,28 +15012,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             Some((receiver_ty, name)) if !real_error => {
                 let gather_constants: Vec<ArgumentConstant> =
                     arguments.iter().map(|value| self.argument_constant(value)).collect();
-                let set = if has_method_group {
-                    self.candidates_for_method_group_call(
-                        &receiver_ty, &name, &type_arguments, &argument_types, &arguments,
-                        &names, &inferred_out, span,
-                    )
-                } else {
-                    let candidates = self.most_derived_candidates(
-                        &receiver_ty,
-                        &name,
-                        &argument_types,
-                        &gather_constants,
-                        &names,
-                    );
-                    self.candidates_for_type_arguments(
-                        &candidates,
-                        &type_arguments,
-                        &argument_types,
-                        &names,
-                        &receiver_ty,
-                        span,
-                    )
-                };
+                let named = names.iter().any(Option::is_some);
+                let set = self.invocation_candidates(
+                    &receiver_ty, &name, &type_arguments, &argument_types, &names, span,
+                    |binder, method| {
+                        if has_method_group {
+                            binder.judge_method_group_call(method, &arguments, &names, &inferred_out).is_some()
+                        } else if named {
+                            reorder_for(method, &argument_types, &gather_constants, &names).is_some_and(
+                                |(types, constants)| is_applicable_at(binder, method, &types, &constants, binder.language_version),
+                            )
+                        } else {
+                            is_applicable_at(binder, method, &argument_types, &gather_constants, binder.language_version)
+                        }
+                    },
+                );
                 let chosen = if has_method_group {
                     self.resolve_with_method_groups(
                         &name,
@@ -14523,28 +15038,24 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                         span,
                     )
                 } else if !inferred_out.is_empty() {
-                    let arg_constants: Vec<ArgumentConstant> =
-                        arguments.iter().map(|value| self.argument_constant(value)).collect();
                     self.resolve_call_with_inferred_out(
                         &name,
                         &receiver_ty,
                         &set.candidates,
                         &argument_types,
-                        &arg_constants,
+                        &gather_constants,
                         &names,
                         &arguments,
                         &inferred_out,
                         span,
                     )
                 } else {
-                    let arg_constants: Vec<ArgumentConstant> =
-                        arguments.iter().map(|value| self.argument_constant(value)).collect();
                     self.resolve_call_or_uninferable(
                         &name,
                         &receiver_ty,
                         &set,
                         &argument_types,
-                        &arg_constants,
+                        &gather_constants,
                         &names,
                         &arguments,
                         span,
@@ -14574,13 +15085,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                         None => self.check_argument_modes(&method, &arguments, span),
                     }
                     let declaring_type = self.invocation_declaring_type(&receiver_ty, &method);
-                    let declaring_key = instantiation
-                        .as_deref()
-                        .map_or(&method.parameters[..], |open| &open.parameters[..]);
-                    let declaring_instantiation = self.declaring_instantiation_of(
+                    let declaring_instantiation = self.method_declaring_instantiation(
                         &declaring_type,
                         &method.name,
-                        declaring_key,
+                        &method.parameters,
+                        instantiation.as_deref(),
                     );
                     if let Some(written) = written_receiver {
                         self.check_protected_qualifier(
@@ -14846,7 +15355,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// without its namespace, but with every type it is nested in, and its type arguments written
     /// the same way -- `List<int>`, `Outer.Inner`, `StringBuilder`. A conversion's diagnostics
     /// (CS0029, CS1503) keep the namespace, which is [`type_display`].
-    fn short_type_display(&self, ty: &TypeSymbol) -> Box<str> {
+    pub(crate) fn short_type_display(&self, ty: &TypeSymbol) -> Box<str> {
         let ty = ty.clone().fold_builtin();
         let mut out = String::new();
         let _ = crate::types::write_type(&mut out, &ty, &|named| self.namespace_part_count(named));
@@ -15124,8 +15633,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     ///
     ///
     fn default_argument(&mut self, parameter_ty: &TypeSymbol, literal: &Literal) -> BoundExpr {
-        let type_parameter = matches!(parameter_ty, TypeSymbol::Named(parts)
-            if matches!(&parts[..], [name] if self.type_parameter_in_scope(name).is_some()));
+        let type_parameter = matches!(parameter_ty, TypeSymbol::Parameter(_));
         if matches!(literal, Literal::Null) && (type_parameter || self.is_value_type(parameter_ty)) {
             return BoundExpr {
                 kind: BoundExprKind::DefaultValue(parameter_ty.clone()),
@@ -15209,7 +15717,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let wanted = match mode {
                 ParameterMode::Ref => "ref",
                 ParameterMode::Out => "out",
-                ParameterMode::Value => continue,
+                ParameterMode::Value | ParameterMode::In => continue,
             };
             if *out == matches!(mode, ParameterMode::Out) {
                 continue;
@@ -15306,7 +15814,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 if index > 0 {
                     text.push_str(", ");
                 }
-                text.push_str(parameter);
+                text.push_str(&parameter.name);
             }
             text.push('>');
         }
@@ -15364,7 +15872,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let Some(constraints) = definition.constraints_on(index) else {
                 continue;
             };
-            let parameter: Box<str> = definition.type_parameters[index].clone();
+            let parameter: Box<str> = definition.type_parameters[index].name.clone();
             let constraints = constraints.substituted(&definition.type_parameters, type_arguments);
             self.check_one_type_argument(argument, &constraints, &parameter, &declaration, span);
         }
@@ -15556,7 +16064,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if !set.uninferable.is_empty()
             && matches!(
                 resolve_overload(
-                    &self.model,
+                    self,
                     &set.candidates,
                     argument_types,
                     arg_constants,
@@ -15642,7 +16150,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         for fill in &fills {
             if let OverloadResult::Resolved(method) =
                 resolve_overload(
-                    &self.model,
+                    self,
                     candidates,
                     &filled_types(fill),
                     arg_constants,
@@ -15661,8 +16169,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         match winners.len() {
             1 => {
                 let method = winners.remove(0);
-                let declaring_type =
-                    self.declaring_type_in_chain(declaring, name, &method.parameters);
+                let declaring_type = self.method_declaring_type(declaring, &method);
                 self.check_accessible(&declaring_type, method.accessibility, name, span);
                 Some(method)
             }
@@ -15709,9 +16216,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let Some((types, constants)) = reorder_for(method, argument_types, arg_constants, names) else {
                 return;
             };
-            Judged::named(&self.model, method, &types, &constants, names, self.language_version)
+            Judged::named(self, method, &types, &constants, names, self.language_version)
         } else {
-            Judged::positional(&self.model, method, argument_types, arg_constants, self.language_version)
+            Judged::positional(self, method, argument_types, arg_constants, self.language_version)
         };
         for (argument, target) in arguments.iter().zip(&judged.types) {
             if !matches!(target, TypeSymbol::ByRef(_))
@@ -15736,7 +16243,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     ) -> Option<MethodSymbol> {
         let resolution =
             resolve_overload(
-                &self.model,
+                self,
                 candidates,
                 argument_types,
                 arg_constants,
@@ -15776,7 +16283,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         match resolution {
             OverloadResult::Resolved(method) => {
                 self.check_call_conversions(&method, argument_types, arg_constants, names, arguments, span);
-                let declaring_type = self.declaring_type_in_chain(declaring, name, &method.parameters);
+                let declaring_type = self.method_declaring_type(declaring, &method);
                 self.check_accessible(&declaring_type, method.accessibility, name, span);
                 Some(method)
             }
@@ -15888,7 +16395,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     self.check_assignable(argument, target, span);
                 }
             }
-            let declaring_type = self.declaring_type_in_chain(declaring, name, &method.parameters);
+            let declaring_type = self.method_declaring_type(declaring, &method);
             self.check_accessible(&declaring_type, method.accessibility, name, span);
             return Some(method);
         }
@@ -16018,7 +16525,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             tiers.iter().position(|tier| {
                 index_view(tier).iter().any(|candidate| {
                     is_applicable_at(
-                        &self.model,
+                        self,
                         candidate,
                         &argument_types,
                         &arg_constants,
@@ -16123,6 +16630,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         let callee = BoundExpr {
             ty: TypeSymbol::Error,
             kind: BoundExprKind::MethodGroup {
+                receiver_is_explicit: false,
                 receiver: Box::new(receiver),
                 name: accessor.into(),
             },
@@ -16397,7 +16905,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     ) -> Option<(MethodReference, Vec<(TypeSymbol, Literal)>, bool)> {
         let argument_types: Vec<TypeSymbol> = arguments.iter().map(|a| a.ty.clone()).collect();
         let constants: Vec<ArgumentConstant> = arguments.iter().map(|value| self.argument_constant(value)).collect();
-        let candidates = self.most_derived_candidates(target_ty, "Add", &argument_types, &constants, &[]);
+        let tiers = self.methods_in_chain_tiered(target_ty, "Add");
+        let candidates = tiers.iter().find(|tier| tier.iter().any(|method| {
+            is_applicable_at(self, method, &argument_types, &constants, self.language_version)
+        })).cloned().unwrap_or_else(|| tiers.concat());
         if candidates.is_empty() {
             return None;
         }
@@ -16909,14 +17420,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         {
             return self.bind_delegate_creation_new(&target_ty, arguments, span);
         }
-        if let TypeSymbol::Named(parts) = &target_ty
-            && let [name] = &parts[..]
-            && let Some(constraints) = self.type_parameter_in_scope(name)
+        if let TypeSymbol::Parameter(parameter) = &target_ty
+            && let Some(constraints) = self.constraints_of_type_parameter(&target_ty)
         {
             if !constraints.requires_default_constructor() {
                 self.diagnostics.push(Diagnostic::new(
                     DiagnosticKind::CannotCreateVariableTypeInstance {
-                        parameter: name.clone(),
+                        parameter: parameter.name.clone(),
                     },
                     span,
                 ));
@@ -17102,12 +17612,14 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             .collect()
     }
 
-    /// Binds a `new D(...)` whose target is a delegate type (14.5.10.3): a method-group argument
-    /// converts as in [`Self::bind_delegate_creation`]; a VALUE of a delegate type whose `Invoke`
-    /// matches `D`'s copies its invocation list through C# 4, or wraps its `Invoke` from C# 5
-    /// (`dup; ldvirtftn Invoke; newobj`). The delegate-value form lives here, not in the pure
-    /// binder because it exists only in a delegate-creation-expression -- there is no implicit
-    /// conversion between distinct delegate types, so the conversion probes must not see it.
+    /// Binds `new D(...)` for a delegate type: a method-group argument converts as in
+    /// [`Self::bind_delegate_creation`]. A compatible delegate value copies its invocation list
+    /// through C# 4, or wraps its `Invoke` from C# 5 (ECMA-334 2nd ed 14.5.10.3;
+    /// 4th ed 14.5.10.3; C# 3.0 spec, 7.5.10.5; C# 4.0 spec, 7.6.10.5;
+    /// ECMA-334 5th ed 12.7.11.6; 6th ed 11.7.15.6; 7th ed 12.8.16.6).
+    /// The wrapper emits `dup; ldvirtftn Invoke; newobj`. Delegate construction also accepts
+    /// compatible delegate values without an implicit conversion to D, so this form is handled
+    /// here rather than by the implicit conversion probes.
     ///
     fn bind_delegate_creation_new(
         &mut self,
@@ -17153,10 +17665,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     if self.language_version.delegate_value_copies_invocation_list() {
                         // Clone preserves the invocation list and allocates a fresh instance of the
                         // source's runtime type. That type must be the requested destination type.
-                        // Imported generic delegates can be variant even in an ISO compilation.
-                        // C# 4, 15.1, also permits source variance, which TypeInfo does not record.
-                        // Source generic declarations are invariant in earlier editions; at C# 4
-                        // their origin alone cannot prove that Clone allocates the destination type.
+                        // Imported generic delegates can carry variance flags even in C# 1/2
+                        // compilations (ECMA-335 4th ed II.23.1.7). C# 4.0 spec, 15.1, permits
+                        // variance in source delegate declarations, so source origin at C# 4 alone
+                        // cannot prove that Clone allocates the destination type.
                         let may_vary = self.type_info_of(&operand_ty).is_some_and(|info| {
                             (info.is_external || self.language_version >= LanguageVersion::CSharp4)
                                 && matches!(operand_ty, TypeSymbol::Instantiation { .. })
@@ -17179,6 +17691,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                             kind: BoundExprKind::Call {
                                 callee: Box::new(BoundExpr {
                                     kind: BoundExprKind::MethodGroup {
+                                        receiver_is_explicit: false,
                                         receiver: Box::new(non_null_delegate(argument.clone())),
                                         name: "Clone".into(),
                                     },
@@ -17226,6 +17739,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                                 instantiation: None,
                             },
                             receiver: Some(Box::new(non_null_delegate(argument.clone()))),
+                            // A delegate's Invoke is virtual (ECMA-335 1st ed II.13.6;
+                            // 4th ed II.14.6).
                             virtual_slot: true,
                         },
                         ty: delegate_ty.clone(),
@@ -17247,8 +17762,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 count: 0,
             },
             [argument] => match &argument.kind {
+                // A failed target selection or validation supplies the diagnostic for this
+                // recovery node. Check the method group before skipping expressions with the
+                // error-type placeholder.
                 BoundExprKind::MethodGroup { .. } => {
-                    match self.method_group_target(argument, delegate_ty) {
+                    match self.method_group_conversion_target(argument, delegate_ty) {
                         Err(kind) => kind,
                         Ok(_) => return bound,
                     }
@@ -17280,10 +17798,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             ty: delegate_ty.clone(),
         };
         let [argument] = arguments else { return recover; };
-        let BoundExprKind::MethodGroup { receiver, name } = &argument.kind else {
+        let BoundExprKind::MethodGroup { receiver, name, .. } = &argument.kind else {
             return recover;
         };
-        let Ok(target) = self.method_group_target(argument, delegate_ty) else {
+        let Ok(target) = self.method_group_conversion_target(argument, delegate_ty) else {
             return recover;
         };
         let receiver_ty = receiver.ty.clone();
@@ -17374,7 +17892,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             return None;
         }
         let failure = match resolve_overload(
-            &self.model,
+            self,
             constructors,
             argument_types,
             arg_constants,
@@ -17391,7 +17909,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         };
         if accessible.len() != all.len()
             && let OverloadResult::Resolved(inaccessible) = resolve_overload(
-                &self.model,
+                self,
                 all,
                 argument_types,
                 arg_constants,
@@ -17660,11 +18178,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         }
     }
 
-    /// Reports `CS1540` when a `protected` INSTANCE member is reached from a derived class through
-    /// a qualifier whose type is not that class or one derived from it (10.5.3). Deriving from `B`
-    /// lets `D` touch `B`'s protected members *on a `D`* -- not on an arbitrary `B`, which may be
-    /// some unrelated subclass's instance. Runs only where [`Self::check_accessible`] found the
-    /// member reachable, so the two never both fire.
+    /// Reports `CS1540` for a protected instance member reached through an invalid qualifier.
+    /// ECMA-334 2nd ed 10.5.3 and 4th ed 10.5.3 require an instance of the accessing derived class
+    /// or one derived from it. Constructed types are included by ECMA-334 4th ed 25.1.6;
+    /// C# 3.0 spec, 3.5.3; C# 4.0 spec, 3.5.3; ECMA-334 5th ed 8.5.4;
+    /// 6th ed 7.5.4; 7th ed 7.5.4.
+    /// A member that is inaccessible from the current type is diagnosed separately.
     ///
     ///
     ///
@@ -17679,41 +18198,50 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         parameters: Option<&[TypeSymbol]>,
         span: Span,
     ) {
+        if let Some(kind) = self.protected_qualifier_error(
+            declaring, accessibility, is_static, receiver, qualifier_ty, member, parameters,
+        ) {
+            self.report(Diagnostic::new(kind, span));
+        }
+    }
+
+    fn protected_qualifier_error(
+        &self,
+        declaring: &TypeSymbol,
+        accessibility: Accessibility,
+        is_static: bool,
+        receiver: Receiver,
+        qualifier_ty: &TypeSymbol,
+        member: &str,
+        parameters: Option<&[TypeSymbol]>,
+    ) -> Option<DiagnosticKind> {
         if is_static || !matches!(receiver, Receiver::Instance) {
-            return;
+            return None;
         }
         match accessibility {
             Accessibility::Protected => {}
             Accessibility::ProtectedInternal if self.type_is_external(declaring) => {}
-            _ => return,
+            _ => return None,
         }
-        let Some(current) = self.current_type.clone() else {
-            return;
-        };
-        if self.within_private_scope(&current, declaring) {
-            return;
+        let current = self.current_type.as_ref()?;
+        if self.within_private_scope(current, declaring) {
+            return None;
         }
-        let Some(vantage) = self.protected_vantage(&current, declaring) else {
-            return;
-        };
-        // Any construction of the deriving class qualifies: csc accepts `other.F` for a
-        // `D<int> other` inside `D<T>`.
+        let vantage = self.protected_vantage(current, declaring)?;
+        // A constructed qualifier is compared by its generic type definition.
         if definition_of(qualifier_ty) == definition_of(&vantage)
             || self.derives_from(qualifier_ty, &vantage)
         {
-            return;
+            return None;
         }
-        self.report(Diagnostic::new(
-            DiagnosticKind::ProtectedQualifier {
-                member: match parameters {
-                    Some(parameters) => qualified_method(declaring, member, parameters),
-                    None => qualified_member(declaring, member),
-                },
-                qualifier: qualifier_ty.to_string().into(),
-                accessing: current.to_string().into(),
+        Some(DiagnosticKind::ProtectedQualifier {
+            member: match parameters {
+                Some(parameters) => qualified_method(declaring, member, parameters),
+                None => qualified_member(declaring, member),
             },
-            span,
-        ));
+            qualifier: qualifier_ty.to_string().into(),
+            accessing: current.to_string().into(),
+        })
     }
 
     /// How a named attribute argument's name resolves against the attribute class -- which decides
@@ -18120,6 +18648,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if matches!(resolution, MemberResolution::MethodGroup) {
             return Some(BoundExpr {
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: false,
                     receiver: Box::new(BoundExpr {
                         kind: BoundExprKind::TypeReference(ty.clone()),
                         ty,
@@ -18199,13 +18728,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     pub(crate) fn names_a_known_type(&self, ty: &TypeSymbol) -> bool {
         match ty {
             TypeSymbol::Error => false,
-            TypeSymbol::Special(_) => true,
+            TypeSymbol::Special(_) | TypeSymbol::Parameter(_) => true,
             TypeSymbol::Array { element, .. } => self.names_a_known_type(element),
             TypeSymbol::Pointer(inner) | TypeSymbol::ByRef(inner) => self.names_a_known_type(inner),
-            TypeSymbol::Named(parts) => {
-                self.type_info_of(ty).is_some()
-                    || matches!(&parts[..], [name] if self.type_parameter_in_scope(name).is_some())
-            }
+            TypeSymbol::Named(_) => self.type_info_of(ty).is_some(),
             TypeSymbol::Instantiation { .. } => self.type_info_of(ty).is_some(),
         }
     }
@@ -18326,12 +18852,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if !concrete {
             return;
         }
-        let original_class = class_ty;
-        let (parameters, mapping_type) = InterfaceTypeParameters::for_type(&self.model, class_ty);
-        let class_ty = &mapping_type;
+        let mapping_type = self.model.get_by_symbol(class_ty)
+            .and_then(|info| self_instantiation(class_ty, &info.type_parameters));
+        let class_ty = mapping_type.as_ref().unwrap_or(class_ty);
         for interface in self.transitive_interfaces(class_ty) {
-            let original_interface = parameters.original(&interface);
-            let (members, properties, events) = match self.model.get_by_symbol(&original_interface) {
+            let (members, properties, events) = match self.model.get_by_symbol(&interface) {
                 Some(info) => (
                     info.methods.clone(),
                     info.properties.clone(),
@@ -18339,7 +18864,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 ),
                 None => continue,
             };
-            let interface_name = original_interface.to_string();
+            let interface_name = interface.to_string();
             // The model already qualified this interface in its declaring scope.
             let wanted_interface = &interface;
             for property in &properties {
@@ -18362,7 +18887,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 // Interface mapping considers explicit implementations in each base class.
                 // Ordinary property lookup excludes them and has different hiding rules.
                 let (provider, chain_resolved) =
-                    self.interface_property_match(class_ty, wanted_interface, property, &parameters);
+                    self.interface_property_match(class_ty, wanted_interface, property);
                 if let Some(provider) = provider {
                     for (accessor, wanted_by_interface, supplied) in [
                         ("get", property.has_getter, provider.has_getter),
@@ -18408,30 +18933,26 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 if declared.accessibility != Accessibility::Public {
                     continue;
                 }
-                if self.normalize_for_signature(&parameters.original(&declared.ty))
-                    != self.normalize_for_signature(&property.ty)
-                {
+                let wanted_type = fold_builtins_deep(property.ty.clone());
+                if fold_builtins_deep(declared.ty.clone()) != wanted_type {
                     self.diagnostics.push(Diagnostic::new(
                         DiagnosticKind::InterfaceImplementationReturnType {
                             type_name: declaration.name.clone(),
                             interface_member,
                             member,
-                            return_type: self
-                                .normalize_for_signature(&property.ty)
-                                .to_string()
-                                .into(),
+                            return_type: wanted_type.to_string().into(),
                         },
                         declaration.span,
                     ));
                 }
             }
             for event in &events {
-                let declared_here = self.model.get_by_symbol(original_class).is_some_and(|info| {
+                let declared_here = self.model.get_by_symbol(class_ty).is_some_and(|info| {
                     info.events.iter().any(|declared| {
                         match declared.explicit_interface.as_ref() {
                             Some(written) => {
                                 declared.name.ends_with(&*event.name)
-                                    && self.canonicalize(&self.resolve_type(written)) == self.canonicalize(&original_interface)
+                                    && written == &interface
                             }
                             None => declared.name == event.name,
                         }
@@ -18440,7 +18961,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 if declared_here {
                     continue;
                 }
-                let (found, resolved) = self.base_event_match(original_class, &event.name);
+                let (found, resolved) = self.base_event_match(class_ty, &event.name);
                 if found.is_some() || !resolved {
                     continue;
                 }
@@ -18453,9 +18974,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 ));
             }
             for member in &members {
-                let status = self.interface_member_status_in_mapping(
-                    class_ty, &interface, member, &parameters,
-                );
+                let status = self.interface_member_status(class_ty, &interface, member);
                 if status == InterfaceMemberStatus::Implemented {
                     continue;
                 }
@@ -18463,6 +18982,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     abstract_member_signature(&interface_name, &member.name, &member.parameters);
                 let kind = match status {
                     InterfaceMemberStatus::Implemented => continue,
+                    InterfaceMemberStatus::Conditional { owner, index } => {
+                        self.report_conditional_implementation(
+                            class_ty, declaration, &interface, member, &owner, index,
+                        );
+                        continue;
+                    }
                     InterfaceMemberStatus::Missing => {
                         let mut member_name = interface_name.clone();
                         member_name.push('.');
@@ -18492,10 +19017,14 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                                 &member.name,
                                 &member.parameters,
                             ),
-                            return_type: self
-                                .normalize_for_signature(&member.return_type)
-                                .to_string()
-                                .into(),
+                            return_type: fold_builtins_deep(member.return_type.clone()).to_string().into(),
+                        }
+                    }
+                    InterfaceMemberStatus::WrongConstraints(index) => {
+                        DiagnosticKind::InterfaceImplementationConstraints {
+                            type_name: declaration.name.clone(),
+                            interface_member,
+                            parameter: member.type_parameters[index].name.clone(),
                         }
                     }
                 };
@@ -18595,7 +19124,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                                     .parameters
                                     .iter()
                                     .zip(indices)
-                                    .all(|(a, b)| self.normalize_for_signature(a) == *b)
+                                    .all(|(a, b)| fold_builtins_deep(a.clone()) == *b)
                         })
                     };
                     let get = matches("get_Item", 0);
@@ -18673,6 +19202,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 modifiers,
                 name,
                 parameters,
+                type_parameters,
+                constraints,
                 return_type,
                 explicit_interface: None,
                 span,
@@ -18687,15 +19218,19 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             {
                 continue;
             }
+            let method_slots = self.method_type_parameters(type_parameters);
+            let scope = self.enter_type_parameters(type_parameters, constraints);
             let query: Vec<TypeSymbol> = parameters
                 .iter()
                 .map(|parameter| {
                     self.normalize_for_signature(&crate::bind::parameter_symbol(parameter))
                 })
                 .collect();
+            let overriding = self.normalize_for_signature(&crate::bind::bind_type(return_type));
+            self.exit_type_parameters(scope);
             let method_sig =
                 || crate::program::method_signature(&declaration.name, name, parameters);
-            match self.base_method_match(class_ty, name, &query) {
+            match self.base_method_match(class_ty, name, &query, &method_slots) {
                 (None, true) => self.diagnostics.push(Diagnostic::new(
                     DiagnosticKind::NoMethodToOverride {
                         method: method_sig(),
@@ -18736,10 +19271,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                             *span,
                         ));
                     } else {
-                        let overriding = self
-                            .normalize_for_signature(&crate::bind::bind_type(return_type));
-                        let overridden = self.normalize_for_signature(&base.return_type);
-                        if overriding != overridden {
+                        let overridden = fold_builtins_deep(base.return_type.clone());
+                        if !overriding.same_signature_type(&overridden, &method_slots, &base.type_parameters) {
                             self.diagnostics.push(Diagnostic::new(
                                 DiagnosticKind::OverrideReturnTypeMismatch {
                                     method: method_sig(),
@@ -18873,7 +19406,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                             self.normalize_for_signature(&crate::bind::parameter_symbol(parameter))
                         })
                         .collect();
-                    let (found, _) = self.base_method_match(class_ty, "get_Item", &indices);
+                    let (found, _) = self.base_method_match(class_ty, "get_Item", &indices, &[]);
                     let indexer = |type_name: &str| {
                         format!(
                             "{type_name}.this[{}]",
@@ -19012,7 +19545,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             ));
         } else {
             let overriding = self.normalize_for_signature(declared_ty);
-            let overridden = self.normalize_for_signature(&base.ty);
+            let overridden = fold_builtins_deep(base.ty);
             if overriding != overridden {
                 self.diagnostics.push(Diagnostic::new(
                     DiagnosticKind::OverridePropertyTypeMismatch {
@@ -19150,9 +19683,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         class_ty: &TypeSymbol,
         interface: &TypeSymbol,
         property: &PropertySymbol,
-        parameters: &InterfaceTypeParameters,
     ) -> (Option<PropertySymbol>, bool) {
-        let wanted_type = self.normalize_for_signature(&property.ty);
+        let wanted_type = fold_builtins_deep(property.ty.clone());
         let mut chain = self.model.base_class_chain(class_ty);
         for link in chain.by_ref() {
             let Some(info) = link.info else {
@@ -19161,7 +19693,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             for explicit in [true, false] {
                 for candidate in &info.properties {
                     if candidate.name != property.name || candidate.is_static
-                        || self.normalize_for_signature(&parameters.original(&candidate.ty)) != wanted_type
+                        || fold_builtins_deep(candidate.ty.clone()) != wanted_type
                     {
                         continue;
                     }
@@ -19245,7 +19777,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         {
             return;
         }
-        let mut slots: Vec<(Box<str>, Vec<TypeSymbol>, Box<str>, bool, bool)> = Vec::new();
+        let mut slots: Vec<(MethodSymbol, Box<str>, bool)> = Vec::new();
         let mut accessor_slots: Vec<(Box<str>, Vec<TypeSymbol>, bool, bool, Box<str>)> = Vec::new();
         let mut chain = self.model.base_class_chain(class_ty);
         for (position, link) in chain.by_ref().enumerate() {
@@ -19258,22 +19790,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 if method.is_static || is_special_member_name(&method.name) {
                     continue;
                 }
-                let key: Vec<TypeSymbol> = method
-                    .parameters
-                    .iter()
-                    .map(|parameter| self.normalize_for_signature(parameter))
-                    .collect();
                 let already = slots
                     .iter()
-                    .any(|(name, params, ..)| **name == *method.name && *params == key);
+                    .any(|(slot, ..)| slot.name == method.name && slot.same_signature_parameters(method));
                 if !already {
-                    slots.push((
-                        method.name.clone(),
-                        key,
-                        declaring.clone(),
-                        method.is_abstract,
-                        declared_here,
-                    ));
+                    slots.push((method.clone(), declaring.clone(), declared_here));
                 }
             }
             for method in &info.methods {
@@ -19292,7 +19813,8 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 };
                 let key: Vec<TypeSymbol> = indices
                     .iter()
-                    .map(|parameter| self.normalize_for_signature(parameter))
+                    .cloned()
+                    .map(fold_builtins_deep)
                     .collect();
                 push_accessor_slot(
                     &mut accessor_slots,
@@ -19342,12 +19864,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         if chain.is_circular() {
             return;
         }
-        for (name, params, declaring, is_abstract, declared_here) in &slots {
-            if *is_abstract && !declared_here {
+        for (method, declaring, declared_here) in &slots {
+            if method.is_abstract && !declared_here {
                 self.diagnostics.push(Diagnostic::new(
                     DiagnosticKind::AbstractMemberNotImplemented {
                         type_name: declaration.name.clone(),
-                        member: abstract_member_signature(declaring, name, params),
+                        member: abstract_member_signature(declaring, &method.name, &method.parameters),
                     },
                     declaration.span,
                 ));
@@ -19383,6 +19905,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         class_ty: &TypeSymbol,
         name: &str,
         query: &[TypeSymbol],
+        method_slots: &[TypeParameterSymbol],
     ) -> (Option<(MethodSymbol, Box<str>, bool)>, bool) {
         let mut visited: Vec<TypeSymbol> = Vec::new();
         let mut chain = self.model.base_class_chain(class_ty);
@@ -19393,7 +19916,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let Some(info) = link.info else {
                 return (None, false);
             };
-            if let Some(method) = self.matching_method(&info, name, query) {
+            if let Some(method) = Self::matching_method(&info, name, query, method_slots) {
                 if self.accessible_from(class_ty, &ty, method.accessibility) {
                     return (
                         Some((method.clone(), info.name.clone(), info.is_external)),
@@ -19412,7 +19935,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             }
             match self.model.get_by_symbol(&root_ty) {
                 Some(info) => {
-                    if let Some(method) = self.matching_method(&info, name, query) {
+                    if let Some(method) = Self::matching_method(&info, name, query, method_slots) {
                         return (
                             Some((method.clone(), info.name.clone(), info.is_external)),
                             true,
@@ -19430,19 +19953,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// each candidate parameter is normalized so metadata- and source-derived framework types
     /// compare equal.
     fn matching_method<'info>(
-        &self,
         info: &'info TypeInfo,
         name: &str,
         query: &[TypeSymbol],
+        method_slots: &[TypeParameterSymbol],
     ) -> Option<&'info MethodSymbol> {
         info.methods.iter().find(|method| {
             &*method.name == name
+                && method.type_parameters.len() == method_slots.len()
                 && method.parameters.len() == query.len()
                 && method
                     .parameters
                     .iter()
                     .zip(query)
-                    .all(|(candidate, wanted)| self.normalize_for_signature(candidate) == *wanted)
+                    .all(|(candidate, wanted)| fold_builtins_deep(candidate.clone())
+                        .same_signature_type(wanted, &method.type_parameters, method_slots))
         })
     }
 
@@ -19507,6 +20032,50 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         params: &[TypeSymbol],
     ) -> bool {
         let canonical: Vec<TypeSymbol> = params.iter().map(|p| self.canonicalize(p)).collect();
+        self.method_implements_interface(class_ty, method_name, &[], &canonical)
+    }
+
+    /// Whether a member with this bound signature supplies an implicit interface implementation.
+    #[must_use]
+    pub fn method_implements_interface(
+        &self,
+        class_ty: &TypeSymbol,
+        method_name: &str,
+        method_parameters: &[TypeParameterSymbol],
+        params: &[TypeSymbol],
+    ) -> bool {
+        let mut modes: Vec<ParameterMode> = params.iter()
+            .map(|ty| if matches!(ty, TypeSymbol::ByRef(_)) { ParameterMode::Ref } else { ParameterMode::Value })
+            .collect();
+        let info = self.model.get_by_symbol(class_ty);
+        let declared = info.as_ref().and_then(|info| {
+            info.methods_named(method_name).find(|method| {
+                crate::symbols::same_parameter_list(
+                    &method.parameters, &method.type_parameters, params, method_parameters,
+                )
+            })
+        });
+        if params.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_)))
+            && let Some(declared) = declared
+        {
+            modes = declared.signature_parameter_modes().collect();
+        }
+        self.method_implements_interface_with_modes(class_ty, method_name, method_parameters, params, &modes, declared)
+    }
+
+    /// Tests an implicit interface implementation using the selected method's passing modes
+    /// (ECMA-334 7th ed 18.6.5: the formal parameter lists are identical, modifiers included) and,
+    /// when the class declares the method (`declared`), its return type.
+    #[must_use]
+    pub fn method_implements_interface_with_modes(
+        &self,
+        class_ty: &TypeSymbol,
+        method_name: &str,
+        method_parameters: &[TypeParameterSymbol],
+        params: &[TypeSymbol],
+        modes: &[ParameterMode],
+        declared: Option<&MethodSymbol>,
+    ) -> bool {
         let property = method_name
             .strip_prefix("get_")
             .or_else(|| method_name.strip_prefix("set_"));
@@ -19517,18 +20086,34 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let Some(info) = self.model.get_by_symbol(interface) else {
                 return false;
             };
-            if let Some(candidate) = info.methods.iter().find(|candidate| {
-                &*candidate.name == method_name
-                    && candidate.parameters.len() == canonical.len()
-                    && candidate
-                        .parameters
-                        .iter()
-                        .zip(&canonical)
-                        .all(|(a, b)| a == b)
-            }) {
-                return !self.explicitly_implements(
-                    class_ty, interface, candidate, &InterfaceTypeParameters::default(),
-                );
+            // A constructed interface can hold two methods with one parameter list: `IA<int>` of
+            // `interface IA<X> { int M(X x); string M(int n); }` has `int M(int)` and
+            // `string M(int)`, because its members are mapped with the type arguments substituted
+            // (ECMA-334 4th ed 20.4.2, 5th ed 18.6.5, 6th ed 17.6.5, 7th ed 18.6.5). A class method
+            // matches only the instance ones whose return type is its own, and an explicit
+            // implementation answers for only the ones whose return type it shares, so every
+            // matching method is asked, and this member implements the interface when any of them
+            // is not implemented explicitly.
+            let mut matching = info.methods.iter().filter(|candidate| {
+                !candidate.is_static
+                    && &*candidate.name == method_name
+                    && crate::symbols::same_parameter_list(
+                        &candidate.parameters, &candidate.type_parameters, params, method_parameters,
+                    )
+                    && candidate.signature_parameter_modes().eq(modes.iter().copied())
+                    && declared.is_none_or(|declared| {
+                        declared.same_signature_type(
+                            &fold_builtins_deep(declared.return_type.clone()),
+                            candidate,
+                            &fold_builtins_deep(candidate.return_type.clone()),
+                        )
+                    })
+            }).peekable();
+            if matching.peek().is_some() {
+                return matching.any(|candidate| !self.explicitly_implements(class_ty, interface, candidate));
+            }
+            if !method_parameters.is_empty() {
+                return false;
             }
             if let Some(name) = property
                 && info.properties.iter().any(|p| {
@@ -19732,27 +20317,14 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
     /// public instance method with matching parameters and return type supplies the member.
     /// A nonparticipating declaration does not hide a valid implementation farther up the chain.
     /// The nearest failed match supplies a diagnostic only if no implementation is found.
-    #[cfg(test)]
     fn interface_member_status(
         &self,
         class_ty: &TypeSymbol,
         interface: &TypeSymbol,
         member: &MethodSymbol,
     ) -> InterfaceMemberStatus {
-        self.interface_member_status_in_mapping(
-            class_ty, interface, member, &InterfaceTypeParameters::default(),
-        )
-    }
-
-    fn interface_member_status_in_mapping(
-        &self,
-        class_ty: &TypeSymbol,
-        interface: &TypeSymbol,
-        member: &MethodSymbol,
-        parameters: &InterfaceTypeParameters,
-    ) -> InterfaceMemberStatus {
         let mut failure = None;
-        let return_type = self.normalize_for_signature(&member.return_type);
+        let return_type = fold_builtins_deep(member.return_type.clone());
         let property = if !member.is_accessor || member.is_static || !member.type_parameters.is_empty() {
             None
         } else if let Some(name) = member.name.strip_prefix("get_")
@@ -19765,7 +20337,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 .map(|name| (name, false, &member.parameters[0]))
         };
         for (owner, info) in self.model.base_class_chain(&self.lookup_type_of(class_ty)).resolved() {
-            if self.explicitly_implements(&owner, interface, member, parameters) {
+            if self.explicitly_implements(&owner, interface, member) {
                 return InterfaceMemberStatus::Implemented;
             }
             // Imported interfaces expose property accessors as methods. A matching source
@@ -19774,7 +20346,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 && info.properties.iter().any(|candidate| {
                     &*candidate.name == name && !candidate.is_static
                         && if getter { candidate.has_getter } else { candidate.has_setter }
-                        && self.normalize_for_signature(&parameters.original(&candidate.ty)) == self.normalize_for_signature(ty)
+                        && fold_builtins_deep(candidate.ty.clone()) == fold_builtins_deep(ty.clone())
                         && match candidate.explicit_interface.as_ref() {
                             Some(written) => written == interface,
                             None => candidate.accessibility == Accessibility::Public
@@ -19785,9 +20357,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             {
                 return InterfaceMemberStatus::Implemented;
             }
-            for candidate in info.methods_named(&member.name) {
-                if !parameters.same_parameters(&candidate.parameters, &member.parameters)
-                    || candidate.type_parameters.len() != member.type_parameters.len()
+            for (index, candidate) in info.methods.iter().enumerate().filter(|(_, m)| m.name == member.name) {
+                if !candidate.same_signature_parameters(member)
+                    || candidate.signature_parameter_modes().ne(member.signature_parameter_modes())
                     || candidate.is_static
                 {
                     continue;
@@ -19796,11 +20368,18 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     failure.get_or_insert(InterfaceMemberStatus::NotPublic);
                     continue;
                 }
-                if self.normalize_for_signature(&parameters.original(&candidate.return_type)) != return_type {
+                let candidate_return = fold_builtins_deep(candidate.return_type.clone());
+                if !candidate.same_signature_type(&candidate_return, member, &return_type) {
                     failure.get_or_insert(InterfaceMemberStatus::WrongReturnType);
                     continue;
                 }
-                return InterfaceMemberStatus::Implemented;
+                return match candidate.differing_constraint(member) {
+                    Some(index) => InterfaceMemberStatus::WrongConstraints(index),
+                    None if self.is_conditional_provider(&owner, &info, index) => {
+                        InterfaceMemberStatus::Conditional { owner, index }
+                    }
+                    None => InterfaceMemberStatus::Implemented,
+                };
             }
         }
         if failure.is_none() && self.accessor_provided_by_event(class_ty, member) {
@@ -19817,7 +20396,6 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         class_ty: &TypeSymbol,
         interface: &TypeSymbol,
         member: &MethodSymbol,
-        parameters: &InterfaceTypeParameters,
     ) -> bool {
         let mut suffix = String::from(".");
         suffix.push_str(&member.name);
@@ -19829,7 +20407,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 return false;
             };
             if !declared.name.ends_with(&suffix)
-                || !parameters.same_parameters(&declared.parameters, &member.parameters)
+                || !declared.same_signature_parameters(member)
+                || declared.signature_parameter_modes().ne(member.signature_parameter_modes())
+                || !declared.same_signature_type(&declared.return_type, member, &member.return_type)
             {
                 return false;
             }
@@ -19976,7 +20556,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             })
             .collect();
         match resolve_overload(
-            &self.model,
+            self,
             &candidates,
             &[],
             &[],
@@ -20023,6 +20603,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             kind: BoundExprKind::Call {
                 callee: Box::new(BoundExpr {
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(resource),
                         name: reference.name.clone(),
                     },
@@ -20267,6 +20848,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             kind: BoundExprKind::Call {
                 callee: Box::new(BoundExpr {
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(receiver),
                         name: method.name.clone(),
                     },
@@ -20465,70 +21047,77 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         self.methods_in_chain(ty, name)
     }
 
-    /// The candidate set ECMA-334 14.5.5.1 gives a call, which is NOT every overload in the chain.
-    ///
-    /// **THE SET IS REDUCED TO THE MOST DERIVED TYPE THAT DECLARES AN APPLICABLE MEMBER, AND THAT
-    /// REDUCTION HAPPENS BEFORE BETTERNESS RUNS.** So a derived `M(object)` takes a `string`
-    /// argument over a base `M(string)`: the base member is not a worse candidate, it is not a
-    /// candidate at all. Flattening the chain and letting betterness decide inverts exactly the
-    /// case the rule exists for, and it does so SILENTLY -- the program calls a different method
-    /// than the language says it does, and nothing reports it.
-    ///
-    /// One implementation, because the same hiding rule governs methods, indexers, properties and
-    /// events: they all reach overload resolution through this walk.
-    fn most_derived_candidates(
-        &self,
-        receiver_ty: &TypeSymbol,
+    /// Substitutes explicit or inferred method type arguments before testing applicability.
+    /// A derived method hides base overloads only when its closed signature accepts the call.
+    fn invocation_candidates(
+        &mut self,
+        receiver: &TypeSymbol,
         name: &str,
-        arguments: &[TypeSymbol],
-        arg_constants: &[ArgumentConstant],
+        type_arguments: &[TypeSymbol],
+        argument_types: &[TypeSymbol],
         names: &[Option<(&str, Span)>],
-    ) -> Vec<MethodSymbol> {
-        let tiers = self.methods_in_chain_tiered(receiver_ty, name);
-        let named = names.iter().any(Option::is_some);
-        for tier in &tiers {
-            if tier.iter().any(|candidate| {
-                if named {
-                    reorder_for(candidate, arguments, arg_constants, names).is_some_and(
-                        |(types, constants)| {
-                            is_applicable_at(
-                                &self.model,
-                                candidate,
-                                &types,
-                                &constants,
-                                self.language_version,
-                            )
-                        },
-                    )
-                } else {
-                    is_applicable_at(
-                        &self.model,
-                        candidate,
-                        arguments,
-                        arg_constants,
-                        self.language_version,
-                    )
+        span: Span,
+        applicable: impl Fn(&Self, &MethodSymbol) -> bool,
+    ) -> CandidateSet {
+        let tiers = self.methods_in_chain_tiered(receiver, name);
+        // ECMA-334 7th ed 12.6.4.2 and 12.8.9.2 check a generic method's constraints
+        // before reducing the candidates to methods from the most derived type.
+        if (LanguageVersion::CSharp7..=LanguageVersion::CSharp7_3).contains(&self.language_version)
+            && tiers.len() > 1
+            && tiers.iter().flatten().any(|m| m.type_parameter_constraints.iter().any(|c| !c.is_empty()))
+        {
+            let before = self.diagnostics.len();
+            for tier in &tiers {
+                let mut eligible = CandidateSet::default();
+                for definition in tier {
+                    let mut single = self.candidates_for_type_arguments(
+                        core::slice::from_ref(definition), type_arguments, argument_types, names, receiver, span,
+                    );
+                    if self.diagnostics.len() == before && single.candidates.iter().any(|c| applicable(self, c)) {
+                        eligible.candidates.append(&mut single.candidates);
+                        eligible.origins.append(&mut single.origins);
+                    }
+                    self.diagnostics.truncate(before);
                 }
-            }) {
-                return tier.clone();
+                if !eligible.candidates.is_empty() {
+                    return eligible;
+                }
             }
         }
-        tiers.concat()
+        for tier in &tiers {
+            let before = self.diagnostics.len();
+            let set = self.candidates_for_type_arguments(
+                tier, type_arguments, argument_types, names, receiver, span,
+            );
+            if set.candidates.iter().any(|candidate| applicable(self, candidate)) {
+                return set;
+            }
+            self.diagnostics.truncate(before);
+        }
+        self.candidates_for_type_arguments(
+            &tiers.concat(), type_arguments, argument_types, names, receiver, span,
+        )
     }
 
     /// [`Self::methods_in_chain`]'s candidates, kept in the TIERS they were declared in, most
     /// derived first. Separate from the flat form because applicability is known only against a
     /// specific argument list, so only a caller can say where the walk should have stopped.
     fn methods_in_chain_tiered(&self, ty: &TypeSymbol, name: &str) -> Vec<Vec<MethodSymbol>> {
-        self.methods_in_chain_walk(ty, name)
+        self.methods_in_chain_walk(ty, name, None)
     }
 
     fn methods_in_chain(&self, ty: &TypeSymbol, name: &str) -> Vec<MethodSymbol> {
-        self.methods_in_chain_walk(ty, name).concat()
+        self.methods_in_chain_tiered(ty, name).concat()
     }
 
-    fn methods_in_chain_walk(&self, ty: &TypeSymbol, name: &str) -> Vec<Vec<MethodSymbol>> {
-        if let Some(method) = self.local_function_candidate(name) {
+    fn unary_operators_in_chain(&self, ty: &TypeSymbol, name: &str) -> Vec<MethodSymbol> {
+        self.methods_in_chain_walk(ty, name, Some(1)).concat()
+    }
+
+    fn methods_in_chain_walk(
+        &self, ty: &TypeSymbol, name: &str, operator_arity: Option<usize>,
+    ) -> Vec<Vec<MethodSymbol>> {
+        if operator_arity.is_none() && let Some(method) = self.local_function_candidate(name) {
             return alloc::vec![alloc::vec![method]];
         }
         let mut walked: Vec<(Vec<MethodSymbol>, Vec<MethodSymbol>)> = Vec::new();
@@ -20542,9 +21131,15 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let mut tier: Vec<MethodSymbol> = Vec::new();
             let mut inaccessible_tier: Vec<MethodSymbol> = Vec::new();
             for method in info.methods_named(name) {
+                // Only operator declarations contribute candidates at a declaring tier
+                // (ECMA-334 2nd ed 14.2.5 and 4th ed 14.2.5, C# 3.0 spec, 7.2.5,
+                // C# 4.0 spec, 7.3.5, ECMA-334 5th ed 12.4.6, 6th ed 11.4.6, 7th ed 12.4.6).
+                if operator_arity.is_some_and(|arity| !method.is_operator || method.parameters.len() != arity) {
+                    continue;
+                }
                 let conversion_operator = matches!(name, "op_Implicit" | "op_Explicit");
                 let same = |kept: &MethodSymbol| {
-                    kept.parameters == method.parameters
+                    kept.same_signature_parameters(method)
                         && (!conversion_operator || kept.return_type == method.return_type)
                 };
                 let accessible = self.is_accessible(&declaring, method.accessibility);
@@ -20702,6 +21297,30 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         name: &str,
         parameters: &[TypeSymbol],
     ) -> TypeSymbol {
+        self.declaring_type_matching(ty, name, |method| method.parameters == parameters)
+    }
+
+    fn operator_declaring_type(&self, ty: &TypeSymbol, operator: &MethodSymbol) -> TypeSymbol {
+        self.declaring_type_matching(ty, &operator.name, |method| {
+            method.is_operator
+                && method.parameters == operator.parameters
+                && method.return_type == operator.return_type
+        })
+    }
+
+    fn method_declaring_type(&self, receiver: &TypeSymbol, method: &MethodSymbol) -> TypeSymbol {
+        self.declaring_type_matching(receiver, &method.name, |candidate| {
+            if let Some(open) = &method.uninstantiated_parameters {
+                candidate.type_parameters == open.type_parameters && candidate.parameters == open.parameters
+            } else {
+                candidate.type_parameters == method.type_parameters && candidate.parameters == method.parameters
+            }
+        })
+    }
+
+    fn declaring_type_matching(
+        &self, ty: &TypeSymbol, name: &str, matches: impl Fn(&MethodSymbol) -> bool,
+    ) -> TypeSymbol {
         let lookup = self.lookup_type_of(ty);
         let mut inaccessible_match: Option<TypeSymbol> = None;
         for (current_ty, info) in self.member_lookup_walk(&lookup, true) {
@@ -20709,7 +21328,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let mut declares = false;
             let mut accessible = false;
             for method in info.methods_named(name) {
-                if method.parameters.as_slice() == parameters {
+                if matches(method) {
                     declares = true;
                     if self.is_accessible(&declaring, method.accessibility) {
                         accessible = true;
@@ -20738,13 +21357,13 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             let lookup = self.lookup_type_of(receiver);
             for (current_ty, info) in self.member_lookup_walk(&lookup, true) {
                 if info.methods_named(&method.name).any(|candidate| {
-                    !candidate.is_override && candidate.parameters == method.parameters
+                    !candidate.is_override && candidate.same_signature_parameters(method)
                 }) {
                     return member_declaring_type(&current_ty, &info);
                 }
             }
         }
-        self.declaring_type_in_chain(receiver, &method.name, &method.parameters)
+        self.method_declaring_type(receiver, method)
     }
 
     /// The [`TypeInstantiation`] for a member named through an instantiated generic type --
@@ -20763,7 +21382,21 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         name: &str,
         parameters: &[TypeSymbol],
     ) -> Option<Box<TypeInstantiation>> {
-        let (type_parameters, open) = self.model.open_member(declaring, name, parameters)?;
+        self.method_declaring_instantiation(declaring, name, parameters, None)
+    }
+
+    fn method_declaring_instantiation(
+        &self,
+        declaring: &TypeSymbol,
+        name: &str,
+        parameters: &[TypeSymbol],
+        method: Option<&MethodInstantiation>,
+    ) -> Option<Box<TypeInstantiation>> {
+        let (arity, parameters) = method.map_or((0, parameters), |open| {
+            (open.type_parameters.len(), open.parameters.as_slice())
+        });
+        let (type_parameters, open) =
+            self.model.open_member_with_arity(declaring, name, arity, parameters)?;
         Some(Box::new(TypeInstantiation {
             type_parameters,
             parameters: open.parameters,
@@ -20923,6 +21556,7 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                         .any(|method| !method.is_static);
                     return BoundExpr {
                         kind: BoundExprKind::MethodGroup {
+                            receiver_is_explicit: false,
                             receiver: Box::new(self.implicit_receiver(is_instance, span)),
                             name: name.into(),
                         },
@@ -20942,6 +21576,10 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             ));
             return error_expr();
         }
+        if let Some((parameter, _)) = self.lookup_type_parameter(name) {
+            let ty = parameter.as_type();
+            return BoundExpr { kind: BoundExprKind::TypeReference(ty.clone()), ty };
+        }
         if let Some(target) = self.visible_alias_target(name) {
             if let Some(namespace) = self.aliased_namespace(&target) {
                 return BoundExpr {
@@ -20949,7 +21587,6 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     ty: TypeSymbol::Error,
                 };
             }
-            self.refuse_type_named_like_type_parameter(&target, span);
             return BoundExpr {
                 kind: BoundExprKind::TypeReference(target.clone()),
                 ty: target,
@@ -21359,7 +21996,7 @@ fn qualified_method_with_modes(
             if index > 0 {
                 qualified.push_str(", ");
             }
-            qualified.push_str(parameter);
+            qualified.push_str(&parameter.name);
         }
         qualified.push('>');
     }
@@ -21489,8 +22126,25 @@ pub enum AttributeValue {
     Boxed(TypeSymbol, Box<AttributeValue>),
 }
 
-/// `value` with each conversion to `object`, and each identity conversion, removed: the expression
-/// an attribute argument was written as, before it was converted to its parameter's type.
+/// Whether an attribute argument contains an explicit cast of a typeof value to a type
+/// other than object. Parentheses and checked contexts preserve the typeof expression.
+pub(crate) fn contains_cast_typeof(value: &BoundExpr) -> bool {
+    match &value.kind {
+        BoundExprKind::Cast { operand, .. } => {
+            (value.ty != TypeSymbol::Special(SpecialType::Object)
+                && matches!(look_through_conversions(operand).kind, BoundExprKind::TypeOf(_)))
+                || contains_cast_typeof(operand)
+        }
+        BoundExprKind::Conversion { operand, .. }
+        | BoundExprKind::Checked(operand)
+        | BoundExprKind::Unchecked(operand) => contains_cast_typeof(operand),
+        BoundExprKind::ArrayCreation { elements, .. } => elements.iter().any(contains_cast_typeof),
+        _ => false,
+    }
+}
+
+/// Removes conversions to `object`, identity conversions and checked-context wrappers from an
+/// attribute value. Numeric and enum conversions remain so their result keeps its type and width.
 fn look_through_conversions(value: &BoundExpr) -> &BoundExpr {
     let mut value = value;
     loop {
@@ -21500,6 +22154,7 @@ fn look_through_conversions(value: &BoundExpr) -> &BoundExpr {
             {
                 value = operand;
             }
+            BoundExprKind::Checked(operand) | BoundExprKind::Unchecked(operand) => value = operand,
             _ => return value,
         }
     }
@@ -21882,44 +22537,11 @@ fn is_uint(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Special(SpecialType::UInt32))
 }
 
-/// The compile-time value of a constant integer expression (14.15): an integer or
-/// character literal, a member access that folded to a constant (a `const` field, an
-/// enum member, a predefined `MaxValue`/`MinValue`), a `+`/`-` on one, or -- through the
-/// full constant evaluator -- an arithmetic/bitwise operation, a cast, or a conditional.
-/// `None` for a non-constant expression (or a `bool`/`string` constant, which is not an
-/// integer). This model-free form serves flow analysis; conversion checks use
-/// [`Binder::constant_int_value`] so enum operands retain their underlying widths.
-pub(crate) fn constant_int_value(expr: &BoundExpr) -> Option<i64> {
-    match &expr.kind {
-        BoundExprKind::Literal(Literal::Integer { value, .. }) => i64::try_from(*value).ok(),
-        BoundExprKind::Literal(Literal::Character(unit)) => Some(i64::from(*unit)),
-        BoundExprKind::Literal(Literal::Boolean(value)) => Some(i64::from(*value)),
-        BoundExprKind::FieldAccess {
-            field: Some(field), ..
-        } => field.constant.as_ref().and_then(literal_int_value),
-        BoundExprKind::Unary { operator, operand, .. } => match operator {
-            UnaryOperator::Plus => constant_int_value(operand),
-            UnaryOperator::Minus => constant_int_value(operand)?.checked_neg(),
-            _ => None,
-        },
-        BoundExprKind::Binary { .. }
-        | BoundExprKind::Cast { .. }
-        | BoundExprKind::Conditional { .. } => match constant_literal_value(expr)? {
-            Literal::Integer { value, .. } => Some(value as i64),
-            Literal::Character(unit) => Some(i64::from(unit)),
-            Literal::Boolean(value) => Some(i64::from(value)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Coerces a constant integer `value` to the integral or `char` type `target`, wrapping to
-/// the target's width (14.15 over a numeric/char cast, unchecked). `None` for a non-integral
-/// target (a floating or decimal cast is not folded).
-/// Casts a constant literal to a `Special` target type at compile time (6.2.1): a real operand
+/// Casts a constant literal to a `Special` target type at compile time: a real operand
 /// rounds to a floating-point target's precision or truncates toward zero to an integral target; an
 /// integer operand goes through [`coerce_constant`]. Used to fold `(T)constant`.
+/// Numeric casts in C# 1-7.3 follow ECMA-334 2nd ed 13.2.1; 4th ed 13.2.1; C# 3.0 spec, 6.2.1;
+/// C# 4.0 spec, 6.2.1; ECMA-334 5th ed 11.3.2; 6th ed 10.3.2; 7th ed 10.3.2.
 pub(crate) fn cast_constant(operand: &Literal, target: SpecialType) -> Option<Literal> {
     use SpecialType as S;
     match operand {
@@ -21932,7 +22554,7 @@ pub(crate) fn cast_constant(operand: &Literal, target: SpecialType) -> Option<Li
             }
         }
         Literal::Boolean(_) if matches!(target, S::Boolean) => Some(operand.clone()),
-        Literal::String(_) if matches!(target, S::String | S::Object) => Some(operand.clone()),
+        Literal::String(_) if matches!(target, S::String) => Some(operand.clone()),
         Literal::Null if matches!(target, S::String | S::Object) => Some(Literal::Null),
         _ => coerce_constant(literal_int_value(operand)?, target),
     }
@@ -21998,6 +22620,15 @@ fn decimal_constant(value: i128) -> Option<Literal> {
     })
 }
 
+/// Converts a signed integer constant to a numeric or `char` target. Integral targets
+/// keep the low bits at their width, floating-point targets round to their precision,
+/// and decimal targets keep the exact integer. Other targets return `None`.
+/// For C# 1-7.3, narrowing follows the explicit numeric conversion rules (ECMA-334
+/// 2nd ed 13.2.1; 4th ed 13.2.1; C# 3.0 spec, 6.2.1; C# 4.0 spec, 6.2.1; ECMA-334
+/// 5th ed 11.3.2; 6th ed 10.3.2; 7th ed 10.3.2). Widening follows the implicit rules
+/// (ECMA-334 2nd ed 13.1.2; 4th ed 13.1.2; C# 3.0 spec, 6.1.2; C# 4.0 spec, 6.1.2;
+/// ECMA-334 5th ed 11.2.3; 6th ed 10.2.3; 7th ed 10.2.3).
+/// Callers check overflow separately when a checked context requires it.
 pub(crate) fn coerce_constant(value: i64, target: SpecialType) -> Option<Literal> {
     use SpecialType as S;
     Some(match target {
@@ -22017,23 +22648,55 @@ pub(crate) fn coerce_constant(value: i64, target: SpecialType) -> Option<Literal
             bits: (value as f64).to_bits(),
             suffix: RealSuffix::Double,
         },
+        // A decimal cast is permitted in a constant expression (ECMA-334 2nd ed 14.15;
+        // 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19; ECMA-334 5th ed 12.20;
+        // 6th ed 11.20; 7th ed 12.23).
         S::Decimal => decimal_constant(i128::from(value))?,
         _ => return None,
     })
 }
 
-/// The compile-time constant value of a bound expression as a [`Literal`] (14.15), the full
-/// evaluator: a literal, a folded `const`/enum member access, an implicit conversion of a
+/// The compile-time constant value of a bound expression as a [`Literal`]
+/// (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+/// ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23, covering C# 1-7.3).
+/// Evaluates a literal, a folded `const`/enum member access, an implicit conversion of a
 /// constant, a unary or binary operation, a numeric/char cast, a `checked` or `unchecked`
-/// expression, or a conditional whose condition folds to a `bool`. `None` for anything not a
-/// constant expression. Unlike [`constant_int_value`] this keeps the value's kind (so a `bool`,
-/// `char`, or `string` constant round-trips), for a local constant's stored value.
+/// expression, or a conditional with constant operands. `None` for anything not a constant
+/// expression. The result keeps the value's kind, including `bool`, `char`, and `string`.
 ///
-/// An integral operation is computed at its operands' own types. Without a model this cannot know
-/// an enum's underlying type, so an operation on enum operands is computed at 64 bits here; every
-/// position whose constant a program reads asks [`Binder::constant_value`], which knows it.
+/// An integral operation is computed at its operands' own types. Enum operand types and casts to
+/// named types require the model's type classification; [`Binder::constant_value`] supplies it.
+/// Without a language version, binary operators keep the operand-type restriction
+/// of C# 1 to C# 4 (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18;
+/// C# 4.0 spec, 7.19).
 pub fn constant_literal_value(expr: &BoundExpr) -> Option<Literal> {
-    constant_value_in(expr, &special_integral_type)
+    constant_value_in(expr, &special_integral_type, None)
+}
+
+/// The compile-time value of a bound expression, using the model's type information
+/// and language version (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18;
+/// C# 4.0 spec, 7.19; ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23).
+/// Enum operations use the enum's underlying integral type.
+pub fn constant_value(expr: &BoundExpr, model: &Model) -> Option<Literal> {
+    constant_value_in(expr, &|ty| model_integral_type(ty, model), Some(model))
+}
+
+/// The integral type recorded for a bound type, including an enum's underlying type.
+fn model_integral_type(ty: &TypeSymbol, model: &Model) -> Option<SpecialType> {
+    if let Some(special) = special_integral_type(ty) {
+        return Some(special);
+    }
+    let info = model.get_by_symbol(ty)?;
+    if info.kind != TypeKind::Enum {
+        return None;
+    }
+    let underlying = info.enum_underlying.unwrap_or_else(|| {
+        match info.find_field("value__").map(|field| &field.ty) {
+            Some(TypeSymbol::Special(special)) => *special,
+            _ => SpecialType::Int32,
+        }
+    });
+    special_integral_type(&TypeSymbol::Special(underlying))
 }
 
 /// `ty` itself when it is one of the integral types or `char`, else `None`.
@@ -22046,11 +22709,16 @@ fn special_integral_type(ty: &TypeSymbol) -> Option<SpecialType> {
     }
 }
 
-/// [`constant_literal_value`] with `integral` naming the integral type a constant of a given type
-/// is held at.
+/// Folds a constant with `integral` naming its integral type and `model` supplying type
+/// classification and language version. Constant binary operators restrict operand types through
+/// C# 4 (ECMA-334 2nd ed 14.15; ECMA-334 4th ed 14.16; C# 3.0 spec, 7.18;
+/// C# 4.0 spec, 7.19). In C# 5-7.3, null-valued reference constants are permitted without
+/// that operand restriction (ECMA-334 5th ed 12.20; ECMA-334 6th ed 11.20;
+/// ECMA-334 7th ed 12.23). Without a model, the operand restriction is kept.
 fn constant_value_in(
     expr: &BoundExpr,
     integral: &dyn Fn(&TypeSymbol) -> Option<SpecialType>,
+    model: Option<&Model>,
 ) -> Option<Literal> {
     use crate::declaration::{fold_const_binary, fold_const_unary};
     use crate::integral_constant;
@@ -22071,10 +22739,22 @@ fn constant_value_in(
             field: Some(field), ..
         } => field.constant.clone(),
         BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => {
-            constant_value_in(inner, integral)
+            constant_value_in(inner, integral, model)
         }
-        BoundExprKind::Conversion { operand, .. } => {
-            let inner = constant_value_in(operand, integral)?;
+        BoundExprKind::Conversion { operand, conversion } => {
+            let inner = constant_value_in(operand, integral, model)?;
+            // Constant conversions exclude boxing and non-null reference conversions
+            // (ECMA-334 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+            // ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23).
+            // C# 1 limits a constant expression's type to a listed type or the null
+            // type (ECMA-334 2nd ed 14.15).
+            match conversion {
+                ConversionKind::Boxing => return None,
+                ConversionKind::ImplicitReference => {
+                    return (inner == Literal::Null).then_some(inner);
+                }
+                ConversionKind::ImplicitNumeric => {},
+            }
             if let Some(value) = integral_value(&inner, &operand.ty) {
                 if let Some(target) = integral(&expr.ty) {
                     return integral_constant::literal(value, target);
@@ -22097,7 +22777,7 @@ fn constant_value_in(
             }
         }
         BoundExprKind::Unary { operator, operand, .. } => {
-            let inner = constant_value_in(operand, integral)?;
+            let inner = constant_value_in(operand, integral, model)?;
             if let (Some(value), Some(result)) = (integral_value(&inner, &operand.ty), integral(&expr.ty))
             {
                 return integral_constant::unary(*operator, value, result);
@@ -22111,9 +22791,49 @@ fn constant_value_in(
             ..
         } => {
             let (left_constant, right_constant) = (
-                constant_value_in(left, integral)?,
-                constant_value_in(right, integral)?,
+                constant_value_in(left, integral, model)?,
+                constant_value_in(right, integral, model)?,
             );
+            // Through C# 4, a null value does not erase the operand-type condition of
+            // ECMA-334 2nd ed 14.15, ECMA-334 4th ed 14.16, C# 3.0 spec, 7.18, and
+            // C# 4.0 spec, 7.19. ECMA-334 5th ed 12.20, ECMA-334 6th ed 11.20, and
+            // ECMA-334 7th ed 12.23 omit that condition for C# 5-7.3.
+            // From C# 8, constant string concatenation takes only strings and null literals.
+            let string_operands_only = model.is_some_and(|m| m.language_version >= LanguageVersion::CSharp8)
+                && *operator == BinaryOperator::Add
+                && expr.ty == TypeSymbol::Special(SpecialType::String);
+            let permitted_operand = |operand: &BoundExpr| {
+                // Concatenation lowering converts a null literal to object. Its source type
+                // still supplies the operand type for the constant-expression rule.
+                let operand = match &operand.kind {
+                    BoundExprKind::Conversion {
+                        operand,
+                        conversion: ConversionKind::ImplicitReference,
+                    } if operand.ty == TypeSymbol::Special(SpecialType::Null) => operand.as_ref(),
+                    _ => operand,
+                };
+                let ty = fold_primitive_name(&operand.ty);
+                if string_operands_only {
+                    return matches!(ty, TypeSymbol::Special(SpecialType::String | SpecialType::Null));
+                }
+                integral(&ty).is_some()
+                    || matches!(
+                        ty,
+                        TypeSymbol::Special(
+                            SpecialType::Boolean
+                                | SpecialType::Null
+                                | SpecialType::String
+                                | SpecialType::Single
+                                | SpecialType::Double
+                                | SpecialType::Decimal
+                        )
+                    )
+            };
+            if (string_operands_only || model.is_none_or(|m| m.language_version <= LanguageVersion::CSharp4))
+                && (!permitted_operand(left) || !permitted_operand(right))
+            {
+                return None;
+            }
             if let (Some(left_value), Some(right_value)) = (
                 integral_value(&left_constant, &left.ty),
                 integral_value(&right_constant, &right.ty),
@@ -22128,7 +22848,7 @@ fn constant_value_in(
             fold_const_binary(*operator, &left_constant, &right_constant)
         }
         BoundExprKind::Cast { operand, .. } => {
-            let inner = constant_value_in(operand, integral)?;
+            let inner = constant_value_in(operand, integral, model)?;
             if let Some(target) = integral(&expr.ty) {
                 if let Some(value) = integral_value(&inner, &operand.ty) {
                     return integral_constant::literal(value, target);
@@ -22146,10 +22866,24 @@ fn constant_value_in(
             }
             match &expr.ty {
                 TypeSymbol::Special(target) => cast_constant(&inner, *target),
-                TypeSymbol::Named(_) => match inner {
-                    Literal::Integer { .. } | Literal::Character(_) | Literal::Null => Some(inner),
-                    _ => None,
-                },
+                // From C# 2, a null reference conversion retains a constant null value
+                // (ECMA-334 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
+                // ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23), although through
+                // C# 4 the same clauses also limit cast targets to the listed types.
+                // C# 1 permits only listed cast targets, of which string is the sole
+                // reference type (ECMA-334 2nd ed 14.15). A null cast to an enum or
+                // struct is an unboxing: C# 1's null unboxing throws and cannot yield
+                // a constant (ECMA-334 2nd ed 11.3.2 and 14.15). The C# 2-7.3 constant
+                // conversion lists exclude unboxing. The integral path handles enum casts.
+                _ if inner == Literal::Null
+                    && model.is_some_and(|model| {
+                        (model.language_version >= LanguageVersion::CSharp2
+                            || matches!(expr.ty, TypeSymbol::Named(_)))
+                            && crate::conversion::is_reference_type(model, &expr.ty)
+                    }) =>
+                {
+                    Some(inner)
+                }
                 _ => None,
             }
         }
@@ -22157,11 +22891,16 @@ fn constant_value_in(
             condition,
             when_true,
             when_false,
-        } => match constant_value_in(condition, integral)? {
-            Literal::Boolean(true) => constant_value_in(when_true, integral),
-            Literal::Boolean(false) => constant_value_in(when_false, integral),
-            _ => None,
-        },
+        } => {
+            let condition = constant_value_in(condition, integral, model)?;
+            let when_true = constant_value_in(when_true, integral, model)?;
+            let when_false = constant_value_in(when_false, integral, model)?;
+            match condition {
+                Literal::Boolean(true) => Some(when_true),
+                Literal::Boolean(false) => Some(when_false),
+                _ => None,
+            }
+        }
         BoundExprKind::Call {
             method: Some(method),
             arguments,
@@ -22171,7 +22910,7 @@ fn constant_value_in(
             && is_decimal(&method.declaring_type)
             && is_decimal(&expr.ty) =>
         {
-            let inner = constant_value_in(&arguments[0], integral)?;
+            let inner = constant_value_in(&arguments[0], integral, model)?;
             match inner {
                 Literal::Integer { .. } | Literal::Character(_) => decimal_constant(
                     integral_value(&inner, &arguments[0].ty)
@@ -22318,7 +23057,7 @@ impl ArgumentConstant {
 /// A byref (`ref`/`out`) argument or parameter applies only with the identical passing
 /// mode and type on the other side (14.4.2.1) -- no conversion crosses a byref boundary.
 fn arg_applicable(
-    model: &Model,
+    binder: &Binder,
     arg_ty: &TypeSymbol,
     arg_const: ArgumentConstant,
     param: &TypeSymbol,
@@ -22336,12 +23075,15 @@ fn arg_applicable(
         return !matches!(param, TypeSymbol::ByRef(_))
             && arms
                 .iter()
-                .all(|(arm, constant)| arg_applicable(model, arm, *constant, param, version));
+                .all(|(arm, constant)| arg_applicable(binder, arm, *constant, param, version));
     }
     if matches!(arg_ty, TypeSymbol::ByRef(_)) || matches!(param, TypeSymbol::ByRef(_)) {
         return arg_ty == param;
     }
-    if converts(model, arg_ty, param) || user_conversion_exists(model, arg_ty, param, version) {
+    let model = &binder.model;
+    if binder.builtin_implicit_conversion(arg_ty, param)
+        || user_conversion_exists(model, arg_ty, param, version)
+    {
         return true;
     }
     let target = crate::conversion::nullable_underlying(param).unwrap_or(param);
@@ -22521,7 +23263,7 @@ fn reorder_for(
 /// the corresponding argument", so `F(a: null, b: 1, c: 1L)` compares `(string, int, long)` with
 /// `(char[], int, long)` whichever order the two declare them in.
 fn resolve_overload_named(
-    model: &Model,
+    binder: &Binder,
     candidates: &[MethodSymbol],
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22537,16 +23279,16 @@ fn resolve_overload_named(
         .collect();
     let applicable: Vec<&(&MethodSymbol, Vec<TypeSymbol>, Vec<ArgumentConstant>)> = mapped
         .iter()
-        .filter(|(candidate, types, constants)| is_applicable(model, candidate, types, constants, version))
+        .filter(|(candidate, types, constants)| is_applicable(binder, candidate, types, constants, version))
         .collect();
     let judged: Vec<Judged<'_>> = applicable
         .iter()
-        .map(|(candidate, types, constants)| Judged::named(model, candidate, types, constants, names, version))
+        .map(|(candidate, types, constants)| Judged::named(binder, candidate, types, constants, names, version))
         .collect();
     let best = judged.iter().find(|candidate| {
         judged.iter().all(|other| {
             core::ptr::eq(candidate.method, other.method)
-                || candidate.is_better_than(model, other, arguments, version)
+                || candidate.is_better_than(&binder.model, other, arguments, version)
         })
     });
     if let Some(best) = best {
@@ -22556,7 +23298,7 @@ fn resolve_overload_named(
         return OverloadResult::Ambiguous;
     }
     for (candidate, types, constants) in &mapped {
-        if let Some(bad) = first_bad_normal(model, candidate, types, constants, version) {
+        if let Some(bad) = first_bad_normal(binder, candidate, types, constants, version) {
             return bad;
         }
     }
@@ -22579,8 +23321,8 @@ enum NamedSlot {
 ///
 /// **THE ONE PLACE THAT DECIDES WHAT A NAMED CALL PASSES.** Four sites need it -- a method call, a
 /// constructor, a `base`/`this` chain and an indexer accessor -- and a rule written four times
-/// gains its next case in none of them: the first version of this lived in the call path alone,
-/// and `new C(b: 1, a: 43)` compiled clean and passed the arguments the other way round.
+/// gains its next case in none of them: written in the call path alone, it lets
+/// `new C(b: 1, a: 43)` compile clean and pass the arguments the other way round.
 ///
 /// `None` when the names do not map onto this method at all.
 fn named_slots(method: &MethodSymbol, names: &[Option<(&str, Span)>]) -> Option<Vec<NamedSlot>> {
@@ -22703,7 +23445,7 @@ fn argument_names(arguments: &[Argument]) -> Vec<Option<(&str, Span)>> {
 }
 
 fn resolve_overload(
-    model: &Model,
+    binder: &Binder,
     candidates: &[MethodSymbol],
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22711,13 +23453,13 @@ fn resolve_overload(
     version: LanguageVersion,
 ) -> OverloadResult {
     if version.supports(Feature::DefaultParameterValues) {
-        return resolve_among(model, candidates, arguments, arg_constants, names, version);
+        return resolve_among(binder, candidates, arguments, arg_constants, names, version);
     }
     let required: Vec<MethodSymbol> = candidates
         .iter()
         .map(MethodSymbol::without_defaults)
         .collect();
-    match resolve_among(model, &required, arguments, arg_constants, names, version) {
+    match resolve_among(binder, &required, arguments, arg_constants, names, version) {
         OverloadResult::Resolved(best) => {
             let chosen = required.iter().position(|candidate| *candidate == best);
             OverloadResult::Resolved(chosen.map_or(best, |index| candidates[index].clone()))
@@ -22728,7 +23470,7 @@ fn resolve_overload(
 
 /// [`resolve_overload`] among `candidates` as each one declares itself.
 fn resolve_among(
-    model: &Model,
+    binder: &Binder,
     candidates: &[MethodSymbol],
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22736,13 +23478,13 @@ fn resolve_among(
     version: LanguageVersion,
 ) -> OverloadResult {
     if names.iter().any(Option::is_some) {
-        return resolve_overload_named(model, candidates, arguments, arg_constants, names, version);
+        return resolve_overload_named(binder, candidates, arguments, arg_constants, names, version);
     }
     let applicable: Vec<&MethodSymbol> = candidates
         .iter()
-        .filter(|candidate| is_applicable(model, candidate, arguments, arg_constants, version))
+        .filter(|candidate| is_applicable(binder, candidate, arguments, arg_constants, version))
         .collect();
-    if let Some(best) = best_candidate(model, &applicable, arguments, arg_constants, version) {
+    if let Some(best) = best_candidate(binder, &applicable, arguments, arg_constants, version) {
         return OverloadResult::Resolved(best.clone());
     }
     if !applicable.is_empty() {
@@ -22755,7 +23497,7 @@ fn resolve_among(
             && arguments.last().is_some_and(is_arglist_marker)
         {
             if let Some(bad) = first_bad_normal(
-                model,
+                binder,
                 candidate,
                 &arguments[..arguments.len() - 1],
                 arg_constants,
@@ -22765,12 +23507,12 @@ fn resolve_among(
             }
         }
         if !candidate.is_vararg && candidate.accepts_argument_count(arguments.len()) {
-            if let Some(bad) = first_bad_normal(model, candidate, arguments, arg_constants, version) {
+            if let Some(bad) = first_bad_normal(binder, candidate, arguments, arg_constants, version) {
                 return bad;
             }
         }
         if candidate.is_params && expanded.is_none() {
-            expanded = first_bad_expanded(model, candidate, arguments, arg_constants, version);
+            expanded = first_bad_expanded(binder, candidate, arguments, arg_constants, version);
         }
     }
     expanded.unwrap_or(OverloadResult::WrongArgumentCount)
@@ -22780,7 +23522,7 @@ fn resolve_among(
 /// (the arities already match), as a [`OverloadResult::BadArgument`]; `None` when
 /// every argument converts -- in which case the method would have been applicable.
 fn first_bad_normal(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22792,7 +23534,7 @@ fn first_bad_normal(
         .enumerate()
         .find_map(|(index, (argument, parameter))| {
             (!arg_applicable(
-                model,
+                binder,
                 argument,
                 arg_constants.get(index).copied().unwrap_or_default(),
                 parameter,
@@ -22812,7 +23554,7 @@ fn first_bad_normal(
 /// `None` when the method cannot take this many arguments expanded, its last
 /// parameter is not an array, or every argument converts.
 fn first_bad_expanded(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22832,7 +23574,7 @@ fn first_bad_expanded(
             &**element
         };
         (!arg_applicable(
-            model,
+            binder,
             argument,
             arg_constants.get(index).copied().unwrap_or_default(),
             parameter,
@@ -22850,30 +23592,30 @@ fn first_bad_expanded(
 /// and every argument converts to its parameter (14.4.2.1); a `params` method is also
 /// applicable in expanded form, where the trailing arguments fill its array.
 fn is_applicable(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
     version: LanguageVersion,
 ) -> bool {
-    is_normal_applicable(model, method, arguments, arg_constants, version)
-        || (method.is_params && is_applicable_expanded(model, method, arguments, arg_constants, version))
+    is_normal_applicable(binder, method, arguments, arg_constants, version)
+        || (method.is_params && is_applicable_expanded(binder, method, arguments, arg_constants, version))
 }
 
 /// [`is_applicable`] for a call compiled at `version`: below C# 4 a default fills no parameter, so
 /// a candidate that needs one is not applicable, and what a reduction to the most derived tier
 /// asks before overload resolution must agree with what [`resolve_overload`] then answers.
 fn is_applicable_at(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
     version: LanguageVersion,
 ) -> bool {
     if version.supports(Feature::DefaultParameterValues) {
-        is_applicable(model, method, arguments, arg_constants, version)
+        is_applicable(binder, method, arguments, arg_constants, version)
     } else {
-        is_applicable(model, &method.without_defaults(), arguments, arg_constants, version)
+        is_applicable(binder, &method.without_defaults(), arguments, arg_constants, version)
     }
 }
 
@@ -22883,7 +23625,7 @@ fn is_applicable_at(
 /// `__arglist(...)` argument matches (csc: CS7036 when missing), so its effective arity
 /// is `parameters + 1` and the marker argument must close the list.
 fn is_normal_applicable(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22901,7 +23643,7 @@ fn is_normal_applicable(
                 .enumerate()
                 .all(|(i, (argument, parameter))| {
                     arg_applicable(
-                        model,
+                        binder,
                         argument,
                         arg_constants.get(i).copied().unwrap_or_default(),
                         parameter,
@@ -22917,14 +23659,14 @@ fn is_normal_applicable(
         .zip(&method.parameters)
         .enumerate()
         .all(|(i, (argument, parameter))| {
-            arg_applicable(model, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
+            arg_applicable(binder, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
         })
 }
 
 /// Whether a `params` method applies in expanded form (14.4.2.1): the leading fixed
 /// parameters convert, and every trailing argument converts to the array's element type.
 fn is_applicable_expanded(
-    model: &Model,
+    binder: &Binder,
     method: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22940,7 +23682,7 @@ fn is_applicable_expanded(
         .zip(&method.parameters[..supplied])
         .enumerate()
         .all(|(i, (argument, parameter))| {
-            arg_applicable(model, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
+            arg_applicable(binder, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
         })
     {
         return false;
@@ -22950,7 +23692,7 @@ fn is_applicable_expanded(
     };
     arguments.get(fixed..).unwrap_or(&[]).iter().enumerate().all(|(offset, argument)| {
         arg_applicable(
-            model,
+            binder,
             argument,
             arg_constants.get(fixed + offset).copied().unwrap_or_default(),
             element,
@@ -22962,7 +23704,7 @@ fn is_applicable_expanded(
 /// The single applicable candidate better than every other, or `None` when none
 /// is uniquely best.
 fn best_candidate<'a>(
-    model: &Model,
+    binder: &Binder,
     applicable: &[&'a MethodSymbol],
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
@@ -22971,7 +23713,7 @@ fn best_candidate<'a>(
     applicable.iter().copied().find(|&candidate| {
         applicable.iter().all(|&other| {
             core::ptr::eq(candidate, other)
-                || is_better(model, candidate, other, arguments, arg_constants, version)
+                || is_better(binder, candidate, other, arguments, arg_constants, version)
         })
     })
 }
@@ -23025,13 +23767,13 @@ struct Judged<'a> {
 
 impl<'a> Judged<'a> {
     fn positional(
-        model: &Model,
+        binder: &Binder,
         method: &'a MethodSymbol,
         arguments: &[TypeSymbol],
         arg_constants: &[ArgumentConstant],
         version: LanguageVersion,
     ) -> Judged<'a> {
-        let normal = is_normal_applicable(model, method, arguments, arg_constants, version);
+        let normal = is_normal_applicable(binder, method, arguments, arg_constants, version);
         let declared = method.parameters.len();
         let fixed = if normal { declared } else { declared.saturating_sub(1) };
         Judged {
@@ -23047,7 +23789,7 @@ impl<'a> Judged<'a> {
     /// A call with named arguments. `own` is the call in `method`'s parameter order, which is what
     /// applicability and the form are judged on; the types are put back in the arguments' order.
     fn named(
-        model: &Model,
+        binder: &Binder,
         method: &'a MethodSymbol,
         own: &[TypeSymbol],
         own_constants: &[ArgumentConstant],
@@ -23058,7 +23800,7 @@ impl<'a> Judged<'a> {
         let params_slot = declared.saturating_sub(1);
         let filled = map_arguments(method, names).unwrap_or_default();
         let params_omitted = method.is_params && filled.get(params_slot).is_some_and(Option::is_none);
-        let normal = !params_omitted && is_normal_applicable(model, method, own, own_constants, version);
+        let normal = !params_omitted && is_normal_applicable(binder, method, own, own_constants, version);
         Self::mapped(method, &filled, names.len(), normal)
     }
 
@@ -23131,8 +23873,8 @@ impl<'a> Judged<'a> {
         ) else {
             return None;
         };
-        let left = self.specificity_types(left, version);
-        let right = other.specificity_types(right, version);
+        let left = self.specificity_types(&left.parameters, version);
+        let right = other.specificity_types(&right.parameters, version);
         if more_specific(&left, &right) {
             Some(true)
         } else if more_specific(&right, &left) {
@@ -23254,16 +23996,16 @@ impl<'a> Judged<'a> {
 
 /// Whether `c1` is a better function member than `c2` for a positional argument list (12.6.4.3).
 fn is_better(
-    model: &Model,
+    binder: &Binder,
     c1: &MethodSymbol,
     c2: &MethodSymbol,
     arguments: &[TypeSymbol],
     arg_constants: &[ArgumentConstant],
     version: LanguageVersion,
 ) -> bool {
-    Judged::positional(model, c1, arguments, arg_constants, version).is_better_than(
-        model,
-        &Judged::positional(model, c2, arguments, arg_constants, version),
+    Judged::positional(binder, c1, arguments, arg_constants, version).is_better_than(
+        &binder.model,
+        &Judged::positional(binder, c2, arguments, arg_constants, version),
         arguments,
         version,
     )
@@ -23503,7 +24245,7 @@ fn user_conversion_exists(
             }
             if let Some(info) = model.get_by_symbol(&ty) {
                 let found = info.methods.iter().any(|method| {
-                    if &*method.name != "op_Implicit" || method.parameters.len() != 1 {
+                    if !method.is_operator || &*method.name != "op_Implicit" || method.parameters.len() != 1 {
                         return false;
                     }
                     let (parameter, result) = (&method.parameters[0], &method.return_type);
@@ -23702,7 +24444,7 @@ fn definition_of(ty: &TypeSymbol) -> TypeSymbol {
 /// the arity in a second time and ask the model for `` Holder`1`1 ``. That misses, the field falls
 /// back to a path with no `TypeSpec` to parent on, and the write is refused with a message about a
 /// field outside this module -- which is the shape this whole function exists to stop.
-fn self_instantiation(declaring: &TypeSymbol, type_parameters: &[Box<str>]) -> Option<TypeSymbol> {
+fn self_instantiation(declaring: &TypeSymbol, type_parameters: &[TypeParameterSymbol]) -> Option<TypeSymbol> {
     let TypeSymbol::Named(parts) = declaring else {
         return None;
     };
@@ -23716,7 +24458,7 @@ fn self_instantiation(declaring: &TypeSymbol, type_parameters: &[Box<str>]) -> O
         definition: definition.into_boxed_slice(),
         arguments: type_parameters
             .iter()
-            .map(|parameter| TypeSymbol::Named(alloc::vec![parameter.clone()].into_boxed_slice()))
+            .map(TypeParameterSymbol::as_type)
             .collect(),
     })
 }
@@ -24265,7 +25007,9 @@ impl WritePosition {
             WritePosition::Assignment
             | WritePosition::Step
             | WritePosition::Reference(RefPosition::Reassignment) => WriteUse::Assign,
-            WritePosition::Reference(RefPosition::Argument) => WriteUse::Reference,
+            WritePosition::Reference(
+                RefPosition::Argument | RefPosition::ReadOnlyInitializer | RefPosition::ByValueInitializer,
+            ) => WriteUse::Reference,
             WritePosition::Reference(RefPosition::Return) => WriteUse::Return,
         }
     }
@@ -25157,6 +25901,7 @@ mod tests {
         });
         widget.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -25597,6 +26342,7 @@ mod tests {
         });
         widget.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -26543,6 +27289,7 @@ mod tests {
         ) -> MethodSymbol {
             MethodSymbol {
                 is_accessor: false,
+                is_operator: false,
                 return_tuple_names: Vec::new(),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
@@ -26920,6 +27667,7 @@ mod tests {
         let int = || TypeSymbol::Special(SpecialType::Int32);
         let accessor = |name: &str, parameters: Vec<TypeSymbol>| MethodSymbol {
             is_accessor: true,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -28296,6 +29044,7 @@ mod tests {
         let mut calc = TypeInfo::new("", "Calc", TypeKind::Class);
         calc.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,

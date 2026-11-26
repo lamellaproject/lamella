@@ -5,7 +5,7 @@ use lamella_regexp::Fuel;
 
 use crate::interpreter::{Completion, Interpreter};
 use crate::object::{Object, Property, PropertyKey, PropertyKind};
-use crate::string_value::JsString;
+use crate::string_value::{JsString, JsStringBuilder};
 use crate::value::{JsValue, ObjectId};
 use crate::{String, Vec};
 
@@ -1009,8 +1009,8 @@ fn replace_all_matches(
         }
     }
 
-    let units = subject.units().to_vec();
-    let mut out = JsString::new();
+    let units = subject.units();
+    let mut out = JsStringBuilder::new();
     let mut copied = 0usize;
 
     for result in matches {
@@ -1095,16 +1095,22 @@ fn replace_all_matches(
         };
 
         if position >= copied {
-            out.extend_from(&JsString::from_units(&units[copied..position]));
-            out.extend_from(&replaced);
+            if let Err(abrupt) = interpreter.append_units(&mut out, &units[copied..position]) {
+                return abrupt;
+            }
+            if let Err(abrupt) = interpreter.append_units(&mut out, replaced.units()) {
+                return abrupt;
+            }
             copied = position + matched.len();
         }
     }
 
     if copied < units.len() {
-        out.extend_from(&JsString::from_units(&units[copied..]));
+        if let Err(abrupt) = interpreter.append_units(&mut out, &units[copied..]) {
+            return abrupt;
+        }
     }
-    Completion::Normal(JsValue::String(out))
+    Completion::Normal(JsValue::String(out.finish()))
 }
 
 /// `GetSubstitution`: the `$` language inside a replacement string.
@@ -1138,40 +1144,42 @@ pub(crate) fn get_substitution(
     let subject_units = subject.units();
     let tail = position + matched.len();
 
-    let mut out = JsString::new();
+    let mut out = JsStringBuilder::new();
     let mut index = 0usize;
 
     while index < template_units.len() {
         let unit = template_units[index];
         if unit != 0x24 {
-            out.push_code_unit(unit);
-            index += 1;
+            let run = template_units[index..].iter().position(|&unit| unit == 0x24);
+            let end = run.map_or(template_units.len(), |offset| index + offset);
+            interpreter.append_units(&mut out, &template_units[index..end])?;
+            index = end;
             continue;
         }
 
         let next = template_units.get(index + 1).copied();
         match next {
             Some(0x24) => {
-                out.push_code_unit(0x24);
+                interpreter.append_units(&mut out, &[0x24])?;
                 index += 2;
             }
             Some(0x26) => {
-                out.extend_from(matched);
+                interpreter.append_units(&mut out, matched.units())?;
                 index += 2;
             }
             Some(0x60) => {
-                out.extend_from(&JsString::from_units(&subject_units[..position]));
+                interpreter.append_units(&mut out, &subject_units[..position])?;
                 index += 2;
             }
             Some(0x27) => {
                 let from = tail.min(subject_units.len());
-                out.extend_from(&JsString::from_units(&subject_units[from..]));
+                interpreter.append_units(&mut out, &subject_units[from..])?;
                 index += 2;
             }
             Some(0x3C) => {
                 match named {
                     JsValue::Undefined => {
-                        out.push_code_unit(0x24);
+                        interpreter.append_units(&mut out, &[0x24])?;
                         index += 1;
                     }
                     _ => {
@@ -1181,7 +1189,7 @@ pub(crate) fn get_substitution(
                             .map(|offset| index + 2 + offset);
                         match close {
                             None => {
-                                out.push_code_unit(0x24);
+                                interpreter.append_units(&mut out, &[0x24])?;
                                 index += 1;
                             }
                             Some(close) => {
@@ -1199,7 +1207,7 @@ pub(crate) fn get_substitution(
                                 };
                                 if !matches!(value, JsValue::Undefined) {
                                     let text = interpreter.to_string_value(&value)?;
-                                    out.extend_from(&text);
+                                    interpreter.append_units(&mut out, text.units())?;
                                 }
                                 index = close + 1;
                             }
@@ -1218,24 +1226,24 @@ pub(crate) fn get_substitution(
                     Some(value) if value >= 1 && value <= captures.len() => (value, 3),
                     _ if first >= 1 && first <= captures.len() => (first, 2),
                     _ => {
-                        out.push_code_unit(0x24);
+                        interpreter.append_units(&mut out, &[0x24])?;
                         index += 1;
                         continue;
                     }
                 };
                 if let Some(Some(text)) = captures.get(group - 1) {
-                    out.extend_from(text);
+                    interpreter.append_units(&mut out, text.units())?;
                 }
                 index += width;
             }
             _ => {
-                out.push_code_unit(0x24);
+                interpreter.append_units(&mut out, &[0x24])?;
                 index += 1;
             }
         }
     }
 
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// `RegExp.prototype[@@split]`.

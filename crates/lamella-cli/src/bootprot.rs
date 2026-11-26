@@ -604,7 +604,7 @@ from the part whose serial number is 0123456789abcdef0011223344556677:
             Some(serial)
         );
         for other in [
-            "arduino-zero-XTS10BBAM6YK0R442KSF-user-row-2026-09-23.bin",
+            "arduino-zero-XTS01ABCDEF23456GHIJ-user-row-2026-09-23.bin",
             "arduino-zero-user-row-0123456789abcdef0011223344556677.bin",
             "arduino-zero-user-row-+123456789abcdef0011223344556677-x.bin",
             "row.bin",

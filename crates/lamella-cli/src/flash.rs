@@ -2201,8 +2201,8 @@ mod tests {
     /// Asserting the NOUN rather than the whole sentence is what makes this cheap enough to keep:
     /// the usage may be rewritten freely, and it may not stop naming the thing the verb asks for.
     /// **AND IT MUST NOT ASK FOR SOURCE.** The positive check above passes on a usage that says
-    /// `<image>` and then goes on to describe compiling one, which is exactly the state this was
-    /// found in. `flash` takes what `build` produced; `deploy` is the verb that compiles.
+    /// `<image>` and then goes on to describe compiling one. `flash` takes what `build` produced;
+    /// `deploy` is the verb that compiles.
     /// **A BOARD WITH ITS OWN DEBUGGER IS NEVER AMBIGUOUS WITH AN EXTERNAL PROBE**, and this is
     /// the assertion that keeps it that way.
     ///
@@ -2254,10 +2254,11 @@ mod tests {
     ///
     /// It is the state a reader is most likely to misread, because the write succeeded and the
     /// board is running: nothing about the outcome hints that a check the route CAN do was not done.
-    /// **THE INVARIANT THAT REPLACED A SECOND PREDICATE.** The wording tests above are only as
-    /// honest as the verification handed to them, so this asserts the thing that actually decides
-    /// it: the volume mechanism declares its own impossibility by answering `None`, which is what
-    /// makes a "verified" sentence unreachable on that route rather than merely unwritten.
+    /// **AN INVARIANT RATHER THAN A SECOND PREDICATE.** The wording tests are only as honest as the
+    /// verification handed to them: `completion_line` takes its wording from the report's
+    /// verification, and the volume mechanism declares its own impossibility by answering `None`
+    /// to a read-back (asserted in `lamella-flash-routes`), which is what makes a "verified"
+    /// sentence unreachable on that route rather than merely unwritten.
     ///
     /// **AN UNSTAMPED RP2350 IMAGE MUST BE REFUSED HERE, BECAUSE THE BOARD WILL NOT SAY ANYTHING.**
     /// The bootrom scans the first 4 KB for a PICOBIN block and, finding none, does not boot: no

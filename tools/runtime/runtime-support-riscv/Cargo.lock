@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "lamella-alloc"
+version = "0.6.0"
+
+[[package]]
 name = "lamella-board-buses"
 version = "0.6.0"
 
@@ -14,6 +18,7 @@ version = "0.6.0"
 name = "lamella-runtime-support-riscv"
 version = "0.0.0"
 dependencies = [
+ "lamella-alloc",
  "lamella-board-buses",
  "lamella-decimal",
  "lamella-softmath",

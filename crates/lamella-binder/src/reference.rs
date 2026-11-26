@@ -8,12 +8,12 @@ use crate::symbols::{
     Accessibility, EventSymbol, FieldSymbol, MethodSymbol, Model, PropertySymbol, TypeInfo,
     TypeKind, Variance,
 };
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use lamella_metadata::flags::{
-    method_is_abstract, method_is_final, method_is_newslot, method_is_virtual,
+    method_is_abstract, method_is_final, method_is_newslot, method_is_static, method_is_virtual,
 };
 use lamella_metadata::tables::table;
 use lamella_metadata::{Assembly, ConstantValue, SigType, TypeName};
@@ -50,6 +50,8 @@ pub fn load_references(references: &[Assembly], compiling_assembly: &str) -> Mod
 /// the reference can grant it the `internal` half. Pass `""` where there is no output assembly
 /// (a diagnostics-only bind): no friend declaration can match it, which is the strict answer.
 pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly: &str) {
+    let reference = model.references;
+    model.references += 1;
     let internals_visible = !compiling_assembly.is_empty()
         && assembly
             .friend_assemblies()
@@ -72,6 +74,7 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
         "System.Runtime.CompilerServices",
         "IsByRefLikeAttribute",
     );
+    let readonly = assembly.tokens_with_attribute("System.Runtime.CompilerServices", "IsReadOnlyAttribute");
     let constants = assembly.constants();
     // Accessor identity comes from metadata associations, not a get_/set_ naming convention.
     let accessor_methods: BTreeSet<u32> =
@@ -81,43 +84,53 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
             .map(|row| row.raw(1))
             .collect();
     for type_def in assembly.type_defs() {
-        let own_parameters: &[&str] = type_parameters
-            .get(&type_def.token().row())
-            .map_or(&[], Vec::as_slice);
+        let token = type_def.token();
+        let owner = TypeParameterOwner::Metadata { reference, declaration: token };
+        let own_parameters = owner.parameters(0,
+            type_parameters.get(&token.row()).into_iter().flatten().copied(),
+        );
         if let Some(info) = type_info(
             assembly,
             &type_def,
             &param_array,
             &conditional,
             &method_type_parameters,
-            own_parameters,
+            &constraints,
+            reference,
+            &own_parameters,
             &required_members,
             &sets_required,
             &by_ref_like,
+            &readonly,
             &constants,
             &accessor_methods,
             internals_visible,
         ) {
             let mut info = info;
-            if let Some(names) = type_parameters.get(&type_def.token().row()) {
-                info.type_parameters = names.iter().map(|&name| Box::from(name)).collect();
+            if !own_parameters.is_empty() {
                 let owner = type_def.token().row() << 1;
-                info.type_parameter_variance = (0..info.type_parameters.len())
+                info.type_parameter_variance = (0..own_parameters.len())
                     .map(|number| match constraints.get(&(owner, number as u32)).map(|entry| entry.0 & 3) {
                         Some(1) => Variance::Covariant,
                         Some(2) => Variance::Contravariant,
                         _ => Variance::Invariant,
                     })
                     .collect();
-                info.type_parameter_constraints = (0..info.type_parameters.len())
+                info.type_parameter_constraints = (0..own_parameters.len())
                     .map(|number| {
-                        decode_constraints(assembly, constraints.get(&(owner, number as u32)))
+                        decode_constraints(assembly, constraints.get(&(owner, number as u32)), &[], &own_parameters)
                     })
                     .collect();
+                info.type_parameters = own_parameters;
             }
             model.insert(info);
         }
     }
+    let core_library = assembly.assembly_name().filter(|_| {
+        assembly.find_type("System", "Object")
+            .is_some_and(|object| !object.is_interface() && object.extends().is_nil())
+    });
+    model.record_array_bases(core_library);
 }
 
 /// Turns one imported parameter's `(flags, constraint tokens)` into the binder's model.
@@ -129,6 +142,8 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
 fn decode_constraints(
     assembly: &Assembly,
     entry: Option<&(u32, Vec<lamella_token::Token>)>,
+    method_parameters: &[TypeParameterSymbol],
+    type_parameters: &[TypeParameterSymbol],
 ) -> TypeParameterConstraints {
     let mut result = TypeParameterConstraints::default();
     let Some((flags, tokens)) = entry else {
@@ -144,7 +159,7 @@ fn decode_constraints(
             result.unmanaged = true;
             continue;
         }
-        let symbol = token_type_symbol(assembly, token);
+        let symbol = signature_token_type(assembly, token, method_parameters, type_parameters);
         if symbol.is_error() {
             continue;
         }
@@ -196,10 +211,13 @@ fn type_info(
     param_array: &BTreeSet<u32>,
     conditional: &BTreeMap<u32, Vec<Box<str>>>,
     method_type_parameters: &BTreeMap<u32, Vec<&str>>,
-    own_parameters: &[&str],
+    constraints: &BTreeMap<(u32, u32), (u32, Vec<Token>)>,
+    reference: usize,
+    own_parameters: &[TypeParameterSymbol],
     required_members: &BTreeSet<lamella_token::Token>,
     sets_required: &BTreeSet<lamella_token::Token>,
     by_ref_like: &BTreeSet<lamella_token::Token>,
+    readonly: &BTreeSet<Token>,
     constants: &BTreeMap<lamella_token::Token, ConstantValue>,
     accessor_methods: &BTreeSet<u32>,
     internals_visible: bool,
@@ -219,13 +237,21 @@ fn type_info(
     let namespace: &str = &namespace;
     let extends = type_def.extends();
     let base = (!extends.is_nil())
-        .then(|| base_type_symbol(assembly, extends, own_parameters))
+        .then(|| signature_token_type(assembly, extends, &[], own_parameters))
         .filter(|symbol| !symbol.is_error());
+    // Every enum type derives from the class System.Enum (ECMA-334 2nd ed 21.4),
+    // which is not itself an enum type (ECMA-334 4th ed 21.4; C# 3.0 spec, 14.4;
+    // C# 4.0 spec, 14.4; ECMA-334 5th ed 19.5; 6th ed 18.5; 7th ed 19.5).
+    // These clauses cover C# 1-7.3. System.Enum's immediate base is System.ValueType, whereas
+    // an enum type's immediate base is System.Enum (ECMA-335 1st ed II.13.3;
+    // 4th ed II.14.3).
     let kind = if type_def.is_interface() {
         TypeKind::Interface
     } else if is_base(&base, "System", "Enum") {
         TypeKind::Enum
-    } else if is_base(&base, "System", "ValueType") {
+    } else if is_base(&base, "System", "ValueType")
+        && !(namespace == "System" && name == "Enum")
+    {
         TypeKind::Struct
     } else if is_base(&base, "System", "MulticastDelegate") || is_base(&base, "System", "Delegate") {
         TypeKind::Delegate
@@ -247,7 +273,7 @@ fn type_info(
         info.base = Some(base);
     }
     for interface in type_def.interfaces() {
-        let symbol = base_type_symbol(assembly, interface, own_parameters);
+        let symbol = signature_token_type(assembly, interface, &[], own_parameters);
         if !symbol.is_error() {
             info.bases.push(symbol);
         }
@@ -299,9 +325,10 @@ fn type_info(
             info.undecodable_members.push(method_name.into());
             continue;
         };
-        let method_own_parameters: &[&str] = method_type_parameters
-            .get(&method.rid())
-            .map_or(&[], Vec::as_slice);
+        let owner = TypeParameterOwner::Metadata { reference, declaration: method.token() };
+        let method_own_parameters = owner.parameters(0,
+            method_type_parameters.get(&method.rid()).into_iter().flatten().copied(),
+        );
         let returns_init_only = signature
             .return_type_required_modifiers
             .iter()
@@ -316,6 +343,11 @@ fn type_info(
             .collect();
         let symbol = MethodSymbol {
             is_accessor: accessor_methods.contains(&method.rid()),
+            // CLI operators carry SpecialName as well as their operator name
+            // (ECMA-335 1st ed I.9.3 and 4th ed I.10.3).
+            is_operator: method.flags() & 0x0800 != 0
+                && method_is_static(method.flags())
+                && method_name.starts_with("op_"),
             return_tuple_names: Vec::new(),
             explicit_interface: None,
             return_required_modifiers,
@@ -323,20 +355,21 @@ fn type_info(
             return_type: sigtype_to_symbol(
                 assembly,
                 &signature.return_type,
-                method_own_parameters,
+                &method_own_parameters,
                 own_parameters,
             ),
             parameters: signature
                 .parameters
                 .iter()
                 .map(|parameter| {
-                    sigtype_to_symbol(assembly, parameter, method_own_parameters, own_parameters)
+                    sigtype_to_symbol(assembly, parameter, &method_own_parameters, own_parameters)
                 })
                 .collect(),
             parameter_info: imported_parameter_info(
                 &method,
                 signature.parameters.len(),
                 constants,
+                readonly,
             ),
             is_static: !signature.has_this,
             is_params: method
@@ -349,11 +382,11 @@ fn type_info(
             is_sealed: method_is_final(method.flags()),
             accessibility: member_accessibility(method.flags()),
             uninstantiated_parameters: None,
-            type_parameters: method_type_parameters
-                .get(&method.rid())
-                .map(|names| names.iter().map(|&name| Box::from(name)).collect())
-                .unwrap_or_default(),
-            type_parameter_constraints: Vec::new(),
+            type_parameter_constraints: method_own_parameters.iter().map(|slot| {
+                let owner = (method.rid() << 1) | 1;
+                decode_constraints(assembly, constraints.get(&(owner, slot.position)), &method_own_parameters, own_parameters)
+            }).collect(),
+            type_parameters: method_own_parameters,
             conditional: conditional.get(&method.rid()).cloned().unwrap_or_default(),
             sets_required_members: sets_required.contains(&method.token()),
         };
@@ -441,14 +474,16 @@ fn type_info(
 /// Maps a referenced member's access flags (the low 3 bits) to an accessibility, over the full
 /// `MemberAccess` mask (II.23.1.5 / II.23.1.10). `FamANDAssem` maps to the most restrictive
 /// answer, since it is inaccessible from another assembly whatever the reference says.
-/// The declared names and `ref`/`out` modes of an imported method's parameters, read from the
-/// `Param` table (II.22.33).
+/// The names, passing modes, and defaults of an imported method's parameters. The
+/// `Param` row carries the flags (ECMA-335 4th ed II.22.33 and 6th ed II.22.33).
+/// A by-reference input marked with `IsReadOnlyAttribute` represents an `in` parameter.
 ///
 /// TWO DETAILS THAT ARE NOT OPTIONAL. **`Sequence` 0 is the RETURN value**, not the first
 /// parameter, and parameters are numbered from 1 -- so the rows are placed BY SEQUENCE rather than
 /// by iteration order, or every name would be off by one for any method whose return value carries
-/// a row. And **`ref` and `out` are the same type in a signature** (`T&`); only the `Out` flag
-/// (0x0002) separates them, which is exactly the fact CS1620 exists to report.
+/// a row. A by-reference parameter is an output parameter when its `Out` bit is set and its
+/// `In` bit is clear. A by-reference parameter with both bits set matches `ref` in an
+/// interface implementation.
 ///
 /// A row may be absent or unnamed -- a reference assembly is not obliged to carry names -- so any
 /// slot it does not fill stays empty, and [`MethodSymbol::parameter_name`] reports that as "not
@@ -458,8 +493,10 @@ fn imported_parameter_info(
     method: &lamella_metadata::Method,
     count: usize,
     constants: &BTreeMap<lamella_token::Token, ConstantValue>,
+    readonly: &BTreeSet<Token>,
 ) -> Vec<crate::symbols::ParameterInfo> {
     use crate::symbols::{ParameterInfo, ParameterMode};
+    const PARAM_IN: u32 = 0x0001;
     const PARAM_OUT: u32 = 0x0002;
     let mut info = alloc::vec![ParameterInfo::required("".into(), ParameterMode::Value); count];
     let mut any = false;
@@ -475,8 +512,12 @@ fn imported_parameter_info(
             slot.name = name.into();
             any = true;
         }
-        if param.flags() & PARAM_OUT != 0 {
+        let flags = param.flags() & (PARAM_IN | PARAM_OUT);
+        if flags == PARAM_OUT {
             slot.mode = ParameterMode::Out;
+            any = true;
+        } else if flags == PARAM_IN && readonly.contains(&param.token()) {
+            slot.mode = ParameterMode::In;
             any = true;
         }
         if let Some(value) = constants.get(&param.token()).cloned()
@@ -579,8 +620,8 @@ fn constant_to_literal(value: ConstantValue) -> Option<Literal> {
 fn sigtype_to_symbol(
     assembly: &Assembly,
     sig: &SigType,
-    method_parameters: &[&str],
-    declaring_parameters: &[&str],
+    method_parameters: &[TypeParameterSymbol],
+    declaring_parameters: &[TypeParameterSymbol],
 ) -> TypeSymbol {
     if let Some(special) = primitive_symbol(sig) {
         return special;
@@ -597,14 +638,10 @@ fn sigtype_to_symbol(
         SigType::Array { element, rank } => recur(element).into_array(*rank),
         SigType::ByRef(referent) => TypeSymbol::ByRef(Box::new(recur(referent))),
         SigType::Pointer(referent) => TypeSymbol::Pointer(Box::new(recur(referent))),
-        SigType::MVar(index) => match method_parameters.get(*index as usize) {
-            Some(name) => TypeSymbol::Named([Box::from(*name)].into()),
-            None => TypeSymbol::Error,
-        },
-        SigType::Var(index) => match declaring_parameters.get(*index as usize) {
-            Some(name) => TypeSymbol::Named([Box::from(*name)].into()),
-            None => TypeSymbol::Error,
-        },
+        SigType::MVar(index) => method_parameters.get(*index as usize)
+            .map_or(TypeSymbol::Error, TypeParameterSymbol::as_type),
+        SigType::Var(index) => declaring_parameters.get(*index as usize)
+            .map_or(TypeSymbol::Error, TypeParameterSymbol::as_type),
         SigType::GenericInst {
             definition,
             arguments,
@@ -689,10 +726,15 @@ fn primitive_symbol(sig: &SigType) -> Option<TypeSymbol> {
 /// than asking for a name that does not exist.
 ///
 /// `own_parameters` names the DECLARING type's `!n`, which a base's arguments mention.
-fn base_type_symbol(assembly: &Assembly, token: Token, own_parameters: &[&str]) -> TypeSymbol {
+fn signature_token_type(
+    assembly: &Assembly,
+    token: Token,
+    method_parameters: &[TypeParameterSymbol],
+    own_parameters: &[TypeParameterSymbol],
+) -> TypeSymbol {
     if token.table() == table::TYPE_SPEC {
         return match assembly.type_spec_signature(token) {
-            Some(signature) => sigtype_to_symbol(assembly, &signature, &[], own_parameters),
+            Some(signature) => sigtype_to_symbol(assembly, &signature, method_parameters, own_parameters),
             None => TypeSymbol::Error,
         };
     }
@@ -831,6 +873,42 @@ mod tests {
         assert!(actual.has_getter && actual.has_setter);
         assert!(info.methods.iter().filter(|method| method.name.ends_with("Ordinary"))
             .all(|method| !method.is_accessor));
+    }
+
+    #[test]
+    fn imported_signature_slots_keep_their_declaring_type_and_method() {
+        use lamella_pe::{ImageBuilder, TypeSig, generic_method_signature};
+
+        let mut image = ImageBuilder::new("library.dll", "library");
+        let object = image.object_type();
+        let global = image.add_type("", "T", object, 1);
+        let owner = image.add_type("", "Host`1", object, 0x81);
+        image.add_generic_param(owner, 0, 0, "T");
+        for extra in [TypeSig::Int32, TypeSig::String] {
+            let signature = generic_method_signature(true, 1, &[
+                TypeSig::Var(0), TypeSig::MVar(0), TypeSig::Class(global), extra,
+            ], &TypeSig::MVar(0));
+            let method = image.add_abstract_method("Mix", &signature, 0x446, &[]);
+            image.add_generic_param(method, 0, 0, "T");
+        }
+        let bytes = image.finish(Token::new(0, 0), true);
+        let assembly = Assembly::read(&bytes).expect("generic reference");
+        let model = load_references(&[assembly], "consumer");
+        let info = model.get("", "Host`1").unwrap();
+        let first = &info.methods[0];
+        let second = &info.methods[1];
+        assert_ne!(first.parameters[0], first.parameters[1]);
+        assert_ne!(first.parameters[0], first.parameters[2]);
+        assert_ne!(first.parameters[1], first.parameters[2]);
+        assert_eq!(first.parameters[0], second.parameters[0]);
+        assert_ne!(first.parameters[1], second.parameters[1]);
+
+        let int = TypeSymbol::special(SpecialType::Int32);
+        let string = TypeSymbol::special(SpecialType::String);
+        let closed = info.instantiate(core::slice::from_ref(&int)).unwrap();
+        let method = closed.methods[0].instantiate(core::slice::from_ref(&string)).unwrap();
+        assert_eq!(method.return_type, string);
+        assert_eq!(method.parameters, [int.clone(), string, named_symbol("", "T"), int]);
     }
 
     #[test]

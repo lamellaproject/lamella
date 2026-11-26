@@ -1,6 +1,6 @@
 //! The object heap: a realm that may live in flash, and everything a program allocated.
 
-use crate::Vec;
+use crate::{Box, Vec};
 use crate::object::Object;
 use crate::value::ObjectId;
 
@@ -10,6 +10,19 @@ use crate::value::ObjectId;
 /// cannot be a real slot, since a heap with that many objects has already exhausted the id space.
 const NOT_PROMOTED: u32 = u32::MAX;
 
+/// How many objects one chunk of [`Heap::program`] holds, as a power of two: an index splits into a
+/// chunk and a place in it with a shift and a mask.
+const CHUNK_BITS: u32 = 5;
+
+/// Objects per chunk. A chunk is reserved whole when the first object lands in it and never grows,
+/// so making an object never moves the ones already made, and the largest block the table ever asks
+/// the allocator for is one chunk.
+///
+/// A chunk is a fixed array rather than a vector, so a place in it, masked to the chunk's size, is
+/// in bounds by construction and costs no check: an id resolves with one shift, one mask and one
+/// check against the directory.
+const CHUNK: usize = 1 << CHUNK_BITS;
+
 /// The object table: `ObjectId` resolution, and the write barrier for whole objects.
 ///
 /// See the module header. The fields are private ON PURPOSE and that is load-bearing: the only way
@@ -17,10 +30,11 @@ const NOT_PROMOTED: u32 = u32::MAX;
 pub(crate) struct Heap {
     /// The realm, emitted at build time and read where it lies.
     ///
-    /// **EMPTY until the build-time tables exist**, which is the state every configuration is in
-    /// today. With it empty every id falls through to [`Self::program`] and this whole type is the
-    /// `Vec<Object>` it replaced -- which is what lets the addressing land, and be exercised by the
-    /// entire suite, before the tables that fill it.
+    /// **EMPTY in every configuration.** The generated realm does not live here: `Interpreter::new`
+    /// allocates each of its descriptors as an ordinary program object backed by that descriptor.
+    /// Only a test fills this slice ([`Self::with_resident`]), to exercise it and the promotion
+    /// map. With it empty every id falls through to [`Self::program`] and this type is a plain
+    /// object table.
     resident: &'static [Object],
     /// For each resident object, the [`Self::copies`] slot that has superseded it, or
     /// [`NOT_PROMOTED`].
@@ -32,24 +46,40 @@ pub(crate) struct Heap {
     /// Addressed only through `promoted`, so it may reallocate freely: a promotion records an
     /// INDEX, never a pointer.
     copies: Vec<Object>,
-    /// Everything the running program allocated, at ids `resident.len()..`.
-    program: Vec<Object>,
+    /// Everything the running program allocated, at ids `resident.len()..`, in chunks of [`CHUNK`].
+    ///
+    /// Every chunk but the last is full, and an object's place never changes once it is made. Only
+    /// this directory of chunks grows by doubling, and it is one pointer per chunk.
+    program: Vec<Box<[Object; CHUNK]>>,
+    /// How many objects the program has made. The last chunk's places past it hold empty objects
+    /// that no id reaches.
+    made: usize,
+}
+
+/// A chunk of empty objects, made in place: the slots are collected to exactly [`CHUNK`] and the
+/// block is then retyped, not copied, so no chunk-sized value passes through the stack.
+fn new_chunk() -> Box<[Object; CHUNK]> {
+    let slots: Vec<Object> = (0..CHUNK).map(|_| Object::new(None)).collect();
+    match slots.into_boxed_slice().try_into() {
+        Ok(chunk) => chunk,
+        Err(_) => unreachable!("a chunk is collected from exactly CHUNK slots"),
+    }
 }
 
 impl Heap {
     /// A heap with no flash-resident realm: every object is allocated in RAM.
     ///
-    /// `hint` pre-sizes [`Self::program`]. Pre-sizing rather than letting it double is not a style
-    /// choice -- section 9.3 measures that a block over `lamella-heap`'s 20,480-byte top class is
-    /// carved from the frontier and never returns, and the object table's final doubling asked for
-    /// 73,728 contiguous bytes having already abandoned 36,864.
+    /// `hint` is how many objects are expected; it sizes the directory of chunks, so that directory
+    /// does not double while the realm is built. The chunks themselves are reserved one at a time,
+    /// as objects arrive.
     #[must_use]
     pub(crate) fn new(hint: usize) -> Self {
         Self {
             resident: &[],
             promoted: Vec::new(),
             copies: Vec::new(),
-            program: Vec::with_capacity(hint),
+            program: Vec::with_capacity(hint.div_ceil(CHUNK)),
+            made: 0,
         }
     }
 
@@ -66,6 +96,7 @@ impl Heap {
             promoted: crate::vec![NOT_PROMOTED; resident.len()],
             copies: Vec::new(),
             program: Vec::new(),
+            made: 0,
         }
     }
 
@@ -76,7 +107,7 @@ impl Heap {
     /// and a residency figure that used this one would report no saving at all.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.resident.len() + self.program.len()
+        self.resident.len() + self.made
     }
 
     /// How many objects the realm holds in flash. Zero until the tables exist.
@@ -94,7 +125,7 @@ impl Heap {
     /// How many `Object` structs are actually in RAM: the promoted copies and the program's own.
     #[must_use]
     pub(crate) fn ram_objects(&self) -> usize {
-        self.copies.len() + self.program.len()
+        self.copies.len() + self.made
     }
 
     /// The bytes the RAM-side object tables have RESERVED, which is what the allocator was made to
@@ -102,7 +133,8 @@ impl Heap {
     /// [`Object::property_store_bytes`] gives.
     #[must_use]
     pub(crate) fn ram_table_bytes(&self) -> usize {
-        (self.copies.capacity() + self.program.capacity()) * core::mem::size_of::<Object>()
+        (self.copies.capacity() + self.program.len() * CHUNK) * core::mem::size_of::<Object>()
+            + self.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>()
             + self.promoted.capacity() * core::mem::size_of::<u32>()
     }
 
@@ -127,8 +159,13 @@ impl Heap {
     }
 
     pub(crate) fn allocate(&mut self, object: Object) -> ObjectId {
-        self.program.push(object);
-        ObjectId((self.resident.len() + self.program.len() - 1) as u32)
+        let id = ObjectId((self.resident.len() + self.made) as u32);
+        if self.made % CHUNK == 0 {
+            self.program.push(new_chunk());
+        }
+        self.program[self.made >> CHUNK_BITS][self.made & (CHUNK - 1)] = object;
+        self.made += 1;
+        id
     }
 
     /// Reading. Incapable of promoting anything, on either side of the split.
@@ -143,7 +180,9 @@ impl Heap {
                 &self.copies[slot as usize]
             };
         }
-        &self.program[index - self.resident.len()]
+        let index = index - self.resident.len();
+        assert!(index < self.made, "no object has the id {}", id.0);
+        &self.program[index >> CHUNK_BITS][index & (CHUNK - 1)]
     }
 
     /// Writing, and **the only way to obtain a `&mut Object` in the engine.**
@@ -162,7 +201,9 @@ impl Heap {
             }
             return &mut self.copies[slot as usize];
         }
-        &mut self.program[index - self.resident.len()]
+        let index = index - self.resident.len();
+        assert!(index < self.made, "no object has the id {}", id.0);
+        &mut self.program[index >> CHUNK_BITS][index & (CHUNK - 1)]
     }
 
     /// Every addressable object in id order, resolving each id the way [`Self::get`] would.
@@ -179,7 +220,7 @@ impl Heap {
                     &self.copies[slot as usize]
                 }
             })
-            .chain(self.program.iter())
+            .chain(self.program.iter().flat_map(|chunk| chunk.iter()).take(self.made))
     }
 
     /// Every object that is in RAM, which is what a residency figure counts.
@@ -188,7 +229,7 @@ impl Heap {
     /// 462 objects whether they are resident or not, and this walks only what was paid for.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn iter_ram(&self) -> impl Iterator<Item = &Object> {
-        self.copies.iter().chain(self.program.iter())
+        self.copies.iter().chain(self.program.iter().flat_map(|chunk| chunk.iter()).take(self.made))
     }
 
     /// Moves a realm that is entirely in RAM into leaked memory, and reopens this heap on top of it
@@ -220,7 +261,10 @@ impl Heap {
     pub(crate) fn make_resident_by_leaking(&mut self) {
         assert!(self.resident.is_empty(), "the realm is already resident");
         assert!(self.copies.is_empty(), "there is nothing to promote from yet");
-        let mut objects = core::mem::take(&mut self.program);
+        let made = self.made;
+        let chunks = core::mem::take(&mut self.program);
+        let mut objects: Vec<Object> =
+            chunks.into_iter().flat_map(|chunk| chunk.into_iter()).take(made).collect();
         let count = objects.len();
         for object in &mut objects {
             object.make_stores_static_for_test();
@@ -229,6 +273,145 @@ impl Heap {
         *self = Self::with_resident(leaked);
         assert_eq!(self.len(), count, "an id was lost or invented");
         assert_eq!(self.ram_objects(), 0, "the realm is still in RAM");
+    }
+}
+
+#[cfg(test)]
+mod the_table_grows_a_chunk_at_a_time {
+    use super::*;
+
+    /// An object that says which id it was made for, through its prototype slot.
+    fn tagged(index: usize) -> Object {
+        Object::new(Some(ObjectId(index as u32)))
+    }
+
+    fn heap_of(count: usize) -> Heap {
+        let mut heap = Heap::new(0);
+        for index in 0..count {
+            assert_eq!(heap.allocate(tagged(index)), ObjectId(index as u32), "ids are dense");
+        }
+        heap
+    }
+
+    /// **An object stays where it was made**, however many are made after it: the table never
+    /// copies the objects it holds into a larger block.
+    #[test]
+    fn an_object_never_moves_once_it_is_made() {
+        let mut heap = Heap::new(0);
+        heap.allocate(tagged(0));
+        let first = core::ptr::from_ref(heap.get(ObjectId(0)));
+        for index in 1..CHUNK {
+            heap.allocate(tagged(index));
+        }
+        let end_of_first_chunk = core::ptr::from_ref(heap.get(ObjectId(CHUNK as u32 - 1)));
+        for index in CHUNK..10 * CHUNK + 3 {
+            heap.allocate(tagged(index));
+        }
+        assert_eq!(core::ptr::from_ref(heap.get(ObjectId(0))), first, "the first object moved");
+        assert_eq!(
+            core::ptr::from_ref(heap.get(ObjectId(CHUNK as u32 - 1))),
+            end_of_first_chunk,
+            "the first chunk's last object moved"
+        );
+    }
+
+    /// Every id finds the object made for it, on both sides of every chunk boundary.
+    #[test]
+    fn every_id_finds_its_own_object_across_chunk_boundaries() {
+        let count = 4 * CHUNK + 1;
+        let heap = heap_of(count);
+        assert_eq!(heap.len(), count);
+        assert_eq!(heap.ram_objects(), count);
+        for index in 0..count {
+            let id = ObjectId(index as u32);
+            assert_eq!(heap.get(id).prototype, Some(id), "id {index}");
+        }
+        let walked: Vec<_> = heap.iter().map(|object| object.prototype).collect();
+        let made: Vec<_> = (0..count).map(|index| Some(ObjectId(index as u32))).collect();
+        assert_eq!(walked, made, "iteration is in id order");
+    }
+
+    /// A write through the last id of one chunk and the first of the next lands on that object and
+    /// no other.
+    #[test]
+    fn a_write_at_a_chunk_boundary_sticks_to_its_own_object() {
+        let mut heap = heap_of(2 * CHUNK + 1);
+        let (last, next) = (ObjectId(CHUNK as u32 - 1), ObjectId(CHUNK as u32));
+        heap.get_mut(last).extensible = false;
+        assert!(!heap.get(last).extensible);
+        assert!(heap.get(next).extensible, "the write reached the next chunk");
+        assert!(heap.get(ObjectId(CHUNK as u32 - 2)).extensible, "the write reached a neighbor");
+        heap.get_mut(next).is_array = true;
+        assert!(heap.get(next).is_array);
+        assert!(!heap.get(last).is_array, "the write through the next chunk reached the last one");
+        assert!(!heap.get(ObjectId(0)).is_array, "the write reached the first chunk's first place");
+        assert!(!heap.get(ObjectId(CHUNK as u32 + 1)).is_array, "the write reached a neighbor");
+    }
+
+    /// An id past the last object made reaches no object: the empty places of the last chunk are
+    /// not objects.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_past_the_last_object_made_is_refused_when_read() {
+        let heap = heap_of(1);
+        let _ = heap.get(ObjectId(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_past_the_last_object_made_is_refused_when_written() {
+        let mut heap = heap_of(1);
+        heap.get_mut(ObjectId(1)).extensible = false;
+    }
+
+    /// Every chunk is reserved at exactly [`CHUNK`] objects, and the bytes the table reports are those
+    /// chunks plus the directory.
+    #[test]
+    fn every_chunk_is_reserved_at_one_chunk_and_the_table_reports_what_it_reserved() {
+        let heap = heap_of(5 * CHUNK + 3);
+        assert_eq!(heap.program.len(), 6, "one chunk per CHUNK objects begun");
+        assert_eq!(
+            heap.ram_table_bytes(),
+            6 * CHUNK * core::mem::size_of::<Object>()
+                + heap.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>(),
+        );
+    }
+
+    /// The empty objects that fill a chunk's unused places are not objects of the program: no id
+    /// reaches them, and nothing that walks the table sees them.
+    #[test]
+    fn a_chunks_unused_places_are_not_objects() {
+        let heap = heap_of(CHUNK + 1);
+        assert_eq!(heap.len(), CHUNK + 1);
+        assert_eq!(heap.iter().count(), CHUNK + 1, "a walk saw an unused place");
+        assert_eq!(heap.iter_ram().count(), CHUNK + 1, "a RAM walk saw an unused place");
+    }
+
+    /// The directory is the table's one block that is not a chunk: one pointer per chunk, so it is
+    /// smaller than a chunk until the table has more chunks than a chunk has bytes per pointer, and
+    /// only then do the objects' storage and the largest block part company.
+    #[test]
+    fn the_directory_is_smaller_than_a_chunk_until_it_holds_a_chunks_worth_of_pointers() {
+        let chunk_bytes = CHUNK * core::mem::size_of::<Object>();
+        let pointer_bytes = core::mem::size_of::<Box<[Object; CHUNK]>>();
+        let chunks_before_it_outgrows_one = chunk_bytes / pointer_bytes;
+        let below = Heap::new((chunks_before_it_outgrows_one - 1) * CHUNK);
+        assert!(below.program.capacity() * pointer_bytes <= chunk_bytes, "the directory outgrew a chunk early");
+        let above = Heap::new((chunks_before_it_outgrows_one + 1) * CHUNK);
+        assert!(
+            above.program.capacity() * pointer_bytes > chunk_bytes,
+            "past {chunks_before_it_outgrows_one} chunks the directory is the largest block, and the claim about chunks no longer bounds it"
+        );
+    }
+
+    /// The hint sizes the directory so building a realm does not double it; it reserves no chunk.
+    #[test]
+    fn the_hint_reserves_the_directory_and_no_chunk() {
+        let heap = Heap::new(512);
+        assert!(heap.program.capacity() >= 512 / CHUNK);
+        assert_eq!(heap.len(), 0);
+        let directory = heap.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>();
+        assert_eq!(heap.ram_table_bytes(), directory, "the hint reserved a chunk");
     }
 }
 
@@ -331,7 +514,7 @@ mod the_id_mapping {
         let (PropertyKey::String(text), _) = &flash::FIRST[0] else { panic!("not a string key") };
         assert_eq!(text.units(), &[0x6B, 0x69, 0x6E, 0x64], "k i n d as code units");
         assert_eq!(text.len(), 4);
-        assert_eq!(text, &crate::string_value::JsString::from("kind"));
+        assert_eq!(text.units(), crate::string_value::JsString::from("kind").units());
     }
 
     /// The point of the whole design: a resident realm occupies no `Object` slot in RAM.
@@ -488,10 +671,10 @@ mod the_id_mapping {
         assert_eq!(heap.allocate(Object::new(None)), ObjectId(4));
     }
 
-    /// With no resident realm this type is the `Vec<Object>` it replaced, which is what lets it
-    /// land before the tables. Every id is a program id and nothing can promote.
+    /// With no resident realm this type behaves as a plain `Vec<Object>`: every id is a program id
+    /// and nothing can promote.
     #[test]
-    fn an_empty_resident_realm_is_the_vec_it_replaced() {
+    fn an_empty_resident_realm_behaves_as_a_plain_vec() {
         let mut heap = Heap::new(4);
         let first = heap.allocate(Object::new(None));
         assert_eq!(first, ObjectId(0));

@@ -2,7 +2,114 @@
 
 use crate::special::SpecialType;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt;
+use lamella_syntax::ast::TypeParameter;
+
+/// The declaration that introduces a type parameter in a compilation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TypeParameterOwner {
+    /// The fully qualified metadata name, including the arity of each declaring type.
+    SourceType(Box<str>),
+    /// A method or local function, located by its first type parameter in the source.
+    SourceMethod {
+        /// Index of the compilation unit among this compilation's inputs.
+        unit: usize,
+        /// Byte offset of the first type parameter in the unit.
+        start: u32,
+    },
+    /// A TypeDef or MethodDef in a referenced module.
+    Metadata {
+        /// Index of the reference in this compilation.
+        reference: usize,
+        /// Token of the declaration in that reference.
+        declaration: lamella_token::Token,
+    },
+}
+
+impl TypeParameterOwner {
+    /// Declares consecutive signature slots, starting after any inherited type parameters.
+    #[must_use]
+    pub fn parameters<'a>(
+        &self,
+        first: u32,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Vec<TypeParameterSymbol> {
+        (first..).zip(names).map(|(position, name)| TypeParameterSymbol {
+            owner: self.clone(),
+            position,
+            name: name.into(),
+        }).collect()
+    }
+
+    pub(crate) fn source_method(unit: usize, parameters: &[TypeParameter]) -> Vec<TypeParameterSymbol> {
+        let Some(first) = parameters.first() else {
+            return Vec::new();
+        };
+        Self::SourceMethod { unit, start: first.span.start }
+            .parameters(0, parameters.iter().map(|parameter| &*parameter.name))
+    }
+
+    pub(crate) fn source_type(full_name: &str, parameters: &[TypeParameter]) -> Vec<TypeParameterSymbol> {
+        let inherited = full_name.rsplit_once('.').map_or(0, |(enclosing, _)| {
+            enclosing.split('.').map(crate::symbols::mangled_arity).sum::<usize>()
+        });
+        Self::SourceType(full_name.into())
+            .parameters(inherited as u32, parameters.iter().map(|parameter| &*parameter.name))
+    }
+
+    /// The parameter at a zero-based signature position. Nested types count inherited slots first.
+    #[must_use]
+    pub fn parameter(&self, position: u32, name: &str) -> TypeSymbol {
+        TypeSymbol::Parameter(Box::new(TypeParameterSymbol {
+            owner: self.clone(),
+            position,
+            name: name.into(),
+        }))
+    }
+
+    /// Whether a signature encodes this declaration's parameters as method variables.
+    #[must_use]
+    pub fn is_method(&self) -> bool {
+        match self {
+            Self::SourceType(_) => false,
+            Self::SourceMethod { .. } => true,
+            Self::Metadata { declaration, .. } => {
+                declaration.table() == lamella_metadata::tables::table::METHOD_DEF
+            }
+        }
+    }
+}
+
+/// A generic parameter with its declaration identity and its name for diagnostics and metadata.
+#[derive(Debug, Clone, Eq)]
+pub struct TypeParameterSymbol {
+    /// The type or method that declares the parameter.
+    pub owner: TypeParameterOwner,
+    /// Zero-based position in the declaring type or method's generic signature.
+    pub position: u32,
+    /// The name written in source or recorded in the GenericParam table.
+    pub name: Box<str>,
+}
+
+impl PartialEq for TypeParameterSymbol {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.position == other.position
+    }
+}
+
+impl TypeParameterSymbol {
+    /// The type denoted by a reference to this declaration.
+    pub fn as_type(&self) -> TypeSymbol {
+        TypeSymbol::Parameter(Box::new(self.clone()))
+    }
+}
+
+impl AsRef<str> for TypeParameterSymbol {
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
 
 /// A type, as the binder understands it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +118,8 @@ pub enum TypeSymbol {
     Special(SpecialType),
     /// A named type given by its dotted name, not yet bound to a declaration.
     Named(Box<[Box<str>]>),
+    /// A type parameter bound to its declaring type or method.
+    Parameter(Box<TypeParameterSymbol>),
     /// A constructed generic type -- one instantiation of a generic definition, `List<int>`
     /// (ECMA-334 4th ed 25.5; ECMA-335 4th ed II.23.2.12 `GENERICINST`).
     ///
@@ -45,6 +154,36 @@ pub enum TypeSymbol {
 }
 
 impl TypeSymbol {
+    /// Compares types in two method signatures. Each method's own type parameters correspond
+    /// by ordinal position (ECMA-334 4th ed 10.6). Other types retain their identity.
+    #[must_use]
+    pub fn same_signature_type(
+        &self,
+        other: &Self,
+        own_parameters: &[TypeParameterSymbol],
+        other_parameters: &[TypeParameterSymbol],
+    ) -> bool {
+        let same = |a: &Self, b: &Self| a.same_signature_type(b, own_parameters, other_parameters);
+        match (self, other) {
+            (Self::Parameter(a), Self::Parameter(b)) => {
+                match (own_parameters.contains(a), other_parameters.contains(b)) {
+                    (true, true) => a.position == b.position,
+                    (false, false) => a == b,
+                    _ => false,
+                }
+            }
+            (Self::Array { element: a, rank: ar }, Self::Array { element: b, rank: br }) => {
+                ar == br && same(a, b)
+            }
+            (Self::Pointer(a), Self::Pointer(b)) | (Self::ByRef(a), Self::ByRef(b)) => same(a, b),
+            (
+                Self::Instantiation { definition: a, arguments: aa },
+                Self::Instantiation { definition: b, arguments: ba },
+            ) => a == b && aa.len() == ba.len() && aa.iter().zip(ba).all(|(l, r)| same(l, r)),
+            _ => self == other,
+        }
+    }
+
     /// A predefined-type symbol.
     #[must_use]
     pub fn special(special: SpecialType) -> TypeSymbol {
@@ -133,6 +272,7 @@ pub(crate) fn write_type(
 ) -> fmt::Result {
     match ty {
         TypeSymbol::Special(special) => f.write_str(special.keyword()),
+        TypeSymbol::Parameter(parameter) => f.write_str(&parameter.name),
         TypeSymbol::Named(parts) => {
             let first = namespace_parts(ty).min(parts.len().saturating_sub(1));
             for (index, part) in parts.iter().enumerate().skip(first) {
@@ -211,6 +351,34 @@ mod tests {
 
     fn named(parts: &[&str]) -> TypeSymbol {
         TypeSymbol::Named(parts.iter().map(|&p| p.into()).collect())
+    }
+
+    #[test]
+    fn a_type_parameter_is_identified_by_its_declaration_and_position() {
+        let owner = TypeParameterOwner::SourceType("Outer`1.Inner`2".into());
+        let parameter = owner.parameter(1, "T");
+        assert_eq!(parameter.to_string(), "T");
+        assert_ne!(parameter, named(&["T"]));
+        assert_eq!(parameter, owner.parameter(1, "Renamed"));
+        assert_ne!(parameter, owner.parameter(2, "T"));
+        let other = TypeParameterOwner::SourceType("Other`2".into());
+        assert_ne!(parameter, other.parameter(1, "T"));
+
+        let source_method = |unit, start| TypeParameterOwner::SourceMethod { unit, start };
+        let method = source_method(0, 27);
+        assert_ne!(method.parameter(1, "T"), parameter);
+        assert_ne!(method.parameter(0, "T"), source_method(1, 27).parameter(0, "T"));
+        assert_ne!(method.parameter(0, "T"), source_method(0, 121).parameter(0, "T"));
+
+        let imported = |reference, table, row| TypeParameterOwner::Metadata {
+            reference,
+            declaration: lamella_token::Token::new(table, row),
+        }.parameter(0, "T");
+        use lamella_metadata::tables::table::{METHOD_DEF, TYPE_DEF};
+        assert_ne!(imported(0, TYPE_DEF, 1), imported(0, METHOD_DEF, 1));
+        assert_ne!(imported(0, METHOD_DEF, 1), imported(0, METHOD_DEF, 2));
+        assert_ne!(imported(0, METHOD_DEF, 1), imported(1, METHOD_DEF, 1));
+        assert_ne!(imported(0, METHOD_DEF, 1), method.parameter(0, "T"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::symbols::{
     Accessibility, EventSymbol, FieldSymbol, MethodSymbol, Model, PropertySymbol, TypeInfo,
     TypeKind, TypeParameterConstraints, metadata_type_name,
 };
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -34,16 +34,22 @@ pub fn collect_model(unit: &CompilationUnit) -> Model {
 
 /// Adds `unit`'s declared types to an existing model (e.g. one already holding the
 /// reference assemblies). The caller links bases once the model is complete.
+/// Collected constant and parameter-default values are provisional until
+/// [`resolve_constants`] evaluates their bound expressions.
 pub fn collect_into(model: &mut Model, unit: &CompilationUnit) {
     collect_declared(model, unit);
+    model.source_units += 1;
     model.add_global_usings(&unit.global_usings);
     model.link_nested_type_parameters();
 }
 
 fn collect_declared(model: &mut Model, unit: &CompilationUnit) {
     for member in &unit.members {
-        collect_namespace_member(member, "", model);
+        collect_namespace_member(member, "", &[], model);
     }
+    // A top-level type defaults to internal accessibility (ECMA-334 2nd ed 10.5.1;
+    // 4th ed 10.5.1; C# 3.0 spec, 3.5.1; C# 4.0 spec, 3.5.1; ECMA-334 5th ed 8.5.2;
+    // 6th ed 7.5.2; 7th ed 7.5.2).
     model.default_toplevel_types_to_internal();
 }
 
@@ -54,24 +60,32 @@ pub fn collect_types(unit: &CompilationUnit) -> TypeTable {
     collect_model(unit).type_table()
 }
 
-fn collect_namespace_member(member: &NamespaceMember, namespace: &str, model: &mut Model) {
+fn collect_namespace_member(
+    member: &NamespaceMember,
+    namespace: &str,
+    enclosing_parameters: &[TypeParameterSymbol],
+    model: &mut Model,
+) {
     match member {
         NamespaceMember::Namespace(declaration) => {
             let inner = join_namespace(namespace, &declaration.name);
             model.declare_namespace(&inner);
             for inner_member in &declaration.members {
-                collect_namespace_member(inner_member, &inner, model);
+                collect_namespace_member(inner_member, &inner, enclosing_parameters, model);
             }
         }
         NamespaceMember::Type(declaration) => {
-            let mut info = type_info(namespace, declaration);
+            let mut info = type_info(namespace, declaration, model.source_units);
+            let mut parameters = enclosing_parameters.to_vec();
+            parameters.extend_from_slice(&info.type_parameters);
+            bind_collected_parameters(&mut info, &parameters);
             if info.is_partial && !writes_accessibility(&declaration.modifiers) {
                 if let Some(existing) = model.get(namespace, &info.name) {
                     info.accessibility = existing.accessibility;
                 }
             }
-            model.insert_or_merge(info);
-            collect_nested_types(declaration, namespace, model);
+            model.insert_type_part(info, Some((model.source_units, declaration.span.start)));
+            collect_nested_types(declaration, namespace, &parameters, model);
         }
         NamespaceMember::Enum(declaration) => {
             let mut info = TypeInfo::new(namespace, &declaration.name, TypeKind::Enum);
@@ -100,11 +114,9 @@ fn collect_namespace_member(member: &NamespaceMember, namespace: &str, model: &m
         NamespaceMember::Delegate(declaration) => {
             let mut info =
                 TypeInfo::new(namespace, &declared_delegate_name(declaration), TypeKind::Delegate);
-            info.type_parameters = declaration
-                .type_parameters
-                .iter()
-                .map(|parameter| parameter.name.clone())
-                .collect();
+            info.type_parameters = TypeParameterOwner::source_type(
+                &qualified_type_name(namespace, &info.name), &declaration.type_parameters,
+            );
             info.type_parameter_constraints =
                 constraints_by_parameter(&info.type_parameters, &declaration.constraints);
             info.accessibility = accessibility_of(&declaration.modifiers);
@@ -114,6 +126,7 @@ fn collect_namespace_member(member: &NamespaceMember, namespace: &str, model: &m
             info.base = Some(delegate_base);
             info.methods.push(MethodSymbol {
                 is_accessor: false,
+                is_operator: false,
                 return_tuple_names: tuple_element_names(&declaration.return_type),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
@@ -139,6 +152,9 @@ fn collect_namespace_member(member: &NamespaceMember, namespace: &str, model: &m
                 type_parameters: Vec::new(),
                 type_parameter_constraints: Vec::new(),
             });
+            let mut parameters = enclosing_parameters.to_vec();
+            parameters.extend_from_slice(&info.type_parameters);
+            bind_collected_parameters(&mut info, &parameters);
             model.insert(info);
         }
     }
@@ -148,14 +164,69 @@ fn collect_namespace_member(member: &NamespaceMember, namespace: &str, model: &m
 /// enclosing type's full name (so `Outer.Inner` resolves to it) and marked with its
 /// enclosing type (driving the `NestedClass` row + empty namespace at emission). Recurses
 /// for deeper nesting. Nested enums/delegates are a follow-up.
-fn collect_nested_types(declaration: &TypeDecl, namespace: &str, model: &mut Model) {
+fn collect_nested_types(
+    declaration: &TypeDecl,
+    namespace: &str,
+    parameters: &[TypeParameterSymbol],
+    model: &mut Model,
+) {
     let enclosing_full = declared_full_name(namespace, declaration);
     for member in &declaration.members {
         if let Member::NestedType(nested) = member {
-            collect_namespace_member(nested, &enclosing_full, model);
+            collect_namespace_member(nested, &enclosing_full, parameters, model);
             if let Some(name) = nested_member_name(nested) {
                 model.set_enclosing(&enclosing_full, &name, &enclosing_full);
             }
+        }
+    }
+}
+
+/// Binds parameter mentions in a newly collected declaration, while qualified names and aliases
+/// still have their source spelling. A method's parameters are in scope in its signature and
+/// constraints. Its explicit interface qualifier is in the enclosing type's scope.
+fn bind_collected_parameters(info: &mut TypeInfo, parameters: &[TypeParameterSymbol]) {
+    fn bind(ty: &mut TypeSymbol, parameters: &[TypeParameterSymbol]) {
+        match ty {
+            TypeSymbol::Named(parts) if parts.len() == 1 => {
+                if let Some(parameter) = parameters.iter().rev().find(|p| p.name == parts[0]) {
+                    *ty = parameter.as_type();
+                }
+            }
+            TypeSymbol::Instantiation { arguments, .. } => {
+                for argument in arguments {
+                    bind(argument, parameters);
+                }
+            }
+            TypeSymbol::Array { element, .. } | TypeSymbol::Pointer(element) | TypeSymbol::ByRef(element) => {
+                bind(element, parameters);
+            }
+            TypeSymbol::Named(_) | TypeSymbol::Parameter(_) | TypeSymbol::Special(_) | TypeSymbol::Error => {}
+        }
+    }
+    if !parameters.is_empty() {
+        for ty in info.bases.iter_mut()
+            .chain(info.fields.iter_mut().map(|field| &mut field.ty))
+            .chain(info.properties.iter_mut().flat_map(|p| core::iter::once(&mut p.ty).chain(&mut p.explicit_interface)))
+            .chain(info.events.iter_mut().flat_map(|e| core::iter::once(&mut e.ty).chain(&mut e.explicit_interface)))
+            .chain(info.type_parameter_constraints.iter_mut().flat_map(|c| &mut c.types))
+        {
+            bind(ty, parameters);
+        }
+    }
+    for method in info.methods.iter_mut().chain(&mut info.constructors) {
+        if parameters.is_empty() && method.type_parameters.is_empty() {
+            continue;
+        }
+        if let Some(interface) = &mut method.explicit_interface {
+            bind(interface, parameters);
+        }
+        let mut scope = parameters.to_vec();
+        scope.extend_from_slice(&method.type_parameters);
+        for ty in core::iter::once(&mut method.return_type)
+            .chain(&mut method.parameters)
+            .chain(method.type_parameter_constraints.iter_mut().flat_map(|c| &mut c.types))
+        {
+            bind(ty, &scope);
         }
     }
 }
@@ -558,17 +629,32 @@ pub fn single_constant(bits: u64) -> f32 {
     }
 }
 
-/// Folds a binary operator applied to two already-folded constant operands (14.7-14.12). Integer
-/// arithmetic uses checked ops, so an overflow or a divide-by-zero declines to fold (it is not a
-/// constant value); string `+` concatenates. Operands are treated as `i64`, so a `const` whose type
-/// or value needs the operand's own width (e.g. a `uint` expression near `u32::MAX`) is not folded.
-/// A floating-point result is the constant [`real_constant`] makes of it.
+/// Folds supported binary operations on literal values without checking operand types or
+/// whether the source expression is permitted in a constant expression. Integer arithmetic
+/// uses checked `i64` operations, so overflow or division by zero declines to fold. A narrower
+/// or unsigned result is not checked or wrapped at that width here. Floating-point results
+/// use [`real_constant`].
 pub(crate) fn fold_const_binary(
     operator: BinaryOperator,
     left: &Literal,
     right: &Literal,
 ) -> Option<Literal> {
     use BinaryOperator as Op;
+    // For C# 1-7.3, two null operands fold as equal: == to true and != to false.
+    // Two null literals give that constant without overload resolution (ECMA-334
+    // 4th ed 14.9; 5th ed 12.11.1; 6th ed 11.11.1; 7th ed 12.12.1). Null string
+    // or reference constants give it through string equality (ECMA-334 2nd ed 14.9.7;
+    // 4th ed 14.9.7; C# 3.0 spec, 7.9.7; C# 4.0 spec, 7.10.7; ECMA-334 5th ed
+    // 12.11.8; 6th ed 11.11.8; 7th ed 12.12.8) or reference equality (ECMA-334
+    // 2nd ed 14.9.6; 4th ed 14.9.6; C# 3.0 spec, 7.9.6; C# 4.0 spec, 7.10.6;
+    // ECMA-334 5th ed 12.11.7; 6th ed 11.11.7; 7th ed 12.12.7).
+    if matches!((left, right), (Literal::Null, Literal::Null)) {
+        return match operator {
+            Op::Equal => Some(Literal::Boolean(true)),
+            Op::NotEqual => Some(Literal::Boolean(false)),
+            _ => None,
+        };
+    }
     if operator == Op::Add
         && (matches!(left, Literal::String(_)) || matches!(right, Literal::String(_)))
     {
@@ -629,8 +715,11 @@ pub(crate) fn fold_const_binary(
     Some(integer_literal(value))
 }
 
-/// Gives every `const` field and enum member that `units` declare its value (14.15, 17.3, 21.3),
-/// folded once, from its BOUND initializer, and held at the type the member declares.
+/// Gives every `const` field and enum member that `units` declare its value, folded from its
+/// bound initializer and held at the declared type (ECMA-334 2nd ed 14.15, 17.3, 21.3;
+/// 4th ed 14.16, 17.3, 21.3; C# 3.0 spec, 7.18, 10.4, 14.3;
+/// C# 4.0 spec, 7.19, 10.4, 14.3; ECMA-334 5th ed 12.20, 15.4, 19.4;
+/// 6th ed 11.20, 14.4, 18.4; 7th ed 12.23, 15.4, 19.4).
 ///
 /// Binding is what makes the value the language's. A name resolves through the scope its
 /// declaration sees -- `int.MaxValue`, `nameof(Main)`, a `using` alias, an enclosing type's
@@ -644,19 +733,23 @@ pub(crate) fn fold_const_binary(
 /// folded against a value this pass did not compute. Constants then fold in rounds until a round
 /// folds nothing new. A round folds every constant whose initializer names only constants already
 /// folded, so the rounds follow the dependencies whatever order the declarations are in; an
-/// implicit enum member is its predecessor plus one (21.3), so it follows its predecessor.
+/// implicit enum member after the first is its predecessor plus one (ECMA-334 2nd ed 21.3;
+/// 4th ed 21.3; C# 3.0 spec, 14.3; C# 4.0 spec, 14.3; ECMA-334 5th ed 19.4;
+/// 6th ed 18.4; 7th ed 19.4), so it follows its predecessor.
 ///
 /// A constant left without a value has an initializer that is not a constant: a cycle (CS0110), a
 /// name that does not resolve, or an expression that is not constant (CS0133). Validation reports
 /// each of those, and emission refuses a `const` without a value.
 pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
     let mut binder = Binder::with_model(core::mem::take(model));
-    for unit in units {
+    for (index, unit) in units.iter().enumerate() {
+        binder.set_source_unit(index);
         constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Prepare);
     }
     loop {
         let mut folded = false;
-        for unit in units {
+        for (index, unit) in units.iter().enumerate() {
+            binder.set_source_unit(index);
             folded |=
                 constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Fold);
         }
@@ -664,7 +757,8 @@ pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
             break;
         }
     }
-    for unit in units {
+    for (index, unit) in units.iter().enumerate() {
+        binder.set_source_unit(index);
         constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Defaults);
     }
     *model = binder.into_model();
@@ -889,7 +983,7 @@ fn store_member_defaults(
     };
     for (index, value) in values {
         if let Some(slot) = method.parameter_info.get_mut(index) {
-            slot.default = Some(value);
+            slot.default = value;
         }
     }
 }
@@ -919,14 +1013,13 @@ fn delegate_defaults(
 
 /// The value each default argument in `parameters` gives its parameter, bound through
 /// [`Binder::bind_parameter_default`] in `enclosing`'s context and read by
-/// [`Binder::parameter_default_value`]: by parameter index, for the defaults that HAVE a value.
-/// One that does not -- not constant, or not bound -- is left out, and its parameter stays as the
-/// declaration pass left it.
+/// [`Binder::parameter_default_value`], indexed by parameter. A failed fold returns `None`
+/// for that parameter so the caller clears any provisional value from declaration collection.
 fn bound_defaults(
     binder: &mut Binder,
     enclosing: &TypeSymbol,
     parameters: &[Parameter],
-) -> Vec<(usize, Literal)> {
+) -> Vec<(usize, Option<Literal>)> {
     parameters
         .iter()
         .enumerate()
@@ -934,7 +1027,7 @@ fn bound_defaults(
             let value = parameter.default_value.as_ref()?;
             let parameter_type = binder.canonicalize(&bind_type(&parameter.ty));
             let (bound, _) = binder.bind_parameter_default(enclosing, &parameter_type, value);
-            Some((index, binder.parameter_default_value(&bound, &parameter_type)?))
+            Some((index, binder.parameter_default_value(&bound, &parameter_type)))
         })
         .collect()
 }
@@ -1149,12 +1242,12 @@ pub(crate) fn is_constant_form(expr: &Expr) -> bool {
 /// still checked against everything it wrote, so a diagnostic and a silent relaxation never
 /// disagree.
 pub fn constraints_by_parameter(
-    parameters: &[Box<str>],
+    parameters: &[impl AsRef<str>],
     clauses: &[lamella_syntax::ast::TypeParameterConstraintClause],
 ) -> Vec<TypeParameterConstraints> {
     let mut result = alloc::vec![TypeParameterConstraints::default(); parameters.len()];
     for clause in clauses {
-        let Some(index) = parameters.iter().position(|name| **name == *clause.parameter) else {
+        let Some(index) = parameters.iter().position(|name| name.as_ref() == &*clause.parameter) else {
             continue;
         };
         let slot = &mut result[index];
@@ -1222,17 +1315,15 @@ fn writes_accessibility(modifiers: &[Modifier]) -> bool {
     })
 }
 
-fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
+fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
     let mut info = TypeInfo::new(
         namespace,
         &declared_type_name(declaration),
         map_kind(declaration.kind),
     );
-    info.type_parameters = declaration
-        .type_parameters
-        .iter()
-        .map(|parameter| parameter.name.clone())
-        .collect();
+    info.type_parameters = TypeParameterOwner::source_type(
+        &qualified_type_name(namespace, &info.name), &declaration.type_parameters,
+    );
     info.type_parameter_constraints =
         constraints_by_parameter(&info.type_parameters, &declaration.constraints);
     info.accessibility = accessibility_of(&declaration.modifiers);
@@ -1376,6 +1467,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                 ..
             } => info.methods.push(MethodSymbol {
                 is_accessor: false,
+                is_operator: false,
                 return_tuple_names: tuple_element_names(return_type),
                 return_required_modifiers: Vec::new(),
                 name: declared_member_name(name, explicit_interface.as_ref()),
@@ -1397,10 +1489,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                 conditional: conditional_symbols_from_attributes(attributes),
                 sets_required_members: false,
                 uninstantiated_parameters: None,
-                type_parameters: type_parameters
-                    .iter()
-                    .map(|parameter| parameter.name.clone())
-                    .collect(),
+                type_parameters: TypeParameterOwner::source_method(unit, type_parameters),
                 type_parameter_constraints: constraints_by_parameter(
                     &type_parameters
                         .iter()
@@ -1416,6 +1505,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                 ..
             } => info.methods.push(MethodSymbol {
                 is_accessor: false,
+                is_operator: true,
                 return_tuple_names: tuple_element_names(return_type),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
@@ -1444,6 +1534,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                 ..
             } => info.methods.push(MethodSymbol {
                 is_accessor: false,
+                is_operator: true,
                 return_tuple_names: tuple_element_names(target),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
@@ -1538,6 +1629,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                 if getter.is_some() {
                     info.methods.push(MethodSymbol {
                         is_accessor: true,
+                        is_operator: false,
                         return_tuple_names: element_tuple_names.clone(),
                         return_required_modifiers: Vec::new(),
                         explicit_interface: interface_symbol.clone(),
@@ -1571,6 +1663,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl) -> TypeInfo {
                     parameters.push(element);
                     info.methods.push(MethodSymbol {
                         is_accessor: true,
+                        is_operator: false,
                         return_tuple_names: Vec::new(),
                         return_required_modifiers: Vec::new(),
                         explicit_interface: interface_symbol,
@@ -1634,6 +1727,7 @@ fn constructor(
 ) -> MethodSymbol {
     MethodSymbol {
         is_accessor: false,
+        is_operator: false,
         return_tuple_names: Vec::new(),
         return_required_modifiers: Vec::new(),
         explicit_interface: None,
@@ -1849,8 +1943,8 @@ mod tests {
     /// A generic type ENCLOSING a nested one is keyed by its mangled name, so the nested type's
     /// own key must be built from the mangled enclosing name too. Measured separately because
     /// nesting builds the key through a different path (`qualified_type_name` over the enclosing
-    /// declaration) -- one that would keep the bare spelling even after `type_info` was fixed, and
-    /// would leave the nested type reachable under a name its enclosing type no longer has.
+    /// declaration) -- one that can keep the bare spelling while `type_info` mangles, and would then
+    /// leave the nested type reachable under a name its enclosing type does not have.
     #[test]
     fn a_type_nested_in_a_generic_one_is_keyed_under_the_mangled_enclosing_name() {
         let unit = parse_at_v2("namespace N { public class Outer<T> { public class Inner { } } }");
@@ -2091,11 +2185,11 @@ mod tests {
         assert_eq!(value("Forced"), 1, "a later explicit member re-anchors");
     }
 
-    /// **A CONSTANT IS THE VALUE OF ITS BOUND INITIALIZER, HELD AT ITS OWN TYPE.** Each row read a
-    /// wrong value, with no diagnostic, while constants were folded from the SYNTAX as signed 64-bit
-    /// values: a member access through a keyword type and `nameof` did not fold at all, so the field
-    /// was written as a plain static reading 0, and an operation was computed at 64 bits and
-    /// truncated where it was stored. Every expected value is csc's, measured on .NET 8.
+    /// **A CONSTANT IS THE VALUE OF ITS BOUND INITIALIZER, HELD AT ITS OWN TYPE.** Folded from the
+    /// SYNTAX as signed 64-bit values, each row would read a wrong value with no diagnostic: a
+    /// member access through a keyword type and `nameof` would not fold at all, so the field would be
+    /// written as a plain static reading 0, and an operation would be computed at 64 bits and
+    /// truncated where it is stored. Every expected value is csc's, measured on .NET 8.
     #[test]
     fn a_const_takes_the_value_its_bound_initializer_has_at_its_own_type() {
         let unit = parse_compilation_unit(
@@ -2146,9 +2240,10 @@ mod tests {
     }
 
     /// **AN ENUM MEMBER IS THE VALUE ITS INITIALIZER BINDS TO, AT THE UNDERLYING TYPE.** An
-    /// initializer the syntactic fold could not read used to fall back to the implicit sequence:
-    /// `All = uint.MaxValue` became 1, and `Next` after it 2. Inside its enum a member is read at the
-    /// underlying type (21.3), so `~A` in a `uint` enum is a `uint` complement.
+    /// initializer the syntactic fold cannot read gets a provisional number from the implicit
+    /// sequence, and binding replaces it: the bound value of `All = uint.MaxValue` is
+    /// `uint.MaxValue`, not 1, and `S.Next` after `Min = sbyte.MinValue` is -127. Inside its enum a
+    /// member is read at the underlying type (21.3), so `~A` in a `uint` enum is a `uint` complement.
     #[test]
     fn an_enum_member_takes_its_bound_value_at_the_underlying_type() {
         let unit = parse_compilation_unit(
@@ -2315,8 +2410,8 @@ mod tests {
     }
 
     /// A constructor, a delegate's `Invoke` and both accessors of an indexer take a default that
-    /// names an enum member, in a namespace -- three member kinds the pass this replaced did not
-    /// reach.
+    /// names an enum member, in a namespace -- three member kinds that are not declared as methods,
+    /// so a pass over method declarations alone would not reach them.
     #[test]
     fn every_member_kind_that_is_called_has_its_default_folded() {
         let model = resolved(

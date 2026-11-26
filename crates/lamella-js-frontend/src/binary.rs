@@ -4,7 +4,7 @@ use crate::builtins::arg;
 use crate::interpreter::{Completion, Interpreter};
 use crate::object::{BinaryData, Object, Property, PropertyKey, PropertyKind};
 use crate::value::{JsValue, ObjectId};
-use crate::{Box, Vec};
+use crate::Box;
 
 pub(crate) fn install(interpreter: &mut Interpreter) {
     install_array_buffer(interpreter);
@@ -26,7 +26,10 @@ fn install_array_buffer(interpreter: &mut Interpreter) {
                 Ok(length) => length,
                 Err(abrupt) => return abrupt,
             };
-            Completion::Normal(JsValue::Object(new_buffer(interpreter, length)))
+            match new_buffer(interpreter, length) {
+                Ok(buffer) => Completion::Normal(JsValue::Object(buffer)),
+                Err(abrupt) => abrupt,
+            }
         },
     );
     interpreter.define_constant(constructor, "prototype", JsValue::Object(prototype));
@@ -70,15 +73,7 @@ fn install_array_buffer(interpreter: &mut Interpreter) {
             Ok(index) => index,
             Err(abrupt) => return abrupt,
         };
-        let copy: Vec<u8> = {
-            let JsValue::Object(id) = &this else { unreachable!("checked by buffer_bytes") };
-            match interpreter.object(*id).binary.as_deref() {
-                Some(BinaryData::Buffer { bytes, .. }) => {
-                    bytes.get(start..end.max(start)).unwrap_or_default().to_vec()
-                }
-                _ => Vec::new(),
-            }
-        };
+        let count = end.saturating_sub(start);
         let JsValue::Object(source) = &this else { unreachable!("checked by buffer_bytes") };
         let default = interpreter.intrinsics.array_buffer_constructor;
         let constructor = match interpreter.species_constructor(*source, default) {
@@ -86,7 +81,7 @@ fn install_array_buffer(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let produced = match interpreter
-            .construct(constructor, crate::vec![JsValue::Number(copy.len() as f64)])
+            .construct(constructor, crate::vec![JsValue::Number(count as f64)])
         {
             Completion::Normal(JsValue::Object(id)) => id,
             Completion::Normal(_) => {
@@ -104,24 +99,40 @@ fn install_array_buffer(interpreter: &mut Interpreter) {
             Some(BinaryData::Buffer { bytes, .. }) => bytes.len(),
             _ => return interpreter.type_error("the species constructor did not return a buffer"),
         };
-        if room < copy.len() {
+        if room < count {
             return interpreter.type_error("the species constructor returned too small a buffer");
         }
-        if let Some(BinaryData::Buffer { bytes, .. }) =
-            interpreter.object_mut(produced).binary.as_deref_mut()
-        {
-            bytes[..copy.len()].copy_from_slice(&copy);
+        if interpreter.buffer_is_detached(*source) {
+            return interpreter.type_error("this ArrayBuffer is detached");
+        }
+        let mut target = match interpreter.object_mut(produced).binary.as_deref_mut() {
+            Some(BinaryData::Buffer { bytes, .. }) => core::mem::take(bytes),
+            _ => return interpreter.internal_defect("the checked result is not a buffer"),
+        };
+        if let Some(BinaryData::Buffer { bytes, .. }) = interpreter.object(*source).binary.as_deref() {
+            if start < bytes.len() {
+                let copied = count.min(bytes.len() - start);
+                target[..copied].copy_from_slice(&bytes[start..start + copied]);
+            }
+        }
+        if let Some(BinaryData::Buffer { bytes, .. }) = interpreter.object_mut(produced).binary.as_deref_mut() {
+            *bytes = target;
         }
         Completion::Normal(JsValue::Object(produced))
     });
 }
 
-fn new_buffer(interpreter: &mut Interpreter, length: usize) -> ObjectId {
+/// A fresh zero-filled buffer of `length` bytes.
+///
+/// A block the heap cannot give is a `RangeError`, as ECMA-262 17th ed, 6.2.9.1
+/// (CreateByteDataBlock) step 2 requires, and never a request the allocator is left to fail.
+fn new_buffer(interpreter: &mut Interpreter, length: usize) -> Result<ObjectId, Completion> {
+    let mut bytes = interpreter.vector_with_room(length)?;
+    bytes.resize(length, 0u8);
     let prototype = interpreter.intrinsics.array_buffer_prototype;
     let mut object = Object::new(Some(prototype));
-    object.binary =
-        Some(Box::new(BinaryData::Buffer { bytes: crate::vec![0u8; length], detached: false }));
-    interpreter.allocate(object)
+    object.binary = Some(Box::new(BinaryData::Buffer { bytes, detached: false }));
+    Ok(interpreter.allocate(object))
 }
 
 /// `DetachArrayBuffer`, reachable only through the host harness hook.
@@ -337,7 +348,7 @@ fn in_bounds(
     buffer: ObjectId,
     offset: usize,
     length: usize,
-    index: usize,
+    index: u64,
     kind: Kind,
 ) -> Result<(ObjectId, usize), Completion> {
     let detached = matches!(
@@ -350,7 +361,8 @@ fn in_bounds(
     if index as f64 + kind.width() as f64 > length as f64 {
         return Err(interpreter.throw("RangeError", "the DataView access is out of bounds"));
     }
-    Ok((buffer, offset + index))
+    // The index is below the view's length, so a `usize` holds it.
+    Ok((buffer, offset + index as usize))
 }
 
 fn get(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue], kind: Kind) -> Completion {
@@ -457,7 +469,7 @@ pub(crate) fn new_buffer_checked(
     if bytes as f64 > 64.0 * 1024.0 * 1024.0 {
         return Err(interpreter.throw("RangeError", "the requested ArrayBuffer is too large"));
     }
-    Ok(new_buffer(interpreter, bytes))
+    new_buffer(interpreter, bytes)
 }
 
 /// `ToIndex` for a byte length: a non-negative integer that fits.

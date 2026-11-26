@@ -16,6 +16,19 @@ fn codes(source: &str) -> Vec<u16> {
 }
 
 #[test]
+fn property_signatures_preserve_the_declaring_scopes_type() {
+    let interface = "class T { } interface I { T Value { get; } }";
+    let base = "class T { } class B { public virtual T Value { get { return null; } } }";
+    for (types, parent, modifier, code) in [(interface, "I", "", 738), (base, "B", "override", 1715)] {
+        let with_type = |ty: &str| alloc::format!(
+            "{types} class D<T> : {parent} {{ public {modifier} {ty} Value {{ get {{ return default({ty}); }} }} }}"
+        );
+        assert_eq!(codes(&with_type("T")), [code]);
+        assert_eq!(codes(&with_type("global::T")), []);
+    }
+}
+
+#[test]
 fn explicit_property_provider_requires_the_requested_interface() {
     for other_type in ["int", "string"] {
         let source = alloc::format!(
@@ -214,12 +227,10 @@ fn explicit_members_preserve_open_and_global_argument_controls() {
     }
 }
 
-/// An intermediate generic base whose own parameter is spelled like the global type its base
-/// list names. Model symbols spell a type parameter by its simple name, so constructing `Mid<int>`
-/// would rewrite the global `Foo` too and credit `I<int>` with `I<Foo>`'s implementation: the
-/// declaration is refused (LAM0001) rather than mapped through the wrong type.
+/// Closing the intermediate base leaves its implementation of `I<Foo>` attached to that
+/// interface. The derived type still needs an implementation of `I<int>`.
 #[test]
-fn an_intermediate_parameter_spelled_like_a_global_base_argument_is_refused() {
+fn a_global_base_argument_stays_bound_when_the_intermediate_type_is_closed() {
     for (declaration, implementation) in [
         ("int Value { get; }", "int I<T>.Value { get { return 2; } }"),
         ("int Read();", "int I<T>.Read() { return 2; }"),
@@ -230,13 +241,13 @@ fn an_intermediate_parameter_spelled_like_a_global_base_argument_is_refused() {
                  class Base<T> : I<T> {{ {implementation} }} \
                  class Mid<Foo> : Base<{argument}> {{ }} class Cell : Mid<int>, I<int> {{ }}"
             );
-            assert_eq!(codes(&source), [1], "{source}");
+            assert_eq!(codes(&source), [535], "{source}");
         }
     }
 }
 
 #[test]
-fn a_global_type_spelled_like_a_type_parameter_in_scope_is_refused_in_signatures() {
+fn signatures_can_name_a_global_type_spelled_like_a_type_parameter_in_scope() {
     for source in [
         "class Foo { } class Base<T> { public T Get(T value) { return value; } } \
          class Mid<Foo> : Base<global::Foo> { }",
@@ -244,7 +255,7 @@ fn a_global_type_spelled_like_a_type_parameter_in_scope_is_refused_in_signatures
         "class Foo { } class C { static void M<Foo>(global::Foo value) { } }",
         "using GlobalFoo = Foo; class Foo { } class Mid<Foo> { GlobalFoo Make() { return null; } }",
     ] {
-        assert_eq!(codes(source), [1], "{source}");
+        assert_eq!(codes(source), [], "{source}");
     }
 }
 

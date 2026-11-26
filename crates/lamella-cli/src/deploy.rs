@@ -180,8 +180,8 @@ pub fn deploy_command(args: &[String]) -> ExitCode {
                 crate::flash::build_kind(&parsed),
             )
         }
-        Destination::Device(target) if crate::python_on_device::is_python(&path) => {
-            crate::python_on_device::deploy(&path, target, after)
+        Destination::Device(target) if crate::bundle_on_device::language_of(&path).is_some() => {
+            crate::bundle_on_device::deploy(&path, target, after)
         }
         Destination::Device(target) if kind == lamella_flash_routes::artifact::Kind::WirePayload => {
             send_payload(&path, target, after)
@@ -284,10 +284,10 @@ mod source_refusal_tests {
         assert_eq!(uncompilable_source(Path::new("MAIN.PY")), Some(Uncompilable::Python), "Python whatever the case");
     }
 
-    /// The predicate is shared and the SENTENCE is not. An earlier unification shared the finished
-    /// message, which put this verb's wording under `lamella run:` -- where it read "`--board`
-    /// builds one ahead of time", false of a verb whose `--board` runs on the host and is the one
-    /// mode a Python program has. This holds deploy's half to deploy's meaning.
+    /// The predicate is shared and the SENTENCE is not: a finished message shared between verbs
+    /// would put this verb's wording -- "`--board` builds one ahead of time" -- under `lamella run:`,
+    /// which has no `--board` and runs a Python program on this computer or with `--device`. This
+    /// holds deploy's half to deploy's meaning.
     #[test]
     fn the_deploy_refusal_speaks_for_deploys_own_routes_only() {
         let python = deploy_refusal(Path::new("app.py"), &Uncompilable::Python);
@@ -297,7 +297,18 @@ mod source_refusal_tests {
             "and the route that takes it: {python}"
         );
         let other = deploy_refusal(Path::new("notes.txt"), &Uncompilable::Other);
-        assert!(other.contains("not a C# or Python file"), "and says so plainly: {other}");
+        assert!(other.contains("not a C#, Python or JavaScript file"), "and says so plainly: {other}");
+    }
+
+    /// A JavaScript program given to `deploy --board` is sent to the route that takes it, as a Python
+    /// one is, and is not called a file this verb does not deploy.
+    #[test]
+    fn a_javascript_program_on_the_board_route_is_sent_to_the_device_route() {
+        let what = uncompilable_source(Path::new("app.js")).expect("not C#");
+        let javascript = deploy_refusal(Path::new("app.js"), &what);
+        assert!(javascript.contains("lamella deploy app.js --device <device>"), "{javascript}");
+        let other = deploy_refusal(Path::new("notes.txt"), &Uncompilable::Other);
+        assert!(other.contains("a .py or .js program"), "{other}");
     }
 }
 
@@ -309,8 +320,8 @@ Usage:
 Build a program and put it on a board.
 
 Arguments:
-  <file>  The program: a .cs file or a .csproj project, or, with --device, a .py file, or a .lmli
-          image or .lpyc bundle that `lamella build` wrote.
+  <file>  The program: a .cs file or a .csproj project, or, with --device, a .py or .js file, or a
+          .lmli image or .lpyc bundle that `lamella build` wrote.
 
 Options:
   --device <device>               The board's resident interpreter firmware, at a run target ID
@@ -359,11 +370,18 @@ Details:
 
   A Python program goes, with --device, to a board whose Lamella firmware runs Python: a .py file
   is compiled into a .lpyc bundle for that board, with every module it imports, and a .lpyc is
-  sent as it stands. A board that runs the other language refuses the program before anything is
+  sent as it stands. A board that runs another language refuses the program before anything is
   sent.
+
+  A JavaScript program goes, with --device, to a board whose Lamella firmware runs JavaScript: a .js
+  file is precompiled here and the board runs it as precompiled. A board that runs another language
+  refuses the program before anything is sent.
 
   --erase stops the program the board is running and erases the one it stores, so at each reset
   the board starts no program and waits for a deploy. Deploying a program replaces the stored one.
+  A Python program that is still running hears the board's link only when it prints, sleeps for a
+  nanosecond or more (`time.sleep(0)` does not) or waits on the network: while it runs and does
+  none of those, neither --erase nor a deploy over --device reaches it, and a reset runs it again.
 
   With --board, the volume route copies the image to the bootloader drive and needs no probe; the
   probe route writes over an attached SWD probe and reads every byte back to check it. Naming a
@@ -407,12 +425,15 @@ fn send_payload(path: &Path, target: &str, after: AfterDeploy) -> ExitCode {
 /// What a source file is, when it is not something the ahead-of-time paths can compile.
 ///
 /// **A LANGUAGE, NOT A SENTENCE.** Which sources can be compiled ahead of time is one fact and is
-/// shared. What to tell the reader is not: `--board` names a board MODEL to `deploy` and a module
-/// on THIS machine to `run`, so a consequence written for one verb is wrong in the other.
+/// shared. What to tell the reader is not: `--board` names a board MODEL to `deploy`, and `run`
+/// has no `--board` -- it runs on this computer, or on a board with `--device` -- so a consequence
+/// written for one verb is wrong in the other.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Uncompilable {
     /// A language this project supports, on a path that cannot carry it.
     Python,
+    /// A language this project supports, on a path that cannot carry it.
+    JavaScript,
     /// Anything else -- no language claims the extension.
     Other,
 }
@@ -428,6 +449,7 @@ pub fn uncompilable_source(path: &Path) -> Option<Uncompilable> {
     match path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref() {
         Some("cs") => None,
         Some("py") => Some(Uncompilable::Python),
+        Some("js") => Some(Uncompilable::JavaScript),
         _ => Some(Uncompilable::Other),
     }
 }
@@ -443,9 +465,16 @@ pub fn deploy_refusal(path: &Path, what: &Uncompilable) -> String {
             path.display(),
             path.display()
         ),
+        Uncompilable::JavaScript => format!(
+            "lamella deploy: {} is a JavaScript program, and --board builds a C# image for the chip.\n\n\
+             A JavaScript program goes to a board whose Lamella firmware runs JavaScript, precompiled:\n\
+             \x20   lamella deploy {} --device <device>",
+            path.display(),
+            path.display()
+        ),
         Uncompilable::Other => format!(
-            "lamella deploy: {} is not a C# or Python file. This verb deploys a .cs or .csproj \
-             program, a .py program, or an image or bundle `lamella build` wrote.",
+            "lamella deploy: {} is not a C#, Python or JavaScript file. This verb deploys a .cs or \
+             .csproj program, a .py or .js program, or an image or bundle `lamella build` wrote.",
             path.display()
         ),
     }
@@ -469,7 +498,7 @@ fn to_running_firmware(path: &Path, target: &str, after: AfterDeploy, folders: &
         return ExitCode::FAILURE;
     };
     let program = path.display().to_string();
-    if let Err(refusal) = crate::python_on_device::takes_csharp("deploy", &program, target, &session) {
+    if let Err(refusal) = crate::bundle_on_device::takes_csharp("deploy", &program, target, &session) {
         eprintln!("{refusal}");
         return ExitCode::FAILURE;
     }
@@ -688,7 +717,7 @@ fn send_image(
     let Some((mut transport, session)) = connect("deploy", target, host_caps(), board) else {
         return ExitCode::FAILURE;
     };
-    if let Err(refusal) = crate::python_on_device::takes_csharp("deploy", "the image", target, &session) {
+    if let Err(refusal) = crate::bundle_on_device::takes_csharp("deploy", "the image", target, &session) {
         eprintln!("{refusal}");
         return ExitCode::FAILURE;
     }
@@ -704,18 +733,27 @@ fn deliver(
     image: &[u8],
     after: AfterDeploy,
 ) -> ExitCode {
-    deliver_with(transport, session, target, image, after, on_device::store_image, on_device::start_deployed)
+    deliver_with(transport, session, target, image, after, &on_device::store_image, on_device::start_deployed)
 }
 
-/// [`deliver`] for a Python bundle, stored by [`on_device::store_bundle`].
+/// [`deliver`] for a bundle of the runtime and format `format` names, stored by
+/// [`on_device::store_tagged_bundle`].
 pub(crate) fn deliver_bundle(
     transport: &mut AnyTransport,
     session: &lamella_wire::Negotiated,
     target: &str,
     bundle: &[u8],
+    format: on_device::BundleFormat,
     after: AfterDeploy,
 ) -> ExitCode {
-    deliver_with(transport, session, target, bundle, after, on_device::store_bundle, on_device::start_deployed_program)
+    let store = |transport: &mut AnyTransport,
+                 session: &lamella_wire::Negotiated,
+                 target: &str,
+                 bundle: &[u8],
+                 out: &mut dyn std::io::Write| {
+        on_device::store_tagged_bundle(transport, session, target, bundle, format, out)
+    };
+    deliver_with(transport, session, target, bundle, after, &store, on_device::start_deployed_program)
 }
 
 /// Store `program` with `store`, then do what `after` says, starting it with `start`, whose
@@ -726,7 +764,7 @@ fn deliver_with(
     target: &str,
     program: &[u8],
     after: AfterDeploy,
-    store: fn(
+    store: &dyn Fn(
         &mut AnyTransport,
         &lamella_wire::Negotiated,
         &str,
@@ -1060,6 +1098,24 @@ mod tests {
         assert!(USAGE.contains("--board"), "got {USAGE}");
         assert!(USAGE.contains("live connection"), "it says what a target IS");
         assert!(USAGE.contains("board model"), "and what a board IS");
+    }
+
+    /// **--erase PROMISES NO STOP A PYTHON PROGRAM CANNOT BE GIVEN**: a Python program that never
+    /// prints, sleeps or waits on the network is not answered, so the usage says that neither --erase
+    /// nor a deploy reaches the board then. It says so of a program still running, names the waits
+    /// that read the link, a sleep of no time not among them, and says it of a deploy over --device,
+    /// not of the routes that replace the firmware.
+    #[test]
+    fn the_usage_says_which_python_program_erase_cannot_stop() {
+        let flat = USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for words in [
+            "A Python program that is still running hears the board's link only when it prints,",
+            "sleeps for a nanosecond or more (`time.sleep(0)` does not) or waits on the network:",
+            "while it runs and does none of those, neither --erase nor a deploy over --device reaches it,",
+            "and a reset runs it again.",
+        ] {
+            assert!(flat.contains(words), "{USAGE}");
+        }
     }
 
     /// A target that answers the first frame it is sent with the frames `answer` builds.

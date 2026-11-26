@@ -2838,10 +2838,8 @@ mod variables_tests {
         );
     }
 
-    /// A map with no `locals` lane at all still shows the values, by slot.
-    ///
-    /// Which is what keeps a source map written before this lane existed from turning a missing
-    /// NAME into a missing SESSION.
+    /// A map with no `locals` lane at all still shows the values, by slot, so a missing NAME never
+    /// becomes a missing SESSION.
     #[test]
     fn a_map_without_names_still_shows_the_values() {
         let payload = vars_payload(&[WireValue::Int32(5)], &[]);
@@ -3025,7 +3023,7 @@ mod variables_tests {
                     \"locals\":[{\"index\":0,\"name\":\"a\",\"kind\":\"int\"},{\"index\":1,\"name\":\"text\",\"kind\":\"object\"},\
                     {\"index\":2,\"name\":\"point\"}],\
                     \"arguments\":[]}},\"entryPoint\":7,\"error\":null}";
-        let raw: Raw = serde_json::from_str(json).expect("the map parses in the older shape");
+        let raw: Raw = serde_json::from_str(json).expect("the map parses in the shape a reader of slots and names alone has");
         let method = &raw.methods["7"];
         let named: Vec<(u32, &str)> = method.locals.iter().map(|local| (local.index, local.name.as_str())).collect();
         assert_eq!(named, [(0, "a"), (1, "text"), (2, "point")]);

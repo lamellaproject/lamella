@@ -480,11 +480,10 @@ fn construct(interpreter: &mut Interpreter, arguments: &[JsValue], is_map: bool)
 
 /// The body all four constructors share.
 ///
-/// THE WEAK PAIR GOES THROUGH THIS RATHER THAN A COPY OF IT. The first version of `WeakMap`
-/// duplicated the loop below, and the whole value of this function is in what the loop gets RIGHT
-/// -- stepping instead of draining, calling the real adder, closing the iterator on failure. Each
-/// of those is a defect this engine has already shipped once, and a second copy is a second place
-/// for them to come back. The four constructors differ in a kind and a prototype, so that is all
+/// THE WEAK PAIR GOES THROUGH THIS RATHER THAN A COPY OF IT. The whole value of this function is
+/// in what the loop below gets RIGHT -- stepping instead of draining, calling the real adder,
+/// closing the iterator on failure -- and a second copy is a second place to get each of them
+/// wrong. The four constructors differ in a kind and a prototype, so that is all
 /// that is parameterized.
 fn construct_of_kind(
     interpreter: &mut Interpreter,
@@ -572,10 +571,10 @@ fn add_entry(
 
 /// The brand check: this must BE a collection **of the right kind**, not merely look like one.
 ///
-/// **CHECKING ONLY THAT A COLLECTION SLOT EXISTS IS NOT THE BRAND CHECK, AND THE FIRST VERSION
-/// OF THIS DID EXACTLY THAT.** `Map.prototype.get.call(new Set())` then returned `undefined`
-/// instead of throwing -- a Set has entries, so the weak test passed and the method read a
-/// collection it has no business reading. `CollectionKind` exists for this and was being ignored.
+/// **CHECKING ONLY THAT A COLLECTION SLOT EXISTS IS NOT THE BRAND CHECK.** With that check alone,
+/// `Map.prototype.get.call(new Set())` returns `undefined` instead of throwing -- a Set has
+/// entries, so the weak test passes and the method reads a collection it has no business reading.
+/// `CollectionKind` is what tells the kinds apart.
 fn entries_of(
     interpreter: &mut Interpreter,
     this: &JsValue,

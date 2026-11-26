@@ -322,28 +322,24 @@ impl UsbTransport {
         Ok(Self { device, reader: FrameReader::new() })
     }
 
-    /// List the attached Lamella Link boards (any VID/PID under the Lamella Link interface GUID), with
-    /// product + serial strings where the OS reports them -- the picker's data source.
+    /// List the attached Lamella Link boards, with product + serial strings where the OS reports
+    /// them -- the picker's data source.
     ///
-    /// # A board carries the identity it was flashed with, and the list has to hold both
-    ///
-    /// A board enumerates under whichever vendor id it was flashed with, so the scan matches more
-    /// than the current pair: **a scan that matched only the current one would not report an older
-    /// board as old -- it would not report it at all**, and a board that is not listed is a board
-    /// nobody thinks to reprogram. [`lamella_wire::usb::identify`] says which a given board is, so
-    /// a picker can tell an operator why one of them needs attention.
+    /// On Windows it is every device publishing the Lamella Link interface GUID, under any vendor and
+    /// product id -- a board built with its own id pair, which [`Self::open_ids`] opens, included.
+    /// Elsewhere there is no interface-GUID registry, so it is every attached vendor-bulk device that
+    /// [`lamella_wire::usb::is_link`] accepts.
     ///
     /// # Errors
-    /// [`TransportError::Carrier`] if the platform cannot enumerate by interface GUID.
+    /// [`TransportError::Carrier`] if the interface-GUID scan fails outright, or the generic
+    /// enumeration that stands in for it does.
     pub fn list() -> Result<Vec<lamella_usbbulk::DeviceInfo>, TransportError> {
         match lamella_usbbulk::enumerate_interface(lamella_wire::usb::WINUSB_INTERFACE_GUID) {
             Ok(boards) => Ok(boards),
             Err(lamella_usbbulk::Error::Unsupported) => Ok(lamella_usbbulk::enumerate()
                 .map_err(|_| TransportError::Carrier)?
                 .into_iter()
-                .filter(|board| {
-                    lamella_wire::usb::identify(board.vendor_id, board.product_id).is_some()
-                })
+                .filter(|board| lamella_wire::usb::is_link(board.vendor_id, board.product_id))
                 .collect()),
             Err(_) => Err(TransportError::Carrier),
         }
@@ -583,45 +579,6 @@ fn format_usb_target(vid: u16, pid: u16, serial: Option<&str>) -> String {
     match serial {
         Some(serial) => format!("usb:{vid:04x}:{pid:04x}:{serial}"),
         None => format!("usb:{vid:04x}:{pid:04x}"),
-    }
-}
-
-/// Which firmware era `board` was flashed in, or `None` if it is not a Lamella Link.
-///
-/// A thin forward to [`lamella_wire::usb::identify`] so a listing asks the same question the scan's
-/// own filter asks. The definition stays there; this is where a board is the subject rather than a
-/// pair of numbers.
-#[cfg(feature = "usb")]
-#[must_use]
-pub fn firmware_era(board: &lamella_usbbulk::DeviceInfo) -> Option<lamella_wire::usb::LinkIdentity> {
-    lamella_wire::usb::identify(board.vendor_id, board.product_id)
-}
-
-/// The one line a listing should print beside a board of `era`, or `None` when there is nothing
-/// to say about it.
-///
-/// # What this says, and the thing it deliberately does not say
-///
-/// A board answering the previous vendor id is **invisible to a scan that matches only the current
-/// pair** -- not listed as old, not listed at all -- and a board nobody lists is a board nobody
-/// thinks to reprogram. That is what this note is for, and it is the whole of what the vendor id
-/// establishes.
-///
-/// **It is NOT a statement that the firmware is otherwise current.** The vendor id changed at one
-/// moment; the message numbering changed at another. A board on the previous vendor id was
-/// certainly flashed before both, but a board on the current one may still predate the numbering --
-/// so `None` here means "nothing to say about this board's era", never "this board is up to date".
-/// A listing that reads it as reassurance would give exactly the false comfort the missing-board
-/// case is dangerous for.
-#[must_use]
-pub fn era_note(era: lamella_wire::usb::LinkIdentity) -> Option<&'static str> {
-    match era {
-        lamella_wire::usb::LinkIdentity::Current => None,
-        lamella_wire::usb::LinkIdentity::Legacy => Some(
-            "legacy vendor id: this board was flashed before the Lamella Link had one of its own, \
-             so a scan matching only the current pair does not list it at all. Reflash it to move \
-             it to the current pair.",
-        ),
     }
 }
 
@@ -1078,9 +1035,9 @@ pub fn available_carriers() -> &'static [&'static str] {
 ///
 /// # Why the sentence lives here and not at each tool
 ///
-/// Three tools report this and each had its own wording for the failure it replaced -- *no answer*,
-/// *no HELLO_ACK*, *did not answer a HELLO* -- every one of which says the board is silent. **The
-/// board is not silent: it answered, promptly and correctly, that it cannot speak to this build.**
+/// Three tools report this, and a wording of each tool's own would come out as something like *no
+/// answer*, *no HELLO_ACK* or *did not answer a HELLO* -- every one of which says the board is
+/// silent. **The board is not silent: it answered, promptly, that it cannot speak to this build.**
 /// A sentence written three times is a sentence corrected once, so this is the one copy.
 ///
 /// It states the DIRECTION because that is what decides the remedy, and a reader given two version
@@ -3052,47 +3009,6 @@ mod tests {
         assert!(!sentence.contains("TOOL is behind"), "got {sentence}");
         assert!(sentence.contains("did not decode"), "and says what happened: {sentence}");
         assert!(!sentence.contains("  "), "a doubled space reached the sentence: {sentence}");
-    }
-
-    #[cfg(feature = "usb")]
-    fn listed_board(vendor_id: u16, product_id: u16) -> lamella_usbbulk::DeviceInfo {
-        lamella_usbbulk::DeviceInfo {
-            vendor_id,
-            product_id,
-            serial_number: Some(String::from("BENCHSERIAL0001")),
-            product: Some(String::from("Lamella Link (test)")),
-            interface_name: None,
-            ..lamella_usbbulk::DeviceInfo::default()
-        }
-    }
-
-    #[cfg(feature = "usb")]
-    #[test]
-    fn a_current_board_is_recognized_and_has_nothing_said_about_it() {
-        use lamella_wire::usb::{LinkIdentity, PID, VID};
-        let era = firmware_era(&listed_board(VID, PID)).expect("a Link");
-        assert_eq!(era, LinkIdentity::Current);
-        assert_eq!(era_note(era), None);
-    }
-
-    #[cfg(feature = "usb")]
-    #[test]
-    fn a_legacy_board_is_recognized_and_the_note_says_why_it_would_be_missing() {
-        use lamella_wire::usb::{LEGACY_VID, LinkIdentity, PID};
-        let era = firmware_era(&listed_board(LEGACY_VID, PID)).expect("a Link");
-        assert_eq!(era, LinkIdentity::Legacy);
-        let note = era_note(era).expect("a legacy board has something said about it");
-        assert!(note.contains("does not list it at all"), "got {note}");
-        assert!(note.contains("Reflash"), "and says what to do: {note}");
-    }
-
-    #[cfg(feature = "usb")]
-    #[test]
-    fn something_that_is_not_a_link_is_not_given_an_era_at_all() {
-        use lamella_wire::usb::{LEGACY_VID, PID, VID};
-        assert_eq!(firmware_era(&listed_board(0x2e8a, 0x000c)), None, "a debug probe is not a Link");
-        assert_eq!(firmware_era(&listed_board(VID, PID + 1)), None, "the product id matters too");
-        assert_eq!(firmware_era(&listed_board(LEGACY_VID, PID + 1)), None, "on both pairs");
     }
 
     /// One accepted transfer ack, framed: `status | crc32`. Built here rather than spelled at each

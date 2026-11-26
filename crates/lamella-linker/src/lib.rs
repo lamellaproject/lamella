@@ -4513,17 +4513,17 @@ mod tests {
     /// The test above pins that unreached non-descriptor data is KEPT. This pins the consequence
     /// that rule has for the WALK: such a symbol carries its relocations with it, so anything it
     /// names must be kept too. A string literal blob holds a relocation to `System.String`'s type
-    /// DESCRIPTOR -- and descriptors are the one data kind collected by reachability -- so before
-    /// the seed, the blob survived and its descriptor did not, which is an undefined symbol at
+    /// DESCRIPTOR -- and a descriptor is collected by reachability, not kept wholesale -- so without
+    /// the seed, the blob survives and its descriptor does not, which is an undefined symbol at
     /// link time.
     ///
     /// **`f0` deliberately does NOT reference either symbol.** That is what makes this the
     /// kept-but-unreached case rather than an ordinary reachable one; with a reference from `f0`
     /// the descriptor would be kept for the wrong reason and the row would pass either way.
     ///
-    /// Third instance of one bug class in `trim_object` -- descriptors, stack-map records, and now
-    /// a literal blob -- which is why the fix is a shared predicate (`kept_regardless`) rather than
-    /// a third special case.
+    /// The walk seeds from the same predicate trimming keeps by (`kept_regardless`), so whatever
+    /// survives regardless of reachability also roots what it names, without a seed of its own for
+    /// each kind of retained data.
     #[test]
     fn data_kept_wholesale_roots_the_descriptor_it_points_at() {
         let obj = obj_arm(

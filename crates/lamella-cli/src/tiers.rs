@@ -487,16 +487,12 @@ mod tests {
 
     /// **A MISSING ARCHIVE NAMES EVERY PLACE IT WAS LOOKED FOR.** The reader is the one who has to
     /// put the file somewhere, and a bare "not found" leaves them guessing where.
-    /// **THE ARCHIVE IS LOOKED FOR WHERE THIS TREE ACTUALLY BUILDS IT.** `tools/runtime-support.ps1`
-    /// -- the one place twelve gate scripts get their archive from -- passes no `--target-dir`, so
-    /// cargo honors `CARGO_TARGET_DIR` and writes under it.
-    ///
-    /// Every seat here is required to set that variable to a private directory, so following this
-    /// project's own build instructions produced an archive no candidate could see, and the linked
-    /// tier could not be used without naming the file by hand.
+    /// **THE ARCHIVE IS LOOKED FOR WHERE A REDIRECTED BUILD WRITES IT.** A build that passes no
+    /// `--target-dir` lets cargo honor `CARGO_TARGET_DIR` and write under it, so that directory is a
+    /// candidate too, and the linked tier is usable without naming the file by hand.
     #[test]
     fn the_archive_is_looked_for_where_a_redirected_build_writes_it() {
-        let redirected = Path::new("F:/build/lamella/target-devtools");
+        let redirected = Path::new("D:/elsewhere/target");
         let looked = candidates("thumbv6m-none-eabi", None, Some(redirected));
         assert!(
             looked.contains(
@@ -512,7 +508,7 @@ mod tests {
     /// **AND A TREE THAT REDIRECTS NOTHING GAINS NO EMPTY PATH.** `Path::join` on an empty base
     /// yields a usable relative path rather than failing, so an absent variable turned into a
     /// candidate would be looked for under the working directory and reported as somewhere we
-    /// searched -- the same quiet degradation that cost the project reader its source glob.
+    /// searched.
     #[test]
     fn a_tree_that_redirects_nothing_gains_no_candidate() {
         assert_eq!(
@@ -617,7 +613,7 @@ mod tests {
     /// image that starts no clock and faults at its first console write.
     #[test]
     fn a_board_build_is_looked_for_under_its_board_and_never_by_the_triple_alone() {
-        let redirected = Path::new("F:/build/lamella/target-devtools");
+        let redirected = Path::new("D:/elsewhere/target");
         let looked = candidates("thumbv8m.main-none-eabi", Some("raspberrypi-pico-2"), Some(redirected));
         assert!(!looked.is_empty());
         for path in &looked {

@@ -11,12 +11,13 @@ use lamella_token::Token;
 /// A method's identity as a string key: `Declaring::Name(p0,p1,...)`.
 fn method_key(declaring: &TypeSymbol, name: &str, parameters: &[TypeSymbol]) -> String {
     let mut key = String::new();
-    let _ = write!(key, "{declaring}::{name}(");
+    write_type_key(&mut key, declaring);
+    let _ = write!(key, "::{name}(");
     for (index, parameter) in parameters.iter().enumerate() {
         if index > 0 {
             key.push(',');
         }
-        let _ = write!(key, "{parameter}");
+        write_type_key(&mut key, parameter);
     }
     key.push(')');
     key
@@ -30,23 +31,55 @@ fn method_key(declaring: &TypeSymbol, name: &str, parameters: &[TypeSymbol]) -> 
 pub(crate) fn conversion_key_name(name: &str, return_type: &TypeSymbol) -> String {
     let mut keyed = String::from(name);
     if matches!(name, "op_Implicit" | "op_Explicit") {
-        let _ = write!(keyed, "\u{1}{return_type}");
+        keyed.push('\u{1}');
+        write_type_key(&mut keyed, return_type);
     }
     keyed
 }
 
 /// A field's identity as a string key: `Declaring::Name` (fields do not overload).
 fn field_key(declaring: &TypeSymbol, name: &str) -> String {
-    let mut key = String::new();
-    let _ = write!(key, "{declaring}::{name}");
+    let mut key = type_key(declaring);
+    let _ = write!(key, "::{name}");
     key
 }
 
-/// A type's identity as a string key: its display name.
+/// The type in a metadata signature. Generic slots have separate type and method numbering spaces.
 fn type_key(ty: &TypeSymbol) -> String {
     let mut key = String::new();
-    let _ = write!(key, "{ty}");
+    write_type_key(&mut key, ty);
     key
+}
+
+fn write_type_key(key: &mut String, ty: &TypeSymbol) {
+    match ty {
+        TypeSymbol::Parameter(parameter) => {
+            key.push_str(if parameter.owner.is_method() { "!!" } else { "!" });
+            let _ = write!(key, "{}", parameter.position);
+        }
+        TypeSymbol::Instantiation { definition, arguments } => {
+            key.push_str(&definition.join("."));
+            key.push('<');
+            for (index, argument) in arguments.iter().enumerate() {
+                if index != 0 {
+                    key.push(',');
+                }
+                write_type_key(key, argument);
+            }
+            key.push('>');
+        }
+        TypeSymbol::Array { element, rank } => {
+            write_type_key(key, element);
+            let _ = write!(key, "[{rank}]");
+        }
+        TypeSymbol::ByRef(element) | TypeSymbol::Pointer(element) => {
+            write_type_key(key, element);
+            key.push(if matches!(ty, TypeSymbol::ByRef(_)) { '&' } else { '*' });
+        }
+        TypeSymbol::Named(_) | TypeSymbol::Special(_) | TypeSymbol::Error => {
+            let _ = write!(key, "{ty}");
+        }
+    }
 }
 
 /// A signature blob's identity as a string key -- its bytes in hex, so two `TypeSpec` rows are the
@@ -115,6 +148,8 @@ pub(crate) type InstanceRows = BTreeMap<String, Vec<SynthesizedRow>>;
 /// call, which is what makes it the queue's home rather than a seventh parameter.
 #[derive(Debug, Default)]
 pub struct Tokens {
+    /// The bound type model shared by constant evaluation during minting and emission.
+    pub(crate) constant_model: lamella_binder::Model,
     /// The selected dialect, including runtime rules that differ between editions.
     pub(crate) language_version: lamella_syntax::version::LanguageVersion,
     /// Async methods whose machines and stub bodies land after the source types; see
@@ -164,6 +199,11 @@ pub struct Tokens {
     /// The difference is a fact about the member's signature, which no symbol can carry.
     ///
     pub(crate) next_return_is_readonly_ref: bool,
+    /// The `MethodDef` rows the token pre-pass reserved for methods declared to return
+    /// `ref readonly`, for the same reason as [`Tokens::next_return_is_readonly_ref`]: the symbol
+    /// of a method declared in this compilation cannot say so. An imported method says it in
+    /// its `return_required_modifiers`.
+    pub(crate) readonly_ref_returns: alloc::collections::BTreeSet<lamella_token::Token>,
     /// The `MethodImplAttributes` the NEXT method emitted should carry, from a
     /// `[MethodImpl(...)]` on its declaration -- `Synchronized` (0x0020) and the rest of
     /// II.23.1.11. Zero means the default, `IL | Managed`.
@@ -246,20 +286,6 @@ pub struct Tokens {
     /// a plain `castclass` lowering yet (interface dispatch is an interpreter feature), so
     /// emission distinguishes them.
     interfaces: BTreeSet<String>,
-    /// The type-parameter NAMES each declared generic type owns, in declaration order, by type key
-    /// -- `["TKey", "TValue"]` for `` Pair`2 ``. Empty (absent) for every non-generic type, which is
-    /// every C# 1.0 type.
-    ///
-    /// **THIS IS KEYED BY THE DECLARING TYPE ON PURPOSE, AND THAT IS WHAT MAKES IT SAFE.** The
-    /// question a signature writer asks is *"is this name a type parameter HERE"*, and the honest
-    /// answer depends on which type's member is being written. A single "currently open scope"
-    /// field would answer it for whatever was set last -- and the minting code that writes
-    /// MemberRefs for IMPORTED methods runs interleaved with member emission, on signatures whose
-    /// `!0` was already decoded back to a NAME (`sigtype_to_symbol`). Under a hidden scope an
-    /// imported `T` would encode as `!0` of whichever type happened to be open, which is metadata
-    /// that decodes cleanly and means something else. Looked up by declaring type, an external
-    /// member simply has no entry.
-    type_parameters: BTreeMap<String, Vec<Box<str>>>,
     /// Canonicalizes single-part signature names to their qualified form before keying, so a
     /// parameter/field collected structurally as `StringBuilder` keys (and serializes) the same
     /// as the binder's `System.Text.StringBuilder` -- a forward call resolved against the model's
@@ -277,18 +303,6 @@ pub struct Tokens {
     /// A separate map from [`Tokens::var_specs`] because the two are separate numbering spaces and
     /// `!0` is not `!!0` -- one map keyed by number would answer both with whichever was minted.
     mvar_specs: BTreeMap<u32, Token>,
-    /// The type parameters in scope for the BODY being emitted right now: the enclosing method's
-    /// own (`!!n`), then its declaring type's (`!n`).
-    ///
-    /// **THIS IS AMBIENT WHERE [`Tokens::type_parameters`] IS KEYED, AND THE DIFFERENCE IS WHICH
-    /// QUESTION IS BEING ASKED.** That map answers *"is this name a parameter of the type whose
-    /// MEMBER I am writing"*, which depends on the type and so must be looked up by it. This field
-    /// answers *"is this name a parameter of the body I am LOWERING"* -- a property of the current
-    /// position and of nothing else, which no key can carry, because the same spelling means a
-    /// different thing in the next method. It is set by [`Tokens::enter_body_scope`] immediately
-    /// around one body's minting walk and restored after, so it is never read outside the walk it
-    /// describes.
-    body_scope: (Vec<Box<str>>, Vec<Box<str>>),
     /// Whether unmanaged native interop is enabled (the off-by-default `native_interop` knob). When
     /// set, a `[DllImport]` extern method emits an `ImplMap` (P/Invoke); when clear, it is rejected.
     native_interop: bool,
@@ -341,24 +355,6 @@ impl Tokens {
     #[must_use]
     pub fn type_token(&self, ty: &TypeSymbol) -> Option<Token> {
         self.types.get(&type_key(&self.canonical(ty))).copied()
-    }
-
-    /// Records the type-parameter names a declared generic type owns, in declaration order.
-    /// A no-op for an empty list, so a non-generic type never gets an entry.
-    pub fn insert_type_parameters(&mut self, ty: &TypeSymbol, names: Vec<Box<str>>) {
-        if !names.is_empty() {
-            self.type_parameters.insert(type_key(&self.canonical(ty)), names);
-        }
-    }
-
-    /// The type-parameter names `ty` declares, in declaration order -- so a name's POSITION in this
-    /// slice is the `n` of the `!n` a signature encodes it as (II.23.1.16). Empty for a non-generic
-    /// type and for any type this module did not declare.
-    #[must_use]
-    pub(crate) fn type_parameters(&self, ty: &TypeSymbol) -> &[Box<str>] {
-        self.type_parameters
-            .get(&type_key(&self.canonical(ty)))
-            .map_or(&[], Vec::as_slice)
     }
 
     /// Records that this type is an enum (its signatures lower to the underlying type).
@@ -646,69 +642,16 @@ impl Tokens {
         self.mvar_specs.insert(index, token);
     }
 
-    /// Opens the generic scope of the body about to be walked, returning the scope it replaced so
-    /// the caller can restore it. Pairs with [`Tokens::restore_body_scope`].
-    ///
-    /// **NESTING IS WHY THIS RETURNS THE OLD VALUE RATHER THAN CLEARING.** A constructor's prologue
-    /// arguments and a property's accessor bodies are minted while an enclosing walk is open, and a
-    /// scope that reset to empty on the way out would leave the outer walk lowering a `T` as a
-    /// class name for the rest of its body.
-    pub(crate) fn enter_body_scope(
-        &mut self,
-        method: &[Box<str>],
-        declaring: &[Box<str>],
-    ) -> (Vec<Box<str>>, Vec<Box<str>>) {
-        core::mem::replace(&mut self.body_scope, (method.to_vec(), declaring.to_vec()))
-    }
-
-    /// Restores the generic scope [`Tokens::enter_body_scope`] replaced.
-    pub(crate) fn restore_body_scope(&mut self, saved: (Vec<Box<str>>, Vec<Box<str>>)) {
-        self.body_scope = saved;
-    }
-
-    /// The type parameters in scope for the body being emitted: `(method, declaring)`.
-    #[must_use]
-    pub(crate) fn body_scope(&self) -> (&[Box<str>], &[Box<str>]) {
-        (&self.body_scope.0, &self.body_scope.1)
-    }
-
-    /// The POSITION `ty` occupies when it is a bare type parameter of the body being emitted:
-    /// `(is_method_parameter, index)`, so `!!n` and `!n` are told apart by the caller rather than
-    /// collapsed into a number.
-    ///
-    /// **THE METHOD'S LIST IS CONSULTED FIRST, AND A PARAMETER SHADOWS A REAL TYPE OF THE SAME
-    /// NAME.** Both rules are `open_type_sig`'s, restated at no other site: this is the same
-    /// question one layer down, asked where an INSTRUCTION needs a token rather than where a
-    /// signature needs an element, and the two answering differently is a program that binds
-    /// against one type and emits another.
-    ///
-    /// **THIS IS THE PREDICATE, AND [`Tokens::type_parameter_spec`] IS THE LOOKUP.** They must
-    /// stay separate: a guard written as *"does its spec exist"* answers NO for a parameter whose
-    /// row has not been minted yet and mints a `TypeRef` to a class called `T` instead -- the exact
-    /// defect the guard is there to stop.
-    #[must_use]
-    pub(crate) fn body_type_parameter(&self, ty: &TypeSymbol) -> Option<(bool, u32)> {
-        let TypeSymbol::Named(parts) = ty else {
-            return None;
-        };
-        let [only] = &parts[..] else {
-            return None;
-        };
-        if let Some(index) = self.body_scope.0.iter().position(|name| name == only) {
-            return Some((true, index as u32));
-        }
-        let index = self.body_scope.1.iter().position(|name| name == only)?;
-        Some((false, index as u32))
-    }
-
     /// The `TypeSpec` naming `ty`'s POSITION when `ty` is a bare type parameter of the body being
     /// emitted -- `!!n` for one of the method's own, `!n` for one of the declaring type's. `None`
     /// when it is not a parameter, or when no row has been minted for that position.
     #[must_use]
     pub(crate) fn type_parameter_spec(&self, ty: &TypeSymbol) -> Option<Token> {
-        match self.body_type_parameter(ty)? {
-            (true, index) => self.mvar_spec(index),
-            (false, index) => self.var_spec(index),
+        let TypeSymbol::Parameter(parameter) = ty else { return None };
+        if parameter.owner.is_method() {
+            self.mvar_spec(parameter.position)
+        } else {
+            self.var_spec(parameter.position)
         }
     }
 

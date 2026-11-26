@@ -20,7 +20,7 @@
 //! | 12 | 32 | the name, zero past its length |
 //! | 44 | 128 | the secret, zero past its length |
 //! | 172 | 1 | reconnection: 0 automatic, 1 manual |
-//! | 173 | 1 | boot: 0 join in the background, 2 join on request; 1, which was "join before the program starts", is retired (below) |
+//! | 173 | 1 | boot: 0 join in the background, 2 join on request; 1 is followed as 0 (below) |
 //! | 174 | 14 | reserved, zero |
 //! | 188 | 4 | CRC-32 (IEEE 802.3) of the 188 bytes before it |
 //!
@@ -46,10 +46,11 @@
 //! An erased slot reads `0xFF` and a zeroed one `0x00`, and neither carries the magic, so neither
 //! holds a record.
 //!
-//! No boot value holds the program's start for the network. A slot whose boot byte is 1 is still
-//! valid, and the board follows it as 0: the program starts at once and the network is joined in the
-//! background. Every write stores 0 in its place, a network stored over it as much as a changed boot
-//! setting. A boot byte past 2 names no setting this reader knows (the two copies, below).
+//! No boot value holds the program's start for the network. A slot whose boot byte is 1 is valid,
+//! and the board follows it as 0: the program starts at once and the network is joined in the
+//! background. No write keeps the 1: a network stored over it with its boot setting carried, or a boot
+//! setting of 0 or 1, stores 0, and a boot setting of 2, with a network or alone, stores 2. A boot byte
+//! past 2 names no setting this reader knows (the two copies, below).
 //!
 //! **The two copies.** A copy is damaged when its frame fails its check, or, in format 1, when a later
 //! record in it fails its check or its list of later records does not end as above: a write cut short.
@@ -212,7 +213,7 @@ pub struct Record {
     pub security: u8,
     /// What the radio does when the link is lost.
     pub reconnection: Reconnection,
-    /// What the network does when the board starts.
+    /// What the network does when a program starts.
     pub boot: BootConnection,
     sequence: u32,
 }
@@ -540,7 +541,7 @@ fn write_slot(store: &mut impl RecordStore, slot: usize, image: &[u8]) -> bool {
 
 /// Stores `record`, with every later record of the current slot copied forward after it, byte for
 /// byte. The values stored before are erased once the new ones are written and read back; a write of
-/// the values already stored writes nothing. The retired boot setting is stored as
+/// the values already stored writes nothing. [`BootConnection::BeforeMain`] is stored as
 /// [`BootConnection::Background`], so a write over a slot holding it always writes. A current copy
 /// this reader cannot use is replaced as any other is: the new record takes the next sequence number.
 pub fn store(store: &mut impl RecordStore, record: &Record) -> RecordWrite {
@@ -1055,10 +1056,10 @@ mod tests {
         flash.units[slot][AT_BOOT]
     }
 
-    /// A slot whose boot byte is 1, the retired "join before the program starts", is a valid slot: it
-    /// reads as that value, for the board to follow as background. A byte past 2 names nothing.
+    /// A slot whose boot byte is 1 is a valid slot: it reads as [`BootConnection::BeforeMain`], for
+    /// the board to follow as background. A byte past 2 names nothing.
     #[test]
-    fn a_slot_holding_the_retired_boot_value_is_valid_and_reads_as_that_value() {
+    fn a_slot_whose_boot_byte_is_one_is_valid_and_reads_as_that_value() {
         let mut flash = Flash::new();
         store(&mut flash, &network(b"bench-net", b"secret-one"));
         with_boot_code(&mut flash, 0, 1);
@@ -1069,11 +1070,12 @@ mod tests {
         assert!(load(&mut flash).is_none(), "a boot byte of 3 names no setting this reader knows, so no record is current");
     }
 
-    /// Every write stores 0 where the record held the retired 1: a network stored over it with its
-    /// settings carried, a boot setting changed or set again, and a record made with the retired
-    /// value.
+    /// Every write over a held boot byte of 1 replaces it: a network stored over it with its settings
+    /// carried, or a boot setting set to background or to [`BootConnection::BeforeMain`], stores 0; a
+    /// boot setting set to join on request stores 2. A record made with
+    /// [`BootConnection::BeforeMain`] is stored as background, and setting it again writes nothing.
     #[test]
-    fn every_write_stores_the_retired_boot_value_as_background() {
+    fn every_write_over_a_boot_byte_of_one_replaces_it() {
         let carried = Record::new(b"bench-net", b"secret-one", security::WPA2 | security::WPA3, Reconnection::Automatic, BootConnection::BeforeMain).unwrap();
         for (what, write, byte) in [
             ("the same network, its settings carried", 0, 0),
@@ -1096,7 +1098,7 @@ mod tests {
         }
         let mut flash = Flash::new();
         assert_eq!(store(&mut flash, &carried), RecordWrite::Written);
-        assert_eq!(current_boot_byte(&mut flash), 0, "a record made with the retired value is stored as background");
+        assert_eq!(current_boot_byte(&mut flash), 0, "a record made with BeforeMain is stored as background");
         assert_eq!(set_boot(&mut flash, BootConnection::BeforeMain), RecordWrite::Unchanged, "and setting it again writes nothing");
     }
 

@@ -30,20 +30,20 @@ struct Checker<'a> {
     switch_depth: usize,
     /// Whether `super.x` is legal here: inside any method, class or object-literal.
     ///
-    /// **A COUNTER WAS THE WRONG SHAPE AND IT WAS WRONG IN BOTH DIRECTIONS.** Nesting does not
-    /// accumulate an allowance -- it REPLACES one. An ordinary `function () {}` written inside a
-    /// method has no `super` of its own, so the allowance must go back to false there and a counter
-    /// left it standing; and a class nested inside a method restores it on the way out, which a
-    /// saved-and-restored flag does correctly and a decrement only does by luck. An arrow is the one
-    /// boundary that does NOT reset either flag, because it has no `super` binding of its own and
-    /// reads the enclosing method's.
+    /// **A FLAG SAVED AND RESTORED, NOT A COUNTER, WHICH IS WRONG IN BOTH DIRECTIONS.** Nesting
+    /// does not accumulate an allowance -- it REPLACES one. An ordinary `function () {}` written
+    /// inside a method has no `super` of its own, so the allowance must go back to false there,
+    /// where a counter leaves it standing; and a class nested inside a method restores it on the way
+    /// out, which a saved-and-restored flag does correctly and a decrement only does by luck. An
+    /// arrow is the one boundary that does NOT reset either flag, because it has no `super` binding
+    /// of its own and reads the enclosing method's.
     super_property_allowed: bool,
     /// Whether `super(...)` is legal here: **only inside the constructor of a DERIVED class**.
     ///
     /// SEPARATE FROM THE PROPERTY FLAG BECAUSE THE TWO RULES ARE NOT THE SAME RULE, and one flag
     /// for both accepts `super()` in every method of every class -- which is a SyntaxError the
-    /// standard states for each method form separately. `class C { m() { super(); } }` parsed
-    /// happily here, and so did `class C { constructor() { super(); } }` with no `extends`.
+    /// standard states for each method form separately: `class C { m() { super(); } }` is one, and
+    /// so is `class C { constructor() { super(); } }` with no `extends`.
     super_call_allowed: bool,
     /// Whether `new.target` is legal here: inside any FUNCTION, and nowhere else.
     ///
@@ -70,8 +70,8 @@ enum BindingKind {
 /// At the top level of a script or a function body a function declaration is **var-scoped**, so
 /// `var f; function f() {}` is perfectly legal and extremely common. Inside a BLOCK it is lexically
 /// scoped, so the same pair is a redeclaration. Treating it as lexical everywhere -- the obvious
-/// simplification, and what the first version did -- rejected 14 legal programs in the corpus,
-/// including a test whose whole subject was that the pair is allowed.
+/// simplification -- rejects 14 legal programs in the corpus, including a test whose whole subject
+/// is that the pair is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
     /// A script or a function body.

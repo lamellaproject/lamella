@@ -40,6 +40,17 @@ pub struct Tokenized {
     pub nullable_directives: Vec<NullableDirective>,
 }
 
+/// A change to the location reported for lines following an active `#line` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineDirective {
+    /// Byte offset of the directive's number sign.
+    pub position: u32,
+    /// The next line's number, or `None` to restore physical line numbering.
+    pub line: Option<u32>,
+    /// The effective file name inside its quotes, or `None` for the original source file.
+    pub file: Option<Span>,
+}
+
 /// One `#:` file-based-app directive: its name and everything after it on the line.
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,9 +281,7 @@ pub fn tokenize(source: &str) -> Tokenized {
 /// [`LexOptions::typedref`] is set.
 #[must_use]
 pub fn tokenize_with(source: &str, options: LexOptions) -> Tokenized {
-    let mut lexer = Lexer::new(source);
-    lexer.options = options;
-    lexer.defined_symbols = lexer.options.defines.clone();
+    let mut lexer = Lexer::with_options(source, options);
     let mut tokens = Vec::new();
     loop {
         let token = lexer.next_token();
@@ -294,6 +303,18 @@ pub fn tokenize_with(source: &str, options: LexOptions) -> Tokenized {
         file_directives,
         diagnostics: lexer.into_diagnostics(),
     }
+}
+
+/// Collects diagnostic line mappings using the compilation's preprocessor symbols and dialect.
+#[must_use]
+pub fn line_directives(source: &str, options: &LexOptions) -> Vec<LineDirective> {
+    if !source.contains('#') || !source.contains("line") {
+        return Vec::new();
+    }
+    let mut lexer = Lexer::with_options(source, options.clone());
+    lexer.line_directives = Some(Vec::new());
+    while lexer.next_token().kind != TokenKind::EndOfFile {}
+    lexer.line_directives.unwrap_or_default()
 }
 
 /// A pull-based scanner over a single source file.
@@ -319,6 +340,7 @@ pub struct Lexer<'a> {
     /// Every `#pragma warning disable|restore` seen in an INCLUDED region, in source order --
     /// one inside a skipped `#if` never happened, exactly as a `#define` there never happened.
     pragma_warnings: Vec<PragmaWarning>,
+    line_directives: Option<Vec<LineDirective>>,
     /// Every `#nullable` seen in an INCLUDED region, in source order.
     nullable_directives: Vec<NullableDirective>,
     /// Every `#:` directive seen in an INCLUDED region, in source order.
@@ -424,11 +446,19 @@ impl<'a> Lexer<'a> {
             seen_token: false,
             defined_symbols: BTreeSet::new(),
             pragma_warnings: Vec::new(),
+            line_directives: None,
             nullable_directives: Vec::new(),
             file_directives: Vec::new(),
             conditionals: Vec::new(),
             options: LexOptions::default(),
         }
+    }
+
+    fn with_options(source: &'a str, options: LexOptions) -> Lexer<'a> {
+        let mut lexer = Lexer::new(source);
+        lexer.defined_symbols = options.defines.clone();
+        lexer.options = options;
+        lexer
     }
 
     /// The diagnostics collected so far.
@@ -560,9 +590,9 @@ impl<'a> Lexer<'a> {
             Some(DirectiveKind::Endif) => self.scan_endif(start),
             Some(DirectiveKind::Region) => self.scan_region(active),
             Some(DirectiveKind::EndRegion) => self.scan_endregion(start),
-            Some(DirectiveKind::Error) => self.scan_error_or_warning(start, active, true),
-            Some(DirectiveKind::Warning) => self.scan_error_or_warning(start, active, false),
-            Some(DirectiveKind::Line) => self.scan_line(start),
+            Some(DirectiveKind::Error) => self.scan_error_or_warning(active, true),
+            Some(DirectiveKind::Warning) => self.scan_error_or_warning(active, false),
+            Some(DirectiveKind::Line) => self.scan_line(start, active),
             Some(DirectiveKind::Pragma) => self.scan_pragma(start, active),
             Some(DirectiveKind::Nullable) => self.scan_nullable(start, name_start, active),
             None => {
@@ -752,10 +782,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Processes an `#error` or `#warning` (9.5.5): when this section is being
-    /// compiled, raises a diagnostic carrying the rest of the line as its
-    /// message. The message is arbitrary text, so no end-of-line check applies.
-    fn scan_error_or_warning(&mut self, start: usize, active: bool, is_error: bool) {
+    /// Reports the message of an active `#error` or `#warning` at the start of its text.
+    fn scan_error_or_warning(&mut self, active: bool, is_error: bool) {
         self.skip_inline_whitespace();
         let message_start = self.position;
         self.consume_to_line_end();
@@ -768,11 +796,9 @@ impl<'a> Lexer<'a> {
         } else {
             DiagnosticKind::WarningDirective { message }
         };
-        self.report(kind, start);
+        self.report(kind, message_start);
     }
 
-    /// Processes a `#line` directive (9.5.7), validating its indicator: a line
-    /// number with an optional file name, or `default`.
     /// Processes a `#pragma` (9.5.8), which in C# 2.0 means `warning disable|restore [codes]` and
     /// `checksum`.
     ///
@@ -903,30 +929,42 @@ impl<'a> Lexer<'a> {
         codes
     }
 
-    fn scan_line(&mut self, start: usize) {
+    fn scan_line(&mut self, start: usize, active: bool) {
         self.skip_inline_whitespace();
+        let indicator = self.position;
         if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            let digits_start = self.position;
             self.consume_decimal_digits();
-            self.validate_line_number(&self.source[digits_start..self.position], start);
+            let line = self.validate_line_number(&self.source[indicator..self.position], indicator);
             self.skip_inline_whitespace();
-            if self.peek() == Some('"') && !self.consume_line_file_name() {
-                self.report(DiagnosticKind::NewlineInConstant, start);
-                return;
+            let file = if self.peek() == Some('"') {
+                let quote = self.position;
+                if !self.consume_line_file_name() {
+                    self.report(DiagnosticKind::NewlineInConstant, quote);
+                    return;
+                }
+                Some(Span::new((quote + 1) as u32, (self.position - 1) as u32))
+            } else {
+                None
+            };
+            if active && let (Some(number), Some(mappings)) = (line, &mut self.line_directives) {
+                let file = file.or_else(|| mappings.last().and_then(|previous| previous.file));
+                mappings.push(LineDirective { position: start as u32, line: Some(number), file });
             }
-        } else if self.read_directive_name() != "default" {
-            self.report(DiagnosticKind::InvalidLineDirective, start);
+        } else if self.read_directive_name() == "default" {
+            if active && let Some(mappings) = &mut self.line_directives {
+                mappings.push(LineDirective { position: start as u32, line: None, file: None });
+            }
+        } else {
+            self.report(DiagnosticKind::InvalidLineDirective, indicator);
             self.consume_to_line_end();
             return;
         }
-        self.expect_directive_line_end(start);
+        self.skip_inline_whitespace();
+        self.expect_directive_line_end(self.position);
     }
 
-    /// Checks a `#line` line number (9.5.7) against the range the reference
-    /// compiler accepts. Zero is `CS1576`; a value past the limit but still
-    /// within `int` range is `CS1687`; one that overflows `int` is `CS1021` and
-    /// `CS1576`. All three boundaries were confirmed against `csc`.
-    fn validate_line_number(&mut self, digits: &str, start: usize) {
+    /// Returns a line number in the supported range and diagnoses an invalid number.
+    fn validate_line_number(&mut self, digits: &str, start: usize) -> Option<u32> {
         const MAX_LINE: u64 = 16_707_565;
         let value = digits.parse::<u64>().unwrap_or(u64::MAX);
         if value == 0 {
@@ -936,7 +974,10 @@ impl<'a> Lexer<'a> {
             self.report(DiagnosticKind::InvalidLineDirective, start);
         } else if value > MAX_LINE {
             self.report(DiagnosticKind::LineNumberOutOfRange, start);
+        } else {
+            return Some(value as u32);
         }
+        None
     }
 
     /// Consumes a `#line` file name (9.5.7): a `"`-delimited run with no escapes.
@@ -1237,12 +1278,18 @@ impl<'a> Lexer<'a> {
                 }
                 Some('\\') if matches!(self.peek_second(), Some('u' | 'U')) => {
                     let prefix_end = self.position;
-                    match self.unicode_escape_char() {
-                        Some(c) if is_identifier_part(c) => decoded
-                            .get_or_insert_with(|| self.source[start..prefix_end].to_string())
-                            .push(c),
-                        _ => break,
+                    let Some(c) = self.unicode_escape_char() else { break };
+                    let name =
+                        decoded.get_or_insert_with(|| self.source[start..prefix_end].to_string());
+                    if !is_identifier_part(c) {
+                        let spelling = self.source[prefix_end..self.position].into();
+                        self.report(
+                            DiagnosticKind::UnexpectedIdentifierEscape { spelling },
+                            prefix_end,
+                        );
+                        break;
                     }
+                    name.push(c);
                 }
                 _ => break,
             }
@@ -2967,6 +3014,29 @@ class C { }
         );
         assert_eq!(kinds("plain1"), vec![ident("plain1"), TokenKind::EndOfFile]);
         assert!(kinds("\\x41").contains(&TokenKind::Unknown));
+    }
+
+    #[test]
+    fn an_escaped_identifier_part_must_belong_to_an_identifier_category() {
+        for version in LanguageVersion::ALL_SELECTABLE {
+            let options = LexOptions { version, ..LexOptions::default() };
+            for prefix in ["mark", "@mark", r"m\u0061rk"] {
+                for escape in [r"\u0024", r"\U00000020", r"\u000A", r"\u002C"] {
+                    let source = format!("{prefix}{escape}");
+                    let result = tokenize_with(&source, options.clone());
+                    let [error] = result.diagnostics.as_slice() else {
+                        panic!("{version:?}: {source}: {:?}", result.diagnostics);
+                    };
+                    assert_eq!(error.code(), 1056);
+                    assert_eq!(error.span.slice(&source), escape);
+                    assert_eq!(error.kind.to_string(), format!("Unexpected character '{escape}'"));
+                    assert_eq!(result.tokens[0].kind, ident("mark"));
+                }
+            }
+            let valid = tokenize_with(r"a\u0301\u203F\u0660\U00000042", options);
+            assert!(valid.diagnostics.is_empty());
+            assert_eq!(valid.tokens[0].kind, ident("a\u{301}\u{203f}\u{660}B"));
+        }
     }
 
     #[test]

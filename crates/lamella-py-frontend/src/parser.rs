@@ -2315,9 +2315,10 @@ impl Parser {
     /// The bare name of a target that has already been narrowed to one.
     ///
     /// Reached only where the surrounding arms have handled every other target shape: an attribute,
-    /// a subscript and a tuple each have their own path, so what is left here is a target that
-    /// cannot bind at all -- a literal, a call, a comparison. The message says that rather than
-    /// naming the shapes, which it once did and which stopped being true when those shapes landed.
+    /// a subscript and a tuple each have their own path, so what is left here is a bare name or a
+    /// target that cannot bind at all -- a literal, a call, a comparison. The message names the
+    /// offending expression rather than listing the shapes that can bind, because a list of shapes
+    /// stops being true when one of them gains a path.
     fn target_name(&self, expr: Expr, line: u32) -> Result<String, ParseError> {
         match expr {
             Expr::Name(name) => Ok(name),
@@ -4451,11 +4452,11 @@ mod tests {
 
     /// The message for a source refused at EITHER stage.
     ///
-    /// Which stage refuses a program is not part of the language, and it MOVES as diagnostics
-    /// improve: an unclosed bracket is the lexer's now and used to be the parser's, because the
-    /// lexer is the only place that knows where the bracket opened. A test written against the
-    /// stage rather than the refusal fails on the improvement instead of on a defect -- and
-    /// `parse_src` does not merely fail there, it panics, which reads like a crash.
+    /// Which stage refuses a program is not part of the language, and it can MOVE as diagnostics
+    /// improve -- to the lexer, say, which is the only place that knows where an unclosed bracket
+    /// opened and so is the one that refuses it. A test written against the stage rather than the
+    /// refusal fails on the improvement instead of on a defect -- and `parse_src` does not merely
+    /// fail there, it panics, which reads like a crash.
     fn refusal(source: &str) -> String {
         match tokenize(source) {
             Err(e) => e.message,
@@ -4470,8 +4471,8 @@ mod tests {
     /// Every statement carries the line it BEGAN on, and nested bodies carry their own.
     ///
     /// Without this the line field is plumbing nothing checks -- it would compile, round-trip and
-    /// look finished while every statement reported the same number. That is a shape this parser has
-    /// already paid for three times: a field faithfully carried and never verified.
+    /// look finished while every statement reported the same number: a field faithfully carried and
+    /// never verified.
     #[test]
     fn every_statement_carries_the_line_it_began_on() {
         let m = parse_ok("x = 1

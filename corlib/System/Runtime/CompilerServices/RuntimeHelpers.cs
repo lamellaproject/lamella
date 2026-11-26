@@ -12,6 +12,13 @@ namespace System.Runtime.CompilerServices
         private RuntimeHelpers() { }
 #endif
 
+        /// <summary>The byte offset from a string reference to its first character (ECMA-335 6th ed
+        /// IV.5.2).</summary>
+        public static int OffsetToStringData
+        {
+            [Lamella.Runtime.RuntimeProvided] get { throw new NotSupportedException(); }
+        }
+
         /// <summary>Ensures the remaining stack is large enough for the average .NET function.</summary>
         /// <remarks>
         /// IMPORTANT: this runtime bounds the call stack by FRAME COUNT and raises a reported

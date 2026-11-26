@@ -8,6 +8,7 @@ namespace System.Threading
 
         private static readonly object coordinator = new object();
         private bool signaled;
+        private bool closed;
         private readonly bool autoReset;
 
         internal WaitHandle(bool initialState, bool autoReset)
@@ -20,6 +21,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                ThrowIfClosed();
                 while (!signaled)
                 {
                     Monitor.Wait(coordinator);
@@ -36,6 +38,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                ThrowIfClosed();
                 int start = Environment.TickCount;
                 while (!signaled)
                 {
@@ -61,6 +64,20 @@ namespace System.Threading
 
         public virtual void Close()
         {
+            lock (coordinator)
+            {
+                closed = true;
+            }
+        }
+
+        private void ThrowIfClosed()
+        {
+            if (closed)
+            {
+                const string name = "Microsoft.Win32.SafeHandles.SafeWaitHandle";
+                Lamella.Runtime.WaitHandleErrors.Throw(new ObjectDisposedException(name,
+                    "Cannot access a disposed object.\r\nObject name: '" + name + "'."));
+            }
         }
 
         public void Dispose()
@@ -72,6 +89,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                CheckHandlesOpen(waitHandles);
                 while (true)
                 {
                     bool all = true;
@@ -103,6 +121,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                CheckHandlesOpen(waitHandles);
                 int start = Environment.TickCount;
                 while (true)
                 {
@@ -137,6 +156,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                CheckHandlesOpen(waitHandles);
                 while (true)
                 {
                     for (int i = 0; i < waitHandles.Length; i++)
@@ -159,6 +179,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                CheckHandlesOpen(waitHandles);
                 int start = Environment.TickCount;
                 while (true)
                 {
@@ -180,10 +201,17 @@ namespace System.Threading
             }
         }
 
+        private static void CheckHandlesOpen(WaitHandle[] handles)
+        {
+            for (int i = 0; i < handles.Length; i++)
+                handles[i].ThrowIfClosed();
+        }
+
         internal void SetSignal()
         {
             lock (coordinator)
             {
+                ThrowIfClosed();
                 signaled = true;
                 Monitor.PulseAll(coordinator);
             }
@@ -193,6 +221,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
+                ThrowIfClosed();
                 signaled = false;
             }
         }

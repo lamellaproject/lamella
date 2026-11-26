@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn a_host_sends_only_an_image_file_of_its_own_format() {
         assert_eq!(file_refusal(Some(u32::from(FIRST_PRE_RELEASE)), FIRST_PRE_RELEASE), None);
-        assert_eq!(file_refusal(Some(1), FIRST_PRE_RELEASE), Some(REBUILD_IMAGE), "a 0.5.0 image says 1");
+        assert_eq!(file_refusal(Some(1), FIRST_PRE_RELEASE), Some(REBUILD_IMAGE), "an image file of format 1");
         assert_eq!(file_refusal(Some(u32::from(PRE_RELEASE | 2)), FIRST_PRE_RELEASE), Some(REBUILD_IMAGE));
         assert_eq!(file_refusal(None, FIRST_PRE_RELEASE), Some(REBUILD_IMAGE));
         assert_eq!(file_refusal(Some(0x1_0000 | u32::from(FIRST_PRE_RELEASE)), FIRST_PRE_RELEASE), Some(REBUILD_IMAGE));

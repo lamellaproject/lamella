@@ -7,6 +7,11 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
 
+#[cfg(any(test, all(feature = "aot-local-memory", target_os = "none")))]
+mod local_memory;
+#[cfg(all(feature = "aot-local-memory", target_os = "none"))]
+pub use local_memory::runtime::{lamella_local_alloc, lamella_local_release};
+
 /// A bump allocator over an `N`-byte buffer: it allocates by advancing a cursor and
 /// never frees an individual block (`dealloc` is a no-op), matching the no-GC arena.
 ///

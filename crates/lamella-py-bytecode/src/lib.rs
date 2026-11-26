@@ -702,7 +702,7 @@ impl From<String> for PyStr {
 /// A code object's boolean properties, packed into ONE wire byte -- the same shape as
 /// [`FeatureFlags`] one level up, rather than a second convention.
 ///
-/// It replaced four adjacent `bool`s that each cost a whole byte. The three bytes saved per code
+/// Four adjacent `bool`s would each cost a whole byte. The three bytes saved per code
 /// object, in every bundle on every device, are the smaller half of the reason. **The larger half is
 /// the four SPARE BITS**: a reader checks the format version for STRICT EQUALITY (see
 /// [`FORMAT_VERSION`]), so once a version ships on a device, bumping it is a device-compatibility
@@ -712,7 +712,7 @@ impl From<String> for PyStr {
 /// feature.
 ///
 /// The [`CodeObject`] itself keeps its four NAMED fields; this type exists only at the wire
-/// boundary, so nothing that reads `co.is_generator` had to change.
+/// boundary, so code that reads `co.is_generator` never sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CodeFlags(pub u8);
 
@@ -1556,17 +1556,17 @@ fn take_svarint(bytes: &[u8], at: &mut usize) -> Option<i64> {
 ///
 /// The shape is chosen for the device rather than the host. A decoded bundle's names are numerous
 /// and short -- for a program importing `asyncio` there are 383 of them averaging under nine
-/// characters -- and the device allocator hands out SIZE CLASSES whose smallest is 16 bytes. So every
-/// one of those names cost a 16-byte block plus a 12-byte `String` header on a 32-bit target, for a
-/// mean of nine bytes of text. Interning them collapses that to one block for the text and one for
-/// the spans.
+/// characters -- and the device allocator hands out SIZE CLASSES whose smallest is 16 bytes. So as
+/// separate strings every one of those names costs at least a 16-byte block, plus a 12-byte
+/// `String` header on a 32-bit target, for a mean of nine bytes of text. Interning them collapses
+/// that to one block for the text and one for the spans, per pool.
 ///
 /// The saving that matters is not only bytes. It is 296 fewer live allocations on that bundle, on a
 /// part whose whole RAM is 128 KiB, and allocation COUNT is what a segregated allocator charges for
 /// twice -- once in rounding and again in the fragmentation that outlives the block.
 ///
-/// It reads like a `Vec<String>` on purpose: indexing yields `str`, so `&pool[i]` is a `&str` and the
-/// consumers that only ever read a name did not move when this replaced the `Vec`.
+/// It reads like a `Vec<String>` on purpose: indexing yields `str`, so `&pool[i]` is a `&str` and a
+/// consumer that only ever reads a name is written as it would be against a `Vec`.
 ///
 /// # Why each pool owns its own buffer
 ///
@@ -1580,8 +1580,8 @@ fn take_svarint(bytes: &[u8], at: &mut usize) -> Option<i64> {
 /// Freezing these two fields instead -- `Box` rather than `String`/`Vec` -- returned **2,752 bytes**
 /// on the same bundle for none of that, because a code object has FOUR pools and most of them are
 /// empty, so 176 of them pay for a capacity word they will never use. Nine times the bytes, no shared
-/// ownership, and the pool stays self-contained, which is what let another crate compile against
-/// interning without changing a line.
+/// ownership, and the pool stays self-contained: a reader gets a `&str` without knowing how the
+/// pool holds it.
 ///
 /// Recorded here rather than in a post so the next person to have the idea finds the number.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1666,8 +1666,8 @@ impl core::ops::Index<usize> for NamePool {
 }
 
 impl core::fmt::Debug for NamePool {
-    /// Prints as the list of names it stands for, so a failing assertion reads like the `Vec<String>`
-    /// this replaced rather than exposing offsets nobody wrote by hand.
+    /// Prints as the list of names it stands for, so a failing assertion reads like a `Vec<String>`
+    /// rather than exposing offsets nobody wrote by hand.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
     }
@@ -3369,9 +3369,9 @@ mod tests {
         }
     }
 
-    /// A pool reads like the `Vec<String>` it replaced: same order, same names, indexable.
+    /// A pool reads like a `Vec<String>`: same order, same names, indexable.
     #[test]
-    fn a_name_pool_reads_like_the_vec_it_replaced() {
+    fn a_name_pool_reads_like_a_vec_of_strings() {
         let pool: NamePool = ["alpha", "b", "", "gamma"].into_iter().collect();
         assert_eq!(pool.len(), 4);
         assert!(!pool.is_empty());

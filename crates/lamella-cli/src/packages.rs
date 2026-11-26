@@ -447,7 +447,7 @@ pub struct Provided {
 /// a project file carries between Lamella, Lamella RHU and a Raspberry Pi unchanged; on Lamella it is
 /// Lamella's own build of the library, standing in for Microsoft's. Lamella's own libraries go under
 /// their own ids, `Lamella.Hardware` on the version line it shares with Lamella RHU, the others at
-/// this release's version.
+/// the version of the `lamella` command that builds them.
 #[must_use]
 pub fn provided(id: &str) -> Option<Provided> {
     const NAMED: &[(&str, &str)] = &[("System.Device.Gpio", "4.2.0"), ("Lamella.Hardware", "1.0.0-alpha.3")];

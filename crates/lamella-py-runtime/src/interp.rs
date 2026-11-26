@@ -4729,10 +4729,10 @@ fn new_frame(
 /// run through [`call_value`], which re-enters this driver -- bounded native recursion, guarded by
 /// `depth`.
 ///
-/// GC: the collector traces EVERY frame on the stack, so a mid-call collection sees all roots
-/// (the fix for the old one-frame-at-a-time root gap). **That is why the module rides the frame:
-/// a call that re-entered this driver put its frames somewhere the safe point could not reach, so a
-/// program whose work lives in an imported module reclaimed nothing until the call returned.**
+/// GC: the collector traces EVERY frame on the stack, so a mid-call collection sees all roots.
+/// **That is why the module rides the frame: a call that re-entered this driver would otherwise put
+/// its frames somewhere the safe point cannot reach, so a program whose work lives in an imported
+/// module would reclaim nothing until the call returned.**
 /// `is_module` marks the entry frame as the module body (its `StoreFast`s mirror into the globals).
 /// The explicit stack is bounded by [`MAX_CALL_DEPTH`] frames -> a catchable `RecursionError`;
 /// `depth` bounds the native callback recursion.
@@ -5066,9 +5066,7 @@ fn drive(
 ///
 /// **Read on EVERY tier, not only where the collector is on.** It gates the preemption budget and
 /// the park check below, both of which `threading` needs and neither of which is a `gc-collect`
-/// construct -- so a build with the collector compiled out still takes turns. That property is
-/// asserted by `tests/preemption_without_the_collector.rs`, which compiles only when the feature is
-/// off, because nothing in a default build can fail when it stops holding.
+/// construct -- so a build with the collector compiled out still takes turns.
 fn drive_frames(
     frames: &mut Vec<Frame>,
     entry: &CodeObject,

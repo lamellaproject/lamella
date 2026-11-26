@@ -1751,9 +1751,8 @@ mod flash_size_register_tests {
 
 /// The DBGMCU identity decode, pinned to the two manuals rather than to this crate's own constants.
 ///
-/// Every value below is typed out of RM0377 27.4.1 and RM0367 33.4.1 by hand. The first version of
-/// the L0 register tests compared the crate's constants with themselves and passed with the `ERASE`
-/// bit deliberately moved from 9 to 8, which is the whole reason these are literals.
+/// Every value below is typed out of RM0377 27.4.1 and RM0367 33.4.1 by hand: a test that compares
+/// the crate's constants with themselves passes with the `ERASE` bit moved from 9 to 8.
 #[cfg(test)]
 mod l0_identity_tests {
     use super::*;

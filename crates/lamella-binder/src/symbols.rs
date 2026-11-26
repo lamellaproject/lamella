@@ -2,7 +2,7 @@
 
 use crate::resolve::TypeTable;
 use crate::special::SpecialType;
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use lamella_syntax::ast::Literal;
@@ -209,10 +209,8 @@ pub struct EventSymbol {
     pub is_sealed: bool,
 }
 
-/// How a parameter is passed (17.5.1). The signature TYPE records by-reference-ness
-/// (`TypeSymbol::ByRef`) but cannot tell `ref` from `out`: both are `T&` in metadata, separated
-/// only by the `Out` flag on the parameter row. Diagnostics need the distinction -- CS1620 is
-/// literally "this argument needs `ref`, not `out`" -- so it is recorded here.
+/// The passing mode declared for a parameter. A CLI by-reference type can represent
+/// several passing modes, so interface matching also uses the parameter metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParameterMode {
     /// Passed by value.
@@ -220,6 +218,8 @@ pub enum ParameterMode {
     Value,
     /// `ref`: passed by reference, assigned by the caller before the call.
     Ref,
+    /// An input parameter gives the callee a read-only reference (ECMA-334 7th ed 9.2.8).
+    In,
     /// `out`: passed by reference, assigned by the callee before it returns.
     Out,
 }
@@ -264,6 +264,8 @@ pub struct MethodSymbol {
     /// Whether this method implements a property, indexer or event accessor. Accessors remain
     /// available to their language constructs but do not introduce names for member lookup.
     pub is_accessor: bool,
+    /// Whether this method represents an operator declaration, including a conversion operator.
+    pub is_operator: bool,
     /// The method's name.
     pub name: Box<str>,
     /// The return type (`void` is `SpecialType::Void`).
@@ -338,27 +340,15 @@ pub struct MethodSymbol {
     /// which is exactly what lets it hold across an assembly boundary where no body is available
     /// to inspect. Meaningless on a non-constructor and always `false` there.
     pub sets_required_members: bool,
-    /// The names of the method's OWN type parameters, in declaration order -- `["T"]` for
-    /// `T Id<T>(T x)`. Empty for every ordinary method, which is every C# 1.0 method.
-    ///
-    /// **THESE ARE THE METHOD'S, NEVER THE DECLARING TYPE'S.** The distinction is the one
-    /// metadata spells `!!0` against `!0`: inside `class Box<T> { U Map<U>(U u) }` the type
-    /// contributes `T` and this list holds only `U`. Merging them would make `Map` look
-    /// two-parameter and let `Map<int, string>(x)` resolve.
-    ///
-    /// **Unlike [`TypeInfo::type_parameters`], this IS load-bearing for resolution rather than
-    /// only for diagnostics.** A type's arity is already mangled into its name
-    /// ([`metadata_type_name`]); a method's is not part of its name at all -- `M()` and `M<T>()`
-    /// are separate overloads distinguished only by this count -- so ECMA-334 14.5.5.1 selects
-    /// candidates by comparing it against the call site's type-argument count.
-    pub type_parameters: Vec<Box<str>>,
+    /// The method's own type parameters in declaration order.
+    pub type_parameters: Vec<TypeParameterSymbol>,
     /// Parameter types before this method's own type parameters were substituted by
     /// [`MethodSymbol::instantiate`]. `None` for a method that has not been instantiated.
     ///
     /// The original signature preserves generic specificity and distinguishes definitions that
     /// close to identical parameter types. Applicability can therefore be checked before ranking
     /// candidates, without losing the identity needed to emit the selected method.
-    pub uninstantiated_parameters: Option<Vec<TypeSymbol>>,
+    pub uninstantiated_parameters: Option<OpenMethodParameters>,
     /// The interface an explicit implementation qualifies itself with --
     /// `IEnumerable<T>` for `IEnumerator<T> IEnumerable<T>.GetEnumerator()`. `None` for every
     /// ordinary member, which is nearly all of them.
@@ -387,7 +377,57 @@ pub struct MethodSymbol {
     pub type_parameter_constraints: Vec<TypeParameterConstraints>,
 }
 
+/// The declaring method's slots and parameter types before method type argument substitution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenMethodParameters {
+    /// The method's declared type parameters in order.
+    pub type_parameters: Vec<TypeParameterSymbol>,
+    /// The parameter types after substituting any arguments of the declaring type.
+    pub parameters: Vec<TypeSymbol>,
+}
+
+pub(crate) fn same_parameter_list(
+    left: &[TypeSymbol],
+    left_slots: &[TypeParameterSymbol],
+    right: &[TypeSymbol],
+    right_slots: &[TypeParameterSymbol],
+) -> bool {
+    left_slots.len() == right_slots.len()
+        && left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| a.same_signature_type(b, left_slots, right_slots))
+}
+
 impl MethodSymbol {
+    /// Whether the parameter lists agree after identifying each method's own type parameters
+    /// by ordinal position (ECMA-334 4th ed 10.6).
+    pub fn same_signature_parameters(&self, other: &Self) -> bool {
+        same_parameter_list(&self.parameters, &self.type_parameters, &other.parameters, &other.type_parameters)
+    }
+
+    pub(crate) fn same_signature_type(&self, left: &TypeSymbol, other: &Self, right: &TypeSymbol) -> bool {
+        left.same_signature_type(right, &self.type_parameters, &other.type_parameters)
+    }
+
+    /// Finds the first method type parameter whose constraints differ between an interface
+    /// declaration and its implicit implementation (ECMA-334 4th ed 25.6.2).
+    pub(crate) fn differing_constraint(&self, other: &Self) -> Option<usize> {
+        let empty = TypeParameterConstraints::default();
+        (0..self.type_parameters.len()).find(|&i| {
+            let a = self.constraints_on(i).unwrap_or(&empty);
+            let b = other.constraints_on(i).unwrap_or(&empty);
+            let includes = |ty: &TypeSymbol, bounds: &[TypeSymbol], left: &Self, right: &Self| {
+                ty.clone().fold_builtin() == TypeSymbol::Special(SpecialType::Object)
+                    || bounds.iter().any(|bound| left.same_signature_type(ty, right, bound))
+            };
+            a.reference_type != b.reference_type
+                || a.value_type != b.value_type
+                || a.unmanaged != b.unmanaged
+                || a.default_constructor != b.default_constructor
+                || !a.types.iter().all(|ty| includes(ty, &b.types, self, other))
+                || !b.types.iter().all(|ty| includes(ty, &a.types, other, self))
+        })
+    }
+
     /// The constraints on this method's type parameter at `index`, or `None` when there is no such
     /// parameter or nothing was recorded for it. See the field for why absence is legal here and
     /// is not on [`TypeInfo`].
@@ -427,6 +467,27 @@ impl MethodSymbol {
     #[must_use]
     pub fn parameter_mode(&self, index: usize) -> Option<ParameterMode> {
         self.parameter_info.get(index).map(|info| info.mode)
+    }
+
+    /// Resolves each formal parameter's passing mode from its type and parameter metadata.
+    pub fn signature_parameter_modes(&self) -> impl Iterator<Item = ParameterMode> + '_ {
+        self.parameters.iter().enumerate().map(|(index, ty)| {
+            match (ty, self.parameter_mode(index)) {
+                (TypeSymbol::ByRef(_), Some(mode @ (ParameterMode::In | ParameterMode::Out))) => mode,
+                (TypeSymbol::ByRef(_), _) => ParameterMode::Ref,
+                _ => ParameterMode::Value,
+            }
+        })
+    }
+
+    /// A flag for each formal parameter indicating whether it is an `out` parameter.
+    pub(crate) fn output_parameter_flags(&self) -> impl Iterator<Item = bool> + '_ {
+        self.signature_parameter_modes().map(|mode| mode == ParameterMode::Out)
+    }
+
+    /// The zero-based positions of the method's output parameters, in declaration order.
+    pub fn output_parameter_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.output_parameter_flags().enumerate().filter_map(|(i, output)| output.then_some(i))
     }
 
     /// The default argument of parameter `index`, when it has one.
@@ -538,25 +599,20 @@ impl MethodSymbol {
     /// reason: a signature left half-substituted reads as ordinary and means something else.
     ///
     ///
-    /// Substitution is BY NAME, the binder's model throughout -- see [`substitute`], whose doc
-    /// explains why that is the same rule metadata's numbering expresses from the other side.
     #[must_use]
     pub fn instantiate(&self, arguments: &[TypeSymbol]) -> Option<MethodSymbol> {
         if arguments.len() != self.type_parameters.len() {
             return None;
         }
-        let bindings: BTreeMap<&str, &TypeSymbol> = self
-            .type_parameters
-            .iter()
-            .map(|parameter| &**parameter)
-            .zip(arguments)
-            .collect();
+        let close = |ty: &TypeSymbol| substitute(ty, &self.type_parameters, arguments);
         let mut closed = self.clone();
-        closed.type_parameters = Vec::new();
-        closed.uninstantiated_parameters = Some(self.parameters.clone());
-        closed.return_type = substitute(&self.return_type, &bindings);
+        closed.uninstantiated_parameters = Some(OpenMethodParameters {
+            type_parameters: core::mem::take(&mut closed.type_parameters),
+            parameters: self.parameters.clone(),
+        });
+        closed.return_type = close(&self.return_type);
         for parameter in &mut closed.parameters {
-            *parameter = substitute(parameter, &bindings);
+            *parameter = close(parameter);
         }
         Some(closed)
     }
@@ -642,10 +698,8 @@ pub struct TypeInfo {
     /// Whether the type is `abstract` -- it cannot be instantiated. Defaults to `false` for a
     /// referenced or synthetic type, the same safe under-report as `is_sealed`.
     pub is_abstract: bool,
-    /// The names of the type's declared type parameters, in declaration order -- `["T"]` for
-    /// `Box<T>`. Empty for every non-generic type, which is every C# 1.0 type.
-    ///
-    pub type_parameters: Vec<Box<str>>,
+    /// The type parameters in signature order, including those captured from enclosing types.
+    pub type_parameters: Vec<TypeParameterSymbol>,
     /// Variance of the definition's type parameters, in declaration order. A missing
     /// entry is invariant; source declarations without variance use an empty vector.
     pub type_parameter_variance: Vec<Variance>,
@@ -752,19 +806,14 @@ impl TypeParameterConstraints {
     #[must_use]
     pub fn substituted(
         &self,
-        parameters: &[Box<str>],
+        parameters: &[TypeParameterSymbol],
         arguments: &[TypeSymbol],
     ) -> TypeParameterConstraints {
-        let bindings: BTreeMap<&str, &TypeSymbol> = parameters
-            .iter()
-            .map(|parameter| &**parameter)
-            .zip(arguments)
-            .collect();
         TypeParameterConstraints {
             types: self
                 .types
                 .iter()
-                .map(|ty| substitute(ty, &bindings))
+                .map(|ty| substitute(ty, parameters, arguments))
                 .collect(),
             ..self.clone()
         }
@@ -939,29 +988,15 @@ pub fn same_type_definition(a: &TypeSymbol, b: &TypeSymbol) -> bool {
     key(a) == key(b)
 }
 
-/// `ty` with every type parameter named in `bindings` replaced by its argument, recursing through
-/// every position a parameter can hide in.
-///
-/// **SUBSTITUTION IS BY NAME HERE, AND THAT IS THE BINDER'S MODEL RATHER THAN A SHORTCUT.** A
-/// metadata signature numbers its parameters (`!0`, and `lamella_aot::generics::TypeArg` matches
-/// that model because it decodes signatures), but the binder never sees a number: `T` inside
-/// `class Box<T>` is an ordinary [`TypeSymbol::Named`] that resolves because
-/// `Binder::enter_type_parameters` put `T` in scope for the length of the declaration. Substituting
-/// by name is therefore the SAME rule from the other side, and it lands on C#'s own scoping rule --
-/// a type parameter hides any type of that name (ECMA-334 1st ed 10.8) -- so a member written
-/// against an outer type called `T` is one the language already says means the parameter.
-///
-/// **A name NOT in `bindings` is left alone**, which is what keeps an ordinary type whose name
-/// happens to be short from being rewritten.
-pub(crate) fn substitute(ty: &TypeSymbol, bindings: &BTreeMap<&str, &TypeSymbol>) -> TypeSymbol {
+/// Replaces each bound parameter with the corresponding argument throughout a type.
+fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], arguments: &[TypeSymbol]) -> TypeSymbol {
+    let close = |ty: &TypeSymbol| substitute(ty, parameters, arguments);
     match ty {
-        TypeSymbol::Named(parts) => match parts.split_first() {
-            Some((name, [])) => match bindings.get(&**name) {
-                Some(&argument) => argument.clone(),
-                None => ty.clone(),
-            },
-            _ => ty.clone(),
-        },
+        TypeSymbol::Parameter(parameter) => parameters.iter()
+            .position(|declared| declared == parameter.as_ref())
+            .and_then(|slot| arguments.get(slot))
+            .unwrap_or(ty)
+            .clone(),
         TypeSymbol::Instantiation {
             definition,
             arguments,
@@ -969,15 +1004,15 @@ pub(crate) fn substitute(ty: &TypeSymbol, bindings: &BTreeMap<&str, &TypeSymbol>
             definition: definition.clone(),
             arguments: arguments
                 .iter()
-                .map(|argument| substitute(argument, bindings))
+                .map(close)
                 .collect(),
         },
-        TypeSymbol::Array { element, rank } => substitute(element, bindings).into_array(*rank),
+        TypeSymbol::Array { element, rank } => close(element).into_array(*rank),
         TypeSymbol::Pointer(element) => {
-            TypeSymbol::Pointer(Box::new(substitute(element, bindings)))
+            TypeSymbol::Pointer(Box::new(close(element)))
         }
-        TypeSymbol::ByRef(element) => TypeSymbol::ByRef(Box::new(substitute(element, bindings))),
-        TypeSymbol::Special(_) | TypeSymbol::Error => ty.clone(),
+        TypeSymbol::ByRef(element) => TypeSymbol::ByRef(Box::new(close(element))),
+        TypeSymbol::Named(_) | TypeSymbol::Special(_) | TypeSymbol::Error => ty.clone(),
     }
 }
 
@@ -1063,11 +1098,7 @@ impl TypeInfo {
     /// tried to arbitrate would answer differently from the diagnostic.
     pub fn merge_part(&mut self, part: TypeInfo) {
         self.is_partial |= part.is_partial;
-        for base in part.bases.into_iter().rev() {
-            if !self.bases.contains(&base) {
-                self.bases.insert(0, base);
-            }
-        }
+        merge_part_bases(&mut self.bases, part.bases);
         if self.base.is_none() {
             self.base = part.base;
         }
@@ -1132,54 +1163,45 @@ impl TypeInfo {
         if arguments.len() != self.type_parameters.len() {
             return None;
         }
-        let bindings: BTreeMap<&str, &TypeSymbol> = self
-            .type_parameters
-            .iter()
-            .map(|parameter| &**parameter)
-            .zip(arguments)
-            .collect();
+        let close = |ty: &TypeSymbol| substitute(ty, &self.type_parameters, arguments);
         let mut closed = self.clone();
-        closed.type_parameters = Vec::new();
+        closed.type_parameters.clear();
         for field in &mut closed.fields {
-            field.ty = substitute(&field.ty, &bindings);
+            field.ty = close(&field.ty);
         }
         for ty in &mut closed.hidden_instance_field_types {
-            *ty = substitute(ty, &bindings);
+            *ty = close(ty);
         }
         for property in &mut closed.properties {
-            property.ty = substitute(&property.ty, &bindings);
+            property.ty = close(&property.ty);
             property.explicit_interface = property.explicit_interface.as_ref()
-                .map(|interface| substitute(interface, &bindings));
+                .map(|interface| close(interface));
         }
         for event in &mut closed.events {
-            event.ty = substitute(&event.ty, &bindings);
+            event.ty = close(&event.ty);
+            event.explicit_interface = event.explicit_interface.as_ref().map(close);
         }
         for method in closed
             .methods
             .iter_mut()
             .chain(closed.constructors.iter_mut())
         {
-            method.return_type = substitute(&method.return_type, &bindings);
+            method.return_type = close(&method.return_type);
             method.explicit_interface = method.explicit_interface.as_ref()
-                .map(|interface| substitute(interface, &bindings));
+                .map(|interface| close(interface));
             for parameter in &mut method.parameters {
-                *parameter = substitute(parameter, &bindings);
+                *parameter = close(parameter);
             }
-            let type_bindings: BTreeMap<&str, &TypeSymbol> = bindings
-                .iter()
-                .filter(|(name, _)| !method.type_parameters.iter().any(|own| &**own == **name))
-                .map(|(name, argument)| (*name, *argument))
-                .collect();
             for constraints in &mut method.type_parameter_constraints {
                 for ty in &mut constraints.types {
-                    *ty = substitute(ty, &type_bindings);
+                    *ty = close(ty);
                 }
             }
         }
         for base in &mut closed.bases {
-            *base = substitute(base, &bindings);
+            *base = close(base);
         }
-        closed.base = closed.base.as_ref().map(|base| substitute(base, &bindings));
+        closed.base = closed.base.as_ref().map(|base| close(base));
         Some(closed)
     }
 
@@ -1287,11 +1309,61 @@ impl TypeInfo {
     }
 }
 
+pub(crate) fn merge_part_bases(bases: &mut Vec<TypeSymbol>, part: Vec<TypeSymbol>) {
+    for base in part.into_iter().rev() {
+        if !bases.contains(&base) {
+            bases.insert(0, base);
+        }
+    }
+}
+
+/// The members contributed by one declaration to a merged type, in metadata declaration order.
+#[derive(Debug, Clone)]
+pub(crate) struct DeclaredMembers {
+    pub fields: core::ops::Range<usize>,
+    pub properties: core::ops::Range<usize>,
+    pub events: core::ops::Range<usize>,
+    pub methods: core::ops::Range<usize>,
+    pub constructors: core::ops::Range<usize>,
+}
+
+impl DeclaredMembers {
+    pub(crate) fn of(part: &TypeInfo, previous: Option<&TypeInfo>) -> Self {
+        let range = |count: fn(&TypeInfo) -> usize| {
+            let start = previous.map_or(0, count);
+            start..start + count(part)
+        };
+        Self {
+            fields: range(|info| info.fields.len()),
+            properties: range(|info| info.properties.len()),
+            events: range(|info| info.events.len()),
+            methods: range(|info| info.methods.len()),
+            constructors: range(|info| info.constructors.len() - usize::from(info.synthesized_constructor)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SourcePart {
+    pub members: DeclaredMembers,
+    pub bases: Vec<TypeSymbol>,
+}
+
 /// Every type in scope, keyed by namespace and name. The binder's reference world
 /// for member lookup.
 #[derive(Debug, Default, Clone)]
 pub struct Model {
     types: BTreeMap<(String, String), TypeInfo>,
+    /// Source declarations indexed by type, file and position. Each part binds its own names.
+    pub(crate) source_parts: BTreeMap<(String, String), BTreeMap<(usize, u32), SourcePart>>,
+    /// The referenced System.Array and its bases. Each owner is filled in when its assembly loads.
+    pub(crate) array_base_types: Vec<(TypeSymbol, Option<Box<str>>)>,
+    /// Number of source units collected into this model.
+    pub(crate) source_units: usize,
+    /// Source methods whose constraints come from an overridden or explicitly implemented method.
+    pub(crate) inherited_methods: BTreeMap<TypeParameterOwner, (String, String, usize)>,
+    /// Number of referenced modules loaded into this model.
+    pub(crate) references: usize,
     /// The dialect used by conversion queries, including those outside a binder.
     pub(crate) language_version: LanguageVersion,
     /// The compilation's `global using` directives, every unit's; see [`Model::global_usings`].
@@ -1309,6 +1381,7 @@ pub struct Model {
 fn implicit_constructor() -> MethodSymbol {
     MethodSymbol {
         is_accessor: false,
+        is_operator: false,
         return_tuple_names: Vec::new(),
         return_required_modifiers: Vec::new(),
         explicit_interface: None,
@@ -1339,6 +1412,36 @@ impl Model {
         Model::default()
     }
 
+    /// Records the array's inherited interfaces as their references arrive, before source lookup
+    /// can hide the array class or an interface in its inheritance graph.
+    pub(crate) fn record_array_bases(&mut self, core_library: Option<&str>) {
+        if let Some(core) = core_library {
+            self.array_base_types.clear();
+            if self.get("System", "Array").is_some_and(|array| array.assembly.as_deref() == Some(core)) {
+                let array = TypeSymbol::Named(["System".into(), "Array".into()].into());
+                self.array_base_types.push((array, None));
+            }
+        }
+        let mut index = 0;
+        while index < self.array_base_types.len() {
+            let (ty, owner) = &self.array_base_types[index];
+            if owner.is_none()
+                && let Some(info) = self.get_by_symbol(ty)
+                && let Some(owner) = info.assembly.clone()
+            {
+                let bases = info.bases.clone();
+                self.array_base_types[index].1 = Some(owner);
+                for base in bases {
+                    if !self.array_base_types.iter().any(|(seen, _)| *seen == base) {
+                        self.array_base_types.push((base, None));
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+
+
     /// Records `directives`, one unit's `global using` directives (C# 10), as the compilation's.
     pub fn add_global_usings(&mut self, directives: &[lamella_syntax::ast::UsingDirective]) {
         self.global_usings
@@ -1361,6 +1464,7 @@ impl Model {
     /// Adds a type, replacing any earlier one with the same namespace and name.
     pub fn insert(&mut self, info: TypeInfo) {
         let key = (String::from(&*info.namespace), String::from(&*info.name));
+        self.source_parts.remove(&key);
         self.types.insert(key, info);
     }
 
@@ -1375,16 +1479,31 @@ impl Model {
     /// An EXTERNAL type is never merged into: a reference assembly's type and a source type of the
     /// same name are two types, and this compilation declares only one of them.
     pub fn insert_or_merge(&mut self, info: TypeInfo) {
+        self.insert_type_part(info, None);
+    }
+
+    pub(crate) fn insert_type_part(&mut self, info: TypeInfo, origin: Option<(usize, u32)>) {
         let key = (String::from(&*info.namespace), String::from(&*info.name));
-        match self.types.get_mut(&key) {
-            Some(existing)
-                if !existing.is_external && !info.is_external && (existing.is_partial || info.is_partial) =>
-            {
-                existing.merge_part(info);
+        let previous = self.types.get_mut(&key).filter(|existing| {
+            !existing.is_external && !info.is_external && (existing.is_partial || info.is_partial)
+        });
+        if let Some(origin) = origin {
+            let part = SourcePart {
+                members: DeclaredMembers::of(&info, previous.as_deref()),
+                bases: info.bases.clone(),
+            };
+            let parts = self.source_parts.entry(key.clone()).or_default();
+            if previous.is_none() {
+                parts.clear();
             }
-            _ => {
-                self.types.insert(key, info);
-            }
+            parts.insert(origin, part);
+        } else if previous.is_none() {
+            self.source_parts.remove(&key);
+        }
+        if let Some(previous) = previous {
+            previous.merge_part(info);
+        } else {
+            self.types.insert(key, info);
         }
     }
 
@@ -1432,14 +1551,12 @@ impl Model {
     /// The type a [`TypeSymbol`] refers to, if present. A predefined type resolves
     /// to its `System.<Name>` reference type; array and error types have none.
     ///
-    /// **A [`Cow`] BECAUSE ONE ARM CANNOT BORROW.** Every other type is a row in this model and
-    /// is handed back by reference; an INSTANTIATION is not a row and its members are computed, so
-    /// it is the one answer this model has to own. Returning `&TypeInfo` was what forced the
-    /// instantiation arm to answer `None`, and `None` there is not "no members" -- it is a type
-    /// whose every member lookup silently fails.
+    /// A constructed type owns the signatures obtained by substituting its arguments.
+    /// Other lookups borrow the stored declaration.
     #[must_use]
     pub fn get_by_symbol(&self, ty: &TypeSymbol) -> Option<Cow<'_, TypeInfo>> {
         match ty {
+            TypeSymbol::Parameter(_) => None,
             TypeSymbol::Named(parts) => {
                 let (namespace, name) = split_named(parts);
                 self.get(&namespace, name).map(Cow::Borrowed)
@@ -1490,7 +1607,7 @@ impl Model {
     fn open_declaration<'model>(
         &'model self,
         declaring: &TypeSymbol,
-    ) -> Option<(&'model TypeInfo, Vec<Box<str>>)> {
+    ) -> Option<(&'model TypeInfo, Vec<TypeParameterSymbol>)> {
         let TypeSymbol::Instantiation {
             definition,
             arguments,
@@ -1523,9 +1640,8 @@ impl Model {
         Some((open, names))
     }
 
-    /// The OPEN declaration behind a member reached through an INSTANTIATED generic type, with the
-    /// definition's type-parameter NAMES beside it: `(["T"], Box<T>.Get() -> T)` for a `Get()`
-    /// resolved on `Box<int>`.
+    /// Finds a nongeneric member's open declaration on a constructed type and returns it
+    /// with the declaring type's parameters. For a generic method, use [`Self::open_member_with_arity`].
     ///
     /// **THE OPEN SIGNATURE CANNOT BE RECOVERED FROM THE CLOSED ONE**, which is the same reason
     /// `MethodInstantiation` exists one axis over: after substitution `Box<int>.Get()` reads
@@ -1548,16 +1664,23 @@ impl Model {
         declaring: &TypeSymbol,
         name: &str,
         parameters: &[TypeSymbol],
-    ) -> Option<(Vec<Box<str>>, MethodSymbol)> {
+    ) -> Option<(Vec<TypeParameterSymbol>, MethodSymbol)> {
+        self.open_member_with_arity(declaring, name, 0, parameters)
+    }
+
+    /// Finds the open declaration for the selected method arity and substituted parameter types.
+    #[must_use]
+    pub fn open_member_with_arity(
+        &self,
+        declaring: &TypeSymbol,
+        name: &str,
+        method_arity: usize,
+        parameters: &[TypeSymbol],
+    ) -> Option<(Vec<TypeParameterSymbol>, MethodSymbol)> {
         let TypeSymbol::Instantiation { arguments, .. } = declaring else {
             return None;
         };
         let (open, type_parameters) = self.open_declaration(declaring)?;
-        let bindings: BTreeMap<&str, &TypeSymbol> = type_parameters
-            .iter()
-            .map(|parameter| &**parameter)
-            .zip(arguments.iter())
-            .collect();
         let candidates = if name == ".ctor" {
             &open.constructors
         } else {
@@ -1565,12 +1688,13 @@ impl Model {
         };
         let member = candidates.iter().find(|candidate| {
             &*candidate.name == name
+                && candidate.type_parameters.len() == method_arity
                 && candidate.parameters.len() == parameters.len()
                 && candidate
                     .parameters
                     .iter()
                     .zip(parameters)
-                    .all(|(open_ty, closed)| substitute(open_ty, &bindings) == *closed)
+                    .all(|(open_ty, closed)| substitute(open_ty, &type_parameters, arguments) == *closed)
         })?;
         Some((type_parameters, member.clone()))
     }
@@ -1592,7 +1716,7 @@ impl Model {
         declaring: &TypeSymbol,
         property: &str,
         want_setter: bool,
-    ) -> Option<(Vec<Box<str>>, Vec<TypeSymbol>, TypeSymbol)> {
+    ) -> Option<(Vec<TypeParameterSymbol>, Vec<TypeSymbol>, TypeSymbol)> {
         let (open, type_parameters) = self.open_declaration(declaring)?;
         let declared = open.find_property(property)?;
         let open_ty = declared.ty.clone();
@@ -1616,7 +1740,7 @@ impl Model {
         &self,
         declaring: &TypeSymbol,
         event: &str,
-    ) -> Option<(Vec<Box<str>>, TypeSymbol)> {
+    ) -> Option<(Vec<TypeParameterSymbol>, TypeSymbol)> {
         let (open, type_parameters) = self.open_declaration(declaring)?;
         let declared = open.find_event(event)?;
         Some((type_parameters, declared.ty.clone()))
@@ -1633,7 +1757,7 @@ impl Model {
         &self,
         declaring: &TypeSymbol,
         name: &str,
-    ) -> Option<(Vec<Box<str>>, TypeSymbol)> {
+    ) -> Option<(Vec<TypeParameterSymbol>, TypeSymbol)> {
         let (open, type_parameters) = self.open_declaration(declaring)?;
         let field = open.find_field(name)?;
         Some((type_parameters, field.ty.clone()))
@@ -1755,6 +1879,19 @@ impl Model {
             || self.declared_namespaces.iter().any(|declared| within(declared))
     }
 
+    /// Whether the source declares this namespace, including as a parent in a dotted declaration.
+    pub(crate) fn source_declares_namespace(&self, mut name: String) -> bool {
+        if self.declared_namespaces.contains(&name) {
+            return true;
+        }
+        name.push('.');
+        let bounds = (core::ops::Bound::Included(name.as_str()), core::ops::Bound::Unbounded);
+        self.declared_namespaces
+            .range::<str, _>(bounds)
+            .next()
+            .is_some_and(|declared| declared.starts_with(&name))
+    }
+
     /// Records that the source declares the namespace `namespace`, named in full.
     pub fn declare_namespace(&mut self, namespace: &str) {
         if !self.declared_namespaces.contains(namespace) {
@@ -1767,7 +1904,8 @@ impl Model {
     pub fn type_table(&self) -> TypeTable {
         let mut table = TypeTable::new();
         for ((namespace, name), info) in &self.types {
-            table.insert_generic(namespace, name, info.type_parameters.clone());
+            let names = info.type_parameters.iter().map(|parameter| parameter.name.clone()).collect();
+            table.insert_generic(namespace, name, names);
         }
         table
     }
@@ -1834,7 +1972,7 @@ impl Model {
     /// rows carrying the redeclared parameters, and its enclosing type may not be in the model at
     /// all -- rebuilding its list from a chain that cannot be walked would TRUNCATE it.
     pub fn link_nested_type_parameters(&mut self) {
-        fn own(info: &TypeInfo) -> Vec<Box<str>> {
+        fn own(info: &TypeInfo) -> Vec<TypeParameterSymbol> {
             let arity = mangled_arity(&info.name);
             let start = info.type_parameters.len().saturating_sub(arity);
             info.type_parameters[start..].to_vec()
@@ -1848,14 +1986,14 @@ impl Model {
         }
         let mut rebuilt: Vec<(
             (String, String),
-            Vec<Box<str>>,
+            Vec<TypeParameterSymbol>,
             Vec<TypeParameterConstraints>,
         )> = Vec::new();
         for (key, info) in &self.types {
             if info.is_external || info.enclosing.is_none() {
                 continue;
             }
-            let mut chain: Vec<Box<str>> = Vec::new();
+            let mut chain: Vec<TypeParameterSymbol> = Vec::new();
             let mut enclosing = info.enclosing.clone();
             let mut seen: Vec<Box<str>> = Vec::new();
             while let Some(full) = enclosing {
@@ -1923,8 +2061,8 @@ impl Model {
     /// source). A BELT for consumers with no scope in reach (the emitter's token table keeps
     /// one): symbols formed through the scoped qualification pass arrive fully qualified and
     /// pass through it unchanged, and a name declared in two namespaces maps to `None` -- this
-    /// map can no longer be the DECIDER, because world-uniqueness answers the wrong type the
-    /// moment scope and the world disagree (#52). See [`SignatureCanon`].
+    /// map cannot be the DECIDER, because world-uniqueness answers the wrong type the moment
+    /// scope and the world disagree. See [`SignatureCanon`].
     #[must_use]
     pub fn signature_canon(&self) -> SignatureCanon {
         let mut map: BTreeMap<String, Option<TypeSymbol>> = BTreeMap::new();
@@ -2273,6 +2411,7 @@ mod tests {
         });
         info.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -2296,6 +2435,7 @@ mod tests {
         });
         info.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -2319,6 +2459,7 @@ mod tests {
         });
         info.methods.push(MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,

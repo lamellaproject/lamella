@@ -213,11 +213,10 @@ impl LanguageVersion {
 
     /// Returns `true` when `/langversion` will select this dialect.
     ///
-    /// This replaced an `is_implemented` that asked whether the compiler could compile the whole
-    /// version. That question stopped being answerable per-VERSION the moment capability moved to
-    /// [`Feature::is_implemented`]: lcsc gates C# 7 and builds a handful of its features, so "is
-    /// C# 7 implemented" has no true answer while "is C# 7 selectable" and "is this feature built"
-    /// both do.
+    /// It does not ask whether the compiler can compile the whole version. That question is not
+    /// answerable per-VERSION, because capability is per feature ([`Feature::is_implemented`]): lcsc
+    /// gates C# 7 and builds a handful of its features, so "is C# 7 implemented" has no true answer
+    /// while "is C# 7 selectable" and "is this feature built" both do.
     #[must_use]
     pub fn is_selectable(self) -> bool {
         self <= Self::SELECTABLE_MAX
@@ -240,15 +239,13 @@ impl LanguageVersion {
     /// | C# 5 | `CS8026` | | C# 11 | `CS9058` |
     /// | C# 6 | `CS8059` | | | |
     ///
-    /// The first six rows came from a file using binary literals and digit separators, which C# 7
-    /// accepts -- so that run could not reach past 6, and the arms above 6 read C# 6's code for a
-    /// while on the reasoning that they were unreachable. **Raising the ceiling made them
-    /// reachable, and they were wrong.** The rows from 7 up are a second run, against a C# 12
-    /// construct, which every dialect below 12 gates.
+    /// The first six rows come from a file using binary literals and digit separators, which C# 7
+    /// accepts -- so that run cannot reach past 6. The rows from 7 up are a second run, against a
+    /// C# 12 construct, which every dialect below 12 gates: a dialect's row is reached only by a
+    /// construct introduced later than the dialect itself.
     ///
-    /// The lesson is worth more than the table: **"unreachable, so the value does not matter" has a
-    /// shelf life exactly as long as the input space stays fixed.** Two arms in this file were
-    /// wrong that way in one afternoon -- this one and [`Self::message_name`]'s C# 7 rendering.
+    /// **"Unreachable, so the value does not matter" has a shelf life exactly as long as the input
+    /// space stays fixed**: an arm that is unreachable today is reached when the ceiling rises.
     ///
     #[must_use]
     pub fn feature_gate_code(self) -> u16 {

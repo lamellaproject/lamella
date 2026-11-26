@@ -101,6 +101,14 @@ impl Function {
         self.value_types.get(value.index()).copied()
     }
 
+    /// Whether this invocation needs a dynamic local memory pool.
+    #[must_use]
+    pub fn uses_local_memory(&self) -> bool {
+        self.blocks.iter().any(|block| {
+            block.insts.iter().any(|(_, inst)| matches!(inst, Inst::LocalAlloc { .. }))
+        })
+    }
+
     /// The block with the given id, or `None` if the id is out of range.
     #[must_use]
     pub fn block(&self, block: BlockId) -> Option<&BasicBlock> {

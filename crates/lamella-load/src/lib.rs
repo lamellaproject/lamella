@@ -3082,9 +3082,12 @@ fn materialize_corlib_type<'c>(
         module.set_primitive_type_token(LAZY_CORLIB_ASM, own_token, &kind);
     }
     module.set_type_base(type_id, base_type);
-    let is_value_type = corlib.type_token_name(extends).is_some_and(|base| {
-        base.namespace == "System" && (base.name == "ValueType" || base.name == "Enum")
-    });
+    // A type whose base is System.ValueType or System.Enum is a value type, but for System.Enum
+    // itself, which extends System.ValueType and is a class (ECMA-335 6th ed II.10.1.3).
+    let is_value_type = !is_special_reference_base(Some(name))
+        && corlib.type_token_name(extends).is_some_and(|base| {
+            base.namespace == "System" && (base.name == "ValueType" || base.name == "Enum")
+        });
     module.set_type_is_value_type(type_id, is_value_type);
     if let Some(type_def) = corlib.type_def(type_row) {
         let value_type_id = |token: Token| {
@@ -3480,13 +3483,12 @@ pub fn referenced_libraries(
 /// **That is silent.** The image loads, the program runs if it never reaches those calls, and only
 /// `Module::validate_profile` reports them. Measured on this tree's own fixtures: `Lamella.Net.Time`
 /// then `Lamella.Net.Time.Nts` gives ZERO violations, and the same two swapped gives THREE, in
-/// `NtsClient.ProtectedSync` and `NtsClient.Fail`. An outside builder loading a board support
-/// assembly before its dependencies got 18, and shipped an image whose GPIO constructor called
-/// nothing.
+/// `NtsClient.ProtectedSync` and `NtsClient.Fail`. In one measured case, a board support assembly
+/// loaded before its dependencies gives 18, among them the calls its GPIO constructor makes.
 ///
 /// Sorting here rather than asking callers to topologically sort is what makes
 /// [`load_with_corlib_and_libraries`]'s documented contract -- that order never changes what binds
-/// -- TRUE. It was previously false, and stated.
+/// -- TRUE.
 ///
 /// # What it does not attempt
 ///
@@ -6017,8 +6019,8 @@ fn mark_value_type_ctors(
 /// this assembly, so a corlib-INTERNAL `new ArrayList()` allocates a native list at construction.
 /// `bind_bcl_calls` already covers the cross-assembly (`MemberRef`) form for a program's `newobj`;
 /// this is the same-assembly analog (modelled on [`mark_value_type_ctors`]). The per-row arity was
-/// captured as the type's methods were walked. (StringBuilder is fully managed now, so it is no
-/// longer marked here -- its ctor runs the managed body.)
+/// captured as the type's methods were walked. (StringBuilder is not marked here: it is fully
+/// managed, and its ctor runs the managed body.)
 fn mark_same_assembly_ctors(
     module: &mut Module,
     asm: u8,

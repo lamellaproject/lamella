@@ -496,8 +496,7 @@ mod tests {
         (bytes, record)
     }
 
-    /// The directory Lamella RHU states for today's radio corner, byte for byte as rhu-lead's 234th
-    /// gives it: format 1, three entries, 144 bytes.
+    /// The directory Lamella RHU states for its radio corner: format 1, three entries, 144 bytes.
     fn rhu_directory() -> Vec<u8> {
         let mut directory = vec![0x4c, 0x57, 0x46, 0x44, 0x01, 0x90, 0x00, 0x03];
         for (head, digest) in [

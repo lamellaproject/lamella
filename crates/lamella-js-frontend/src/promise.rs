@@ -43,10 +43,14 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
             }
             let promise = new_promise(interpreter);
             let (resolve, reject) = resolving_functions(interpreter, promise);
+            let arguments = crate::vec![JsValue::Object(resolve), JsValue::Object(reject)];
             if let Completion::Throw(error) =
-                interpreter.call_value(&executor, JsValue::Undefined, crate::vec![resolve, reject])
+                interpreter.call_value(&executor, JsValue::Undefined, arguments)
             {
-                settle(interpreter, promise, error, true);
+                if interpreter.terminated() {
+                    return Completion::Throw(error);
+                }
+                settle(interpreter, promise, resolve, error, true);
             }
             Completion::Normal(JsValue::Object(promise))
         },
@@ -281,7 +285,9 @@ fn combine(
         }
         index += 1;
     }
-    release_one(interpreter, state_object);
+    if let Completion::Throw(error) = release_one(interpreter, state_object) {
+        return reject_through_capability(interpreter, &capability, error);
+    }
     Completion::Normal(JsValue::Object(combined))
 }
 
@@ -457,7 +463,7 @@ fn finally_handler(
 /// `valueThunk` / `thrower` -- 27.2.5.3 steps 6.a.iii and 6.c.iii.
 fn finally_thunk(interpreter: &mut Interpreter, value: JsValue, throws: bool) -> ObjectId {
     let state = interpreter.allocate(Object::new(None));
-    let _ = interpreter.create_data_property(state, PropertyKey::from_str(FINALLY_VALUE), value);
+    interpreter.set_record_field(state, PropertyKey::from_str(FINALLY_VALUE), value);
     let function_prototype = interpreter.intrinsics.function_prototype;
     let mut object = Object::new(Some(function_prototype));
     object.callable = Some(crate::object::Callable::FinallyThunk { state, throws });
@@ -550,9 +556,9 @@ pub(crate) fn call_combinator(
     let recorded = if kind == CombinatorKind::AllSettled {
         let record = interpreter.allocate(Object::new(Some(interpreter.intrinsics.object_prototype)));
         let status = if rejects { "rejected" } else { "fulfilled" };
-        let _ = interpreter.create_data_property(record, PropertyKey::from_str("status"), JsValue::string(status));
+        interpreter.set_record_field(record, PropertyKey::from_str("status"), JsValue::string(status));
         let key = if rejects { "reason" } else { "value" };
-        let _ = interpreter.create_data_property(record, PropertyKey::from_str(key), argument);
+        interpreter.set_record_field(record, PropertyKey::from_str(key), argument);
         JsValue::Object(record)
     } else {
         argument
@@ -565,25 +571,29 @@ pub(crate) fn call_combinator(
             *slot = recorded;
         }
     }
-    release_one(interpreter, state);
-    Completion::Normal(JsValue::Undefined)
+    release_one(interpreter, state)
 }
 
-/// Drop one from the outstanding count, settling the combined promise when it reaches zero.
-fn release_one(interpreter: &mut Interpreter, state: ObjectId) {
+/// Drop one from the outstanding count, settling the combined promise when it reaches zero; the
+/// settling call's completion is the answer.
+fn release_one(interpreter: &mut Interpreter, state: ObjectId) -> Completion {
     let finished = {
-        let Some(record) = interpreter.object_mut(state).combinator.as_deref_mut() else { return };
+        let Some(record) = interpreter.object_mut(state).combinator.as_deref_mut() else {
+            return Completion::Normal(JsValue::Undefined);
+        };
         if record.done {
-            return;
+            return Completion::Normal(JsValue::Undefined);
         }
         record.remaining = record.remaining.saturating_sub(1);
         record.remaining == 0
     };
     if !finished {
-        return;
+        return Completion::Normal(JsValue::Undefined);
     }
     let (kind, capability, values) = {
-        let Some(record) = interpreter.object_mut(state).combinator.as_deref_mut() else { return };
+        let Some(record) = interpreter.object_mut(state).combinator.as_deref_mut() else {
+            return Completion::Normal(JsValue::Undefined);
+        };
         record.done = true;
         (record.kind, record.capability.clone(), core::mem::take(&mut record.values))
     };
@@ -592,23 +602,19 @@ fn release_one(interpreter: &mut Interpreter, state: ObjectId) {
             let errors = interpreter.new_array(values);
             let error = interpreter.make_error("AggregateError", "every promise was rejected");
             if let JsValue::Object(id) = &error {
-                let _ = interpreter.create_data_property(
+                interpreter.set_record_field(
                     *id,
                     PropertyKey::from_str("errors"),
                     JsValue::Object(errors),
                 );
             }
             let reject = capability.reject.clone();
-            let _ = interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error]);
+            interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error])
         }
         CombinatorKind::All | CombinatorKind::AllSettled => {
             let list = interpreter.new_array(values);
             let resolve = capability.resolve.clone();
-            let _ = interpreter.call_value(
-                &resolve,
-                JsValue::Undefined,
-                crate::vec![JsValue::Object(list)],
-            );
+            interpreter.call_value(&resolve, JsValue::Undefined, crate::vec![JsValue::Object(list)])
         }
     }
 }
@@ -624,38 +630,53 @@ pub(crate) fn new_promise(interpreter: &mut Interpreter) -> ObjectId {
 /// `CreateResolvingFunctions`: the pair a program is handed, each knowing its promise.
 ///
 /// THE PAIR IS FRESH EVERY TIME and the two are distinct objects, which a program can see:
-/// `resolve !== reject`, and neither is `===` to the pair from another promise.
-fn resolving_functions(interpreter: &mut Interpreter, promise: ObjectId) -> (JsValue, JsValue) {
-    let resolve = resolving_function(interpreter, promise, false);
-    let reject = resolving_function(interpreter, promise, true);
-    (JsValue::Object(resolve), JsValue::Object(reject))
+/// `resolve !== reject`, and neither is `===` to the pair from another promise (ECMA-262 17th ed,
+/// 27.2.1.3 steps 3 and 5 make each with `CreateBuiltinFunction`).
+///
+/// The new pair is the one that may resolve the promise from now on ([`PromiseState::live_pair`]):
+/// the record its two functions share is the promise until either is called (27.2.1.3 step 1).
+fn resolving_functions(interpreter: &mut Interpreter, promise: ObjectId) -> (ObjectId, ObjectId) {
+    let resolve = resolving_function(interpreter, promise, false, None);
+    let reject = resolving_function(interpreter, promise, true, Some(resolve));
+    if let Some(state) = interpreter.object_mut(promise).promise.as_deref_mut() {
+        state.live_pair = Some(resolve);
+    }
+    (resolve, reject)
 }
 
+/// One resolving function. `pair` is the pair's `resolve` function, `None` when this is it.
 fn resolving_function(
     interpreter: &mut Interpreter,
     promise: ObjectId,
     rejects: bool,
+    pair: Option<ObjectId>,
 ) -> ObjectId {
     let function_prototype = interpreter.intrinsics.function_prototype;
-    let mut object = Object::new(Some(function_prototype));
-    object.callable = Some(crate::object::Callable::Resolver { promise, rejects });
-    object.resolver = Some(crate::Box::new(Resolver { promise, rejects }));
-    let id = interpreter.allocate(object);
+    let id = interpreter.allocate(Object::new(Some(function_prototype)));
+    let pair = pair.unwrap_or(id);
+    let object = interpreter.object_mut(id);
+    object.callable = Some(crate::object::Callable::Resolver { promise, rejects, pair });
+    object.resolver = Some(crate::Box::new(Resolver { promise, rejects, pair }));
     interpreter.set_function_shape(id, "", 1);
     id
 }
 
-/// The body of a call to either resolving function, reached from the interpreter's call path.
+/// The body of a call to either resolving function of the pair `pair`, reached from the
+/// interpreter's call path.
 pub(crate) fn call_resolver(
     interpreter: &mut Interpreter,
     promise: ObjectId,
     rejects: bool,
+    pair: ObjectId,
     arguments: &[JsValue],
 ) -> Completion {
     if rejects {
-        settle(interpreter, promise, arg(arguments, 0), true);
+        settle(interpreter, promise, pair, arg(arguments, 0), true);
     } else {
-        resolve_promise(interpreter, promise, arg(arguments, 0));
+        resolve_promise(interpreter, promise, pair, arg(arguments, 0));
+    }
+    if interpreter.terminated() {
+        return Completion::Throw(JsValue::Undefined);
     }
     Completion::Normal(JsValue::Undefined)
 }
@@ -664,7 +685,7 @@ pub(crate) fn call_resolver(
 fn new_capability(interpreter: &mut Interpreter) -> PromiseCapability {
     let promise = new_promise(interpreter);
     let (resolve, reject) = resolving_functions(interpreter, promise);
-    PromiseCapability { promise, resolve, reject }
+    PromiseCapability { promise, resolve: JsValue::Object(resolve), reject: JsValue::Object(reject) }
 }
 
 /// `NewPromiseCapability(C)` for an arbitrary constructor.
@@ -742,14 +763,15 @@ pub(crate) fn call_capability_executor(
     Completion::Normal(JsValue::Undefined)
 }
 
-/// `ResolvePromise`: fulfil with a plain value, or ADOPT a thenable.
-pub(crate) fn resolve_promise(interpreter: &mut Interpreter, promise: ObjectId, value: JsValue) {
+/// `ResolvePromise`, by the pair `pair`: fulfil with a plain value, or ADOPT a thenable. A pair
+/// already called does nothing (ECMA-262 17th ed, 27.2.1.3 steps 2.a-2.c).
+fn resolve_promise(interpreter: &mut Interpreter, promise: ObjectId, pair: ObjectId, value: JsValue) {
     {
         let Some(state) = interpreter.object_mut(promise).promise.as_deref_mut() else { return };
-        if state.already_resolved {
+        if state.live_pair != Some(pair) {
             return;
         }
-        state.already_resolved = true;
+        state.live_pair = None;
     }
     if matches!(&value, JsValue::Object(id) if *id == promise) {
         let error = interpreter.make_error("TypeError", "a promise cannot resolve to itself");
@@ -759,6 +781,7 @@ pub(crate) fn resolve_promise(interpreter: &mut Interpreter, promise: ObjectId, 
     if value.is_object() {
         let then_method = match interpreter.get_member(&value, &PropertyKey::from_str("then")) {
             Completion::Normal(method) => method,
+            Completion::Throw(_) if interpreter.terminated() => return,
             Completion::Throw(error) => {
                 settle_settled(interpreter, promise, error, true);
                 return;
@@ -773,15 +796,21 @@ pub(crate) fn resolve_promise(interpreter: &mut Interpreter, promise: ObjectId, 
     settle_settled(interpreter, promise, value, false);
 }
 
-/// Settle from the outside, honouring `already_resolved`. Used by `reject` and by a throwing
-/// executor.
-fn settle(interpreter: &mut Interpreter, promise: ObjectId, value: JsValue, rejects: bool) {
+/// Settle by the pair `pair`, which does nothing once that pair has been called (ECMA-262 17th ed,
+/// 27.2.1.3 steps 4.a-4.c). Used by `reject` and by a throwing executor.
+fn settle(
+    interpreter: &mut Interpreter,
+    promise: ObjectId,
+    pair: ObjectId,
+    value: JsValue,
+    rejects: bool,
+) {
     {
         let Some(state) = interpreter.object_mut(promise).promise.as_deref_mut() else { return };
-        if state.already_resolved {
+        if state.live_pair != Some(pair) {
             return;
         }
-        state.already_resolved = true;
+        state.live_pair = None;
     }
     settle_settled(interpreter, promise, value, rejects);
 }
@@ -875,7 +904,7 @@ fn then(
 }
 
 /// Run one job. Called by the interpreter's drain loop.
-pub(crate) fn run_job(interpreter: &mut Interpreter, job: Job) {
+pub(crate) fn run_job(interpreter: &mut Interpreter, job: Job) -> Completion {
     match job {
         Job::Reaction { reaction, argument } => {
             let outcome = match &reaction.handler {
@@ -895,30 +924,29 @@ pub(crate) fn run_job(interpreter: &mut Interpreter, job: Job) {
                     }
                 }
             };
-            let Some(capability) = reaction.capability else { return };
+            let Some(capability) = reaction.capability else {
+                return Completion::Normal(JsValue::Undefined);
+            };
             match outcome {
                 Ok(value) => {
                     let resolve = capability.resolve.clone();
-                    let _ = interpreter.call_value(&resolve, JsValue::Undefined, crate::vec![value]);
+                    interpreter.call_value(&resolve, JsValue::Undefined, crate::vec![value])
                 }
                 Err(error) => {
                     let reject = capability.reject.clone();
-                    let _ = interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error]);
+                    interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error])
                 }
             }
         }
         Job::Thenable { promise, thenable, then } => {
             let (resolve, reject) = resolving_functions(interpreter, promise);
-            {
-                let Some(state) = interpreter.object_mut(promise).promise.as_deref_mut() else {
-                    return;
-                };
-                state.already_resolved = false;
-            }
-            if let Completion::Throw(error) =
-                interpreter.call_value(&then, thenable, crate::vec![resolve, reject.clone()])
-            {
-                let _ = interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error]);
+            let reject = JsValue::Object(reject);
+            let arguments = crate::vec![JsValue::Object(resolve), reject.clone()];
+            match interpreter.call_value(&then, thenable, arguments) {
+                Completion::Throw(error) => {
+                    interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error])
+                }
+                _ => Completion::Normal(JsValue::Undefined),
             }
         }
     }

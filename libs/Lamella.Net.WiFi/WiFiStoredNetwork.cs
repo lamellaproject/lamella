@@ -29,7 +29,7 @@ namespace Lamella.Net.WiFi
         /// <summary>What the radio does when the link to this network is lost.</summary>
         public WiFiReconnectionKind Reconnection { get { return _reconnection; } }
 
-        /// <summary>What this network does when the board starts.</summary>
+        /// <summary>What this network does when a program starts.</summary>
         public WiFiBootConnection BootConnection { get { return _boot; } }
 
         /// <summary>The length of the network's name and its settings. Never the name.</summary>

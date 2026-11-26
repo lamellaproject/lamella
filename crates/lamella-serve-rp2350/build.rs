@@ -12,9 +12,15 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rp2350_settings.rs");
     let serves_csharp = std::env::var_os("CARGO_FEATURE_SERVE").is_some();
     let serves_python = std::env::var_os("CARGO_FEATURE_PYTHON_SERVE").is_some();
+    let serves_ecmascript = std::env::var_os("CARGO_FEATURE_ECMASCRIPT_SERVE").is_some();
     assert!(
-        !(serves_csharp && serves_python),
-        "`serve` builds the C# firmware and `python-serve` the Python one, so give one of them"
+        [serves_csharp, serves_python, serves_ecmascript].iter().filter(|&&on| on).count() <= 1,
+        "`serve` builds the C# firmware, `python-serve` the Python one and `ecmascript-serve` the JavaScript one, so give one of them"
+    );
+    // Without their serves too: each sizes the stack for its own runtime.
+    assert!(
+        !(std::env::var_os("CARGO_FEATURE_PYTHON").is_some() && std::env::var_os("CARGO_FEATURE_ECMASCRIPT").is_some()),
+        "`python` builds the Python firmware and `ecmascript` the JavaScript one, so give one of them"
     );
     // The target this firmware is built for, which a Python serve's HELLO names.
     println!("cargo:rustc-env=LAMELLA_TARGET_TRIPLE={}", std::env::var("TARGET").expect("TARGET"));
@@ -40,7 +46,7 @@ fn main() {
         // 4 KB (the bootrom scans for it; no stage-2 boot2 on this part, unlike the RP2040).
         //
         // The length is not the part's flash: it is how much of it this firmware may occupy.
-        // A firmware built with `serve` or `python-serve` (hygiene-allow: a cargo feature, not a crate)
+        // A firmware built with the `serve`, `python-serve` or `ecmascript-serve` feature
         // shares the part with the deployed-program region and is bounded by that region's base, so
         // an oversized one fails at link time instead of linking cleanly and being silently
         // overwritten by the first deploy. A firmware
@@ -49,7 +55,7 @@ fn main() {
         // firmware updates, so an image written over them would erase it.
         // Keyed on the features that take deploys rather than on the bins', so that a build
         // carrying another bin too takes the safe bound -- the region is live whenever one is.
-        let length = if serves_csharp || serves_python {
+        let length = if serves_csharp || serves_python || serves_ecmascript {
             deploy_region_base(whole_flash_bytes) - FLASH_ORIGIN
         } else {
             whole_flash_bytes - settings_bytes()
@@ -98,14 +104,16 @@ fn main() {
         embed_python_bundle();
     }
     #[cfg(feature = "cyw43")]
-    provide_wifi_images();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
+        provide_wifi_images();
+    }
 }
 
-/// The Wi-Fi radio's images for a `cyw43` build, in `OUT_DIR/wifi-images`: downloaded from the
-/// project that publishes them at a pinned commit and checked against pinned hashes, or taken from
-/// the folder `LAMELLA_WIFI_IMAGES_DIR` names for a build with no network, checked the same way. The
-/// firmware carries them with `include_bytes!`, and the version the firmware must answer rides in
-/// `LAMELLA_WIFI_VERSION`. A build that cannot provide them stops here and says why.
+/// The Wi-Fi radio's images for a `cyw43` build for the board, in `OUT_DIR/wifi-images`: downloaded
+/// from the project that publishes them at a pinned commit and checked against pinned hashes, or
+/// taken from the folder `LAMELLA_WIFI_IMAGES_DIR` names for a build with no network, checked the
+/// same way. The firmware carries them with `include_bytes!`, and the version the firmware must
+/// answer rides in `LAMELLA_WIFI_VERSION`. A build that cannot provide them stops here and says why.
 #[cfg(feature = "cyw43")]
 fn provide_wifi_images() {
     println!("cargo:rerun-if-env-changed={}", lamella_wifi_images::IMAGES_DIR_ENV);
@@ -164,10 +172,13 @@ fn embed_python_heap_size() {
 /// The stack's share of RAM, at its top. The C# firmware's heap takes what the statics leave below
 /// it, and the core's stack-limit register guards the line between the two.
 ///
-/// A `resident-corlib` build, which loads a deployed program's PE on the board, keeps 96 KiB. Every
-/// other build runs baked images and keeps 64 KiB.
+/// A JavaScript build keeps the engine's 160 KiB, of which a program's calls may use 136 KiB before
+/// they get a `RangeError`. A `resident-corlib` build, which loads a deployed program's PE on the
+/// board, keeps 96 KiB. Every other build runs baked images and keeps 64 KiB.
 fn stack_bytes() -> usize {
-    if std::env::var_os("CARGO_FEATURE_RESIDENT_CORLIB").is_some() {
+    if std::env::var_os("CARGO_FEATURE_ECMASCRIPT").is_some() {
+        160 * 1024
+    } else if std::env::var_os("CARGO_FEATURE_RESIDENT_CORLIB").is_some() {
         96 * 1024
     } else {
         64 * 1024
@@ -275,7 +286,7 @@ fn board() -> &'static str {
         panic!("a firmware is built for one board, and this build names {}", features.join(", "));
     }
     let Some(&&(feature, folder, ref radio)) = named.first() else {
-        return if on("CYW43") { "raspberrypi-pico-2-w" } else { "raspberrypi-pico-2" };
+        return if on("CYW43") || on("ECMASCRIPT_PICO_2_W") { "raspberrypi-pico-2-w" } else { "raspberrypi-pico-2" };
     };
     if on("CYW43") {
         let with_radio: Vec<String> = NAMED_BOARDS
@@ -303,6 +314,13 @@ fn board() -> &'static str {
         panic!(
             "the Python firmware is built for the Pico 2 and, with `python-net`, the Pico 2 W, so it \
              takes no board feature, and this build names `{}`",
+            feature_name(feature)
+        );
+    }
+    if on("ECMASCRIPT") {
+        panic!(
+            "the JavaScript firmware is built for the Pico 2 and, with `ecmascript-pico-2-w`, the Pico 2 \
+             W, so it takes no board feature, and this build names `{}`",
             feature_name(feature)
         );
     }

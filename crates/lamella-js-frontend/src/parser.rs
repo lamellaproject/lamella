@@ -478,9 +478,9 @@ impl<'a> Parser<'a> {
     /// # WARNING: SO THE IsLabelledFunction CHECK MUST NOT RUN HERE
     ///
     /// That check exists to stop a label smuggling a function into an `if` or a loop body. Running it
-    /// on a label's OWN body rejects the legal nested-label form, which is what the first version
-    /// did: it saw `b: c: function f() {}` as "a labelled function" and complained, at the top level
-    /// of a script, where the whole construct is allowed.
+    /// on a label's OWN body rejects the legal nested-label form: it sees `b: c: function f() {}`
+    /// as "a labelled function" and complains, at the top level of a script, where the whole
+    /// construct is allowed.
     fn parse_label_body(&mut self, context: Context) -> Statement {
         if !context.strict && self.at_keyword("function") {
             return self.parse_statement(context);
@@ -501,8 +501,9 @@ impl<'a> Parser<'a> {
     /// `function` declarations are not Statements -- so `if (a) let x = 1;` and
     /// `for (var x of []) let y;` are SyntaxErrors. `var` IS a Statement and stays legal.
     ///
-    /// It reads like a technicality and it is the single largest cluster of parse-negatives this
-    /// parser was accepting: over a hundred tests across `if`, `for-in`, `for-of` and the loops.
+    /// It reads like a technicality and it is the single largest cluster of parse-negatives in the
+    /// corpus: over a hundred tests across `if`, `for-in`, `for-of` and the loops, every one of
+    /// them accepted by a parser that misses it.
     /// The reason it is easy to miss is that the declaration parses perfectly well -- nothing is
     /// malformed, it is simply not allowed HERE.
     ///
@@ -785,10 +786,10 @@ impl<'a> Parser<'a> {
     /// Steps over a refused class member, so one absence produces one diagnostic.
     ///
     /// **A MEMBER ENDS AT A `;` OR AFTER ITS BALANCED BODY, and stopping at the parameter list
-    /// leaves the body behind.** The first version returned when the `(...)` closed, so `*g() {}`
-    /// refused the generator and then met `{ }` as a fresh member -- reporting a static block that
-    /// nobody wrote. One absence, two diagnostics, and the second one names a feature the source
-    /// does not contain.
+    /// leaves the body behind.** Returning when the `(...)` closes, the skip after a refused
+    /// `async g() {}` leaves its `{ }` to be met as a fresh member -- reporting a static block that
+    /// nobody wrote. One absence, two diagnostics, and the second one names a feature the source does
+    /// not contain.
     fn skip_class_member(&mut self) {
         let mut depth = 0usize;
         loop {
@@ -1278,7 +1279,7 @@ impl<'a> Parser<'a> {
     ///
     /// `always_unique` is true for arrows, methods and accessors, where duplicate names are an early
     /// error **in every mode** -- only a plain function with a simple list may repeat one, and only
-    /// in sloppy code. The mode alone does not decide it, which is what the first version got wrong.
+    /// in sloppy code. The mode alone does not decide it.
     fn parse_parameter_list(&mut self, context: Context, always_unique: bool) -> Vec<Pattern> {
         let mut params = Vec::new();
         self.expect(Punctuator::OpenParen, Goal::RegExp);

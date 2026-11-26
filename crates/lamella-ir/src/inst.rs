@@ -551,6 +551,16 @@ pub enum Inst {
         /// The array's TypeDesc address (from [`Inst::LoadTypeDesc`]).
         array_descriptor: ValueId,
     },
+    /// Tests the remaining assignment conversions for a reference array store after the
+    /// class hierarchy check. An interface can be implemented by the value. An array
+    /// value can also have elements compatible with the destination's component type
+    /// (ECMA-335 6th ed III.4.27, I.8.7.1).
+    ArrayStoreTypeTest {
+        /// The descriptor of the value being stored.
+        descriptor: ValueId,
+        /// The descriptor of the array receiving the value.
+        array_descriptor: ValueId,
+    },
     /// The word at byte `offset` of a type descriptor. An array cast reads a descriptor's words before
     /// it knows an object is there, and a null object's descriptor is 0, so reading through 0 does not
     /// fault on any target, including one where address 0 does not read. What it answers there is
@@ -669,6 +679,13 @@ pub enum Inst {
     /// Zero-initializes the value-type instance this defines -- the CLI's `initobj`. The
     /// result is the zeroed value type; its size comes from the result's [`MirType`].
     InitStruct,
+    /// Allocates fresh, zeroed, eight-byte-aligned storage for the current invocation.
+    /// A zero count returns zero. Exhausting the local memory pool raises stack overflow
+    /// (ECMA-335 6th ed III.3.47).
+    LocalAlloc {
+        /// The unsigned byte count, held in one native word.
+        size: ValueId,
+    },
     /// Does nothing, so that a place in the source has an instruction to stand at.
     ///
     /// A Debug build gives every statement of a method an instruction of its own, as .NET's JIT does

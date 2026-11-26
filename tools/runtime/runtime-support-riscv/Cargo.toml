@@ -13,6 +13,7 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
+lamella-alloc = { path = "../../../crates/lamella-alloc", features = ["aot-local-memory"] }
 # The 96-bit System.Decimal kernel, the SAME crate the interpreter calls. A path dependency rather
 # than a copy: an image whose decimal arithmetic differed from the interpreter's would disagree
 # with the tier it was previewed on, one rounding decision at a time.
@@ -32,7 +33,7 @@ crate-type = ["staticlib"]
 opt-level = "s"
 panic = "abort"
 # THIN LTO AND A CODEGEN UNIT PER MODULE, for the reason this crate's own module documentation
-# already states and this profile used to prevent: the archive path pulls only the members a program
+# states and fat LTO would defeat: the archive path pulls only the members a program
 # reaches, and fat LTO merges every codegen unit into ONE object, so there is only ever one member to
 # pull and every entry point in it is charged to every image. Thin LTO keeps a module in a member of
 # its own, which is what makes "pulled only when reached" true rather than merely intended. The unit

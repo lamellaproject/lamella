@@ -3747,10 +3747,10 @@ mod tests {
 
     /// **`--probe` WITH `--via volume` IS REFUSED ON EVERY BOARD, EACH SAYING WHAT TO LEAVE OUT**:
     /// `--via volume` asks for the board's drive or bootloader and `--probe` for a probe. On a
-    /// board whose own route is a probe, where `--via volume` used to land on that probe and the
-    /// pair wrote over it, the refusal says the board has no drive; and a drive named for such a
-    /// board, or for one whose bootloader is DFU, is left out rather than chosen with `--via`,
-    /// which could not reach it.
+    /// board whose own route is a probe, `--via volume` alone selects that probe; with `--probe` the
+    /// pair is refused, saying the board has no drive and to leave out `--via volume`. A `--volume`
+    /// drive named for such a board is refused the same way, and on a board whose bootloader is DFU
+    /// the refusal says where `--via volume` sends the write and which option to leave out.
     #[test]
     fn a_probe_with_via_volume_is_refused_on_every_board_saying_what_to_leave_out() {
         let microbit = programmer_for("bbc-micro-bit-v2").expect("the micro:bit v2");
@@ -3789,7 +3789,7 @@ mod tests {
             assert_eq!(
                 route_for_request(board, Some("volume"), None, None, None),
                 route_for(board, Some("volume")),
-                "{}: --via volume alone is as it was",
+                "{}: --via volume alone selects what route_for selects",
                 board.board
             );
         }

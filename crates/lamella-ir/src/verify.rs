@@ -161,7 +161,7 @@ fn check_inst(
         Inst::InterfaceHasArrayElementTag {
             descriptor,
             array_descriptor,
-        } => {
+        } | Inst::ArrayStoreTypeTest { descriptor, array_descriptor } => {
             use_value(func, defined, *descriptor, errors);
             use_value(func, defined, *array_descriptor, errors);
             if let Some(rt) = result_ty {
@@ -255,6 +255,14 @@ fn check_inst(
             use_value(func, defined, *value, errors);
             if let Some(r) = result_ty {
                 expect(MirType::I32, r, errors);
+            }
+        }
+        Inst::LocalAlloc { size } => {
+            if let Some(ty) = use_value(func, defined, *size, errors) {
+                expect(MirType::NativeInt, ty, errors);
+            }
+            if let Some(ty) = result_ty {
+                expect(MirType::NativeInt, ty, errors);
             }
         }
         Inst::InitStruct => {

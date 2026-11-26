@@ -143,14 +143,17 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
             Ok(keys) => keys,
             Err(abrupt) => return abrupt,
         };
-        let keys: Vec<JsValue> = keys
-            .into_iter()
-            .map(|key| match key {
+        let mut values: Vec<JsValue> = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(match key {
                 PropertyKey::Symbol(symbol) => JsValue::Symbol(symbol),
-                PropertyKey::String(name) => JsValue::String(name),
-            })
-            .collect();
-        let array = interpreter.new_array(keys);
+                PropertyKey::String(name) => match interpreter.key_text_into_value(name) {
+                    Ok(name) => JsValue::String(name),
+                    Err(abrupt) => return abrupt,
+                },
+            });
+        }
+        let array = interpreter.new_array(values);
         Completion::Normal(JsValue::Object(array))
     });
 

@@ -2,6 +2,14 @@
 #if LAMELLA_SURFACE_WAIT_HANDLES
 namespace System.Threading
 {
+#if LAMELLA_SURFACE_NETFX_2_0
+    public sealed class ManualResetEvent : EventWaitHandle
+    {
+        public ManualResetEvent(bool initialState) : base(initialState, EventResetMode.ManualReset)
+        {
+        }
+    }
+#else
     public sealed class ManualResetEvent : WaitHandle
     {
         public ManualResetEvent(bool initialState) : base(initialState, false)
@@ -20,5 +28,6 @@ namespace System.Threading
             return true;
         }
     }
+#endif
 }
 #endif

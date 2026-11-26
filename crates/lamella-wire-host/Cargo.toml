@@ -75,11 +75,11 @@ carrier = ["dep:lamella-flash-backend"]
 # present). A wasm build leaves this off (the browser compiles in-process via lamella-wasm), keeping
 # the carrier-neutral core.
 repl-host = ["dep:lamella-assemble", "dep:lamella-metadata"]
-# For TESTS ONLY: `LcscCompiler::discover` also looks at this source tree's test corlib
-# (`crates/lamella-load/tests/fixtures/corlib.dll`), before the places a user's build looks. A crate
-# that tests through the search turns this on in its `[dev-dependencies]`, so its tests bind that
-# corlib wherever they run, and nothing built for use ever looks there: a tool that fell back to
-# it would run a program against a test input instead of the class library, and say nothing.
+# For TESTS ONLY: `LcscCompiler::discover` also looks at this source tree's test corlib, before the
+# places a user's build looks. A crate that tests through the search turns this on in its
+# `[dev-dependencies]`, so its tests bind that corlib wherever they run, and nothing built for use
+# ever looks there: a tool that fell back to it would run a program against a test input instead of
+# the class library, and say nothing.
 fixture-corlib = []
 # A build for a package: `LcscCompiler::discover` never looks into the source tree this crate was
 # compiled from (its `managed/` and `libs/`), which a packaged tool does not have and whose path it

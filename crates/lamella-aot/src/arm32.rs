@@ -289,7 +289,7 @@ fn lower_inst(
     assign: &impl Fn(ValueId) -> Reg,
 ) -> Result<(), LowerError> {
     match inst {
-        Inst::PyIntrinsic { .. } => return Err(LowerError::CallUnsupported),
+        Inst::PyIntrinsic { .. } | Inst::LocalAlloc { .. } => return Err(LowerError::CallUnsupported),
         Inst::FuncAddr { .. }
         | Inst::VirtualFuncAddr { .. }
         | Inst::InterfaceFuncAddr { .. }
@@ -402,6 +402,7 @@ fn lower_inst(
         | Inst::StringLiteral { .. }
         | Inst::StringEquals { .. }
         | Inst::StringConcat { .. }
+        | Inst::ArrayStoreTypeTest { .. }
         | Inst::IntToString { .. }
         | Inst::Alloc { .. }
         | Inst::AllocLike { .. }
@@ -1102,7 +1103,7 @@ fn lower_spilled_inst(
     stubs: &mut CheckStubs<Label>,
 ) -> Result<Option<u32>, LowerError> {
     match inst {
-        Inst::PyIntrinsic { .. } => return Err(LowerError::CallUnsupported),
+        Inst::PyIntrinsic { .. } | Inst::LocalAlloc { .. } => return Err(LowerError::CallUnsupported),
         Inst::Nop => enc.nop(),
         Inst::ConstInt {
             ty: MirType::I64 | MirType::F64,
@@ -1827,7 +1828,7 @@ fn lower_spilled_inst(
             slot_load(enc, Reg::R1, slot(*rhs))?;
             emit_string_equals(enc)?;
         }
-        Inst::StringConcat { .. } | Inst::IntToString { .. } => {
+        Inst::StringConcat { .. } | Inst::IntToString { .. } | Inst::ArrayStoreTypeTest { .. } => {
             return Err(LowerError::CallUnsupported);
         }
         Inst::ArrayLoad {
@@ -3087,6 +3088,12 @@ fn spilled_slot_offsets(func: &Function) -> (Vec<u16>, u16) {
     (offsets, used)
 }
 
+#[derive(Clone, Copy, Default)]
+struct RuntimeSymbols {
+    console: Option<u32>,
+    local_memory: Option<(u32, u32)>,
+}
+
 fn lower_spilled_into(
     func: &Function,
     enc: &mut Encoder,
@@ -3100,15 +3107,21 @@ fn lower_spilled_into(
     vtables: &[TypeMeta],
     relocate: bool,
     blob_table: Option<&[Box<[u16]>]>,
-    console_symbol: Option<u32>,
+    runtime: RuntimeSymbols,
     string_header: Option<(u32, i32)>,
 ) -> Result<(), LowerError> {
+    let local_memory = if func.uses_local_memory() {
+        Some(runtime.local_memory.ok_or(LowerError::CallUnsupported)?)
+    } else {
+        None
+    };
     let has_calls = func.blocks.iter().any(|b| {
         b.insts.iter().any(|(_, i)| {
-            (console_symbol.is_some() && matches!(i, Inst::SemihostWrite { .. }))
+            (runtime.console.is_some() && matches!(i, Inst::SemihostWrite { .. }))
                 || matches!(
                 i,
                 Inst::Call { .. }
+                    | Inst::LocalAlloc { .. }
                     | Inst::CallVirtual { .. }
                     | Inst::CallInterface { .. }
                     | Inst::CallIndirect { .. }
@@ -3152,6 +3165,17 @@ fn lower_spilled_into(
         .unwrap_or(0);
     let argv_scratch_off = used;
     used = used.saturating_add((max_call_argc as u16) * 4);
+    let local_head = used;
+    if local_memory.is_some() {
+        used = used.checked_add(4).ok_or(LowerError::TooManyValues)?;
+    }
+    let release_local_memory = |enc: &mut Encoder| -> Result<(), LowerError> {
+        if let Some((_, release)) = local_memory {
+            slot_addr(enc, Reg::R0, local_head)?;
+            enc.bl_symbol(EXTERN_SYMBOL_FLAG | release);
+        }
+        Ok(())
+    };
     let frame = ((used as usize + pushed as usize + 7) & !7usize) - pushed as usize;
     if frame > 65024 {
         return Err(LowerError::TooManyValues);
@@ -3255,6 +3279,10 @@ fn lower_spilled_into(
         }
     }
 
+    if local_memory.is_some() {
+        enc.movs_imm(Reg::R0, 0).map_err(|_| LowerError::TooManyValues)?;
+        slot_store(enc, Reg::R0, local_head, Reg::R2)?;
+    }
     let block_labels: Vec<Label> = (0..func.blocks.len()).map(|_| enc.new_label()).collect();
     let change_labels: Vec<Vec<(u32, Label)>> = func
         .blocks
@@ -3293,6 +3321,14 @@ fn lower_spilled_into(
             }
             if let Some(&cil) = source.rows.get(index).and_then(|b| b.get(inst_pos)) {
                 record_row(enc, line_table, cil);
+            }
+            if let Inst::LocalAlloc { size } = inst {
+                let (alloc, _) = local_memory.ok_or(LowerError::CallUnsupported)?;
+                slot_addr(enc, Reg::R0, local_head)?;
+                slot_load(enc, Reg::R1, slot(*size))?;
+                enc.bl_symbol(EXTERN_SYMBOL_FLAG | alloc);
+                slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
+                continue;
             }
             if matches!(inst, Inst::InitStruct) {
                 let bytes = func
@@ -3623,6 +3659,28 @@ fn lower_spilled_into(
                 slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
                 continue;
             }
+            if let Inst::TypeDescLiteral { handle, words, element, .. } = inst {
+                if let Some((rank, kind, cast_class)) =
+                    crate::resolver::array_header(words).filter(|_| !relocate)
+                {
+                    let handle = lamella_ir::TypeHandle(*handle);
+                    let label = match type_desc_labels.iter().find(|(h, _)| *h == handle) {
+                        Some((_, label)) => *label,
+                        None => {
+                            let label = enc.new_label();
+                            type_desc_labels.push((handle, label));
+                            type_descs.push((label, Box::new([ARRAY_DESC_MARK | rank, kind, 0, cast_class])));
+                            if let Some(h) = element {
+                                element_edges.push((label, lamella_ir::TypeHandle(*h)));
+                            }
+                            label
+                        }
+                    };
+                    enc.adr(Reg::R0, label).map_err(|_| LowerError::TooManyValues)?;
+                    slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
+                    continue;
+                }
+            }
             if let Inst::TypeDescAddr { handle } = inst {
                 let desc_label = match type_desc_labels.iter().find(|(h, _)| h == handle) {
                     Some((_, label)) => *label,
@@ -3858,7 +3916,7 @@ fn lower_spilled_into(
                 func_labels,
                 relocate,
                 blob_table,
-                console_symbol,
+                runtime.console,
                 &mut stubs,
             )?;
             if let Some(return_pc) = call_pc {
@@ -3885,6 +3943,7 @@ fn lower_spilled_into(
         }
         match &block.terminator {
             Some(Terminator::Return(value)) => {
+                release_local_memory(enc)?;
                 if returns_big_struct {
                     if let Some(v) = value {
                         let size = func.value_type(*v).map_or(0, MirType::stack_slot_bytes);
@@ -3998,6 +4057,7 @@ fn lower_spilled_into(
             .map_err(|_| LowerError::TooManyValues)?;
         enc.str_imm(Reg::R1, Reg::R0, crate::cil::G_EXCEPTION_MESSAGE_OFFSET as u16)
             .map_err(|_| LowerError::TooManyValues)?;
+        release_local_memory(enc)?;
         enc.movs_imm(Reg::R0, 0)
             .map_err(|_| LowerError::TooManyValues)?;
         if matches!(func.ret, Some(MirType::I64 | MirType::F64)) {
@@ -4055,7 +4115,7 @@ fn lower_spilled_into(
         if let Some(base) = vtables
             .iter()
             .find(|m| m.handle == handle)
-            .and_then(|m| m.base)
+            .and_then(TypeMeta::descriptor_link)
         {
             if !type_desc_labels.iter().any(|(h, _)| *h == base) {
                 let label = enc.new_label();
@@ -4094,7 +4154,7 @@ fn lower_spilled_into(
         for &word in words.iter().take(3) {
             enc.emit_word(word);
         }
-        match meta.and_then(|m| m.base).and_then(|base| {
+        match meta.and_then(TypeMeta::descriptor_link).and_then(|base| {
             type_desc_labels
                 .iter()
                 .find(|(h, _)| *h == base)
@@ -4135,10 +4195,13 @@ fn lower_spilled_into(
         for (tag, impl_) in itable {
             enc.emit_word(*tag);
             let crate::resolver::VtableEntry::Func(func_index) = impl_ else {
+                enc.emit_word(0);
                 continue;
             };
             if let Some(&label) = func_labels.get(*func_index as usize) {
                 enc.data_word_diff(entry, label);
+            } else {
+                enc.emit_word(0);
             }
         }
     }
@@ -4247,6 +4310,7 @@ fn prepare_as(func: &Function, debug: bool) -> Result<Assignment, LowerError> {
             matches!(
                 i,
                 Inst::SemihostWrite { .. }
+                    | Inst::LocalAlloc { .. }
                     | Inst::WriteInt { .. }
                     | Inst::StringLiteral { .. }
                     | Inst::StringEquals { .. }
@@ -4973,7 +5037,7 @@ type ChosenDesc<'a> = (u32, &'a [u32], &'a [u32], Option<u32>);
 
 /// One descriptor to LAY: the same four facts owned, with the itable joined in from the resolver's
 /// [`TypeMeta`]. The RISC-V twin carries these as the named fields of its `DescEmit`.
-type DescLayout = (u32, Vec<u32>, Vec<u32>, Vec<(u32, u32)>, Option<u32>);
+type DescLayout = (u32, Vec<u32>, Vec<u32>, Vec<(u32, Option<u32>)>, Option<u32>);
 use crate::resolver::{ARRAY_DESC_MARK, ARRAY_DESC_MARK_MASK};
 
 impl LineTable {
@@ -5183,7 +5247,7 @@ pub fn lower(func: &Function) -> Result<Vec<u8>, LowerError> {
             &[],
             false,
             None,
-            None,
+            RuntimeSymbols::default(),
             None,
         )?,
     }
@@ -5243,7 +5307,7 @@ pub fn lower_debug(
             &[],
             false,
             None,
-            None,
+            RuntimeSymbols::default(),
             None,
         )?,
     }
@@ -5457,6 +5521,7 @@ fn intern_extern(externs: &mut Vec<alloc::string::String>, name: &str) -> u32 {
 fn encoded_impl(impl_: &crate::resolver::VtableEntry, externs: &[alloc::string::String]) -> u32 {
     match impl_ {
         crate::resolver::VtableEntry::Func(index) => *index,
+        crate::resolver::VtableEntry::Membership => unreachable!("a marker has no dispatch target"),
         crate::resolver::VtableEntry::Extern(symbol) => {
             let index = externs
                 .iter()
@@ -5480,6 +5545,7 @@ fn descriptor_vtable(
             .iter()
             .map(|entry| match entry {
                 crate::resolver::VtableEntry::Func(index) => *index,
+                crate::resolver::VtableEntry::Membership => unreachable!("marker in a vtable"),
                 crate::resolver::VtableEntry::Extern(symbol) => {
                     EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol)
                 }
@@ -5658,8 +5724,16 @@ fn lower_runtime_calls(
         let old_len = old.len() as u32;
         let mut insts = Vec::with_capacity(old.len());
         let mut origin: Vec<u32> = Vec::with_capacity(old.len());
-        for (index, (result, inst)) in (0u32..).zip(old) {
+        for (index, (result, mut inst)) in (0u32..).zip(old) {
             origin.resize(insts.len(), index.saturating_sub(1));
+            if let Inst::TypeDescLiteral { handle, words, element, vtable } = &mut inst {
+                if crate::resolver::array_header(words).is_some() {
+                    let meta = descriptors.iter().find(|m| m.handle.0 == *handle);
+                    *vtable = descriptor_vtable(meta, externs);
+                    words[2] = element.and_then(|e| descriptors.iter().find(|m| m.handle.0 == e))
+                        .map_or(0, |m| m.type_tag);
+                }
+            }
             if let Inst::PInvoke { import, args } = &inst {
                 let symbol = intern_extern(externs, import);
                 insts.push((
@@ -6207,7 +6281,7 @@ fn lower_one_func(
     func_labels: &[Label],
     stack_maps: &mut Vec<StackMapEntry>,
     blob_table: Option<&[Box<[u16]>]>,
-    console_symbol: Option<u32>,
+    runtime: RuntimeSymbols,
     source: &crate::cil::CilSourceMap,
     lines: &mut PendingRows,
     spilled_homes: &mut Option<SpilledHomes>,
@@ -6258,7 +6332,7 @@ fn lower_one_func(
             &[],
             true,
             blob_table,
-            console_symbol,
+            runtime,
             string_header,
         ),
     }
@@ -6279,11 +6353,15 @@ fn lower_object_inner(
     crate::stringgen::lower_string_concat(&mut program, mode.qualifiers.string);
     crate::stringgen::lower_int_to_string(&mut program, mode.qualifiers.string);
     crate::stringgen::lower_write_int(&mut program);
-    let owned_names: Vec<alloc::string::String> = names
+    let mut owned_names: Vec<alloc::string::String> = names
         .iter()
         .map(|s| alloc::string::String::from(*s))
         .chain((names.len()..program.len()).map(|i| alloc::format!("__lamella_strgen_{i}")))
         .collect();
+    if crate::build::lower_array_store_type_tests(&mut program) {
+        let owner = mode.qualifiers.own.as_deref().unwrap_or("program");
+        owned_names.push(alloc::format!("__lamella_array_store_type_test_{owner}"));
+    }
     let names: Vec<&str> = owned_names.iter().map(|s| s.as_str()).collect();
     let names = names.as_slice();
     let (funcs, origins): (Vec<Function>, Vec<Vec<Vec<u32>>>) = program
@@ -6309,6 +6387,10 @@ fn lower_object_inner(
     {
         intern_extern(&mut externs, crate::stringgen::CONSOLE_WRITE_BYTES);
     }
+    if funcs.iter().any(Function::uses_local_memory) {
+        intern_extern(&mut externs, "lamella_local_alloc");
+        intern_extern(&mut externs, "lamella_local_release");
+    }
     for meta in descriptors {
         for (_, impl_) in &meta.itable {
             if let crate::resolver::VtableEntry::Extern(symbol) = impl_ {
@@ -6327,6 +6409,7 @@ fn lower_object_inner(
             } => Some(*element),
             _ => None,
         })
+        .chain(descriptors.iter().filter_map(|meta| meta.pointee.map(|ty| ty.0)))
         .collect();
     for meta in descriptors
         .iter()
@@ -6417,14 +6500,20 @@ fn descriptor_emit_set(
             }
         }
     }
-    let itable_of = |handle: u32| -> Vec<(u32, u32)> {
+    let itable_of = |handle: u32| -> Vec<(u32, Option<u32>)> {
         descriptors
             .iter()
             .find(|m| m.handle.0 == handle)
             .map(|m| {
                 m.itable
                     .iter()
-                    .map(|(tag, impl_)| (*tag, encoded_impl(impl_, externs)))
+                    .map(|(tag, entry)| {
+                        let target = match entry {
+                            crate::resolver::VtableEntry::Membership => None,
+                            method => Some(encoded_impl(method, externs)),
+                        };
+                        (*tag, target)
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -6442,18 +6531,16 @@ fn descriptor_emit_set(
                 continue;
             }
             let vtable: Vec<u32> = meta.vtable.iter().map(|e| encoded_impl(e, externs)).collect();
-            let itable: Vec<(u32, u32)> = meta
-                .itable
-                .iter()
-                .map(|(tag, impl_)| (*tag, encoded_impl(impl_, externs)))
-                .collect();
+            let itable = itable_of(meta.handle.0);
             emit.push((meta.handle.0, words.to_vec(), vtable, itable, None));
         }
     }
     let mut i = 0;
     while i < emit.len() {
         let handle = emit[i].0;
-        if let Some(element) = emit[i].4 {
+        let pointee = descriptors.iter().find(|meta| meta.handle.0 == handle)
+            .and_then(|meta| meta.pointee).map(|ty| ty.0);
+        if let Some(element) = emit[i].4.or(pointee) {
             let elements_are_references =
                 emit[i].1.get(1) == Some(&crate::resolver::ELEMENT_KIND_REFERENCE);
             let cross_assembly =
@@ -6493,7 +6580,7 @@ fn descriptor_emit_set(
         if let Some(base) = descriptors
             .iter()
             .find(|m| m.handle.0 == handle)
-            .and_then(|m| m.base)
+            .and_then(TypeMeta::descriptor_link)
         {
             if crate::resolver::reference_handle_parts(base).is_none()
                 && !emit.iter().any(|(h, ..)| *h == base.0)
@@ -6543,10 +6630,11 @@ fn emit_object_pass(
     let (emit_entry, defer_encode, qualifiers) = (mode.emit_entry, mode.defer_encode, mode.qualifiers);
     let mut enc = Encoder::new();
     enc.set_wide_thumb2(mode.wide);
-    let console_symbol = externs
-        .iter()
-        .position(|s| s == crate::stringgen::CONSOLE_WRITE_BYTES)
-        .map(|i| i as u32);
+    let symbol = |name: &str| externs.iter().position(|s| s == name).map(|i| i as u32);
+    let runtime = RuntimeSymbols {
+        console: symbol(crate::stringgen::CONSOLE_WRITE_BYTES),
+        local_memory: symbol("lamella_local_alloc").zip(symbol("lamella_local_release")),
+    };
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
     let mut stack_maps: Vec<StackMapEntry> = Vec::new();
     let string_table: Vec<Box<[u16]>> = if emit_entry {
@@ -6606,7 +6694,7 @@ fn emit_object_pass(
                 &func_labels,
                 &mut stack_maps,
                 blob_table,
-                console_symbol,
+                runtime,
                 source,
                 &mut lines,
                 &mut spilled_homes,
@@ -6630,7 +6718,7 @@ fn emit_object_pass(
                 &scratch_labels,
                 &mut scratch_maps,
                 blob_table,
-                console_symbol,
+                runtime,
                 source,
                 &mut Vec::new(),
                 &mut None,
@@ -6644,7 +6732,7 @@ fn emit_object_pass(
                         &func_labels,
                         &mut stack_maps,
                         blob_table,
-                        console_symbol,
+                        runtime,
                         source,
                         &mut lines,
                         &mut spilled_homes,
@@ -6681,10 +6769,8 @@ fn emit_object_pass(
             }
             let words_label = enc.new_label();
             enc.bind_label(words_label);
-            let base = descriptors
-                .iter()
-                .find(|m| m.handle.0 == *handle)
-                .and_then(|m| m.base);
+            let meta = descriptors.iter().find(|m| m.handle.0 == *handle);
+            let base = meta.and_then(TypeMeta::descriptor_link);
             let laid_here = element.is_some_and(|e| emit.iter().any(|(h, ..)| *h == e));
             let element_word = |enc: &mut Encoder, element: u32, laid_here: bool| {
                 let vtable_bytes = if laid_here {
@@ -6732,7 +6818,10 @@ fn emit_object_pass(
             let words_bytes = words.len() as i32 * 4;
             for (i, &(tag, func_index)) in itable.iter().enumerate() {
                 enc.emit_word(tag);
-                enc.data_word_symbol_reldesc(func_index, words_bytes + 8 + 8 * i as i32);
+                match func_index {
+                    Some(index) => enc.data_word_symbol_reldesc(index, words_bytes + 8 + 8 * i as i32),
+                    None => enc.emit_word(0),
+                }
             }
             let name: Option<Vec<u16>> = type_names
                 .then(|| {
@@ -6749,6 +6838,9 @@ fn emit_object_pass(
                 None => enc.emit_word(0),
             }
             itable_words += 1;
+            // The canonical Type object follows the name word. Its header identifies
+            // System.Type. Its payload holds a relative link to the descriptor and
+            // the kind used by BaseType and primitive unboxing.
             match type_header {
                 Some((type_handle, vtable_bytes)) => {
                     enc.data_word_symbol_addend(DESC_SYMBOL_FLAG | type_handle, vtable_bytes);
@@ -6758,7 +6850,8 @@ fn emit_object_pass(
             let type_label = enc.new_label();
             enc.bind_label(type_label);
             enc.data_word_diff(type_label, words_label);
-            itable_words += 2;
+            enc.emit_word(u32::from(meta.map_or(0, |m| m.reflection_kind)));
+            itable_words += 3;
             if let (Some(units), Some(label)) = (&name, name_label) {
                 if let Some((string_handle, vtable_bytes)) = string_header {
                     enc.data_word_symbol_addend(DESC_SYMBOL_FLAG | string_handle, vtable_bytes);
@@ -7430,6 +7523,7 @@ fn lower_module_inner(
     let mut program = funcs.to_vec();
     crate::stringgen::lower_string_concat(&mut program, None);
     crate::stringgen::lower_int_to_string(&mut program, None);
+    crate::build::lower_array_store_type_tests(&mut program);
     let funcs = &program;
     let mut enc = Encoder::new();
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
@@ -7486,8 +7580,8 @@ fn lower_module_inner(
                     &mut stack_maps,
                     vtables,
                     false,
-                            None,
                     None,
+                    RuntimeSymbols::default(),
                     None,
                 )?;
             }
@@ -10018,6 +10112,8 @@ mod tests {
                 itable: vec![(iface_tag, VtableEntry::Func(1))],
                 base: None,
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             }],
@@ -11210,6 +11306,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -11252,6 +11350,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: false,
             full_name: None,
         }];
@@ -11354,6 +11454,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -11443,6 +11545,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -11502,6 +11606,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -11514,7 +11620,8 @@ mod tests {
             .filter(|s| s.name == desc_name && s.defined)
             .collect();
         assert_eq!(descs.len(), 1, "the alloc and the type-test share ONE descriptor");
-        assert_eq!(descs[0].size, 36, "the alloc's richer header wins the dedup");
+        // The reflection object adds its header, descriptor link and type kind.
+        assert_eq!(descs[0].size, 40, "the alloc's richer header wins the dedup");
         let desc_index = obj.symbols.iter().position(|s| s.name == desc_name).unwrap() as u32;
         let refs = obj
             .relocations
@@ -11552,14 +11659,20 @@ mod tests {
         };
         let descriptors = alloc::vec![
             TypeMeta { handle: derived, type_tag: 0xD1, vtable: Vec::new(), itable: Vec::new(), base: Some(mid), words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
             TypeMeta { handle: mid, type_tag: 0xD2, vtable: Vec::new(), itable: Vec::new(), base: Some(base), words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
             TypeMeta { handle: base, type_tag: 0xD3, vtable: Vec::new(), itable: Vec::new(), base: None, words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -11603,6 +11716,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: Some(alloc::boxed::Box::from("Ns.Square")),
         }];
@@ -11641,8 +11756,8 @@ mod tests {
             assert_eq!(word, 0, "a stripped build lays the name word as absent, not as nothing");
             assert_eq!(
                 desc.size,
-                4 * 4 + 4 + 4 + 8,
-                "vtable 0 + words 4 + itable 1 + name 1 + the Type object's header and payload"
+                4 * 4 + 4 + 4 + 12,
+                "vtable 0 + words 4 + itable 1 + name 1 + the Type object's header, descriptor link and kind"
             );
             return;
         }
@@ -11695,6 +11810,8 @@ mod tests {
             itable: alloc::vec![(0xCAFE, VtableEntry::Func(1))],
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -11707,7 +11824,8 @@ mod tests {
             .iter()
             .find(|s| s.name == alloc::format!("{}{}", lamella_elf::TYPE_DESC_PREFIX, handle.0))
             .expect("the descriptor is laid");
-        assert_eq!(desc.size, 40, "the descriptor symbol spans vtable + words + itable + name + Type object");
+        // The reflection object's three words follow the name word.
+        assert_eq!(desc.size, 44, "the symbol includes the reflection object's type kind");
         let f1 = obj.symbols.iter().position(|s| s.name == "f1").unwrap() as u32;
         let slot = obj
             .relocations
@@ -11743,17 +11861,19 @@ mod tests {
                 terminator: Some(Terminator::Return(Some(ValueId(2)))),
             }],
         };
-        let meta = |handle, type_tag| TypeMeta {
+        let meta = |handle, type_tag, reflection_kind| TypeMeta {
             handle,
             type_tag,
             vtable: Vec::new(),
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind,
             exported: true,
             full_name: None,
         };
-        let descriptors = alloc::vec![meta(foo, 0xAB), meta(system_type, 0xCD)];
+        let descriptors = alloc::vec![meta(foo, 0xAB, 8), meta(system_type, 0xCD, 0)];
         let statics = AssemblyStatics {
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 0,
@@ -11775,12 +11895,14 @@ mod tests {
         };
         let (foo_index, type_index) = (symbol(foo), symbol(system_type));
         let foo_symbol = &obj.symbols[foo_index];
-        assert_eq!(foo_symbol.size, 32, "words + count + name word + the Type object's two words");
+        // The header at +24 precedes the descriptor link at +28 and the type kind at +32.
+        assert_eq!(foo_symbol.size, 36, "words + count + name word + the reflection object");
         let word = |offset: u32| {
             let at = (foo_symbol.value + offset) as usize;
             u32::from_le_bytes([obj.text[at], obj.text[at + 1], obj.text[at + 2], obj.text[at + 3]])
         };
         assert_eq!(word(20), 0, "the name word still leads, 0 for a meta that names no type");
+        assert_eq!(word(28 + crate::resolver::TYPE_KIND_OFFSET), 8, "the reflected box uses Int32 storage");
         let header = obj
             .relocations
             .iter()
@@ -11818,6 +11940,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: false,
             full_name: None,
         };
@@ -12500,7 +12624,7 @@ mod tests {
         };
         let obj = lamella_elf::read_object(
             &lower_object(&[main, big, leaf(42)], &["main", "big", "answer"], &[])
-                .expect("a relaxing module lowers (no longer rejected)"),
+                .expect("a module whose branches need relaxing lowers"),
         )
         .unwrap();
         let answer = obj.symbols.iter().find(|s| s.name == "answer").unwrap();

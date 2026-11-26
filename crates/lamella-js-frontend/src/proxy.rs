@@ -77,11 +77,15 @@ fn call_trap(
     }
 }
 
-/// A property key as the value a trap is handed: a String stays a String, a Symbol stays a Symbol.
-fn key_value(key: &PropertyKey) -> JsValue {
+/// A property key as the value a trap is handed: a String stays a String, a Symbol stays a Symbol,
+/// since a property key is one or the other (ECMA-262 17th ed, 6.1.7), and the trap is handed the
+/// key itself, as `get`'s is (10.5.8 step 7). A key's text becomes a value as
+/// [`Interpreter::key_text_value`] makes one, so a heap that cannot give it is the program's
+/// `RangeError`, as [`Interpreter::set_heap_probe`] says, before the trap is called.
+fn key_value(interpreter: &mut Interpreter, key: &PropertyKey) -> Result<JsValue, Completion> {
     match key {
-        PropertyKey::String(name) => JsValue::String(name.clone()),
-        PropertyKey::Symbol(symbol) => JsValue::Symbol(*symbol),
+        PropertyKey::String(name) => interpreter.key_text_value(name).map(JsValue::String),
+        PropertyKey::Symbol(symbol) => Ok(JsValue::Symbol(*symbol)),
     }
 }
 
@@ -202,8 +206,8 @@ pub(crate) fn own_property(
     let Some(trap) = trap(interpreter, handler, "getOwnPropertyDescriptor")? else {
         return interpreter.own_property(target, key);
     };
-    let reported =
-        call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), key_value(key)])?;
+    let name = key_value(interpreter, key)?;
+    let reported = call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), name])?;
     if !reported.is_object() && !matches!(reported, JsValue::Undefined) {
         return type_error(
             interpreter,
@@ -293,11 +297,12 @@ pub(crate) fn define_own_property(
         return crate::builtins::define_own_property(interpreter, target, key, descriptor);
     };
     let described = describe_raw_descriptor(interpreter, descriptor);
+    let name = key_value(interpreter, &key)?;
     let answer = call_trap(
         interpreter,
         &trap,
         handler,
-        vec![JsValue::Object(target), key_value(&key), JsValue::Object(described)],
+        vec![JsValue::Object(target), name, JsValue::Object(described)],
     )?;
     if !crate::abstract_ops::to_boolean(&answer) {
         return Ok(Some("the proxy's `defineProperty` trap refused".into()));
@@ -359,8 +364,8 @@ pub(crate) fn has_property(
     let Some(trap) = trap(interpreter, handler, "has")? else {
         return interpreter.has_property(target, key);
     };
-    let answer =
-        call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), key_value(key)])?;
+    let name = key_value(interpreter, key)?;
+    let answer = call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), name])?;
     let reported = crate::abstract_ops::to_boolean(&answer);
     if !reported {
         if let Some(existing) = interpreter.own_property(target, key)? {
@@ -399,11 +404,15 @@ pub(crate) fn get(
     let Some(trap) = trap else {
         return interpreter.get_property_with_receiver(target, key, receiver);
     };
+    let name = match key_value(interpreter, key) {
+        Ok(name) => name,
+        Err(abrupt) => return abrupt,
+    };
     let answer = match call_trap(
         interpreter,
         &trap,
         handler,
-        vec![JsValue::Object(target), key_value(key), receiver],
+        vec![JsValue::Object(target), name, receiver],
     ) {
         Ok(answer) => answer,
         Err(abrupt) => return abrupt,
@@ -460,11 +469,12 @@ pub(crate) fn set(
     let Some(trap) = trap(interpreter, handler, "set")? else {
         return interpreter.ordinary_set(target, key, value, receiver);
     };
+    let name = key_value(interpreter, &key)?;
     let answer = call_trap(
         interpreter,
         &trap,
         handler,
-        vec![JsValue::Object(target), key_value(&key), value.clone(), receiver],
+        vec![JsValue::Object(target), name, value.clone(), receiver],
     )?;
     if !crate::abstract_ops::to_boolean(&answer) {
         return Ok(Some("the proxy's `set` trap refused"));
@@ -503,8 +513,8 @@ pub(crate) fn delete(
     let Some(trap) = trap(interpreter, handler, "deleteProperty")? else {
         return interpreter.delete_own_property(target, key);
     };
-    let answer =
-        call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), key_value(key)])?;
+    let name = key_value(interpreter, key)?;
+    let answer = call_trap(interpreter, &trap, handler, vec![JsValue::Object(target), name])?;
     if !crate::abstract_ops::to_boolean(&answer) {
         return Ok(false);
     }
@@ -608,7 +618,7 @@ fn key_list(
     let mut keys = Vec::with_capacity(values.len());
     for value in values {
         match value {
-            JsValue::String(name) => keys.push(PropertyKey::String(name)),
+            JsValue::String(name) => keys.push(PropertyKey::String(name.into())),
             JsValue::Symbol(symbol) => keys.push(PropertyKey::Symbol(symbol)),
             _ => {
                 return type_error(
@@ -711,16 +721,8 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
         let object_prototype = interpreter.intrinsics.object_prototype;
         let result = interpreter.allocate(Object::new(Some(object_prototype)));
         let revoke = interpreter.new_proxy_revoker(proxy);
-        let _ = interpreter.create_data_property(
-            result,
-            PropertyKey::from_str("proxy"),
-            JsValue::Object(proxy),
-        );
-        let _ = interpreter.create_data_property(
-            result,
-            PropertyKey::from_str("revoke"),
-            JsValue::Object(revoke),
-        );
+        interpreter.set_record_field(result, PropertyKey::from_str("proxy"), JsValue::Object(proxy));
+        interpreter.set_record_field(result, PropertyKey::from_str("revoke"), JsValue::Object(revoke));
         Completion::Normal(JsValue::Object(result))
     });
 }

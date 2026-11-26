@@ -132,7 +132,7 @@ notes = "PRESENT ON THIS PART AND NOT ON THE BME680, whose memory map ends its h
 # them: this part puts it at 0x2C and 0x2D where the BME680 puts it at 0x2A and 0x2B.
 #
 # So a driver holding a BME688 while believing it holds a BME680 reads the gas result out of two
-# registers this datasheet does not describe, and the identity register told it nothing was wrong.
+# registers this datasheet does not describe, and the identity register tells it nothing is wrong.
 
 [registers.meas_status_0]
 reg = 0x1D

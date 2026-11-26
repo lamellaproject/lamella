@@ -221,13 +221,13 @@ impl Binder {
                 _ => None,
             })
             .filter(|(_, method)| {
-                is_applicable_at(&self.model, method, &[], &[], self.language_version)
+                is_applicable_at(self, method, &[], &[], self.language_version)
             })
             .collect();
         // Foreach ranks the whole member-lookup group. The most-derived applicable tier
         // reduction belongs to invocation expressions, not this pattern selection.
         let methods: Vec<_> = applicable.iter().map(|(_, method)| method).collect();
-        let chosen = best_candidate(&self.model, &methods, &[], &[], self.language_version)?;
+        let chosen = best_candidate(self, &methods, &[], &[], self.language_version)?;
         if chosen.is_static
             || chosen.accessibility != Accessibility::Public
             || chosen.return_type != TypeSymbol::Special(SpecialType::Boolean)

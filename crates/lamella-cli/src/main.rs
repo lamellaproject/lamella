@@ -20,7 +20,7 @@ mod packages;
 mod ports;
 mod program;
 mod project;
-mod python_on_device;
+mod bundle_on_device;
 // Test-only: the one place that says what a rendered message may and may not contain.
 #[cfg(test)]
 mod rendered;
@@ -185,28 +185,27 @@ mod tests {
     }
 
     /// **TWO STRINGS STATE `run`'s OPTIONS AND BOTH HAVE TO AGREE.** This file's `USAGE` is the
-    /// one-line summary and `program.rs`'s `RUN_USAGE` is the verb's own help; `--board` was
-    /// removed from the verb and only the second was updated, so the summary advertised a flag the
-    /// verb refuses. A reader meets the summary FIRST.
+    /// one-line summary and `program.rs`'s `RUN_USAGE` is the verb's own help, and a reader meets the
+    /// summary FIRST, so its `run` line is the help's synopsis, option for option.
     #[test]
     fn the_summary_and_the_verbs_own_help_agree_about_run() {
-        let summary = super::USAGE
-            .lines()
-            .find(|line| line.contains("lamella run <file>"))
-            .expect("the summary names `run`");
-        assert!(
-            !summary.contains("--board"),
-            "`run` has no --board; the summary must not offer one: {summary}"
+        let synopsis = |text: &'static str| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| line.starts_with("lamella run <file>"))
+                .expect("both name `run`")
+        };
+        assert_eq!(
+            synopsis(super::USAGE),
+            synopsis(crate::program::RUN_USAGE),
+            "the summary's `run` line and the verb's own synopsis differ"
         );
-        assert!(summary.contains("--device"), "and it keeps the one it has: {summary}");
     }
 
     /// **ONE VERB IS DISPATCHED AND DELIBERATELY NOT DOCUMENTED**, so the test above cannot simply
-    /// walk the dispatcher -- and its absence has to be asserted rather than left to the fact that
-    /// nobody added it. `board-module-run` is what `run --board` was: the program on this machine
-    /// against a board's generated `board` module, which is a fact table and not hardware. It is
-    /// internal, it announces its own deprecation when run, and a future editor tidying the usage
-    /// into agreement with the dispatcher would undo a decision rather than fix an oversight.
+    /// walk the dispatcher, and this one asserts the absence. `board-module-run` runs the program on
+    /// this machine against a board's generated `board` module, which is a fact table and not
+    /// hardware. It is internal and announces its own deprecation when run.
     #[test]
     fn the_internal_verb_stays_out_of_the_usage() {
         assert!(

@@ -69,7 +69,12 @@ pub fn to_number(value: &JsValue) -> Result<f64, NeedsObjectProtocol> {
 ///   wrong**, because the host function does the wrong thing by default.
 #[must_use]
 pub fn string_to_number(value: &JsString) -> f64 {
-    let text = value.to_lossy_string();
+    text_to_number(&value.to_lossy_string())
+}
+
+/// [`string_to_number`] of a string already rendered as text.
+#[must_use]
+pub(crate) fn text_to_number(text: &str) -> f64 {
     let trimmed = text.trim_matches(is_string_numeric_whitespace);
     if trimmed.is_empty() {
         return 0.0;

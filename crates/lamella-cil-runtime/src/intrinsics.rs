@@ -8146,10 +8146,10 @@ fn primitive_marshal_size(full_name: &str) -> i32 {
 /// `System.IntPtr.Size` / `System.UIntPtr.Size`: the byte width of a native pointer on the tier
 /// this interpreter is executing on.
 ///
-/// **It reads [`crate::native_pointer_size`], which is the point.** corlib used to answer a managed
-/// constant 8 while the loader measured a struct holding an `IntPtr` with a 4-byte pointer, so the
-/// two halves of one fact disagreed and a program striding an array by `IntPtr.Size` walked off by
-/// a factor of two -- silently, on the runtime's own heap.
+/// **It reads [`crate::native_pointer_size`], which is the point.** The loader measures a struct
+/// holding an `IntPtr` at that same width, so the two halves of one fact agree. A managed constant
+/// 8 answered here beside a 4-byte pointer would make a program striding an array by `IntPtr.Size`
+/// walk off by a factor of two -- silently, on the runtime's own heap.
 ///
 /// # Errors
 /// Never errors.

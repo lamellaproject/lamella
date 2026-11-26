@@ -25,8 +25,8 @@
 //! other byte of the part the firmware does not occupy, so no capacity is declared away.
 //!
 //! The C# interpreter firmware stores its image here through the runner's flash seam, which
-//! [`Rp2350Flash::window`] and [`Rp2350Flash::erase_window_range`] answer for it, and the Python one
-//! its bundle, through those two and [`Rp2350Flash::program_window`].
+//! [`Rp2350Flash::window`] and [`Rp2350Flash::erase_window_range`] answer for it, and the Python and
+//! JavaScript ones their bundles, through those two and [`Rp2350Flash::program_window`].
 
 extern crate alloc;
 
@@ -261,7 +261,7 @@ impl Rp2350Flash {
     }
 }
 
-#[cfg(feature = "python-serve")]
+#[cfg(any(feature = "python-serve", feature = "ecmascript-serve"))]
 impl Rp2350Flash {
     /// Programs `bytes` at `offset` in the deploy window, where the window reads erased, and answers
     /// whether it then reads them back.

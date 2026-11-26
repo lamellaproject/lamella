@@ -59,7 +59,7 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
         }
         let prototype = interpreter.intrinsics.object_prototype;
         let root = interpreter.allocate(Object::new(Some(prototype)));
-        let _ = interpreter.create_data_property(root, PropertyKey::from_str(""), value);
+        interpreter.set_record_field(root, PropertyKey::from_str(""), value);
         match internalize(interpreter, root, &PropertyKey::from_str(""), &reviver) {
             Ok(value) => Completion::Normal(value),
             Err(abrupt) => abrupt,
@@ -104,7 +104,7 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
                         _ => item,
                     };
                     let key = match &item {
-                        JsValue::String(text) => Some(PropertyKey::String(text.clone())),
+                        JsValue::String(text) => Some(PropertyKey::String(text.clone().into())),
                         JsValue::Number(number) => {
                             Some(PropertyKey::from_str(&ops::number_to_string(*number)))
                         }
@@ -143,7 +143,7 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
         let mut state = Writer { gap, indent: JsString::new(), stack: Vec::new(), allow, transform };
         let prototype = interpreter.intrinsics.object_prototype;
         let holder = interpreter.allocate(Object::new(Some(prototype)));
-        let _ = interpreter.create_data_property(holder, PropertyKey::from_str(""), value);
+        interpreter.set_record_field(holder, PropertyKey::from_str(""), value);
         match state.property(interpreter, holder, &PropertyKey::from_str("")) {
             Ok(Some(text)) => Completion::Normal(JsValue::String(text)),
             Ok(None) => Completion::Normal(JsValue::Undefined),
@@ -268,7 +268,7 @@ impl Reader<'_> {
                 return Err(String::from("expected `:` after a JSON property name"));
             }
             let value = self.value(interpreter)?;
-            let _ = interpreter.create_data_property(id, PropertyKey::String(key), value);
+            interpreter.set_record_field(id, PropertyKey::String(key.into()), value);
             self.skip_whitespace();
             if self.eat(b',') {
                 continue;

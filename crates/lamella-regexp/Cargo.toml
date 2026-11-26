@@ -34,33 +34,21 @@ path = "src/lib.rs"
 # switched on here, anything wanting the bare matcher compiles that language's parser to get it --
 # 41 KB of source for a front end it will never call, on parts where the whole engine has to fit in
 # 256 KB. The grammars are what differ between languages; the matcher is what does not.
-#
-# THE PRICE IS THAT A SUITE BEHIND A FEATURE RUNS ZERO TESTS WHILE REPORTING GREEN, and this crate
-# has one: `tests/js_matching.rs` opens with `#![cfg(feature = "js")]`, so with the grammar off it
-# builds to an empty binary and prints a passing line. Measured on this manifest, both arms:
-#
-#     cargo test -p lamella-regexp     lib 15, js_matching  0  -- 23 tests absent, and it says `ok`
-#     cargo test --workspace           lib 19, js_matching 19  -- all 38 run
-#
-# So `-p` on its own covers the substrate and NOT the grammar, and the shortfall is invisible in its
-# own output. What covers both is the workspace build: the engine consuming this crate names `js`,
-# and cargo resolves one feature set across the packages it builds together. Four of the lib tests
-# are inside the grammar module, which is why that count moves as well as the integration suite's.
-#
-# So the rule for a second grammar is the same: add the feature, and add a consumer that selects it
-# in a build somebody runs. A grammar nothing selects is a grammar nobody compiles.
 default = []
 
 # The ECMA-262 pattern grammar and its flag set.
 js = []
 
-# THE ONE DEPENDENCY, AND IT BUYS A NARROWER REFUSAL RATHER THAN A FEATURE.
+# THE ONE DEPENDENCY: THE `Cased` PROPERTY AND THE SIMPLE CASE FOLD.
 #
-# A case-insensitive pattern used to refuse the moment a literal reached beyond ASCII. That refusal
-# is right in KIND -- substituting a near-enough fold is a silent wrong answer -- and it was far
-# wider than the gap it protects, because **the overwhelming majority of non-ASCII code points have
-# no case at all**, so `i` is a no-op for them and the pattern is matchable exactly as written.
-# Deciding that needs one predicate: the `Cased` derived property.
+# In code-point mode a cased literal is matched case-insensitively through Unicode's simple case
+# folding, from this dependency. Outside it, the narrower refusal below is what it buys.
+#
+# A refusal of every case-insensitive pattern whose literal reaches beyond ASCII is right in KIND --
+# substituting a near-enough fold is a silent wrong answer -- and far wider than the gap it
+# protects, because **the overwhelming majority of non-ASCII code points have no case at all**, so
+# `i` is a no-op for them and the pattern is matchable exactly as written. Deciding that needs one
+# predicate: the `Cased` derived property.
 #
 # That property has ONE shared home and this crate does not keep a private copy. Two copies of a
 # Unicode dataset are a divergent configuration of one dataset, and the answer to "is this code

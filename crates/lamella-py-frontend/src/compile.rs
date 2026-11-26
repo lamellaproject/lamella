@@ -409,15 +409,15 @@ pub fn resolve_relative_imports(
 
 /// The recursive half of [`resolve_relative_imports`], over ONE body.
 ///
-/// EXHAUSTIVE ON PURPOSE, with no `_` arm. This pass walked `module.body` alone, so a relative
-/// import anywhere else -- inside a `def`, an `if`, a `try`, a class body -- kept its dots and
-/// reached [`check_import_resolved`], which reports an INTERNAL error about a caller that in fact
+/// EXHAUSTIVE ON PURPOSE, with no `_` arm. A pass that walks `module.body` alone leaves a relative
+/// import anywhere else -- inside a `def`, an `if`, a `try`, a class body -- with its dots, to
+/// reach [`check_import_resolved`], which reports an INTERNAL error about a caller that in fact
 /// called the pass correctly. `from .x import y` inside a `try` is ordinary Python and is how a
-/// package writes an optional import, so this was not an exotic position.
+/// package writes an optional import, so this is not an exotic position.
 ///
 /// A statement kind added later that carries a body will not compile until this match is told what
-/// to do with it. That is the only thing that keeps a walk like this complete: the previous version
-/// could not have failed to compile, because it never claimed to visit anything.
+/// to do with it. That is the only thing that keeps a walk like this complete: a walk with a `_`
+/// arm or an `if let` compiles whatever kinds are added, because it never claims to visit them all.
 fn resolve_relative_imports_in(body: &mut [Stmt], module_name: &str) -> Result<(), CompileError> {
     for stmt in body {
         match &mut stmt.kind {
@@ -5689,7 +5689,7 @@ struct Assembler {
     /// One line per emitted op, parallel to `emits`. Collapsed into the run-length table by
     /// `finish`; kept flat here because the runs are only visible once the whole body is emitted.
     lines: Vec<u32>,
-    /// The two-word operands of the ops that no longer carry them inline, in ascending static
+    /// The two-word operands of the ops that do not carry them inline, in ascending static
     /// order -- the order `CodeObject::wide_operands` is indexed by and the decoder rebuilds.
     wide_operands: Vec<[u32; 2]>,
     /// Exception-table entries as `(body-start, body-end, handler, depth)` labels,

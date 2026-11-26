@@ -10,6 +10,7 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
+lamella-alloc = { path = "../../../crates/lamella-alloc", features = ["aot-local-memory"] }
 # The 96-bit System.Decimal kernel, the SAME crate the interpreter calls. A path dependency rather
 # than a copy: an image whose decimal arithmetic differed from the interpreter's would disagree
 # with the tier it was previewed on, one rounding decision at a time.

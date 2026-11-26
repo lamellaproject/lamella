@@ -1,5 +1,6 @@
 //! Implicit conversions (ECMA-334 1st ed, 13.1).
 
+use crate::bound::Binder;
 use crate::special::SpecialType;
 use crate::symbols::{Model, TypeKind, Variance};
 use crate::types::TypeSymbol;
@@ -88,7 +89,7 @@ pub(crate) fn converts_at_version(
         return from == to_underlying || has_implicit_conversion(from, to_underlying);
     }
     has_implicit_conversion(from, to)
-        || reference_conversion(model, from, to, version, &mut Vec::new())
+        || reference_conversion(ReferenceConversions::new(model, version), from, to, &mut Vec::new())
 }
 
 /// The UNDERLYING type of `T?`, or `None` when `ty` is not a nullable value type.
@@ -129,25 +130,162 @@ fn is_system_type(ty: &TypeSymbol, name: &str) -> bool {
         if parts.len() == 2 && &*parts[0] == "System" && &*parts[1] == name)
 }
 
-/// Whether an explicit conversion (a cast) exists from `from` to `to` (13.2): any
-/// implicit conversion, the reverse of one (numeric narrowing, a reference
-/// downcast), any numeric-to-numeric conversion, or a cast to/from `object`
-/// (boxing/unboxing and reference downcast). User-defined and enum casts follow.
+/// Tests the binder's predefined cast relation. In C# 1-7.3, explicit conversions include
+/// implicit conversions (ECMA-334 2nd ed 13.2; 4th ed 13.2; C# 3.0 spec, 6.2;
+/// C# 4.0 spec, 6.2; ECMA-334 5th ed 11.3; 6th ed 10.3; 7th ed 10.3). In addition
+/// to the implicit relation and its reverse, this checks numeric pairs, object
+/// endpoints, enums, interfaces, and arrays, subject to the language version's unboxing
+/// sources. Pointer conversions for those versions follow ECMA-334 2nd ed 25.4; 4th ed 27.4;
+/// C# 3.0 spec, 18.4; C# 4.0 spec, 18.4; ECMA-334 5th ed 23.5; 6th ed 22.5;
+/// 7th ed 23.5.
 #[must_use]
 pub fn can_cast(model: &Model, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+    can_cast_in(ReferenceConversions::new(model, model.language_version), from, to)
+}
+
+fn can_cast_in(scope: ReferenceConversions<'_>, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+    let model = scope.model;
     if (is_by_ref_like(model, from) && is_reference_target(model, to))
         || (is_by_ref_like(model, to) && is_reference_target(model, from))
     {
         return false;
     }
-    converts(model, from, to)
-        || converts(model, to, from)
+    // ECMA-334 2nd ed 13.2.4 lists object, System.ValueType, and implemented
+    // interfaces as unboxing sources, without System.Enum. ECMA-334 4th ed 13.2.4
+    // and 11.3.2 add System.Enum for enum types, as do C# 3.0 spec, 6.2.5;
+    // C# 4.0 spec, 6.2.5; ECMA-334 5th ed 11.3.6; 6th ed 10.3.6; 7th ed 10.3.7.
+    // These clauses cover C# 1-7.3. Apply the C# 1 gate before reversing implicit conversions.
+    if model.language_version < LanguageVersion::CSharp2
+        && is_system_type(from, "Enum")
+        && is_enum(model, to)
+    {
+        return false;
+    }
+    let implicit = |a: &TypeSymbol, b: &TypeSymbol| match scope.binder {
+        Some(_) => scope.implicit(a, b),
+        None => converts(model, a, b),
+    };
+    implicit(from, to)
+        || implicit(to, from)
         || (is_numeric_type(from) && is_numeric_type(to))
         || is_object(from)
         || is_object(to)
         || enum_cast(model, from, to)
         || interface_cast(model, from, to)
         || pointer_cast(from, to)
+        || match (from, to) {
+            // For C# 1-7.3, matching ranks and explicit reference element conversions are required
+            // by ECMA-334 2nd ed 13.2.3; 4th ed 13.2.3; C# 3.0 spec, 6.2.4;
+            // C# 4.0 spec, 6.2.4; ECMA-334 5th ed 11.3.5; 6th ed 10.3.5; 7th ed 10.3.5.
+            (
+                TypeSymbol::Array { element: from_element, rank: from_rank },
+                TypeSymbol::Array { element: to_element, rank: to_rank },
+            ) => from_rank == to_rank && scope.explicit(from_element, to_element),
+            (
+                TypeSymbol::Array { element, rank: 1 },
+                TypeSymbol::Instantiation { definition, arguments },
+            )
+            | (
+                TypeSymbol::Instantiation { definition, arguments },
+                TypeSymbol::Array { element, rank: 1 },
+            ) => {
+                // In C# 2-4, explicit conversions between a one-dimensional array and IList<T>
+                // or its base interfaces follow ECMA-334 4th ed 13.2.3;
+                // C# 3.0 spec, 6.2.4; C# 4.0 spec, 6.2.4. ECMA-334 5th ed 11.3.5;
+                // 6th ed 10.3.5; 7th ed 10.3.5 also include IReadOnlyList<T>
+                // and its base interfaces for C# 5-7.3. array_interface admits them from C# 5.
+                array_interface(model, definition, model.language_version)
+                    && matches!(&arguments[..], [argument]
+                        if scope.explicit(element, argument))
+            }
+            _ => false,
+        }
+}
+
+/// The reference-type part of `can_cast`, used for predefined reference equality.
+/// Both endpoints must be reference types, excluding boxing and unboxing from this relation
+/// (ECMA-334 2nd ed 14.9.6; 4th ed 14.9.6; C# 3.0 spec, 7.9.6; C# 4.0 spec, 7.10.6;
+/// ECMA-334 5th ed 12.11.7; 6th ed 11.11.7; 7th ed 12.12.7, covering C# 1-7.3).
+pub(crate) fn reference_equality_conversion(
+    model: &Model,
+    from: &TypeSymbol,
+    to: &TypeSymbol,
+) -> bool {
+    ReferenceConversions::new(model, model.language_version).explicit(from, to)
+}
+
+/// Reference conversions carry the same type parameter scope through nested type arguments.
+#[derive(Clone, Copy)]
+pub(crate) struct ReferenceConversions<'a> {
+    model: &'a Model,
+    version: LanguageVersion,
+    binder: Option<&'a Binder>,
+}
+
+impl<'a> ReferenceConversions<'a> {
+    fn new(model: &'a Model, version: LanguageVersion) -> Self {
+        Self { model, version, binder: None }
+    }
+
+    pub(crate) fn in_scope(binder: &'a Binder) -> Self {
+        Self { model: binder.model(), version: binder.language_version(), binder: Some(binder) }
+    }
+
+    fn is_reference(self, ty: &TypeSymbol) -> bool {
+        match self.binder {
+            Some(binder) => binder.satisfies_reference_type_constraint(ty),
+            None => is_reference_type(self.model, ty),
+        }
+    }
+
+    pub(crate) fn implicit(self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+        identity_or_reference_conversion(self, from, to, &mut Vec::new())
+    }
+
+    pub(crate) fn explicit(self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+        if !self.is_reference(from) || !self.is_reference(to) {
+            return from != to && (self.implicit(from, to) || self.implicit(to, from));
+        }
+        if let Some(binder) = self.binder {
+            let from_parameter = binder.constraints_of_type_parameter(from).is_some();
+            let to_parameter = binder.constraints_of_type_parameter(to).is_some();
+            if from_parameter || to_parameter {
+                return self.implicit(from, to)
+                    || self.implicit(to, from)
+                    || (!from_parameter && is_interface(self.model, from))
+                    || (!to_parameter && is_interface(self.model, to));
+            }
+        }
+        can_cast_in(self, from, to)
+            || (self.version >= LanguageVersion::CSharp8 && explicit_delegate_variance(self, from, to))
+    }
+}
+
+/// Two constructions of one delegate type can share a reference even when neither
+/// converts implicitly to the other. An invariant argument must match exactly.
+fn explicit_delegate_variance(
+    scope: ReferenceConversions<'_>,
+    from: &TypeSymbol,
+    to: &TypeSymbol,
+) -> bool {
+    let (
+        TypeSymbol::Instantiation { definition: source, arguments: from_args },
+        TypeSymbol::Instantiation { definition: target, arguments: to_args },
+    ) = (from, to) else {
+        return false;
+    };
+    if source != target || from_args.len() != to_args.len() {
+        return false;
+    }
+    let definition = crate::symbols::definition_symbol(source, from_args.len());
+    let Some(info) = scope.model.get_by_symbol(&definition) else { return false };
+    info.kind == TypeKind::Delegate && from_args.iter().zip(to_args).enumerate().all(|(i, (a, b))| {
+        a == b || match info.type_parameter_variance.get(i) {
+            Some(Variance::Covariant) => scope.explicit(a, b),
+            Some(Variance::Contravariant) => scope.is_reference(a) && scope.is_reference(b),
+            _ => false,
+        }
+    })
 }
 
 /// Explicit conversions involving pointers (unsafe, 18.4): any pointer to/from any other pointer,
@@ -238,17 +376,15 @@ fn is_numeric_type(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Special(special) if special.is_numeric())
 }
 
-/// The named types an array implicitly converts to (13.1.4): System.Array, ICloneable, and
-/// the non-generic IList / ICollection / IEnumerable.
-fn is_array_base_type(to: &TypeSymbol) -> bool {
+/// Named interface targets used by the C# 1 array conversion.
+fn csharp1_array_interface(to: &TypeSymbol) -> bool {
     let TypeSymbol::Named(parts) = to else {
         return false;
     };
     let joined: Vec<&str> = parts.iter().map(|part| &**part).collect();
     matches!(
         joined.as_slice(),
-        ["System", "Array"]
-            | ["System", "ICloneable"]
+        ["System", "ICloneable"]
             | ["System", "Collections", "IList" | "ICollection" | "IEnumerable"]
     )
 }
@@ -262,6 +398,7 @@ fn is_object(ty: &TypeSymbol) -> bool {
 /// value type (numeric/bool/char/struct/enum) or pointer.
 pub(crate) fn is_reference_type(model: &Model, ty: &TypeSymbol) -> bool {
     match ty {
+        TypeSymbol::Parameter(_) => false,
         TypeSymbol::Special(special) => {
             matches!(special, SpecialType::Object | SpecialType::String)
         }
@@ -281,47 +418,60 @@ pub(crate) fn is_reference_type(model: &Model, ty: &TypeSymbol) -> bool {
 /// Identity or an implicit reference conversion, excluding boxing, numeric and
 /// user-defined conversions even when this is an element of a larger conversion.
 fn identity_or_reference_conversion(
-    model: &Model,
+    scope: ReferenceConversions<'_>,
     from: &TypeSymbol,
     to: &TypeSymbol,
-    version: LanguageVersion,
     path: &mut Vec<(TypeSymbol, TypeSymbol)>,
 ) -> bool {
+    // A reference-constrained parameter converts to a parameter it depends on,
+    // even if the latter has no reference-type constraint (ECMA-334 7th ed 10.2.12).
     from == to
-        || (is_reference_type(model, from)
-            && is_reference_type(model, to)
-            && reference_conversion(model, from, to, version, path))
+        || (scope.is_reference(from)
+            && (scope.is_reference(to)
+                || scope.binder.is_some_and(|b| b.constraints_of_type_parameter(to).is_some()))
+            && reference_conversion(scope, from, to, path))
 }
 
 /// Reference conversions, and boxing through an implemented interface. Only the
 /// outer conversion may box: array elements and variant arguments recurse through
 /// identity or reference conversions.
 fn reference_conversion(
-    model: &Model,
+    scope: ReferenceConversions<'_>,
     from: &TypeSymbol,
     to: &TypeSymbol,
-    version: LanguageVersion,
     path: &mut Vec<(TypeSymbol, TypeSymbol)>,
 ) -> bool {
-    if is_object(to) || delegate_to_base(model, from, to) {
+    if is_object(to) {
         return true;
     }
     if path.iter().any(|(source, target)| source == from && target == to) {
         return false;
     }
     path.push((from.clone(), to.clone()));
-    let answer = reference_conversion_inner(model, from, to, version, path);
+    let answer = reference_conversion_inner(scope, from, to, path);
     path.pop();
     answer
 }
 
 fn reference_conversion_inner(
-    model: &Model,
+    scope: ReferenceConversions<'_>,
     from: &TypeSymbol,
     to: &TypeSymbol,
-    version: LanguageVersion,
     path: &mut Vec<(TypeSymbol, TypeSymbol)>,
 ) -> bool {
+    if let Some(binder) = scope.binder {
+        if let Some(constraints) = binder.constraints_of_type_parameter(from) {
+            return constraints.types.iter().any(|bound| {
+                bound == to || reference_conversion(scope, bound, to, path)
+            });
+        }
+        if binder.constraints_of_type_parameter(to).is_some() {
+            return false;
+        }
+    }
+    if delegate_to_base(scope.model, from, to) {
+        return true;
+    }
     if let TypeSymbol::Array {
         element: from_element,
         rank: from_rank,
@@ -333,27 +483,51 @@ fn reference_conversion_inner(
         } = to
         {
             return from_rank == to_rank
-                && identity_or_reference_conversion(model, from_element, to_element, version, path);
+                && identity_or_reference_conversion(scope, from_element, to_element, path);
+        }
+        let named_array = is_system_type(to, "Array");
+        if scope.version == LanguageVersion::CSharp1 && !named_array {
+            return csharp1_array_interface(to);
+        }
+        // Arrays inherit the interfaces of System.Array (ECMA-334 4th ed 13.1.4,
+        // C# 3.0 spec, 12.1.1 and 8.8.4, C# 4.0 spec, 6.1.6, ECMA-334 5th ed 11.2.7,
+        // 6th ed 10.2.8, 7th ed 10.2.8).
+        if let Some(target) = scope.model.get_by_symbol(to) {
+            if (named_array || target.kind == TypeKind::Interface)
+                && scope.model.array_base_types.iter().any(|(base, owner)| {
+                    owner.is_some() && target.assembly == *owner
+                        && (base == to || variant_conversion(scope, base, to, path))
+                })
+            {
+                return true;
+            }
+            if named_array && scope.model.array_base_types.is_empty() {
+                // A compilation of the core library declares both Object and Array.
+                return !target.is_external
+                    && scope.model.get("System", "Object").is_some_and(|object| !object.is_external);
+            }
+        } else if named_array {
+            return true;
         }
         if let TypeSymbol::Instantiation { definition, arguments } = to {
             return *from_rank == 1
-                && array_interface(model, definition, version)
+                && array_interface(scope.model, definition, scope.version)
                 && matches!(&arguments[..], [target]
-                    if identity_or_reference_conversion(model, from_element, target, version, path));
+                    if identity_or_reference_conversion(scope, from_element, target, path));
         }
-        return is_array_base_type(to);
+        return false;
     }
 
     let mut stack = alloc::vec![from.clone()];
     let mut seen = Vec::new();
     while let Some(ty) = stack.pop() {
-        if &ty == to || variant_conversion(model, &ty, to, version, path) {
+        if &ty == to || variant_conversion(scope, &ty, to, path) {
             return true;
         }
         if seen.contains(&ty) {
             continue;
         }
-        if let Some(info) = model.get_by_symbol(&ty) {
+        if let Some(info) = scope.model.get_by_symbol(&ty) {
             stack.extend(info.bases.iter().cloned());
         }
         seen.push(ty);
@@ -382,13 +556,12 @@ fn array_interface(model: &Model, definition: &[Box<str>], version: LanguageVers
 }
 
 fn variant_conversion(
-    model: &Model,
+    scope: ReferenceConversions<'_>,
     from: &TypeSymbol,
     to: &TypeSymbol,
-    version: LanguageVersion,
     path: &mut Vec<(TypeSymbol, TypeSymbol)>,
 ) -> bool {
-    if version < LanguageVersion::CSharp4 {
+    if scope.version < LanguageVersion::CSharp4 {
         return false;
     }
     let (
@@ -401,7 +574,7 @@ fn variant_conversion(
         return false;
     }
     let definition = crate::symbols::definition_symbol(source, from_args.len());
-    let Some(info) = model.get_by_symbol(&definition) else {
+    let Some(info) = scope.model.get_by_symbol(&definition) else {
         return false;
     };
     if !matches!(info.kind, TypeKind::Interface | TypeKind::Delegate)
@@ -412,8 +585,8 @@ fn variant_conversion(
     from_args.iter().zip(to_args).enumerate().all(|(index, (source, target))| {
         match info.type_parameter_variance.get(index).copied().unwrap_or(Variance::Invariant) {
             Variance::Invariant => source == target,
-            Variance::Covariant => identity_or_reference_conversion(model, source, target, version, path),
-            Variance::Contravariant => identity_or_reference_conversion(model, target, source, version, path),
+            Variance::Covariant => identity_or_reference_conversion(scope, source, target, path),
+            Variance::Contravariant => identity_or_reference_conversion(scope, target, source, path),
         }
     })
 }
@@ -529,6 +702,33 @@ mod tests {
 
     fn t(special: SpecialType) -> TypeSymbol {
         TypeSymbol::Special(special)
+    }
+
+    #[test]
+    fn arrays_convert_to_interfaces_inherited_from_system_array() {
+        use crate::symbols::TypeInfo;
+
+        let mut model = Model::new();
+        let interface = TypeSymbol::Named(["IArrayBase".into()].into());
+        let mut array = TypeInfo::new("System", "Array", TypeKind::Class);
+        array.assembly = Some("Core".into());
+        array.is_external = true;
+        array.bases.push(interface.clone());
+        model.insert(array);
+        model.record_array_bases(Some("Core"));
+        let mut base = TypeInfo::new("", "IArrayBase", TypeKind::Interface);
+        base.assembly = Some("Interfaces".into());
+        base.is_external = true;
+        model.insert(base);
+        model.record_array_bases(None);
+        for rank in [1, 2] {
+            let source = t(SpecialType::Int32).into_array(rank);
+            for version in [LanguageVersion::CSharp2, LanguageVersion::CSharp7_3, LanguageVersion::CSharp11] {
+                assert!(ReferenceConversions::new(&model, version).implicit(&source, &interface));
+            }
+            assert!(!ReferenceConversions::new(&model, LanguageVersion::CSharp1)
+                .implicit(&source, &interface));
+        }
     }
 
     #[test]
@@ -682,10 +882,10 @@ mod tests {
 
         let mut model = Model::new();
         let mut boxed = TypeInfo::new("", "Box`1", TypeKind::Class);
-        boxed.type_parameters = alloc::vec!["T".into()];
+        boxed.type_parameters = crate::TypeParameterOwner::SourceType(boxed.name.clone()).parameters(0, ["T"].into_iter());
         model.insert(boxed);
         let mut val = TypeInfo::new("", "Val`1", TypeKind::Struct);
-        val.type_parameters = alloc::vec!["T".into()];
+        val.type_parameters = crate::TypeParameterOwner::SourceType(val.name.clone()).parameters(0, ["T"].into_iter());
         model.insert(val);
 
         let null = t(SpecialType::Null);

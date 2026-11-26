@@ -7,7 +7,7 @@ use crate::interpreter::{
     ok_or_abrupt, Completion, Interpreter, ERROR_KINDS, STANDARD_ERROR_KINDS, WELL_KNOWN_SYMBOLS,
 };
 use crate::object::{Object, Property, PropertyKey, PropertyKind};
-use crate::string_value::JsString;
+use crate::string_value::{JsString, JsStringBuilder};
 use crate::value::{JsValue, ObjectId};
 
 /// The argument at a position, which is `undefined` when it was not passed.
@@ -40,7 +40,7 @@ pub(crate) fn to_integer(number: f64) -> f64 {
 }
 
 /// `ToLength`: an index count, clamped to the range an array length may take.
-fn to_length(number: f64) -> f64 {
+pub(crate) fn to_length(number: f64) -> f64 {
     let number = to_integer(number);
     number.clamp(0.0, 9_007_199_254_740_991.0)
 }
@@ -957,7 +957,11 @@ fn install_object(interpreter: &mut Interpreter) {
                     Err(abrupt) => return abrupt,
                 };
                 let descriptor = describe_property(interpreter, &property);
-                let _ = interpreter.create_data_property(result, key, JsValue::Object(descriptor));
+                if let Err(abrupt) =
+                    interpreter.create_data_property(result, key, JsValue::Object(descriptor))
+                {
+                    return abrupt;
+                }
             }
             Completion::Normal(JsValue::Object(result))
         },
@@ -1371,11 +1375,13 @@ fn install_array(interpreter: &mut Interpreter) {
                 Err(abrupt) => return abrupt,
             },
         };
-        let mut out = JsString::new();
+        let mut out = JsStringBuilder::new();
         let mut index = 0.0f64;
         while index < length {
             if index > 0.0 {
-                out.extend_from(&separator);
+                if let Err(abrupt) = interpreter.append_units(&mut out, separator.units()) {
+                    return abrupt;
+                }
             }
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let element = match interpreter.get_member(&this, &key) {
@@ -1383,14 +1389,17 @@ fn install_array(interpreter: &mut Interpreter) {
                 abrupt => return abrupt,
             };
             if !matches!(element, JsValue::Undefined | JsValue::Null) {
-                match interpreter.to_string_value(&element) {
-                    Ok(text) => out.extend_from(&text),
+                let text = match interpreter.to_string_value(&element) {
+                    Ok(text) => text,
                     Err(abrupt) => return abrupt,
+                };
+                if let Err(abrupt) = interpreter.append_units(&mut out, text.units()) {
+                    return abrupt;
                 }
             }
             index += 1.0;
         }
-        Completion::Normal(JsValue::String(out))
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "toString", 0, |interpreter, this, _| {
@@ -2050,9 +2059,9 @@ fn install_array(interpreter: &mut Interpreter) {
                 }
                 None => {
                     if let JsValue::Object(id) = &this {
-                        if !interpreter.object_mut(*id).delete_own(&key) {
-                            return interpreter
-                                .type_error("cannot delete a non-configurable element");
+                        let deleted = interpreter.delete_property_or_throw(*id, &key);
+                        if deleted.is_abrupt() {
+                            return deleted;
                         }
                     }
                 }
@@ -3419,17 +3428,36 @@ fn install_string(interpreter: &mut Interpreter) {
     });
 
     interpreter.define_method(prototype, "concat", 1, |interpreter, this, arguments| {
-        let mut text = match coerce_to_string(interpreter, &this) {
+        let text = match coerce_to_string(interpreter, &this) {
             Ok(text) => text,
             Err(abrupt) => return abrupt,
         };
-        for argument in arguments {
-            match interpreter.to_string_value(argument) {
-                Ok(other) => text.extend_from(&other),
-                Err(abrupt) => return abrupt,
-            }
+        if arguments.is_empty() {
+            return Completion::Normal(JsValue::String(text));
         }
-        Completion::Normal(JsValue::String(text))
+        let mut parts: Vec<JsString> = Vec::new();
+        let mut length = text.len();
+        for argument in arguments {
+            let other = match interpreter.to_string_value(argument) {
+                Ok(other) => other,
+                Err(abrupt) => return abrupt,
+            };
+            length = length.saturating_add(other.len());
+            if let Err(abrupt) = interpreter.grow(&mut parts, 1) {
+                return abrupt;
+            }
+            parts.push(other);
+        }
+        let mut out = match interpreter.units_with_room(length) {
+            Ok(out) => out,
+            Err(abrupt) => return abrupt,
+        };
+        out.extend_from_slice(text.units());
+        drop(text);
+        for part in &parts {
+            out.extend_from_slice(part.units());
+        }
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "trim", 0, |interpreter, this, _| {
@@ -3468,14 +3496,20 @@ fn install_string(interpreter: &mut Interpreter) {
         if count < 0.0 || count.is_infinite() {
             return interpreter.throw("RangeError", "the repeat count must be finite and positive");
         }
+        if count == 0.0 || text.is_empty() {
+            return Completion::Normal(JsValue::String(JsString::new()));
+        }
         if count * text.len() as f64 > 4_294_967_295.0 {
             return interpreter.throw("RangeError", "the repeated string is too long");
         }
-        let mut out = JsString::new();
+        let mut out = match interpreter.units_with_room(count as usize * text.len()) {
+            Ok(out) => out,
+            Err(abrupt) => return abrupt,
+        };
         for _ in 0..count as u64 {
-            out.extend_from(&text);
+            out.extend_from_slice(text.units());
         }
-        Completion::Normal(JsValue::String(out))
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "replace", 2, |interpreter, this, arguments| {
@@ -3494,7 +3528,6 @@ fn install_string(interpreter: &mut Interpreter) {
             Ok(pattern) => pattern,
             Err(abrupt) => return abrupt,
         };
-        let units = text.units().to_vec();
         let replacement = arg(arguments, 1);
         let functional = interpreter.is_callable(&replacement);
         let literal = if functional {
@@ -3505,7 +3538,7 @@ fn install_string(interpreter: &mut Interpreter) {
                 Err(abrupt) => return abrupt,
             }
         };
-        let Some(at) = find_units(&units, pattern.units(), 0) else {
+        let Some(at) = find_units(text.units(), pattern.units(), 0) else {
             return Completion::Normal(JsValue::String(text));
         };
         let replacement = match literal {
@@ -3522,7 +3555,7 @@ fn install_string(interpreter: &mut Interpreter) {
                 Err(abrupt) => return abrupt,
             },
             None => {
-                let matched = JsValue::String(JsString::from_units(pattern.units()));
+                let matched = JsValue::String(pattern.clone());
                 let result = interpreter.call_value(
                     &replacement,
                     JsValue::Undefined,
@@ -3537,10 +3570,16 @@ fn install_string(interpreter: &mut Interpreter) {
                 }
             }
         };
-        let mut out = JsString::from_units(&units[..at]);
-        out.extend_from(&replacement);
-        out.extend_from(&JsString::from_units(&units[at + pattern.len()..]));
-        Completion::Normal(JsValue::String(out))
+        let units = text.units();
+        let rest = &units[at + pattern.len()..];
+        let mut out = match interpreter.units_with_room(at + replacement.len() + rest.len()) {
+            Ok(out) => out,
+            Err(abrupt) => return abrupt,
+        };
+        out.extend_from_slice(&units[..at]);
+        out.extend_from_slice(replacement.units());
+        out.extend_from_slice(rest);
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "replaceAll", 2, |interpreter, this, arguments| {
@@ -3578,7 +3617,6 @@ fn install_string(interpreter: &mut Interpreter) {
             Ok(pattern) => pattern,
             Err(abrupt) => return abrupt,
         };
-        let units = text.units().to_vec();
         let replacement = arg(arguments, 1);
         let functional = interpreter.is_callable(&replacement);
         let literal = if functional {
@@ -3589,11 +3627,14 @@ fn install_string(interpreter: &mut Interpreter) {
                 Err(abrupt) => return abrupt,
             }
         };
-        let mut out = JsString::new();
+        let units = text.units();
+        let mut out = JsStringBuilder::new();
         let mut at = 0usize;
         while at <= units.len() {
-            let Some(found) = find_units(&units, pattern.units(), at) else { break };
-            out.extend_from(&JsString::from_units(&units[at..found]));
+            let Some(found) = find_units(units, pattern.units(), at) else { break };
+            if let Err(abrupt) = interpreter.append_units(&mut out, &units[at..found]) {
+                return abrupt;
+            }
             let piece = match &literal {
                 Some(literal) => match crate::regexp::get_substitution(
                     interpreter,
@@ -3608,7 +3649,7 @@ fn install_string(interpreter: &mut Interpreter) {
                     Err(abrupt) => return abrupt,
                 },
                 None => {
-                    let matched = JsValue::String(JsString::from_units(pattern.units()));
+                    let matched = JsValue::String(pattern.clone());
                     let result = interpreter.call_value(
                         &replacement,
                         JsValue::Undefined,
@@ -3623,10 +3664,14 @@ fn install_string(interpreter: &mut Interpreter) {
                     }
                 }
             };
-            out.extend_from(&piece);
+            if let Err(abrupt) = interpreter.append_units(&mut out, piece.units()) {
+                return abrupt;
+            }
             if pattern.is_empty() {
                 if found < units.len() {
-                    out.push_code_unit(units[found]);
+                    if let Err(abrupt) = interpreter.append_units(&mut out, &units[found..=found]) {
+                        return abrupt;
+                    }
                 }
                 at = found + 1;
             } else {
@@ -3634,9 +3679,11 @@ fn install_string(interpreter: &mut Interpreter) {
             }
         }
         if at <= units.len() {
-            out.extend_from(&JsString::from_units(&units[at..]));
+            if let Err(abrupt) = interpreter.append_units(&mut out, &units[at..]) {
+                return abrupt;
+            }
         }
-        Completion::Normal(JsValue::String(out))
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "match", 1, |interpreter, this, arguments| {
@@ -3849,21 +3896,24 @@ fn pad(
         return interpreter.throw("RangeError", "the padded string is longer than any string may be");
     }
     let needed = target as usize - text.len();
-    let mut padding = Vec::with_capacity(needed);
-    while padding.len() < needed {
-        let take = needed - padding.len();
+    let mut out = match interpreter.units_with_room(target as usize) {
+        Ok(out) => out,
+        Err(abrupt) => return abrupt,
+    };
+    if !at_start {
+        out.extend_from_slice(text.units());
+    }
+    let mut padded = 0;
+    while padded < needed {
         let units = filler.units();
-        padding.extend_from_slice(&units[..take.min(units.len())]);
+        let take = (needed - padded).min(units.len());
+        out.extend_from_slice(&units[..take]);
+        padded += take;
     }
-    let mut out = JsString::new();
     if at_start {
-        out.extend_from(&JsString::from_units(&padding));
-        out.extend_from(&text);
-    } else {
-        out.extend_from(&text);
-        out.extend_from(&JsString::from_units(&padding));
+        out.extend_from_slice(text.units());
     }
-    Completion::Normal(JsValue::String(out))
+    Completion::Normal(JsValue::String(out.finish()))
 }
 
 /// `trimStart` and `trimEnd`, which trim the same character set `trim` does from one side.
@@ -3949,21 +3999,20 @@ fn is_trimmable(unit: u16) -> bool {
 
 /// `toUpperCase`/`toLowerCase`, over CODE POINTS and the full Unicode case mappings.
 ///
-/// # THIS WAS ASCII-ONLY, AND "PASSED THROUGH UNCHANGED" IS AN ANSWER RATHER THAN AN ABSENCE
+/// # "PASSED THROUGH UNCHANGED" IS AN ANSWER RATHER THAN AN ABSENCE
 ///
-/// `"Σ".toLowerCase()` was `"Σ"` and `"ß".toUpperCase()` was `"ß"` -- the input, returned as
-/// though it were the result. A program cannot tell that apart from a character that genuinely has
-/// no case, so the failure is invisible at the call site and shows up as a comparison that will
-/// not match. It was recorded as a published limit in a source comment, which is not the same as
-/// being on the published list.
+/// An ASCII-only mapping answers `"Σ".toLowerCase()` with `"Σ"` and `"ß".toUpperCase()` with `"ß"`
+/// -- the input, returned as though it were the result. A program cannot tell that apart from a
+/// character that genuinely has no case, so the failure is invisible at the call site and shows up
+/// as a comparison that will not match.
 ///
-/// # AND THE UNIT-BY-UNIT WALK WAS WRONG EVEN WHERE IT MAPPED SOMETHING
+/// # AND A UNIT-BY-UNIT WALK IS WRONG EVEN WHERE IT MAPS SOMETHING
 ///
 /// Case mapping is defined over CODE POINTS. A surrogate pair walked as two units is two
 /// unpaired surrogates, neither of which has a case, so every character outside the BMP -- Deseret,
-/// Warang Citi, Adlam -- was left alone whatever the tables said. And a mapping may CHANGE LENGTH:
-/// `ß` uppercases to two characters and `İ` lowercases to two, which a one-unit-in-one-unit-out
-/// loop cannot express at all.
+/// Warang Citi, Adlam -- would be left alone whatever the tables said. And a mapping may CHANGE
+/// LENGTH: `ß` uppercases to two characters and `İ` lowercases to two, which a
+/// one-unit-in-one-unit-out loop cannot express at all.
 ///
 /// **PUBLISHED DEVIATION, `final-sigma-is-unconditional`**: the one CONDITIONAL rule in
 /// `SpecialCasing.txt` is not applied, so a word-final `Σ` lowercases to `σ` where the standard
@@ -5113,22 +5162,22 @@ pub(crate) fn merge_descriptor(
 /// `ToPropertyDescriptor` (ECMA-262 17th ed, 6.2.6.5): reads a descriptor OBJECT into the fields it
 /// supplies.
 ///
-/// # THREE THINGS THIS FIXED, EACH INVISIBLE UNTIL A PROGRAM DEPENDED ON IT
+/// # THREE THINGS IT GETS RIGHT, EACH INVISIBLE UNTIL A PROGRAM DEPENDS ON IT
 ///
-/// **1. It reads with `HasProperty` and `Get`, not with `own`.** The previous version inspected the
-/// descriptor's OWN properties, so `Object.create(proto, {x: Object.create({value: 1})})` saw a
-/// descriptor with no fields and defined `undefined` -- **an inherited descriptor field is not an
-/// edge case, it is how `Object.create`'s own corpus tests are written.** It also means a descriptor
-/// field may be an ACCESSOR, and reading it RUNS CODE.
+/// **1. It reads with `HasProperty` and `Get`, not with `own`.** Reading the descriptor's OWN
+/// properties, `Object.create(proto, {x: Object.create({value: 1})})` would see a descriptor with no
+/// fields and define `undefined` -- **an inherited descriptor field is not an edge case, it is how
+/// `Object.create`'s own corpus tests are written.** It also means a descriptor field may be an
+/// ACCESSOR, and reading it RUNS CODE.
 ///
 /// **2. Because reading runs code, the ORDER IS OBSERVABLE, and the standard fixes it**:
 /// enumerable, configurable, value, writable, get, set. A counting getter is the only instrument
 /// that can see this, and the corpus has them.
 ///
-/// **3. The both-shapes check is LAST, after every field has been read.** The previous version
-/// rejected `{get: f, value: 1}` before reading anything; the standard reads all six fields --
-/// running any getters among them -- and only then throws. Same lesson as `map` and `slice`
-/// building their result before the walk: **a check moved earlier is a different program.**
+/// **3. The both-shapes check is LAST, after every field has been read.** Rejecting
+/// `{get: f, value: 1}` before reading anything is not what the standard does: it reads all six
+/// fields -- running any getters among them -- and only then throws. Same lesson as `map` and
+/// `slice` building their result before the walk: **a check moved earlier is a different program.**
 pub(crate) fn to_property_descriptor(
     interpreter: &mut Interpreter,
     descriptor: &JsValue,
@@ -5316,6 +5365,9 @@ pub(crate) fn define_own_property(
     }
     if existing.is_none() && !interpreter.object(id).extensible {
         return Ok(Some("cannot add a property to a non-extensible object".into()));
+    }
+    if existing.is_none() {
+        interpreter.make_room_for_property(id, &key)?;
     }
     if is_array_length {
         if let (true, Some(JsValue::Number(length))) = (present.value, proposed.data_value().cloned())

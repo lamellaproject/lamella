@@ -153,15 +153,13 @@ typed-references = []
 # variable arguments beyond the fixed params, recorded as the callee frame's variadic region), the
 # arglist opcode builds a RuntimeArgumentHandle (an array of TypedReferences into those arg slots),
 # and the System.ArgIterator BCL type walks it via the arg_iterator_* intrinsics -- a csc-compiled
-# __arglist/ArgIterator program runs end to end (proven by run-with-corlib --features varargs).
+# __arglist/ArgIterator program runs end to end.
 # Implies typed-references (an ArgIterator iterates the handle as TypedReferences). A capability
-# knob. (Note: lcsc does not yet PARSE __arglist -- that is a separate compiler csc-ism; the RUNTIME
-# executes it.)
+# knob.
 varargs = ["typed-references"]
 # The floating-point transcendentals (Math.Sqrt/Sin/Cos/Tan/Pow/Log/Log10/Exp), backed by the
 # `libm` crate. A floating-point knob: off => they bind nothing and libm is not compiled (the
-# rounding + arithmetic float ops stay). FUTURE (for discussion): a fast/approximate backend
-# (e.g. micromath) selectable against libm -- an accuracy-vs-size/speed knob.
+# rounding + arithmetic float ops stay).
 math-transcendental = ["NETMFv4_4", "float", "dep:libm"]
 # The Lamella.Net.WiFi class library's seam: the intrinsics a radio's joins, state and stored network
 # cross. Off by default, so a firmware with no radio carries none of their code; a build whose network

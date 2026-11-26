@@ -2,7 +2,7 @@
 //! request it answers, so the order of the controller's questions is part of what is tested.
 
 use super::*;
-use crate::controller::{Controller, CredentialSlot, RadioState};
+use crate::controller::{Controller, CredentialSlot, RadioState, LEAVE_BOUND_US};
 use crate::record::{RecordStore, PAGE, SLOTS};
 use lamella_net_core::wifi::{
     security, BootConnection, CredentialSource, JoinRequest, JoinStatus, Reconnection, RecordWrite,
@@ -107,9 +107,9 @@ fn flash_holding(at: usize, value: u8) -> Flash {
     flash
 }
 
-/// Stored settings holding the network `home-net` with boot byte 1, the retired "join before the
-/// program starts", its check made again so the slot verifies.
-fn flash_with_the_retired_boot_value() -> Flash {
+/// Stored settings holding the network `home-net` with boot byte 1, its check made again so the slot
+/// verifies.
+fn flash_with_boot_byte_one() -> Flash {
     flash_holding(173, 1)
 }
 
@@ -835,13 +835,13 @@ fn storing_a_network_again_keeps_its_boot_setting_and_a_clear_removes_it() {
     assert_eq!(c.record_set_boot(BootConnection::Background), RecordWrite::NoRecord);
 }
 
-/// A stored network whose boot byte is 1, the retired "join before the program starts": a program
-/// reads it as background, which is what the board does with it; the firmware still sees the value
-/// itself, to say so; and a network stored over it is stored as background.
+/// A stored network whose boot byte is 1: `stored_boot` returns the value as the record holds it,
+/// [`BootConnection::BeforeMain`], while a program reads it as background, which is what the board does
+/// with it; and a network stored over it is stored as background.
 #[test]
-fn a_record_holding_the_retired_boot_value_reads_as_background_and_is_stored_as_background() {
-    let mut c = controller_over(flash_with_the_retired_boot_value());
-    assert_eq!(c.stored_boot(), Some(BootConnection::BeforeMain), "the firmware sees the value, to say so");
+fn a_record_whose_boot_byte_is_one_reads_as_background_and_is_stored_as_background() {
+    let mut c = controller_over(flash_with_boot_byte_one());
+    assert_eq!(c.stored_boot(), Some(BootConnection::BeforeMain), "the record's own value");
     assert_eq!(c.record_read().unwrap().boot, BootConnection::Background, "a program reads what the board does");
     assert_eq!(c.record_write(request(b"new-net", b"other-pass", security::WPA2)), RecordWrite::Written);
     assert_eq!(c.stored_boot(), Some(BootConnection::Background), "a network stored over it is stored as background");
@@ -970,4 +970,265 @@ fn a_store_that_cannot_write_reads_the_newer_of_two_copies_and_joins_it() {
     assert_eq!(joins.len(), 1, "one join");
     assert_eq!((joins[0].0.as_slice(), joins[0].2.as_slice()), (&b"newer-net"[..], &b"newer-pass"[..]));
     assert_eq!((c.state().link, c.state().join_outcome), (WifiLink::Connected, Some(JoinStatus::Success)));
+}
+
+// ---- the radio at a program's start and end ----------------------------------------------------------
+
+/// The driver's answer to a disconnect: the disassociation has gone out.
+fn disconnected() -> Step {
+    step(Wake::Done(Outcome::Disconnected))
+}
+
+/// A controller over a radio that was off, brought up by a program's join of `lab-net` and joined.
+fn joined_program() -> Under {
+    let mut c = off_controller(empty_flash());
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    feed(&mut c, bring_up_steps());
+    feed(&mut c, vec![joined()]);
+    assert_eq!(c.state().link, WifiLink::Connected);
+    c
+}
+
+/// **A POWER-OFF LEAVES THE NETWORK, THEN TAKES THE POWER**: the disconnect goes to the driver, the
+/// polls carry the disassociation out, and the power line is lowered once the driver says it went.
+/// The controller is then as a fresh start has it, and the next join powers the radio again.
+#[test]
+fn a_power_off_leaves_the_network_then_lowers_the_power_line_and_the_next_join_powers_the_radio_again() {
+    let mut c = joined_program();
+    c.station_mut().radio.steps.push_back(disconnected());
+    c.power_off();
+    let asked = requests(&c);
+    assert_eq!(asked[asked.len() - 2..], ["disconnect", "power off"]);
+    assert_eq!(c.station().journal().disconnects, 1, "the disassociation went out before the power went");
+    assert_eq!(c.radio_state(), RadioState::Off);
+    assert!(c.radio().present, "a radio that is off is present");
+    let state = c.state();
+    assert_eq!((state.link, state.join, state.join_outcome), (WifiLink::Disconnected, 0, None));
+    assert!(state.last_failure.is_none());
+    assert!(state.ssid.is_empty());
+    assert_eq!(slot_counts(&c), (1, 1), "the credential is wiped");
+
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    assert_eq!(requests(&c).last(), Some(&"attach"), "the next join powers the radio again");
+    feed(&mut c, bring_up_steps());
+    feed(&mut c, vec![joined()]);
+    assert_eq!(c.state().link, WifiLink::Connected);
+    assert_eq!(driver_joins(&c).len(), 2);
+}
+
+/// **THE POWER LINE IS LOWERED WHATEVER THE DRIVER ANSWERED**: a driver that never says the
+/// disassociation went out is waited for [`LEAVE_BOUND_US`] and no longer.
+#[test]
+fn a_power_off_waits_for_the_leave_within_its_bound_and_lowers_the_power_line_whatever_the_driver_answered() {
+    let mut c = joined_program();
+    let from = c.station().clock.now;
+    c.power_off();
+    let spent = c.station().clock.now - from;
+    assert!((LEAVE_BOUND_US..LEAVE_BOUND_US + 20_000).contains(&spent), "waited {spent} us");
+    let asked = requests(&c);
+    assert_eq!(asked[asked.len() - 2..], ["disconnect", "power off"]);
+    assert_eq!(c.station().journal().disconnects, 0, "the driver never answered");
+    assert_eq!(c.radio_state(), RadioState::Off);
+}
+
+/// A radio that has not started since it was last powered off is not touched: nothing of a
+/// program's end reaches its bus.
+#[test]
+fn a_power_off_of_a_radio_that_never_started_touches_nothing() {
+    let mut c = off_controller(empty_flash());
+    c.power_off();
+    assert!(requests(&c).is_empty(), "{:?}", requests(&c));
+    assert_eq!(c.radio_state(), RadioState::Off);
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    c.power_off();
+    c.power_off();
+    assert_eq!(requests(&c), ["attach", "power off"], "a second power-off finds the radio off");
+}
+
+/// A join still waiting for the radio when the program ends goes with the power: the radio is off,
+/// the credential parked for it is wiped, and nothing of the join is reported after it.
+#[test]
+fn a_power_off_while_the_radio_starts_ends_the_join_with_nothing_to_report() {
+    let mut c = off_controller(empty_flash());
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    assert_eq!(c.radio_state(), RadioState::Starting);
+    c.power_off();
+    assert_eq!(requests(&c), ["attach", "power off"], "no disconnect: no network was held");
+    assert_eq!(c.radio_state(), RadioState::Off);
+    assert_eq!(slot_counts(&c), (1, 1));
+    let state = c.state();
+    assert_eq!((state.link, state.join, state.join_outcome), (WifiLink::Disconnected, 0, None));
+    feed(&mut c, bring_up_steps());
+    assert_eq!(requests(&c), ["attach", "power off"], "the old bring-up's outcomes start nothing");
+    assert_eq!(c.station().address(), None, "an address no bring-up asked for is not the radio's");
+    assert_eq!(c.radio_state(), RadioState::Off, "nothing brought the radio up again");
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    assert_eq!(requests(&c).last(), Some(&"attach"), "the next join powers the radio from off");
+}
+
+/// **A DISCONNECT THE PROGRAM ASKED FOR JUST BEFORE IT ENDED STILL GOES OUT**: the driver drops the
+/// network at once and sends the disassociation on the polls that follow, so a program that
+/// disconnects and returns leaves it to the power-off's polls.
+#[test]
+fn a_power_off_carries_out_a_disconnect_the_program_asked_for_just_before_it_ended() {
+    let mut c = joined_program();
+    c.station_mut().radio.answers_disconnects = true;
+    c.disconnect();
+    assert_eq!(c.station().journal().disconnects, 0, "taken, not yet sent");
+    c.power_off();
+    assert_eq!(c.station().journal().disconnects, 1, "the disassociation went out before the power went");
+    let asked = requests(&c);
+    assert!(asked.ends_with(&["disconnect", "power off"]), "asked once, by the program: {asked:?}");
+}
+
+/// **A DRIVER THAT CANNOT TAKE THE DISCONNECT YET IS ASKED AGAIN** within the bound, as the
+/// controller's own steps ask it, rather than the power going with the network still held.
+#[test]
+fn a_power_off_asks_again_while_the_driver_cannot_take_the_disconnect_yet() {
+    let mut c = joined_program();
+    c.station_mut().radio.answers_disconnects = true;
+    c.station_mut().radio.busy_disconnects = 2;
+    c.power_off();
+    assert_eq!(c.station().journal().disconnects, 1, "the disassociation went out before the power went");
+    let asked = requests(&c);
+    assert!(asked.ends_with(&["disconnect refused", "disconnect refused", "disconnect", "power off"]), "{asked:?}");
+}
+
+/// **THE PROGRAM's LAST FRAME GOES OUT BEFORE THE NETWORK IS LEFT**: a frame the stack staged while
+/// the chip's window was closed is dropped by the driver's disconnect, so the power-off lets it out
+/// first.
+#[test]
+fn a_power_off_lets_a_frame_the_stack_staged_go_out_before_the_disconnect_drops_it() {
+    let mut c = joined_program();
+    c.station_mut().radio.answers_disconnects = true;
+    c.station_mut().radio.window_open = false;
+    let token = c.station_mut().transmit(Instant::from_millis(0)).expect("a joined, ready station takes a frame");
+    token.consume(60, |frame| frame.fill(0xab));
+    assert!(c.station().radio().sending(), "the frame waits for the chip's window");
+    c.station_mut().radio.steps.push_back(Step { window: Some(true), ..step(Wake::Again) });
+    c.power_off();
+    assert_eq!(c.station().radio().written.len(), 1, "the frame went out before the disconnect");
+    assert_eq!(c.station().journal().disconnects, 1);
+    assert_eq!(requests(&c).last(), Some(&"power off"));
+}
+
+/// **A CLOCK THAT STOPS CANNOT HOLD THE POWER ON**: the wait counts its passes while the clock stands
+/// still and ends after a bounded number, so the power still goes.
+#[test]
+fn a_power_off_whose_clock_stops_still_ends_its_wait_and_takes_the_power() {
+    const STILL: u64 = 5_000_000;
+    let mut c = joined_program();
+    let before = CLOCK_READS.with(|reads| reads.get());
+    STILL_READS.with(|still| still.set(STILL));
+    c.power_off();
+    STILL_READS.with(|still| still.set(0));
+    let reads = CLOCK_READS.with(|reads| reads.get()) - before;
+    assert!(reads < STILL, "the wait read the clock {reads} times while it stood still");
+    assert_eq!(requests(&c).last(), Some(&"power off"));
+    assert_eq!(c.radio_state(), RadioState::Off);
+}
+
+/// **A RADIO UP BEFORE THE CONTROLLER WAS MADE IS LEFT AND POWERED OFF TOO**: its address says it
+/// runs, though no bring-up of the controller's started it, and its slot is wiped only once the
+/// driver that held views of it is gone.
+#[test]
+fn a_power_off_of_a_radio_that_was_up_without_the_controllers_bring_up_leaves_and_powers_it_off() {
+    let mut c = controller();
+    c.station_mut().radio.answers_disconnects = true;
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    feed(&mut c, vec![joined()]);
+    assert_eq!(c.state().link, WifiLink::Connected);
+    c.power_off();
+    let asked = requests(&c);
+    assert!(asked.ends_with(&["disconnect", "power off"]), "the network left, then the power taken: {asked:?}");
+    assert_eq!(c.station().journal().disconnects, 1);
+    assert_eq!(c.station().address(), None);
+    assert_eq!(c.state().link, WifiLink::Disconnected);
+    assert_eq!(slot_counts(&c), (1, 1));
+}
+
+/// **A BOARD's OWN WORK GOES ON THROUGH THE WAIT**: the step the board gives the power-off runs on
+/// every pass, so a board can keep reading a serial line while the driver is waited for: the
+/// RP2350's UART receive queue holds 32 characters (RP2350 datasheet, 12.1.2.5), under 3 ms at
+/// 115,200 baud. A driver that never takes the disconnect is asked again on every pass, so its
+/// refusals count the passes and the steps are held to that count: a count of the steps alone would
+/// pass a step taken on every other pass.
+#[test]
+fn a_power_off_runs_the_boards_own_step_on_every_pass_of_its_wait() {
+    let mut c = joined_program();
+    c.station_mut().radio.busy_disconnects = u32::MAX;
+    let mut steps = 0usize;
+    c.power_off_with(&mut || steps += 1);
+    let passes = requests(&c).iter().filter(|request| **request == "disconnect refused").count();
+    assert!(passes > 1_000, "the wait of {LEAVE_BOUND_US} us made {passes} passes");
+    assert_eq!(steps, passes, "the board's step ran on {steps} of the wait's {passes} passes");
+    assert_eq!(requests(&c).last(), Some(&"power off"));
+}
+
+/// **A RADIO THAT FAILED IS OFF AFTER A POWER-OFF**, and the next program's join tries it again,
+/// as a fresh start of the board would; the failure the last program read is not carried over.
+#[test]
+fn a_radio_that_failed_is_off_after_a_power_off_and_the_next_join_tries_it_again() {
+    let refusal = lamella_wifi_cyw4343x::Refusal::new("chip identity", 0x4373);
+    let mut c = off_controller(empty_flash());
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    feed(&mut c, vec![step(Wake::Done(Outcome::Refused(refusal)))]);
+    assert_eq!(c.radio_state(), RadioState::Failed);
+    assert!(c.state().last_failure.is_some());
+    c.power_off();
+    assert_eq!(c.radio_state(), RadioState::Off);
+    assert!(c.radio().present);
+    assert!(c.state().last_failure.is_none(), "the next program starts with no failure to read");
+    c.join_start(request(b"lab-net", b"passphrase-1", security::WPA2));
+    assert_eq!(requests(&c), ["attach", "power off", "attach"]);
+}
+
+/// **A PROGRAM's START APPLIES THE STORED START SETTING**: joining at start begins the stored
+/// network's background join, which powers the radio; joining on request, or no network stored,
+/// leaves the radio off. A stored boot byte of 1 is followed as joining at start.
+#[test]
+fn a_programs_start_joins_the_stored_network_only_when_its_setting_is_to_join_at_start() {
+    for (boot, joins) in [(0u8, true), (1, true), (2, false)] {
+        let mut c = off_controller(flash_holding(173, boot));
+        assert_eq!(c.program_start().is_some(), joins, "boot byte {boot}");
+        let expected: Vec<&str> = if joins { vec!["attach"] } else { Vec::new() };
+        assert_eq!(requests(&c), expected, "boot byte {boot}");
+    }
+    let mut c = off_controller(empty_flash());
+    assert_eq!(c.program_start(), None, "nothing stored");
+    assert!(requests(&c).is_empty());
+}
+
+/// **JOIN AT START, PROGRAM AFTER PROGRAM**: each program's start joins the stored network, and each
+/// end leaves it and takes the power, so every program finds the radio as the first one did.
+#[test]
+fn under_join_at_start_each_program_joins_at_its_start_and_leaves_at_its_end() {
+    let mut c = off_controller(flash_holding(173, 0));
+    for program in 0..3 {
+        assert!(c.program_start().is_some(), "program {program}");
+        feed(&mut c, bring_up_steps());
+        feed(&mut c, vec![joined()]);
+        let state = c.state();
+        assert_eq!((state.link, state.source), (WifiLink::Connected, CredentialSource::StoredRecord), "program {program}");
+        c.station_mut().radio.steps.push_back(disconnected());
+        c.power_off();
+        assert_eq!(c.radio_state(), RadioState::Off, "program {program}");
+    }
+    let one = ["attach", "upload", "open", "up", "join", "disconnect", "power off"];
+    assert_eq!(requests(&c), [one, one, one].concat());
+    assert_eq!(slot_counts(&c), (3, 3));
+}
+
+/// **ON REQUEST, NOTHING OF OURS JOINS**: with the stored network set to join on request, no
+/// program's start or end powers the radio or joins; only the program's own join does.
+#[test]
+fn on_request_no_programs_start_or_end_powers_the_radio_and_only_the_programs_own_join_does() {
+    let mut c = off_controller(flash_holding(173, 2));
+    for _ in 0..3 {
+        assert_eq!(c.program_start(), None);
+        c.power_off();
+    }
+    assert!(requests(&c).is_empty(), "{:?}", requests(&c));
+    assert!(c.join_stored().is_some());
+    assert_eq!(requests(&c), ["attach"]);
 }

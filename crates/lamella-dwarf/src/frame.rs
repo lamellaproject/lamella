@@ -160,16 +160,12 @@ impl<'a> UnwindRow<'a> {
     /// **A truncated stack is visible and a caller read from dead stack is not**, which is why this
     /// answers the safe way round.
     ///
-    /// # THIS IS NOT SCAFFOLDING WAITING ON A COMPILER FIX
+    /// # EVERY IMAGE IS CHECKED, WHICHEVER COMPILER BUILT IT
     ///
-    /// The producer defect above is being repaired upstream, and that does not retire this check.
-    /// A repair has to land in the compiler, ship in a compiler RELEASE, and then be bundled by a
-    /// language toolchain that somebody has installed -- three independent release cycles, and the
-    /// rows an image carries are the rows the toolchain that BUILT it emitted.
-    ///
-    /// And a debugger reads images it did not build. Anything compiled before the fix keeps its
-    /// contradictory table for as long as that binary exists, so this stays load-bearing after the
-    /// defect is fixed everywhere. **Do not remove it on the strength of a changelog.**
+    /// A debugger reads images it did not build, and the rows an image carries are the rows the
+    /// toolchain that BUILT it emitted. An image built by a toolchain without a repair of the
+    /// producer defect above keeps its contradictory table for as long as that binary exists, so a
+    /// repaired compiler does not retire this check.
     #[must_use]
     pub fn describes_a_possible_frame(&self, stack_pointer: u64) -> bool {
         let CfaRule::RegisterOffset { register, offset } = self.cfa else {

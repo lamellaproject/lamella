@@ -5,7 +5,8 @@
 //! [`Station::start_bring_up`] takes the chip from power-up to a raised radio one rung per pass of
 //! whatever pumps the station, the stack's own calls among them, so nothing waits for the radio;
 //! [`Station::bring_up`] and [`Station::join`] wait for the same here, and the station reports the
-//! link.
+//! link. [`Station::power_off`] takes the chip's power away again, and the next bring-up starts it
+//! from off.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -105,6 +106,11 @@ pub trait Control<'b>: Radio {
 
     /// Ask the firmware which features it has, among them whether it runs WPA3's SAE exchange.
     fn capabilities(&mut self) -> bool;
+
+    /// Take the chip's power away, whatever the driver is doing: the power line lowered, and the
+    /// driver and its bus made anew in their power-up state, so that the next attach powers the chip
+    /// again from off.
+    fn power_off(&mut self);
 }
 
 /// A bus that can read the chip's interrupt without a transfer.
@@ -121,16 +127,35 @@ impl<W: GspiWire> Interrupt for Gspi<W> {
     }
 }
 
+/// A bus that can take its chip's power away.
+pub trait PowerLine: Sized {
+    /// This bus with the chip's power line low, made anew in its power-up state: the next attach
+    /// powers the chip from off, as at the board's start.
+    fn powered_off(self) -> Self;
+}
+
+/// The gSPI bus lowers the module's power-enable line through its wire, and is made anew above the
+/// same wire, for the same part.
+impl<W: GspiWire> PowerLine for Gspi<W> {
+    fn powered_off(self) -> Self {
+        let part = self.part();
+        let mut wire = self.into_wire();
+        wire.set_power(false);
+        Gspi::for_part(wire, part)
+    }
+}
+
 /// The driver over its bus: the radio a board builds.
 pub struct Chip<'b, T> {
     driver: Driver<'b>,
-    bus: T,
+    /// The bus, which a power-off takes out and makes anew; present at every other time.
+    bus: Option<T>,
 }
 
 impl<'b, T> Chip<'b, T> {
     /// The driver, in its power-up state, over `bus`.
     pub const fn new(bus: T) -> Self {
-        Chip { driver: Driver::new(), bus }
+        Chip { driver: Driver::new(), bus: Some(bus) }
     }
 
     /// The driver.
@@ -138,19 +163,22 @@ impl<'b, T> Chip<'b, T> {
         &self.driver
     }
 
-    /// The bus.
-    pub fn bus(&self) -> &T {
-        &self.bus
+    /// The bus: present at every time but inside a power-off.
+    pub fn bus(&self) -> Option<&T> {
+        self.bus.as_ref()
     }
 }
 
 impl<T: Transport + Interrupt> Radio for Chip<'_, T> {
     fn poll<C: Clock>(&mut self, clock: &mut C) -> Wake {
-        self.driver.poll(&mut self.bus, clock)
+        match &mut self.bus {
+            Some(bus) => self.driver.poll(bus, clock),
+            None => Wake::Idle,
+        }
     }
 
     fn interrupt(&mut self) -> bool {
-        self.bus.asserted()
+        self.bus.as_mut().is_some_and(|bus| bus.asserted())
     }
 
     fn frame(&self) -> &[u8] {
@@ -162,7 +190,10 @@ impl<T: Transport + Interrupt> Radio for Chip<'_, T> {
     }
 
     fn flush(&mut self) -> Result<bool, Refusal> {
-        self.driver.flush(&mut self.bus)
+        match &mut self.bus {
+            Some(bus) => self.driver.flush(bus),
+            None => Ok(false),
+        }
     }
 
     fn sending(&self) -> bool {
@@ -182,7 +213,7 @@ impl<T: Transport + Interrupt> Radio for Chip<'_, T> {
     }
 }
 
-impl<'b, T: Transport + Interrupt> Control<'b> for Chip<'b, T> {
+impl<'b, T: Transport + Interrupt + PowerLine> Control<'b> for Chip<'b, T> {
     fn seed(&mut self, seed: u32) {
         self.driver.seed(seed);
     }
@@ -221,6 +252,13 @@ impl<'b, T: Transport + Interrupt> Control<'b> for Chip<'b, T> {
 
     fn capabilities(&mut self) -> bool {
         self.driver.capabilities()
+    }
+
+    fn power_off(&mut self) {
+        self.driver = Driver::new();
+        if let Some(bus) = self.bus.take() {
+            self.bus = Some(bus.powered_off());
+        }
     }
 }
 
@@ -377,6 +415,11 @@ pub struct Station<R, C> {
     bring_up_deadline: Micros,
     narration: Option<Narration>,
     seed_source: Option<fn() -> Option<u32>>,
+    /// Whether the driver took a disconnect whose disassociation has not yet gone out.
+    leaving: bool,
+    /// Whether the chip's power was taken and no bring-up has begun since: the driver made anew with
+    /// the power hands back nothing the old one was asked for, so an up then is not this radio's.
+    powered_off: bool,
 }
 
 impl<R, C> Station<R, C> {
@@ -391,6 +434,8 @@ impl<R, C> Station<R, C> {
             rx_len: 0,
             address: None,
             refusal: None,
+            leaving: false,
+            powered_off: false,
             counters: Counters { received: 0, dropped: 0, sent: 0, link_losses: 0 },
             journal: Journal {
                 failure: None,
@@ -433,9 +478,10 @@ impl<R, C> Station<R, C> {
         self.narration = Some(narration);
     }
 
-    /// Installs the hardware seed source before the radio starts. It is asked once, after the
-    /// attach request is accepted; `None` leaves the driver's rests without spread. Later calls
-    /// cannot reseed a running or failed radio.
+    /// Installs the hardware seed source before the radio starts. It is asked at each start of the
+    /// radio, after the attach request is accepted, since the attach makes the driver's station
+    /// anew; `None` leaves the driver's rests without spread. Later calls cannot reseed a running or
+    /// failed radio.
     pub fn seed_with(&mut self, source: fn() -> Option<u32>) {
         if self.bring_up == BringUp::Off {
             self.seed_source = Some(source);
@@ -457,6 +503,18 @@ impl<R, C> Station<R, C> {
         self.refusal
     }
 
+    /// Whether the driver took a disconnect whose disassociation has not yet gone out: the driver
+    /// drops the network at once and sends the disassociation on the polls that follow.
+    pub fn leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Whether the chip may be powered: a bring-up began since the station was built or last powered
+    /// off, or the radio is up, whoever brought it up.
+    pub fn started(&self) -> bool {
+        self.bring_up != BringUp::Off || self.address.is_some()
+    }
+
     /// What the station has counted.
     pub fn counters(&self) -> Counters {
         self.counters
@@ -474,10 +532,15 @@ impl<R: Radio, C: Clock> Station<R, C> {
         self.radio.link()
     }
 
+    /// Whether a frame the stack staged waits for the chip to take it.
+    pub fn sending(&self) -> bool {
+        self.radio.sending()
+    }
+
     /// Poll the driver while it is due, for at most [`POLLS_PER_CALL`] polls, stopping at a frame.
-    /// The stack's calls pump by themselves; a caller with no stack running -- between two
-    /// programs, say -- calls this to keep the link serviced. Each outcome of a bring-up under way
-    /// is shown to the narration, if one was given.
+    /// The stack's calls pump by themselves; a caller with no stack running calls this to keep the
+    /// link serviced. Each outcome of a bring-up under way is shown to the narration, if one was
+    /// given.
     pub fn service(&mut self) {
         for _ in 0..POLLS_PER_CALL {
             if !self.due() {
@@ -532,7 +595,7 @@ impl<R: Radio, C: Clock> Station<R, C> {
                     self.counters.dropped = self.counters.dropped.wrapping_add(1);
                 }
             }
-            Outcome::Up { address } => self.address = Some(address),
+            Outcome::Up { address } if !self.powered_off => self.address = Some(address),
             Outcome::LinkLost(_) => self.counters.link_losses = self.counters.link_losses.wrapping_add(1),
             Outcome::Refused(refusal) => self.refusal = Some(refusal),
             Outcome::JoinFailed(failure) => {
@@ -544,7 +607,10 @@ impl<R: Radio, C: Clock> Station<R, C> {
                 self.journal.joined = Some(bssid);
                 self.journal.joins = self.journal.joins.wrapping_add(1);
             }
-            Outcome::Disconnected => self.journal.disconnects = self.journal.disconnects.wrapping_add(1),
+            Outcome::Disconnected => {
+                self.journal.disconnects = self.journal.disconnects.wrapping_add(1);
+                self.leaving = false;
+            }
             Outcome::ScanRecord(record) => self.sighted(record),
             Outcome::ScanDone { .. } => {
                 self.target_len = 0;
@@ -648,6 +714,7 @@ impl<'b, R: Control<'b>, C: Clock> Station<R, C> {
         let start = self.clock.now_us();
         self.bring_up_start = start;
         self.bring_up_deadline = start.saturating_add(timeout_us);
+        self.powered_off = false;
         self.bring_up = BringUp::Starting { rung: Rung::Attach, asked: false };
         self.advance_bring_up(images);
         !matches!(self.bring_up, BringUp::Stopped(_))
@@ -673,8 +740,9 @@ impl<'b, R: Control<'b>, C: Clock> Station<R, C> {
             };
             if taken {
                 if rung == Rung::Attach {
-                    // Attach replaces the driver's station, so its seed must follow that request.
-                    if let Some(seed) = self.seed_source.take().and_then(|source| source()) {
+                    // Attach replaces the driver's station, so its seed must follow that request,
+                    // at every start of the radio.
+                    if let Some(seed) = self.seed_source.and_then(|source| source()) {
                         self.radio.seed(seed);
                     }
                 }
@@ -751,10 +819,16 @@ impl<'b, R: Control<'b>, C: Clock> Station<R, C> {
         }
     }
 
-    /// Drop the network. The disassociation goes out on the polls that follow.
+    /// Drop the network. The disassociation goes out on the polls that follow, and
+    /// [`Station::leaving`] says so until it has. A disconnect the driver refuses leaves the
+    /// driver's next poll where its last wake put it.
     pub fn disconnect(&mut self) -> bool {
-        self.due_now();
-        self.radio.disconnect()
+        let taken = self.radio.disconnect();
+        if taken {
+            self.due_now();
+        }
+        self.leaving |= taken;
+        taken
     }
 
     /// Start a join of the network named `ssid` with `credential` and return at once; the polls that
@@ -786,6 +860,33 @@ impl<'b, R: Control<'b>, C: Clock> Station<R, C> {
     pub fn start_capabilities(&mut self) -> bool {
         self.due_now();
         self.radio.capabilities()
+    }
+
+    /// Takes the chip's power away, whatever the driver is doing, and puts the station back as it
+    /// was built: no bring-up, no address, no refusal, no frame held and no scan. The journal's
+    /// counts and the station's counters go on, so a caller comparing them never reads an outcome
+    /// from before as a new one; what the chip's firmware answered goes with the chip. Until a
+    /// bring-up begins, an up the driver hands back is not the radio's. A later bring-up powers the
+    /// chip again from off.
+    pub fn power_off(&mut self) {
+        self.radio.power_off();
+        self.next_poll = self.clock.now_us();
+        self.on_interrupt = false;
+        self.rx_len = 0;
+        self.address = None;
+        self.refusal = None;
+        self.leaving = false;
+        self.powered_off = true;
+        self.target_len = 0;
+        self.bring_up = BringUp::Off;
+        self.journal = Journal {
+            failure: None,
+            failure_link: None,
+            joined: None,
+            sighting: None,
+            capabilities: None,
+            ..self.journal
+        };
     }
 
     /// Poll the driver at the next chance: a request just made has work for it.

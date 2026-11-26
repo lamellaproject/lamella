@@ -19,6 +19,23 @@ fn panic(_: &PanicInfo) -> ! {
     loop {}
 }
 
+#[cfg(target_os = "none")]
+pub use lamella_alloc::{lamella_local_alloc, lamella_local_release};
+
+mod local_memory {
+    use super::console_put;
+
+    /// Ends the program with test-finisher status 8 when local memory is exhausted.
+    #[no_mangle]
+    pub extern "C" fn lamella_local_overflow() -> ! {
+        for byte in *b"Stack overflow.\n" {
+            console_put(byte);
+        }
+        unsafe { core::ptr::write_volatile(0x0010_0000 as *mut u32, 0x0008_3333) };
+        loop {}
+    }
+}
+
 extern "C" {
     fn __adddf3(a: f64, b: f64) -> f64;
     fn __subdf3(a: f64, b: f64) -> f64;
@@ -1549,11 +1566,12 @@ unsafe extern "C" {
 /// Allocate a `[desc][len: u32][u16 units ...]` string of `units` code units and return the OBJECT
 /// pointer -- the word after the header, which is what every string reader is handed.
 ///
-/// **THE ONE WAY THIS ARCHIVE MAKES A STRING, AND THAT IS THE POINT RATHER THAN A TIDINESS.** Three
-/// seams each bump-allocated their own with no header word at all, so a virtual call through any
-/// string they produced read the previous allocation's tail as a vtable pointer. Extracting the
-/// allocation means a seam added later cannot get it wrong, because reserving a header is no longer
-/// something a seam does.
+/// **THE ONE WAY THIS ARCHIVE MAKES A STRING, AND THAT IS THE POINT RATHER THAN A TIDINESS.** A seam
+/// that bump-allocated its own with no header word at all would make a virtual call through any
+/// string it produced take the word before it -- the previous allocation's tail -- for a descriptor
+/// pointer, and read a method offset relative to that bogus address. A seam that produces a string
+/// calls this, and then it cannot get it wrong, because reserving and writing the header is this
+/// function's job and not the seam's.
 ///
 /// **THE HEADER IS THIS FUNCTION'S JOB HERE AND THE ALLOCATOR'S ON ARM**, and that asymmetry is the
 /// targets' allocator convention rather than a divergence: `lamella_gc_alloc_impl` in the thumb crate
@@ -1571,9 +1589,10 @@ fn alloc_string(units: u32) -> *mut u32 {
     if type_desc == 0 {
         return core::ptr::null_mut();
     }
+    // Reserve both header words and the terminator required by ECMA-334 2nd ed 25.6 (4th ed 27.6).
     let Some(bytes) = units
         .checked_mul(2)
-        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(10))
     else {
         lamella_heap_exhausted(u32::MAX, 0);
     };
@@ -1582,6 +1601,7 @@ fn alloc_string(units: u32) -> *mut u32 {
         core::ptr::write(block, type_desc);
         let obj = block.add(1);
         core::ptr::write(obj, units);
+        core::ptr::write(obj.add(1).cast::<u16>().add(units as usize), 0);
         obj
     }
 }

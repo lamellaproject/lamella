@@ -17,6 +17,29 @@ fn panic(_: &PanicInfo) -> ! {
     loop {}
 }
 
+#[cfg(target_os = "none")]
+pub use lamella_alloc::{lamella_local_alloc, lamella_local_release};
+
+mod local_memory {
+    use super::{console_put, record_fatal_stop};
+
+    /// Stops the program when an invocation exhausts its local memory pool.
+    #[no_mangle]
+    pub extern "C" fn lamella_local_overflow() -> ! {
+        for byte in *b"Stack overflow.\n" {
+            console_put(byte);
+        }
+        record_fatal_stop();
+        #[cfg(feature = "console-semihosting")]
+        unsafe {
+            // SYS_EXIT_EXTENDED reports the application exit reason and its nonzero status.
+            let reason = [0x0002_0026u32, 8];
+            core::arch::asm!("bkpt 0xAB", inout("r0") 0x20u32 => _, in("r1") reason.as_ptr(), options(nostack));
+        }
+        loop {}
+    }
+}
+
 #[cfg(feature = "net")]
 pub use lamella_runtime_support_net as net_support;
 
@@ -495,6 +518,12 @@ fn fatal_stop<const N: usize>(word: [u8; N]) -> ! {
 /// ring, where the build keeps one, as aborted with code 1, and halts.
 #[inline(always)]
 fn fatal_end() -> ! {
+    record_fatal_stop();
+    loop {}
+}
+
+#[inline(always)]
+fn record_fatal_stop() {
     #[cfg(feature = "console-memory")]
     unsafe {
         ConsoleRing::end(
@@ -503,7 +532,6 @@ fn fatal_end() -> ! {
             lamella_console_ring::abort::FATAL_STOP,
         );
     }
-    loop {}
 }
 
 /// Emit one UTF-16 code unit UTF-8-encoded (BMP; a lone surrogate is emitted per-unit). The interpreter
@@ -686,11 +714,11 @@ unsafe extern "C" {
 
 /// Allocate a `[len: u32][u16 units ...]` string of `units` code units, WITH ITS OBJECT HEADER.
 ///
-/// **THE ONE WAY THIS ARCHIVE MAKES A STRING, AND THAT IS THE POINT RATHER THAN A TIDINESS.** Three
-/// seams each allocated their own and each passed `core::ptr::null()` as the descriptor, so a virtual
-/// call through any string they produced read its vtable through a null pointer and branched to a
-/// garbage PC -- a board LOCKUP, not a wrong answer. Extracting the allocation means a seam added
-/// later cannot get it wrong, because naming a descriptor is no longer something a seam does.
+/// **THE ONE WAY THIS ARCHIVE MAKES A STRING, AND THAT IS THE POINT RATHER THAN A TIDINESS.** A seam
+/// that allocated its own and passed `core::ptr::null()` as the descriptor would make a virtual call
+/// through any string it produced read its vtable through a null pointer and branch to a garbage
+/// PC -- a board LOCKUP, not a wrong answer. A seam that produces a string calls this, and then it
+/// cannot get it wrong, because naming the descriptor is this function's job and not the seam's.
 ///
 /// `None` (a null return) when the ambient descriptor is 0 -- a build that could not name
 /// `System.String` at all. **Every caller already treats a null string as the empty string**, so such
@@ -705,7 +733,8 @@ fn alloc_string(units: u32) -> *mut u32 {
     if type_desc == 0 {
         return core::ptr::null_mut();
     }
-    let Some(payload) = units.checked_mul(2).and_then(|n| n.checked_add(4)) else {
+    // The zeroed payload includes the terminator required by ECMA-334 2nd ed 25.6 (4th ed 27.6).
+    let Some(payload) = units.checked_mul(2).and_then(|n| n.checked_add(6)) else {
         lamella_heap_exhausted(u32::MAX, lamella_gc::lamella_gc_device_free_bytes());
     };
     let obj = lamella_gc_alloc_impl(payload, type_desc as *const u32) as *mut u32;

@@ -1,7 +1,7 @@
 //! Flow analysis (ECMA-334 1st ed, clause 12).
 
 use crate::bound::{
-    constant_int_value, constant_literal_value, BoundExpr, BoundExprKind, BoundInitializer,
+    constant_value, literal_int_value, BoundExpr, BoundExprKind, BoundInitializer,
     BoundInitializerTarget, BoundMemberInitializerValue,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
@@ -17,28 +17,32 @@ use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, Literal, UnaryOper
 use lamella_syntax::span::Span;
 
 /// Whether executing `stmt` always transfers control away rather than reaching its endpoint
-/// (ECMA-334 15.1), given that its start is reached. A labeled statement inside `stmt` that a
-/// reachable `goto` targets is reached through the jump, so `{ goto L; L: F(); }` reaches its end.
+/// (ECMA-334 2nd ed 15.1; 4th ed 15.1; C# 3.0 spec, 8.1; C# 4.0 spec, 8.1;
+/// ECMA-334 5th ed 13.2; 6th ed 12.2; 7th ed 13.2), given that its start is reached.
+/// A reachable `goto` reaches its target inside `stmt`, so `{ goto L; L: F(); }`
+/// reaches its end.
 /// Codegen consumes this form to decide whether a branch over an `else`, or a `leave` out of a
 /// protected region, is needed; the `CS0161` test uses [`method_body_always_exits`].
 #[must_use]
 pub fn always_exits(stmt: &BoundStmt) -> bool {
-    exits(stmt, &Jumps::reaching(stmt, BTreeSet::new()))
+    exits(stmt, &Jumps::reaching(stmt, BTreeSet::new(), None))
 }
 
-/// The `CS0161` endpoint test for a whole method body: like [`always_exits`], except a `goto`
-/// to an UNDEFINED label (already `CS0159`) does NOT count as exiting. Such a `goto` cannot
-/// jump, so csc treats the endpoint -- and thus the method endpoint -- as reachable and reports
-/// `CS0161` too (`{ goto Nowhere; }` is CS0159 + CS0161). A valid program has no undefined
-/// labels, so the set below is empty and this is identical to [`always_exits`]: it can never
-/// turn a valid value-returning method into a false CS0161.
+/// The `CS0161` endpoint test for a whole method body. An undefined-label `goto`
+/// receives `CS0159` and leaves the endpoint reachable for this check. The model
+/// identifies constant switch values and the sections they can enter
+/// (ECMA-334 2nd ed 15.7.2 and 4th ed 15.7.2,
+/// C# 3.0 spec, 8.7.2; C# 4.0 spec, 8.7.2; ECMA-334 5th ed 13.8.3;
+/// 6th ed 12.8.3; 7th ed 13.8.3).
 #[must_use]
-pub fn method_body_always_exits(body: &BoundStmt) -> bool {
-    exits(body, &Jumps::reaching(body, undefined_goto_labels(body)))
+pub fn method_body_always_exits(body: &BoundStmt, model: &Model) -> bool {
+    exits(body, &Jumps::reaching(body, undefined_goto_labels(body), Some(model)))
 }
 
 /// What the endpoint test knows about the `goto`s inside the statement it was asked about.
-struct Jumps {
+struct Jumps<'a> {
+    /// Type information for the method endpoint's constant switch analysis.
+    model: Option<&'a Model>,
     /// The labels a `goto` names that no statement declares (`CS0159`): such a `goto` cannot jump.
     undefined: BTreeSet<BoundLabel>,
     /// The labels a REACHABLE `goto` targets. A statement carrying one is reached through the jump
@@ -46,15 +50,22 @@ struct Jumps {
     reached: BTreeSet<BoundLabel>,
 }
 
-impl Jumps {
+impl<'a> Jumps<'a> {
     /// The jumps of `stmt`, its start taken as reached. A `goto` can leave a block but never enter
-    /// one (ECMA-334 15.9.3), so every `goto` that targets a label inside `stmt` lies inside it as
+    /// one (ECMA-334 2nd ed 15.9.3; 4th ed 15.9.3; C# 3.0 spec, 8.9.3;
+    /// C# 4.0 spec, 8.9.3; ECMA-334 5th ed 13.10.4; 6th ed 12.10.4; 7th ed 13.10.4).
+    /// Every `goto` that targets a label inside `stmt` therefore lies inside it as
     /// well, and `stmt` alone decides which of its labels are reached.
     ///
     /// Which labels are reached depends on which `goto`s are, and that depends on which labels
     /// are: the set grows from empty, one walk at a time, until a walk adds nothing.
-    fn reaching(stmt: &BoundStmt, undefined: BTreeSet<BoundLabel>) -> Jumps {
+    fn reaching(
+        stmt: &BoundStmt,
+        undefined: BTreeSet<BoundLabel>,
+        model: Option<&'a Model>,
+    ) -> Jumps<'a> {
         let mut jumps = Jumps {
+            model,
             undefined,
             reached: BTreeSet::new(),
         };
@@ -78,8 +89,14 @@ impl Jumps {
                 found.insert(label.clone());
             }
             BoundStmtKind::Block(statements) => self.sequence_gotos(statements, found),
-            BoundStmtKind::Switch { sections, .. } => {
-                for section in sections {
+            BoundStmtKind::Switch { expression, sections, .. } => {
+                let reachable = self
+                    .model
+                    .and_then(|model| switch_section_reachability(expression, sections, model));
+                for (index, section) in sections.iter().enumerate() {
+                    if reachable.as_ref().is_some_and(|r| !r[index]) {
+                        continue;
+                    }
                     self.sequence_gotos(&section.statements, found);
                 }
             }
@@ -116,6 +133,42 @@ impl Jumps {
             }
         }
         reachable
+    }
+
+    /// Whether a reached statement can break out of its enclosing switch. A break exits
+    /// the nearest enclosing switch, while, do, for or foreach statement (ECMA-334
+    /// 2nd ed 15.9.1, 4th ed 15.9.1, C# 3.0 spec, 8.9.1, C# 4.0 spec, 8.9.1,
+    /// ECMA-334 5th ed 13.10.2, 6th ed 12.10.2 and 7th ed 13.10.2). A label can
+    /// restore reachability after a preceding jump.
+    fn breaks_switch(&self, stmt: &BoundStmt) -> bool {
+        use BoundStmtKind as Kind;
+        match &stmt.kind {
+            Kind::Break => true,
+            Kind::While { .. }
+            | Kind::DoWhile { .. }
+            | Kind::For { .. }
+            | Kind::ForEach { .. }
+            | Kind::Switch { .. }
+            | Kind::LocalFunction(_) => false,
+            Kind::Block(statements) => self.sequence_breaks_switch(statements),
+            Kind::Try { finally: Some(finally), .. } if exits(finally, self) => false,
+            _ => stmt.children().into_iter().any(|child| self.breaks_switch(child)),
+        }
+    }
+
+    fn sequence_breaks_switch(&self, statements: &[BoundStmt]) -> bool {
+        let mut reachable = true;
+        for statement in statements {
+            reachable |= self.marks(statement);
+            if reachable {
+                if self.breaks_switch(statement) {
+                    return true;
+                }
+                reachable = !exits(statement, self)
+                    && !matches!(statement.kind, BoundStmtKind::Continue);
+            }
+        }
+        false
     }
 
     /// Whether `stmt` carries a label a reachable `goto` targets -- its own, or one on the labeled
@@ -156,7 +209,7 @@ fn undefined_goto_labels(body: &BoundStmt) -> BTreeSet<BoundLabel> {
 /// The core endpoint-reachability test: whether `stmt` always transfers control away rather than
 /// reaching its endpoint, given the `goto`s [`Jumps`] found inside the statement the question was
 /// first asked about.
-fn exits(stmt: &BoundStmt, jumps: &Jumps) -> bool {
+fn exits(stmt: &BoundStmt, jumps: &Jumps<'_>) -> bool {
     use BoundStmtKind as Kind;
     match &stmt.kind {
         Kind::Return(_) | Kind::Throw(_) => true,
@@ -193,7 +246,22 @@ fn exits(stmt: &BoundStmt, jumps: &Jumps) -> bool {
                         .iter()
                         .all(|catch| exits(&catch.body, jumps)))
         }
-        Kind::Switch { sections, .. } => {
+        // A constant switch has no unmatched path when it selects a section. Only
+        // reachable sections contribute to its endpoint (ECMA-334 2nd ed 15.7.2;
+        // 4th ed 15.7.2; C# 3.0 spec, 8.7.2; C# 4.0 spec, 8.7.2;
+        // ECMA-334 5th ed 13.8.3; 6th ed 12.8.3; 7th ed 13.8.3).
+        Kind::Switch { expression, sections, .. } => {
+            if let Some(reachable) = jumps
+                .model
+                .and_then(|model| switch_section_reachability(expression, sections, model))
+            {
+                return reachable.iter().any(|&reached| reached)
+                    && sections.iter().zip(&reachable).all(|(section, reached)| {
+                        !reached
+                            || (!jumps.sequence_breaks_switch(&section.statements)
+                                && !jumps.sequence_completes(&section.statements))
+                    });
+            }
             let has_default = sections
                 .iter()
                 .any(|section| section.labels.iter().any(matches_every_value));
@@ -295,8 +363,10 @@ pub fn check_unused_locals(
     body: &BoundStmt,
     also_used: &BTreeSet<Box<str>>,
     unused_functions: &[crate::local_function::LocalFunctionId],
+    model: &Model,
 ) -> Vec<Diagnostic> {
     let mut scan = UnusedScan {
+        model,
         scopes: alloc::vec![BTreeMap::new()],
         declared: Vec::new(),
         used: BTreeSet::new(),
@@ -357,6 +427,7 @@ struct LocalDecl {
 /// duplicate (CS0128), or a valid same-name reuse across disjoint scopes -- exactly the cases csc
 /// keys per-declaration.
 struct UnusedScan<'a> {
+    model: &'a Model,
     /// A stack of lexical scopes, innermost last; each maps a local name to the index in `declared`
     /// of the first declaration of that name in the scope.
     scopes: Vec<BTreeMap<Box<str>, usize>>,
@@ -427,7 +498,7 @@ impl UnusedScan<'_> {
                     let initializer = declarator
                         .initializer
                         .as_ref()
-                        .map(|init| constant_literal_value(init).is_some());
+                        .map(|init| constant_value(init, self.model).is_some());
                     self.declare(&declarator.name, stmt.span, initializer, warnable);
                     if let Some(init) = &declarator.initializer {
                         self.uses(init);
@@ -1617,17 +1688,20 @@ fn pattern_label_parts(
 }
 
 /// Which `switch` sections are statically reachable when the governing value is a compile-time
-/// constant (clause 12, 15.7): the section the constant selects (its `case`, else the `default`),
+/// constant: the section the constant selects (its `case`, else the `default`),
 /// plus every section a `goto case`/`goto default` targets. `None` means the value is not a
 /// constant, so every section is reachable. A returned `Some(v)` has one entry per section, in
 /// order; `v[i] == false` marks section `i` unreachable. Definite assignment drops an unreachable
 /// section from its intersection (its assignments cannot count), and debug emission gives it
 /// hidden sequence points (a debugger steps over its dead statements, as csc does) -- both read
-/// this one computation so the two agree on exactly which sections a constant switch can enter.
+/// this one computation so the two agree on exactly which sections a constant switch can enter
+/// (ECMA-334 2nd ed 15.7.2; 4th ed 15.7.2; C# 3.0 spec, 8.7.2;
+/// C# 4.0 spec, 8.7.2; ECMA-334 5th ed 13.8.3; 6th ed 12.8.3; 7th ed 13.8.3).
 #[must_use]
 pub fn switch_section_reachability(
     expression: &BoundExpr,
     sections: &[BoundSwitchSection],
+    model: &Model,
 ) -> Option<Vec<bool>> {
     if sections
         .iter()
@@ -1635,7 +1709,7 @@ pub fn switch_section_reachability(
     {
         return None;
     }
-    let value = constant_int_value(expression)?;
+    let value = constant_value(expression, model).as_ref().and_then(literal_int_value)?;
     let has_default = sections
         .iter()
         .any(|section| section.labels.contains(&BoundSwitchLabel::Default));
@@ -2127,7 +2201,7 @@ impl<'a> Analyzer<'a> {
                 let has_default = sections
                     .iter()
                     .any(|section| section.labels.contains(&BoundSwitchLabel::Default));
-                let reachable = switch_section_reachability(expression, sections);
+                let reachable = switch_section_reachability(expression, sections, self.model);
                 self.break_frames.push(Vec::new());
                 let mut after = Flow::Exits;
                 for (index, section) in sections.iter().enumerate() {

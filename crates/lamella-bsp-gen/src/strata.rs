@@ -3332,8 +3332,8 @@ fn control_pin_key(
                 return Err(err(
                     line,
                     &format!(
-                        "control line '{}': active = '{s}' is not one of {} -- an unrecognized \
-                         level used to emit as active-high, which is a claim nobody made",
+                        "control line '{}': active = '{s}' is not one of {} -- emitting an \
+                         unrecognized level as active-high would be a claim nobody made",
                         pin.name,
                         ACTIVE_LEVELS.join(", ")
                     ),
@@ -8971,10 +8971,10 @@ fn resolve_uart_sam3x(
 /// Per pin rather than per binding, and that is the whole point of the shape. A uart's two pins
 /// need not share anything: the F746G-DISCO transmits on port A and receives on port B, so its
 /// two pins have different port gates, different MODER registers and different alternate-function
-/// registers. An earlier shape folded both pins into one mask per register -- one write covering
-/// both -- which is a real optimization and is only valid when the pins happen to coincide. This
-/// states each pin on its own terms; where they do coincide, the two writes hit the same register
-/// and the result is identical.
+/// registers. Folding both pins into one mask per register -- one write covering both -- is a real
+/// optimization and is only valid when the pins happen to coincide. This states each pin on its
+/// own terms; where they do coincide, the two writes hit the same register and the result is
+/// identical.
 struct StUartPin {
     port_rcc_en_reg: i64,
     port_rcc_en_mask: i64,

@@ -11,9 +11,8 @@ description = "A garbage-collection contract and its mark-compact collector: roo
 publish = false
 [dependencies]
 
-# Tests only, and one test only: `tests/the_backend_writes_what_this_crate_reads.rs` decodes bytes
-# produced by the emitter itself rather than by a copy of it. A dev-dependency does not reach a
-# consumer, so the crate stays the leaf its description claims.
+# Tests only: they decode bytes produced by the emitter itself rather than by a copy of it. A
+# dev-dependency does not reach a consumer, so the crate stays the leaf its description claims.
 [dev-dependencies]
 lamella-aot = { path = "../lamella-aot" }
 

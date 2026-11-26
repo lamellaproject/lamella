@@ -13,6 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+lamella-runner = { path = "../lamella-runner", default-features = false }
 lamella-load = { path = "../lamella-load" }
 lamella-metadata = { path = "../lamella-metadata" }
 lamella-cil-runtime = { path = "../lamella-cil-runtime" }

@@ -2,9 +2,8 @@
 
 use crate::symbols::{MethodSymbol, Model};
 use crate::special::SpecialType;
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 #[cfg(test)]
 use alloc::borrow::ToOwned;
@@ -31,18 +30,13 @@ pub(crate) fn infer_method_type_arguments(
     if !method.accepts_normal_count(arguments.len()) {
         return None;
     }
-    let names: BTreeSet<&str> = method
-        .type_parameters
-        .iter()
-        .map(|parameter| &**parameter)
-        .collect();
-    let mut pool = Pool::new(&names);
+    let mut pool = Pool::new(&method.type_parameters);
     for (argument, parameter) in arguments.iter().zip(&method.parameters) {
         if !relate(model, argument, parameter, &mut pool) {
             return None;
         }
     }
-    pool.complete(&method.type_parameters)
+    pool.complete()
 }
 
 /// The type arguments inferred for a `params` `method` called in its EXPANDED form (17.5.1.4): each
@@ -73,12 +67,7 @@ pub(crate) fn infer_expanded_type_arguments(
     let TypeSymbol::Array { element, rank: 1 } = &method.parameters[fixed] else {
         return None;
     };
-    let names: BTreeSet<&str> = method
-        .type_parameters
-        .iter()
-        .map(|parameter| &**parameter)
-        .collect();
-    let mut pool = Pool::new(&names);
+    let mut pool = Pool::new(&method.type_parameters);
     for (index, argument) in arguments.iter().enumerate() {
         let parameter = if index < fixed {
             &method.parameters[index]
@@ -89,7 +78,7 @@ pub(crate) fn infer_expanded_type_arguments(
             return None;
         }
     }
-    pool.complete(&method.type_parameters)
+    pool.complete()
 }
 
 /// The pooled inferences: at most one type per method type parameter, because 25.6.4 requires the
@@ -97,40 +86,23 @@ pub(crate) fn infer_expanded_type_arguments(
 /// inconsistency. Recording the conflict as a failure at the moment it appears is the same verdict
 /// the clause reaches after pooling, and it keeps the failing parameter identifiable.
 struct Pool<'a> {
-    /// The method's own type parameter names -- the ONLY names substitution may bind. A `T` that
-    /// belongs to the declaring TYPE is an ordinary type here, exactly as `!0` is not `!!0`.
-    names: &'a BTreeSet<&'a str>,
-    inferred: BTreeMap<&'a str, TypeSymbol>,
+    parameters: &'a [TypeParameterSymbol],
+    inferred: Vec<Option<TypeSymbol>>,
 }
 
 impl<'a> Pool<'a> {
-    fn new(names: &'a BTreeSet<&'a str>) -> Pool<'a> {
-        Pool {
-            names,
-            inferred: BTreeMap::new(),
-        }
+    fn new(parameters: &'a [TypeParameterSymbol]) -> Self {
+        Self { parameters, inferred: alloc::vec![None; parameters.len()] }
     }
 
-    /// Whether `name` is one of the METHOD's own type parameters -- the only names inference may
-    /// bind. A `T` belonging to the declaring type answers `false` here and is an ordinary type.
-    fn is_parameter(&self, name: &str) -> bool {
-        self.names.contains(name)
-    }
-
-    /// Records `ty` for the parameter named `name`; `false` when a DIFFERENT type is already
-    /// recorded (the pool is inconsistent, so inference fails for the whole method) or when `name`
-    /// is not one of this method's parameters at all.
-    ///
-    /// The key is looked up rather than taken from the caller, because the caller holds a name
-    /// borrowed from the PARAMETER TYPE it is walking and the map outlives that walk.
-    fn record(&mut self, name: &str, ty: &TypeSymbol) -> bool {
-        let Some(&key) = self.names.get(name) else {
+    fn record(&mut self, parameter: &TypeParameterSymbol, ty: &TypeSymbol) -> bool {
+        let Some(index) = self.parameters.iter().position(|declared| declared == parameter) else {
             return false;
         };
-        match self.inferred.get(key) {
+        match &self.inferred[index] {
             Some(existing) => existing == ty,
             None => {
-                self.inferred.insert(key, ty.clone());
+                self.inferred[index] = Some(ty.clone());
                 true
             }
         }
@@ -139,11 +111,8 @@ impl<'a> Pool<'a> {
     /// The pool as a full argument list, or `None` when it is INCOMPLETE -- some type parameter
     /// received no inference at all. `T Make<T>()` is the pure case: nothing in the argument list
     /// mentions `T`, every argument relates successfully, and the method is still uninferable.
-    fn complete(&self, parameters: &[Box<str>]) -> Option<Vec<TypeSymbol>> {
-        parameters
-            .iter()
-            .map(|parameter| self.inferred.get(&**parameter).cloned())
-            .collect()
+    fn complete(self) -> Option<Vec<TypeSymbol>> {
+        self.inferred.into_iter().collect()
     }
 }
 
@@ -153,7 +122,7 @@ impl<'a> Pool<'a> {
 fn relate(model: &Model, a: &TypeSymbol, p: &TypeSymbol, pool: &mut Pool<'_>) -> bool {
     let (mut a, mut p) = (a, p);
     loop {
-        if !involves(p, pool.names) {
+        if !involves(p, pool.parameters) {
             return true;
         }
         // An argument with NO TYPE OF ITS OWN -- a `default` literal, or a conditional or switch
@@ -190,12 +159,7 @@ fn relate(model: &Model, a: &TypeSymbol, p: &TypeSymbol, pool: &mut Pool<'_>) ->
                 }
                 _ => return false,
             },
-            TypeSymbol::Named(parts) => {
-                return match parts.split_first() {
-                    Some((name, [])) if pool.is_parameter(name) => pool.record(name, a),
-                    _ => false,
-                };
-            }
+            TypeSymbol::Parameter(parameter) => return pool.record(parameter, a),
             TypeSymbol::Instantiation { .. } => return relate_constructed(model, a, p, pool),
             TypeSymbol::ByRef(parameter_element) => match a {
                 TypeSymbol::ByRef(argument_element) => {
@@ -211,7 +175,7 @@ fn relate(model: &Model, a: &TypeSymbol, p: &TypeSymbol, pool: &mut Pool<'_>) ->
                 }
                 _ => return false,
             },
-            TypeSymbol::Special(_) | TypeSymbol::Error => return true,
+            TypeSymbol::Special(_) | TypeSymbol::Named(_) | TypeSymbol::Error => return true,
         }
     }
 }
@@ -286,29 +250,23 @@ fn is_sequence_interface(definition: &[Box<str>]) -> bool {
     )
 }
 
-/// Whether `ty` mentions any of `names` -- *"P does not involve any method type parameters"*, from
-/// the other side. Recurses through every position a parameter can hide in, the same set
-/// [`substitute`](crate::symbols) rewrites, because the two must agree about where a parameter can
-/// be: a position this misses is one that reports "nothing to infer" and then substitutes nothing.
-fn involves(ty: &TypeSymbol, names: &BTreeSet<&str>) -> bool {
+/// Whether the parameter type contains a variable declared by the method being inferred.
+fn involves(ty: &TypeSymbol, parameters: &[TypeParameterSymbol]) -> bool {
     match ty {
-        TypeSymbol::Named(parts) => {
-            matches!(parts.split_first(), Some((name, [])) if names.contains(&**name))
-        }
+        TypeSymbol::Parameter(parameter) => parameters.contains(parameter),
         TypeSymbol::Instantiation { arguments, .. } => {
-            arguments.iter().any(|argument| involves(argument, names))
+            arguments.iter().any(|argument| involves(argument, parameters))
         }
         TypeSymbol::Array { element, .. }
         | TypeSymbol::Pointer(element)
-        | TypeSymbol::ByRef(element) => involves(element, names),
-        TypeSymbol::Special(_) | TypeSymbol::Error => false,
+        | TypeSymbol::ByRef(element) => involves(element, parameters),
+        TypeSymbol::Special(_) | TypeSymbol::Named(_) | TypeSymbol::Error => false,
     }
 }
 
-/// A method type parameter's name as a symbol, for building the `T` a test relates against.
 #[cfg(test)]
-fn parameter_named(name: &str) -> TypeSymbol {
-    TypeSymbol::Named(alloc::vec![name.to_owned().into_boxed_str()].into_boxed_slice())
+fn method_parameter(position: u32, name: &str) -> TypeSymbol {
+    crate::TypeParameterOwner::SourceMethod { unit: 0, start: 0 }.parameter(position, name)
 }
 
 #[cfg(test)]
@@ -321,6 +279,7 @@ mod tests {
     fn method(type_parameters: &[&str], parameters: Vec<TypeSymbol>) -> MethodSymbol {
         MethodSymbol {
             is_accessor: false,
+            is_operator: false,
             return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
@@ -339,10 +298,8 @@ mod tests {
             conditional: Vec::new(),
             sets_required_members: false,
             uninstantiated_parameters: None,
-            type_parameters: type_parameters
-                .iter()
-                .map(|name| (*name).to_owned().into_boxed_str())
-                .collect(),
+            type_parameters: crate::TypeParameterOwner::SourceMethod { unit: 0, start: 0 }
+                .parameters(0, type_parameters.iter().copied()),
             type_parameter_constraints: Vec::new(),
         }
     }
@@ -365,8 +322,8 @@ mod tests {
     #[test]
     fn the_pool_must_be_complete_and_consistent_and_each_failure_is_its_own() {
         let model = Model::new();
-        let t = parameter_named("T");
-        let u = parameter_named("U");
+        let t = method_parameter(0, "T");
+        let u = method_parameter(1, "U");
         let cases: [(&str, MethodSymbol, Vec<TypeSymbol>, Option<Vec<TypeSymbol>>); 8] = [
             (
                 "one parameter, one argument",
@@ -429,7 +386,7 @@ mod tests {
     #[test]
     fn an_ordinary_parameter_beside_a_generic_one_infers_nothing_and_blocks_nothing() {
         let model = Model::new();
-        let symbol = method(&["T"], alloc::vec![parameter_named("T"), int()]);
+        let symbol = method(&["T"], alloc::vec![method_parameter(0, "T"), int()]);
         assert_eq!(
             infer_method_type_arguments(&model, &symbol, &alloc::vec![string(), int()]),
             Some(alloc::vec![string()])
@@ -443,7 +400,7 @@ mod tests {
     #[test]
     fn an_array_parameter_peels_rank_by_rank_and_refuses_a_non_array() {
         let model = Model::new();
-        let t = parameter_named("T");
+        let t = method_parameter(0, "T");
         let one = method(&["T"], alloc::vec![t.clone().into_array(1)]);
         assert_eq!(
             infer_method_type_arguments(&model, &one, &alloc::vec![int().into_array(1)]),
@@ -471,7 +428,7 @@ mod tests {
     #[test]
     fn an_array_parameter_takes_its_element_from_a_sequence_interface_and_only_those_three() {
         let model = Model::new();
-        let symbol = method(&["T"], alloc::vec![parameter_named("T").into_array(1)]);
+        let symbol = method(&["T"], alloc::vec![method_parameter(0, "T").into_array(1)]);
         let sequence = |name: &str| TypeSymbol::Instantiation {
             definition: ["System", "Collections", "Generic", name]
                 .iter()
@@ -506,7 +463,7 @@ mod tests {
     fn a_constructed_parameter_matches_through_a_base_class_and_nests() {
         let mut model = Model::new();
         let mut box_definition = TypeInfo::new("", "Box`1", TypeKind::Class);
-        box_definition.type_parameters = alloc::vec!["T".to_owned().into_boxed_str()];
+        box_definition.type_parameters = crate::TypeParameterOwner::SourceType(box_definition.name.clone()).parameters(0, ["T"].into_iter());
         model.insert(box_definition);
         let mut int_box = TypeInfo::new("", "IntBox", TypeKind::Class);
         int_box.base = Some(instantiation("Box", &[int()]));
@@ -515,7 +472,7 @@ mod tests {
 
         let symbol = method(
             &["T"],
-            alloc::vec![instantiation("Box", &[parameter_named("T")])],
+            alloc::vec![instantiation("Box", &[method_parameter(0, "T")])],
         );
         assert_eq!(
             infer_method_type_arguments(&model, &symbol, &alloc::vec![instantiation("Box", &[int()])]),
@@ -535,7 +492,7 @@ mod tests {
             &["T"],
             alloc::vec![instantiation(
                 "Box",
-                &[instantiation("Box", &[parameter_named("T")])]
+                &[instantiation("Box", &[method_parameter(0, "T")])]
             )],
         );
         assert_eq!(
@@ -556,7 +513,7 @@ mod tests {
     fn two_constructed_versions_of_one_interface_are_ambiguous_and_two_paths_to_one_are_not() {
         let mut model = Model::new();
         let mut interface = TypeInfo::new("", "IHas`1", TypeKind::Interface);
-        interface.type_parameters = alloc::vec!["T".to_owned().into_boxed_str()];
+        interface.type_parameters = crate::TypeParameterOwner::SourceType(interface.name.clone()).parameters(0, ["T"].into_iter());
         model.insert(interface);
 
         let mut two_versions = TypeInfo::new("", "Both", TypeKind::Class);
@@ -581,7 +538,7 @@ mod tests {
 
         let symbol = method(
             &["T"],
-            alloc::vec![instantiation("IHas", &[parameter_named("T")])],
+            alloc::vec![instantiation("IHas", &[method_parameter(0, "T")])],
         );
         let named = |name: &str| {
             TypeSymbol::Named(alloc::vec![name.to_owned().into_boxed_str()].into_boxed_slice())
@@ -604,8 +561,8 @@ mod tests {
         let symbol = method(
             &["T"],
             alloc::vec![
-                TypeSymbol::ByRef(Box::new(parameter_named("T"))),
-                parameter_named("T"),
+                TypeSymbol::ByRef(Box::new(method_parameter(0, "T"))),
+                method_parameter(0, "T"),
             ],
         );
         assert_eq!(
@@ -625,7 +582,7 @@ mod tests {
     #[test]
     fn the_expanded_form_relates_each_trailing_argument_to_the_element_type() {
         let model = Model::new();
-        let mut symbol = method(&["T"], alloc::vec![parameter_named("T").into_array(1)]);
+        let mut symbol = method(&["T"], alloc::vec![method_parameter(0, "T").into_array(1)]);
         symbol.is_params = true;
         assert_eq!(
             infer_method_type_arguments(&model, &symbol, &alloc::vec![int(), int(), int()]),
@@ -651,13 +608,13 @@ mod tests {
     fn the_declaring_types_parameter_is_not_the_methods_and_is_never_inferred() {
         let model = Model::new();
         let symbol = method(
-            &["U"],
-            alloc::vec![parameter_named("U"), parameter_named("T")],
+            &["T"],
+            alloc::vec![method_parameter(0, "T"), crate::TypeParameterOwner::SourceType("Holder`1".into()).parameter(0, "T")],
         );
         assert_eq!(
             infer_method_type_arguments(&model, &symbol, &alloc::vec![string(), int()]),
             Some(alloc::vec![string()]),
-            "U is inferred from its own argument; T is an ordinary type here"
+            "only the method parameter participates in inference"
         );
     }
 }

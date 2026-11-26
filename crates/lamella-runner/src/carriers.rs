@@ -221,6 +221,14 @@ impl<'a, 't> CarrierSet<'a, 't> {
         self.arbiter.owner_class()
     }
 
+    /// Whether the Lamella Link is served over a network: one of this set's carriers is a
+    /// [`Carrier::network`] one, whoever holds the session now. A board that serves the Link that
+    /// way keeps its network up when a program ends, so that new firmware and programs still reach it.
+    #[must_use]
+    pub fn serves_over_network(&self) -> bool {
+        self.carriers.iter().any(|carrier| matches!(carrier.class, ChannelClass::Network))
+    }
+
     /// Whether an incumbent is being probed for liveness right now.
     #[must_use]
     pub fn probing(&self) -> bool {
@@ -773,6 +781,24 @@ mod tests {
         uart.host_sends(msg::HELLO, 2, &[]);
         assert!(set.poll().unwrap().is_some(), "a cable takes the board at once");
         assert_eq!(set.max_inbound_payload(), Some(502), "the serial carrier's: a 512-byte ring's 511 bytes, less the framing");
+    }
+
+    #[test]
+    fn a_set_serves_the_link_over_a_network_while_one_of_its_carriers_is_a_network_one() {
+        let (mut uart_t, mut usb_t) = (Line::default(), Line::default());
+        let mut physical = [Carrier::physical(&mut uart_t), Carrier::physical(&mut usb_t)];
+        let set = CarrierSet::new(&mut physical, now_ms, windows()).expect("two carriers");
+        assert!(!set.serves_over_network(), "a serial line and a USB port");
+
+        let (mut serial_t, mut tcp_t) = (Line::default(), Line::default());
+        let mut mixed = [Carrier::physical(&mut serial_t), Carrier::network(&mut tcp_t)];
+        let set = CarrierSet::new(&mut mixed, now_ms, windows()).expect("two carriers");
+        assert!(set.serves_over_network(), "a socket beside a cable, though nobody holds the session");
+
+        let mut socket_t = Line::default();
+        let mut network_only = [Carrier::network(&mut socket_t)];
+        let set = CarrierSet::unclocked(&mut network_only).expect("one carrier");
+        assert!(set.serves_over_network(), "a socket alone");
     }
 
     #[test]

@@ -208,10 +208,10 @@ pub trait DapAccess {
     ///
     /// # The default is the race, deliberately, and it says so in the return
     ///
-    /// A probe that cannot drive the two lines together gets nRESET pulsed and `Ok(false)`, which
-    /// is what it was doing before this method existed. What changes is that the caller can now
-    /// ASK, so a path that needs the guarantee can name the reason it did not get it rather than
-    /// working by luck on the probes that happen to idle `SWCLK` low.
+    /// A probe that cannot drive the two lines together gets nRESET pulsed and `Ok(false)`: the
+    /// answer tells the caller whether the probe guarantees the sequence, so a path that needs the
+    /// guarantee can name the reason it did not get it rather than working by luck on the probes
+    /// that happen to idle `SWCLK` low.
     fn reset_extension(&mut self) -> Result<bool, ProbeError> {
         self.set_reset(true)?;
         self.set_reset(false)?;
@@ -262,13 +262,11 @@ pub trait DapAccess {
     /// implementation cannot accelerate the convenience and leave the primitive on the slow path.
     ///
     /// AN IMPLEMENTATION MUST WRITE EVERY SLOT OR RETURN `Err`. A PARTIAL FILL REPORTED AS `Ok`
-    /// IS THE ONE FORBIDDEN OUTCOME, and stating it here is load-bearing rather than pedantry: while
-    /// this returned a `Vec`, a short read came back as a SHORT VEC and callers caught it by
-    /// comparing lengths -- `stlink-flash`'s verify did exactly that, on the grounds that "a short
-    /// read is a failed verify, not a shorter one". A caller-provided buffer is always full length,
-    /// so that check can no longer fire and the guarantee has nowhere to live except here. An
-    /// implementation that filled a prefix and answered `Ok` would hand back a buffer that LOOKS
-    /// complete, with the untouched tail carrying whatever the caller left there.
+    /// IS THE ONE FORBIDDEN OUTCOME, and stating it here is load-bearing rather than pedantry: a
+    /// caller-provided buffer is always full length, so no caller can catch a short read by
+    /// comparing lengths, and the guarantee has nowhere to live except here. An implementation that
+    /// filled a prefix and answered `Ok` would hand back a buffer that LOOKS complete, with the
+    /// untouched tail carrying whatever the caller left there.
     fn read_ap_block_into(&mut self, address: u8, out: &mut [u32]) -> Result<(), ProbeError> {
         for slot in out.iter_mut() {
             *slot = self.read_ap(address)?;
@@ -432,10 +430,10 @@ pub trait TargetAccess {
     ///
     /// # The default is the race, deliberately, and it says so in the return
     ///
-    /// A probe that cannot drive the two lines together gets nRESET pulsed and `Ok(false)`, which
-    /// is what it was doing before this method existed. What changes is that the caller can now
-    /// ASK, so a path that needs the guarantee can name the reason it did not get it rather than
-    /// working by luck on the probes that happen to idle `SWCLK` low.
+    /// A probe that cannot drive the two lines together gets nRESET pulsed and `Ok(false)`: the
+    /// answer tells the caller whether the probe guarantees the sequence, so a path that needs the
+    /// guarantee can name the reason it did not get it rather than working by luck on the probes
+    /// that happen to idle `SWCLK` low.
     fn reset_extension(&mut self) -> Result<bool, ProbeError> {
         self.set_reset(true)?;
         self.set_reset(false)?;

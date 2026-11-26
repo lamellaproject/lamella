@@ -144,7 +144,7 @@ pub const SECTOR_LEN: usize = 512;
 /// Why a CSD register could not be turned into a capacity.
 ///
 /// Three distinct refusals rather than one, because they send a reader to three different places
-/// and an opaque failure here previously sent them to none of them.
+/// and one opaque failure would send them to none of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsdError {
     /// The `CSD_STRUCTURE` field holds a value the family does not define. Carries what was read.

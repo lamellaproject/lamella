@@ -28,6 +28,11 @@ pub enum DiagnosticKind {
         /// The offending character.
         character: char,
     },
+    /// A Unicode escape denotes a character outside the identifier grammar.
+    UnexpectedIdentifierEscape {
+        /// The escape as written, including the leading backslash.
+        spelling: Box<str>,
+    },
     /// An integer literal is larger than `ulong` can represent.
     IntegerLiteralTooLarge,
     /// `CS0594`: a real literal whose value is too large for its type, such as `1e400`, `1e40f` or
@@ -382,7 +387,8 @@ impl DiagnosticKind {
         match self {
             DiagnosticKind::VoidByReference => 1547,
             DiagnosticKind::UnterminatedDelimitedComment => 1035,
-            DiagnosticKind::UnexpectedCharacter { .. } => 1056,
+            DiagnosticKind::UnexpectedCharacter { .. }
+            | DiagnosticKind::UnexpectedIdentifierEscape { .. } => 1056,
             DiagnosticKind::IntegerLiteralTooLarge => 1021,
             DiagnosticKind::RealLiteralOutOfRange { .. } => 594,
             DiagnosticKind::MalformedNumericLiteral => 1013,
@@ -480,6 +486,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::UnterminatedDelimitedComment => f.write_str("End-of-comment expected"),
             DiagnosticKind::UnexpectedCharacter { character } => {
                 write!(f, "Unexpected character '{character}'")
+            }
+            DiagnosticKind::UnexpectedIdentifierEscape { spelling } => {
+                write!(f, "Unexpected character '{spelling}'")
             }
             DiagnosticKind::IntegerLiteralTooLarge => f.write_str("Integer constant is too large"),
             DiagnosticKind::RealLiteralOutOfRange { type_name } => write!(

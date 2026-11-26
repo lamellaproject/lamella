@@ -3,7 +3,7 @@
 use lamella_assemble::{Diagnostic, LineMap, compile_source_with, compile_sources_with};
 use lamella_metadata::Assembly;
 use lamella_syntax::decode::decode_source;
-use lamella_syntax::lexer::{LexOptions, Normalization, NullableOption, OutputKind};
+use lamella_syntax::lexer::{LexOptions, Normalization, NullableOption, OutputKind, line_directives};
 use lamella_syntax::version::{Feature, LanguageVersion, LanguageVersionError};
 use std::process::ExitCode;
 
@@ -308,7 +308,7 @@ fn compile(options: &Options) -> Result<bool, String> {
             options.emit_debug,
             options.lex.clone(),
         );
-        print_diagnostics(source_path, &text, &result.diagnostics);
+        print_diagnostics(source_path, &text, &options.lex, &result.diagnostics);
         return match result.image {
             Some(image) => {
                 publish(&output, &image, result.pdb.as_deref())?;
@@ -349,7 +349,7 @@ fn compile(options: &Options) -> Result<bool, String> {
     );
     let mut any_error = false;
     for ((text, path), diagnostics) in sources.iter().zip(&result.diagnostics) {
-        print_diagnostics(path, text, diagnostics);
+        print_diagnostics(path, text, &options.lex, diagnostics);
         any_error |= diagnostics.iter().any(Diagnostic::is_error);
     }
     match result.image {
@@ -373,17 +373,36 @@ fn compile(options: &Options) -> Result<bool, String> {
 }
 
 /// Prints one source's diagnostics in csc's `path(line,col): severity CSxxxx:` form.
-fn print_diagnostics(path: &str, text: &str, diagnostics: &[Diagnostic]) {
+fn print_diagnostics(path: &str, text: &str, options: &LexOptions, diagnostics: &[Diagnostic]) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    let original_path = std::path::Path::new(path);
     let lines = LineMap::new(text);
+    let mappings: Vec<_> = line_directives(text, options)
+        .into_iter()
+        .map(|directive| {
+            let (physical_line, _) = lines.position(text, directive.position);
+            let file = directive.file.map(|span| original_path.with_file_name(span.slice(text)));
+            (physical_line + 1, directive.line, file)
+        })
+        .collect();
     for diagnostic in diagnostics {
-        let (line, column) = lines.position(text, diagnostic.span.start);
+        let (mut line, column) = lines.position(text, diagnostic.span.start);
+        let mut path = original_path;
+        let preceding = mappings.partition_point(|(first, _, _)| *first <= line);
+        if let Some((first, Some(number), file)) = mappings[..preceding].last() {
+            line = number.saturating_add(line - first);
+            path = file.as_deref().unwrap_or(original_path);
+        }
         let severity = if diagnostic.is_error() {
             "error"
         } else {
             "warning"
         };
         println!(
-            "{path}({line},{column}): {severity} {}{:04}: {}",
+            "{}({line},{column}): {severity} {}{:04}: {}",
+            path.display(),
             diagnostic.namespace.prefix(),
             diagnostic.code,
             diagnostic.message

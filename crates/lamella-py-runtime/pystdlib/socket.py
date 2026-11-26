@@ -269,9 +269,9 @@ class socket:
 
 
 def create_connection(address, timeout=None):
-    # CPython's convenience constructor. `timeout` used to be accepted and REFUSED here, because a
-    # connection that silently never times out is the failure this signature is usually reached for.
-    # There is a timeout surface now, so it is applied instead.
+    # CPython's convenience constructor. `timeout` is applied to the socket once it is connected, so
+    # its reads and writes time out. Unlike CPython's, the connection attempt itself is not bounded
+    # by it: the socket connects first and takes the timeout after.
     made = socket(AF_INET, SOCK_STREAM)
     made.connect(address)
     if timeout is not None:

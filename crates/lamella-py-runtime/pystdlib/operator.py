@@ -202,7 +202,7 @@ def index(a=_MISSING, /, *extra, **kwargs):
         else:
             warnings.warn('__index__ returned non-int (type %s).  The ability to return an '
                           'instance of a strict subclass of int is deprecated, and may be '
-                          'removed in a future version of Python.'  # hygiene-allow: CPython's text
+                          'removed in a future version of Python.'
                           % type(result).__name__, DeprecationWarning)
         return int.__index__(result)
     raise TypeError('__index__ returned non-int (type %s)' % type(result).__name__)

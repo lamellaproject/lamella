@@ -101,14 +101,14 @@ impl Reconnection {
     }
 }
 
-/// What a stored network does when the board starts. No setting holds the program's start for the
+/// What a stored network does when a program starts. No setting holds the program's start for the
 /// network: a program that needs the network waits for it itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BootConnection {
     /// Join in the background; the program starts at once.
     Background = 0,
-    /// Retired: "join before the program starts". A stored record may still hold it, and the board
-    /// follows it as [`BootConnection::Background`]; no seam integer names it, and a write stores
+    /// The setting a stored boot byte of 1 holds: the board follows it as
+    /// [`BootConnection::Background`], no seam integer names it, and a write stores
     /// [`BootConnection::Background`] in its place.
     BeforeMain = 1,
     /// Do not join; the program joins by calling for the stored network.
@@ -116,8 +116,7 @@ pub enum BootConnection {
 }
 
 impl BootConnection {
-    /// The setting a seam integer names, or `None` for an integer that names none. The retired 1
-    /// names none.
+    /// The setting a seam integer names, or `None` for an integer that names none, 1 among them.
     #[must_use]
     pub fn from_code(code: i32) -> Option<Self> {
         match code {
@@ -127,8 +126,8 @@ impl BootConnection {
         }
     }
 
-    /// The setting the board follows for this one: the retired [`BootConnection::BeforeMain`] is
-    /// followed as [`BootConnection::Background`], and every other setting as itself.
+    /// The setting the board follows for this one: [`BootConnection::BeforeMain`] is followed as
+    /// [`BootConnection::Background`], and every other setting as itself.
     #[must_use]
     pub fn in_effect(self) -> Self {
         match self {
@@ -236,8 +235,8 @@ pub struct StoredNetwork {
     pub security: u8,
     /// What the radio does if the link is lost.
     pub reconnection: Reconnection,
-    /// What the network does when the board starts: the setting the board follows, never the
-    /// retired [`BootConnection::BeforeMain`].
+    /// What the network does when a program starts: the setting the board follows, never
+    /// [`BootConnection::BeforeMain`].
     pub boot: BootConnection,
 }
 
@@ -311,8 +310,8 @@ pub trait WifiControl {
     /// new ones are written; a write of the values already stored writes nothing.
     fn record_write(&mut self, network: JoinRequest<'_>) -> RecordWrite;
 
-    /// Changes the boot setting of the stored network. The retired [`BootConnection::BeforeMain`] is
-    /// stored as [`BootConnection::Background`].
+    /// Changes the boot setting of the stored network. [`BootConnection::BeforeMain`] is stored as
+    /// [`BootConnection::Background`].
     fn record_set_boot(&mut self, boot: BootConnection) -> RecordWrite;
 
     /// Erases the stored network. Returns whether the storage now holds none.
@@ -323,18 +322,18 @@ pub trait WifiControl {
 mod tests {
     use super::*;
 
-    /// A seam integer names the two settings a program may choose, and never the retired 1.
+    /// A seam integer names the two settings a program may choose, and never 1.
     #[test]
-    fn a_seam_integer_names_background_or_on_connect_and_never_the_retired_setting() {
+    fn a_seam_integer_names_background_or_on_connect_and_never_before_main() {
         assert_eq!(BootConnection::from_code(0), Some(BootConnection::Background));
         assert_eq!(BootConnection::from_code(1), None);
         assert_eq!(BootConnection::from_code(2), Some(BootConnection::OnConnect));
         assert_eq!(BootConnection::from_code(3), None);
     }
 
-    /// The retired setting is followed as background; the others as themselves.
+    /// `BeforeMain` is followed as background; the others as themselves.
     #[test]
-    fn the_retired_setting_is_followed_as_background() {
+    fn before_main_is_followed_as_background() {
         assert_eq!(BootConnection::BeforeMain.in_effect(), BootConnection::Background);
         assert_eq!(BootConnection::Background.in_effect(), BootConnection::Background);
         assert_eq!(BootConnection::OnConnect.in_effect(), BootConnection::OnConnect);

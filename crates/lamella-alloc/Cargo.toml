@@ -8,5 +8,8 @@ authors.workspace = true
 description = "A no-GC bump allocator for bare-metal Lamella targets (a #[global_allocator])."
 publish = false
 
+[features]
+aot-local-memory = []
+
 [lints]
 workspace = true

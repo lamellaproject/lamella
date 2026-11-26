@@ -113,10 +113,9 @@ lamella-wire = { path = "../lamella-wire" }
 # (MemoryBlockDevice + format + FatFs) and prove the mount-provider seam end to end over a real fs.
 lamella-fs-fat = { path = "../lamella-fs-fat", features = ["format"] }
 # The acceptance instrument builds the monomorphizer's instantiation-set parameter with the REAL
-# collector rather than a second one. It used to reach it through a `lamella-aot` dev-dependency,
-# with a comment saying the line goes away when the collector is extracted to a leaf both tiers can
-# consume. IT WAS EXTRACTED: `lamella_aot::generics` is now literally `pub use lamella_generics`,
-# so the edge to the AOT backend was buying a re-export and pulling a code generator behind it.
+# collector rather than a second one, and reaches it here directly: `lamella_aot::generics` is
+# literally `pub use lamella_generics`, so an edge to the AOT backend would buy a re-export and pull
+# a code generator behind it.
 #
 # Listed here as well as in `[dependencies]` because there it is OPTIONAL (the `generics`
 # capability) and a test must compile on a build that does not select it.

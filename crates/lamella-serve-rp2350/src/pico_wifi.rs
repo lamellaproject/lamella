@@ -2,19 +2,22 @@
 //! and 29, the same on the Pico 2 W, the Pico Plus 2 W and the Pico LiPo 2 XL W): the radio's
 //! controller, made once and kept in a static for every program the firmware runs, as the network
 //! device a program's stack drives and the Wi-Fi seam a program's classes reach. The radio stays off
-//! until something asks for it: the board's start, when the network it stores joins in the
+//! until something asks for it: a program's start, when the network the board stores joins in the
 //! background, or a program's join. Nothing waits for it: the program starts at once, and the passes
-//! of its stack bring the radio up and join beside it. The driver, its PIO engine, the station and
-//! the controller that makes them one are their own crates; this file is only what is specific to the
-//! firmware -- the images the build provided, the clock, the random seed, the slot the driver reads a
-//! credential from, and the static it all lives in.
+//! of its stack bring the radio up and join beside it. When a program ends, the board leaves the
+//! network and powers the radio off, so each program finds the radio as the board's first program
+//! found it; a reset -- after a fault, or one that takes the board back from a program -- lowers the
+//! radio's power line first, and so does the board's start. The driver, its PIO engine, the station
+//! and the controller that makes them one are their own crates; this file is only what is specific to
+//! the firmware -- the images the build provided, the clock, the random seed, the slot the driver
+//! reads a credential from, and the static it all lives in.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use lamella_net_core::wifi::{BootConnection, WifiControl};
+use lamella_net_core::wifi::WifiControl;
 use lamella_wifi_cyw4343x::gspi::Gspi;
 use lamella_wifi_cyw4343x::rp2350::PioWire;
 use lamella_wifi_cyw4343x::{Clock, Micros};
@@ -117,18 +120,26 @@ impl CredentialSlot<'static> for StaticSlot {
 
 static mut WIFI: Option<WifiController> = None;
 
-/// Make the radio's controller and start what the board's stored network asks for at start, exactly
-/// once, waiting for nothing: a network that joins in the background powers the radio here, and the
-/// passes of the program's stack bring it up and join beside the program; any other start leaves the
-/// radio off until a program joins a network. `clk_sys_hz` is the system clock the PIO engine runs
-/// on, as the firmware read it off the clock tree; `records` is the board's storage for its network.
-/// State is available through the controller; setup writes no console output. Later calls return
-/// at once, whatever the first one found.
+/// The radio's part of a program's start, waiting for nothing: the controller is made the first time,
+/// and the board's stored start setting is applied at every program's start. A network that joins in
+/// the background powers the radio here, and the passes of the program's stack bring it up and join
+/// beside the program; any other start leaves the radio off until the program joins a network.
+/// `clk_sys_hz` is the system clock, which the PIO engine runs on (RP2350 datasheet 11.5.5: "PIO runs
+/// off the system clock"), as the firmware read it off the clock tree; `records` is the board's
+/// storage for its network, kept from the first call. State is available through the controller;
+/// setup writes no console output.
 pub fn start_wifi(clk_sys_hz: u32, records: Box<dyn RecordStore>) {
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
-    if ATTEMPTED.swap(true, Ordering::Relaxed) {
-        return;
+    if !ATTEMPTED.swap(true, Ordering::Relaxed) {
+        make_controller(clk_sys_hz, records);
     }
+    if let Some(wifi) = controller_mut() {
+        wifi.program_start();
+    }
+}
+
+/// Makes the radio's controller, unless the clock is stopped.
+fn make_controller(clk_sys_hz: u32, records: Box<dyn RecordStore>) {
     let start = crate::systick_clock::now_us();
     let mut spins = 0u32;
     while crate::systick_clock::now_us() == start {
@@ -148,24 +159,41 @@ pub fn start_wifi(clk_sys_hz: u32, records: Box<dyn RecordStore>) {
         )
     };
     wifi.station_mut().seed_with(hardware_seed);
-    boot_join(wifi);
 }
 
-/// The join the board starts with its first program: the stored network, as its boot setting says.
-/// It powers the radio; nothing waits for it. Any other start -- no network stored, or one whose
-/// setting leaves the join to a program -- leaves the radio off.
-fn boot_join(wifi: &mut WifiController) {
-    match wifi.stored_boot() {
-        Some(BootConnection::OnConnect) | None => {}
-        Some(_) => {
-            wifi.begin_stored();
-        }
+/// The radio's part of a program's end, whether the program returned, was stopped or failed: the
+/// board leaves the network, waiting a quarter of a second at most for the radio to say it left, then
+/// powers the radio off whatever it answered. The next program's start, or its join, powers it again.
+/// A firmware calls it unless it serves the Lamella Link over the network, which the board must then
+/// stay on to be given its next program. `meanwhile` runs on every pass of the wait for the radio:
+/// work of the firmware's own that cannot stop for a quarter of a second, such as reading the UART,
+/// whose receive queue holds 32 characters (RP2350 datasheet 12.1.2.5), under 3 ms at 115,200 baud,
+/// and loses the next while it is full (12.1.3.2.4).
+pub fn program_end(meanwhile: &mut dyn FnMut()) {
+    if let Some(wifi) = controller_mut() {
+        wifi.power_off_with(meanwhile);
     }
+}
+
+/// Lowers the radio's power line at once, through the SIO's clear register alone (RP2350 datasheet
+/// 3.1.11, GPIO_OUT_CLR: "Perform an atomic bit-clear on GPIO_OUT"; the line follows it while the pin
+/// has the SIO function, 3.1.3), for a path that resets the board -- a fault, a host taking the board
+/// back from a program, a start from a reset -- and at the board's start, for a reset this firmware
+/// did not make, such as a debug probe's. It reads nothing and touches nothing else, so a fault
+/// handler may call it.
+pub fn lower_power_line() {
+    use lamella_wifi_cyw4343x::rp2350::{PIN_POWER, SIO, SIO_GPIO_OUT_CLR};
+    unsafe { core::ptr::write_volatile((SIO + SIO_GPIO_OUT_CLR) as *mut u32, 1 << PIN_POWER) };
 }
 
 /// The radio's controller, once [`start_wifi`] has made it.
 fn controller() -> Option<&'static WifiController> {
     unsafe { (*core::ptr::addr_of!(WIFI)).as_ref() }
+}
+
+/// The radio's controller, mutably, once [`start_wifi`] has made it.
+fn controller_mut() -> Option<&'static mut WifiController> {
+    unsafe { (*core::ptr::addr_of_mut!(WIFI)).as_mut() }
 }
 
 /// Whether [`start_wifi`] made the radio's controller, whatever the radio is doing: off, starting,

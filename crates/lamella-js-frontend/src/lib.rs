@@ -66,6 +66,25 @@ pub(crate) use alloc::{format, vec};
 /// engine's version would be a second place for one fact, and the two would drift.
 pub const ENGINE_VERSION: u16 = 1;
 
+/// **The one number a board states for this engine's programs, and the only one it runs.**
+///
+/// A board loads one format per runtime, a pre-release one (bit 15 set) compared for equality, so
+/// this stands for the pair a program depends on: the artifact format it was written in
+/// ([`lamella_js_bytecode::FORMAT_VERSION`]) and the engine it needs ([`ENGINE_VERSION`]). It
+/// changes whenever either does, and a test fails until it has.
+pub const IMAGE_FORMAT: u16 = 0x8001;
+
+/// The image format of the program `program` holds: [`IMAGE_FORMAT`] when it was written in this
+/// engine's format for this engine, and `None` for anything else, including bytes that are not a
+/// program at all.
+#[must_use]
+pub fn image_format(program: &[u8]) -> Option<u16> {
+    let artifact = lamella_js_bytecode::Artifact::open(program).ok()?;
+    let versions = artifact.versions();
+    let this_engines = versions.format == lamella_js_bytecode::FORMAT_VERSION && versions.min_engine == ENGINE_VERSION;
+    this_engines.then_some(IMAGE_FORMAT)
+}
+
 pub mod absence;
 pub(crate) mod abstract_ops;
 pub mod ast;

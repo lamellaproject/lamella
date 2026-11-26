@@ -991,6 +991,7 @@ fn lower_module_to_image(
         crate::stringgen::lower_string_equals(&mut program);
         crate::stringgen::lower_string_concat(&mut program, None);
         crate::stringgen::lower_int_to_string(&mut program, None);
+        crate::build::lower_array_store_type_tests(&mut program);
     }
     let funcs: &[Function] = &program;
     if !tolerant {
@@ -1123,7 +1124,7 @@ fn lower_module_to_image(
                     vtable: descriptor_vtable(descriptors, handle, externs),
                     words: words.to_vec(),
                     itable: descriptor_itable(descriptors, handle, externs),
-                    base: descriptors.iter().find(|m| m.handle == handle).and_then(|m| m.base),
+                    base: descriptors.iter().find(|m| m.handle == handle).and_then(TypeMeta::descriptor_link),
                     element: None,
                 });
                 type_desc_labels.push((handle, label));
@@ -1143,7 +1144,7 @@ fn lower_module_to_image(
                 vtable: descriptor_vtable(descriptors, handle, externs),
                 words: words.to_vec(),
                 itable: descriptor_itable(descriptors, handle, externs),
-                base: descriptors.iter().find(|m| m.handle == handle).and_then(|m| m.base),
+                base: descriptors.iter().find(|m| m.handle == handle).and_then(TypeMeta::descriptor_link),
                 element: None,
             });
             type_desc_labels.push((handle, label));
@@ -1231,7 +1232,7 @@ fn lower_module_to_image(
                         vtable: descriptor_vtable(descriptors, element, externs),
                         words: words.to_vec(),
                         itable: descriptor_itable(descriptors, element, externs),
-                        base: meta.and_then(|m| m.base),
+                        base: meta.and_then(TypeMeta::descriptor_link),
                         element: None,
                     });
                     type_desc_labels.push((element, label));
@@ -1243,7 +1244,7 @@ fn lower_module_to_image(
                         vtable: Vec::new(),
                         words: alloc::vec![0, 0, descriptor_tag(descriptors, element), 0],
                         itable: Vec::new(),
-                        base: meta.and_then(|m| m.base),
+                        base: meta.and_then(TypeMeta::descriptor_link),
                         element: None,
                     });
                     type_desc_labels.push((element, label));
@@ -1593,11 +1594,15 @@ fn lower_object_relocatable(
     crate::stringgen::lower_string_concat(&mut expanded, qualifiers.string);
     crate::stringgen::lower_int_to_string(&mut expanded, qualifiers.string);
     crate::stringgen::lower_write_int(&mut expanded);
-    let owned_names: Vec<alloc::string::String> = names
+    let mut owned_names: Vec<alloc::string::String> = names
         .iter()
         .map(|s| alloc::string::String::from(*s))
         .chain((names.len()..expanded.len()).map(|i| alloc::format!("__lamella_strgen_{i}")))
         .collect();
+    if crate::build::lower_array_store_type_tests(&mut expanded) {
+        let owner = qualifiers.own.as_deref().unwrap_or("program");
+        owned_names.push(alloc::format!("__lamella_array_store_type_test_{owner}"));
+    }
     let names: Vec<&str> = owned_names.iter().map(|s| s.as_str()).collect();
     let names = names.as_slice();
     let program: Vec<Function> = expanded
@@ -2122,6 +2127,7 @@ fn lower_function_body(
             matches!(
                 i,
                 Inst::FuncAddr { .. }
+                    | Inst::LocalAlloc { .. }
                     | Inst::CallIndirect { .. }
                     | Inst::InvokeDelegate { .. }
                     | Inst::CallVirtual { .. }
@@ -2130,6 +2136,7 @@ fn lower_function_body(
                     | Inst::InterfaceFuncAddr { .. }
                     | Inst::LoadTypeDesc { .. }
                     | Inst::TypeDescAddr { .. }
+                    | Inst::TypeDescLiteral { .. }
                     | Inst::CastClassScan { .. }
                     | Inst::InterfaceHasTag { .. }
                     | Inst::InterfaceHasArrayElementTag { .. }
@@ -2353,9 +2360,7 @@ fn emit_call(
     callee: u32,
 ) -> Result<(), LowerError> {
     if relocate {
-        relocs.push((enc.position(), callee));
-        enc.auipc(Reg::RA, 0);
-        enc.jalr(Reg::RA, Reg::RA, 0);
+        emit_relocated_call(enc, relocs, callee);
     } else {
         let label = *func_labels
             .get(callee as usize)
@@ -2363,6 +2368,12 @@ fn emit_call(
         enc.jal(Reg::RA, label);
     }
     Ok(())
+}
+
+fn emit_relocated_call(enc: &mut Encoder, relocs: &mut Vec<(u32, u32)>, callee: u32) {
+    relocs.push((enc.position(), callee));
+    enc.auipc(Reg::RA, 0);
+    enc.jalr(Reg::RA, Reg::RA, 0);
 }
 
 /// Lowers one value-defining instruction into its assigned register.
@@ -2737,11 +2748,23 @@ fn lower_function_spilled(
     line_table: &mut Vec<(u32, u32)>,
 ) -> Result<Option<MethodRecordInfo>, LowerError> {
     let saves_scratch = matches!(profile, RiscvProfile::Rv32ec);
+    let local_memory = if func.uses_local_memory() {
+        if !relocate {
+            return Err(LowerError::ControlFlowUnsupported);
+        }
+        Some((
+            EXTERN_SYMBOL_FLAG | intern_extern(externs, "lamella_local_alloc"),
+            EXTERN_SYMBOL_FLAG | intern_extern(externs, "lamella_local_release"),
+        ))
+    } else {
+        None
+    };
     let has_calls = func.blocks.iter().any(|b| {
         b.insts.iter().any(|(r, i)| {
             matches!(
                 i,
                 Inst::Call { .. }
+                    | Inst::LocalAlloc { .. }
                     | Inst::Alloc { .. }
                     | Inst::AllocLike { .. }
                     | Inst::AllocDescribed { .. }
@@ -2775,7 +2798,14 @@ fn lower_function_spilled(
         .unwrap_or(0);
     let out_args_bytes = out_args_words as i32 * 4;
     let (offsets, used) = spilled_slot_offsets(func, out_args_bytes);
-    let ra_off = used;
+    let local_head = used;
+    let ra_off = used + i32::from(local_memory.is_some()) * 4;
+    let release_local_memory = |enc: &mut Encoder, relocs: &mut Vec<(u32, u32)>| {
+        if let Some((_, release)) = local_memory {
+            slot_addr(enc, Reg::A0, local_head);
+            emit_relocated_call(enc, relocs, release);
+        }
+    };
     let scratch_off = ra_off + has_calls as i32 * 4;
     let returns_sret = func
         .ret
@@ -2790,7 +2820,7 @@ fn lower_function_spilled(
         matches!(i, Inst::InvokeDelegate { .. }) && value_words(&func.value_types, *result) >= 2
     });
     let mc_off = sret_off + returns_sret as i32 * 4;
-    let frame = ((used
+    let frame = ((ra_off
         + has_calls as i32 * 4
         + saves_scratch as i32 * 4
         + returns_sret as i32 * 4
@@ -2833,6 +2863,9 @@ fn lower_function_spilled(
     }
     if saves_scratch {
         slot_store(enc, spilled_scratch(profile), scratch_off);
+    }
+    if local_memory.is_some() {
+        slot_store(enc, Reg::ZERO, local_head);
     }
     let entry = &func.blocks[func.entry.index()];
     let mut arg_index = 0usize;
@@ -2896,6 +2929,14 @@ fn lower_function_spilled(
             if let Some(&cil) = source_map.get(index).and_then(|b| b.get(inst_pos)) {
                 line_table.push((enc.position(), cil));
             }
+            if let Inst::LocalAlloc { size } = inst {
+                let (alloc, _) = local_memory.ok_or(LowerError::ControlFlowUnsupported)?;
+                slot_addr(enc, Reg::A0, local_head);
+                slot_load(enc, Reg::A1, slot(*size));
+                emit_relocated_call(enc, relocs, alloc);
+                slot_store(enc, Reg::A0, slot(*result));
+                continue;
+            }
             lower_inst_spilled(
                 enc,
                 &slot,
@@ -2925,6 +2966,7 @@ fn lower_function_spilled(
         }
         match &block.terminator {
             Some(Terminator::Return(value)) => {
+                release_local_memory(enc, relocs);
                 if let Some(v) = value {
                     let words = value_words(&func.value_types, *v);
                     if words > 2 {
@@ -3009,6 +3051,13 @@ fn lower_function_spilled(
         let two_words = matches!(func.ret, Some(MirType::I64 | MirType::F64));
         let scratch = spilled_scratch(profile);
         emit_check_stubs(enc, &stubs, two_words, &mut statics_ptr_pool, relocate, |enc| {
+            if local_memory.is_some() {
+                release_local_memory(enc, relocs);
+                enc.li(Reg::A0, 0);
+                if two_words {
+                    enc.li(Reg::A1, 0);
+                }
+            }
             if has_calls {
                 slot_load(enc, Reg::RA, ra_off);
             }
@@ -3024,11 +3073,12 @@ fn lower_function_spilled(
     let mut ancestor = 0;
     while ancestor < type_desc_labels.len() {
         let handle = type_desc_labels[ancestor].0;
-        if let Some(base) = descriptors
-            .iter()
-            .find(|d| d.handle == handle)
-            .and_then(|d| d.base)
-        {
+        let meta = descriptors.iter().find(|d| d.handle == handle);
+        if let Some(pointee) = meta.and_then(|m| m.pointee) {
+            if crate::resolver::reference_handle_parts(pointee).is_none() {
+                descriptor_label(enc, pointee, descriptors, 0, &[], type_descs, type_desc_labels, externs);
+            }
+        } else if let Some(base) = meta.and_then(|m| m.base) {
             if crate::resolver::reference_handle_parts(base).is_none()
                 && !type_desc_labels.iter().any(|(h, _)| *h == base)
             {
@@ -3041,7 +3091,7 @@ fn lower_function_spilled(
                     base: descriptors
                         .iter()
                         .find(|d| d.handle == base)
-                        .and_then(|d| d.base),
+                        .and_then(TypeMeta::descriptor_link),
                     element: None,
                 });
                 type_desc_labels.push((base, label));
@@ -3494,7 +3544,7 @@ fn lower_inst_spilled(
                         base: descriptors
                             .iter()
                             .find(|m| m.handle == *handle)
-                            .and_then(|m| m.base),
+                            .and_then(TypeMeta::descriptor_link),
                         element: *element,
                     });
                     type_desc_labels.push((*handle, l));
@@ -3640,7 +3690,7 @@ fn lower_inst_spilled(
                         base: descriptors
                             .iter()
                             .find(|m| m.handle == *handle)
-                            .and_then(|m| m.base),
+                            .and_then(TypeMeta::descriptor_link),
                         element: *element,
                     });
                     type_desc_labels.push((*handle, l));
@@ -4111,7 +4161,7 @@ fn lower_inst_spilled(
                         base: descriptors
                             .iter()
                             .find(|m| m.handle == *handle)
-                            .and_then(|m| m.base),
+                            .and_then(TypeMeta::descriptor_link),
                         element: *element,
                     });
                     type_desc_labels.push((*handle, l));
@@ -4468,10 +4518,25 @@ fn lower_inst_spilled(
             slot_store(enc, t0, slot(result));
         }
         Inst::PInvoke { .. }
+        | Inst::ArrayStoreTypeTest { .. }
         | Inst::StringEquals { .. }
         | Inst::StringConcat { .. }
         | Inst::IntToString { .. } => return Err(LowerError::Unsupported),
-        Inst::TypeDescLiteral { .. } => return Err(LowerError::Unsupported),
+        Inst::TypeDescLiteral { handle, words, element, .. } => {
+            let (_, _, _) = crate::resolver::array_header(words).ok_or(LowerError::Unsupported)?;
+            let handle = TypeHandle(*handle);
+            let element = element.map(TypeHandle);
+            let label = descriptor_label(
+                enc, handle, descriptors, 0, &[], type_descs, type_desc_labels, externs,
+            );
+            let index = type_desc_labels.iter().position(|(h, _)| *h == handle).unwrap();
+            let desc = &mut type_descs[index];
+            desc.words = words.to_vec();
+            desc.words[2] = element.map_or(0, |e| descriptor_tag(descriptors, e));
+            desc.element = element;
+            emit_desc_words_addr(enc, t0, t1, handle, label, desc_ptr_pool, relocate);
+            slot_store(enc, t0, slot(result));
+        }
         Inst::SemihostWrite { text } => {
             if !relocate {
                 return Err(LowerError::Unsupported);
@@ -4500,7 +4565,7 @@ fn lower_inst_spilled(
             )?;
         }
         Inst::WriteInt { .. } => return Err(LowerError::Unsupported),
-        Inst::PyIntrinsic { .. } => return Err(LowerError::Unsupported),
+        Inst::PyIntrinsic { .. } | Inst::LocalAlloc { .. } => return Err(LowerError::Unsupported),
     }
     Ok(())
 }
@@ -4898,6 +4963,7 @@ fn descriptor_vtable(
                 .iter()
                 .map(|entry| match entry {
                     VtableEntry::Func(index) => Some(*index),
+                    VtableEntry::Membership => unreachable!("marker in a vtable"),
                     VtableEntry::Extern(symbol) => {
                         Some(EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol))
                     }
@@ -5069,6 +5135,9 @@ fn emit_descriptors(
             Some(label) => enc.emit_word_diff(desc.label, label),
             None => enc.emit_word(0),
         }
+        // The canonical Type object follows the name word. Its payload holds a
+        // relative descriptor link and the kind used by BaseType and unboxing.
+        // The flat image has no System.Type descriptor and writes a zero header.
         match type_header {
             Some(type_handle) => {
                 abs_desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | type_handle, 0));
@@ -5079,6 +5148,8 @@ fn emit_descriptors(
         let type_label = enc.new_label();
         enc.bind_label(type_label);
         enc.emit_word_diff(type_label, desc.label);
+        let meta = descriptors.iter().find(|m| m.handle == *handle);
+        enc.emit_word(u32::from(meta.map_or(0, |m| m.reflection_kind)));
         match (&name, name_label) {
             (Some(blob), Some(name_label)) => {
                 if let Some(string_handle) = string_header {
@@ -5258,7 +5329,7 @@ fn descriptor_label(
         base: descriptors
             .iter()
             .find(|d| d.handle == handle)
-            .and_then(|d| d.base),
+            .and_then(TypeMeta::descriptor_link),
         element: None,
     });
     type_desc_labels.push((handle, label));
@@ -5283,12 +5354,13 @@ fn descriptor_itable(
                 .iter()
                 .map(|(tag, impl_)| {
                     let target = match impl_ {
-                        VtableEntry::Func(index) => *index,
+                        VtableEntry::Func(index) => Some(*index),
+                        VtableEntry::Membership => None,
                         VtableEntry::Extern(symbol) => {
-                            EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol)
+                            Some(EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol))
                         }
                     };
-                    (*tag, Some(target))
+                    (*tag, target)
                 })
                 .collect()
         })
@@ -8236,6 +8308,8 @@ mod tests {
                 itable: Vec::new(),
                 base: None,
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -8246,6 +8320,8 @@ mod tests {
                 itable: Vec::new(),
                 base: Some(TypeHandle(1)),
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -8284,6 +8360,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -8362,6 +8440,8 @@ mod tests {
             itable: vec![(tag, VtableEntry::Func(1))],
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -8462,6 +8542,8 @@ mod tests {
                 itable: Vec::new(),
                 base: None,
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -8472,6 +8554,8 @@ mod tests {
                 itable: Vec::new(),
                 base: Some(TypeHandle(1)),
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -8482,6 +8566,8 @@ mod tests {
                 itable: Vec::new(),
                 base: Some(TypeHandle(2)),
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -8902,6 +8988,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: Some(alloc::vec![8, 0, 0x5151_5151, 0].into_boxed_slice()),
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -8992,6 +9080,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: Some(alloc::vec![8, 0, 0x5151_5151, 0].into_boxed_slice()),
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }
@@ -9029,15 +9119,16 @@ mod tests {
     }
 
     /// THE AMBIENT `System.String` DESCRIPTOR WORD, and the assertion that earns its place is not
-    /// "the symbol exists" -- a word hard-coded to 0 would pass that, and 0 is exactly the value the
-    /// defect produced. What is asserted is that the word RELOCATES to `System.String`'s descriptor.
+    /// "the symbol exists" -- a word hard-coded to 0 would pass that, and a zero word makes every
+    /// string seam return null instead of the string it was asked for. What is asserted is that the
+    /// word RELOCATES to `System.String`'s descriptor.
     ///
-    /// The program deliberately holds NO string literal and NO type names, which is the case that had
-    /// no descriptor laid at all before: the ensure-block fired only for `abs_desc_relocs` (literals)
-    /// or for name headers, so the word would have named an undefined symbol with a 0 addend. That
-    /// lands the reference on a descriptor's VTABLE rather than its WORDS -- a plausible descriptor
-    /// that is not one. The addend and the local definition are asserted for that reason, not for
-    /// tidiness.
+    /// The program deliberately holds NO string literal and NO type names, which is the case where
+    /// nothing else lays a descriptor: an ensure-block that fired only for `abs_desc_relocs`
+    /// (literals) or for name headers would leave the word naming an undefined symbol with a 0
+    /// addend. That lands the reference on a descriptor's VTABLE rather than its WORDS -- a plausible
+    /// descriptor that is not one. The addend and the local definition are asserted for that reason,
+    /// not for tidiness.
     #[test]
     fn a_program_lays_the_ambient_string_descriptor_word_over_system_strings_descriptor() {
         let handle = 7u32;
@@ -9081,7 +9172,7 @@ mod tests {
             .iter()
             .find(|r| r.offset == word.value)
             .expect(
-                "the ambient word must RELOCATE -- a bare 0 there is exactly the defect this fixes",
+                "the ambient word must RELOCATE -- a bare 0 there makes every string seam return null",
             );
         assert_eq!(
             reloc.symbol, desc as u32,

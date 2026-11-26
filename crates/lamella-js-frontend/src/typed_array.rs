@@ -3,7 +3,6 @@
 use crate::builtins::arg;
 use crate::interpreter::{Completion, Interpreter};
 use crate::object::{BinaryData, Element, Object, Property, PropertyKey, PropertyKind};
-use crate::string_value::JsString;
 use crate::value::{JsValue, ObjectId};
 use crate::{String, Vec};
 
@@ -35,7 +34,7 @@ pub(crate) fn canonical_numeric_index(key: &PropertyKey) -> Option<f64> {
     if rendered == "-0" {
         return Some(-0.0);
     }
-    let number = crate::abstract_ops::string_to_number(text);
+    let number = crate::abstract_ops::text_to_number(&rendered);
     (crate::abstract_ops::number_to_string(number) == rendered).then_some(number)
 }
 
@@ -496,7 +495,7 @@ fn from_buffer(
         Ok(offset) => offset,
         Err(abrupt) => return abrupt,
     };
-    if offset % width != 0 {
+    if offset % width as u64 != 0 {
         return interpreter
             .throw("RangeError", "the offset must be a multiple of the element size");
     }
@@ -514,25 +513,31 @@ fn from_buffer(
         Some(BinaryData::Buffer { bytes, .. }) => bytes.len(),
         _ => return interpreter.type_error("a typed array requires an ArrayBuffer"),
     };
+    // The offset and the length are `ToIndex` values (ECMA-262 17th ed, 23.2.5.1.3 steps 2 and
+    // 5.a), each at most 2^53 - 1 (7.1.22 step 2), and an element is at most 8 bytes (Table 70), so
+    // `offset + length * width` cannot wrap a `u64`, where it would wrap a 32-bit `usize`
+    // (23.2.5.1.3 steps 9.a and 9.b). Once both are within `total`, a `usize` holds them, and every
+    // element's byte position below the view's end does too.
+    let total_bytes = total as u64;
     let length = match requested {
         None => {
             if total % width != 0 {
                 return interpreter
                     .throw("RangeError", "the buffer length must be a multiple of the element size");
             }
-            if offset > total {
+            if offset > total_bytes {
                 return interpreter.throw("RangeError", "the offset is past the end of the buffer");
             }
-            (total - offset) / width
+            (total - offset as usize) / width
         }
         Some(length) => {
-            if offset + length * width > total {
+            if offset + length * width as u64 > total_bytes {
                 return interpreter.throw("RangeError", "the view is out of the buffer's bounds");
             }
-            length
+            length as usize
         }
     };
-    Completion::Normal(JsValue::Object(new_view(interpreter, element, buffer, offset, length)))
+    Completion::Normal(JsValue::Object(new_view(interpreter, element, buffer, offset as usize, length)))
 }
 
 /// `new Int8Array([1, 2, 3])` and `new Int8Array(otherTypedArray)`.
@@ -546,7 +551,7 @@ fn from_list(interpreter: &mut Interpreter, element: Element, source: &JsValue) 
 
 /// The half of `from_list` after the values are in hand, which the ITERABLE path also needs.
 fn from_values(interpreter: &mut Interpreter, element: Element, values: &[JsValue]) -> Completion {
-    let id = match allocate(interpreter, element, values.len()) {
+    let id = match allocate(interpreter, element, values.len() as u64) {
         Completion::Normal(JsValue::Object(id)) => id,
         other => return other,
     };
@@ -561,16 +566,19 @@ fn from_values(interpreter: &mut Interpreter, element: Element, values: &[JsValu
     Completion::Normal(JsValue::Object(id))
 }
 
-fn allocate(interpreter: &mut Interpreter, element: Element, length: usize) -> Completion {
-    let bytes = match length.checked_mul(element.width()) {
-        Some(bytes) => bytes,
-        None => return interpreter.throw("RangeError", "invalid typed array length"),
-    };
-    let buffer = match interpreter.new_array_buffer(bytes) {
+fn allocate(interpreter: &mut Interpreter, element: Element, length: u64) -> Completion {
+    // A `ToIndex` length is at most 2^53 - 1 (ECMA-262 17th ed, 7.1.22 step 2) and an element at
+    // most 8 bytes (Table 70), so the byte count (23.2.5.1.6 step 3) cannot wrap a `u64`. A count no
+    // `usize` holds is past the buffer limit as well, so it is given to the buffer as the largest
+    // `usize`, and the limit's RangeError, for a Data Block the engine cannot create (6.2.9.1 step
+    // 2), answers it on every target alike.
+    let bytes = length * element.width() as u64;
+    let buffer = match interpreter.new_array_buffer(usize::try_from(bytes).unwrap_or(usize::MAX)) {
         Ok(buffer) => buffer,
         Err(abrupt) => return abrupt,
     };
-    Completion::Normal(JsValue::Object(new_view(interpreter, element, buffer, 0, length)))
+    // The buffer holds `length` elements, so a `usize` holds the length.
+    Completion::Normal(JsValue::Object(new_view(interpreter, element, buffer, 0, length as usize)))
 }
 
 /// `TypedArraySpeciesCreate(exemplar, argList)` (23.2.4.3), and the
@@ -786,7 +794,10 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
             if offset + source_view.length as f64 > view.length as f64 {
                 return interpreter.throw("RangeError", "the source is longer than the target");
             }
-            let mut values = Vec::with_capacity(source_view.length);
+            let mut values = match interpreter.vector_with_room(source_view.length) {
+                Ok(values) => values,
+                Err(abrupt) => return abrupt,
+            };
             for index in 0..source_view.length {
                 values.push(get_element(interpreter, &source_view, index as f64));
             }
@@ -797,17 +808,35 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
             }
             return Completion::Normal(JsValue::Undefined);
         }
-        let values = match crate::builtins::array_like_to_vec(interpreter, &arg(arguments, 0)) {
-            Ok(values) => values,
+        let source = match arg(arguments, 0) {
+            source @ (JsValue::String(_) | JsValue::Object(_)) => source,
+            other => match interpreter.to_object(&other) {
+                Ok(id) => JsValue::Object(id),
+                Err(abrupt) => return abrupt,
+            },
+        };
+        let length = match interpreter.get_member(&source, &PropertyKey::from_str("length")) {
+            Completion::Normal(length) => length,
+            abrupt => return abrupt,
+        };
+        let length = match interpreter.to_number_value(&length) {
+            Ok(number) => crate::builtins::to_length(number),
             Err(abrupt) => return abrupt,
         };
-        if offset + values.len() as f64 > view.length as f64 {
+        if offset + length > view.length as f64 {
             return interpreter.throw("RangeError", "the source is longer than the target");
         }
-        for (index, value) in values.iter().enumerate() {
-            if let Err(abrupt) = set_element(interpreter, &view, offset + index as f64, value) {
+        let mut index = 0.0f64;
+        while index < length {
+            let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index));
+            let value = match interpreter.get_member(&source, &key) {
+                Completion::Normal(value) => value,
+                abrupt => return abrupt,
+            };
+            if let Err(abrupt) = set_element(interpreter, &view, offset + index, &value) {
                 return abrupt;
             }
+            index += 1.0;
         }
         Completion::Normal(JsValue::Undefined)
     });
@@ -949,7 +978,10 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
         if count > 0 && interpreter.buffer_is_detached(view.buffer) {
             return interpreter.type_error("this ArrayBuffer is detached");
         }
-        let mut taken = Vec::with_capacity(count);
+        let mut taken = match interpreter.vector_with_room(count) {
+            Ok(taken) => taken,
+            Err(abrupt) => return abrupt,
+        };
         for offset in 0..count {
             taken.push(get_element(interpreter, &view, (start + offset) as f64));
         }
@@ -1352,7 +1384,7 @@ fn same_type_result(
     interpreter: &mut Interpreter,
     view: &View,
 ) -> Result<(ObjectId, View), Completion> {
-    let id = match allocate(interpreter, view.element, view.length) {
+    let id = match allocate(interpreter, view.element, view.length as u64) {
         Completion::Normal(JsValue::Object(id)) => id,
         other => return Err(other),
     };
@@ -1380,7 +1412,7 @@ fn sorted_elements(
     view: &View,
     comparator: &JsValue,
 ) -> Result<Vec<JsValue>, Completion> {
-    let mut values = Vec::with_capacity(view.length);
+    let mut values = interpreter.vector_with_room(view.length)?;
     for index in 0..view.length {
         values.push(get_element(interpreter, view, index as f64));
     }
@@ -1557,9 +1589,7 @@ pub(crate) fn own_keys(interpreter: &Interpreter, id: ObjectId, view: &View) -> 
     let mut keys = Vec::new();
     if !interpreter.buffer_is_detached(view.buffer) {
         for index in 0..view.length {
-            keys.push(PropertyKey::String(JsString::from(
-                crate::abstract_ops::number_to_string(index as f64).as_str(),
-            )));
+            keys.push(PropertyKey::from_str(&crate::abstract_ops::number_to_string(index as f64)));
         }
     }
     for key in interpreter.object(id).own_keys() {

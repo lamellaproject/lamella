@@ -7,7 +7,7 @@ use alloc::rc::Rc;
 use crate::abstract_ops::{self as ops, Comparison, NeedsObjectProtocol};
 use crate::ast::*;
 use crate::object::{Callable, Object, Property, PropertyKey, PropertyKind};
-use crate::string_value::JsString;
+use crate::string_value::{JsString, JsStringBuilder, KeyText, STRING_BOX};
 use crate::source::Span;
 use crate::value::{JsValue, ObjectId, SymbolId};
 
@@ -467,9 +467,10 @@ pub struct RealmCensus {
 /// comfortably can still fail on the way it was reached** -- which is what these hints exist to
 /// skip, rather than to bound the realm.
 ///
-/// **THESE ARE HINTS AND NOT LIMITS.** A realm that grows past them still works and merely doubles
-/// from here, so the numbers being stale is a performance question rather than a correctness one.
-/// They are deliberately a little above the measured figures for that reason.
+/// **THESE ARE HINTS AND NOT LIMITS**, deliberately a little above the measured figures. The object
+/// table never doubles into place: it is built in fixed chunks (see `heap.rs`), so its hint sizes
+/// only the directory of chunks, and a program's objects add a chunk at a time. The native registry
+/// still doubles past its hint, which only a host's own functions can make it do.
 const REALM_OBJECT_HINT: usize = 512;
 const REALM_NATIVE_HINT: usize = 448;
 
@@ -766,11 +767,11 @@ pub struct GeneratorContext {
     /// A generator's environment is part of what is suspended, so a `var` written before a `yield`
     /// is still there afterwards. Deriving the body environment per resumption instead gives the
     /// right answer only when it happens to BE the parameter environment -- which
-    /// `body_environment` returns for a SIMPLE parameter list and not otherwise. Measured against a
-    /// conforming engine before this field existed: `function* g(a = 1) { var n = 0; yield 1;
-    /// n = n + 1; yield n; }` answered `undefined` where it must answer 1, while the same body with
-    /// a simple parameter list was correct. **A defect that is invisible until a parameter has a
-    /// default, a destructure or a rest.**
+    /// `body_environment` returns for a SIMPLE parameter list and not otherwise. With the body
+    /// environment rebuilt on resumption, `function* g(a = 1) { var n = 0; yield 1; n = n + 1;
+    /// yield n; }` would lose `n` and answer `undefined` where a conforming engine answers 1, while
+    /// the same body with a simple parameter list would be correct. **A defect that is invisible
+    /// until a parameter has a default, a destructure or a rest.**
     pub body_scope: Scope,
     /// Whether the parameter list was simple, which decides whether the body gets a variable
     /// environment of its own. Decided by the binding pass and CARRIED rather than recomputed, so
@@ -796,7 +797,7 @@ pub struct GeneratorContext {
 /// `expectedErrorConstructor.name`, so a built-in without a name fails tests that have nothing to do
 /// with naming.
 pub struct NativeFunction {
-    /// **BORROWED, NOT OWNED, AND THAT IS 413 ALLOCATIONS THE REALM NO LONGER MAKES.** Every
+    /// **BORROWED, NOT OWNED, AND THAT IS 413 ALLOCATIONS A REALM DOES NOT MAKE.** Every
     /// built-in's name is known when the engine is compiled, so the text belongs in constant data
     /// beside the function it names rather than in a `String` copied into the arena once per realm.
     ///
@@ -978,8 +979,8 @@ pub struct Intrinsics {
     ///
     /// A separate flag rather than a sentinel value, because `SymbolId` has no spare
     /// representation: `SymbolId(0)` is the FIRST symbol the realm allocates, so "unset" and
-    /// "`Symbol.iterator`" are the same bits. That collision is exactly what made reading a slot
-    /// too early write a property under a valid, wrong key instead of failing.
+    /// "`Symbol.iterator`" are the same bits: reading a slot too early would write a property under
+    /// a valid, wrong key -- the iterator's -- instead of failing.
     pub well_known_symbols_ready: bool,
 }
 
@@ -988,10 +989,11 @@ pub struct Intrinsics {
 ///
 /// **A WELL-KNOWN SYMBOL PRESENT BUT NEVER CONSULTED IS WORSE THAN A MISSING ONE.**
 /// `Symbol.toPrimitive` defined and ignored makes a program's conversion hook SILENTLY DO NOTHING,
-/// where an absent property is honest and visible. That is why the list is two entries and not the
-/// standard's fifteen.
+/// where an absent property is honest and visible. That is why the list holds only the symbols
+/// something here consults, and not all of the standard's fifteen.
 ///
-/// Where each is consulted, so this claim can be checked rather than trusted:
+/// Where they are consulted, so this claim can be checked rather than trusted -- `toPrimitive` by
+/// [`Interpreter`]'s `ToPrimitive`, the five String-method symbols where the list below says, and:
 /// - **`toStringTag`** -- `Object.prototype.toString` reads it off the prototype chain.
 /// - **`iterator`** -- read by [`crate::iterator::get_iterator`], which is the single entry point
 ///   `for-of`, spread, array destructuring and `Array.from` all go through. It is read as a
@@ -1010,19 +1012,18 @@ pub struct Intrinsics {
 ///   on the constructors those operations consult, for the reason the paragraph above gives.
 /// - **`unscopables`** -- read by [`Interpreter::with_has_binding`], which is `HasBinding` on the
 ///   object environment record a `with` statement creates, and the ONLY place the standard consults
-///   it. It arrived WITH `with` rather than before it: defined earlier it would have been a
-///   property a program could set and watch be ignored, which is the failure the paragraph above
-///   describes. It has no earlier use because there is no earlier caller.
+///   it. It is defined only together with `with`: without that caller it would be a property a
+///   program could set and watch be ignored, which is the failure the paragraph above describes.
 /// - **`hasInstance`** -- read by [`Interpreter::instanceof_operator`], the only place the standard
-///   consults it, and it arrived WITH that lookup for the reason `unscopables` did.
-///   **IT IS THE PARAGRAPH ABOVE IN ITS OTHER DIRECTION.** The symbol being ABSENT did not make
-///   the engine honest here, because the operator was going to answer anyway: `Symbol.hasInstance`
-///   read `undefined`, so `C[Symbol.hasInstance] = f` set a property named `"undefined"`, and
-///   `x instanceof C` ran the ordinary walk and answered a plausible `false`. A hook a program can
-///   install and watch be ignored is the failure whether or not the KEY exists -- so the fix is the
-///   lookup, and the symbol comes with it.
+///   consults it, and defined together with that lookup for the reason `unscopables` is.
+///   **IT IS THE PARAGRAPH ABOVE IN ITS OTHER DIRECTION.** Leaving the symbol ABSENT would not make
+///   the engine honest here, because the operator answers anyway: `Symbol.hasInstance` would read
+///   `undefined`, so `C[Symbol.hasInstance] = f` would set a property named `"undefined"`, and
+///   `x instanceof C` would run the ordinary walk and answer a plausible `false`. A hook a program
+///   can install and watch be ignored is the failure whether or not the KEY exists -- so the lookup
+///   is what makes it honest, and the symbol comes with it.
 /// - **`isConcatSpreadable`** -- read by `Array.prototype.concat`'s `IsConcatSpreadable`, the only
-///   place the standard consults it, and it has to arrive WITH that lookup for the same reason.
+///   place the standard consults it, and defined together with that lookup for the same reason.
 ///   Falling back to `IsArray` and saying so in a note is honest and still a wrong answer for
 ///   `{ length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true }` -- an array-like the
 ///   standard spreads and a fallback appends whole.
@@ -1066,12 +1067,11 @@ pub const STANDARD_ERROR_KINDS: usize = 8;
 /// # THE LIST HAS TO BE A TYPE, NOT A HABIT
 ///
 /// "A feature is either absent **and listed**, or it is correct" is this tier's founding rule, and
-/// it is only true if the list is an ARTIFACT somebody can read. It was free-text strings spread
-/// across several files -- [`crate::absence`] records how many, and owns that count --
-/// discoverable only by running a twenty-minute conformance pass and reading the
-/// report, which is a habit, not a list. As an enum the set is exhaustive by construction: a new
-/// refusal cannot be written without adding a variant, and the generator that publishes the list
-/// enumerates the variants rather than grepping for a phrase.
+/// it is only true if the list is an ARTIFACT somebody can read. Free-text strings spread across
+/// several files would be discoverable only by running a conformance pass and reading the report,
+/// which is a habit, not a list. As an enum the set is exhaustive by construction and can be read
+/// directly: a new refusal cannot be written without adding a variant, and the generator that
+/// publishes the list enumerates the variants rather than grepping for a phrase.
 ///
 /// **AND IT SEPARATES TWO THINGS A SHARED MARKER CONFLATES.** Strings like "a method must be a
 /// function object" and "a tagged template needs a template literal" are not absences at all: they
@@ -1285,10 +1285,10 @@ pub struct Interpreter {
     /// Whether the code now running is strict.
     ///
     /// IT DECIDES WHETHER A FAILED WRITE IS SILENT OR AN ERROR, which is the single largest
-    /// behavioural difference between the two modes and the one this engine had never had. A write
-    /// to a non-writable property, to a setter-less accessor or to a frozen object does NOTHING in
-    /// sloppy mode and THROWS in strict -- so an engine with only the sloppy behaviour accepts
-    /// programs the standard rejects, silently.
+    /// behavioural difference between the two modes. A write to a non-writable property, to a
+    /// setter-less accessor or to a frozen object does NOTHING in sloppy mode and THROWS in strict
+    /// -- so an engine with only the sloppy behaviour accepts programs the standard rejects,
+    /// silently.
     strict: bool,
     /// The strings array each tagged-template CALL SITE hands its tag, keyed by span.
     template_objects: BTreeMap<(usize, usize), ObjectId>,
@@ -1303,6 +1303,28 @@ pub struct Interpreter {
     /// larger stack -- as the conformance runner does -- raises it, and a caller that has not must
     /// never be silently assumed to have done so.
     stack_budget: usize,
+    /// The host's poll, asked at every safe point: every function call, every loop iteration and
+    /// every promise job. See [`Interpreter::set_host_poll`].
+    host_poll: Option<fn() -> bool>,
+    /// Set when the host's poll asked the run to stop, and never cleared.
+    terminating: bool,
+    /// The host's heap probe and the reserve it keeps free. See [`Interpreter::set_heap_probe`].
+    heap_probe: Option<fn() -> (usize, usize)>,
+    heap_reserve: usize,
+    /// While a program has been told it is out of memory: how few bytes may be left free before it is
+    /// told again. `None` while the heap has its reserve.
+    heap_floor: Option<usize>,
+    /// The `RangeError` a program is told it is out of memory with, made when the probe is
+    /// installed: making one at the moment the heap has no room would need room.
+    heap_error: Option<JsValue>,
+    /// Property reads, writes and built-in deletes since the poll was last asked from inside one.
+    /// See [`Self::access_is_a_safe_point`].
+    accesses_since_poll: u32,
+    /// Where `print` sends its line. See [`Interpreter::install_print`].
+    host_print: Option<fn(&str)>,
+    /// The first abrupt completion a promise job answered, which the outermost run reports as its
+    /// own when the script itself completed normally.
+    job_error: Option<JsValue>,
     /// How many AST nodes of each kind the evaluator has dispatched on.
     ///
     /// PRESENT ONLY UNDER `bench-counters`, so a timed build does not carry the field, the two
@@ -1331,13 +1353,12 @@ pub struct Interpreter {
 
 /// How much host stack one program may consume before recursion is reported as an error.
 ///
-/// **A FRAME COUNT WAS THE WRONG INSTRUMENT AND MEASURING SHOWED IT.** A recursive JavaScript
-/// function recurses in Rust here, so `function f(){ f(); } f();` overflows the HOST stack -- which
-/// is not catchable, takes the whole run with it, and appears in a report as a crash rather than as
-/// the RangeError the standard specifies. The first version counted frames: a limit of 120 survived
-/// and 200 overflowed, **for one particular function body**. That number is not a property of the
-/// engine -- a function with a heavier body consumes more stack per call, so the same count would
-/// overflow for one program and be generous for another, and the failure returns as a crash.
+/// **A FRAME COUNT IS THE WRONG INSTRUMENT.** A recursive JavaScript function recurses in Rust
+/// here, so `function f(){ f(); } f();` overflows the HOST stack -- which is not catchable, takes
+/// the whole run with it, and appears in a report as a crash rather than as the RangeError the
+/// standard specifies. A frame limit measured safe **for one particular function body** says
+/// nothing of another: a function with a heavier body consumes more stack per call, so the same
+/// count overflows for one program and is generous for another, and the failure returns as a crash.
 ///
 /// **What actually runs out is BYTES, so bytes are what is counted.** The budget is measured against
 /// a local's address in the outermost call, which makes it independent of how heavy the frames are
@@ -1365,7 +1386,7 @@ impl Default for Interpreter {
 enum RealmSource {
     /// Assembled from the generated descriptors. What every build does.
     Tables,
-    /// Built by running the installers, which is how it worked before the tables existed.
+    /// Built by running the installers.
     ///
     /// It costs the realm's whole property store in RAM, which is the cost the tables remove, so
     /// nothing ships this. It is the drift gate's other arm.
@@ -1433,6 +1454,15 @@ impl Interpreter {
             depth: 0,
             stack_base: None,
             stack_budget: STACK_BUDGET_BYTES,
+            host_poll: None,
+            terminating: false,
+            heap_probe: None,
+            heap_reserve: 0,
+            heap_floor: None,
+            heap_error: None,
+            accesses_since_poll: 0,
+            host_print: None,
+            job_error: None,
             #[cfg(feature = "bench-counters")]
             counters: crate::counters::NodeCounters::default(),
             #[cfg(feature = "bench-counters")]
@@ -1732,6 +1762,16 @@ impl Interpreter {
         self.global.borrow().bindings.keys().cloned().collect()
     }
 
+    /// Stores a field of a record the engine builds -- an iteration result, a generator's frame, a
+    /// settled-promise record -- as `CreateDataProperty` stores one on a fresh ordinary object,
+    /// which cannot refuse it (ECMA-262 17th ed, 7.3.5).
+    ///
+    /// The record's shape is the engine's, so its store is not one a program grows: it is written
+    /// directly, and a heap that cannot hold a record this small is the host's to report.
+    pub(crate) fn set_record_field(&mut self, id: ObjectId, key: PropertyKey, value: JsValue) {
+        self.object_mut(id).set_own(key, Property::data(value));
+    }
+
     /// Builds an Array exotic object holding the given elements.
     ///
     /// `length` IS NON-ENUMERABLE AND NON-CONFIGURABLE, which is why it is set here rather than
@@ -2025,12 +2065,20 @@ impl Interpreter {
     pub(crate) fn drain_jobs(&mut self) {
         const MAX_JOBS_PER_TURN: usize = 100_000;
         let mut ran = 0usize;
-        while ran < MAX_JOBS_PER_TURN {
+        while self.host_poll.is_some() || ran < MAX_JOBS_PER_TURN {
             if self.jobs.is_empty() {
                 return;
             }
+            if self.stop_requested() {
+                self.jobs.clear();
+                return;
+            }
             let job = self.jobs.remove(0);
-            crate::promise::run_job(self, job);
+            if let Completion::Throw(error) = crate::promise::run_job(self, job) {
+                if !self.terminating && self.job_error.is_none() {
+                    self.job_error = Some(error);
+                }
+            }
             ran += 1;
         }
     }
@@ -2133,6 +2181,12 @@ impl Interpreter {
         let Some(callable) = self.object(*id).callable else {
             return self.type_error("not a function");
         };
+        if self.stop_requested() {
+            return Completion::Throw(JsValue::Undefined);
+        }
+        if self.heap_is_exhausted() {
+            return self.out_of_memory();
+        }
         if self.stack_is_exhausted() {
             return self.throw("RangeError", "maximum call stack size exceeded");
         }
@@ -2155,8 +2209,8 @@ impl Interpreter {
                 let native = self.natives[index as usize].call;
                 native(self, this, &arguments)
             }
-            Callable::Resolver { promise, rejects } => {
-                crate::promise::call_resolver(self, promise, rejects, &arguments)
+            Callable::Resolver { promise, rejects, pair } => {
+                crate::promise::call_resolver(self, promise, rejects, pair, &arguments)
             }
             Callable::Combinator { state, index, rejects } => {
                 crate::promise::call_combinator(self, state, index, rejects, &arguments)
@@ -2190,6 +2244,9 @@ impl Interpreter {
             }
         };
         self.depth -= 1;
+        if self.terminating {
+            return Completion::Throw(JsValue::Undefined);
+        }
         completion
     }
 
@@ -2201,6 +2258,308 @@ impl Interpreter {
     /// spawned its own thread with an explicit size has no business calling this.
     pub fn set_stack_budget(&mut self, bytes: usize) {
         self.stack_budget = bytes;
+    }
+
+    /// Installs the host's poll: a function the engine calls at every function call, every loop
+    /// iteration, before each promise job, and once in every 4,096 property reads and writes, the
+    /// program's own and the built-ins', and deletes a built-in makes -- a built-in walking a long
+    /// array-like whose properties run no code reaches no other safe point (`indexOf` reads a
+    /// property per index and calls nothing, ECMA-262 17th ed, 23.1.3.17 step 10) -- so a host can
+    /// do its own work while a program runs, and stop the run.
+    ///
+    /// When the poll returns `true` the run stops. No `catch` and no `finally` runs, no promise
+    /// settles because of it, no further promise job runs, no further statement runs, the call that
+    /// met the stop answers with it whatever its callee made of it, and a function called from then
+    /// on returns at once without running its body. `print` writes nothing once the run has stopped.
+    /// The program cannot observe the stop; [`Interpreter::terminated`] reports it, and the run's
+    /// completion is a throw of `undefined` that is not the program's own. An interpreter that has
+    /// stopped stays stopped: a further run on it does nothing and completes the same way, and its
+    /// host drops it.
+    ///
+    /// A regular expression's match is not a safe point: a pattern that backtracks without end
+    /// cannot be stopped by the poll. Nor is a typed array method's walk over its own elements
+    /// (`fill`, `sort`, `indexOf` and the rest): it reads and writes the array's buffer, not its
+    /// properties (ECMA-262 17th ed, 10.4.5.17 and 10.4.5.18), and the buffer's length bounds it. A
+    /// comparator given to `sort` is called, and each call is a safe point (23.2.3.29).
+    ///
+    /// A host with a poll also decides when a run has gone on too long: a loop is not cut off after
+    /// ten million iterations, nor the job queue after a hundred thousand jobs, as they are for a
+    /// host with none.
+    pub fn set_host_poll(&mut self, poll: fn() -> bool) {
+        self.host_poll = Some(poll);
+    }
+
+    /// Whether the host's poll stopped the run.
+    #[must_use]
+    pub fn terminated(&self) -> bool {
+        self.terminating
+    }
+
+    /// Installs the host's heap probe, which answers how many bytes of the host's heap are in use
+    /// and how many it has.
+    ///
+    /// At every safe point -- every function call and every loop iteration -- a heap with less than
+    /// `reserve` bytes free throws a `RangeError: out of memory` the program can catch. The `catch`
+    /// then has half of what was free when the error was thrown: the error is thrown again only once
+    /// that half is gone, and each time after that with half of what is left, until the heap has its
+    /// whole reserve free once more.
+    ///
+    /// These requests are refused where they are made, with the same error, when they would leave
+    /// less than that free:
+    ///
+    /// - an `ArrayBuffer`'s or a typed array's bytes, the result of `ArrayBuffer.prototype.slice`,
+    ///   and the values a typed array's `set` (from another typed array), `copyWithin`, `sort` and
+    ///   `toSorted` gather;
+    /// - the string that `+`, `+=`, a template literal, `concat`, `repeat`, `padStart`, `padEnd`,
+    ///   `Array.prototype.join`, `replace`, `replaceAll` or a regular expression's replacement
+    ///   builds, and the box it is shared from, the `$` substitution of a replacement string
+    ///   included, and the line `print` writes;
+    /// - the room a new property takes in an object's store, an array's elements included, when the
+    ///   program adds it by assignment (to an undeclared name too), `Object.defineProperty`, `push`,
+    ///   `fill`, a literal (its accessors too), an object's spread, `Array.from`, or by filling a
+    ///   hole, which asks for the whole run of elements the fill makes dense;
+    /// - the list a spread, in a call or in an array literal, or `Array.from` gathers from an
+    ///   iterator or an array-like;
+    /// - a key's text when it becomes a String value the program is handed -- each key
+    ///   `Reflect.ownKeys` lists (ECMA-262 17th ed, 28.1.10 step 3), and the key a proxy's trap is
+    ///   handed (as `get`'s is, 10.5.8 step 7): the box the value is shared from, and, for a trap's
+    ///   key, the copy of the units the key holds.
+    ///
+    /// No other request is refused this way: among them a key the engine builds from a name or an
+    /// index to look a property up, whose text every copy of it copies, what `replace`,
+    /// `replaceAll` and a regular expression's replacement make on the way to their string (the
+    /// list of matches, each match's captures, and the name a `$<name>` looks up), the strings and
+    /// arrays other built-ins build (`split`, `match`, `JSON.parse`, a typed array's `join`,
+    /// `toLocaleString`), the values `Array.prototype.copyWithin` gathers, the list of a call's
+    /// written arguments, the list `apply`, `Reflect.apply` and `Reflect.construct` make from an
+    /// array-like, the list of an object's own keys a built-in or a spread reads before it walks
+    /// them, the properties the engine gives an object it makes (a String wrapper's code units, an
+    /// iterator's result), the array a rest element or parameter gathers, a string literal's text,
+    /// the list of a block's statements a run makes, and a built-in object's own table, copied to
+    /// the heap at the first write to it. A heap that cannot meet one of those is the allocator's to
+    /// refuse, and the host's to report.
+    ///
+    /// With a probe the error is made here, once, and needs no room when it is thrown, and the
+    /// reserve the safe points keep is what the program's `catch` runs in. Without one the engine
+    /// cannot know its heap and keeps nothing back: a request in the list above that the allocator
+    /// refuses is still the same `RangeError`, but it is made when it is thrown, and making it, like
+    /// what the program then does on the way to its `catch` and in it, asks for room the allocator
+    /// cannot refuse. So a program is promised its `catch` only by a host that sets a probe, as a
+    /// board's image does before each run. Without one, where the heap has no room left for the
+    /// error and the `catch`, the allocator's refusal is the host's to report, as anything else it
+    /// refuses is.
+    pub fn set_heap_probe(&mut self, probe: fn() -> (usize, usize), reserve: usize) {
+        self.heap_probe = Some(probe);
+        self.heap_reserve = reserve;
+        self.heap_floor = None;
+        if self.heap_error.is_none() {
+            self.heap_error = Some(self.make_error("RangeError", "out of memory"));
+        }
+    }
+
+    /// Installs `print`, which writes one line to the host: every argument converted to a string as
+    /// `String(value)` converts it (ECMA-262 17th ed, 22.1.1.1), joined by single spaces. `sink`
+    /// receives the line without a line ending; how a line ends is the host's.
+    ///
+    /// Every argument is converted before anything is written, and the line is written whole. The
+    /// conversion runs the program's own methods (`ToPrimitive`, 7.1.1, from `ToString`, 7.1.17), so
+    /// `print` can throw, and a conversion that throws prints nothing of the line, on every host
+    /// alike.
+    pub fn install_print(&mut self, sink: fn(&str)) {
+        self.host_print = Some(sink);
+        self.define_host_function("print", 0, print_line);
+    }
+
+    /// What the host's probe says is free, when there is a probe.
+    fn heap_free(&self) -> Option<usize> {
+        let (live, capacity) = self.heap_probe?();
+        Some(capacity.saturating_sub(live))
+    }
+
+    /// How many bytes must stay free: the reserve, or, while the program has been told, what its
+    /// `catch` was given.
+    fn heap_keep(&self, free: usize) -> usize {
+        match self.heap_floor {
+            Some(floor) if free < self.heap_reserve => floor,
+            _ => self.heap_reserve,
+        }
+    }
+
+    /// A safe point's heap check: whether the program is to be told it is out of memory.
+    fn heap_is_exhausted(&mut self) -> bool {
+        let Some(free) = self.heap_free() else { return false };
+        if free >= self.heap_reserve {
+            self.heap_floor = None;
+            return false;
+        }
+        match self.heap_floor {
+            None => true,
+            Some(floor) => free <= floor,
+        }
+    }
+
+    /// Throws `RangeError: out of memory`, and gives the `catch` half of what is free now.
+    pub(crate) fn out_of_memory(&mut self) -> Completion {
+        if let Some(free) = self.heap_free() {
+            if free < self.heap_reserve {
+                self.heap_floor = Some(free / 2);
+            }
+        }
+        match &self.heap_error {
+            Some(error) => Completion::Throw(error.clone()),
+            None => self.throw("RangeError", "out of memory"),
+        }
+    }
+
+    /// Whether a property read, write or built-in delete is to end the run: one in 4,096 asks the
+    /// host's poll.
+    ///
+    /// A built-in walking an array-like the program chose the length of reads, writes or deletes a
+    /// property per index and calls nothing (`indexOf` reads one per index, ECMA-262 17th ed,
+    /// 23.1.3.17 step 10; `fill` writes one, 23.1.3.7; `copyWithin` deletes one per hole it copies,
+    /// 23.1.3.4 step 18.e.ii), so without this a walk over `{length: 1e9}` reaches no other safe
+    /// point -- and `fill` on one whose writes go nowhere reads nothing at all.
+    fn access_is_a_safe_point(&mut self) -> bool {
+        if self.host_poll.is_none() {
+            return false;
+        }
+        self.accesses_since_poll = self.accesses_since_poll.wrapping_add(1);
+        self.accesses_since_poll % 4096 == 0 && self.stop_requested()
+    }
+
+    /// An empty `String` with room for exactly `bytes`, or the `RangeError` when the heap cannot
+    /// give it.
+    pub(crate) fn string_with_room(&mut self, bytes: usize) -> Result<String, Completion> {
+        self.make_room(bytes)?;
+        let mut text = String::new();
+        if text.try_reserve_exact(bytes).is_err() {
+            return Err(self.out_of_memory());
+        }
+        Ok(text)
+    }
+
+    /// Whether the program may have `bytes` more for a request it makes, and the `RangeError` if
+    /// not: a request that would leave less free than [`Self::heap_keep`] is refused before the
+    /// allocator is asked, so the reserve stays for the error and its `catch`. Without a probe
+    /// every request may be tried, and the allocator answers.
+    pub(crate) fn make_room(&mut self, bytes: usize) -> Result<(), Completion> {
+        let Some(free) = self.heap_free() else { return Ok(()) };
+        if free.saturating_sub(self.heap_keep(free)) >= bytes {
+            Ok(())
+        } else {
+            Err(self.out_of_memory())
+        }
+    }
+
+    /// Makes room on object `id` for a new property under `key`, before the store is written, so a
+    /// heap that cannot give it is the program's `RangeError` and the object is left as it was.
+    pub(crate) fn make_room_for_property(&mut self, id: ObjectId, key: &PropertyKey) -> Result<(), Completion> {
+        let request = self.object(id).growth_for_new(key);
+        if request == 0 {
+            return Ok(());
+        }
+        self.make_room(request)?;
+        if !self.object_mut(id).reserve_for_new(key) {
+            return Err(self.out_of_memory());
+        }
+        Ok(())
+    }
+
+    /// Makes room in a vector a program is growing for `additional` more items, as the vector would
+    /// grow itself -- doubling -- but asking first, and asking in a way that can be refused.
+    pub(crate) fn grow<T>(&mut self, items: &mut Vec<T>, additional: usize) -> Result<(), Completion> {
+        let needed = items.len().saturating_add(additional);
+        if needed <= items.capacity() {
+            return Ok(());
+        }
+        let target = needed.max(items.capacity().saturating_mul(2)).max(4);
+        self.make_room(target.saturating_mul(core::mem::size_of::<T>()))?;
+        if items.try_reserve_exact(target - items.len()).is_err() {
+            return Err(self.out_of_memory());
+        }
+        Ok(())
+    }
+
+    /// A vector with room for exactly `count` items, or the `RangeError` when the heap cannot give it.
+    pub(crate) fn vector_with_room<T>(&mut self, count: usize) -> Result<Vec<T>, Completion> {
+        self.make_room(count.saturating_mul(core::mem::size_of::<T>()))?;
+        let mut items = Vec::new();
+        if items.try_reserve_exact(count).is_err() {
+            return Err(self.out_of_memory());
+        }
+        Ok(items)
+    }
+
+    /// A string a program is building, with room for exactly `count` units, or the `RangeError`
+    /// when the heap cannot give them.
+    pub(crate) fn units_with_room(&mut self, count: usize) -> Result<JsStringBuilder, Completion> {
+        let mut out = JsStringBuilder::new();
+        self.reserve_units(&mut out, count)?;
+        Ok(out)
+    }
+
+    /// Room in a string a program is building for `target` units in all: one request, of the units'
+    /// new size and, when the string has no box yet, of the box its value is shared from, so a heap
+    /// that gives it has given everything the value needs.
+    fn reserve_units(&mut self, out: &mut JsStringBuilder, target: usize) -> Result<(), Completion> {
+        if target <= out.capacity() {
+            return Ok(());
+        }
+        let boxed = if out.is_boxed() { 0 } else { STRING_BOX };
+        self.make_room(target.saturating_mul(core::mem::size_of::<u16>()).saturating_add(boxed))?;
+        if out.try_reserve_exact(target - out.len()).is_err() {
+            return Err(self.out_of_memory());
+        }
+        Ok(())
+    }
+
+    /// Appends `units` to a string a program is building, which grows as [`Self::grow`] grows a
+    /// vector.
+    pub(crate) fn append_units(&mut self, out: &mut JsStringBuilder, units: &[u16]) -> Result<(), Completion> {
+        let needed = out.len().saturating_add(units.len());
+        if needed > out.capacity() {
+            let target = needed.max(out.capacity().saturating_mul(2)).max(4);
+            self.reserve_units(out, target)?;
+        }
+        out.extend_from_slice(units);
+        Ok(())
+    }
+
+    /// Two strings as one, as `+` makes it: one request, of exactly the result's size.
+    pub(crate) fn concatenate(&mut self, first: &[u16], second: &[u16]) -> Result<JsString, Completion> {
+        let mut out = self.units_with_room(first.len().saturating_add(second.len()))?;
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        Ok(out.finish())
+    }
+
+    /// A key's text as the String value the program is handed, the key kept, or the `RangeError`
+    /// when the heap cannot give it: units the key holds alone are copied into a box, asked for as a
+    /// string the program builds asks; a String value's units are shared, and ask for nothing.
+    pub(crate) fn key_text_value(&mut self, text: &KeyText) -> Result<JsString, Completion> {
+        if let Some(units) = text.units_held_alone() {
+            self.make_room(units.saturating_mul(core::mem::size_of::<u16>()).saturating_add(STRING_BOX))?;
+        }
+        text.to_value().map_err(|_| self.out_of_memory())
+    }
+
+    /// [`Self::key_text_value`] for a key given up: units the key holds alone move into the box,
+    /// and only the box is asked for.
+    pub(crate) fn key_text_into_value(&mut self, text: KeyText) -> Result<JsString, Completion> {
+        if text.units_held_alone().is_some() {
+            self.make_room(STRING_BOX)?;
+        }
+        text.into_value().map_err(|_| self.out_of_memory())
+    }
+
+    /// A safe point: asks the host's poll, and answers whether the run has to stop.
+    fn stop_requested(&mut self) -> bool {
+        if !self.terminating {
+            if let Some(poll) = self.host_poll {
+                self.terminating = poll();
+            }
+        }
+        self.terminating
     }
 
     /// Whether this call would take the host stack past its budget.
@@ -2241,6 +2600,12 @@ impl Interpreter {
         let Some(callable) = self.object(id).callable else {
             return self.type_error("not a constructor");
         };
+        if self.stop_requested() {
+            return Completion::Throw(JsValue::Undefined);
+        }
+        if self.heap_is_exhausted() {
+            return self.out_of_memory();
+        }
         if self.stack_is_exhausted() {
             return self.throw("RangeError", "maximum call stack size exceeded");
         }
@@ -2329,6 +2694,9 @@ impl Interpreter {
             }
         };
         self.depth -= 1;
+        if self.terminating {
+            return Completion::Throw(JsValue::Undefined);
+        }
         completion
     }
 
@@ -2400,6 +2768,9 @@ impl Interpreter {
         key: &PropertyKey,
         receiver: JsValue,
     ) -> Completion {
+        if self.access_is_a_safe_point() {
+            return Completion::Throw(JsValue::Undefined);
+        }
         if let Some(view) = self.typed_array_view(id) {
             if let Some(index) = crate::typed_array::canonical_numeric_index(key) {
                 return Completion::Normal(crate::typed_array::get_element(self, &view, index));
@@ -2657,6 +3028,9 @@ impl Interpreter {
         id: ObjectId,
         key: &PropertyKey,
     ) -> Completion {
+        if self.access_is_a_safe_point() {
+            return Completion::Throw(JsValue::Undefined);
+        }
         match self.delete_own_property(id, key) {
             Ok(true) => return Completion::Normal(JsValue::Undefined),
             Ok(false) => {}
@@ -2739,6 +3113,9 @@ impl Interpreter {
         value: JsValue,
         receiver: JsValue,
     ) -> Result<Option<&'static str>, Completion> {
+        if self.access_is_a_safe_point() {
+            return Err(Completion::Throw(JsValue::Undefined));
+        }
         let mut holder = Some(id);
         let governing = loop {
             let Some(current) = holder else { break None };
@@ -2860,7 +3237,7 @@ impl Interpreter {
         if self.object(id).is_array && key == PropertyKey::from_str("length") {
             value = JsValue::Number(self.canonical_array_length(&value)?);
         }
-        Ok(self.set_data_property(id, key, value))
+        self.set_data_property(id, key, value)
     }
 
     /// `ArraySetLength` steps 3-5: the value a `length` write is allowed to take.
@@ -2918,10 +3295,10 @@ impl Interpreter {
         id: ObjectId,
         key: PropertyKey,
         value: JsValue,
-    ) -> Option<&'static str> {
+    ) -> Result<Option<&'static str>, Completion> {
         if let Some(existing) = self.object(id).own(&key) {
             if !existing.is_writable() {
-                return None;
+                return Ok(None);
             }
             let previous_length = if self.object(id).is_array && key == PropertyKey::from_str("length")
             {
@@ -2936,14 +3313,15 @@ impl Interpreter {
             self.object_mut(id).set_own(key.clone(), property);
             if let (Some(previous), JsValue::Number(length)) = (previous_length, &value) {
                 if *length < previous && self.shorten_array(id, *length).is_err() {
-                    return Some("an element below the new length is not configurable");
+                    return Ok(Some("an element below the new length is not configurable"));
                 }
             }
-            return None;
+            return Ok(None);
         }
         if !self.object(id).extensible {
-            return None;
+            return Ok(None);
         }
+        self.make_room_for_property(id, &key)?;
         let is_array = self.object(id).is_array;
         let index = key.as_array_index();
         self.object_mut(id).set_own(key, Property::data(value));
@@ -2952,7 +3330,7 @@ impl Interpreter {
                 self.grow_array_length_past(id, index);
             }
         }
-        None
+        Ok(None)
     }
 
     /// An Array's `length` tracks its largest index: step 2.j of the Array exotic
@@ -3113,10 +3491,10 @@ impl Interpreter {
     ///
     /// # THE `drop` IS THE ENTIRE POINT, AND WITHOUT IT THE TIER DELIVERS NOTHING
     ///
-    /// `run` takes a `&Program`, so the CALLER decides how long the tree lives -- and every caller
-    /// so far held it across the whole run. The artifact was resident *beside* a tree that was no
-    /// longer read, which costs MORE RAM than not having a tier at all. Compiling and walking is
-    /// only half the change; the other half is that nothing keeps the tree afterwards.
+    /// `run` takes a `&Program`, so the CALLER decides how long the tree lives -- and a caller that
+    /// holds it across the whole run keeps the artifact resident *beside* a tree that is no longer
+    /// read, which costs MORE RAM than not having a tier at all. Compiling and walking is only half
+    /// of it; the other half is that nothing keeps the tree afterwards.
     ///
     /// Which is why this is a method rather than advice in a doc comment. "Remember to drop the
     /// parse" is a rule every future caller has to rediscover, and the one who forgets gets a
@@ -3288,24 +3666,21 @@ impl Interpreter {
         if let Some(Callable::Closure(closure)) = self.object(function).callable {
             self.closures[closure as usize].home_object = Some(home);
         }
-        let base = match key {
-            PropertyKey::String(text) => text.clone(),
-            PropertyKey::Symbol(id) => match self.symbol_description(*id) {
-                Some(description) => {
-                    let mut text = JsString::from("[");
-                    text.extend_from(&description);
-                    text.extend_from(&JsString::from("]"));
-                    text
-                }
-                None => JsString::new(),
-            },
-        };
         let mut name = match kind {
             crate::ast::MethodKind::Get => JsString::from("get "),
             crate::ast::MethodKind::Set => JsString::from("set "),
             _ => JsString::new(),
         };
-        name.extend_from(&base);
+        match key {
+            PropertyKey::String(text) => name.extend_from_units(text.units()),
+            PropertyKey::Symbol(id) => {
+                if let Some(description) = self.symbol_description(*id) {
+                    name.push_str("[");
+                    name.extend_from(&description);
+                    name.push_str("]");
+                }
+            }
+        }
         self.object_mut(function).set_own(
             PropertyKey::from_str("name"),
             Property {
@@ -3888,8 +4263,12 @@ impl Interpreter {
             return Err(self.throw("ReferenceError", &message));
         }
         let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let key = PropertyKey::from_str(name);
+        if self.object(global).own(&key).is_none() {
+            self.make_room_for_property(global, &key)?;
+        }
         self.object_mut(global).set_own(
-            PropertyKey::from_str(name),
+            key,
             Property {
                 kind: PropertyKind::Data { value, writable: true },
                 enumerable: true,
@@ -4219,9 +4598,8 @@ impl Interpreter {
     ///
     /// TOP DOWN IS THE SPECIFIED ORDER, and it means the elements ABOVE a stuck one are already
     /// gone when it refuses -- which is consistent rather than lossy, because those were deletable
-    /// and the array genuinely no longer has them. **I first wrote the opposite in this comment and
-    /// a test encoded it; the engine was right and the reasoning was not.** Bottom-up would stop at
-    /// the stuck element with everything above it still present and `length` claiming otherwise.
+    /// and the array genuinely no longer has them. Bottom-up would stop at the stuck element with
+    /// everything above it still present and `length` claiming otherwise.
     fn shorten_array(&mut self, id: ObjectId, length: f64) -> Result<(), f64> {
         let mut doomed: Vec<(u32, PropertyKey)> = self
             .object(id)
@@ -4351,8 +4729,14 @@ impl Interpreter {
         let mut iterations = 0u64;
         let mut head = copy_for_iteration(scope, per_iteration);
         loop {
+            if self.stop_requested() {
+                return Completion::Throw(JsValue::Undefined);
+            }
+            if self.heap_is_exhausted() {
+                return self.out_of_memory();
+            }
             iterations += 1;
-            if iterations > MAX_ITERATIONS {
+            if self.host_poll.is_none() && iterations > MAX_ITERATIONS {
                 return self.internal_defect("loop iteration limit");
             }
             let inner = new_scope(Some(Rc::clone(&head)));
@@ -4453,6 +4837,9 @@ impl Interpreter {
                 Completion::Normal(item) => item,
                 abrupt => return Err(abrupt),
             };
+            if self.object(target).own(&key).is_none() {
+                self.make_room_for_property(target, &key)?;
+            }
             self.object_mut(target).set_own(key, Property::data(item));
         }
         Ok(())
@@ -4501,12 +4888,12 @@ impl Interpreter {
         };
         let prototype = self.generator_frame_prototype();
         let frame = self.allocate(Object::new(Some(prototype)));
-        let _ = self.create_data_property(
+        self.set_record_field(
             frame,
             PropertyKey::from_str(crate::generator_transform::STATE),
             JsValue::Number(0.0),
         );
-        let _ = self.create_data_property(
+        self.set_record_field(
             frame,
             PropertyKey::from_str(crate::generator_transform::SENT),
             JsValue::Undefined,
@@ -4599,7 +4986,11 @@ impl Interpreter {
                 Ok(key) => key,
                 Err(abrupt) => return abrupt,
             };
-            let _ = interpreter.create_data_property(target, key, crate::builtins::arg(arguments, 2));
+            if let Err(abrupt) =
+                interpreter.create_data_property(target, key, crate::builtins::arg(arguments, 2))
+            {
+                return abrupt;
+            }
             Completion::Normal(JsValue::Object(target))
         });
         self.define_method(id, crate::generator_transform::OBJECT_SPREAD, 2, |interpreter, _this, arguments| {
@@ -4912,12 +5303,13 @@ impl Interpreter {
         crate::binary::new_buffer_checked(self, bytes)
     }
 
-    /// `ToIndex`: a non-negative integer that fits, or a RangeError by the caller's name for it.
-    pub(crate) fn to_index(
-        &mut self,
-        value: &JsValue,
-        message: &str,
-    ) -> Result<usize, Completion> {
+    /// `ToIndex` (ECMA-262 17th ed, 7.1.22): an integer from 0 to 2^53 - 1, or a RangeError by the
+    /// caller's name for it.
+    ///
+    /// The index is a `u64` because a 32-bit target's `usize` stops at 2^32 - 1, and a cast there
+    /// would saturate. A caller narrows it to a `usize` only after comparing it with a length
+    /// that is one already.
+    pub(crate) fn to_index(&mut self, value: &JsValue, message: &str) -> Result<u64, Completion> {
         if matches!(value, JsValue::Undefined) {
             return Ok(0);
         }
@@ -4926,7 +5318,7 @@ impl Interpreter {
         if integer < 0.0 || integer > 9_007_199_254_740_991.0 {
             return Err(self.throw("RangeError", message));
         }
-        Ok(integer as usize)
+        Ok(integer as u64)
     }
 
     /// `SpeciesConstructor(obj, defaultCtor)`: which constructor a derived object's methods should
@@ -5212,7 +5604,7 @@ impl Interpreter {
         use crate::ast::PropertyKey as Ast;
         match key {
             Ast::Identifier { name, .. } => Ok(PropertyKey::from_str(name)),
-            Ast::String { value, .. } => Ok(PropertyKey::String(value.clone())),
+            Ast::String { value, .. } => Ok(PropertyKey::String(value.clone().into())),
             Ast::Number { value, .. } => Ok(PropertyKey::from_str(&ops::number_to_string(*value))),
             Ast::Private { name, .. } => Ok(PropertyKey::from_str(&format!("#{name}"))),
             Ast::Computed { .. } => {
@@ -5370,6 +5762,9 @@ impl Interpreter {
         id: ObjectId,
         key: &PropertyKey,
     ) -> Result<bool, Completion> {
+        if self.access_is_a_safe_point() {
+            return Err(Completion::Throw(JsValue::Undefined));
+        }
         if let Some(view) = self.typed_array_view(id) {
             if let Some(index) = crate::typed_array::canonical_numeric_index(key) {
                 return Ok(!matches!(
@@ -5761,9 +6156,10 @@ impl Interpreter {
         if let JsValue::Symbol(id) = primitive {
             return Ok(PropertyKey::Symbol(id));
         }
-        Ok(PropertyKey::String(ops::to_string(&primitive).map_err(|NeedsObjectProtocol| {
+        let text = ops::to_string(&primitive).map_err(|NeedsObjectProtocol| {
             self.type_error("cannot convert this value to a property key")
-        })?))
+        })?;
+        Ok(PropertyKey::String(text.into()))
     }
 
     pub(crate) fn to_number_value(&mut self, value: &JsValue) -> Result<f64, Completion> {
@@ -5860,17 +6256,24 @@ impl Interpreter {
                 Err(abrupt) => return abrupt,
             };
             if matches!(a, JsValue::String(_)) || matches!(b, JsValue::String(_)) {
-                let a = match self.to_string_value(&a) {
-                    Ok(text) => text,
-                    Err(abrupt) => return abrupt,
+                let a = match a {
+                    JsValue::String(text) => text,
+                    other => match self.to_string_value(&other) {
+                        Ok(text) => text,
+                        Err(abrupt) => return abrupt,
+                    },
                 };
-                let b = match self.to_string_value(&b) {
-                    Ok(text) => text,
-                    Err(abrupt) => return abrupt,
+                let b = match b {
+                    JsValue::String(text) => text,
+                    other => match self.to_string_value(&other) {
+                        Ok(text) => text,
+                        Err(abrupt) => return abrupt,
+                    },
                 };
-                let mut out = a;
-                out.extend_from(&b);
-                return Completion::Normal(JsValue::String(out));
+                return match self.concatenate(a.units(), b.units()) {
+                    Ok(out) => Completion::Normal(JsValue::String(out)),
+                    Err(abrupt) => abrupt,
+                };
             }
             let a = match self.to_number_value(&a) {
                 Ok(number) => number,
@@ -6202,7 +6605,7 @@ fn answer(
     disposition: f64,
     payload: JsValue,
 ) -> Completion {
-    let _ = interpreter.create_data_property(
+    interpreter.set_record_field(
         frame,
         PropertyKey::from_str(&crate::generator_transform::delegate_disposition_slot(slot)),
         JsValue::Number(disposition),
@@ -6222,6 +6625,85 @@ fn store_record(
         (crate::generator_transform::next_method_slot(slot), record.next_method.clone()),
         (crate::generator_transform::iteration_done_slot(slot), JsValue::Boolean(record.done)),
     ] {
-        let _ = interpreter.create_data_property(frame, PropertyKey::from_str(&name), value);
+        interpreter.set_record_field(frame, PropertyKey::from_str(&name), value);
+    }
+}
+
+/// `print`'s body: see [`Interpreter::install_print`].
+fn print_line(interpreter: &mut Interpreter, _this: JsValue, arguments: &[JsValue]) -> Completion {
+    enum Piece<'a> {
+        Units(&'a [u16]),
+        Converted(JsString),
+        Symbol(SymbolId),
+    }
+    const SYMBOL_OPEN: &str = "Symbol(";
+    const SYMBOL_CLOSE: char = ')';
+    let mut pieces: Vec<Piece<'_>> = Vec::new();
+    for value in arguments {
+        let piece = match value {
+            JsValue::Symbol(id) => Piece::Symbol(*id),
+            JsValue::String(text) => Piece::Units(text.units()),
+            other => match interpreter.to_string_value(other) {
+                Ok(text) => Piece::Converted(text),
+                Err(abrupt) => return abrupt,
+            },
+        };
+        if let Err(abrupt) = interpreter.grow(&mut pieces, 1) {
+            return abrupt;
+        }
+        pieces.push(piece);
+    }
+    let separators = arguments.len().saturating_sub(1);
+    let bytes = pieces.iter().fold(separators, |total, piece| {
+        total.saturating_add(match piece {
+            Piece::Units(units) => utf8_length(units),
+            Piece::Converted(text) => utf8_length(text.units()),
+            Piece::Symbol(id) => {
+                let described =
+                    interpreter.symbol_description(*id).map_or(0, |text| utf8_length(text.units()));
+                (SYMBOL_OPEN.len() + SYMBOL_CLOSE.len_utf8()).saturating_add(described)
+            }
+        })
+    });
+    let mut line = match interpreter.string_with_room(bytes) {
+        Ok(line) => line,
+        Err(abrupt) => return abrupt,
+    };
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        match piece {
+            Piece::Units(units) => push_utf8(&mut line, units),
+            Piece::Converted(text) => push_utf8(&mut line, text.units()),
+            Piece::Symbol(id) => {
+                line.push_str(SYMBOL_OPEN);
+                if let Some(text) = interpreter.symbol_description(*id) {
+                    push_utf8(&mut line, text.units());
+                }
+                line.push(SYMBOL_CLOSE);
+            }
+        }
+    }
+    if interpreter.terminated() {
+        return Completion::Throw(JsValue::Undefined);
+    }
+    if let Some(sink) = interpreter.host_print {
+        sink(&line);
+    }
+    Completion::Normal(JsValue::Undefined)
+}
+
+/// The bytes `units` take as UTF-8, each unpaired surrogate as U+FFFD.
+fn utf8_length(units: &[u16]) -> usize {
+    core::char::decode_utf16(units.iter().copied())
+        .map(|decoded| decoded.map_or(char::REPLACEMENT_CHARACTER.len_utf8(), char::len_utf8))
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Appends `units` to `line` as UTF-8, each unpaired surrogate as U+FFFD, into room already made.
+fn push_utf8(line: &mut String, units: &[u16]) {
+    for decoded in core::char::decode_utf16(units.iter().copied()) {
+        line.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
 }

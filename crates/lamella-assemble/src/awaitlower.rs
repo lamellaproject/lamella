@@ -537,6 +537,7 @@ fn call(receiver: BoundExpr, method: MethodReference, arguments: Vec<BoundExpr>)
         kind: BoundExprKind::Call {
             callee: Box::new(BoundExpr {
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: false,
                     receiver: Box::new(receiver),
                     name,
                 },
@@ -555,6 +556,7 @@ fn call_static(method: &MethodReference) -> BoundExpr {
         kind: BoundExprKind::Call {
             callee: Box::new(BoundExpr {
                 kind: BoundExprKind::MethodGroup {
+                    receiver_is_explicit: false,
                     receiver: Box::new(BoundExpr {
                         kind: BoundExprKind::TypeReference(method.declaring_type.clone()),
                         ty: method.declaring_type.clone(),
@@ -1538,8 +1540,10 @@ impl Rewriter {
                 arguments,
                 method,
             } => {
-                let (receiver, name) = match &callee.kind {
-                    BoundExprKind::MethodGroup { receiver, name } => (receiver, name.clone()),
+                let (receiver, name, receiver_is_explicit) = match &callee.kind {
+                    BoundExprKind::MethodGroup { receiver, name, receiver_is_explicit } => {
+                        (receiver, name.clone(), *receiver_is_explicit)
+                    }
                     _ => {
                         return Err(EmitError::Unsupported(
                             "an await under this call shape is not lowered yet",
@@ -1574,6 +1578,7 @@ impl Rewriter {
                     kind: BoundExprKind::Call {
                         callee: Box::new(BoundExpr {
                             kind: BoundExprKind::MethodGroup {
+                                receiver_is_explicit,
                                 receiver: Box::new(receiver),
                                 name,
                             },
@@ -2116,10 +2121,13 @@ pub(crate) fn map_expr(expr: &BoundExpr, replace: &mut dyn FnMut(&BoundExpr) -> 
             setter_instantiation: setter_instantiation.clone(),
             name: name.clone(),
         },
-        BoundExprKind::MethodGroup { receiver, name } => BoundExprKind::MethodGroup {
-            receiver: Box::new(map_expr(receiver, replace)),
-            name: name.clone(),
-        },
+        BoundExprKind::MethodGroup { receiver, name, receiver_is_explicit } => {
+            BoundExprKind::MethodGroup {
+                receiver_is_explicit: *receiver_is_explicit,
+                receiver: Box::new(map_expr(receiver, replace)),
+                name: name.clone(),
+            }
+        }
         BoundExprKind::Call {
             callee,
             arguments,

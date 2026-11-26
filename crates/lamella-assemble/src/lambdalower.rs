@@ -1406,6 +1406,7 @@ impl Lowering<'_> {
                 callee: Box::new(BoundExpr {
                     ty: TypeSymbol::Error,
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(receiver),
                         name: target.name.clone(),
                     },

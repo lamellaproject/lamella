@@ -2925,7 +2925,7 @@ mod tests {
         );
         assert!(
             !unavailable.contains("CS1056"),
-            "interpolation is a language-version gate now, not an unexpected character"
+            "interpolation is refused by a language-version gate, not as an unexpected character"
         );
         assert!(
             text.contains("CS8022") && text.contains("langversion"),
@@ -2936,8 +2936,8 @@ mod tests {
         assert!(!hardware.is_empty(), "the hardware section moved: {text}");
         assert!(
             !hardware.contains("CS0246"),
-            "GPIO compiles through every verb now; naming that diagnostic sends a reader after a \
-             problem that no longer exists"
+            "GPIO compiles through every verb; naming that diagnostic sends a reader after a \
+             problem that does not exist"
         );
         assert!(
             hardware.contains("134") && hardware.contains("no pins"),

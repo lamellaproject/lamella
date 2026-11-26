@@ -14,7 +14,7 @@
 //! joined at each instantiation.
 
 use crate::symbols::{Model, TypeInfo, TypeKind, definition_symbol};
-use crate::types::TypeSymbol;
+use crate::types::{TypeParameterSymbol, TypeSymbol};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -142,11 +142,10 @@ impl<'m> Layouts<'m> {
 
     /// What laying out `ty` puts inside it, where `ty` is written in a definition whose type
     /// parameters are `parameters`.
-    fn contents(&self, ty: &TypeSymbol, parameters: &[Box<str>]) -> Contents {
+    fn contents(&self, ty: &TypeSymbol, parameters: &[TypeParameterSymbol]) -> Contents {
         let mut contents = Contents::default();
-        if let TypeSymbol::Named(parts) = ty
-            && let [name] = &parts[..]
-            && let Some(position) = parameters.iter().position(|parameter| parameter == name)
+        if let TypeSymbol::Parameter(parameter) = ty
+            && let Some(position) = parameters.iter().position(|declared| declared == parameter.as_ref())
         {
             contents.parameters.insert(position);
             return contents;

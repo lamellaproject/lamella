@@ -371,8 +371,9 @@ fn live_window() -> (u32, u32) {
 /// prove a firmware links, only that this crate names no doubleword atomic for one to trip over.
 ///
 /// What this closes is narrower and worth having anyway: the specific hazard is a KNOWN, NAMED
-/// property of a target this crate is compiled for, the check costs nothing, and it runs in the
-/// DEFAULT gate -- which is the one place the original defect had no chance of being seen.
+/// property of a target this crate is compiled for, the check costs nothing, and it runs in every
+/// host test run -- a host build, which resolves a 64-bit atomic and so cannot see the defect
+/// otherwise.
 /// **It is a tripwire for one cause, not a substitute for building the firmware.** A different
 /// target-width mistake will walk straight past it.
 #[cfg(test)]
@@ -423,8 +424,8 @@ mod device_portability {
         );
         assert!(
             shipped.iter().any(|line| line.contains("RESIDENT_CORLIB_HASH_LO")),
-            "the shipped side does not contain the statics that replaced the AtomicU64 -- the \
-             partition is not reading shipped code"
+            "the shipped side does not contain the RESIDENT_CORLIB_HASH statics -- the partition \
+             is not reading shipped code"
         );
         assert!(
             test_only.iter().any(|line| line.contains("fn no_two_message_types_claim_the_same_byte")),
@@ -594,7 +595,8 @@ pub enum Served {
 /// caller gets back once they have been assembled, and what an in-process run produces directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunResult {
-    /// The program's exit code: its `Main` return, 0 if none, 134 for an exception it did not catch,
+    /// The program's exit code from `Main` or `Environment.ExitCode` (ECMA-334 2nd ed 10.2; ECMA-335
+    /// 6th ed IV.5.3), 134 for an exception it did not catch,
     /// and 1 for a trap of the interpreter's own (see [`lamella_cil_runtime::exit_code`]).
     pub exit: i32,
     /// The program's captured console (`Console.Out`) output, followed by anything written to the
@@ -669,6 +671,30 @@ pub fn run_program_with(
     result
 }
 
+/// Returns the entry point's integer result, or the last value of `Environment.ExitCode` for a
+/// void entry point. Its default is zero (ECMA-334 2nd ed 10.2; ECMA-335 6th ed IV.5.3). The
+/// corlib keeps it in the sole static slot of
+/// `Lamella.Runtime.ProcessStatus`. Static slot ownership survives baking without reflection.
+#[must_use]
+pub fn process_exit_code(module: &lamella_cil_runtime::Module, vm: &Vm, result: Option<&Value>) -> i32 {
+    if let Some(Value::Int32(code)) = result {
+        return *code;
+    }
+    if module.entry_assembly().unwrap_or(0) == 0 {
+        return 0;
+    }
+    for slot in 0..module.static_field_count() {
+        let Some(owner) = module.type_of_static_slot(slot) else { continue };
+        if module.type_handle_of(owner).is_some_and(|handle| handle >> 32 == 0)
+            && module.type_full_name(owner) == Some("Lamella.Runtime.ProcessStatus")
+            && let Some(Value::Int32(code)) = vm.static_field(slot)
+        {
+            return code;
+        }
+    }
+    0
+}
+
 /// Why an in-process run of a program ended without the program finishing.
 enum Fault {
     /// It never started: an assembly that did not parse, or did not load. The text is the reason.
@@ -719,8 +745,7 @@ fn run_program_reporting(
     let outcome = run(&loaded.module, &mut vm, loaded.entry, args);
     let stdout = String::from_utf16_lossy(vm.output());
     match outcome {
-        Ok(Some(Value::Int32(code))) => (RunResult { exit: code, stdout }, None),
-        Ok(_) => (RunResult { exit: 0, stdout }, None),
+        Ok(value) => (RunResult { exit: process_exit_code(&loaded.module, &vm, value.as_ref()), stdout }, None),
         Err(trap) => (
             RunResult { exit: trap.exit_code(), stdout },
             Some(Fault::Trapped(format!("TRAP: {trap}"))),
@@ -1297,11 +1322,8 @@ fn stop_payload(why: u8, location: (u32, u32), exit: Option<i32>) -> ([u8; 14], 
 }
 
 #[cfg(feature = "baked-image")]
-fn run_result_of(vm: &Vm, value: &Option<lamella_cil_runtime::Value>) -> RunResult {
-    let exit = match value {
-        Some(Value::Int32(code)) => *code,
-        _ => 0,
-    };
+fn run_result_of(module: &lamella_cil_runtime::Module, vm: &Vm, value: &Option<Value>) -> RunResult {
+    let exit = process_exit_code(module, vm, value.as_ref());
     RunResult { exit, stdout: String::from_utf16_lossy(vm.output()) }
 }
 
@@ -1770,7 +1792,7 @@ fn step_to_depth(
         match session.step(module, vm) {
             Ok(Status::Done(value)) => {
                 stream_output(transport, vm)?;
-                return Ok(RunStop::Done(run_result_of(vm, &value)));
+                return Ok(RunStop::Done(run_result_of(module, vm, &value)));
             }
             Err(trap) => {
                 stream_output(transport, vm)?;
@@ -1867,7 +1889,7 @@ fn run_until_stop(
             match session.step(module, vm) {
                 Ok(Status::Done(value)) => {
                     stream_output(transport, vm)?;
-                    return Ok(RunStop::Done(run_result_of(vm, &value)));
+                    return Ok(RunStop::Done(run_result_of(module, vm, &value)));
                 }
                 Err(trap) => {
                     stream_output(transport, vm)?;
@@ -2282,8 +2304,7 @@ pub fn run_image_static(
 ///
 /// The reason a run failed is the RUNNER's text, not the program's, and it is the half a host needs
 /// on its error stream. Returning it separately is what lets the serve put each on the stream it
-/// belongs to -- and it is also the fix for a plain run that reported a trap's exit code and no
-/// reason at all, which was every trap this path ever hit.
+/// belongs to, and what gives every trap a plain run hits a reason beside its exit code.
 #[cfg(feature = "baked-image")]
 fn run_image_reporting(
     image: &'static [u8],
@@ -2311,8 +2332,7 @@ fn run_image_reporting(
     let args = lamella_cil_runtime::entry_args(&module, &mut vm, entry);
     let outcome = lamella_cil_runtime::run_interruptible(&module, &mut vm, entry, args, service);
     let (exit, fault) = match outcome {
-        Ok(lamella_cil_runtime::Ran::Finished(Some(Value::Int32(code)))) => (code, None),
-        Ok(lamella_cil_runtime::Ran::Finished(_)) => (0, None),
+        Ok(lamella_cil_runtime::Ran::Finished(value)) => (process_exit_code(&module, &vm, value.as_ref()), None),
         Ok(lamella_cil_runtime::Ran::Interrupted) => (INTERRUPTED_EXIT, None),
         Err(trap) => (trap.exit_code(), Some(format!("TRAP: {trap}"))),
     };
@@ -3395,7 +3415,7 @@ pub fn run_deployed_with(
     }
     match outcome {
         Ok(lamella_cil_runtime::Ran::Finished(value)) => {
-            Ok(completed(transport, run_result_of(&vm, &value), debug::reason::DONE))
+            Ok(completed(transport, run_result_of(module, &vm, &value), debug::reason::DONE))
         }
         Ok(lamella_cil_runtime::Ran::Interrupted) => Ok(Deployed::Interrupted),
         Err(trap) => {
@@ -4140,10 +4160,11 @@ pub fn send_repl_reset(transport: &mut impl Transport, seq: u16) -> Result<(), T
 ///
 /// # Why a collector and not a function
 ///
-/// **A run's output no longer arrives with its result.** It is streamed as it happens, so anything a
+/// **A run's output does not arrive with its result.** It arrives in `EVT_OUTPUT` frames of its own
+/// before the terminal stop -- during the run, from a producer that streams -- so anything a
 /// stateless poll did not happen to be looking at when a frame landed is gone. That is the trap this
-/// type exists to make impossible: a consumer that kept reading the terminal frame would not FAIL
-/// when the tail went away -- it would go quiet, and a program that printed nothing and a host that
+/// type exists to make impossible: a consumer that read only the terminal frame would not FAIL for
+/// the output it missed -- it would go quiet, and a program that printed nothing and a host that
 /// discarded what it printed are the same observation.
 ///
 /// One collector per execution. It holds the streams apart, because the wire does; [`RunCollector`]
@@ -4479,10 +4500,11 @@ mod tests {
         served
     }
 
-    /// The next frame that is not a transfer acknowledgement or a start acknowledgement.
+    /// The next frame that is not a transfer acknowledgement, a start acknowledgement or streamed
+    /// output.
     ///
-    /// A run is no longer one request and one reply: the artifact crosses as chunks, each answered,
-    /// and the start is answered too. A test reading the FIRST frame back would read a transfer
+    /// A run is not one request and one reply: the artifact crosses as chunks, each answered, and
+    /// the start is answered too. A test reading the FIRST frame back would read a transfer
     /// result and report it as a missing stop event, which says nothing about what it was checking.
     #[cfg(feature = "baked-image")]
     pub(super) fn next_event(driver: &mut lamella_wire::MemTransport) -> Option<lamella_wire::Frame> {
@@ -5464,8 +5486,8 @@ mod tests {
     }
 
     /// **A re-deploy leaves none of the previous program past its own end**: a smaller program
-    /// deployed over a larger one used to leave the larger one's tail, its strings included, in
-    /// flash for anyone with a probe to read.
+    /// deployed over a larger one would otherwise leave the larger one's tail, its strings included,
+    /// in flash for anyone with a probe to read.
     #[cfg(feature = "baked-image")]
     #[test]
     fn a_redeploy_leaves_none_of_the_previous_program_past_its_own_end() {

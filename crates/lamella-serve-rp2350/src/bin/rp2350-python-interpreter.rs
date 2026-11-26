@@ -2,10 +2,11 @@
 //! bytecode interpreter linked bare-metal, running a bundle the host compiled and printing what the
 //! program prints over the board's UART0 console.
 //!
-//! Built with `python-serve` (hygiene-allow: a cargo feature, not a crate), it takes its program
+//! Built with the `python-serve` feature, it takes its program
 //! from the lamella CLI over the board's own USB port, as the C# firmware does: `lamella run program.py --device <device>` stores the program in
 //! the board's flash, runs it and shows its output, and the board runs it again at each reset. The
-//! serve tier is `rp2350_python_serve.rs`, which says how a program that runs is reached.
+//! serve tier is `rp2350_bundle_serve.rs`, which says how a program that runs is reached, with this
+//! firmware's runner, `rp2350_python_runner.rs`.
 //!
 //! On the Pico 2 W, Python's `socket` reaches the radio: the `python-net` build hands the
 //! interpreter a `smoltcp` stack over the CYW43439's ethernet data channel -- the same
@@ -31,7 +32,7 @@
 //! ring-oscillator boot instead of returning durations that are four times wrong. The refusal is
 //! the feature. `rp2350-csharp-interpreter` takes the other route and programs the tree itself
 //! (`rp2350_usb::clocks_init`), which is what makes its rate knowable rather than inherited, and a
-//! `python-serve` image does the same, since its USB needs that tree (hygiene-allow: a cargo feature, not a crate).
+//! `python-serve` image does the same, since its USB needs that tree.
 //!
 //! A native capability is named in every recipe that means to have it. This crate takes
 //! `lamella-py-runtime` with `default-features = false`, so a recipe that omits `python-float`
@@ -53,23 +54,27 @@
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
 //!        --target thumbv8m.main-none-eabi --features python,rp2350,python-float,python-threading,python-complex,python-reflection
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
-//!        --target thumbv8m.main-none-eabi --features python-net,rp2350,python-float,python-threading,python-complex,python-reflection (hygiene-allow: a cargo feature, not a crate)
+//!        --target thumbv8m.main-none-eabi --features python-net,rp2350,python-float,python-threading,python-complex,python-reflection
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
 //!        --target thumbv8m.main-none-eabi --features python-net,rp2350,python-threading,python-reflection (the no-float tier, on purpose)
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
-//!        --target thumbv8m.main-none-eabi --features python-serve,rp2350,python-float,python-threading,python-complex,python-reflection (hygiene-allow: a cargo feature, not a crate)
+//!        --target thumbv8m.main-none-eabi --features python-serve,rp2350,python-float,python-threading,python-complex,python-reflection
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
-//!        --target thumbv8m.main-none-eabi --features python-serve,python-net,rp2350,python-float,python-threading,python-complex,python-reflection (hygiene-allow: a cargo feature, not a crate)
+//!        --target thumbv8m.main-none-eabi --features python-serve,python-net,rp2350,python-float,python-threading,python-complex,python-reflection
 //! The last two are the Pico 2's and the Pico 2 W's released Python firmware, which take programs
 //! over USB.
 //! Flash: objcopy to .bin and program at 0x10000000 over the debug probe, or drag a UF2 to BOOTSEL.
 //!
 //! A `python-net` image joins the network the board stores, which `lamella wifi set` writes into the
-//! board's settings, at start when that network's setting is to join at start (`--at-start join`).
-//! Otherwise, or with none stored, it leaves the radio off: a Python program has no class to join a
-//! network with. Set `LAMELLA_PY_BUNDLE` to the program it should run. A `python-net` build also
-//! downloads the radio's images and checks them against their pinned hashes; to build without network
-//! access, point `LAMELLA_WIFI_IMAGES_DIR` at a folder fetched earlier.
+//! board's settings, as each program starts when that network's setting is to join at start
+//! (`--at-start join`), and leaves it, turning the radio off, when the program ends. On an image that
+//! takes programs over USB, a stop or a fault restarts the board, which cuts the radio's power first;
+//! on one that does not, a fault cuts the radio's power and the board stays stopped until it is reset.
+//! Otherwise, or with none stored, it leaves the radio off: this image gives a Python program no
+//! class to join a network with. Set
+//! `LAMELLA_PY_BUNDLE` to the program it should run. A `python-net` build also downloads the radio's
+//! images and checks them against their pinned hashes; to build without network access, point
+//! `LAMELLA_WIFI_IMAGES_DIR` at a folder fetched earlier.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -143,11 +148,21 @@ mod usb_transport;
 #[path = "../rp2350_usb.rs"]
 mod rp2350_usb;
 #[cfg(all(target_os = "none", feature = "python-serve"))]
-#[path = "../rp2350_python_serve.rs"]
-mod python_serve;
+#[path = "../rp2350_bundle_serve.rs"]
+mod bundle_serve;
 #[cfg(all(target_os = "none", feature = "python-serve"))]
-#[path = "../rp2350_python_window.rs"]
-mod python_window;
+#[path = "../rp2350_bundle_window.rs"]
+mod bundle_window;
+#[cfg(all(target_os = "none", feature = "python-serve"))]
+#[path = "../rp2350_python_runner.rs"]
+mod runner;
+
+#[cfg(target_os = "none")]
+#[path = "../rp2350_board_heap.rs"]
+#[allow(dead_code)]
+mod board_heap;
+#[cfg(all(target_os = "none", feature = "python-serve"))]
+use python::run_heap;
 
 #[cfg(all(target_os = "none", feature = "python-net"))]
 #[path = "../../../lamella-serve-core/src/rp2350_trng.rs"]
@@ -158,7 +173,7 @@ mod python {
     extern crate alloc;
     #[cfg(not(feature = "python-serve"))]
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::Ordering;
     use lamella_py_runtime::{ObjectModel, Trap};
     #[cfg(not(feature = "python-serve"))]
     use lamella_py_runtime::{Bundle, run_bundle};
@@ -176,6 +191,9 @@ mod python {
         model.set_native_stack_floor(core::ptr::addr_of!(_stack_floor) as usize + 18 * 1024);
     }
 
+    #[cfg(feature = "python-serve")]
+    const ARENA_BYTES: usize = crate::board_heap::PYTHON_RUNS_REGION_BYTES + crate::board_heap::SERVE_REGION_BYTES;
+    #[cfg(not(feature = "python-serve"))]
     const ARENA_BYTES: usize = 256 * 1024;
     #[allow(dead_code)]
     #[repr(align(16))]
@@ -184,54 +202,23 @@ mod python {
 
     include!(concat!(env!("OUT_DIR"), "/py_heap.rs"));
 
-    /// Bytes currently handed out, maintained here because the heap does not track it and the
-    /// collector's trigger needs it.
-    ///
-    /// `LockedHeap` can answer two other questions -- the carved high-water, lock-free, and the
-    /// free-list total, which takes the lock and walks every size class -- and neither is this one.
-    /// The high-water never falls, so a trigger reading it would find itself over threshold forever
-    /// however much a collection reclaimed; the free-list walk is `O(free blocks)` and this is read
-    /// at every safe point, before every op.
-    static ARENA_LIVE: AtomicUsize = AtomicUsize::new(0);
-
-    /// The size of the allocation that failed, recorded lock-free at the failure site so the
-    /// allocation-free panic handler can print it: "how big was the request" is the one number that
-    /// separates a genuine budget miss from class fragmentation.
-    static LAST_FAILED_ALLOC: AtomicUsize = AtomicUsize::new(0);
-
-    struct CountedHeap(lamella_heap::LockedHeap);
-
-    unsafe impl alloc::alloc::GlobalAlloc for CountedHeap {
-        unsafe fn alloc(&self, layout: alloc::alloc::Layout) -> *mut u8 {
-            let pointer = unsafe { self.0.alloc(layout) };
-            if pointer.is_null() {
-                LAST_FAILED_ALLOC.store(layout.size(), Ordering::Relaxed);
-            } else {
-                ARENA_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-            pointer
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: alloc::alloc::Layout) {
-            ARENA_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            unsafe { self.0.dealloc(pointer, layout) };
-        }
-    }
-
+    /// The arena's allocator, which counts the bytes in use in whole blocks and records the size of a
+    /// request it cannot satisfy, as the collector's trigger and the panic handler need.
     #[global_allocator]
-    static ALLOCATOR: CountedHeap = CountedHeap(lamella_heap::LockedHeap::empty());
+    static ALLOCATOR: crate::board_heap::BoardHeap = crate::board_heap::BoardHeap::empty();
 
     /// The arena high-water: how much was ever carved. The right figure for a footprint report, and
     /// monotonic by construction. Lock-free, so the panic path never risks the heap lock.
     fn arena_used() -> usize {
-        ALLOCATOR.0.carved_lockfree()
+        ALLOCATOR.carved()
     }
 
-    /// What is in use now -- a different question from [`arena_used`], and the one a collector has to
-    /// ask. A figure that never falls says a collection reclaimed nothing however much it reclaimed,
-    /// so a trigger reading the high-water would keep raising its own bar until the arena ran out.
+    /// What is in use now, in the allocator's whole blocks -- a different question from
+    /// [`arena_used`], and the one a collector has to ask. A figure that never falls says a collection
+    /// reclaimed nothing however much it reclaimed, so a trigger reading the high-water would keep
+    /// raising its own bar until the arena ran out.
     fn arena_live() -> usize {
-        ARENA_LIVE.load(Ordering::Relaxed)
+        ALLOCATOR.in_use()
     }
 
     /// What this part's one allocator has handed out, and how much there is: the answer
@@ -248,7 +235,50 @@ mod python {
     /// point, before every op.
     #[cfg(feature = "python-gc-engine")]
     pub(crate) fn arena_probe() -> (usize, usize) {
-        (arena_live(), ARENA_BYTES)
+        ALLOCATOR.run_probe(ARENA_BYTES)
+    }
+
+    #[cfg(feature = "python-serve")]
+    use crate::board_heap::SERVE_REGION_BYTES;
+
+    /// Gives the allocator the arena: a serving image's divided into the serve tier's region and the
+    /// runs' region, which is made whole again after each run; the image without the serve, whole.
+    fn give_the_heap_the_arena() {
+        let base = core::ptr::addr_of_mut!(ARENA).cast::<u8>();
+        #[cfg(feature = "python-serve")]
+        unsafe {
+            ALLOCATOR.init(base, SERVE_REGION_BYTES);
+            ALLOCATOR.init_run_region(base.add(SERVE_REGION_BYTES), ARENA_BYTES - SERVE_REGION_BYTES);
+        }
+        #[cfg(not(feature = "python-serve"))]
+        unsafe {
+            ALLOCATOR.init(base, ARENA_BYTES);
+        }
+    }
+
+    /// The heap of a run, as the runner and the serve tier ask for it: a run's requests come from the
+    /// runs' region, which is made whole again after the run when nothing in it is live.
+    #[cfg(feature = "python-serve")]
+    pub(crate) mod run_heap {
+        pub(crate) fn begin() {
+            super::ALLOCATOR.begin_run();
+        }
+
+        pub(crate) fn end() -> bool {
+            super::ALLOCATOR.end_run()
+        }
+
+        pub(crate) fn to_serve() -> bool {
+            super::ALLOCATOR.to_serve()
+        }
+
+        pub(crate) fn resume(in_run: bool) {
+            super::ALLOCATOR.resume(in_run);
+        }
+
+        pub(crate) fn serve_high_water() -> (usize, usize) {
+            super::ALLOCATOR.serve_high_water()
+        }
     }
 
     #[panic_handler]
@@ -267,16 +297,20 @@ mod python {
         uart::decimal(arena_used());
         uart::str(" of ");
         uart::decimal(ARENA_BYTES);
-        let failed = LAST_FAILED_ALLOC.load(Ordering::Relaxed);
+        let failed = ALLOCATOR.failed_request();
         if failed != 0 {
             uart::str(" failed-alloc=");
             uart::decimal(failed);
         }
         uart::str("\r\n");
         #[cfg(feature = "python-serve")]
-        crate::python_serve::reset_after_fault();
+        crate::bundle_serve::reset_after_fault();
         #[cfg(not(feature = "python-serve"))]
-        loop {}
+        {
+            #[cfg(feature = "python-net")]
+            lower_radio_power_line();
+            loop {}
+        }
     }
 
     fn write_register(address: usize, value: u32) {
@@ -380,8 +414,10 @@ mod python {
     pub(crate) fn install_net(model: &mut ObjectModel, ticks_per_ms: u32, now_ms: fn() -> u64) {
         use crate::pico_wifi;
 
+        let in_run = ALLOCATOR.to_serve();
         let settings = alloc::boxed::Box::new(StoredSettings);
         pico_wifi::start_wifi(ticks_per_ms.saturating_mul(1000), settings);
+        ALLOCATOR.resume(in_run);
         if !pico_wifi::fitted() {
             return;
         }
@@ -410,6 +446,23 @@ mod python {
         };
         let net = lamella_net_smoltcp::SmoltcpNet::new(device, config, now_ms, seed).with_wifi(pico_wifi::view);
         model.set_net_backend(alloc::boxed::Box::new(net));
+    }
+
+    /// The radio's part of a program's end, once the program's stack has gone: the board leaves the
+    /// network and powers the radio off. What the controller allocates meanwhile is the serve tier's,
+    /// and what it frees -- a failure it recorded while the program ran -- goes back to the region it
+    /// came from.
+    #[cfg(feature = "python-net")]
+    pub(crate) fn end_net() {
+        let in_run = ALLOCATOR.to_serve();
+        crate::pico_wifi::program_end(&mut || {});
+        ALLOCATOR.resume(in_run);
+    }
+
+    /// Lowers the radio's power line at once, for a path that resets or stops the board.
+    #[cfg(feature = "python-net")]
+    pub(crate) fn lower_radio_power_line() {
+        crate::pico_wifi::lower_power_line();
     }
 
     /// What the run cost in RAM, measured rather than modeled, and split -- because the split is the
@@ -443,14 +496,19 @@ mod python {
     /// interpreter's flash cost on its own.
     static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundle.lpyc"));
 
-    /// Any exception/fault vector lands here. A serving board resets into its serve loop.
+    /// Any exception/fault vector lands here. A serving board resets into its serve loop, and the
+    /// radio's power line is lowered first; a board that stops here lowers it itself.
     #[unsafe(no_mangle)]
     pub extern "C" fn fault() -> ! {
         uart::str("\r\n[py] fault\r\n");
         #[cfg(feature = "python-serve")]
-        crate::python_serve::reset_after_fault();
+        crate::bundle_serve::reset_after_fault();
         #[cfg(not(feature = "python-serve"))]
-        loop {}
+        {
+            #[cfg(feature = "python-net")]
+            lower_radio_power_line();
+            loop {}
+        }
     }
 
     /// The name a trap reports on the wire. An uncaught Python exception carries its own type name
@@ -555,6 +613,19 @@ mod python {
     #[cfg(not(feature = "python-serve"))]
     fn leave_the_bus() {}
 
+    /// A Pico 2 W's image starts with the radio's power line low, for the same reason the serving
+    /// image leaves the bus: a debug probe's reset can be a warm reset of the processors alone (RP2350
+    /// datasheet 13.9), which does not reset the SIO that drives the line (7.4.1, step 10), so the
+    /// line may still be high (`pico_wifi::lower_power_line`).
+    #[cfg(feature = "python-net")]
+    fn radio_off_at_boot() {
+        crate::pico_wifi::lower_power_line();
+    }
+
+    /// An image without the radio has no line to lower.
+    #[cfg(not(feature = "python-net"))]
+    fn radio_off_at_boot() {}
+
     /// With the serve, the board is the serve tier's from here: its link, then the stored program
     /// or the one built in, then the serve loop. The device is built once and kept for the board's
     /// life, since its enumeration has to survive every request and every run. Its serial is the OTP
@@ -565,14 +636,14 @@ mod python {
         use crate::BOARD;
         const USB_PRODUCT: &str = lamella_wire::link_product_string!(BOARD);
         let link = usb_clock.then(|| {
-            crate::python_serve::link_with(|bus| {
+            crate::bundle_serve::link_with(|bus| {
                 crate::usb_transport::build_device(bus, USB_PRODUCT, crate::rp2350_usb::serial_number())
             })
         });
-        crate::python_serve::boot(crate::python_serve::Boot {
+        crate::bundle_serve::boot(crate::bundle_serve::Boot {
             link,
             identity: serve_identity(),
-            net: crate::python_serve::NetSetup { ticks_per_ms },
+            setup: crate::runner::Setup { ticks_per_ms },
             clock_runs: CLOCK_RUNS.load(Ordering::Relaxed),
             built_in,
         })
@@ -588,10 +659,9 @@ mod python {
     #[unsafe(no_mangle)]
     pub extern "C" fn lamella_main() -> ! {
         write_register(SCB_VTOR, 0x1000_0000);
-        unsafe {
-            ALLOCATOR.0.init(core::ptr::addr_of_mut!(ARENA).cast::<u8>(), ARENA_BYTES);
-        }
+        give_the_heap_the_arena();
         leave_the_bus();
+        radio_off_at_boot();
         uart::init();
         uart::str("[py] boot\r\n");
         let usb_clock = start_clock_tree();
@@ -628,6 +698,11 @@ mod python {
                     }
                 }
                 report_arena(&model);
+                #[cfg(feature = "python-net")]
+                {
+                    drop(model);
+                    end_net();
+                }
             }
             Err(_) => uart::str("\r\n[py] no bundle\r\n"),
         }

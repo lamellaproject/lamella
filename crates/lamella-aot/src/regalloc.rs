@@ -240,7 +240,7 @@ pub fn live_intervals(func: &Function, live: &Liveness) -> Vec<Interval> {
                 Inst::Widen { value, .. } => {
                     mark(&mut lo, &mut hi, &mut defined, *value, ip);
                 }
-                Inst::Truncate { value } => {
+                Inst::Truncate { value } | Inst::LocalAlloc { size: value } => {
                     mark(&mut lo, &mut hi, &mut defined, *value, ip);
                 }
                 Inst::InitStruct | Inst::Nop => {}
@@ -273,7 +273,7 @@ pub fn live_intervals(func: &Function, live: &Liveness) -> Vec<Interval> {
                 Inst::InterfaceHasArrayElementTag {
                     descriptor,
                     array_descriptor,
-                } => {
+                } | Inst::ArrayStoreTypeTest { descriptor, array_descriptor } => {
                     mark(&mut lo, &mut hi, &mut defined, *descriptor, ip);
                     mark(&mut lo, &mut hi, &mut defined, *array_descriptor, ip);
                 }
@@ -672,7 +672,7 @@ pub(crate) fn each_inst_use(inst: &Inst, mut f: impl FnMut(ValueId)) {
         }
         Inst::Convert { value, .. } => f(*value),
         Inst::Widen { value, .. } => f(*value),
-        Inst::Truncate { value } => f(*value),
+        Inst::Truncate { value } | Inst::LocalAlloc { size: value } => f(*value),
         Inst::InitStruct | Inst::Nop => {}
         Inst::FieldLoad { base, .. } => f(*base),
         Inst::FieldStore { base, value, .. } => {
@@ -693,7 +693,7 @@ pub(crate) fn each_inst_use(inst: &Inst, mut f: impl FnMut(ValueId)) {
         Inst::InterfaceHasArrayElementTag {
             descriptor,
             array_descriptor,
-        } => {
+        } | Inst::ArrayStoreTypeTest { descriptor, array_descriptor } => {
             f(*descriptor);
             f(*array_descriptor);
         }

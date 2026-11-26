@@ -139,8 +139,7 @@ source = "DS40001882D Table 7-1 as printed on page 28: column D (SERCOM-ALT) rea
 # The signal is ain<N>, and N is the ADC channel: INPUTCTRL.MUXPOS selects AIN N with the code N.
 # Every row: DS40001882D Table 7-1, the ADC cell of column B, read by word coordinates -- the column
 # the header prints ADC over, apart from the comparator's cell beside it. Anchored twice: each of
-# AIN0 to AIN19 occurs exactly once, and every pad is in the atsamd21j18a pad set in parts.toml --
-# both checked by crates/lamella-bsp-gen/tests/samd21_adc_binding.rs.
+# AIN0 to AIN19 occurs exactly once, and every pad is in the atsamd21j18a pad set in parts.toml.
 
 [[pins]]
 pin = "PA02"

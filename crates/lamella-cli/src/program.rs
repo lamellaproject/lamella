@@ -10,7 +10,6 @@ use lamella_wire_host::engine::{
     LcscCompiler, LoopbackLink, ReplError, install_host_clock,
 };
 use lamella_js_frontend::interpreter::{Completion, Interpreter};
-use lamella_js_frontend::value::JsValue;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -48,19 +47,6 @@ and flattened by physical address, so it needs no conversion step first.",
     }
 }
 
-/// The redirect for `--board`, which this verb no longer has.
-///
-/// **IT SAYS WHERE THE FLAG WENT AND WHAT IT DID, WITHOUT IMPLYING IT REACHED HARDWARE.** A reader
-/// meets this at the moment an invocation that worked stopped working, so "unknown option" would
-/// be the wrong answer and so would silence about what they lose.
-const BOTH_MODES: &str = "\
---board is no longer an option of this verb. It ran the program on THIS machine with a board's
-generated `board` module on the import path -- a fact table, with nothing behind the addresses --
-which is not what `run` means to a reader.
-
-    (neither)            run it on this machine
-    --device <device>    run it ON the board at <device>, with its output here";
-
 pub(crate) const RUN_USAGE: &str = "\
 Usage:
   lamella run <file> [--device <device>] [-- <args>...]
@@ -73,8 +59,9 @@ Arguments:
   <args>...  The program's own arguments. Everything after -- goes to the program unread.
 
 Options:
-  --device <device>               Run a C# or Python program on the board at <device>, a run
-                                  target ID that `lamella devices` prints. Default: this computer.
+  --device <device>               Run a C#, Python or JavaScript program on the board at
+                                  <device>, a run target ID that `lamella devices` prints.
+                                  Default: this computer.
   --ref-dir <folder>              The class library's folder, which holds corlib.dll and the
                                   libraries a C# program is compiled against. Default:
                                   LAMELLA_REF_DIR.
@@ -115,8 +102,11 @@ Details:
   A Python program runs with --device on a board whose Lamella firmware runs Python: it is sent as
   a .lpyc bundle, with every module it imports, and its exit code is the one `python` gives it. A
   board reads its USB while the program prints, sleeps or waits on the network, so a program that
-  does none of those is not taken back until it does. A JavaScript program runs on this computer
-  only.
+  does none of those is not taken back until it does.
+
+  A JavaScript program runs with --device on a board whose Lamella firmware runs JavaScript: it is
+  precompiled here and sent, since the board carries no parser, and its exit code is the one `node`
+  gives it.
 
   A project built with the Lamella SDK names both folders for you.
 
@@ -169,7 +159,7 @@ pub fn run_command(args: &[String]) -> Ended {
     let spec = Spec {
         verb: "run",
         usage: Some(RUN_USAGE),
-        values: &["--board", "--device", REF_DIR, RUNTIME_SUPPORT_DIR],
+        values: &["--device", REF_DIR, RUNTIME_SUPPORT_DIR],
         repeats: &[],
         flags: &[],
         positional: Positional::One("source file"),
@@ -195,10 +185,6 @@ pub fn run_command(args: &[String]) -> Ended {
             return Ended::Failed;
         }
     };
-    if parsed.value("--board").is_some() {
-        crate::own_lines::full_failure(&mut std::io::stderr(), BOTH_MODES);
-        return Ended::Failed;
-    }
     if let Some(target) = parsed.value("--device") {
         if refuses_arguments_on_a_board(program_args) {
             return Ended::Failed;
@@ -237,8 +223,10 @@ pub fn run_command(args: &[String]) -> Ended {
 /// program runs and produces nothing, which reads as a broken tool. The clock is the same shape,
 /// where `Date.now()` would sit at the epoch and never advance.
 ///
-/// **`print` and not `console.log`**: `console` is not in the standard either, and inventing that
-/// namespace on the realm would put a browser's shape where the standard has none.
+/// **`print` and not `console.log`**: ECMA-262 17th ed defines no `console` either, and inventing
+/// that namespace on the realm would put a browser's shape where the standard has none. What
+/// `print` writes is the engine's -- every argument as `String(value)` converts it (ECMA-262 17th
+/// ed, 22.1.1.1), separated by spaces -- so a program prints the same line here and on a board.
 ///
 /// A program that ran to its end is 0, and one a throw nothing caught stopped is 1, as `node` ends
 /// them: the language gives a program no exit code of its own here.
@@ -252,14 +240,7 @@ fn run_javascript(path: &Path, source: &str) -> Ended {
     }
 
     let mut interpreter = javascript_realm();
-    interpreter.define_host_function("print", 1, |interpreter, _this, arguments| {
-        let text = match arguments.first() {
-            Some(value) => interpreter.describe(value),
-            None => String::new(),
-        };
-        println!("{text}");
-        Completion::Normal(JsValue::Undefined)
-    });
+    interpreter.install_print(|line| println!("{line}"));
 
     match interpreter.run_source(source) {
         Ok(Completion::Throw(value)) => {
@@ -324,8 +305,8 @@ fn seed() -> u64 {
 /// Run on a board: a Python program in every build, since a bundle is not baked, and a C# program in
 /// a build that can bake it, the missing feature named in one that cannot.
 fn run_on_target(path: &Path, target: &str, folders: &Folders) -> Ended {
-    if crate::python_on_device::is_python(path) {
-        return crate::attach::run_python_on_target(path, target);
+    if let Some(language) = crate::bundle_on_device::language_of(path) {
+        return crate::attach::run_bundle_on_target(language, path, target);
     }
     run_csharp_on_target(path, target, folders)
 }
@@ -594,7 +575,7 @@ fn run_python(path: &Path, source: &str, board: Option<&str>) -> Ended {
 /// # Errors
 /// A program that does not compile.
 fn python_run(path: &Path, source: &str, board: Option<&str>) -> Result<HostRun, String> {
-    let bundle = compile_python(path, source, board)?;
+    let bundle = compile_python(path, source, None, board)?;
     let mut model = lamella_py_runtime::ObjectModel::new(Vec::new(), 16 * 1024 * 1024);
     model.set_clock(host_wall_ns, host_monotonic_ns, host_sleep_ns);
     let outcome = lamella_py_runtime::run_bundle(bundle, &mut model);
@@ -627,12 +608,18 @@ fn python_ending(
 /// the entry first, then the runtime's bundled module sources -- with one addition: a named board
 /// serves that board's generated `board` module, from the copy compiled into this binary. A name
 /// with none of those stays native and is served by the interpreter's built-in modules.
+///
+/// `resolved` is what the entry's name resolved to when `source` was read, which is the file an import
+/// of the entry's own takes `source` for; with none, the name is resolved here, for a source read just
+/// before.
 fn compile_python(
     path: &Path,
     source: &str,
+    resolved: Option<&Path>,
     board: Option<&str>,
 ) -> Result<lamella_py_bytecode::Bundle, String> {
     let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let entry = resolved.map(Path::to_path_buf).or_else(|| std::fs::canonicalize(path).ok());
     let board = board.map(str::to_owned);
     let resolve = move |name: &str| -> Option<String> {
         if name == "board"
@@ -643,12 +630,30 @@ fn compile_python(
                 .find(|(board_id, _)| board_id == id)
                 .map(|(_, text)| (*text).to_owned());
         }
-        std::fs::read_to_string(directory.join(format!("{name}.py")))
+        let file = directory.join(format!("{name}.py"));
+        let same_file = || entry.as_ref().is_some_and(|entry| std::fs::canonicalize(&file).is_ok_and(|it| &it == entry));
+        if file == path || same_file() {
+            return Some(source.to_owned());
+        }
+        std::fs::read_to_string(file)
             .ok()
             .or_else(|| lamella_py_runtime::pystdlib::bundled_module(name).map(String::from))
     };
     lamella_py_frontend::compile_bundle("__main__", source, &resolve)
         .map_err(|error| format!("compile {}: {error}", path.display()))
+}
+
+/// Parses a Python program's entry `source` alone, as its build does first, and says why not in the
+/// build's own words: a syntax error needs nothing of the board's to be found.
+///
+/// # Errors
+/// The source does not tokenize or parse.
+pub(crate) fn python_parse(path: &Path, source: &str) -> Result<(), String> {
+    use lamella_py_frontend::FrontendError;
+    let parsed = lamella_py_frontend::lexer::tokenize(source)
+        .map_err(FrontendError::from)
+        .and_then(|tokens| lamella_py_frontend::parser::parse(tokens).map_err(FrontendError::from));
+    parsed.map(drop).map_err(|error| format!("compile {}: {error}", path.display()))
 }
 
 /// Refuses every `#:` file-based-app directive this tool does not act on, by name.
@@ -734,8 +739,8 @@ fn refuse_directive(directive: &lamella_syntax::lexer::FileDirective) -> Result<
 /// It runs the program on THIS machine with a board's generated `board` module on the import path.
 /// That module is a fact table -- roles, pins, register addresses -- and nothing stands behind the
 /// addresses, so what it answers is whether a program names a board's facts correctly, and never
-/// what the hardware would do. **That is a check wearing a run-shaped verb, which is why it is no
-/// longer one of `run`'s modes.**
+/// what the hardware would do. **That is a check wearing a run-shaped verb, which is why it is not
+/// one of `run`'s modes.**
 ///
 /// **IT PRINTS NOTHING FOR A PROGRAM THAT DOES NOT TERMINATE**, which is most device programs:
 /// output is buffered in the object model and flushed after the program returns, so a `while True:`
@@ -947,11 +952,11 @@ pub fn build_command(args: &[String]) -> ExitCode {
         Language::CSharp => {
             build_csharp(&path, &source, parsed.flag("--unsafe"), parsed.value("--board"), &folders)
         }
-        Language::Python => build_python(&path, &source, parsed.value("--board")),
+        Language::Python => build_python(&path, &source, None, parsed.value("--board")),
         Language::JavaScript => Err(format!(
-            "{}: lamella build produces a device artifact, and the JavaScript tier runs on this \
-             machine only.
-Use lamella run to execute it here.",
+            "{}: lamella build writes no file for a JavaScript program, which is precompiled as it is \
+             sent to a board.
+Run it here with lamella run, or on a board with lamella run --device <device> or lamella deploy --device <device>.",
             path.display()
         )),
     };
@@ -2028,18 +2033,38 @@ fn render_diagnostics(
     text
 }
 
+/// A JavaScript program precompiled for a board that runs JavaScript: the script parsed here, every
+/// early error refused here, and the engine's precompiled form sent, since the board carries no parser.
+///
+/// # Errors
+/// A script with an early error, each error said with the file it is in.
+pub(crate) fn javascript_artifact(path: &Path, source: &str, _resolved: Option<&Path>, _board: Option<&str>) -> Result<Vec<u8>, String> {
+    let parsed = lamella_js_frontend::parse_script(source);
+    if parsed.has_errors() {
+        let errors: Vec<String> = parsed
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| format!("{}: {}", path.display(), diagnostic.message))
+            .collect();
+        return Err(errors.join("\n"));
+    }
+    Ok(lamella_js_frontend::bytecode::encode(&parsed.program, &lamella_js_frontend::bytecode::Options::minimal()))
+}
+
 /// Compile a Python program to the bundle a device runs.
 /// The bundle `lamella build <path> --board <board>` writes, for a board that runs Python: the bytes a
-/// `--device` route sends it.
+/// `--device` route sends it. `resolved` is what the entry's name resolved to when `source` was read,
+/// as [`compile_python`] takes it.
 ///
 /// # Errors
 /// A program that does not compile, or a bundle that does not read back.
-pub(crate) fn python_bundle(path: &Path, source: &str, board: Option<&str>) -> Result<Vec<u8>, String> {
-    build_python(path, source, board).map(|built| built.bytes)
+pub(crate) fn python_bundle(path: &Path, source: &str, resolved: Option<&Path>, board: Option<&str>) -> Result<Vec<u8>, String> {
+    build_python(path, source, resolved, board).map(|built| built.bytes)
 }
 
-fn build_python(path: &Path, source: &str, board: Option<&str>) -> Result<Built, String> {
-    let bundle = compile_python(path, source, board)?;
+fn build_python(path: &Path, source: &str, resolved: Option<&Path>, board: Option<&str>) -> Result<Built, String> {
+    let bundle = compile_python(path, source, resolved, board)?;
     let modules = bundle.modules.len();
     let bytes = bundle.encode(lamella_py_bytecode::FeatureFlags::FIRST_LIGHT);
     match lamella_py_bytecode::Bundle::decode(&bytes) {
@@ -2657,10 +2682,12 @@ mod tests {
         }
     }
 
-    /// **THE DEFECT: A BOARD THAT CAN NEVER RUN THE ARTIFACT ANSWERED `FITS`.** Measured before the
-    /// fix on this board: `FITS -- 14482 B of flash to spare`, exit 0, for a part whose own fact
-    /// file says in published words that it "does not host an interpreter and a wire protocol".
-    /// The arithmetic was right and the question was the wrong one.
+    /// **A BOARD THAT CAN NEVER RUN THE ARTIFACT IS NOT ASKED WHETHER IT FITS.** For this board and
+    /// this artifact, flash arithmetic alone would answer `FITS -- 14482 B of flash to spare` and
+    /// exit 0, for a part whose own fact file says in published words that it "does not host an
+    /// interpreter and a wire protocol": the arithmetic is right and the question is the wrong one.
+    /// A loaded artifact needs a carrier, and this board declares none, so it is refused before
+    /// the arithmetic.
     #[test]
     fn a_board_with_no_carrier_cannot_be_asked_whether_a_loaded_artifact_fits() {
         let Ok((board, _)) = catalog::resolve("muselab-nanoch32v003") else {
@@ -2707,9 +2734,9 @@ mod tests {
     /// the artifact line, where a reader is looking at what they just got, and arrives as nonsense
     /// in either sentence -- so the two are separate fields and this asks that they stay separate.
     ///
-    /// Every artifact this verb can produce is asked, rather than the one that happened to be
-    /// wrong: the defect was introduced by the build with no `bake` feature, which is the arm a
-    /// developer on a workstation gets and the one least likely to be read in a refusal.
+    /// Every artifact this verb can produce is asked, the build with no `bake` feature among them:
+    /// that is the arm a developer on a workstation gets and the one least likely to be read in a
+    /// refusal, and an artifact's name has to read correctly in the middle of one.
     #[test]
     fn an_artifacts_name_is_a_name_and_carries_no_warning_of_its_own() {
         for name in [BAKED_FLASH_IMAGE, ASSEMBLY, PYTHON_BUNDLE] {
@@ -2773,18 +2800,14 @@ mod tests {
     #[test]
     fn a_javascript_program_runs_and_can_print() {
         let mut interpreter = Interpreter::new();
-        interpreter.define_host_function("print", 1, |interpreter, _this, arguments| {
-            let text = arguments.first().map_or_else(String::new, |v| interpreter.describe(v));
-            PRINTED.with(|printed| printed.borrow_mut().push(text));
-            Completion::Normal(JsValue::Undefined)
-        });
+        interpreter.install_print(|line| PRINTED.with(|printed| printed.borrow_mut().push(line.to_owned())));
         interpreter.set_host_clock(Some(epoch_millis()), monotonic_millis);
 
         let outcome = interpreter
-            .run_source("let t = 0; for (let i = 1; i <= 5; i++) { t += i * i; } print(t);");
+            .run_source("let t = 0; for (let i = 1; i <= 5; i++) { t += i * i; } print(t, [1, 2]);");
         assert!(matches!(outcome, Ok(Completion::Normal(_))), "{outcome:?}");
         PRINTED.with(|printed| {
-            assert_eq!(printed.borrow().as_slice(), ["55"], "the host function was reached");
+            assert_eq!(printed.borrow().as_slice(), ["55 1,2"], "the host function was reached");
         });
     }
 
@@ -2929,24 +2952,6 @@ mod tests {
         );
     }
 
-    /// The redirect for `--board` has one job: say the flag is gone and say what it did, without
-    /// implying it reached hardware.
-    #[test]
-    fn the_removed_flag_is_redirected_rather_than_answered_with_unknown_option() {
-        assert!(
-            BOTH_MODES.contains("no longer an option"),
-            "a flag that worked yesterday says where it went: {BOTH_MODES}"
-        );
-        assert!(
-            BOTH_MODES.contains("fact table") && BOTH_MODES.contains("THIS machine"),
-            "and what it actually was: {BOTH_MODES}"
-        );
-        assert!(
-            !BOTH_MODES.lines().any(|line| line.trim_start().starts_with("--board <board>")),
-            "it must not still be listed as a mode of this verb: {BOTH_MODES}"
-        );
-    }
-
     /// An assembly name goes into metadata and another assembly writes it down, so every path a
     /// user can type has to produce one -- including the shapes a path allows and a name does not.
     #[test]
@@ -2984,7 +2989,7 @@ mod tests {
     fn a_board_module_resolves_without_a_checkout_underneath() {
         let source = "import board\nprint(1)\n";
         let path = Path::new("nowhere/main.py");
-        let bundle = compile_python(path, source, Some("bbc-micro-bit-v2"))
+        let bundle = compile_python(path, source, None, Some("bbc-micro-bit-v2"))
             .expect("a board module comes from the binary, not from bsp/ on disk");
         assert!(
             bundle.modules.iter().any(|module| module.name == "board"),
@@ -2993,11 +2998,125 @@ mod tests {
         );
     }
 
+    /// **A PROGRAM's ENTRY FILE GOES INTO ITS BUNDLE AS IT WAS READ, WHEREVER IT IS IMPORTED**: an
+    /// import that resolves to the entry's own file takes the source already read, so a file replaced
+    /// after that read -- while a board answers, before the build -- cannot put two revisions of it in
+    /// one bundle.
+    #[test]
+    fn an_import_of_the_entrys_own_file_takes_the_source_already_read() {
+        let folder = std::env::temp_dir().join(format!("lamella-entry-once-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("app.py");
+        let read = "VERSION = 1\nimport app\n";
+        std::fs::write(&path, read).unwrap();
+        let as_read = python_bundle(&path, read, None, None).expect("it builds");
+        std::fs::write(&path, "VERSION = 2\nimport app\n").unwrap();
+        let after_a_replacement = python_bundle(&path, read, None, None).expect("it builds");
+        let imported = module_as_imported("app", read, &folder.join("imported"));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(as_read == after_a_replacement, "the bundle took the entry's file as it was replaced after it was read");
+        assert!(module_of(&after_a_replacement, "app") == imported, "the entry's import is not the source as read");
+    }
+
+    /// **ANOTHER SPELLING OF THE ENTRY's FILE IS THE ENTRY's FILE**: an import that resolves to the
+    /// entry's own file under another name -- its name in another case, on a file system that ignores
+    /// case, or a symbolic link to it -- takes the source already read, as the same name does. Each
+    /// spelling is checked where it can be made: the name in another case where the folder ignores
+    /// case, the link where this user may make one; one that cannot be made is said to be unchecked.
+    #[test]
+    fn an_import_of_the_entrys_file_by_another_spelling_takes_the_source_already_read() {
+        let folder = std::env::temp_dir().join(format!("lamella-entry-spelling-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let read = "VERSION = 1\nimport app\n";
+        let file = folder.join("app.py");
+        std::fs::write(&file, "VERSION = 2\nimport app\n").unwrap();
+        let imported = module_as_imported("app", read, &folder.join("imported"));
+        let by_case = folder.join("App.py");
+        let folds_case = resolves_to_the_same_file(&by_case, &file);
+        let linked = folder.join("entry.py");
+        let linkable = make_file_link(&file, &linked);
+        let spellings = [("its name in another case", folds_case, by_case), ("a symbolic link to it", linkable, linked)];
+        let built: Vec<(&str, Option<Vec<u8>>)> = spellings
+            .iter()
+            .map(|(spelling, made, name)| (*spelling, made.then(|| python_bundle(name, read, None, None).expect("it builds"))))
+            .collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        for (spelling, bundle) in built {
+            match bundle {
+                Some(bundle) => assert!(module_of(&bundle, "app") == imported, "the entry by {spelling} read the file again"),
+                None => eprintln!("the entry by {spelling}: not made on this machine, so not checked"),
+            }
+        }
+    }
+
+    /// **THE ENTRY's FILE IS WHAT ITS NAME RESOLVED TO WHEN ITS SOURCE WAS READ**: by the time the board
+    /// answers, the name may resolve to a sibling instead -- a symbolic link moved to it -- and
+    /// resolving it again then would give the sibling's import the entry's source. The build takes the
+    /// file the read resolved, and the sibling is read as itself. The name's later resolution is made
+    /// by a symbolic link where this user may make one, otherwise by the sibling's name in another
+    /// case where the folder ignores case; a run that can make neither says it is unchecked.
+    #[test]
+    fn the_entrys_file_is_what_its_name_resolved_to_when_its_source_was_read() {
+        let folder = std::env::temp_dir().join(format!("lamella-entry-resolved-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let main = folder.join("main.py");
+        let read = "VERSION = 1\nimport helper\nprint(helper.VERSION)\n";
+        std::fs::write(&main, read).unwrap();
+        let helper = folder.join("helper.py");
+        std::fs::write(&helper, "VERSION = 9\n").unwrap();
+        let resolved = std::fs::canonicalize(&main).expect("the entry resolves");
+        let linked = folder.join("entry.py");
+        let by_case = folder.join("HELPER.py");
+        let moved = if make_file_link(&helper, &linked) {
+            Some(linked)
+        } else {
+            resolves_to_the_same_file(&by_case, &helper).then_some(by_case)
+        };
+        let bundle = moved.as_ref().map(|name| python_bundle(name, read, Some(&resolved), None).expect("it builds"));
+        let sibling = module_as_imported("helper", "VERSION = 9\n", &folder.join("imported"));
+        let _ = std::fs::remove_dir_all(&folder);
+        match bundle {
+            Some(bundle) => assert!(module_of(&bundle, "helper") == sibling, "the sibling's import took the entry's source"),
+            None => eprintln!("no name could be made to resolve to the sibling on this machine, so not checked"),
+        }
+    }
+
+    /// Whether `name` resolves to the same file as `file`.
+    fn resolves_to_the_same_file(name: &Path, file: &Path) -> bool {
+        std::fs::canonicalize(name).is_ok_and(|it| std::fs::canonicalize(file).is_ok_and(|that| it == that))
+    }
+
+    /// Makes `link` a symbolic link to the file `target`, answering whether this user could make one.
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    /// The module `name` of the bundle `bytes`, decoded.
+    fn module_of(bytes: &[u8], name: &str) -> lamella_py_bytecode::Module {
+        let (bundle, _) = lamella_py_bytecode::Bundle::decode(bytes).expect("a bundle");
+        bundle.modules.into_iter().find(|module| module.name == name).expect("the module")
+    }
+
+    /// The module `name` as an ordinary import of a file holding `source` compiles it: imported by
+    /// another program, in a folder of its own.
+    fn module_as_imported(name: &str, source: &str, folder: &Path) -> lamella_py_bytecode::Module {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.py")), source).unwrap();
+        let main = folder.join("main.py");
+        let importing = format!("import {name}\n");
+        std::fs::write(&main, &importing).unwrap();
+        module_of(&python_bundle(&main, &importing, None, None).expect("it builds"), name)
+    }
+
     /// Naming no board must not silently serve one.
     #[test]
     fn no_board_named_means_no_board_module() {
         let source = "import board\n";
-        let compiled = compile_python(Path::new("nowhere/main.py"), source, None);
+        let compiled = compile_python(Path::new("nowhere/main.py"), source, None, None);
         if let Ok(bundle) = compiled {
             assert!(
                 !bundle.modules.iter().any(|module| module.name == "board"),
@@ -3149,13 +3268,14 @@ mod tests {
         }
     }
 
-    /// `run` has three modes and each serves a different language set, so the usage has to state
-    /// them and must not describe a question another verb answers.
+    /// `run` runs a program on this computer or, with `--device`, on a board, and the usage has to
+    /// state which languages each serves and must not describe a question another verb answers:
+    /// whether a program fits a board is `lamella build <file> --board <board>`'s.
     #[test]
     fn the_run_usage_states_each_modes_language_and_does_not_claim_to_answer_fit() {
         assert!(
             !RUN_USAGE.contains("would FIT"),
-            "`run --board` does not answer fit -- `build --board` does:\n{RUN_USAGE}"
+            "`run` does not answer fit -- `build --board` does:\n{RUN_USAGE}"
         );
         for (flag, languages) in [("--device <device>", ["C#", "Python"])] {
             let entry = entry(RUN_USAGE, flag);

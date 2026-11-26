@@ -241,7 +241,7 @@ enum InitializerRefs {
     ByValueLocal,
     /// A local declaration whose type is by REFERENCE -- `ref int r = ref a[0];`. The expected
     /// form, and the gate has already fired at the declaration's own `ref`.
-    ByRefLocal,
+    ByRefLocal { is_readonly: bool },
 }
 
 /// A recursive-descent parser over a filtered token stream.
@@ -543,13 +543,14 @@ impl Parser {
                 Keyword::Checked | Keyword::Unchecked if self.next_is(Punctuator::OpenBrace) => {
                     return self.parse_checked_block(start, keyword);
                 }
+                // Keep the keyword in the unsafe region so the binder can locate it after lowering.
                 Keyword::Unsafe if self.next_is(Punctuator::OpenBrace) => {
                     self.bump();
                     let was_unsafe = self.in_unsafe_block;
                     self.in_unsafe_block = true;
                     let block = self.parse_block();
                     self.in_unsafe_block = was_unsafe;
-                    self.unsafe_blocks.push(block.span);
+                    self.unsafe_blocks.push(Span::new(start, block.span.end));
                     return block;
                 }
                 _ => {}
@@ -564,6 +565,18 @@ impl Parser {
             return self.parse_labeled(start);
         }
         self.parse_declaration_or_expression_statement(start)
+    }
+
+    fn parse_embedded_statement(&mut self) -> Box<Stmt> {
+        let start = self.current().span;
+        let statement = self.parse_statement();
+        if matches!(
+            statement.kind,
+            StmtKind::LocalDeclaration { .. } | StmtKind::LocalFunction(_) | StmtKind::Labeled { .. }
+        ) {
+            self.report(DiagnosticKind::EmbeddedStatementCannotBeDeclaration, start);
+        }
+        Box::new(statement)
     }
 
     /// Whether `yield return` or `yield break` begins here.
@@ -783,12 +796,12 @@ impl Parser {
         );
         let condition = self.parse_expression();
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let then_branch = Box::new(self.parse_statement());
+        let then_branch = self.parse_embedded_statement();
         let mut end = then_branch.span.end;
         let else_branch = if self.eat_keyword(Keyword::Else) {
-            let statement = self.parse_statement();
+            let statement = self.parse_embedded_statement();
             end = statement.span.end;
-            Some(Box::new(statement))
+            Some(statement)
         } else {
             None
         };
@@ -811,7 +824,7 @@ impl Parser {
         );
         let condition = self.parse_expression();
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         let end = body.span.end;
         Stmt::new(StmtKind::While { condition, body }, Span::new(start, end))
     }
@@ -1322,7 +1335,13 @@ impl Parser {
                     let span = Span::new(at.start, operand.span.end);
                     Expr::new(
                         ExprKind::RefArgument {
-                            position: RefPosition::Argument,
+                            position: match refs {
+                                InitializerRefs::ByValueLocal => RefPosition::ByValueInitializer,
+                                InitializerRefs::ByRefLocal { is_readonly: true } => {
+                                    RefPosition::ReadOnlyInitializer
+                                }
+                                _ => RefPosition::Argument,
+                            },
                             out: false,
                             operand: Box::new(operand),
                         },
@@ -1353,7 +1372,9 @@ impl Parser {
     fn parse_local_declaration(&mut self, start: u32, ty: TypeRef, is_const: bool) -> Stmt {
         let refs = match (&ty.kind, is_const) {
             (_, true) => InitializerRefs::Forbidden,
-            (TypeRefKind::ByRef { .. }, false) => InitializerRefs::ByRefLocal,
+            (TypeRefKind::ByRef { is_readonly, .. }, false) => {
+                InitializerRefs::ByRefLocal { is_readonly: *is_readonly }
+            }
             (_, false) => InitializerRefs::ByValueLocal,
         };
         let declarators = self.parse_variable_declarators(refs);
@@ -1388,7 +1409,7 @@ impl Parser {
     /// Parses a `do body while ( condition ) ;` statement (15.8.2).
     fn parse_do_while(&mut self, start: u32) -> Stmt {
         self.bump();
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         self.expect_keyword(Keyword::While, "while");
         self.expect(
             Punctuator::OpenParen,
@@ -1422,7 +1443,7 @@ impl Parser {
             self.parse_expression_list()
         };
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         let end = body.span.end;
         Stmt::new(
             StmtKind::For {
@@ -1474,7 +1495,7 @@ impl Parser {
         }
         let collection = self.parse_expression();
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         let end = body.span.end;
         Stmt::new(
             StmtKind::ForEach {
@@ -1520,7 +1541,7 @@ impl Parser {
             self.bump();
             let collection = self.parse_expression();
             self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-            let body = Box::new(self.parse_statement());
+            let body = self.parse_embedded_statement();
             let end = body.span.end;
             return Some(Stmt::new(
                 StmtKind::ForEachDeconstruction {
@@ -1635,9 +1656,11 @@ impl Parser {
         let start = self.current().span.start;
         let mut end = self.current().span.end;
         self.bump();
+        let mut name_span = Span::empty_at(start);
         let (exception_type, name) = if self.eat(Punctuator::OpenParen) {
             let ty = self.parse_type();
             let name = if matches!(self.current().kind, TokenKind::Identifier(_)) {
+                name_span = self.current().span;
                 Some(self.expect_declared_name().0)
             } else {
                 None
@@ -1665,6 +1688,7 @@ impl Parser {
         CatchClause {
             exception_type,
             name,
+            name_span,
             filter,
             body,
             span: Span::new(start, end),
@@ -1680,7 +1704,7 @@ impl Parser {
         );
         let expression = self.parse_expression();
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         let end = body.span.end;
         Stmt::new(StmtKind::Lock { expression, body }, Span::new(start, end))
     }
@@ -1704,7 +1728,7 @@ impl Parser {
             }
         }
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let mut body = Box::new(self.parse_statement());
+        let mut body = self.parse_embedded_statement();
         let end = body.span.end;
         for (name, init) in declarators.into_iter().rev() {
             body = Box::new(Stmt::new(
@@ -1748,7 +1772,7 @@ impl Parser {
         );
         let resource = self.parse_using_resource();
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        let body = Box::new(self.parse_statement());
+        let body = self.parse_embedded_statement();
         let end = body.span.end;
         Stmt::new(
             StmtKind::Using {
@@ -2584,6 +2608,7 @@ impl Parser {
         start: u32,
     ) -> EnumDecl {
         self.bump();
+        let name_span = self.current().span;
         let (name, _) = self.expect_identifier();
         let base = if self.eat(Punctuator::Colon) {
             Some(self.parse_type())
@@ -2626,6 +2651,7 @@ impl Parser {
             attributes,
             modifiers,
             name,
+            name_span,
             base,
             members,
             span: Span::new(start, end),
@@ -2654,6 +2680,7 @@ impl Parser {
     ) -> DelegateDecl {
         self.bump();
         let return_type = self.parse_type();
+        let name_span = self.current().span;
         let (name, _) = self.expect_identifier();
         let type_parameters = self.parse_type_parameter_list(Feature::TypeParameterAttributes);
         let (parameters, arglist) = self.parse_parameter_list();
@@ -2667,6 +2694,7 @@ impl Parser {
             modifiers,
             return_type,
             name,
+            name_span,
             type_parameters,
             constraints,
             parameters,
@@ -3248,6 +3276,7 @@ impl Parser {
         if matches!(self.current().kind, TokenKind::Identifier(_))
             && self.next_is(Punctuator::OpenParen)
         {
+            let name_span = self.current().span;
             let (name, _) = self.expect_identifier();
             self.expect(
                 Punctuator::OpenParen,
@@ -3266,6 +3295,7 @@ impl Parser {
             return Member::Constructor {
                 modifiers,
                 name,
+                name_span,
                 parameters,
                 is_vararg: arglist.is_some(),
                 initializer,
@@ -3580,6 +3610,7 @@ impl Parser {
                 modifiers,
                 body,
                 is_init,
+                keyword_span: accessor_keyword_span,
                 span: Span::new(accessor_start, accessor_end),
             };
             let already = if is_getter { getter.is_some() } else { setter.is_some() };
@@ -3608,7 +3639,7 @@ impl Parser {
     ) -> Member {
         let (getter, setter, end) =
             if self.current_punctuator() == Some(Punctuator::EqualsGreaterThan) {
-                let accessor_start = self.current().span.start;
+                let arrow = self.current().span;
                 let (block, end) =
                     self.parse_expression_body(Feature::ExpressionBodiedProperty, true);
                 let getter = Accessor {
@@ -3616,7 +3647,8 @@ impl Parser {
                     modifiers: Vec::new(),
                     body: Some(block),
                     is_init: false,
-                    span: Span::new(accessor_start, end),
+                    keyword_span: arrow,
+                    span: Span::new(arrow.start, end),
                 };
                 (Some(getter), None, end)
             } else {
@@ -3653,24 +3685,23 @@ impl Parser {
         }
     }
 
-    /// Parses an event member given the modifiers already parsed (17.7): the
-    /// `event` keyword, a type, then either a field-like declarator list ending in
-    /// `;` or a `{ add/remove }` accessor block.
+    /// Parses the event type and either a field-like declarator list or an accessor block.
     fn parse_event(&mut self, modifiers: Vec<Modifier>, start: u32) -> Member {
         self.bump();
         let ty = self.parse_type();
         if self.explicit_interface_qualifier_ahead() {
             let qualified = self.parse_explicit_member_name();
             let explicit_interface = qualified.interface;
-            let name = match qualified.member {
-                Some((name, _)) => name,
-                None => self.expect_identifier().0,
-            };
+            let (name, name_span) = qualified.member.unwrap_or_else(|| {
+                let span = Span::empty_at(self.current().span.start);
+                (self.expect_identifier().0, span)
+            });
             let (adder, remover, end) = self.parse_event_accessor_block();
             return Member::Event {
                 modifiers,
                 ty,
                 name,
+                name_span,
                 adder,
                 remover,
                 explicit_interface: Some(explicit_interface),
@@ -3681,12 +3712,14 @@ impl Parser {
         if matches!(self.current().kind, TokenKind::Identifier(_))
             && self.next_is(Punctuator::OpenBrace)
         {
+            let name_span = self.current().span;
             let (name, _) = self.expect_identifier();
             let (adder, remover, end) = self.parse_event_accessor_block();
             return Member::Event {
                 modifiers,
                 ty,
                 name,
+                name_span,
                 adder,
                 remover,
                 explicit_interface: None,
@@ -3719,6 +3752,7 @@ impl Parser {
             }
             let accessor_start = self.current().span.start;
             let attributes = self.parse_attribute_sections();
+            let keyword_span = self.current().span;
             let is_adder = match self.current_contextual_keyword() {
                 Some("add") => true,
                 Some("remove") => false,
@@ -3738,6 +3772,7 @@ impl Parser {
                 modifiers: Vec::new(),
                 body,
                 is_init: false,
+                keyword_span,
                 span: Span::new(accessor_start, accessor_end),
             };
             if is_adder {
@@ -3760,6 +3795,7 @@ impl Parser {
         start: u32,
     ) -> Member {
         self.bump();
+        let operator_span = self.current().span;
         let operator = match self.overloadable_operator() {
             Some(operator) => {
                 self.bump();
@@ -3785,6 +3821,7 @@ impl Parser {
             modifiers,
             return_type,
             operator,
+            operator_span,
             parameters,
             body,
             attributes: Vec::new(),
@@ -4025,7 +4062,7 @@ impl Parser {
         );
         let (getter, setter, end) =
             if self.current_punctuator() == Some(Punctuator::EqualsGreaterThan) {
-                let accessor_start = self.current().span.start;
+                let arrow = self.current().span;
                 let (block, end) =
                     self.parse_expression_body(Feature::ExpressionBodiedIndexer, true);
                 let getter = Accessor {
@@ -4033,7 +4070,8 @@ impl Parser {
                     modifiers: Vec::new(),
                     body: Some(block),
                     is_init: false,
-                    span: Span::new(accessor_start, end),
+                    keyword_span: arrow,
+                    span: Span::new(arrow.start, end),
                 };
                 (Some(getter), None, end)
             } else {
@@ -4613,7 +4651,7 @@ impl Parser {
     /// ARM.** `x switch { _ when x > 5 => 42 }` is a discard with a GUARD; reading `when` as the
     /// designator of a declaration pattern whose type is `_` consumes it, and the arm then fails at
     /// the `=>` that is no longer where the parser expects one -- fourteen cascading diagnostics
-    /// for a legal program, which is how this was found.
+    /// for a legal program.
     ///
     /// **AFTER AN `is` THERE IS NO GUARD, so `when` is an ordinary identifier there** -- `o is
     /// string when` declares a variable called `when` and must keep doing so. Hence the position.
@@ -5085,6 +5123,7 @@ impl Parser {
         };
         let expression = inner.parse_expression();
         self.top_level = inner.top_level;
+        self.unsafe_blocks.append(&mut inner.unsafe_blocks);
         if !matches!(inner.current().kind, TokenKind::EndOfFile) {
             let at = inner.current().span;
             inner.diagnostics.push(Diagnostic::new(
@@ -7252,6 +7291,7 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
             modifiers: Vec::new(),
             body: None,
             is_init,
+            keyword_span: span,
             span,
         };
         generated.push(Member::Property {
@@ -7299,6 +7339,7 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
         generated.push(Member::Constructor {
             modifiers: alloc::vec![Modifier::Public],
             name: declaration.name.clone(),
+            name_span: span,
             parameters: parameters.clone(),
             is_vararg: false,
             initializer: None,
@@ -7388,6 +7429,7 @@ fn synthesize_record_equality(
                     span,
                 )),
                 is_init: false,
+                keyword_span: span,
                 span,
             }),
             setter: None,
@@ -7422,6 +7464,7 @@ fn synthesize_record_equality(
         generated.push(Member::Constructor {
             modifiers: alloc::vec![Modifier::Protected],
             name: declaration.name.clone(),
+            name_span: span,
             parameters: alloc::vec![synth_parameter(record_ty.clone(), "original", span)],
             is_vararg: false,
             initializer: None,
@@ -7640,6 +7683,7 @@ fn synthesize_record_equality(
             modifiers: alloc::vec![Modifier::Public, Modifier::Static],
             return_type: bool_ty(),
             operator: OverloadableOperator::Equality,
+            operator_span: span,
             parameters: eq_parameters(),
             body: Some(synth_return_body(equality_test(), span)),
             attributes: Vec::new(),
@@ -7651,6 +7695,7 @@ fn synthesize_record_equality(
             modifiers: alloc::vec![Modifier::Public, Modifier::Static],
             return_type: bool_ty(),
             operator: OverloadableOperator::Inequality,
+            operator_span: span,
             parameters: eq_parameters(),
             body: Some(synth_return_body(
                 Expr::new(
@@ -7880,6 +7925,7 @@ fn synthesize_record_equality(
         generated.push(Member::Constructor {
             modifiers: alloc::vec![Modifier::Public],
             name: declaration.name.clone(),
+            name_span: span,
             parameters: Vec::new(),
             is_vararg: false,
             initializer: None,
@@ -8817,10 +8863,10 @@ mod tests {
     /// An inequality is ONE token, so it can never reach the suppression arm -- and a suppression
     /// followed by a comparison is the case that would break if it could.
     ///
-    /// **THE ASSERTIONS NAME THE SHAPE RATHER THAN THE SILENCE**, and the first version of this
-    /// test did not. It compared `s! != t` against `s != t`, and a perturbation that let `!=`
-    /// reach the suppression arm collapsed BOTH sides to `s` -- equal, and both wrong. Two
-    /// expressions that degrade the same way cannot check each other.
+    /// **THE ASSERTIONS NAME THE SHAPE RATHER THAN THE SILENCE.** Comparing `s! != t` against
+    /// `s != t` cannot catch a perturbation that lets `!=` reach the suppression arm: it collapses
+    /// BOTH sides to `s` -- equal, and both wrong. Two expressions that degrade the same way cannot
+    /// check each other.
     #[test]
     fn an_inequality_is_not_a_null_suppression() {
         assert_eq!(tree("a != b"), "(!= a b)");
@@ -8853,8 +8899,7 @@ mod tests {
     /// [`Parser::current_contextual_keyword`] serves the sites that still hold a token; a BINDER
     /// site asking whether a simple name is a contextual keyword -- `nameof` today, `with`
     /// tomorrow -- sees an [`Expr`] whose text has already had the `@` dropped, so the flag has to
-    /// reach the tree. Until it did, `@nameof(x)` compiled here and is `CS0103` under csc,
-    /// measured.
+    /// reach the tree: without it, `@nameof(x)` would compile here, where csc reports `CS0103`.
     ///
     /// The name itself stays `nameof`, because that is the identifier `@nameof` denotes and what
     /// it must bind to; only the dump renders the `@`, so the flag is visible to a test at all.

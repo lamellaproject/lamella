@@ -85,9 +85,12 @@ pub enum InterpolationPart {
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefPosition {
-    /// A `ref`/`out` ARGUMENT at a call site, and a `ref` LOCAL's initializer. csc answers these
-    /// two identically at every operand tested.
+    /// A `ref` or `out` argument, or the initializer of a writable reference local.
     Argument,
+    /// The initializer of a read-only reference local.
+    ReadOnlyInitializer,
+    /// A reference initializer on a by-value local declaration.
+    ByValueInitializer,
     /// The right-hand side of a ref REASSIGNMENT, `r = ref e` (C# 7.3).
     Reassignment,
     /// `return ref e;`.
@@ -1330,6 +1333,8 @@ pub struct EnumDecl {
     pub modifiers: Vec<Modifier>,
     /// The enum's name.
     pub name: Box<str>,
+    /// The byte range of the enum name.
+    pub name_span: Span,
     /// The underlying integral type, if given after `:`.
     pub base: Option<TypeRef>,
     /// The enum members, in order.
@@ -1363,6 +1368,8 @@ pub struct DelegateDecl {
     pub return_type: TypeRef,
     /// The delegate's name.
     pub name: Box<str>,
+    /// The byte range of the delegate name.
+    pub name_span: Span,
     /// The type parameters declared after the name (C# 2.0): `delegate void D<T>(T x)` holds one.
     /// Empty for an ordinary delegate, which is what every C# 1.0 declaration is.
     ///
@@ -1692,6 +1699,8 @@ pub enum Member {
         modifiers: Vec<Modifier>,
         /// The constructor name (the type name).
         name: Box<str>,
+        /// The constructor name token.
+        name_span: Span,
         /// The formal parameters.
         parameters: Vec<Parameter>,
         /// Whether the parameter list ends with csc's `__arglist` marker (typedref knob):
@@ -1764,6 +1773,8 @@ pub enum Member {
         ty: TypeRef,
         /// The event name.
         name: Box<str>,
+        /// The byte range of the event name after any interface qualifier.
+        name_span: Span,
         /// The `add` accessor, if present.
         adder: Option<Accessor>,
         /// The `remove` accessor, if present.
@@ -1814,6 +1825,8 @@ pub enum Member {
         return_type: TypeRef,
         /// The operator being defined.
         operator: OverloadableOperator,
+        /// The operator token following the `operator` keyword.
+        operator_span: Span,
         /// The operand parameters (one for unary, two for binary).
         parameters: Vec<Parameter>,
         /// The operator body, or `None` for an extern declaration's `;`.
@@ -2220,6 +2233,8 @@ pub struct Accessor {
     /// survives into metadata: an init-only setter has an ordinary setter's signature otherwise,
     /// and a reader that drops the modifier cannot tell them apart.
     pub is_init: bool,
+    /// The accessor keyword, the arrow of an expression body, or the record keyword for a synthesized accessor.
+    pub keyword_span: Span,
     /// The byte range the accessor covers.
     pub span: Span,
 }
@@ -2301,6 +2316,8 @@ pub struct CatchClause {
     pub exception_type: Option<TypeRef>,
     /// The bound exception variable's name, if any.
     pub name: Option<Box<str>>,
+    /// The identifier's source span, or an empty span for an unnamed handler.
+    pub name_span: Span,
     /// The EXCEPTION FILTER's condition -- `catch (E e) when (cond)`, C# 6.0 -- else `None`.
     ///
     /// It is a condition on whether this handler runs AT ALL, which is what separates it from an

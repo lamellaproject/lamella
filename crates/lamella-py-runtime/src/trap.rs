@@ -53,10 +53,10 @@ pub enum Trap {
     /// A `complex` was needed and this build has none -- the `complex` capability is compiled out.
     ///
     /// **Its own variant for the same reason [`Trap::FloatUnavailable`] has one**, and that reason
-    /// was already written down there: `Unsupported` renders as the bare word "Unsupported" on a
-    /// device serve, which names nothing. A `1j` literal used to answer exactly that -- and worse
-    /// than the float case, it is not a Python exception at all, so a program could not catch it
-    /// and the run ended there. This one says COMPLEX IS ABSENT FROM THIS BUILD, catchably.
+    /// is written down there: `Unsupported` renders as the bare word "Unsupported" on a device
+    /// serve, which names nothing. Answered with it, a `1j` literal would say exactly that -- and
+    /// worse than the float case, it is not a Python exception at all, so a program could not catch
+    /// it and the run would end there. This one says COMPLEX IS ABSENT FROM THIS BUILD, catchably.
     ///
     /// Complex has no single allocation choke point of its own, unlike float, so this is reached
     /// from the sites that name it rather than from everything that could produce a complex. One
@@ -84,9 +84,9 @@ pub enum Trap {
     /// not ship.** A deadlocked program that exits 0 with no message reads to its author as "my
     /// code did nothing", which sends them to look at the code that ran rather than at the wait
     /// that never ended. CPython hangs forever instead, which at least never claims success; a
-    /// green-thread scheduler can see the whole cycle and say so. The ahead-of-time tier reached
-    /// the same answer first and prints `DEADLOCK` on the console before halting
-    /// (`runtime-support`'s `sched_deadlock_trap`), so the two tiers report the same event.
+    /// green-thread scheduler can see the whole cycle and say so. The ahead-of-time tier gives the
+    /// same answer, printing `DEADLOCK` on the console before halting (`runtime-support`'s
+    /// `sched_deadlock_trap`), so the two tiers report the same event.
     ///
     /// The scheduler writes WHICH thread is waiting on WHICH to `sys.stderr` before returning this,
     /// because the bare word names the failure without locating it.

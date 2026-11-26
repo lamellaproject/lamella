@@ -166,8 +166,8 @@ fn callable(callable: Option<Callable>) -> String {
         Some(Callable::Native(index)) => format!("native {index}"),
         Some(Callable::Closure(index)) => format!("closure {index}"),
         Some(Callable::Bound(index)) => format!("bound {index}"),
-        Some(Callable::Resolver { promise, rejects }) => {
-            format!("resolver {} {}", promise.0, flag(rejects))
+        Some(Callable::Resolver { promise, rejects, pair }) => {
+            format!("resolver {} {} {}", promise.0, flag(rejects), pair.0)
         }
         Some(Callable::Combinator { state, index, rejects }) => {
             format!("combinator {} {index} {}", state.0, flag(rejects))

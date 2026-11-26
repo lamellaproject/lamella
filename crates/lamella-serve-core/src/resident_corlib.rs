@@ -30,11 +30,10 @@ pub enum RuntimeTier {
 /// they are tried.
 pub fn candidates(tier: RuntimeTier) -> &'static [&'static str] {
     match tier {
-        // In a checkout that carries this repository's tests, the committed corlib they load.
-        // Otherwise, what `csharp/build-managed.ps1` writes by default: the first step of a build from
-        // these sources, and the corlib a program for the board is compiled against.
         RuntimeTier::Full => &[
             "../lamella-load/tests/fixtures/corlib.dll",
+            // What `csharp/build-managed.ps1` writes by default: the first step of a build from
+            // these sources, and the corlib a program for the board is compiled against.
             "../../managed/corlib.dll",
         ],
         RuntimeTier::Kernel => &["../../tools/device-poc/corlib-kernel.dll"],

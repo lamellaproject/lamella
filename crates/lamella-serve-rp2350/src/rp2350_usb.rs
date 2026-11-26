@@ -116,30 +116,26 @@ pub fn clocks_init() -> bool {
 }
 
 // ---- chip-unique serial ------------------------------------------------------------------------
+// The identifier and its text are rp2350_usb_serial.rs, written over a register read so a host test
+// can run them over a model of the OTP; this supplies the chip's own registers.
 
-/// The ECC read alias of the OTP: a 32-bit read returns two neighboring 16-bit rows. Rows
-/// 0x000-0x003 are CHIPID0..3, the 64-bit per-device identifier.
-const OTP_DATA_BASE: usize = 0x4013_0000;
+#[path = "rp2350_usb_serial.rs"]
+mod serial;
+
+/// The chip's 64-bit per-device identifier, OTP rows CHIPID0..3 ([`serial::device_id`]): unique per
+/// unit, so it tells two boards apart.
+pub fn device_id() -> u64 {
+    serial::device_id(&mut |address| read_reg(address))
+}
 
 /// The board's unique serial-number string: the 64-bit OTP chip id as 16 uppercase hex digits
 /// (device-id high word first). Stable across boots and unique per unit, so a host picker can
-/// address one of several attached Lamella Link boards. Call once at boot, before `build_device`.
+/// address one of several attached Lamella Link boards. The first call reads the identifier and
+/// writes the text, and every call returns that same text, so a later call never changes one an
+/// earlier call handed out.
 pub fn serial_number() -> &'static str {
-    static mut SERIAL: [u8; 16] = [0; 16];
-    let low = read_reg(OTP_DATA_BASE);
-    let high = read_reg(OTP_DATA_BASE + 4);
-    let mut id = (u64::from(high) << 32) | u64::from(low);
-    unsafe {
-        let buf = &mut *core::ptr::addr_of_mut!(SERIAL);
-        let mut i = 16;
-        while i > 0 {
-            i -= 1;
-            let nibble = (id & 0xf) as usize;
-            buf[i] = b"0123456789ABCDEF"[nibble];
-            id >>= 4;
-        }
-        core::str::from_utf8_unchecked(&*core::ptr::addr_of!(SERIAL))
-    }
+    static SERIAL: serial::Serial = serial::Serial::new();
+    SERIAL.text(device_id)
 }
 
 // ---- the device controller ---------------------------------------------------------------------

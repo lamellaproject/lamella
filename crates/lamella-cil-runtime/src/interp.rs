@@ -1379,10 +1379,11 @@ impl Vm {
     }
 
     /// The `TypeInitializationException` a failed `.cctor` left behind for `type_id`, if its
-    /// initializer threw. Every trigger site asks this BEFORE
-    /// [`take_pending_cctor`](Self::take_pending_cctor), because a failed type is also a RUN type
-    /// and that call answers `None` for both -- which is exactly how the second access used to
-    /// sail past into unassigned statics.
+    /// initializer threw. A trigger site learns of the failure from
+    /// [`take_pending_cctor`](Self::take_pending_cctor), which answers `Err` for a failed type --
+    /// a failed type is also a RUN type, and a check of "has it run" alone would let the second
+    /// access sail past into unassigned statics. The trap that follows takes the wrapper from here,
+    /// so every later access raises the same exception object.
     #[cfg(feature = "exceptions")]
     #[must_use]
     pub(crate) fn cctor_failure(&self, type_id: TypeId) -> Option<ObjectRef> {
@@ -6429,7 +6430,9 @@ fn declare_top(frame: &mut Frame, kind: impl FnOnce(MethodId) -> Option<SlotKind
 }
 
 /// A new frame's arguments at their declared kinds ([`stored_at_slot_kind`]) and its locals at their
-/// declared kinds' zeros ([`zero_of_slot_kind`]), where the loader recorded the method's slot kinds.
+/// declared kinds' zeros ([`zero_of_slot_kind`]; ECMA-335 6th ed II.13.2, under the localsinit bit), where the
+/// loader recorded the method's slot kinds. A struct local starts as the int32 0 and becomes its type's zero
+/// instance when it is first loaded or its address is first taken ([`materialize_unwritten_struct_local`]).
 fn declare_frame(frame: &mut Frame, module: &Module, id: MethodId) {
     let Some((args, locals)) = module.method_slot_kinds(id) else {
         return;
@@ -6442,6 +6445,31 @@ fn declare_frame(frame: &mut Frame, module: &Module, id: MethodId) {
     }
     frame.locals.clear();
     frame.locals.extend(locals.iter().map(|&code| zero_of_slot_kind(SlotKind::from_code(code))));
+}
+
+/// Gives the struct local `slot` of `frame` its type's zero instance, each field at its own zero, when it is
+/// loaded whole (`ldloc`, ECMA-335 6th ed III.3.43) or its address is taken (`ldloca`, III.3.44) while it still
+/// holds the int32 0 a frame starts a struct local at ([`zero_of_slot_kind`]). A method's locals are zero
+/// before its body runs (II.13.2, under the localsinit bit), so a struct local can be copied whole, and a field
+/// of it stored or read through its address (`ldflda`, then `stfld` or an indirect store, or `ldfld`: III.4.11,
+/// III.4.28, III.4.10), before anything writes the whole struct. The local keeps the int32 where the module
+/// records no type for it or no field zeros for that type, and where that type is a primitive named as a value
+/// type, which has no fields.
+fn materialize_unwritten_struct_local(frame: &mut Frame, module: &Module, slot: usize) {
+    if !matches!(frame.locals.get(slot), Some(Value::Int32(0)))
+        || !matches!(module.method_local_kind(frame.method, slot), Some(SlotKind::Struct))
+    {
+        return;
+    }
+    let Some(type_id) = module.method_local_struct_type(frame.method, slot) else {
+        return;
+    };
+    if module.primitive_zero_of_type(type_id).is_some() {
+        return;
+    }
+    if let Some(fields) = module.type_field_defaults(type_id) {
+        frame.locals[slot] = Value::Struct(fields.into_boxed_slice());
+    }
 }
 
 /// The slot an indirect load through `location` reads: the location itself, or for a pointer that
@@ -6940,10 +6968,12 @@ fn write_field_at(
     if !matches!(container, Value::Struct(_)) {
         container = Value::Struct(shape.to_vec().into_boxed_slice());
     }
+    // A struct with no such field, which a pointer cast to another struct's type reaches (ECMA-334 4th ed
+    // 27.4 and 27.5.2), takes no store: this runtime does not model a struct's bytes through such a cast, so
+    // the store (ECMA-335 6th ed III.4.28) is refused rather than dropped.
     if let Value::Struct(fields) = &mut container {
-        if let Some(target) = fields.get_mut(slot as usize) {
-            *target = value;
-        }
+        let target = fields.get_mut(slot as usize).ok_or(Trap::Unsupported(Opcode::Stfld))?;
+        *target = value;
     }
     write_location_value(frames, vm, location, container)
 }
@@ -7401,7 +7431,7 @@ const TYPE_INIT: &[&str] = &[
 /// **wrapping** (the constructor's own exception must not escape -- a caller catching
 /// `TypeInitializationException`, as the standard tells them to, would miss it) and **poisoning**
 /// (the type stays inaccessible, so a later access fails the same way rather than reading statics
-/// nobody assigned). `tools/corpus/static-init-throws.cs` scores both, separately, by design.
+/// nobody assigned).
 ///
 #[cfg(feature = "exceptions")]
 fn poison_failed_type(
@@ -7946,11 +7976,21 @@ fn step(
         Opcode::Ldarg2 => frame.load_arg(2)?,
         Opcode::Ldarg3 => frame.load_arg(3)?,
         Opcode::LdargS | Opcode::Ldarg => frame.load_arg(var_operand(instruction)?)?,
-        Opcode::Ldloc0 => frame.load_local(0),
-        Opcode::Ldloc1 => frame.load_local(1),
-        Opcode::Ldloc2 => frame.load_local(2),
-        Opcode::Ldloc3 => frame.load_local(3),
-        Opcode::LdlocS | Opcode::Ldloc => frame.load_local(var_operand(instruction)?),
+        // A struct local still holding the int32 0 a frame starts it at becomes its type's zero first
+        // (ECMA-335 6th ed II.13.2), so the copy `ldloc` pushes (III.3.43) is that zero.
+        Opcode::Ldloc0 | Opcode::Ldloc1 | Opcode::Ldloc2 | Opcode::Ldloc3 | Opcode::LdlocS | Opcode::Ldloc => {
+            let slot = match opcode {
+                Opcode::Ldloc0 => 0,
+                Opcode::Ldloc1 => 1,
+                Opcode::Ldloc2 => 2,
+                Opcode::Ldloc3 => 3,
+                _ => var_operand(instruction)?,
+            };
+            if let Some(module) = module {
+                materialize_unwritten_struct_local(frame, module, usize::from(slot));
+            }
+            frame.load_local(slot);
+        }
         Opcode::Stloc0 | Opcode::Stloc1 | Opcode::Stloc2 | Opcode::Stloc3 | Opcode::StlocS | Opcode::Stloc => {
             let slot = match opcode {
                 Opcode::Stloc0 => 0,
@@ -7971,10 +8011,13 @@ fn step(
             }
             frame.store_arg(slot)?;
         }
-        Opcode::LdlocaS | Opcode::Ldloca => frame.stack.push(Value::ByRef(Location::Local {
-            frame: frame_index,
-            slot: var_operand(instruction)? as usize,
-        })),
+        Opcode::LdlocaS | Opcode::Ldloca => {
+            let slot = var_operand(instruction)? as usize;
+            if let Some(module) = module {
+                materialize_unwritten_struct_local(frame, module, slot);
+            }
+            frame.stack.push(Value::ByRef(Location::Local { frame: frame_index, slot }));
+        }
         Opcode::LdargaS | Opcode::Ldarga => frame.stack.push(Value::ByRef(Location::Arg {
             frame: frame_index,
             slot: var_operand(instruction)? as usize,
@@ -8939,19 +8982,43 @@ fn step(
                 frame.stack.push(value);
                 return Ok(Flow::Next);
             }
-            let popped = frame.pop()?;
-            if matches!(popped, Value::Null) && is_value_type_operand(module, asm, token) == Some(false) {
-                frame.stack.push(Value::Null);
+            // At a reference type, unbox.any is castclass (ECMA-335 6th ed III.4.33), which returns
+            // obj unchanged, a box or null included, where its type is assignable to the operand type,
+            // and throws InvalidCastException where it is not (III.4.3). Only an operand the module
+            // knows to be a reference type takes this path; one it cannot resolve might be a value type.
+            if is_value_type_operand(module, asm, token) == Some(false) {
+                let value = frame.pop()?;
+                // A value this runtime models as a number is an object to the program: a `System.Type` value is
+                // the handle of the type it stands for, and a reflection member's value, such as a `MethodInfo`
+                // or a `FieldInfo`, the member's handle. This runtime's cast test does not see such a value as
+                // an object, so the value is refused at a reference type rather than answered with an
+                // InvalidCastException, but for a `System.Type` value at a reference type the module names that
+                // a `System.Type` is no instance of: there castclass throws InvalidCastException (ECMA-335 6th ed
+                // III.4.3), and so does this.
+                if !matches!(value, Value::Null | Value::Object(_)) {
+                    if is_a_type_value_no_instance_of(module, asm, &value, token) {
+                        return Err(Trap::InvalidCast);
+                    }
+                    return Err(Trap::TypeMismatch(Opcode::UnboxAny));
+                }
+                if !cast_matches(module, asm, vm, &value, token) {
+                    return Err(Trap::InvalidCast);
+                }
+                frame.stack.push(value);
                 return Ok(Flow::Next);
             }
-            let reference = object_ref(popped, Opcode::UnboxAny)?;
+            let reference = object_ref(frame.pop()?, Opcode::UnboxAny)?;
             match vm.heap().boxed_value(reference) {
+                // A box: its value, where the box's type may be unboxed as the operand type
+                // (`unbox_matches`); InvalidCastException where it may not.
                 Some(value) => {
                     if !unbox_matches(module, asm, vm, reference, token) {
                         return Err(Trap::InvalidCast);
                     }
                     frame.stack.push(value);
                 }
+                // Not a box, at a value type or a type the module cannot resolve: the object is
+                // tested as castclass tests it.
                 None => {
                     let value = Value::Object(reference);
                     if !cast_matches(module, asm, vm, &value, token) {
@@ -11318,9 +11385,9 @@ fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: Elem
     match (&op, &target) {
         (CastElem::Prim(_), CastElem::Lenient) | (CastElem::Lenient, CastElem::Prim(_)) => false,
         (CastElem::GenericValueType, CastElem::Named(named)) | (CastElem::Named(named), CastElem::GenericValueType) => {
-            // The test is for array elements: under the unbox rule a named type matches, since `unbox.any` to a
-            // reference type such as `System.ValueType` or an interface reaches here with the box's shape.
-            rule == ElemRule::Unbox || !cannot_be_a_generic_value_type(module, *named)
+            // Under every rule, `ElemRule::Unbox` included, a named type that cannot be an instantiation of a
+            // generic value type does not match one; a named type that might be one is not checked.
+            !cannot_be_a_generic_value_type(module, *named)
         }
         (CastElem::GenericValueType, CastElem::GenericValueType | CastElem::Lenient)
         | (CastElem::Lenient, CastElem::GenericValueType) => true,
@@ -11413,20 +11480,121 @@ fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: Elem
     }
 }
 
-/// Whether the box at `reference` may be unboxed as the type `token` names (III.4.32 /
-/// III.4.33): the exact boxed type, or the enum/underlying interchange. A non-box reference
-/// never matches (`unbox` of a string is an InvalidCastException in .NET). A side the module
-/// cannot resolve is not checked, preserving cross-assembly loads with no classification.
+/// Whether the box at `reference` may be unboxed as the value type `token` names, the test behind
+/// the InvalidCastException of `unbox` and `unbox.any` (ECMA-335 6th ed III.4.32, III.4.33): the
+/// box's own type, or, where both are a primitive or an enum, the same primitive once an enum stands
+/// for its underlying type, so an `int` box unboxes as an `int`-backed enum and not as a `uint`. A
+/// non-box reference never matches. Where the module resolves both types they are compared by
+/// identity; where it resolves only one or neither, by their cast shapes, and a shape that does not
+/// identify its type, such as an unresolved type reference, is not checked.
 fn unbox_matches(module: &Module, asm: u8, vm: &Vm, reference: ObjectRef, token: Token) -> bool {
     let Some(box_handle) = vm.heap().boxed_type_token(reference) else {
         return false;
     };
-    if box_handle == asm_key(asm, token.0) {
+    let target_handle = asm_key(asm, token.0);
+    // The box's type and the operand are named by one token.
+    if box_handle == target_handle {
         return true;
     }
     let op = classify_elem_handle(module, box_handle);
-    let target = classify_elem_handle(module, asm_key(asm, token.0));
+    let target = classify_elem_handle(module, target_handle);
+    if let (Some(held), Some(wanted)) =
+        (module.type_id_by_handle(box_handle), module.type_id_by_handle(target_handle))
+    {
+        if held == wanted {
+            return true;
+        }
+        match (unboxed_primitive(module, held, &op), unboxed_primitive(module, wanted, &target)) {
+            (Some(held), Some(wanted)) => return held == wanted,
+            // Two different types, neither a primitive nor an enum whose primitive is read here.
+            (None, None) => return false,
+            // A primitive, or an enum whose primitive is read here, and a type the module records as a struct
+            // that is neither.
+            (Some(_), None) if is_recorded_plain_struct(module, wanted) => return false,
+            (None, Some(_)) if is_recorded_plain_struct(module, held) => return false,
+            // A primitive or an enum, and a type that may be one whose primitive is recorded under a handle not
+            // read here, such as the definition of a type first bound through a reference to it: the cast
+            // shapes decide.
+            _ => {}
+        }
+    }
     elem_compatible(module, &op, &target, ElemRule::Unbox)
+}
+
+/// Whether the module records `type_id` as a struct that is neither a primitive nor an enum: its full name,
+/// which names no primitive, and its base type, which is not `System.Enum`, the base of every enum (ECMA-335 6th
+/// ed II.14.3). A type whose name or base the module does not record might be either.
+fn is_recorded_plain_struct(module: &Module, type_id: TypeId) -> bool {
+    module.type_full_name(type_id).is_some_and(|name| prim_of_full_name(name).is_none())
+        && module
+            .type_base(type_id)
+            .and_then(|base| module.type_full_name(base))
+            .is_some_and(|base| base != "System.Enum")
+}
+
+/// The full names of the reference types a `System.Type` value is an instance of on .NET 11.0.0: the type of
+/// .NET's runtime type object, each of its base types and each of its interfaces.
+const TYPE_VALUE_IS_AN_INSTANCE_OF: [&str; 9] = [
+    "System.Object",
+    "System.Type",
+    "System.RuntimeType",
+    "System.ICloneable",
+    "System.Reflection.MemberInfo",
+    "System.Reflection.TypeInfo",
+    "System.Reflection.ICustomAttributeProvider",
+    "System.Reflection.IReflect",
+    "System.Reflection.IReflectableType",
+];
+
+/// Whether `value`, a value this runtime models as a number, is a `System.Type` value that is no instance of the
+/// reference type `token` names in assembly `asm`, so that castclass of it throws InvalidCastException (ECMA-335
+/// 6th ed III.4.3). A `System.Type` value is the handle of the type it stands for: a type definition, reference
+/// or specification token (II.22.37, II.22.38, II.22.39), or another token the module binds to a type. `false`
+/// for any other number, and for a target the module does not name.
+fn is_a_type_value_no_instance_of(module: &Module, asm: u8, value: &Value, token: Token) -> bool {
+    let &Value::NativeInt(handle) = value else {
+        return false;
+    };
+    let handle = handle as u64;
+    if !matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B) && module.type_id_by_handle(handle).is_none() {
+        return false;
+    }
+    if module.is_object_type_token(asm, token) {
+        return false;
+    }
+    match module.cast_elem(asm_key(asm, token.0)) {
+        Some(CastElem::Object) => false,
+        Some(CastElem::String | CastElem::Array(_) | CastElem::MdArray { .. }) => true,
+        _ => module
+            .type_id_of(asm, token)
+            .and_then(|target| module.type_full_name(target))
+            .is_some_and(|name| !TYPE_VALUE_IS_AN_INSTANCE_OF.contains(&name)),
+    }
+}
+
+/// The primitive a value of the type `type_id` is unboxed by, which a handle names with the cast shape
+/// `elem`: the primitive itself, or an enum's underlying primitive, which a value of the enum is assigned to
+/// and unboxed as (ECMA-335 6th ed I.8.7, III.1.8.1.2.3, III.4.33). Read from that shape and its handle's
+/// reflection record, then from the shape and the reflection record of the handle the type was first bound
+/// to, while that handle still names the type (a reference to a primitive may record neither of its own). A
+/// reflection record is read by the type's name, so a struct of a program's own named as a primitive is taken
+/// for that primitive. `None` where none of these names a primitive.
+fn unboxed_primitive(module: &Module, type_id: TypeId, elem: &CastElem) -> Option<CastPrim> {
+    let of_shape = |elem: &CastElem| match elem {
+        CastElem::Prim(prim) => Some(*prim),
+        CastElem::Named(handle) => module.enum_underlying_prim_by_handle(*handle).or_else(|| {
+            module.reflect_type(*handle).and_then(|reflect| prim_of_full_name(&reflect.full_name))
+        }),
+        _ => None,
+    };
+    let defining = module.type_handle_of(type_id).filter(|&handle| module.type_id_by_handle(handle) == Some(type_id));
+    of_shape(elem)
+        .or_else(|| defining.and_then(|handle| of_shape(&classify_elem_handle(module, handle))))
+        .or_else(|| {
+            defining
+                .and_then(|handle| module.reflect_type(handle))
+                .and_then(|reflect| prim_of_full_name(&reflect.full_name))
+        })
 }
 
 /// Reference equality for `ceq` / `cgt.un`: two nulls are equal, two objects are
@@ -15361,6 +15529,224 @@ mod tests {
         Value::Struct(values.iter().map(|&value| Value::Int32(value)).collect())
     }
 
+    /// `struct Inner { int X; int Y; }` and `struct Outer { Inner I; long L; }` (fields X 0x0400_0001, Y
+    /// 0x0400_0002, I 0x0400_0003 and L 0x0400_0004), and a method running `code` whose one local is an
+    /// `Outer`, its kind and type recorded as the loader records a struct local's, and never written whole.
+    fn unwritten_struct_local_program(code: Vec<Instruction>) -> (Module, MethodId) {
+        unwritten_struct_local_program_laid_out(code, true)
+    }
+
+    /// [`unwritten_struct_local_program`], with both structs' byte layouts recorded as the loader records a
+    /// sequential struct's where `laid_out`, and none recorded where not, as the loader leaves a struct with a
+    /// packing or a size: then only the struct's fields, not its bytes, can take a store.
+    fn unwritten_struct_local_program_laid_out(code: Vec<Instruction>, laid_out: bool) -> (Module, MethodId) {
+        let mut module = Module::new();
+        let inner = module.add_type(vec![Value::Int32(0), Value::Int32(0)]);
+        module.set_type_is_value_type(inner, true);
+        let outer = module.add_type(vec![fields(&[0, 0]), Value::Int64(0)]);
+        module.set_type_is_value_type(outer, true);
+        if laid_out {
+            module.set_type_field_offsets(inner, 8, 4, &[0, 4]);
+            module.set_type_field_storage(inner, &[crate::module::FieldStorage::Primitive(PrimKind::I4); 2]);
+            module.set_type_field_offsets(outer, 16, 8, &[0, 8]);
+            module.set_type_field_storage(
+                outer,
+                &[crate::module::FieldStorage::ValueType(inner), crate::module::FieldStorage::Primitive(PrimKind::I8)],
+            );
+        }
+        for (token, slot, owner) in [(0x0400_0001, 0, inner), (0x0400_0002, 1, inner), (0x0400_0003, 0, outer), (0x0400_0004, 1, outer)] {
+            module.bind_field(0, Token(token), slot);
+            module.bind_field_type(0, Token(token), owner);
+        }
+        let main = module.add_method_image(0, method(code), 0);
+        module.set_method_slot_kinds(main, &[], &[SlotKind::Struct]);
+        module.set_method_slot_struct_type(main, false, 0, outer);
+        (module, main)
+    }
+
+    /// `ldloca.s 0`, then the field instruction `opcode` with the field token `token`.
+    fn at_unwritten_local(opcode: Opcode, token: u32) -> [Instruction; 2] {
+        [Instruction::new(Opcode::LdlocaS, Operand::Variable(0)), Instruction::new(opcode, Operand::Token(Token(token)))]
+    }
+
+    /// A method's locals are zero before its body runs (ECMA-335 6th ed II.13.2, under the localsinit bit), a
+    /// struct local's fields each at its own zero, so a field of a field of an unwritten struct local is stored
+    /// and read back through the local's address: `w.I.X = 5`, then `w.I.X`.
+    #[test]
+    fn an_unwritten_struct_local_takes_a_store_into_a_field_of_its_field() {
+        let mut code = at_unwritten_local(Opcode::Ldflda, 0x0400_0003).to_vec();
+        code.push(Instruction::new(Opcode::LdcI4, Operand::Int32(5)));
+        code.push(Instruction::new(Opcode::Stfld, Operand::Token(Token(0x0400_0001))));
+        code.extend(at_unwritten_local(Opcode::Ldflda, 0x0400_0003));
+        code.push(Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0001))));
+        code.push(ret());
+        let (module, main) = unwritten_struct_local_program(code);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(5))));
+    }
+
+    /// The same zero read through the local's address: an unwritten struct local's `long` field is an int64 0.
+    #[test]
+    fn an_unwritten_struct_local_reads_its_long_field_as_an_int64_zero() {
+        let mut code = at_unwritten_local(Opcode::Ldfld, 0x0400_0004).to_vec();
+        code.push(ret());
+        let (module, main) = unwritten_struct_local_program(code);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int64(0))));
+    }
+
+    /// The same zero read through the local's address: an unwritten struct local's struct field reads whole,
+    /// its own fields at zero.
+    #[test]
+    fn an_unwritten_struct_local_reads_its_struct_field_whole() {
+        let mut code = at_unwritten_local(Opcode::Ldfld, 0x0400_0003).to_vec();
+        code.push(ret());
+        let (module, main) = unwritten_struct_local_program(code);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(fields(&[0, 0]))));
+    }
+
+    /// A callee stores through the address of a field of a field of the caller's unwritten struct local
+    /// (ECMA-335 6th ed III.4.11 `ldflda`, then `stind.i4` in the callee), as `Set(out w.I.X)` does with
+    /// `static void Set(out int n) { n = 7; }` (ECMA-334 4th ed 17.5.1.3): the caller reads 7 back. With and
+    /// without recorded byte layouts: without them, only the local's fields, made at its address, can take
+    /// the store.
+    #[test]
+    fn an_unwritten_struct_local_takes_a_callee_store_through_an_out_field() {
+        for laid_out in [true, false] {
+            let mut code = at_unwritten_local(Opcode::Ldflda, 0x0400_0003).to_vec();
+            code.push(Instruction::new(Opcode::Ldflda, Operand::Token(Token(0x0400_0001))));
+            code.push(Instruction::new(Opcode::Call, Operand::Token(Token(0x0600_0001))));
+            code.extend(at_unwritten_local(Opcode::Ldflda, 0x0400_0003));
+            code.push(Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0001))));
+            code.push(ret());
+            let (mut module, main) = unwritten_struct_local_program_laid_out(code, laid_out);
+            let set = module.add_method_image(0, method(vec![
+                Instruction::simple(Opcode::Ldarg0),
+                Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+                Instruction::simple(Opcode::StindI4),
+                Instruction::simple(Opcode::Ret),
+            ]), 1);
+            module.bind_token(0, Token(0x0600_0001), set);
+            assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(7))), "laid out {laid_out}");
+        }
+    }
+
+    /// An unwritten struct local loaded whole by `ldloc` (ECMA-335 6th ed III.3.43) is its type's zero
+    /// (II.13.2), its fields each at its own zero, with no address taken first: its `long` field, read from
+    /// the copy on the stack (III.4.10), is an int64 0.
+    #[test]
+    fn an_unwritten_struct_local_loaded_whole_is_its_types_zero() {
+        let code = vec![
+            Instruction::simple(Opcode::Ldloc0),
+            Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0004))),
+            ret(),
+        ];
+        let (module, main) = unwritten_struct_local_program(code);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int64(0))));
+    }
+
+    /// `struct Row { E M; object Text; }`, `E` an enum whose field zero the loader records as its underlying
+    /// int32 0 and whose storage as the enum's type (fields M 0x0400_0011, Text 0x0400_0012), each layout
+    /// recorded, and a method running `code` whose one local is an unwritten `Row`.
+    fn unwritten_row_with_an_enum_field_program(code: Vec<Instruction>) -> (Module, MethodId) {
+        let mut module = Module::new();
+        let mode = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(mode, true);
+        let row = module.add_type(vec![Value::Int32(0), Value::Null]);
+        module.set_type_is_value_type(row, true);
+        module.set_type_field_offsets(row, 16, 8, &[0, 8]);
+        module.set_type_field_storage(row, &[crate::module::FieldStorage::ValueType(mode), crate::module::FieldStorage::Reference]);
+        for (token, slot) in [(0x0400_0011, 0), (0x0400_0012, 1)] {
+            module.bind_field(0, Token(token), slot);
+            module.bind_field_type(0, Token(token), row);
+        }
+        let main = module.add_method_image(0, method(code), 0);
+        module.set_method_slot_kinds(main, &[], &[SlotKind::Struct]);
+        module.set_method_slot_struct_type(main, false, 0, row);
+        (module, main)
+    }
+
+    /// An unwritten struct local whose type has an enum field is its type's zero like any other (ECMA-335 6th
+    /// ed II.13.2): its object field, read through the local's address (III.3.44, III.4.10), is null.
+    #[test]
+    fn an_unwritten_struct_local_with_an_enum_field_reads_its_object_field_as_null() {
+        let code = vec![
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0012))),
+            Instruction::simple(Opcode::Ldnull),
+            Instruction::simple(Opcode::Ceq),
+            ret(),
+        ];
+        let (module, main) = unwritten_row_with_an_enum_field_program(code);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(1))));
+    }
+
+    /// An unwritten struct local of a type the loader records no byte layout or field storage for, as it
+    /// records none for a struct with a packing or a size, is its type's zero too (ECMA-335 6th ed II.13.2): a
+    /// store through the address of one of its two fields (III.4.11, then `stind.i4`) is read back, and the
+    /// object field of a struct of one such field reads as null.
+    #[test]
+    fn an_unwritten_struct_local_with_no_recorded_layout_is_its_types_zero() {
+        let bind_one_local = |module: &mut Module, code: Vec<Instruction>, type_id| {
+            module.bind_field(0, Token(0x0400_0005), 0);
+            module.bind_field_type(0, Token(0x0400_0005), type_id);
+            let main = module.add_method_image(0, method(code), 0);
+            module.set_method_slot_kinds(main, &[], &[SlotKind::Struct]);
+            module.set_method_slot_struct_type(main, false, 0, type_id);
+            main
+        };
+        let mut module = Module::new();
+        let pair = module.add_type(vec![Value::Int32(0), Value::Int32(0)]);
+        module.set_type_is_value_type(pair, true);
+        let main = bind_one_local(&mut module, vec![
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::Ldflda, Operand::Token(Token(0x0400_0005))),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(1)),
+            Instruction::simple(Opcode::StindI4),
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0005))),
+            ret(),
+        ], pair);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(1))), "two int fields");
+        let mut module = Module::new();
+        let text = module.add_type(vec![Value::Null]);
+        module.set_type_is_value_type(text, true);
+        let main = bind_one_local(&mut module, vec![
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::Ldfld, Operand::Token(Token(0x0400_0005))),
+            Instruction::simple(Opcode::Ldnull),
+            Instruction::simple(Opcode::Ceq),
+            ret(),
+        ], text);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(1))), "one object field");
+    }
+
+    /// A store (ECMA-335 6th ed III.4.28) into a field the struct it reaches does not have, as a pointer cast
+    /// to another struct's type reaches one (`Wide w = new Wide(); Pair* p = (Pair*)&w; p->B = 42;`, ECMA-334
+    /// 4th ed 27.4 and 27.5.2), is refused by this runtime, which does not model a struct's bytes through such
+    /// a cast, rather than dropped.
+    #[test]
+    fn a_store_into_a_field_its_struct_does_not_have_is_refused() {
+        let mut module = Module::new();
+        let wide = module.add_type(vec![Value::Int64(0)]);
+        module.set_type_is_value_type(wide, true);
+        module.bind_type_token(0, Token(0x0200_0021), wide);
+        let pair = module.add_type(vec![Value::Int32(0), Value::Int32(0)]);
+        module.set_type_is_value_type(pair, true);
+        module.bind_field(0, Token(0x0400_0022), 1);
+        module.bind_field_type(0, Token(0x0400_0022), pair);
+        let main = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::Initobj, Operand::Token(Token(0x0200_0021))),
+            Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(42)),
+            Instruction::new(Opcode::Stfld, Operand::Token(Token(0x0400_0022))),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(1)),
+            ret(),
+        ]), 0);
+        module.set_method_slot_kinds(main, &[], &[SlotKind::Struct]);
+        module.set_method_slot_struct_type(main, false, 0, wide);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Err(Trap::Unsupported(Opcode::Stfld)));
+    }
+
     #[test]
     fn a_struct_variable_is_read_and_written_through_its_bytes() {
         let int = |n: i32| Instruction::new(Opcode::LdcI4, Operand::Int32(n));
@@ -16581,6 +16967,396 @@ mod tests {
             super::run(&module, &mut Vm::new(), main, Vec::new()),
             Ok(Some(Value::Null))
         );
+    }
+
+    /// The value type `Pair { int X; }` (token 0x0200_0001) implementing the interface `IThing` (0x0200_0002), a
+    /// second value type `Other` (0x0200_0003, its full name recorded) and an interface `IOther` (0x0200_0004)
+    /// that nothing implements, each bound to a type of its own. `pair_shape` records a cast shape for `Pair`'s
+    /// token, as the loader records `CastElem::GenericValueType` for a generic struct's instantiation; `None`
+    /// leaves the token to be classified by its type. `main` takes one argument, the `Pair` it boxes
+    /// ([`a_pair`]).
+    fn unbox_program(code: Vec<Instruction>, pair_shape: Option<CastElem>) -> (Module, MethodId) {
+        let mut module = Module::new();
+        let thing = module.add_type(vec![]);
+        module.bind_type_token(0, Token(0x0200_0002), thing);
+        let pair = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(pair, true);
+        module.set_type_interfaces(pair, vec![thing]);
+        module.bind_type_token(0, Token(0x0200_0001), pair);
+        let other = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(other, true);
+        module.bind_type_token(0, Token(0x0200_0003), other);
+        module.bind_type_full_name(other, String::from("Other"));
+        let other_interface = module.add_type(vec![]);
+        module.bind_type_token(0, Token(0x0200_0004), other_interface);
+        if let Some(shape) = pair_shape {
+            module.bind_cast_elem(0, Token(0x0200_0001), shape);
+        }
+        let main = module.add_method_image(0, method(code), 1);
+        (module, main)
+    }
+
+    /// A `Pair` whose one field holds 5: the argument [`unbox_program`]'s `main` boxes.
+    fn a_pair() -> Vec<Value> {
+        vec![fields(&[5])]
+    }
+
+    /// `ldarg.0; box Pair; dup; unbox.any <target>; ceq`: 1 where `unbox.any` returned the box itself, as
+    /// `ceq` of two object references is 1 only for one object (ECMA-335 6th ed III.3.21).
+    fn unbox_any_of_a_pair_box_compared_with_it(target: Token) -> Vec<Instruction> {
+        vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0001))),
+            Instruction::simple(Opcode::Dup),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(target)),
+            Instruction::simple(Opcode::Ceq),
+            ret(),
+        ]
+    }
+
+    /// Whether `ran` ended in an InvalidCastException nothing caught: that exception itself, not another
+    /// one whose message or inner exception names it.
+    fn threw_invalid_cast(ran: &Result<Option<Value>, Trap>) -> bool {
+        matches!(ran, Err(Trap::UnhandledException(thrown)) if thrown.type_name.as_deref() == Some("System.InvalidCastException"))
+    }
+
+    /// At a reference type `unbox.any` is castclass (ECMA-335 6th ed III.4.33), and castclass returns
+    /// obj unchanged (III.4.3): a box cast to an interface its type implements is the box itself,
+    /// whatever cast shape the box's type has.
+    #[test]
+    fn unbox_any_at_an_interface_the_box_implements_returns_the_box_itself() {
+        for shape in [None, Some(CastElem::GenericValueType)] {
+            let (module, main) =
+                unbox_program(unbox_any_of_a_pair_box_compared_with_it(Token(0x0200_0002)), shape.clone());
+            assert_eq!(
+                super::run(&module, &mut Vm::new(), main, a_pair()),
+                Ok(Some(Value::Int32(1))),
+                "the box itself, with the shape {shape:?}"
+            );
+        }
+    }
+
+    /// The same castclass throws InvalidCastException where the box's type does not implement the
+    /// interface (ECMA-335 6th ed III.4.3), whatever cast shape the box's type has.
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_any_at_an_interface_the_box_does_not_implement_throws() {
+        for shape in [None, Some(CastElem::GenericValueType)] {
+            let (module, main) =
+                unbox_program(unbox_any_of_a_pair_box_compared_with_it(Token(0x0200_0004)), shape.clone());
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert!(threw_invalid_cast(&ran), "with the shape {shape:?}, got {ran:?}");
+        }
+    }
+
+    /// At a struct type `unbox.any` (ECMA-335 6th ed III.4.33) yields the box's value, and `unbox`
+    /// (III.4.32) the address of that value, which `ldobj` reads (III.4.13), only where the box's type is
+    /// verifier-assignable-to the struct (III.1.8.1.2.3), which for two structs that are not a primitive or
+    /// an enum means the same struct: a box of `Pair` is not an `Other`, whatever cast shape `Pair` has, and
+    /// is a `Pair`.
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_and_unbox_any_of_a_box_as_another_value_type_throw() {
+        let unboxed_as = |target: u32, by_address: bool| {
+            let mut code = vec![
+                Instruction::simple(Opcode::Ldarg0),
+                Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0001))),
+            ];
+            if by_address {
+                code.push(Instruction::new(Opcode::Unbox, Operand::Token(Token(target))));
+                code.push(Instruction::new(Opcode::Ldobj, Operand::Token(Token(target))));
+            } else {
+                code.push(Instruction::new(Opcode::UnboxAny, Operand::Token(Token(target))));
+            }
+            code.push(ret());
+            code
+        };
+        for shape in [None, Some(CastElem::GenericValueType)] {
+            for by_address in [false, true] {
+                let (module, main) = unbox_program(unboxed_as(0x0200_0003, by_address), shape.clone());
+                let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+                assert!(threw_invalid_cast(&ran), "unbox {by_address}, shape {shape:?}, got {ran:?}");
+                let (module, main) = unbox_program(unboxed_as(0x0200_0001, by_address), shape.clone());
+                assert_eq!(
+                    super::run(&module, &mut Vm::new(), main, a_pair()),
+                    Ok(Some(fields(&[5]))),
+                    "the box's own value, unbox {by_address}, shape {shape:?}"
+                );
+            }
+        }
+    }
+
+    /// Where the box's type has no type the module resolves, only the cast shapes are compared: a box
+    /// shaped as a generic struct's instantiation is not a named struct that cannot be one, so it is not
+    /// verifier-assignable-to it and `unbox.any` throws (ECMA-335 6th ed III.4.33, III.1.8.1.2.3).
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_any_of_an_unresolved_generic_struct_box_as_a_named_struct_throws() {
+        let code = vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0009))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0200_0003))),
+            ret(),
+        ];
+        let (mut module, main) = unbox_program(code, None);
+        module.bind_cast_elem(0, Token(0x0200_0009), CastElem::GenericValueType);
+        let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+        assert!(threw_invalid_cast(&ran), "got {ran:?}");
+    }
+
+    /// An enum's box unboxes as its underlying primitive (ECMA-335 6th ed I.8.7, III.4.33) through a
+    /// reference to that primitive that records no cast shape of its own: the primitive is read from the
+    /// type's defining handle, with no reflection record.
+    #[test]
+    fn unbox_any_of_an_enum_box_reads_the_primitive_from_its_defining_handle() {
+        let mut module = Module::new();
+        let int = module.add_type(vec![]);
+        module.set_type_is_value_type(int, true);
+        module.bind_type_token(0, Token(0x0200_0031), int);
+        module.bind_cast_elem(0, Token(0x0200_0031), CastElem::Prim(CastPrim::I4));
+        module.bind_type_token(0, Token(0x0100_0032), int);
+        let small = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(small, true);
+        module.bind_type_token(0, Token(0x0200_0033), small);
+        module.mark_enum(0, 0x0200_0033);
+        module.set_enum_width(0, 0x0200_0033, 4);
+        let main = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0033))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0100_0032))),
+            ret(),
+        ]), 0);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(7))));
+    }
+
+    /// The same enum's box through the same reference to its primitive, now bound before the primitive's definition:
+    /// the type's first handle, which carries no cast shape, no reflection record and no name, names no primitive,
+    /// and an enum's box still unboxes as its underlying primitive (ECMA-335 6th ed I.8.7, III.4.33).
+    #[test]
+    fn unbox_any_of_an_enum_box_through_a_reference_bound_before_the_primitives_definition() {
+        let mut module = Module::new();
+        let int = module.add_type(vec![]);
+        module.set_type_is_value_type(int, true);
+        module.bind_type_token(0, Token(0x0100_0032), int);
+        module.bind_type_token(0, Token(0x0200_0031), int);
+        module.bind_cast_elem(0, Token(0x0200_0031), CastElem::Prim(CastPrim::I4));
+        let small = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(small, true);
+        module.bind_type_token(0, Token(0x0200_0033), small);
+        module.mark_enum(0, 0x0200_0033);
+        module.set_enum_width(0, 0x0200_0033, 4);
+        let main = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0033))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0100_0032))),
+            ret(),
+        ]), 0);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(7))));
+    }
+
+    /// An enum boxed through a reference to it that was bound before its definition, which records the enum, unboxes
+    /// as its underlying primitive (ECMA-335 6th ed I.8.7, III.4.33): with the enum's name and its base,
+    /// `System.Enum`, recorded as the loader records them, and with neither.
+    #[test]
+    fn unbox_any_of_an_enum_boxed_through_a_reference_bound_before_its_definition() {
+        for recorded in [true, false] {
+            let mut module = Module::new();
+            let int = module.add_type(vec![]);
+            module.set_type_is_value_type(int, true);
+            module.bind_type_token(0, Token(0x0200_0031), int);
+            module.bind_cast_elem(0, Token(0x0200_0031), CastElem::Prim(CastPrim::I4));
+            let small = module.add_type(vec![Value::Int32(0)]);
+            module.set_type_is_value_type(small, true);
+            module.bind_type_token(0, Token(0x0100_0034), small);
+            module.bind_type_token(0, Token(0x0200_0033), small);
+            module.mark_enum(0, 0x0200_0033);
+            module.set_enum_width(0, 0x0200_0033, 4);
+            if recorded {
+                let core_enum = module.add_type(vec![]);
+                module.bind_type_full_name(core_enum, String::from("System.Enum"));
+                module.set_type_base(small, Some(core_enum));
+                module.bind_type_full_name(small, String::from("Small"));
+            }
+            let main = module.add_method_image(0, method(vec![
+                Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+                Instruction::new(Opcode::Box, Operand::Token(Token(0x0100_0034))),
+                Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0200_0031))),
+                ret(),
+            ]), 0);
+            let ran = super::run(&module, &mut Vm::new(), main, Vec::new());
+            assert_eq!(ran, Ok(Some(Value::Int32(7))), "name and base recorded: {recorded}");
+        }
+    }
+
+    /// `ldc.i4 <number>; conv.i; unbox.any <target>`: the native int `number` cast to `target` by [`unbox_program`]'s
+    /// `main`. This runtime models a `System.Type` value as the handle of the type it stands for, and a reflection
+    /// member's value, a `MethodInfo` or a `FieldInfo`, as the member's handle; `conv.i` makes the int32 a native int
+    /// (ECMA-335 6th ed III.3.27).
+    fn unbox_any_of_a_number(number: u32, target: u32) -> Vec<Instruction> {
+        vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(number as i32)),
+            Instruction::simple(Opcode::ConvI),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(target))),
+            ret(),
+        ]
+    }
+
+    /// [`unbox_program`], with the reference type 0x0200_0006 bound to a type of its own whose full name is `name`.
+    fn unbox_program_with_a_target_named(code: Vec<Instruction>, name: &str) -> (Module, MethodId) {
+        let (mut module, main) = unbox_program(code, None);
+        let target = module.add_type(vec![]);
+        module.bind_type_token(0, Token(0x0200_0006), target);
+        module.bind_type_full_name(target, String::from(name));
+        (module, main)
+    }
+
+    /// A value this runtime models as a number, such as a `System.Type` value, is refused by `unbox.any` at
+    /// `System.Object` (the shape a generic body's `!!0` takes at T = object), where castclass would return
+    /// it unchanged (ECMA-335 6th ed III.4.33, III.4.3), rather than cast.
+    #[test]
+    fn unbox_any_at_object_of_a_number_is_refused() {
+        let (mut module, main) = unbox_program(unbox_any_of_a_number(7, 0x0200_0005), None);
+        module.bind_cast_elem(0, Token(0x0200_0005), CastElem::Object);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, a_pair()), Err(Trap::TypeMismatch(Opcode::UnboxAny)));
+    }
+
+    /// A `System.Type` value cast to another reference type it is an instance of on .NET 11.0.0 -- `System.Type`,
+    /// `System.Reflection.MemberInfo` or `System.ICloneable`, which castclass returns it unchanged at (ECMA-335 6th
+    /// ed III.4.3) -- is refused by `unbox.any` (III.4.33) as at `System.Object`, rather than answered with an
+    /// InvalidCastException a program could catch: this runtime's cast test does not see such a value as an object.
+    #[test]
+    fn unbox_any_of_a_type_value_at_a_type_it_is_an_instance_of_is_refused() {
+        for name in ["System.Type", "System.Reflection.MemberInfo", "System.ICloneable"] {
+            let code = unbox_any_of_a_number(0x0200_0003, 0x0200_0006);
+            let (module, main) = unbox_program_with_a_target_named(code, name);
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert_eq!(ran, Err(Trap::TypeMismatch(Opcode::UnboxAny)), "at {name}");
+        }
+    }
+
+    /// At a reference type a `System.Type` value is no instance of, such as `System.String` or an interface no
+    /// `System.Type` implements, the cast fails and `unbox.any` throws InvalidCastException, as castclass does
+    /// (ECMA-335 6th ed III.4.33, III.4.3), which a program can catch.
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_any_of_a_type_value_at_a_reference_type_it_is_no_instance_of_throws() {
+        for name in ["System.String", "System.IComparable", "IOther"] {
+            let code = unbox_any_of_a_number(0x0200_0003, 0x0200_0006);
+            let (module, main) = unbox_program_with_a_target_named(code, name);
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert!(threw_invalid_cast(&ran), "at {name}, got {ran:?}");
+        }
+    }
+
+    /// A reflection member's value (a `MethodInfo`'s, here the handle of the method 0x0600_0001), and a number that
+    /// names no type or member, are refused by `unbox.any` at any reference type, at the member's own type as at
+    /// `System.String`: this runtime does not test which reference types such a value is an instance of.
+    #[test]
+    fn unbox_any_of_a_member_value_or_a_bare_number_is_refused() {
+        for (number, name) in [
+            (0x0600_0001, "System.Reflection.MethodInfo"),
+            (0x0600_0001, "System.String"),
+            (7, "System.String"),
+        ] {
+            let (module, main) = unbox_program_with_a_target_named(unbox_any_of_a_number(number, 0x0200_0006), name);
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert_eq!(ran, Err(Trap::TypeMismatch(Opcode::UnboxAny)), "{number:#x} at {name}");
+        }
+    }
+
+    /// The type a handle was first bound to names a type only while the handle is still bound to it: a
+    /// reference first bound to a struct `P` and later to `System.Int32` is no defining handle of `P`, so a
+    /// box of `P`, a struct whose name and base (`System.ValueType`) the module records as the loader records
+    /// them, does not unbox as an `int` (ECMA-335 6th ed III.4.33: the box's type must be
+    /// verifier-assignable-to the operand's, III.1.8.1.2.3).
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_any_reads_no_primitive_from_a_handle_rebound_to_another_type() {
+        let mut module = Module::new();
+        let p = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(p, true);
+        let value_type = module.add_type(vec![]);
+        module.bind_type_full_name(value_type, String::from("System.ValueType"));
+        module.set_type_base(p, Some(value_type));
+        module.bind_type_full_name(p, String::from("P"));
+        let int = module.add_type(vec![]);
+        module.set_type_is_value_type(int, true);
+        module.bind_type_token(0, Token(0x0100_0041), p);
+        module.bind_type_token(0, Token(0x0200_0042), p);
+        module.bind_type_token(0, Token(0x0200_0043), int);
+        module.bind_cast_elem(0, Token(0x0200_0043), CastElem::Prim(CastPrim::I4));
+        module.bind_type_token(0, Token(0x0100_0041), int);
+        module.bind_cast_elem(0, Token(0x0100_0041), CastElem::Prim(CastPrim::I4));
+        let main = module.add_method_image(0, method(vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0042))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0200_0043))),
+            ret(),
+        ]), 1);
+        let ran = super::run(&module, &mut Vm::new(), main, vec![fields(&[5])]);
+        assert!(threw_invalid_cast(&ran), "got {ran:?}");
+    }
+
+    /// An enum's box unboxes as its underlying primitive (ECMA-335 6th ed I.8.7) through the primitive's
+    /// own definition when that definition's reflection record names it, even where another reference to
+    /// the primitive was bound first.
+    #[test]
+    fn unbox_any_of_an_enum_box_reads_the_primitive_from_its_operands_reflection_record() {
+        let mut module = Module::new();
+        let int = module.add_type(vec![]);
+        module.set_type_is_value_type(int, true);
+        module.bind_type_token(0, Token(0x0100_0052), int);
+        module.bind_type_token(0, Token(0x0200_0051), int);
+        module.bind_reflect_type(asm_key(0, 0x0200_0051), crate::module::ReflectType {
+            namespace: String::from("System"),
+            full_name: String::from("System.Int32"),
+            is_value_type: true,
+            ..crate::module::ReflectType::default()
+        });
+        let small = module.add_type(vec![Value::Int32(0)]);
+        module.set_type_is_value_type(small, true);
+        module.bind_type_token(0, Token(0x0200_0053), small);
+        module.mark_enum(0, 0x0200_0053);
+        module.set_enum_width(0, 0x0200_0053, 4);
+        let main = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0053))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0200_0051))),
+            ret(),
+        ]), 0);
+        assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(Value::Int32(7))));
+    }
+
+    /// `unbox` (ECMA-335 6th ed III.4.32) yields the address of the value inside the box, not a copy: a
+    /// store into the value's field through it (III.4.28) is in the box afterwards. And a box of `Pair`
+    /// does not unbox as another struct of the same cast shape, as one generic struct's instantiation is
+    /// not another's: the box's type must be verifier-assignable-to the operand's (III.4.32, III.1.8.1.2.3).
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_yields_the_address_of_the_boxs_own_value() {
+        let (mut module, main) = unbox_program(vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0001))),
+            Instruction::simple(Opcode::Dup),
+            Instruction::new(Opcode::Unbox, Operand::Token(Token(0x0200_0001))),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(9)),
+            Instruction::new(Opcode::Stfld, Operand::Token(Token(0x0400_0001))),
+            Instruction::new(Opcode::UnboxAny, Operand::Token(Token(0x0200_0001))),
+            ret(),
+        ], None);
+        module.bind_field(0, Token(0x0400_0001), 0);
+        module.bind_field_type(0, Token(0x0400_0001), module.type_id_of(0, Token(0x0200_0001)).expect("Pair"));
+        assert_eq!(super::run(&module, &mut Vm::new(), main, a_pair()), Ok(Some(fields(&[9]))));
+        let (mut module, main) = unbox_program(vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Box, Operand::Token(Token(0x0200_0001))),
+            Instruction::new(Opcode::Unbox, Operand::Token(Token(0x0200_0003))),
+            Instruction::new(Opcode::Ldobj, Operand::Token(Token(0x0200_0003))),
+            ret(),
+        ], Some(CastElem::GenericValueType));
+        module.bind_cast_elem(0, Token(0x0200_0003), CastElem::GenericValueType);
+        let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+        assert!(threw_invalid_cast(&ran), "got {ran:?}");
     }
 
     #[test]

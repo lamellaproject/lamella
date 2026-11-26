@@ -170,6 +170,11 @@ impl Labels<'_> {
                     || self.pending.iter().any(|&(index, label)| {
                         index as u32 >= start && self.positions[label] == Some(end)
                     })
+                    || out[start as usize..].iter().any(|instruction| match &instruction.operand {
+                        Operand::Target(target) => *target == end,
+                        Operand::Switch(targets) => targets.contains(&end),
+                        _ => false,
+                    })
             }
             _ => true,
         }
@@ -256,6 +261,7 @@ fn stack_effect(opcode: Opcode) -> i32 {
         | Opcode::Ceq
         | Opcode::Cgt
         | Opcode::Clt => -1,
+        Opcode::BneUnS => -2,
         Opcode::Stloc
         | Opcode::Starg
         | Opcode::Stsfld
@@ -421,24 +427,36 @@ fn lower(
         }
     }
 
-    if let Some(Epilogue { label, return_slot }) = labels.epilogue {
-        labels.place(label, &out);
-        if reaches_epilogue {
-            labels.points.push((out.len() as u32, Some(close_brace_span(body))));
-            out.push(Instruction::simple(Opcode::Nop));
-        }
-        if let Some(slot) = return_slot {
-            out.push(Instruction::new(Opcode::Ldloc, Operand::Variable(slot)));
-        }
-        out.push(Instruction::simple(Opcode::Ret));
-    } else {
-        let end = out.len() as u32;
-        let branch_to_end = labels.positions.contains(&Some(end));
-        if branch_to_end || out.last().map(|instruction| instruction.opcode) != Some(Opcode::Ret) {
+    if let Some(epilogue) = labels.epilogue {
+        labels.place(epilogue.label, &out);
+    }
+    if labels.reaches_end(0, &out) {
+        if let Some(Epilogue { return_slot, .. }) = labels.epilogue {
+            if reaches_epilogue {
+                labels.points.push((out.len() as u32, Some(close_brace_span(body))));
+                out.push(Instruction::simple(Opcode::Nop));
+            }
+            if let Some(slot) = return_slot {
+                out.push(Instruction::new(Opcode::Ldloc, Operand::Variable(slot)));
+            }
             out.push(Instruction::simple(Opcode::Ret));
+        } else if matches!(return_type, TypeSymbol::Special(SpecialType::Void)) {
+            out.push(Instruction::simple(Opcode::Ret));
+        } else {
+            // A value-returning method has no reachable source endpoint, but emitted
+            // branches can target it when only constant analysis excludes their paths.
+            // A ret needs the return value on the stack (ECMA-335 1st ed III.3.57 and
+            // 4th ed III.3.57). Close the empty-stack target with ldnull and throw
+            // (ECMA-335 1st ed III.3.45 and III.4.29, 4th ed III.3.45 and III.4.31).
+            out.push(Instruction::simple(Opcode::Ldnull));
+            out.push(Instruction::simple(Opcode::Throw));
         }
     }
     labels.backpatch(&mut out);
+    // A trailing statement that emits no IL has no instruction for a debugger to stop on.
+    while labels.points.last().is_some_and(|&(index, _)| index as usize >= out.len()) {
+        labels.points.pop();
+    }
     Ok((out, labels.points, labels.handlers))
 }
 
@@ -961,7 +979,11 @@ fn emit_statement(
                 is_switch: true,
                 region_depth: labels.region_depth,
             });
-            let reachability = lamella_binder::switch_section_reachability(expression, sections);
+            let reachability = lamella_binder::switch_section_reachability(
+                expression,
+                sections,
+                &tokens.constant_model,
+            );
             for (index, section) in sections.iter().enumerate() {
                 labels.place(section_labels[index], out);
                 let unreachable = reachability
@@ -1916,7 +1938,7 @@ fn emit_combine(
             TypeSymbol::Special(SpecialType::String | SpecialType::Object)
         )
     {
-        return match crate::expr::compound_concat(operand_ty, rhs) {
+        return match crate::expr::compound_concat(operand_ty, rhs, &tokens.constant_model) {
             crate::expr::CompoundConcat::Spliced {
                 reference,
                 arguments,
@@ -1934,6 +1956,7 @@ fn emit_combine(
             }
         };
     }
+    let value_start = out.len();
     match rhs {
         Some(value) => {
             emit_expression(value, frame, tokens, out)?;
@@ -1961,7 +1984,7 @@ fn emit_combine(
             return crate::expr::emit_step(operand_ty, binary == BinaryOperator::Add, checked, frame, tokens, out);
         }
     }
-    crate::expr::emit_binary(binary, operand_ty, checked, tokens, out)?;
+    crate::expr::emit_binary(binary, operand_ty, checked, value_start, tokens, out)?;
     narrow_compound_result(operand_ty, checked, out);
     Ok(())
 }
@@ -2080,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn if_else_lowers_to_brfalse_and_br() {
+    fn if_else_branches_to_the_second_returning_arm() {
         let body = emit(&["a", "b"], "{ if (a > b) return a; else return b; }");
         assert_eq!(
             opcodes(&body),
@@ -2092,7 +2115,6 @@ mod tests {
                 Opcode::Ldarg,
                 Opcode::Ret,
                 Opcode::Ldarg,
-                Opcode::Ret,
                 Opcode::Ret,
             ]
         );
@@ -2156,6 +2178,25 @@ mod tests {
             !braced(source.len() as u32 - 1),
             "method `}}` must be omitted -- the epilogue ret is unreachable"
         );
+    }
+
+    #[test]
+    fn sequence_points_after_a_throw_must_address_an_instruction() {
+        let source = "{ throw null; int unused; int another; }";
+        let body = parse_statement(source).statement;
+        for ty in [int(), TypeSymbol::Special(SpecialType::Void)] {
+            let bound = Binder::new().bind_method(None, "M", ty.clone(), &[], &[], false, false, &body);
+            let emitted = emit_body(
+                &[], &[], &bound, &Tokens::new(), 0, &ty, None, Some(source.as_bytes()), "M", None,
+            )
+            .expect("should lower");
+            let offsets: Vec<_> = emitted.sequence_points.iter().map(|point| point.0).collect();
+            assert!(offsets.starts_with(&[0, 1]), "{ty}: {offsets:?}");
+            assert!(
+                offsets.iter().all(|&index| (index as usize) < emitted.code.len()),
+                "{ty}: {offsets:?} for {} instructions", emitted.code.len()
+            );
+        }
     }
 
     #[test]

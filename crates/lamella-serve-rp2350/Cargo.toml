@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Interpreter firmware for RP2350 boards (the Raspberry Pi Pico 2 and Pico 2 W; the Pimoroni Pico Plus 2, Plus 2 W, Pico LiPo 2 and Pico LiPo 2 XL W; the Adafruit Feather RP2350 with HSTX and the Metro RP2350, each with and without PSRAM; and the SparkFun IoT RedBoard - RP2350): it runs the C# or Python interpreter, takes programs from the lamella CLI over USB, and brings up the board's flash, USB, PSRAM and Wi-Fi."
+description = "Interpreter firmware for RP2350 boards (the Raspberry Pi Pico 2 and Pico 2 W; the Pimoroni Pico Plus 2, Plus 2 W, Pico LiPo 2 and Pico LiPo 2 XL W; the Adafruit Feather RP2350 with HSTX and the Metro RP2350, each with and without PSRAM; and the SparkFun IoT RedBoard - RP2350): it runs the C# interpreter, or on the Pico 2 and Pico 2 W the Python or JavaScript one, takes programs from the lamella CLI over USB, and brings up the board's flash, USB, PSRAM and Wi-Fi."
 publish = false
 
 [dependencies]
@@ -61,6 +61,10 @@ lamella-tls-roots = { path = "../lamella-tls-roots", optional = true }
 # The Python bytecode interpreter (rp2350-python-interpreter). `default-features = false` so every capability this
 # image carries is named by a recipe rather than inherited -- see the `python-float` feature.
 lamella-py-runtime = { path = "../lamella-py-runtime", optional = true, default-features = false }
+# The ECMAScript engine (rp2350-ecmascript-interpreter) and its precompiled format. The board links the
+# engine's interpreter and the format's in-place reader; nothing it runs reaches the parser.
+lamella-js-frontend = { path = "../lamella-js-frontend", optional = true, default-features = false }
+lamella-js-bytecode = { path = "../lamella-js-bytecode", optional = true }
 
 [dev-dependencies]
 lamella-py-frontend = { path = "../lamella-py-frontend" }
@@ -199,7 +203,7 @@ python = ["dep:lamella-py-runtime", "python-gc-engine", "dep:lamella-heap"]
 # The Python firmware takes its program from the lamella CLI over the board's own USB port, as the
 # C# firmware does: `lamella run program.py --device` stores the program in the board's flash, runs it
 # and shows its output, and the board runs it again at each reset. Combine with the part -- e.g.
-# `python-serve,rp2350` (Pico 2) or `python-serve,python-net,rp2350` (Pico 2 W) (hygiene-allow: a cargo feature, not a crate).
+# `python-serve,rp2350` (Pico 2) or `python-serve,python-net,rp2350` (Pico 2 W).
 # The build refuses it beside `serve`: the two are different firmware.
 python-serve = ["python", "usb", "dep:lamella-wire", "dep:lamella-runner"]
 # Python over the Pico 2 W's wireless: `socket` on the CYW43439's ethernet data channel, through
@@ -245,6 +249,16 @@ python-gc-engine = ["lamella-py-runtime?/gc-collect"]
 # interpreter still preempts either way: the switch point is not this feature's.
 python-threading = ["lamella-py-runtime?/threading"]
 
+# The JavaScript firmware (rp2350-ecmascript-interpreter): the ECMAScript engine over the board's own heap,
+# every byte of RAM between the statics and the stack. build.rs gives the stack the engine's share.
+ecmascript = ["dep:lamella-js-frontend", "dep:lamella-js-bytecode", "dep:lamella-heap"]
+# Its serve tier: the program comes from the lamella CLI over the board's own USB port, as the C#
+# and Python firmware's do.
+ecmascript-serve = ["ecmascript", "usb", "dep:lamella-wire", "dep:lamella-runner"]
+# The Pico 2 W's JavaScript image: the W's board facts and identity, and no radio, since ECMA-262
+# has no socket. Without it the image is the Pico 2's.
+ecmascript-pico-2-w = ["ecmascript"]
+
 [build-dependencies]
 # The radio's images for a `cyw43` build: downloaded at a pinned commit and checked against pinned
 # hashes before the firmware carries them.
@@ -253,8 +267,6 @@ lamella-wifi-images = { path = "../lamella-wifi-images", optional = true }
 # sizes its deploy window by is the flash those facts state, in whichever shape they state it.
 lamella-bsp-gen = { path = "../lamella-bsp-gen" }
 
-# Declared explicitly so profile-only builds skip it: without the `serve` dependencies the modules
-# are cfg'd out and the bin cannot provide the vector-table symbols.
 [[bin]]
 name = "rp2350-csharp-interpreter"
 path = "src/bin/rp2350-csharp-interpreter.rs"
@@ -264,4 +276,9 @@ required-features = ["serve"]
 name = "rp2350-python-interpreter"
 path = "src/bin/rp2350-python-interpreter.rs"
 required-features = ["rp2350", "python"]
+
+[[bin]]
+name = "rp2350-ecmascript-interpreter"
+path = "src/bin/rp2350-ecmascript-interpreter.rs"
+required-features = ["rp2350", "ecmascript-serve"]
 

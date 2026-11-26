@@ -8582,8 +8582,8 @@ mod tests {
     }
 
     /// The raw-body bytes of a one-`ret` method, in the shape [`Module::add_method`] takes under
-    /// the active feature set: owned by default, and a RAM-resident value under `flash-image` --
-    /// which no longer has to leak a stand-in for a flash slice to get the lifetime it wanted.
+    /// the active feature set: owned by default, and a RAM-resident value under `flash-image`,
+    /// which gets its lifetime without leaking a stand-in for a flash slice.
     fn one_ret_raw() -> RawCil {
         use lamella_cil::{Instruction, Opcode, write_method_body};
         let body = MethodBodyImage {

@@ -1,6 +1,6 @@
 //! Positional semantic completion (the IntelliSense engine), clause-agnostic so both
 //! the in-browser IDE (via the wasm `lamella_complete` ABI) and an LSP server can drive
-//! the same logic. The first cut answers **member completion**: at `receiver.<caret>`,
+//! the same logic. It answers **member completion**: at `receiver.<caret>`,
 //! the accessible members of the receiver's type -- its own and every inherited/BCL one.
 
 use crate::bind::bind_type;
@@ -76,11 +76,11 @@ impl Completion {
 /// of a namespace (`System.` -> its types and child namespaces); otherwise the names in
 /// scope.
 ///
-/// **`version` IS THE RUNG THE CALLER COMPILES AT, AND IT IS A PARAMETER BECAUSE READING A
-/// CONSTANT HERE MADE THE EDITOR DISAGREE WITH ITSELF.** This read `LanguageVersion::DEFAULT`
-/// while `lamella-wasm` compiled at `SELECTABLE_MAX`, so the browser offered a C# 1.0 completion
-/// surface -- no generic type in the list -- and then compiled the same buffer at the ceiling.
-/// A caller with one rung has to be able to say so once.
+/// **`version` IS THE RUNG THE CALLER COMPILES AT, AND IT IS A PARAMETER BECAUSE A CONSTANT HERE
+/// MAKES THE EDITOR DISAGREE WITH ITSELF.** Completion at `LanguageVersion::DEFAULT` while
+/// `lamella-wasm` compiles at `SELECTABLE_MAX` offers a C# 1.0 completion surface -- no generic type
+/// in the list -- for a buffer then compiled at the ceiling. A caller with one rung has to be able
+/// to say so once.
 #[must_use]
 pub fn complete(
     source: &str,
@@ -407,8 +407,8 @@ fn receiver_type(
     resolve_type_name(model, receiver)
 }
 
-/// The declared type of a local named `name` anywhere in `body` (a first cut ignores
-/// scope nesting and shadowing -- the most recent textual declaration wins).
+/// The declared type of a local named `name` anywhere in `body`, ignoring scope nesting and
+/// shadowing: the most recent textual declaration wins.
 fn local_type<'a>(body: &'a Stmt, name: &str) -> Option<&'a TypeRef> {
     let mut found = None;
     walk_locals(body, &mut |ty, declared| {

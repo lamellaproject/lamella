@@ -201,6 +201,7 @@ fn lower_module_inner(
     crate::stringgen::lower_string_equals(&mut program);
     crate::stringgen::lower_string_concat(&mut program, string_handle);
     crate::stringgen::lower_int_to_string(&mut program, string_handle);
+    crate::build::lower_array_store_type_tests(&mut program);
     let reached = static_reach(&program);
     let region = match static_region {
         Some(region) if reached > region => {
@@ -830,6 +831,16 @@ fn layout_descriptors(
             Inst::Alloc { handle, .. } | Inst::TypeDescAddr { handle } => {
                 note_descriptor(&mut handles, handle.0, DescShape::Class);
             }
+            Inst::TypeDescLiteral { handle, words, element, .. } => {
+                if let Some((rank, element_kind, element_cast_class)) = crate::resolver::array_header(words) {
+                    note_descriptor(&mut handles, *handle, DescShape::Array {
+                        rank, element_kind, element: *element, element_cast_class,
+                    });
+                    if let Some(element) = element {
+                        note_descriptor(&mut handles, *element, DescShape::Class);
+                    }
+                }
+            }
             Inst::AllocArray {
                 handle,
                 element,
@@ -932,6 +943,7 @@ fn layout_descriptors(
         for slot in vtable.iter().rev() {
             let index = match slot {
                 crate::resolver::VtableEntry::Func(index) => *index,
+                crate::resolver::VtableEntry::Membership => unreachable!("marker in a vtable"),
                 crate::resolver::VtableEntry::Extern(_) => {
                     debug_assert!(false, "extern vtable slot on the wasm path");
                     0
@@ -943,18 +955,6 @@ fn layout_descriptors(
             DescShape::Class => {
                 blob.extend_from_slice(&handle.to_le_bytes());
                 blob.extend_from_slice(&base_ptr.to_le_bytes());
-                blob.extend_from_slice(&(itable.len() as u32).to_le_bytes());
-                for (tag, impl_) in itable {
-                    blob.extend_from_slice(&tag.to_le_bytes());
-                    let func_index = match impl_ {
-                        crate::resolver::VtableEntry::Func(index) => *index,
-                        crate::resolver::VtableEntry::Extern(_) => {
-                            debug_assert!(false, "extern itable entry on the wasm path");
-                            0
-                        }
-                    };
-                    blob.extend_from_slice(&(func_index + import_count).to_le_bytes());
-                }
             }
             DescShape::Array {
                 rank,
@@ -971,19 +971,20 @@ fn layout_descriptors(
                     .map_or(0, |addr| (addr as u32).wrapping_sub(desc_addr));
                 blob.extend_from_slice(&element_rel.to_le_bytes());
                 blob.extend_from_slice(&element_cast_class.to_le_bytes());
-                blob.extend_from_slice(&(itable.len() as u32).to_le_bytes());
-                for (tag, impl_) in itable {
-                    blob.extend_from_slice(&tag.to_le_bytes());
-                    let func_index = match impl_ {
-                        crate::resolver::VtableEntry::Func(index) => *index,
-                        crate::resolver::VtableEntry::Extern(_) => {
-                            debug_assert!(false, "extern itable entry on the wasm path");
-                            0
-                        }
-                    };
-                    blob.extend_from_slice(&(func_index + import_count).to_le_bytes());
-                }
             }
+        }
+        blob.extend_from_slice(&(itable.len() as u32).to_le_bytes());
+        for (tag, entry) in itable {
+            blob.extend_from_slice(&tag.to_le_bytes());
+            let target = match entry {
+                crate::resolver::VtableEntry::Func(index) => index + import_count,
+                crate::resolver::VtableEntry::Membership => 0,
+                crate::resolver::VtableEntry::Extern(_) => {
+                    debug_assert!(false, "extern itable entry on the wasm path");
+                    import_count
+                }
+            };
+            blob.extend_from_slice(&target.to_le_bytes());
         }
         segments.push((desc_addr - (vtable.len() as u32) * 4, blob));
     }
@@ -1180,6 +1181,9 @@ fn frame_layout(func: &Function) -> Frame {
         for &(result, _) in &block.insts {
             give_slot(result);
         }
+    }
+    if size == 0 && func.uses_local_memory() {
+        size = 8;
     }
     Frame {
         size,
@@ -2206,6 +2210,10 @@ fn lower_inst(
             body.i32_add();
             body.local_set(local(result));
         }
+        Inst::TypeDescLiteral { handle, words, .. } if crate::resolver::array_header(words).is_some() => {
+            body.i32_const(ctx.desc_addr[handle]);
+            body.local_set(local(result));
+        }
         Inst::TypeDescAddr { handle } => {
             let desc = ctx
                 .desc_addr
@@ -2608,6 +2616,34 @@ fn lower_inst(
             body.local_get(local(*src));
             body.local_get(local(*size));
             body.memory_copy();
+        }
+        Inst::LocalAlloc { size } => {
+            body.local_get(local(*size));
+            body.i32_eqz();
+            body.if_(BlockType::Value(ValType::I32));
+            body.i32_const(0);
+            body.else_();
+            body.global_get(STACK_POINTER);
+            body.i32_const(ctx.stack_limit as i32);
+            body.i32_sub();
+            body.local_get(local(*size));
+            body.i32_lt_u();
+            body.if_(BlockType::Empty);
+            body.unreachable();
+            body.end();
+            body.global_get(STACK_POINTER);
+            body.local_get(local(*size));
+            body.i32_sub();
+            body.i32_const(-8);
+            body.i32_and();
+            body.global_set(STACK_POINTER);
+            body.global_get(STACK_POINTER);
+            body.i32_const(0);
+            body.local_get(local(*size));
+            body.memory_fill();
+            body.global_get(STACK_POINTER);
+            body.end();
+            body.local_set(local(result));
         }
         Inst::FillBlock { dst, value, size } => {
             body.local_get(local(*dst));
@@ -4039,6 +4075,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -4109,6 +4147,8 @@ mod tests {
             itable: alloc::vec![(TAG, crate::resolver::VtableEntry::Func(1))],
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];
@@ -4167,6 +4207,8 @@ mod tests {
                 itable: Vec::new(),
                 base: Some(lamella_ir::TypeHandle(1)),
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -4177,6 +4219,8 @@ mod tests {
                 itable: Vec::new(),
                 base: None,
                 words: None,
+                pointee: None,
+                reflection_kind: 0,
                 exported: true,
                 full_name: None,
             },
@@ -4251,6 +4295,8 @@ mod tests {
             itable: Vec::new(),
             base: None,
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: None,
         }];

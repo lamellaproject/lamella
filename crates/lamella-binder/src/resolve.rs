@@ -71,8 +71,8 @@ impl TypeTable {
     ///   silently binds a different type, and every signature built from it is wrong.
     /// - **The displaced entry comes back.** The obvious way to get the first half -- insert
     ///   unconditionally -- makes the exit path delete a real type for the rest of the
-    ///   compilation, which is why the previous shape guarded the insert instead and gave up
-    ///   shadowing to keep the exit safe. Saving the entry gets both.
+    ///   compilation, and guarding the insert instead gives up shadowing to keep the exit safe.
+    ///   Saving the entry gets both.
     ///
     /// Returns `None` when nothing was displaced, which is the ordinary case.
     #[must_use = "the displaced entry must be handed to `unshadow`, or a real type is lost"]
@@ -173,7 +173,7 @@ pub fn resolve_type(
     span: Span,
 ) -> TypeSymbol {
     match ty {
-        TypeSymbol::Special(_) | TypeSymbol::Error => ty.clone(),
+        TypeSymbol::Special(_) | TypeSymbol::Parameter(_) | TypeSymbol::Error => ty.clone(),
         TypeSymbol::Named(parts) => {
             let (namespace, name) = split_name(parts);
             if table.contains(&namespace, name) {
@@ -283,7 +283,7 @@ fn definition_refusal(
 /// whose `GenericParam` rows carry no names leaves them absent, and inventing `T1, T2` there would
 /// put a name in quotes that appears nowhere in any source -- so the arity form `Box<,>` stands in,
 /// which is at least a spelling C# itself uses for an unbound type.
-pub(crate) fn quote_candidate(name: &str, required: usize, parameters: &[Box<str>]) -> Box<str> {
+pub(crate) fn quote_candidate(name: &str, required: usize, parameters: &[impl AsRef<str>]) -> Box<str> {
     let mut text = String::from(name);
     text.push('<');
     if parameters.len() == required {
@@ -291,7 +291,7 @@ pub(crate) fn quote_candidate(name: &str, required: usize, parameters: &[Box<str
             if index > 0 {
                 text.push_str(", ");
             }
-            text.push_str(parameter);
+            text.push_str(parameter.as_ref());
         }
     } else {
         for index in 1..required {

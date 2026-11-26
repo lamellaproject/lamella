@@ -293,8 +293,7 @@ fn info_sections(functions: &[(&str, u32, u32)]) -> (Vec<u8>, Vec<u8>) {
 /// describes some other build, and wrong for the one shape `--gc-sections` produces on every part
 /// that does not boot from zero: a discarded row's address is 0, and an STM32 image is based at
 /// `0x08000000`, so every correctly built STM32 image was refused outright with a message about
-/// the wrong program. `samples/nucleo-l476rg-swift` and `samples/stm32f746-disco-swift` could not
-/// be opened at all.
+/// the wrong program.
 ///
 /// The two are still told apart, and by a WIDER test than the one this replaces: rows outside the
 /// code are dropped first, and the program is refused only if the table had rows and NONE of them
@@ -393,7 +392,7 @@ fn a_row_below_the_base_does_not_panic_when_the_file_names_no_code() {
 ///
 /// They differ whenever the entry point has no subprogram of its own, which is the ordinary case
 /// for a C floor built without `-g`: the nearest-preceding rule then names whatever function
-/// happens to end just before it. On `samples/stm32f746-disco-swift` it named
+/// happens to end just before it. On one STM32F746 image it named
 /// `OUTLINED_FUNCTION_12` -- a function the compiler invented, ending fourteen bytes before the
 /// entry it was credited with -- and a session opens by reporting that name.
 ///

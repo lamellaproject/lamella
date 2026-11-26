@@ -6,9 +6,10 @@ use lamella_syntax::parser::parse_expression;
 
 fn parameter_binder(constraints: TypeParameterConstraints) -> (Binder, TypeSymbol) {
     let mut binder = Binder::new();
-    binder.enter_type_parameter_names_with(&["T".into()], &[constraints]);
+    let parameters = TypeParameterOwner::SourceMethod { unit: 0, start: 0 }.parameters(0, ["T"].into_iter());
+    binder.enter_model_type_parameters(&parameters, &[constraints]);
     binder.enter_scope();
-    let ty = TypeSymbol::Named(vec!["T".into()].into_boxed_slice());
+    let ty = parameters[0].as_type();
     binder.declare_local("box", ty.clone());
     binder.declare_local(
         "boxes",

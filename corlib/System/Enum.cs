@@ -1,8 +1,62 @@
 // Lamella managed corlib (from scratch). -- System.Enum
 namespace System
 {
-    public abstract class Enum : ValueType, IFormattable
+    public abstract class Enum : ValueType, IComparable, IFormattable
     {
+        /// <summary>Compares the underlying values of two members of the same enum type (ECMA-335 6th ed
+        /// IV.5.3).</summary>
+        public int CompareTo(object target)
+        {
+            if (target == null) return 1;
+            Type enumType = GetType();
+            Type targetType = target.GetType();
+            if (enumType != targetType)
+            {
+                string targetName = targetType.ToString();
+                string enumName = enumType.ToString();
+                if (targetName == null || enumName == null) throw new NotSupportedException();
+                throw new ArgumentException("Object must be the same type as the enum. The type passed in was '"
+                    + targetName + "'; the enum type was '" + enumName + "'.");
+            }
+
+            // A boxed enum unboxes to its underlying integer type (ECMA-335 6th ed III.4.33,
+            // I.8.7). A type test on the box sees the enum type itself, even when the
+            // corresponding unbox succeeds (III.4.6).
+            object value = this;
+            try { return ((int)value).CompareTo((int)target); } catch (InvalidCastException) { }
+            try { return (byte)value - (byte)target; } catch (InvalidCastException) { }
+            try { return (sbyte)value - (sbyte)target; } catch (InvalidCastException) { }
+            try { return (short)value - (short)target; } catch (InvalidCastException) { }
+            try { return (ushort)value - (ushort)target; } catch (InvalidCastException) { }
+            try { return ((uint)value).CompareTo((uint)target); } catch (InvalidCastException) { }
+            try { return ((long)value).CompareTo((long)target); } catch (InvalidCastException) { }
+            try { return ((ulong)value).CompareTo((ulong)target); } catch (InvalidCastException) { }
+            throw new NotSupportedException();
+        }
+
+        /// <summary>Tests whether an object has the same enum type and value (ECMA-335 6th ed
+        /// IV.5.3).</summary>
+        public override bool Equals(object obj)
+        {
+            return obj != null && GetType() == obj.GetType() && CompareTo(obj) == 0;
+        }
+
+        /// <summary>Returns the hash code of the underlying integer, as .NET does; the library leaves
+        /// the algorithm to the implementation (ECMA-335 6th ed IV.5.3).</summary>
+        public override int GetHashCode()
+        {
+            object value = this;
+            try { return (int)value; } catch (InvalidCastException) { }
+            try { return (byte)value; } catch (InvalidCastException) { }
+            try { return (sbyte)value; } catch (InvalidCastException) { }
+            try { return (short)value; } catch (InvalidCastException) { }
+            try { return (ushort)value; } catch (InvalidCastException) { }
+            try { return unchecked((int)(uint)value); } catch (InvalidCastException) { }
+            try { return ((long)value).GetHashCode(); } catch (InvalidCastException) { }
+            try { return ((ulong)value).GetHashCode(); } catch (InvalidCastException) { }
+            throw new NotSupportedException();
+        }
+
         /// <summary>Formats this value with <paramref name="format"/>. The provider is not used.</summary>
         /// <param name="format">"G", "D", "X" or "F", or null or empty for "G".</param>
         /// <param name="provider">Not used.</param>

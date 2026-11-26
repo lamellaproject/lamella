@@ -23,7 +23,7 @@ pub mod py;
 pub mod repl;
 
 use lamella_load::{load, load_with_corlib};
-use lamella_cil_runtime::{Value, Vm, run};
+use lamella_cil_runtime::{Vm, run};
 
 /// A diagnostic surfaced to the embedder. For Tier 1 these are runtime issues
 /// (a malformed image, a failed load, or a trap); `line`/`column` are 1-based and
@@ -112,10 +112,7 @@ fn run_static(assembly_bytes: &'static [u8], corlib_bytes: Option<&'static [u8]>
     match run(&program.module, &mut vm, program.entry, args) {
         Ok(result) => RunResult {
             stdout: vm.output_string(),
-            exit_code: match result {
-                Some(Value::Int32(value)) => value,
-                _ => 0,
-            },
+            exit_code: lamella_runner::process_exit_code(&program.module, &vm, result.as_ref()),
             diagnostics: Vec::new(),
         },
         Err(trap) => RunResult {

@@ -313,10 +313,9 @@ impl<'a> Lexer<'a> {
     /// `'\uD834\uDF06'.length` is 2. Decoding each escape to a Rust `char` cannot express either:
     /// the first is rejected outright and the second would collapse to one character.
     ///
-    /// This was measured rather than reasoned about. The identifier reader was used for strings in
-    /// the first version, and pointing the scanner at the pinned corpus that same day failed **36
-    /// positive conformance files** on `String/length.js`, `codePointAt/*` and neighbours -- every
-    /// one a legal program. **Not a missing feature; a different language.**
+    /// Reading strings with the identifier reader fails **36 positive conformance files** of the
+    /// pinned corpus, on `String/length.js`, `codePointAt/*` and neighbours -- every one a legal
+    /// program. **Not a missing feature; a different language.**
     fn scan_unicode_escape_units(
         &mut self,
         start: usize,

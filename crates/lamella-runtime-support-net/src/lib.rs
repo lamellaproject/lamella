@@ -609,8 +609,8 @@ mod tests {
 
     /// THE HEAP IS THE CALLER'S REGION, AND IT TAKES BLOCKS BACK. The state cell and every block
     /// land inside the region, a freed block is the next one handed out, and a thousand
-    /// allocate-and-free rounds of a quarter of the region never run it out -- the heap this
-    /// replaced never reused a block, so it ran out in the fourth round.
+    /// allocate-and-free rounds of a quarter of the region never run it out -- a heap that never
+    /// reused a block would run out in the fourth round.
     #[test]
     fn the_heap_carves_the_caller_region_and_reuses_what_is_freed() {
         let mut region = Region([0u8; 4096]);

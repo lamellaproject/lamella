@@ -1,9 +1,10 @@
-// Lamella.Net.WiFi -- what a stored network does when the board starts.
+// Lamella.Net.WiFi -- what a stored network does when a program starts.
 namespace Lamella.Net.WiFi
 {
     /// <summary>
-    /// What the network stored on the board does when the board starts. Neither value holds the
-    /// program's start for the network: a program that needs it waits with
+    /// What the network stored on the board does when a program starts: the board's first program,
+    /// and each one after it, since the board leaves the network when a program ends. Neither value
+    /// holds the program's start for the network: a program that needs it waits with
     /// <see cref="WiFiAdapter.WaitForAddress(System.TimeSpan)"/>.
     /// </summary>
     public enum WiFiBootConnection

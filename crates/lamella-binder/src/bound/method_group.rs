@@ -1,9 +1,10 @@
 //! Method-group applicability, target selection and delegate signature validation.
 
 use super::{
-    Better, Binder, BoundExpr, BoundExprKind, CandidateSet, Diagnostic, DiagnosticKind, Judged,
-    LanguageVersion, MethodSymbol, Span, TypeKind, TypeSymbol, argument_display, argument_type,
-    best_candidate, better_conversion, map_arguments, qualified_method_with_modes,
+    Better, Binder, BoundExpr, BoundExprKind, Diagnostic, DiagnosticKind, Judged,
+    LanguageVersion, MethodSymbol, Receiver, Span, TypeKind, TypeSymbol, argument_display,
+    argument_type, best_candidate, better_conversion, map_arguments, qualified_method_with_modes,
+    receiver_category,
 };
 use alloc::{format, string::ToString, vec::Vec};
 
@@ -43,7 +44,7 @@ impl Binder {
         let Some(invoke) = self.delegate_invoke_signature(delegate) else {
             return Err(no_match());
         };
-        let BoundExprKind::MethodGroup { receiver, name } = &argument.kind else {
+        let BoundExprKind::MethodGroup { receiver, name, .. } = &argument.kind else {
             return Err(no_match());
         };
         for tier in self.methods_in_chain_tiered(&receiver.ty, name) {
@@ -78,7 +79,7 @@ impl Binder {
                 continue;
             }
             return best_candidate(
-                &self.model,
+                self,
                 &applicable,
                 &invoke.parameters,
                 &[],
@@ -116,7 +117,7 @@ impl Binder {
             .delegate_invoke_signature(delegate)
             .ok_or_else(|| Self::no_delegate_target(argument, delegate))?;
         if !self.delegate_signature_conversion(&target.return_type, &invoke.return_type) {
-            let BoundExprKind::MethodGroup { receiver, name } = &argument.kind else {
+            let BoundExprKind::MethodGroup { receiver, name, .. } = &argument.kind else {
                 return Err(Self::no_delegate_target(argument, delegate));
             };
             return Err(DiagnosticKind::WrongDelegateReturnType {
@@ -139,6 +140,76 @@ impl Binder {
         Ok(target)
     }
 
+    /// Validates the selected method's access and receiver when applying a conversion.
+    /// Applicability queries use signature selection without these context checks.
+    /// ECMA-334 2nd ed 14.5.10.3 and 4th ed 14.5.10.3 require a valid target context;
+    /// 4th ed 13.6 distinguishes conversion existence from its successful application.
+    /// C# 3-6 validate after selection (C# 3.0 spec, 6.6 and 7.5.5.1; C# 4.0 spec,
+    /// 6.6 and 7.6.5.1; ECMA-334 5th ed 11.8 and 12.7.6.2; 6th ed 10.8 and 11.7.8.2).
+    pub(super) fn method_group_conversion_target(
+        &self,
+        argument: &BoundExpr,
+        delegate: &TypeSymbol,
+    ) -> Result<MethodSymbol, DiagnosticKind> {
+        let target = self.method_group_target(argument, delegate)?;
+        let BoundExprKind::MethodGroup {
+            receiver,
+            name,
+            receiver_is_explicit,
+        } = &argument.kind
+        else {
+            return Err(Self::no_delegate_target(argument, delegate));
+        };
+        let declaring = self.declaring_type_in_chain(&receiver.ty, name, &target.parameters);
+        let member = || qualified_method_with_modes(&declaring, name, &target);
+        if !self.is_accessible(&declaring, target.accessibility) {
+            return Err(DiagnosticKind::Inaccessible { member: member() });
+        }
+        let written_receiver = if *receiver_is_explicit
+            || matches!(receiver.kind, BoundExprKind::TypeReference(_))
+        {
+            receiver_category(receiver)
+        } else {
+            Receiver::ImplicitThis
+        };
+        let receiver_kind = match written_receiver {
+            Receiver::ImplicitThis if *receiver_is_explicit => Receiver::Instance,
+            other => other,
+        };
+        let error = match receiver_kind {
+            Receiver::ImplicitThis if !target.is_static && !self.in_nameof => {
+                if self.in_static_method() {
+                    Some(DiagnosticKind::ObjectReferenceRequired { member: member() })
+                } else if self.in_field_initializer {
+                    Some(DiagnosticKind::FieldInitializerReference { member: member() })
+                } else {
+                    None
+                }
+            }
+            Receiver::ViaType if !target.is_static => {
+                Some(DiagnosticKind::ObjectReferenceRequired { member: member() })
+            }
+            Receiver::Instance if target.is_static => {
+                Some(DiagnosticKind::StaticMemberViaInstance { member: member() })
+            }
+            _ => None,
+        };
+        if let Some(error) = error.or_else(|| {
+            self.protected_qualifier_error(
+                &declaring,
+                target.accessibility,
+                target.is_static,
+                written_receiver,
+                &receiver.ty,
+                name,
+                Some(&target.parameters),
+            )
+        }) {
+            return Err(error);
+        }
+        Ok(target)
+    }
+
     /// Before the seventh edition, an applicable target can still fail compatibility
     /// when the conversion is applied. Its existence is what call applicability asks.
     pub(super) fn method_group_matches_delegate(
@@ -157,49 +228,6 @@ impl Binder {
                 Err(_) => false,
             }
         }
-    }
-
-    /// Selects the first declaring tier with an applicable closed candidate. A method group's
-    /// error-type placeholder cannot make an incompatible derived parameter hide a base member.
-    pub(super) fn candidates_for_method_group_call(
-        &mut self,
-        receiver: &TypeSymbol,
-        name: &str,
-        type_arguments: &[TypeSymbol],
-        argument_types: &[TypeSymbol],
-        arguments: &[BoundExpr],
-        names: &[Option<(&str, Span)>],
-        inferred: &[usize],
-        span: Span,
-    ) -> CandidateSet {
-        let tiers = self.methods_in_chain_tiered(receiver, name);
-        for tier in &tiers {
-            let before = self.diagnostics.len();
-            let set = self.candidates_for_type_arguments(
-                tier,
-                type_arguments,
-                argument_types,
-                names,
-                receiver,
-                span,
-            );
-            if set.candidates.iter().any(|method| {
-                self.judge_method_group_call(method, arguments, names, inferred)
-                    .is_some()
-            }) {
-                return set;
-            }
-            // A discarded tier contributes neither a candidate nor its type-argument diagnostics.
-            self.diagnostics.truncate(before);
-        }
-        self.candidates_for_type_arguments(
-            &tiers.concat(),
-            type_arguments,
-            argument_types,
-            names,
-            receiver,
-            span,
-        )
     }
 
     /// Tries the normal form first, then the expanded form, using delegate applicability for

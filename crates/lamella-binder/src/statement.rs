@@ -452,6 +452,7 @@ pub fn lower_monitor(held: BoundExpr, bound_body: BoundStmt, span: Span) -> Boun
             kind: BoundExprKind::Call {
                 callee: Box::new(BoundExpr {
                     kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
                         receiver: Box::new(BoundExpr {
                             kind: BoundExprKind::TypeReference(monitor.clone()),
                             ty: monitor.clone(),
@@ -1028,30 +1029,16 @@ impl Binder {
         false
     }
 
-    /// Checks the operand of a `throw` -- the STATEMENT's and the EXPRESSION's alike -- against
-    /// `System.Exception` (15.9.5). One function, because the two spellings throw the same value
-    /// by the same rule and csc gives them the same diagnostic, measured on `new object()`, an
-    /// `int` and a `string`.
+    /// Checks the type of the thrown value. ECMA-334 2nd ed 15.9.5 and ECMA-334 4th ed
+    /// 15.9.5 require an exception type. The fourth edition also permits a type
+    /// parameter whose effective base class is an exception type. C# 3.0 spec, 8.9.5
+    /// and C# 4.0 spec, 8.9.5 retain that rule.
     ///
-    ///
-    /// ```text
-    ///   operand                      ISO-1 .. 7.3       8.0 and later
-    ///   int, string, class, struct   CS0155             CS0029
-    ///   object, an interface         CS0155             CS0266 (an explicit conversion exists)
-    ///   a type name                  CS0119 + CS0155    CS0119
-    ///   a method group               CS0155             CS0428
-    ///   null                         none               none
-    /// ```
-    ///
-    /// Neither answer is a more precise version of the other; each is its own language version's.
-    ///
-    /// **THE CONSERVATIVE FALLBACK IS KEPT AND IT IS LOAD-BEARING.** A compilation whose corlib
-    /// declares no `System.Exception` cannot be asked a conversion question about it, and
-    /// [`Binder::assignable`] would answer one anyway -- against a target that does not exist. So
-    /// the assignability test runs only when the model HAS the type, and the provable-negative
-    /// walk answers otherwise.
+    /// ECMA-334 5th ed 13.10.6, ECMA-334 6th ed 12.10.6 and ECMA-334 7th ed 13.10.6
+    /// permit an implicit conversion to `System.Exception`. For an invalid operand,
+    /// C# 8 and later use the diagnostic for assignment to that type.
     pub(crate) fn check_thrown_operand(&mut self, operand: &BoundExpr, span: Span) {
-        let converts_to_exception = self.language_version() >= LanguageVersion::CSharp8;
+        let assignment_diagnostic = self.language_version() >= LanguageVersion::CSharp8;
         if let BoundExprKind::TypeReference(ty) = &operand.kind {
             self.report(Diagnostic::new(
                 DiagnosticKind::TypeUsedAsValue {
@@ -1059,7 +1046,7 @@ impl Binder {
                 },
                 span,
             ));
-            if !converts_to_exception {
+            if !assignment_diagnostic {
                 self.report(Diagnostic::new(
                     DiagnosticKind::CaughtTypeMustBeException,
                     span,
@@ -1069,7 +1056,7 @@ impl Binder {
         }
         let exception = TypeSymbol::Named([Box::from("System"), Box::from("Exception")].into());
         let model_has_exception = self.model().get_by_symbol(&exception).is_some();
-        if converts_to_exception && model_has_exception {
+        if assignment_diagnostic && model_has_exception {
             if matches!(operand.kind, BoundExprKind::MethodGroup { .. }) || !operand.ty.is_error() {
                 self.check_assignable(operand, &exception, span);
             }
@@ -1085,10 +1072,12 @@ impl Binder {
         if operand.ty.is_error() {
             return;
         }
-        let not_an_exception = if model_has_exception {
-            !self.assignable(operand, &exception)
-        } else {
+        let not_an_exception = if !model_has_exception {
             self.is_provably_not_exception(&operand.ty)
+        } else if self.language_version() < LanguageVersion::CSharp5 {
+            !self.builtin_implicit_conversion(&operand.ty, &exception)
+        } else {
+            !self.assignable(operand, &exception)
         };
         if not_an_exception {
             self.report(Diagnostic::new(
@@ -1153,6 +1142,12 @@ impl Binder {
         }
         self.enter_scope_at(scope_span);
         if let Some(name) = &catch.name {
+            if self.local_in_enclosing_scope(name) {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::LocalShadowsEnclosing { name: name.clone() },
+                    catch.name_span,
+                ));
+            }
             let ty = exception_type.clone().unwrap_or(TypeSymbol::Error);
             self.declare_local(name, ty);
         }
@@ -1583,6 +1578,7 @@ impl Binder {
                     kind: BoundExprKind::Call {
                         callee: Box::new(BoundExpr {
                             kind: BoundExprKind::MethodGroup {
+                                receiver_is_explicit: false,
                                 receiver: Box::new(receiver),
                                 name: method.name.clone(),
                             },
@@ -1621,6 +1617,7 @@ impl Binder {
                         kind: BoundExprKind::Call {
                             callee: Box::new(BoundExpr {
                                 kind: BoundExprKind::MethodGroup {
+                                    receiver_is_explicit: false,
                                     receiver: Box::new(resource),
                                     name: dispose.name.clone(),
                                 },
@@ -1685,6 +1682,7 @@ impl Binder {
                             kind: BoundExprKind::Call {
                                 callee: Box::new(BoundExpr {
                                     kind: BoundExprKind::MethodGroup {
+                                        receiver_is_explicit: false,
                                         receiver: Box::new(disposable_ref()),
                                         name: dispose.name.clone(),
                                     },
@@ -1702,12 +1700,12 @@ impl Binder {
                 span,
             });
         }
-        // NESTED, ONE `using` PER RESOURCE, WHICH IS WHAT THE SPEC SAYS AND WHAT THE OLD SHAPE DID
-        // NOT DO. `using (A a = x, B b = y) S` means `using (A a = x) { using (B b = y) S }`
-        // (15.13), and the difference only shows when an acquisition THROWS: the flat lowering
-        // acquired every resource BEFORE the try, so a second acquisition that threw escaped with
-        // the first resource never disposed -- a leak in the one construct people write in order
-        // not to leak, and silent, because the exception it throws is the one they expected.
+        // NESTED, ONE `using` PER RESOURCE, WHICH IS WHAT THE SPEC SAYS.
+        // `using (A a = x, B b = y) S` means `using (A a = x) { using (B b = y) S }` (15.13),
+        // and the difference only shows when an acquisition THROWS: a flat lowering acquires every
+        // resource BEFORE the try, so a second acquisition that throws escapes with the first
+        // resource never disposed -- a leak in the one construct people write in order not to
+        // leak, and silent, because the exception it throws is the one they expected.
         //
         // Built inside out: the body is wrapped by the last resource's try/finally, that by the
         // one before it, and each declaration sits immediately outside its own guard. Disposal
@@ -1752,15 +1750,18 @@ impl Binder {
             TypeSymbol::Pointer(inner) => (**inner).clone(),
             _ => TypeSymbol::Error,
         };
-        let init = self.bind_expression(init);
+        let bound_init = self.bind_expression(init);
+        self.check_fixed_address(init, &bound_init);
         self.enter_scope_at(span);
         self.declare_local(name, pointer_ty);
+        self.enter_fixed_variable(name);
         let body = Box::new(self.bind_statement(body));
+        self.exit_readonly_local();
         self.exit_scope();
         BoundStmtKind::Fixed {
             name: name.into(),
             element,
-            init,
+            init: bound_init,
             body,
         }
     }
@@ -2197,10 +2198,12 @@ impl Binder {
         Some(value)
     }
 
-    /// Binds a local constant declaration `const T x = value;` (15.5.1): each initializer is a
-    /// constant expression (14.15) folded at compile time and bound to the name, which then reads
-    /// as that constant. A local constant has no storage, so the declaration emits nothing (an
-    /// empty statement). A non-constant initializer is `CS0150`.
+    /// Binds a local constant declaration `const T x = value;`: each initializer is a constant
+    /// expression (ECMA-334 2nd ed 15.5.2, 14.15; 4th ed 15.5.2, 14.16;
+    /// C# 3.0 spec, 8.5.2, 7.18; C# 4.0 spec, 8.5.2, 7.19; ECMA-334 5th ed 13.6.3, 12.20;
+    /// 6th ed 12.6.3, 11.20; 7th ed 13.6.3, 12.23). Its value is folded at compile time
+    /// and bound to the name, which then reads as that constant. A local constant has no storage,
+    /// so the declaration emits an empty statement. A non-constant initializer is `CS0133`.
     fn bind_const_local(
         &mut self,
         ty: &TypeRef,
@@ -2227,6 +2230,10 @@ impl Binder {
                 (Some(syntax), Some(bound)) => self.required_constant(syntax, bound),
                 _ => None,
             };
+            let non_null_reference = value
+                .as_ref()
+                .is_some_and(|value| self.non_null_reference_constant(value, &declared));
+            let folded = folded.filter(|_| !non_null_reference);
             let recovered = folded.is_none() && declarator.initializer.is_some();
             match folded {
                 Some(folded) => self.declare_const_local(&declarator.name, folded, declared.clone()),
@@ -2249,12 +2256,17 @@ impl Binder {
                     .initializer
                     .as_ref()
                     .map_or(declarator.span, |expr| expr.span);
-                self.report(Diagnostic::new(
+                let kind = if non_null_reference {
+                    DiagnosticKind::NonNullReferenceConstant {
+                        name: declarator.name.clone(),
+                        ty: alloc::format!("{declared}").into(),
+                    }
+                } else {
                     DiagnosticKind::NonConstantFieldInitializer {
                         field: declarator.name.clone(),
-                    },
-                    span,
-                ));
+                    }
+                };
+                self.report(Diagnostic::new(kind, span));
             }
         }
         BoundStmtKind::Empty

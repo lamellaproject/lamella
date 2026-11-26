@@ -226,7 +226,10 @@ impl World {
             if let Some(name) = lamella_generics::type_def_full_name(assembly, token) {
                 tokens.insert(name, token);
             }
-            if type_def.is_value_type() {
+            // The core `System.Enum` extends `System.ValueType` but is an abstract class (ECMA-335 6th ed
+            // II.10.1.3); a value type is sealed (I.8.9.10), so a type of that name that is sealed, such as
+            // a program's own enum or struct named `System.Enum`, is a value type in this walk like any other.
+            if type_def.is_value_type() && !(is_special_reference_base(type_def.name()) && !type_def.is_sealed()) {
                 value_types.insert(token);
             }
         }

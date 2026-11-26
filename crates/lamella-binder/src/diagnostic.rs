@@ -325,6 +325,77 @@ pub enum WriteUse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
+    /// CS1605 identifies a writable reference to a read-only current instance.
+    ReadOnlyThisByReference,
+    /// CS8354 identifies a reference to the current instance in a ref return or read-only initializer.
+    CannotReturnThisByReference,
+    /// CS0213 identifies an address initializer whose variable is already fixed.
+    AlreadyFixedAddress,
+    /// CS1686 identifies a captured variable whose address is taken.
+    AddressOfCapturedLocal(Box<str>),
+    /// CS1016 identifies a positional attribute argument after a named member assignment.
+    NamedAttributeArgumentExpected,
+    /// CS0526 identifies an instance constructor declared in an interface.
+    InterfaceInstanceConstructor,
+    /// CS0243 identifies a Conditional attribute on an override.
+    ConditionalOverride(Box<str>),
+    /// CS0577 identifies a Conditional attribute on an explicit implementation.
+    ConditionalOnExplicitImplementation(Box<str>),
+    /// CS0582 identifies a Conditional attribute on an interface method.
+    ConditionalInterfaceMember,
+    /// CS0629 identifies a conditional method selected by interface mapping.
+    ConditionalInterfaceImplementation {
+        /// The implementing method.
+        method: Box<str>,
+        /// The interface method it implements.
+        contract: Box<str>,
+        /// The type that declares the interface in its base list.
+        owner: Box<str>,
+    },
+    /// CS0685 identifies a conditional method with an output parameter.
+    ConditionalOutParameter(Box<str>),
+    /// CS0514 identifies an explicit initializer on a static constructor.
+    StaticConstructorInitializer(Box<str>),
+    /// CS0522 identifies a base constructor call in a struct.
+    StructBaseConstructorCall(Box<str>),
+    /// CS0113 identifies an override also marked new or virtual.
+    OverrideIsNewOrVirtual(Box<str>),
+    /// CS0180 identifies a member marked both extern and abstract.
+    AbstractExternMember(Box<str>),
+    /// CS0502 identifies a member marked both abstract and sealed.
+    AbstractSealedMember(Box<str>),
+    /// CS0503 identifies an abstract member also marked virtual.
+    AbstractVirtualMember {
+        /// The kind of member named in the diagnostic.
+        kind: &'static str,
+        /// The member's signature.
+        member: Box<str>,
+    },
+    /// CS0552 identifies a conversion involving an interface.
+    ConversionWithInterface(Box<str>),
+    /// CS0553 identifies a conversion involving a base of the declaring type.
+    ConversionWithBaseType(Box<str>),
+    /// CS0554 identifies a conversion involving a type derived from the declaring type.
+    ConversionWithDerivedType(Box<str>),
+    /// CS0555 identifies a conversion whose underlying source and target types coincide.
+    ConversionToSameType,
+    /// CS1534 identifies a binary operator with the wrong parameter count.
+    BinaryOperatorArity(&'static str),
+    /// CS1535 identifies a unary operator with the wrong parameter count.
+    UnaryOperatorArity(&'static str),
+    /// CS0563 identifies a binary operator whose operands are both foreign to its declaring type.
+    BinaryOperatorParameterType,
+    /// CS0562 identifies a unary operator with a foreign operand type.
+    UnaryOperatorParameterType,
+    /// CS0559 identifies an increment or decrement operator with a foreign operand type.
+    StepOperatorParameterType,
+    /// CS0448 identifies an incompatible increment or decrement result.
+    StepOperatorReturnType {
+        /// Whether the declaration permits a result derived from the parameter type.
+        derived_allowed: bool,
+    },
+    /// CS0215 identifies a true or false operator with a non-Boolean result.
+    TruthOperatorReturnType,
     /// `CS0246`: a type or namespace name could not be found.
     TypeNotFound {
         /// The unresolved name as written.
@@ -1151,6 +1222,29 @@ pub enum DiagnosticKind {
         /// The return type the interface requires.
         return_type: Box<str>,
     },
+    /// `CS0425` reports unequal constraints on corresponding method type parameters.
+    InterfaceImplementationConstraints {
+        /// The type declaring the implementation.
+        type_name: Box<str>,
+        /// The interface method it implements.
+        interface_member: Box<str>,
+        /// The interface method's parameter with a different constraint set.
+        parameter: Box<str>,
+    },
+    /// `CS0539` reports an explicit implementation with no matching interface declaration.
+    ExplicitMethodNotInInterface {
+        /// The qualified member written in the implementation.
+        member: Box<str>,
+    },
+    /// `CS0460` reports a constraint clause where the method inherits its constraints.
+    InheritedMethodConstraints,
+    /// `CS8665` and `CS8666` report a class or struct constraint inconsistent with the inherited parameter.
+    InheritedConstraintMismatch {
+        /// The method parameter whose inherited constraint is being checked.
+        parameter: Box<str>,
+        /// True when the declaration requires a non-nullable value type.
+        value_type: bool,
+    },
     /// `CS0768`: a constructor reaches itself through a chain of `: this(...)` initializers
     /// (17.10.1), so no constructor in the chain could ever finish.
     ConstructorInitializerCycle {
@@ -1263,6 +1357,15 @@ pub enum DiagnosticKind {
     NonConstantFieldInitializer {
         /// The field, qualified as the message names it (`C.Value`).
         field: Box<str>,
+    },
+    /// `CS0134`: a constant of a reference type other than string has a non-null initializer.
+    /// Only null is permitted (ECMA-334 2nd ed 17.3; 4th ed 17.3; C# 3.0 spec, 10.4;
+    /// C# 4.0 spec, 10.4; ECMA-334 5th ed 15.4; 6th ed 14.4; 7th ed 15.4).
+    NonNullReferenceConstant {
+        /// The constant's name.
+        name: Box<str>,
+        /// The declared reference type.
+        ty: Box<str>,
     },
     /// `CS1019`: an operator declared in a unary form takes other than one parameter -- here, a
     /// conversion operator, which is always unary (17.9.4).
@@ -2059,6 +2162,8 @@ pub enum DiagnosticKind {
     },
     /// `CS0162` (warning): a statement can never be reached.
     UnreachableCode,
+    /// CS0252 warns when equality compares delegate references through explicit variance.
+    DelegateReferenceComparison,
     /// `CS0120`: an instance member was named with no object -- through a type, or through
     /// an implicit `this` in a static method (where there is none).
     ObjectReferenceRequired {
@@ -2465,6 +2570,34 @@ impl DiagnosticKind {
     #[must_use]
     pub fn code(&self) -> u16 {
         match self {
+            DiagnosticKind::ReadOnlyThisByReference => 1605,
+            DiagnosticKind::CannotReturnThisByReference => 8354,
+            DiagnosticKind::AlreadyFixedAddress => 213,
+            DiagnosticKind::AddressOfCapturedLocal(_) => 1686,
+            DiagnosticKind::NamedAttributeArgumentExpected => 1016,
+            DiagnosticKind::InterfaceInstanceConstructor => 526,
+            DiagnosticKind::ConditionalOverride(_) => 243,
+            DiagnosticKind::ConditionalOnExplicitImplementation(_) => 577,
+            DiagnosticKind::ConditionalInterfaceMember => 582,
+            DiagnosticKind::ConditionalInterfaceImplementation { .. } => 629,
+            DiagnosticKind::ConditionalOutParameter(_) => 685,
+            DiagnosticKind::StaticConstructorInitializer(_) => 514,
+            DiagnosticKind::StructBaseConstructorCall(_) => 522,
+            DiagnosticKind::OverrideIsNewOrVirtual(_) => 113,
+            DiagnosticKind::AbstractExternMember(_) => 180,
+            DiagnosticKind::AbstractSealedMember(_) => 502,
+            DiagnosticKind::AbstractVirtualMember { .. } => 503,
+            DiagnosticKind::ConversionWithInterface(_) => 552,
+            DiagnosticKind::ConversionWithBaseType(_) => 553,
+            DiagnosticKind::ConversionWithDerivedType(_) => 554,
+            DiagnosticKind::ConversionToSameType => 555,
+            DiagnosticKind::BinaryOperatorArity(_) => 1534,
+            DiagnosticKind::UnaryOperatorArity(_) => 1535,
+            DiagnosticKind::BinaryOperatorParameterType => 563,
+            DiagnosticKind::UnaryOperatorParameterType => 562,
+            DiagnosticKind::StepOperatorParameterType => 559,
+            DiagnosticKind::StepOperatorReturnType { .. } => 448,
+            DiagnosticKind::TruthOperatorReturnType => 215,
             DiagnosticKind::FeatureNotInThisBuild { .. } => 1,
             DiagnosticKind::TypeNotFound { .. } => 246,
             DiagnosticKind::NameNotFound { .. } => 103,
@@ -2608,6 +2741,11 @@ impl DiagnosticKind {
             DiagnosticKind::DuplicateParameterName { .. } => 100,
             DiagnosticKind::InterfaceImplementationNotPublic { .. } => 737,
             DiagnosticKind::InterfaceImplementationReturnType { .. } => 738,
+            DiagnosticKind::InterfaceImplementationConstraints { .. } => 425,
+            DiagnosticKind::ExplicitMethodNotInInterface { .. } => 539,
+            DiagnosticKind::InheritedMethodConstraints => 460,
+            DiagnosticKind::InheritedConstraintMismatch { value_type: true, .. } => 8666,
+            DiagnosticKind::InheritedConstraintMismatch { value_type: false, .. } => 8665,
             DiagnosticKind::ConstructorInitializerCycle { .. } => 768,
             DiagnosticKind::UsingRequiresDisposable { .. } => 1674,
             DiagnosticKind::NotAnAttributeClass { .. } => 616,
@@ -2628,6 +2766,7 @@ impl DiagnosticKind {
             DiagnosticKind::StackAllocEscapes { .. } => 8353,
             DiagnosticKind::StackBoundLocalEscapes { .. } => 8352,
             DiagnosticKind::NonConstantFieldInitializer { .. } => 133,
+            DiagnosticKind::NonNullReferenceConstant { .. } => 134,
             DiagnosticKind::OverloadableUnaryOperatorExpected => 1019,
             DiagnosticKind::CatchAfterGeneralCatch => 1017,
             DiagnosticKind::ConversionMustInvolveEnclosingType => 556,
@@ -2770,6 +2909,7 @@ impl DiagnosticKind {
             DiagnosticKind::FieldNeverUsed { .. } => 169,
             DiagnosticKind::FieldNeverAssigned { .. } => 649,
             DiagnosticKind::UnreachableCode => 162,
+            DiagnosticKind::DelegateReferenceComparison => 252,
             DiagnosticKind::ObjectReferenceRequired { .. } => 120,
             DiagnosticKind::ThisInStaticContext => 26,
             DiagnosticKind::ThisNotAvailableInContext => 27,
@@ -2860,6 +3000,7 @@ impl DiagnosticKind {
             | DiagnosticKind::FieldNeverUsed { .. }
             | DiagnosticKind::FieldNeverAssigned { .. }
             | DiagnosticKind::UnreachableCode
+            | DiagnosticKind::DelegateReferenceComparison
             | DiagnosticKind::ConstantTrueFilter
             | DiagnosticKind::ConstantFalseFilter
             | DiagnosticKind::UnreferencedLabel
@@ -2877,6 +3018,93 @@ impl DiagnosticKind {
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DiagnosticKind::ReadOnlyThisByReference => {
+                f.write_str("Cannot use 'this' as a ref or out value because it is read-only")
+            }
+            DiagnosticKind::CannotReturnThisByReference => {
+                f.write_str("Cannot return 'this' by reference.")
+            }
+            DiagnosticKind::AlreadyFixedAddress => f.write_str(
+                "You cannot use the fixed statement to take the address of an already fixed expression",
+            ),
+            DiagnosticKind::AddressOfCapturedLocal(name) => write!(
+                f,
+                "Local '{name}' or its members cannot have their address taken and be used inside an anonymous method or lambda expression"
+            ),
+            DiagnosticKind::NamedAttributeArgumentExpected => f.write_str("Named attribute argument expected"),
+            DiagnosticKind::InterfaceInstanceConstructor => {
+                f.write_str("Interfaces cannot contain instance constructors")
+            }
+            DiagnosticKind::ConditionalOverride(method) => write!(
+                f, "The Conditional attribute is not valid on '{method}' because it is an override method"
+            ),
+            DiagnosticKind::ConditionalOnExplicitImplementation(method) => write!(
+                f, "The Conditional attribute is not valid on '{method}' because it is a constructor, destructor, operator, lambda expression, or explicit interface implementation"
+            ),
+            DiagnosticKind::ConditionalInterfaceMember => {
+                f.write_str("The Conditional attribute is not valid on interface members")
+            }
+            DiagnosticKind::ConditionalInterfaceImplementation { method, contract, owner } => write!(
+                f, "Conditional member '{method}' cannot implement interface member '{contract}' in type '{owner}'"
+            ),
+            DiagnosticKind::ConditionalOutParameter(method) => write!(
+                f, "Conditional member '{method}' cannot have an out parameter"
+            ),
+            DiagnosticKind::StaticConstructorInitializer(name) => write!(
+                f, "'{name}': static constructor cannot have an explicit 'this' or 'base' constructor call"
+            ),
+            DiagnosticKind::StructBaseConstructorCall(name) => write!(
+                f, "'{name}': structs cannot call base class constructors"
+            ),
+            DiagnosticKind::OverrideIsNewOrVirtual(member) => write!(
+                f, "A member '{member}' marked as override cannot be marked as new or virtual"
+            ),
+            DiagnosticKind::AbstractExternMember(member) => write!(
+                f, "'{member}' cannot be both extern and abstract"
+            ),
+            DiagnosticKind::AbstractSealedMember(member) => write!(
+                f, "'{member}' cannot be both abstract and sealed"
+            ),
+            DiagnosticKind::AbstractVirtualMember { kind, member } => write!(
+                f, "The abstract {kind} '{member}' cannot be marked virtual"
+            ),
+            DiagnosticKind::ConversionWithInterface(signature) => write!(
+                f, "'{signature}': user-defined conversions to or from an interface are not allowed"
+            ),
+            DiagnosticKind::ConversionWithBaseType(signature) => write!(
+                f, "'{signature}': user-defined conversions to or from a base type are not allowed"
+            ),
+            DiagnosticKind::ConversionWithDerivedType(signature) => write!(
+                f, "'{signature}': user-defined conversions to or from a derived type are not allowed"
+            ),
+            DiagnosticKind::ConversionToSameType => {
+                f.write_str("User-defined operator cannot convert a type to itself")
+            }
+            DiagnosticKind::BinaryOperatorArity(op) => {
+                write!(f, "Overloaded binary operator '{op}' takes two parameters")
+            }
+            DiagnosticKind::UnaryOperatorArity(op) => {
+                write!(f, "Overloaded unary operator '{op}' takes one parameter")
+            }
+            DiagnosticKind::BinaryOperatorParameterType => {
+                f.write_str("One of the parameters of a binary operator must be the containing type")
+            }
+            DiagnosticKind::UnaryOperatorParameterType => {
+                f.write_str("The parameter of a unary operator must be the containing type")
+            }
+            DiagnosticKind::StepOperatorParameterType => {
+                f.write_str("The parameter type for ++ or -- operator must be the containing type")
+            }
+            DiagnosticKind::StepOperatorReturnType { derived_allowed } => {
+                f.write_str("The return type for ++ or -- operator must match the parameter type")?;
+                if *derived_allowed {
+                    f.write_str(" or be derived from the parameter type")?;
+                }
+                Ok(())
+            }
+            DiagnosticKind::TruthOperatorReturnType => {
+                f.write_str("The return type of operator True or False must be bool")
+            }
             DiagnosticKind::TypeNotFound { name } => write!(
                 f,
                 "The type or namespace name '{name}' could not be found \
@@ -3499,6 +3727,24 @@ impl fmt::Display for DiagnosticKind {
                  '{member}' cannot implement '{interface_member}' because it does not have the \
                  matching return type of '{return_type}'."
             ),
+            DiagnosticKind::InterfaceImplementationConstraints { type_name, interface_member, parameter } => write!(
+                f,
+                "The constraints for type parameter '{parameter}' of '{interface_member}' must match those on its implementation in '{type_name}'"
+            ),
+            DiagnosticKind::ExplicitMethodNotInInterface { member } => write!(
+                f, "'{member}' in explicit interface declaration is not found among members of the interface that can be implemented"
+            ),
+            DiagnosticKind::InheritedMethodConstraints => f.write_str(
+                "Constraints for override and explicit interface implementation methods are inherited from the base method and cannot be specified directly here"
+            ),
+            DiagnosticKind::InheritedConstraintMismatch { parameter, value_type } => {
+                let (constraint, required) = if *value_type {
+                    ("struct", "a non-nullable value type")
+                } else {
+                    ("class", "a reference type")
+                };
+                write!(f, "The '{constraint}' constraint on '{parameter}' requires the corresponding type parameter of the overridden or explicitly implemented method to be {required}")
+            }
             DiagnosticKind::ConstructorInitializerCycle { constructor } => write!(
                 f,
                 "Constructor '{constructor}' cannot call itself through another constructor"
@@ -3586,6 +3832,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::NonConstantFieldInitializer { field } => {
                 write!(f, "The expression being assigned to '{field}' must be constant")
             }
+            DiagnosticKind::NonNullReferenceConstant { name, ty } => write!(
+                f,
+                "'{name}' is of type '{ty}'. A constant of a reference type other than string can only be initialized with null."
+            ),
             DiagnosticKind::OverloadableUnaryOperatorExpected => {
                 write!(f, "Overloadable unary operator expected")
             }
@@ -4150,6 +4400,9 @@ impl fmt::Display for DiagnosticKind {
                 "Field '{field}' is never assigned to, and will always have its default value {default}"
             ),
             DiagnosticKind::UnreachableCode => write!(f, "Unreachable code detected"),
+            DiagnosticKind::DelegateReferenceComparison => f.write_str(
+                "Possible unintended reference comparison; to get a value comparison, cast the left hand side to type 'MulticastDelegate'",
+            ),
             DiagnosticKind::ObjectReferenceRequired { member } => write!(
                 f,
                 "An object reference is required for the non-static field, method, or property '{member}'"

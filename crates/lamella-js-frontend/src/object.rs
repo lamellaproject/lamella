@@ -1,7 +1,7 @@
 //! Objects: property attributes and prototype chains.
 
 use crate::{format, String, Vec};
-use crate::string_value::JsString;
+use crate::string_value::KeyText;
 use crate::value::{JsValue, ObjectId, SymbolId};
 
 /// A property key: a String, or a Symbol.
@@ -12,7 +12,7 @@ use crate::value::{JsValue, ObjectId, SymbolId};
 /// itself about whether the property exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropertyKey {
-    String(JsString),
+    String(KeyText),
     /// A symbol key is **invisible to every string-based enumeration**: `Object.keys`, `for-in`,
     /// `getOwnPropertyNames` and `JSON.stringify` all skip it, and only `getOwnPropertySymbols`
     /// reports it. That invisibility is the feature -- it is what lets a protocol hook live on an
@@ -21,9 +21,11 @@ pub enum PropertyKey {
 }
 
 impl PropertyKey {
+    /// A key built from text, as the engine builds one to look a name or an index up. The key holds
+    /// its units alone, and a copy of it copies them: most such keys are dropped once read.
     #[must_use]
     pub fn from_str(text: &str) -> Self {
-        PropertyKey::String(JsString::from(text))
+        PropertyKey::String(KeyText::alone(text))
     }
 
     /// A key whose text was emitted as constant data.
@@ -33,7 +35,7 @@ impl PropertyKey {
     /// compares equal to nothing. `pub(crate)` because the realm tables are the only caller.
     #[must_use]
     pub(crate) const fn from_static_units(units: &'static [u16]) -> Self {
-        PropertyKey::String(JsString::from_static_units(units))
+        PropertyKey::String(KeyText::from_static_units(units))
     }
 
     /// The array-index interpretation of this key, if it has one.
@@ -199,7 +201,12 @@ pub enum Callable {
     /// promise from the receiver works when the function is called as a method and fails on the
     /// only call shape that actually occurs. The promise is in the callable itself, where the call
     /// path can always reach it.
-    Resolver { promise: ObjectId, rejects: bool },
+    ///
+    /// `pair` names the pair the function belongs to, by its `resolve` function: the key the
+    /// promise's [`PromiseState::live_pair`] is compared with, so a pair once used stays used
+    /// when a thenable's job gives the promise a new one (ECMA-262 17th ed, 27.2.2.2 step 1.a;
+    /// 27.2.1.3: each pair has its own record, emptied at steps 2.c and 4.c).
+    Resolver { promise: ObjectId, rejects: bool, pair: ObjectId },
     /// One element's resolve/reject function inside `Promise.all` and its siblings.
     ///
     /// THE SHARED STATE IS A HEAP OBJECT, NOT A TABLE INDEX. A combinator's element functions
@@ -355,7 +362,9 @@ impl<T: Clone + 'static> Default for Store<T> {
 ///
 /// `#[derive(PartialEq)]` on an enum compares discriminants first, so `Static(&[104, 105])` and
 /// `Owned(vec![104, 105])` would be UNEQUAL -- two spellings of one value disagreeing about being
-/// one value. A [`crate::string_value::JsString`] is exactly this type, so the derived form makes
+/// one value. A [`crate::string_value::JsString`] and a key's text have arms of the same kind, and
+/// compare their units for the same reason: `===` compares two Strings by their code units
+/// (ECMA-262 17th ed, 7.2.14 step 3, through 7.2.11 step 4), and the derived form makes
 /// `"hi" === "hi"` answer FALSE the moment one side came from flash and the other was built at run
 /// time, which is every comparison of a literal against a built-in's name.
 ///
@@ -737,11 +746,17 @@ pub struct PromiseState {
     /// fulfilled promise from retaining every `catch` handler ever attached to it.
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
-    /// SET WHEN `resolve` IS **CALLED**, WHICH IS NOT THE SAME AS BEING SETTLED. Resolving with
-    /// a thenable leaves the promise PENDING while the thenable is adopted, and a second call to
-    /// either resolving function in that window must still do nothing. A check on `status` alone
-    /// would let the second call through and settle the promise twice.
-    pub already_resolved: bool,
+    /// THE PAIR OF RESOLVING FUNCTIONS THAT MAY STILL RESOLVE THIS PROMISE, named by its `resolve`
+    /// function, and `None` once that pair has been called -- which is not the same as the promise
+    /// being settled: resolving with a thenable leaves it PENDING while the thenable is adopted,
+    /// so a check on `status` alone would let a used pair settle it.
+    ///
+    /// Each pair has its own once-only record (ECMA-262 17th ed, 27.2.1.3 step 1, `promiseOrEmpty`,
+    /// emptied at steps 2.c and 4.c), and only the newest pair can still be unused: the job that
+    /// adopts a thenable makes a new pair (27.2.2.2 step 1.a), and that job exists only because the
+    /// pair before it was called to resolve the promise with the thenable. So this one slot holds
+    /// every pair's record, and a pair once called stays called.
+    pub live_pair: Option<ObjectId>,
 }
 
 impl Default for PromiseState {
@@ -751,7 +766,7 @@ impl Default for PromiseState {
             value: JsValue::Undefined,
             fulfill_reactions: Vec::new(),
             reject_reactions: Vec::new(),
-            already_resolved: false,
+            live_pair: None,
         }
     }
 }
@@ -790,6 +805,8 @@ pub struct PromiseCapability {
 pub struct Resolver {
     pub promise: ObjectId,
     pub rejects: bool,
+    /// The pair's `resolve` function: see [`Callable::Resolver`].
+    pub pair: ObjectId,
 }
 
 /// The state `Promise.all` and its siblings share across their element functions.
@@ -858,6 +875,16 @@ pub(crate) struct ResidentObject {
     pub primitive: Option<JsValue>,
     pub date: Option<f64>,
     pub error: bool,
+}
+
+/// The bytes a vector of `len` items with room for `capacity` asks for to take `additional` more,
+/// growing as a `Vec` grows (doubling, and never to fewer than four): 0 when it has room.
+fn growth_bytes(len: usize, capacity: usize, additional: usize, size: usize) -> usize {
+    let needed = len.saturating_add(additional);
+    if needed <= capacity {
+        return 0;
+    }
+    needed.max(capacity.saturating_mul(2)).max(4).saturating_mul(size)
 }
 
 impl Object {
@@ -982,6 +1009,61 @@ impl Object {
             Some((_, existing)) => *existing = property,
             None => self.named.owned().push((key, property)),
         }
+    }
+
+    /// The bytes a new property under `key` would make the store it lands in ask the heap for: 0
+    /// when that store has room.
+    #[must_use]
+    pub(crate) fn growth_for_new(&self, key: &PropertyKey) -> usize {
+        if self.dense_slot(key).is_some() {
+            return 0;
+        }
+        if let Some(moved) = self.elements_appended_by(key) {
+            return growth_bytes(
+                self.elements.len(),
+                self.elements.reserved(),
+                moved,
+                core::mem::size_of::<Option<Property>>(),
+            );
+        }
+        growth_bytes(
+            self.named.len(),
+            self.named.reserved(),
+            1,
+            core::mem::size_of::<(PropertyKey, Property)>(),
+        )
+    }
+
+    /// Makes room for a new property under `key` in a way the heap can refuse, so that
+    /// [`Self::set_own`] then has nothing to grow. Answers whether the heap gave the room.
+    #[must_use]
+    pub(crate) fn reserve_for_new(&mut self, key: &PropertyKey) -> bool {
+        if self.dense_slot(key).is_some() {
+            return true;
+        }
+        if let Some(moved) = self.elements_appended_by(key) {
+            return self.elements.owned().try_reserve(moved).is_ok();
+        }
+        self.named.owned().try_reserve(1).is_ok()
+    }
+
+    /// When a new property under `key` lands at the end of the dense store: how many elements it
+    /// appends there -- itself, and the run of sparse indices directly above it that
+    /// [`Self::set_own`] then moves out of `named`.
+    fn elements_appended_by(&self, key: &PropertyKey) -> Option<usize> {
+        let index = key.as_array_index()?;
+        if index as usize != self.elements.len() {
+            return None;
+        }
+        let named = self.named.as_slice();
+        let mut run = 0u32;
+        while let Some(next) = index.checked_add(run + 1) {
+            if !named.iter().any(|(k, _)| k.as_array_index() == Some(next)) {
+                break;
+            }
+            run += 1;
+        }
+        Some(run as usize + 1)
     }
 
     pub fn delete_own(&mut self, key: &PropertyKey) -> bool {

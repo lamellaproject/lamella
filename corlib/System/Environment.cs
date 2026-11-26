@@ -13,6 +13,14 @@ namespace System
 
         public static string NewLine { get { return "\r\n"; } }
 
+        /// <summary>The status reported when the entry point returns void (ECMA-335 6th ed
+        /// IV.5.3).</summary>
+        public static int ExitCode
+        {
+            get { return Lamella.Runtime.ProcessStatus.Code; }
+            set { Lamella.Runtime.ProcessStatus.Code = value; }
+        }
+
         public static int TickCount
         {
             [Lamella.Runtime.RuntimeProvided] get { return 0; }

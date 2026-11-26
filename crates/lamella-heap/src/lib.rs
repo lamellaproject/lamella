@@ -560,11 +560,10 @@ impl LockedHeap {
     ///
     /// WHAT THE CALLER MUST DO: everything derivable from the `Layout` is computed BEFORE this is
     /// called (see [`Request`]), so `body` is only the pointer moves that need serializing. That
-    /// is a caller obligation, not a property of this function, and it was not always met -- an
-    /// earlier version passed the `Layout` through and searched the class table in here, holding
-    /// interrupts off across a call per class. On an 8 MHz Cortex-M0 that exceeded a 115200 byte
-    /// time from ~1 KiB upward, and the receive path LOST A BYTE. "O(1) allocation" was true of
-    /// the free-list work and said nothing about the search that chose the list.
+    /// is a caller obligation, not a property of this function: searching the class table in here
+    /// would hold interrupts off across a call per class, and on an 8 MHz Cortex-M0 that exceeds a
+    /// 115200 byte time from ~1 KiB upward, so the receive path loses a byte. "O(1) allocation" is
+    /// true of the free-list work and says nothing about the search that chooses the list.
     #[cfg(not(target_has_atomic = "8"))]
     fn with<T>(&self, body: impl FnOnce(&mut Heap) -> T) -> T {
         critical_section(|| body(unsafe { &mut *self.heap.get() }))

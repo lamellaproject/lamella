@@ -955,9 +955,9 @@ fn record_declined(passed_over: &mut Vec<PassedOver>, declined: Vec<PassedOver>,
 /// interface-GUID registry that listing is what is registered under the Link's GUID; on one without, it
 /// is every device with a Link's ids (`under_the_guid` is [`lamella_usbbulk::Error::Unsupported`]).
 ///
-/// **A DEVICE NOT SHOWN THERE STAYS IN THE RECORD**: with no driver bound, a Link is under no GUID, and
-/// neither is whatever else has the shared vendor id, and a list that hides them all reports "not
-/// attached" for a device one driver install away from working.
+/// **A DEVICE NOT SHOWN THERE STAYS IN THE RECORD**: with no driver bound, a Link is under no GUID,
+/// and a list that hid it would report "not attached" for a device one driver install away from
+/// working.
 #[cfg(feature = "usbbulk")]
 fn board_listing_shows(
     device: &lamella_usbbulk::DeviceInfo,
@@ -1027,9 +1027,9 @@ enum BulkVerdict {
 ///
 /// **A BOARD'S OWN LAMELLA LINK NEVER REACHES THE FILTER'S UNCERTAIN ARMS.** Its vendor interface is
 /// nameless, so read as a probe it would appear in every listing beside the debug probe wired to the
-/// same board, and a write to it fails with a USB error. Its ids say what it is before its name is
-/// asked. Only a device naming itself CMSIS-DAP outranks them, because one of the Link's two vendor
-/// ids is a shared one, and a probe made under it is a probe.
+/// same board, and a write to it fails with a USB error. So the order is: a device that positively
+/// identifies itself as a CMSIS-DAP v2 probe is a probe, whatever its ids; then the Link's own pair
+/// ([`lamella_wire::usb::is_link`]) is a board; only then does weaker evidence decide.
 ///
 /// **A string the OS would not give is not a string that is absent.** Where the OS said the device has
 /// no such string, the specification's own test has failed, so the device is passed over, and a listing
@@ -1041,7 +1041,7 @@ enum BulkVerdict {
 fn bulk_verdict(device: &lamella_usbbulk::DeviceInfo) -> BulkVerdict {
     match is_cmsis_dap_v2(device) {
         Some(true) => BulkVerdict::Probe,
-        _ if lamella_wire::usb::identify(device.vendor_id, device.product_id).is_some() => BulkVerdict::Board,
+        _ if lamella_wire::usb::is_link(device.vendor_id, device.product_id) => BulkVerdict::Board,
         Some(false) => BulkVerdict::PassedOver,
         None if has_a_v2_interfaces_shape(device) => BulkVerdict::Probe,
         None => BulkVerdict::PassedOver,
@@ -1828,29 +1828,39 @@ mod tests {
         );
     }
 
-    /// **A BOARD'S OWN LAMELLA LINK IS NEVER A PROBE, HOWEVER THE OS DESCRIBES ITS INTERFACE**, and it
-    /// is not "another vendor-class device" either, since a listing shows it as a board. Its interface
-    /// has no name, and read as a probe it would be listed beside the debug probe wired to the same board.
+    /// **A BOARD'S OWN LAMELLA LINK IS NOT A PROBE WHEN ITS INTERFACE SAYS NOTHING OF CMSIS-DAP** --
+    /// unread, empty or the Link's own name -- and it is not "another vendor-class device" either,
+    /// since a listing shows it as a board. Read as a probe it would be listed beside the debug probe
+    /// wired to the same board.
     #[cfg(feature = "usbbulk")]
     #[test]
     fn a_boards_own_lamella_link_is_neither_a_probe_nor_passed_over() {
-        use lamella_wire::usb::{LEGACY_VID, PID, VID};
-        for vendor_id in [VID, LEGACY_VID] {
-            for name in [None, Some(""), Some("Lamella Link (RP2350)")] {
-                let verdict = bulk_verdict(&bulk_device(vendor_id, PID, name));
-                assert_eq!(verdict, BulkVerdict::Board, "{vendor_id:04x}, {name:?}");
-            }
+        use lamella_wire::usb::{PID, VID};
+        for name in [None, Some(""), Some("Lamella Link (RP2350)")] {
+            let verdict = bulk_verdict(&bulk_device(VID, PID, name));
+            assert_eq!(verdict, BulkVerdict::Board, "{name:?}");
         }
     }
 
-    /// The Link's older vendor id is a shared one, so a device under it that names itself CMSIS-DAP
-    /// is taken at its word.
+    /// A device whose v2-shaped interface names itself CMSIS-DAP is taken at its word, whatever its
+    /// ids: the identification outranks a pair of numbers, the Link's own pair included.
     #[cfg(feature = "usbbulk")]
     #[test]
     fn a_device_naming_itself_cmsis_dap_is_a_probe_whatever_its_ids() {
-        use lamella_wire::usb::{LEGACY_VID, PID};
-        let named = bulk_device(LEGACY_VID, PID, Some("CMSIS-DAP v2 Interface"));
+        use lamella_wire::usb::{PID, VID};
+        let named = bulk_device(VID, PID, Some("CMSIS-DAP v2 Interface"));
         assert_eq!(bulk_verdict(&named), BulkVerdict::Probe);
+    }
+
+    /// **A DEVICE UNDER ANOTHER VENDOR ID IS NOT A LINK**, even with the Link's product number: the
+    /// pair is the Link, so a device under another vendor id whose interface names something else is
+    /// passed over, not listed as a board.
+    #[cfg(feature = "usbbulk")]
+    #[test]
+    fn another_vendors_device_is_not_a_link_even_with_its_product_number() {
+        use lamella_wire::usb::{PID, VID};
+        let foreign = bulk_device(VID + 1, PID, Some("Vendor Interface"));
+        assert_eq!(bulk_verdict(&foreign), BulkVerdict::PassedOver);
     }
 
     /// **WHAT THE OS DID NOT SAY KEEPS A DEVICE; WHAT IT SAID DOES NOT.** An interface read and found

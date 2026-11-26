@@ -202,7 +202,7 @@ impl Binder {
             });
             signature.push(match mode {
                 ParameterMode::Value => ty.clone(),
-                ParameterMode::Ref | ParameterMode::Out => TypeSymbol::ByRef(Box::new(ty.clone())),
+                ParameterMode::In | ParameterMode::Ref | ParameterMode::Out => TypeSymbol::ByRef(Box::new(ty.clone())),
             });
             parameter_info.push(ParameterInfo {
                 name: parameter.name.clone(),
@@ -224,6 +224,7 @@ impl Binder {
             scope,
             method: MethodSymbol {
                 is_accessor: false,
+                is_operator: false,
                 name: id.reference_name(),
                 return_type,
                 return_required_modifiers: Vec::new(),
@@ -241,11 +242,7 @@ impl Binder {
                 conditional: Vec::new(),
                 sets_required_members: false,
                 uninstantiated_parameters: None,
-                type_parameters: function
-                    .type_parameters
-                    .iter()
-                    .map(|parameter| parameter.name.clone())
-                    .collect(),
+                type_parameters: crate::TypeParameterOwner::source_method(self.source_unit, &function.type_parameters),
                 explicit_interface: None,
                 type_parameter_constraints: Vec::new(),
             },
@@ -278,6 +275,7 @@ impl Binder {
         let receiver_type = self.current_type_or_error();
         BoundExpr {
             kind: BoundExprKind::MethodGroup {
+                receiver_is_explicit: false,
                 receiver: Box::new(BoundExpr {
                     kind: BoundExprKind::TypeReference(receiver_type.clone()),
                     ty: receiver_type,
@@ -375,7 +373,7 @@ impl Binder {
         let returns_value = !symbol.method.return_type.is_void()
             && !symbol.method.return_type.is_error()
             && !function.modifiers.contains(&Modifier::Async);
-        if returns_value && !crate::flow::method_body_always_exits(&bound) {
+        if returns_value && !crate::flow::method_body_always_exits(&bound, self.model()) {
             self.report(Diagnostic::new(
                 DiagnosticKind::NotAllPathsReturn {
                     method: self.local_function_signature(&symbol),

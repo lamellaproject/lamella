@@ -719,6 +719,13 @@ mod serve {
 
         fn poll(&mut self) -> Result<Option<Frame>, TransportError> {
             let mut received = false;
+            // SAFETY: as `HeldBytes`'.
+            let (held, len) = unsafe { &mut *HELD.0.get() };
+            if *len > 0 {
+                self.reader.push(&held[..*len]);
+                *len = 0;
+                received = true;
+            }
             while read_register(UART_FR) & FR_RXFE == 0 {
                 let byte = read_register(UART_DR) as u8;
                 self.reader.push(&[byte]);
@@ -742,6 +749,32 @@ mod serve {
                 self.idle_wraps = 0;
             }
             Ok(frame)
+        }
+    }
+
+    /// The most bytes [`HELD`] keeps: more than one request's frame, a 256-byte chunk with its header
+    /// and framing, and a host sends one request at a time.
+    const HELD_MAX: usize = 512;
+
+    /// Bytes the UART received while the serve loop was kept from its carrier by a program's end --
+    /// the radio's leave may take a quarter of a second -- which the carrier reads before its queue.
+    struct HeldBytes(core::cell::UnsafeCell<([u8; HELD_MAX], usize)>);
+
+    // SAFETY: one core, and no interrupt handler reaches it; the serve loop's thread is the only one
+    // that reads or writes it, and each access is a whole read of the queue or a whole take.
+    unsafe impl Sync for HeldBytes {}
+
+    static HELD: HeldBytes = HeldBytes(core::cell::UnsafeCell::new(([0; HELD_MAX], 0)));
+
+    /// Moves what the UART's receive queue holds into [`HELD`] while it has room: the firmware's own
+    /// step through a wait that keeps the serve loop from the carrier.
+    #[cfg(feature = "cyw43")]
+    fn hold_received() {
+        // SAFETY: as `HeldBytes`'.
+        let (held, len) = unsafe { &mut *HELD.0.get() };
+        while *len < HELD_MAX && read_register(UART_FR) & FR_RXFE == 0 {
+            held[*len] = read_register(UART_DR) as u8;
+            *len += 1;
         }
     }
 
@@ -777,6 +810,8 @@ mod serve {
     /// (`rp2350_usb::detach_and_reset`): the reset restarts only the processors, and the USB
     /// controller would keep its pull-up through it.
     fn system_reset() -> ! {
+        #[cfg(feature = "cyw43")]
+        crate::pico_wifi::lower_power_line();
         #[cfg(feature = "usb")]
         rp2350_usb::detach_and_reset();
         #[cfg(not(feature = "usb"))]
@@ -852,11 +887,11 @@ mod serve {
     pub(crate) use crate::systick_clock as clock;
 
     /// Installs the board seams on a fresh evaluation `Vm` (the runner's `_with` hook). Every
-    /// build gets the board's clock. A cyw43 build also starts the radio's controller on the first
-    /// evaluation, which powers the radio only when a network joins in the background, and wires
-    /// a smoltcp NetBackend over the radio's ethernet data channel that lends the radio to the
-    /// program's Wi-Fi classes -- whatever the radio is doing, off included -- plus the TLS engine in
-    /// a `tls` build.
+    /// build gets the board's clock. A cyw43 build also makes the radio's controller on the first
+    /// evaluation and applies the board's stored start setting at every evaluation's start, which
+    /// powers the radio only when a network joins in the background, and wires a smoltcp NetBackend
+    /// over the radio's ethernet data channel that lends the radio to the program's Wi-Fi classes --
+    /// whatever the radio is doing, off included -- plus the TLS engine in a `tls` build.
     fn configure_vm(vm: &mut lamella_cil_runtime::Vm) {
         vm.set_clock(clock::now_ms, clock::sleep_ms);
         vm.set_pin_event_source(crate::rp2350_pin_events::source_for_a_new_program());
@@ -900,6 +935,19 @@ mod serve {
         }
         #[cfg(not(feature = "cyw43"))]
         let _ = vm;
+    }
+
+    /// The radio's part of a program's end: the board leaves the network and powers the radio off,
+    /// unless the Lamella Link reaches the board over the network, which the board must then stay on
+    /// to be given its next program. What the UART receives meanwhile is held for its carrier. A
+    /// build without the radio has nothing to do.
+    fn radio_at_program_end(transport: &CarrierSet<'_, '_>) {
+        #[cfg(feature = "cyw43")]
+        if !transport.serves_over_network() {
+            crate::pico_wifi::program_end(&mut hold_received);
+        }
+        #[cfg(not(feature = "cyw43"))]
+        let _ = transport;
     }
 
     /// The TLS engine's wall clock: the managed clock's last set, mirrored.
@@ -947,6 +995,8 @@ mod serve {
         }
         #[cfg(feature = "usb")]
         rp2350_usb::detach_at_boot();
+        #[cfg(feature = "cyw43")]
+        crate::pico_wifi::lower_power_line();
         clocks_uart_init();
         crate::rp2350_pin_events::init();
 
@@ -1045,6 +1095,7 @@ mod serve {
                         narrate("[lamella] running the deployed artifact");
                         let _ = run_deployed_with(&mut transport, &module, entry, &mut configure_vm);
                         crate::rp2350_pin_events::disarm_every_pin();
+                        radio_at_program_end(&transport);
                     }
                     Err(reason) => report(&mut transport, &reason),
                 }
@@ -1066,6 +1117,7 @@ mod serve {
             );
             if !matches!(served, Ok(Served::Nothing)) {
                 crate::rp2350_pin_events::disarm_every_pin();
+                radio_at_program_end(&transport);
             }
             match served {
                 Ok(Served::RunRequested) => reset_to_run(), // EXEC(deployed): boot the deployed image

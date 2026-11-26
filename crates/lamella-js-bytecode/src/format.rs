@@ -99,7 +99,7 @@ pub enum FormatError {
     /// **THE ARTIFACT NEEDS A NEWER READER THAN THIS ONE. THE REMEDY IS TO UPDATE THE
     /// INTERPRETER**, and [`FormatError::remedy`] says so without anyone parsing a message.
     ReaderTooOld { artifact_format: u16, needs_reader: u16, this_reader: u16 },
-    /// The artifact was compiled for a format this build no longer accepts. The remedy is to
+    /// The artifact was compiled for a format older than any this build accepts. The remedy is to
     /// recompile the program -- updating the interpreter would make it worse, not better.
     ArtifactTooOld { artifact_format: u16, min_supported: u16 },
     /// **THE PROGRAM NEEDS NEWER ENGINE SEMANTICS THAN THIS INTERPRETER IMPLEMENTS.** The format
@@ -177,8 +177,8 @@ impl core::fmt::Display for FormatError {
             ),
             Self::ArtifactTooOld { artifact_format, min_supported } => write!(
                 f,
-                "this program was compiled for bytecode format v{artifact_format} and this \
-                 interpreter no longer accepts anything below v{min_supported} -- RECOMPILE THE PROGRAM"
+                "this program was compiled for bytecode format v{artifact_format}, below this \
+                 interpreter's minimum of v{min_supported} -- RECOMPILE THE PROGRAM"
             ),
             Self::EngineTooOld { needs_engine, this_engine } => write!(
                 f,

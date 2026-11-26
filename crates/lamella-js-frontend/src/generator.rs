@@ -250,7 +250,7 @@ fn resume_to_completion(
     else {
         return interpreter.internal_defect("a suspended generator has no context to resume");
     };
-    let _ = interpreter.create_data_property(
+    interpreter.set_record_field(
         context.frame,
         PropertyKey::from_str(crate::generator_transform::SENT),
         sent,
@@ -285,12 +285,12 @@ fn resume_to_completion(
 /// The two abrupt kinds carry their value in the same slot because they are never live at once --
 /// see [`generator_transform::KIND`].
 fn deliver(interpreter: &mut Interpreter, frame: ObjectId, kind: f64, value: JsValue) {
-    let _ = interpreter.create_data_property(
+    interpreter.set_record_field(
         frame,
         PropertyKey::from_str(crate::generator_transform::THROWN),
         value,
     );
-    let _ = interpreter.create_data_property(
+    interpreter.set_record_field(
         frame,
         PropertyKey::from_str(crate::generator_transform::KIND),
         JsValue::Number(kind),
@@ -318,11 +318,7 @@ fn clear_suspended(interpreter: &mut Interpreter, frame: ObjectId) {
         crate::generator_transform::SUSPENDED,
         crate::generator_transform::VERBATIM,
     ] {
-        let _ = interpreter.create_data_property(
-            frame,
-            PropertyKey::from_str(name),
-            JsValue::Boolean(false),
-        );
+        interpreter.set_record_field(frame, PropertyKey::from_str(name), JsValue::Boolean(false));
     }
 }
 
@@ -378,9 +374,8 @@ fn set_state(interpreter: &mut Interpreter, id: ObjectId, state: GeneratorState)
 /// rather than through anything a program can intercept.
 fn iter_result(interpreter: &mut Interpreter, value: JsValue, done: bool) -> Completion {
     let id = interpreter.allocate(Object::new(Some(interpreter.intrinsics.object_prototype)));
-    let _ = interpreter.create_data_property(id, PropertyKey::from_str("value"), value);
-    let _ =
-        interpreter.create_data_property(id, PropertyKey::from_str("done"), JsValue::Boolean(done));
+    interpreter.set_record_field(id, PropertyKey::from_str("value"), value);
+    interpreter.set_record_field(id, PropertyKey::from_str("done"), JsValue::Boolean(done));
     Completion::Normal(JsValue::Object(id))
 }
 

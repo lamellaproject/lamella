@@ -179,6 +179,26 @@ pub(crate) fn generic_site_lookup_params(
     params
 }
 
+/// The parameters that name a generic method's DEFINITION in the token table: the open signature
+/// the binder recorded for the member it resolved, which also spells the declaring type's
+/// parameters when the method was named through an instantiated generic type.
+///
+/// Two methods of one generic type can read alike once its arguments are substituted: through
+/// `BP<int>`, `M<T>(X x, T tag)` and `M<T>(int n, T tag)` of `class BP<X>` are both
+/// `M<T>(int, T)`, and both remain members (ECMA-334 4th ed 25.5.4, 5th ed 15.3.3, 6th ed 14.3.3,
+/// 7th ed 15.3.3). Keyed by the parameters closed over the type, a call to one would name the
+/// `MethodSpec` row (ECMA-335 6th ed II.22.29) minted for the other; the definitions' own
+/// parameters, `(X, T)` and `(int, T)`, keep them apart.
+pub(crate) fn generic_definition_parameters<'a>(
+    method: &'a lamella_binder::MethodReference,
+    instantiation: &'a lamella_binder::MethodInstantiation,
+) -> &'a [TypeSymbol] {
+    match method.declaring_instantiation.as_deref() {
+        Some(declaring) => &declaring.parameters,
+        None => &instantiation.parameters,
+    }
+}
+
 /// Lowers `expr` to CIL, appending the instructions that leave its value on the
 /// evaluation stack. `frame` resolves variable names to slots, `tokens` resolves a
 /// called method or accessed field to its token.
@@ -204,7 +224,7 @@ pub fn emit_expression(
             out.push(Instruction::new(Opcode::Ldloc, Operand::Variable(slot)));
             Ok(())
         }
-        BoundExprKind::Binary { .. } if concat_call(expr).is_some() => {
+        BoundExprKind::Binary { .. } if concat_call(expr, &tokens.constant_model).is_some() => {
             emit_concat(expr, frame, tokens, out)
         }
         BoundExprKind::Binary {
@@ -227,6 +247,7 @@ pub fn emit_expression(
                 if reference_equality {
                     box_type_parameter(&left.ty, tokens, out)?;
                 }
+                let right_start = out.len();
                 emit_expression(right, frame, tokens, out)?;
                 if reference_equality {
                     box_type_parameter(&right.ty, tokens, out)?;
@@ -244,7 +265,7 @@ pub fn emit_expression(
                     } else {
                         &left.ty
                     };
-                    emit_binary(*operator, operand_ty, *checked, tokens, out)
+                    emit_binary(*operator, operand_ty, *checked, right_start, tokens, out)
                 }
             }
         },
@@ -1299,6 +1320,7 @@ pub(crate) fn stelem_instruction(
 
 fn ldelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
     Ok(match element_ty {
+        TypeSymbol::Parameter(_) => return Err(EmitError::Unsupported("ldelem requires a type parameter token")),
         TypeSymbol::Special(special) => match special {
             SpecialType::SByte => Opcode::LdelemI1,
             SpecialType::Byte | SpecialType::Boolean => Opcode::LdelemU1,
@@ -1327,6 +1349,7 @@ fn ldelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
 /// The `stelem.*` opcode for writing an element of the given type.
 fn stelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
     Ok(match element_ty {
+        TypeSymbol::Parameter(_) => return Err(EmitError::Unsupported("stelem requires a type parameter token")),
         TypeSymbol::Special(special) => match special {
             SpecialType::SByte | SpecialType::Byte | SpecialType::Boolean => Opcode::StelemI1,
             SpecialType::Int16 | SpecialType::UInt16 | SpecialType::Char => Opcode::StelemI2,
@@ -1342,7 +1365,7 @@ fn stelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
             }
         },
         TypeSymbol::Named(_) | TypeSymbol::Array { .. } => Opcode::StelemRef,
-        TypeSymbol::Pointer(_) => return Err(EmitError::Unsupported("stelem on a pointer")),
+        TypeSymbol::Pointer(_) => Opcode::StelemI,
         TypeSymbol::ByRef(_) => return Err(EmitError::Unsupported("stelem on a byref")),
         TypeSymbol::Instantiation { .. } => Opcode::StelemRef,
         TypeSymbol::Error => return Err(EmitError::Unsupported("element store of an error type")),
@@ -1581,7 +1604,7 @@ fn emit_call(
         _ => None,
     };
     let type_parameter_receiver = match receiver {
-        Some(r) if tokens.body_type_parameter(&r.ty).is_some() => Some(&r.ty),
+        Some(r) if matches!(&r.ty, TypeSymbol::Parameter(_)) => Some(&r.ty),
         _ => None,
     };
     let is_base_call = matches!(receiver, Some(r) if matches!(r.kind, BoundExprKind::Base));
@@ -1686,7 +1709,10 @@ fn emit_call(
             .method(
                 &method.declaring_type,
                 &method.name,
-                &generic_site_lookup_params(&instantiation.parameters, &instantiation.arguments),
+                &generic_site_lookup_params(
+                    generic_definition_parameters(method, instantiation),
+                    &instantiation.arguments,
+                ),
             )
             .ok_or(EmitError::Unsupported(
                 "a generic call whose instantiation could not be minted",
@@ -2256,7 +2282,7 @@ fn emit_cast(
     // (ECMA-335 III.4.33). `unbox` cannot name a type parameter at all, and `castclass !T` leaves a
     // value-type instantiation's value boxed. A source that travels as a box itself -- a value, or
     // another type parameter -- is boxed first, so `(U)t` is `box !T; unbox.any !U`.
-    if tokens.body_type_parameter(to).is_some() {
+    if matches!(to, TypeSymbol::Parameter(_)) {
         if boxes_to_a_reference(from, tokens) {
             let box_token = tokens.instruction_type_token(from).ok_or(EmitError::Unsupported(
                 "boxing the source of a cast to a type parameter with no metadata token",
@@ -2357,7 +2383,7 @@ pub(crate) fn open_sequence(
 /// otherwise. A reference comparison converts its operand to `object`, and for a type parameter
 /// that conversion is a box.
 ///
-/// It is keyed on [`Tokens::body_type_parameter`] rather than on [`is_value_type`], which answers
+/// It is keyed on the bound type parameter rather than on [`is_value_type`], which answers
 /// NO for a type parameter: a `T` is neither a struct nor an enum in the token tables, so a box
 /// gated on that predicate is skipped for exactly the types that need one.
 fn box_type_parameter(
@@ -2365,7 +2391,7 @@ fn box_type_parameter(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if tokens.body_type_parameter(ty).is_none() {
+    if !matches!(ty, TypeSymbol::Parameter(_)) {
         return Ok(());
     }
     let token = tokens
@@ -2391,7 +2417,7 @@ fn box_type_parameter(
 /// answer the same question and a site that asks only the first one silently emits the shorter,
 /// wrong sequence.
 fn boxes_to_a_reference(ty: &TypeSymbol, tokens: &Tokens) -> bool {
-    is_value_type(ty, tokens) || tokens.body_type_parameter(ty).is_some()
+    is_value_type(ty, tokens) || matches!(ty, TypeSymbol::Parameter(_))
 }
 
 /// Whether `ty` is a value type that boxes/unboxes by token: a numeric/`bool`/`char`
@@ -2434,7 +2460,7 @@ pub(crate) fn own_override_target<'a>(
         || method.declaring_instantiation.is_some()
         || matches!(receiver.kind, BoundExprKind::Base)
         || !is_value_type(&receiver.ty, tokens)
-        || tokens.body_type_parameter(&receiver.ty).is_some()
+        || matches!(&receiver.ty, TypeSymbol::Parameter(_))
         || same_type(&method.declaring_type, &receiver.ty)
     {
         return None;
@@ -2498,10 +2524,9 @@ fn emit_conversion(
 /// `ty` unchanged otherwise.
 ///
 /// **ONE IMPLEMENTATION, CALLED FOR BOTH ENDS OF A CONVERSION.** An enum is its underlying type on
-/// the source side exactly as it is on the target side (ECMA-335 II.14.3), and the two ends used to
-/// be decided separately -- the target by an arm that hardcoded `conv.i4`, the source by a
-/// signedness test that only recognized a primitive. A `uint`-backed enum widening to `long`
-/// therefore sign-extended.
+/// the source side exactly as it is on the target side (ECMA-335 II.14.3). Deciding the two ends
+/// separately -- the target by an arm that hardcodes `conv.i4`, the source by a signedness test
+/// that only recognizes a primitive -- makes a `uint`-backed enum widening to `long` sign-extend.
 fn conversion_operand_type(ty: &TypeSymbol, tokens: &Tokens) -> TypeSymbol {
     match tokens.enum_underlying(ty) {
         Some(underlying) => TypeSymbol::Special(underlying),
@@ -3051,7 +3076,7 @@ pub(crate) fn emit_store_indirect(
 /// `ldind.ref` that way, and the runtime refused the method on entry.
 ///
 fn whole_referent_token(ty: &TypeSymbol, tokens: &Tokens) -> Result<Option<Token>, EmitError> {
-    if tokens.body_type_parameter(ty).is_some() {
+    if matches!(ty, TypeSymbol::Parameter(_)) {
         return tokens.type_parameter_spec(ty).map(Some).ok_or(EmitError::Unsupported(
             "a type parameter reached through a reference with no TypeSpec minted for its position",
         ));
@@ -3221,7 +3246,7 @@ fn emit_default_value(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if tokens.body_type_parameter(target).is_some() {
+    if matches!(target, TypeSymbol::Parameter(_)) {
         let spec = tokens.type_parameter_spec(target).ok_or(EmitError::Unsupported(
             "default of a type parameter with no TypeSpec minted for its position",
         ))?;
@@ -3520,6 +3545,7 @@ pub(crate) fn emit_binary(
     operator: BinaryOperator,
     operand_ty: &TypeSymbol,
     checked: bool,
+    divisor_start: usize,
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
@@ -3545,7 +3571,14 @@ pub(crate) fn emit_binary(
         Op::Subtract => checked_or(checked, overflow, Opcode::SubOvfUn, Opcode::SubOvf, Opcode::Sub),
         Op::Multiply => checked_or(checked, overflow, Opcode::MulOvfUn, Opcode::MulOvf, Opcode::Mul),
         Op::Divide => unsigned_or(unsigned, Opcode::DivUn, Opcode::Div),
-        Op::Modulo => unsigned_or(unsigned, Opcode::RemUn, Opcode::Rem),
+        Op::Modulo => {
+            if tokens.language_version == lamella_syntax::version::LanguageVersion::CSharp1
+                && matches!(operand_ty, TypeSymbol::Special(SpecialType::Int32 | SpecialType::Int64))
+            {
+                prepare_remainder_divisor(operand_ty, divisor_start, tokens, out);
+            }
+            unsigned_or(unsigned, Opcode::RemUn, Opcode::Rem)
+        }
         Op::BitwiseAnd => Opcode::And,
         Op::BitwiseOr => Opcode::Or,
         Op::BitwiseXor => Opcode::Xor,
@@ -3594,6 +3627,41 @@ pub(crate) fn emit_binary(
         }
     }
     Ok(())
+}
+
+/// ECMA-334 1st ed 14.7.3 and ECMA-334 2nd ed 14.7.3 require an integer
+/// remainder of zero for a divisor of -1 even when the dividend is the signed
+/// minimum. Replacing that divisor with 1 gives the same remainder safely.
+/// `divisor_start` is where the divisor's own instructions begin in `out`.
+fn prepare_remainder_divisor(
+    ty: &TypeSymbol,
+    divisor_start: usize,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) {
+    let minus_one = integer_constant(-1, ty, tokens);
+    let join = out.len() as u32;
+    let divisor = divisor_start.min(out.len().saturating_sub(1));
+    if let Some((last, prefix)) = out.split_last_mut()
+        && last.opcode == minus_one.opcode
+        // A conditional divisor can branch past its final constant load. Only the divisor's own
+        // instructions can branch to that point, which ends no statement, so only they are read.
+        && !prefix[divisor..].iter().any(|instruction| match &instruction.operand {
+            Operand::Target(target) => *target == join,
+            Operand::Switch(targets) => targets.contains(&join),
+            _ => false,
+        })
+    {
+        if *last == minus_one {
+            *last = integer_constant(1, ty, tokens);
+        }
+        return;
+    }
+    out.push(Instruction::simple(Opcode::Dup));
+    out.push(minus_one);
+    let remainder = out.len() as u32 + 2;
+    out.push(Instruction::new(Opcode::BneUnS, Operand::Target(remainder)));
+    out.push(Instruction::simple(Opcode::Neg));
 }
 
 /// Picks the unsigned opcode when the operands are unsigned, else the signed one.
@@ -3840,7 +3908,7 @@ fn emit_concat(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    let Some(call) = concat_call(expr) else {
+    let Some(call) = concat_call(expr, &tokens.constant_model) else {
         return Err(EmitError::Unsupported("a string concatenation with no plan"));
     };
     match call {
@@ -3919,7 +3987,7 @@ fn is_string_type(ty: &TypeSymbol) -> bool {
 /// Called from the minting pass and from emission, and it must be ONE function for both: the two
 /// choose a `MemberRef` from the piece count, and a mint that counted differently from the emit
 /// would leave the call naming a method the module does not carry.
-pub(crate) fn concat_call(expr: &BoundExpr) -> Option<ConcatCall> {
+pub(crate) fn concat_call(expr: &BoundExpr, model: &lamella_binder::Model) -> Option<ConcatCall> {
     if !is_string_type(&expr.ty) {
         return None;
     }
@@ -3934,7 +4002,7 @@ pub(crate) fn concat_call(expr: &BoundExpr) -> Option<ConcatCall> {
     flatten_concat(expr, &mut operands);
     let mut pieces: Vec<ConcatPiece> = Vec::with_capacity(operands.len());
     for operand in operands {
-        match constant_text(operand) {
+        match constant_text(operand, model) {
             Some(text) => match pieces.last_mut() {
                 Some(ConcatPiece::Text(existing)) => {
                     let mut merged = existing.to_vec();
@@ -4034,8 +4102,8 @@ fn flatten_concat<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
 
 /// The UTF-16 text of an operand that is a compile-time string constant, else `None`.
 ///
-fn constant_text(operand: &BoundExpr) -> Option<Box<[u16]>> {
-    match lamella_binder::constant_literal_value(operand) {
+fn constant_text(operand: &BoundExpr, model: &lamella_binder::Model) -> Option<Box<[u16]>> {
+    match lamella_binder::constant_value(operand, model) {
         Some(Literal::String(text)) => Some(text),
         _ => None,
     }
@@ -4076,7 +4144,11 @@ pub(crate) enum CompoundConcat {
 /// ONLY THE FIXED ARITIES SPLICE. Past them `Concat` takes an array, and the target's value is
 /// already on the stack UNDER where that array would be built, so reordering it would need a
 /// temporary. A chain too long to splice keeps the pairwise call.
-pub(crate) fn compound_concat(target_ty: &TypeSymbol, rhs: Option<&BoundExpr>) -> CompoundConcat {
+pub(crate) fn compound_concat(
+    target_ty: &TypeSymbol,
+    rhs: Option<&BoundExpr>,
+    model: &lamella_binder::Model,
+) -> CompoundConcat {
     let value_is_string = rhs.is_some_and(|value| is_string_type(&value.ty));
     let pairwise_element = TypeSymbol::Special(
         if value_is_string && is_string_type(target_ty) {
@@ -4095,7 +4167,7 @@ pub(crate) fn compound_concat(target_ty: &TypeSymbol, rhs: Option<&BoundExpr>) -
     let Some(ConcatCall::Fixed {
         reference,
         arguments,
-    }) = concat_call(value)
+    }) = concat_call(value, model)
     else {
         return pairwise;
     };

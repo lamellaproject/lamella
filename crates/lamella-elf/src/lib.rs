@@ -1176,9 +1176,9 @@ pub enum ElfError {
     /// text, nor the RAM extents an image's startup prepares ([`Object::data`] and the `.bss`
     /// extent), nor the unwind metadata and notes a no-unwind image discards.
     ///
-    /// **A refusal rather than a guess**, because a guess is what this replaced: a section the reader
-    /// did not recognize was left out while its symbols resolved into the text, so a write through
-    /// one went nowhere and a read answered instruction bytes.
+    /// **A refusal rather than a guess**, because a guess fails silently: a section the reader does
+    /// not recognize, left out while its symbols resolve into the text, makes a write through one go
+    /// nowhere and a read answer instruction bytes.
     UnplaceableSection {
         /// The section's name.
         name: String,
@@ -2406,10 +2406,8 @@ mod tests {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
     }
 
-    /// **A DEBUGGABLE EXECUTABLE NAMING NO OBJECT IS THE FILE IT WAS BEFORE OBJECTS COULD BE NAMED**,
-    /// byte for byte: the length and the hash are this writer's output on `main` `e25fd9d984`, so
-    /// every debug ELF built without a named object, and every gate comparing two of them, is
-    /// unchanged.
+    /// **A DEBUGGABLE EXECUTABLE NAMING NO OBJECT IS PINNED BYTE FOR BYTE**: its length and hash are
+    /// fixed, and the writer that names objects writes the same file when it is given none.
     #[test]
     fn a_debuggable_executable_naming_no_object_is_unchanged() {
         let text = [0x2a, 0x20, 0x70, 0x47, 0x00, 0xBF];

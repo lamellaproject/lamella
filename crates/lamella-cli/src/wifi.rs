@@ -26,7 +26,8 @@ Usage: lamella wifi set <network> --device <device> [--passphrase-stdin]
        lamella wifi show --device <device>
 
 Store, erase or show the Wi-Fi network a board keeps in its flash, which the
-board joins without its program naming it.
+board joins without its program naming it. The board leaves the network when
+a program ends.
 
 The board is reached through a debug probe wired to it, or through its own USB
 port while it waits in BOOTSEL, which it does when it is plugged in with its
@@ -42,10 +43,10 @@ Commands:
   set    Store <network>, the network's name, 1 to 32 bytes. Its passphrase
          is asked for at a prompt that does not show what is typed. The
          network replaces any stored before it, and keeps that network's
-         setting for when the board starts, unless --at-start says
-         otherwise. When the link is lost, the board joins the network
-         again by itself. With no <network>, set changes that setting of the
-         stored network alone, and asks for no passphrase.
+         start setting, unless --at-start says otherwise. When the link is
+         lost, the board joins the network again by itself. With no
+         <network>, set changes the start setting of the stored network
+         alone, and asks for no passphrase.
          --passphrase-stdin  Read the passphrase from standard input instead:
                              its first line.
          --wpa3-only         The board joins the network with WPA3 alone,
@@ -53,10 +54,11 @@ Commands:
                              bytes.
          --open              The network has no passphrase.
          --at-start join|on-request
-                             When the board starts: join, it joins the
-                             network in the background while the program
-                             starts; on-request, it joins when the program
-                             asks. A board that stored no network takes join.
+                             What the board does at each program's start:
+                             join, it joins the network in the background,
+                             without the program asking; on-request, it
+                             joins when the program asks. A board that
+                             stored no network takes join.
   clear  Erase the stored network.
   show   Print the stored network's name and settings, never its passphrase.
 
@@ -96,7 +98,7 @@ enum Had {
 /// The setting `set` was given, `None` when it was left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// `--at-start`: what the board does with the network when it starts.
+    /// `--at-start`: what the board does with the network when a program starts.
     pub at_start: Option<BootConnection>,
 }
 
@@ -152,7 +154,7 @@ fn open_slots<'a>(
 }
 
 /// Stores `record` in the slots at `place` over `flash`, with the setting `given`, or when it is left
-/// out, the stored network's setting for when the board starts, where one is stored; the board joins
+/// out, the stored network's setting for when a program starts, where one is stored; the board joins
 /// the network again by itself when the link is lost.
 fn store_network(
     flash: &mut dyn RegionFlash,
@@ -211,13 +213,14 @@ fn settings_now(flash: &mut dyn RegionFlash, place: &SettingsPlace) -> Option<St
 
 /// The two settings as `show` prints them, each on its own indented line.
 fn settings_lines(boot: BootConnection, reconnection: Reconnection) -> String {
-    format!("  When the board starts:  {}\n  When the link is lost:  {}", start_text(boot), lost_text(reconnection))
+    format!("  At start:               {}\n  When the link is lost:  {}", start_text(boot), lost_text(reconnection))
 }
 
-/// What the board does with the network when it starts, as `show` says it.
+/// What the board does with the network at start, as `show` says it: the stored setting as the board
+/// follows it, so [`BootConnection::BeforeMain`] reads as joining in the background.
 fn start_text(boot: BootConnection) -> &'static str {
     match boot {
-        BootConnection::Background | BootConnection::BeforeMain => "it joins in the background while the program starts",
+        BootConnection::Background | BootConnection::BeforeMain => "it joins in the background, without the program asking",
         BootConnection::OnConnect => "it joins when the program asks",
     }
 }
@@ -738,7 +741,7 @@ fn parse_set(words: &[String]) -> Result<SetRequest, String> {
         if !settings.any() {
             return Err(refusal(
                 "set",
-                "give the network's name to store it, or --at-start to change the stored network's setting for when the board starts",
+                "give the network's name to store it, or --at-start to change the stored network's start setting",
             ));
         }
         if let Some(describing) = ["--open", "--passphrase-stdin", "--wpa3-only"].into_iter().find(|flag| parsed.flag(flag)) {
@@ -1059,6 +1062,16 @@ mod tests {
         }
     }
 
+    /// The usage says when the start setting acts, at each program's start, what `join` does there, and
+    /// that the board leaves the network when a program ends.
+    #[test]
+    fn the_usage_says_the_start_setting_acts_at_each_programs_start() {
+        let flat = WIFI_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("What the board does at each program's start:"), "{WIFI_USAGE}");
+        assert!(flat.contains("join, it joins the network in the background, without the program asking"), "{WIFI_USAGE}");
+        assert!(flat.contains("The board leaves the network when a program ends."), "{WIFI_USAGE}");
+    }
+
     /// Every board whose facts state no place for the stored settings -- one with no radio, or one
     /// whose firmware does not run the radio it carries -- is refused by each command by name, in
     /// plain words. Each command asks for the place first, before a passphrase is asked for or a
@@ -1165,8 +1178,8 @@ mod tests {
     }
 
     /// **`set` STORES THE NETWORK AND KEEPS THE STORED NETWORK's START SETTING**: what the board does
-    /// when it starts belongs to the board's program, so a new network takes it over, stored to
-    /// rejoin by itself; and the same network given again writes nothing.
+    /// when a program starts belongs to the board's program, so a new network takes it over, stored
+    /// to rejoin by itself; and the same network given again writes nothing.
     #[test]
     fn set_stores_the_network_and_keeps_the_start_setting_of_the_one_it_replaces() {
         let place = pico_place();
@@ -1212,9 +1225,9 @@ mod tests {
         board.bytes[start + 188..start + 192].copy_from_slice(&check.to_le_bytes());
     }
 
-    /// Rewrites the boot byte of the slot that holds the record as 1, the retired "join before the
-    /// program starts", and makes the slot's check again so it verifies.
-    fn retire_boot(board: &mut Board, place: &SettingsPlace) {
+    /// Rewrites the boot byte of the slot that holds the record as 1, and makes the slot's check again
+    /// so it verifies.
+    fn hold_boot_byte_one(board: &mut Board, place: &SettingsPlace) {
         with_byte(board, place, 173, 1);
     }
 
@@ -1245,21 +1258,21 @@ mod tests {
         }
     }
 
-    /// **A NETWORK HELD WITH THE RETIRED BOOT VALUE IS SHOWN AND STORED AS BACKGROUND**: a slot whose
-    /// boot byte is 1 is shown as joining in the background, which is what the board does with it,
-    /// and `set` stores 0 in its place, for the same network as for another.
+    /// **A NETWORK HELD WITH BOOT BYTE 1 IS SHOWN AND STORED AS BACKGROUND**: a slot whose boot byte
+    /// is 1 is shown as joining in the background, which is what the board does with it, and `set`
+    /// stores 0 in its place, for the same network as for another.
     #[test]
-    fn a_network_held_with_the_retired_boot_value_is_shown_and_stored_as_background() {
+    fn a_network_held_with_boot_byte_one_is_shown_and_stored_as_background() {
         let place = pico_place();
         let mut board = Board::new();
         assert_eq!(store_network(&mut board, &place, KEEP, secured(b"Home Net", b"hunter2hunter2")), Ok(Stored::Written));
-        retire_boot(&mut board, &place);
+        hold_boot_byte_one(&mut board, &place);
         let held = stored_record(&mut board, &place).expect("still a network");
         assert_eq!(held.boot, BootConnection::BeforeMain, "the slot is valid and reads as the value it holds");
         let text = describe("raspberrypi-pico-2-w", Some(&held));
-        assert!(text.contains("When the board starts:  it joins in the background while the program starts"), "{text}");
+        assert!(text.contains("At start:               it joins in the background, without the program asking"), "{text}");
         for (name, secret) in [(&b"Home Net"[..], &b"hunter2hunter2"[..]), (&b"Cafe"[..], &b"espresso-please"[..])] {
-            retire_boot(&mut board, &place);
+            hold_boot_byte_one(&mut board, &place);
             assert_eq!(store_network(&mut board, &place, KEEP, secured(name, secret)), Ok(Stored::Written), "a held 1 is written over");
             let shown = stored_record(&mut board, &place).expect("a network");
             assert_eq!((shown.ssid(), shown.boot), (name, BootConnection::Background));
@@ -1365,7 +1378,7 @@ mod tests {
         assert_eq!(request.settings, Settings { at_start: Some(BootConnection::OnConnect) });
         let refusal = parse_set(&words(&["--device", PROBE])).expect_err("refused");
         assert!(
-            refusal.contains("or --at-start to change the stored network's setting for when the board starts"),
+            refusal.contains("or --at-start to change the stored network's start setting"),
             "{refusal}"
         );
         for describing in ["--open", "--passphrase-stdin", "--wpa3-only"] {
@@ -1432,7 +1445,7 @@ mod tests {
         let given = Settings { at_start: Some(BootConnection::OnConnect) };
         store_network(&mut board, &place, given, secured(b"Home Net", b"hunter2hunter2")).expect("stored");
         let text = settings_now(&mut board, &place).expect("the settings");
-        assert_eq!(text, "  When the board starts:  it joins when the program asks\n  When the link is lost:  it joins again by itself");
+        assert_eq!(text, "  At start:               it joins when the program asks\n  When the link is lost:  it joins again by itself");
         assert!(!text.contains("hunter2"), "never the passphrase");
     }
 

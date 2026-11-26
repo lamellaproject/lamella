@@ -110,6 +110,8 @@ pub const ELEMENT_KIND_REFERENCE: u32 = 0;
 /// one whose `element_desc@16` is absent.
 pub const ELEMENT_KIND_OPAQUE: u32 = 0xFF;
 
+/// String storage with a trailing zero code unit beyond the managed length.
+pub const ELEMENT_KIND_UTF16_STRING: u32 = 0xFE;
 
 /// A descriptor's `(rank, element_kind)` when word 0 marks it an ARRAY, else `None` (a class).
 #[cfg_attr(not(feature = "gc-collect"), allow(dead_code))]
@@ -153,6 +155,12 @@ fn payload_extent(word0: u32, word1: u32, leading: &[u32]) -> u32 {
     let Some((rank, element_kind)) = array_shape(word0, word1) else {
         return word0;
     };
+    if element_kind == ELEMENT_KIND_UTF16_STRING {
+        assert!(rank == 1, "a string descriptor is a vector");
+        return array_extent(1, 2, leading)
+            .checked_add(2)
+            .expect("string terminator exceeds the addressable range");
+    }
     let width = element_width(element_kind)
         .expect("an array of value-type elements whose descriptor names no element type carries no width");
     array_extent(rank, width, leading)
@@ -1009,6 +1017,8 @@ mod tests {
         assert_eq!(payload_extent(ARRAY_RANK1, 5, &[3]), 16);
         assert_eq!(payload_extent(ARRAY_RANK1, 2, &[7]), 11);
         assert_eq!(payload_extent(ARRAY_RANK1, 4, &[5]), 14);
+        assert_eq!(payload_extent(ARRAY_RANK1, ELEMENT_KIND_UTF16_STRING, &[5]), 16);
+        assert_eq!(payload_extent(ARRAY_RANK1, ELEMENT_KIND_UTF16_STRING, &[0]), 6);
         assert_eq!(payload_extent(ARRAY_RANK1, 6, &[2]), 20);
         assert_eq!(payload_extent(ARRAY_RANK1, ELEMENT_KIND_REFERENCE, &[4]), 20);
         assert_eq!(payload_extent(ARRAY_RANK1, 5, &[0]), 4);
@@ -1136,11 +1146,8 @@ mod tests {
     /// A rank-N array is sized from the PRODUCT of its dimensions, and the elements begin after all
     /// N of them.
     ///
-    /// This replaces `a_multi_dimensional_array_is_refused`, which asserted that a rank-2 descriptor
-    /// PANICS. That refusal was never a rule about arrays -- it was `payload_extent` being handed a
-    /// single payload word, which is a vector's length and cannot be a product. The interface now
-    /// carries the dimensions, so the refusal it pinned no longer exists and a test asserting it
-    /// would pin the old limit rather than any behavior.
+    /// The interface carries the dimensions for that: a single payload word is a vector's length
+    /// and cannot be a product.
     ///
     #[test]
     fn a_rank_n_array_is_sized_from_the_product_of_its_dimensions() {

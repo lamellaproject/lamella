@@ -78,9 +78,34 @@ pub use crate::describe_refusal;
 /// board before it builds anything.
 #[must_use]
 pub fn runs_python_only(session: &Negotiated) -> bool {
+    bundle_runtime_only(session) == Some(lamella_wire::msg::tier::PYTHON)
+}
+
+/// The runtime of a bundle language that the board `session` reached runs when it runs no C#
+/// programs: the first of Python and ECMAScript among the runtimes it holds, when it takes bundles and
+/// holds no C# runtime; `None` otherwise. A host refuses a C# program for such a board before it builds
+/// anything, and names the language the board runs.
+#[must_use]
+pub fn bundle_runtime_only(session: &Negotiated) -> Option<u8> {
     use lamella_wire::msg::tier;
     let holds = |tier: u8| session.identity.surfaces.iter().any(|surface| surface.tier == tier);
-    holds(tier::PYTHON) && session.target_caps.has(Capabilities::BUNDLE) && !holds(tier::CIL)
+    if holds(tier::CIL) || !session.target_caps.has(Capabilities::BUNDLE) {
+        return None;
+    }
+    [tier::PYTHON, tier::ECMASCRIPT].into_iter().find(|&tier| holds(tier))
+}
+
+/// The language a runtime's programs are written in, as a sentence names it: "C#", "Python",
+/// "JavaScript"; `None` for a runtime that runs no source language.
+#[must_use]
+pub fn language_of_tier(tier: u8) -> Option<&'static str> {
+    use lamella_wire::msg::tier;
+    match tier {
+        tier::CIL => Some("C#"),
+        tier::PYTHON => Some("Python"),
+        tier::ECMASCRIPT => Some("JavaScript"),
+        _ => None,
+    }
 }
 
 /// "the" and the board's product name, or "the board" when its HELLO named none.
@@ -176,6 +201,49 @@ pub fn store_bundle_worded(
     store_with_clock(transport, session, target, Artifact::Bundle(bundle), out, TIMEOUT, wording, Instant::now)
 }
 
+/// The runtime a bundle is for, and the one format it is: what the board's HELLO must state for that
+/// runtime before the bundle is sent. The caller that built or read the bundle says both, so this
+/// library compares them and knows no bundle language's layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleFormat {
+    /// The runtime's tier, a [`lamella_wire::msg::tier`].
+    pub tier: u8,
+    /// The bundle's format number, an [`lamella_wire::image_format`] number.
+    pub format: u16,
+}
+
+/// Store a bundle of the runtime and format `format` names, as [`store_bundle`] stores one, with the
+/// board's format for that runtime asked first.
+///
+/// # Errors
+/// As [`store_image`].
+pub fn store_tagged_bundle(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    bundle: &[u8],
+    format: BundleFormat,
+    out: &mut dyn Write,
+) -> Result<Stored, String> {
+    store_tagged_bundle_worded(transport, session, target, bundle, format, out, Wording::Full)
+}
+
+/// [`store_tagged_bundle`] with the caller's choice of progress detail.
+///
+/// # Errors
+/// As [`store_image`].
+pub fn store_tagged_bundle_worded(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    bundle: &[u8],
+    format: BundleFormat,
+    out: &mut dyn Write,
+    wording: Wording,
+) -> Result<Stored, String> {
+    store_with_clock(transport, session, target, Artifact::Tagged(bundle, format), out, TIMEOUT, wording, Instant::now)
+}
+
 /// What a store puts on a board: a baked C# image, or a Python bundle. The steps are the same, and
 /// the sentences; what differs is how a board's answer about what it holds is compared, and which
 /// message carries the chunks.
@@ -183,12 +251,14 @@ pub fn store_bundle_worded(
 enum Artifact<'a> {
     Image(&'a [u8]),
     Bundle(&'a [u8]),
+    /// A bundle whose runtime and format its caller names.
+    Tagged(&'a [u8], BundleFormat),
 }
 
 impl Artifact<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Image(bytes) | Self::Bundle(bytes) => bytes,
+            Self::Image(bytes) | Self::Bundle(bytes) | Self::Tagged(bytes, _) => bytes,
         }
     }
 
@@ -196,7 +266,7 @@ impl Artifact<'_> {
     fn checksum(&self) -> Option<u64> {
         match self {
             Self::Image(image) => baked_image_checksum(image),
-            Self::Bundle(bundle) => Some(crate::bundle_checksum(bundle)),
+            Self::Bundle(bundle) | Self::Tagged(bundle, _) => Some(crate::bundle_checksum(bundle)),
         }
     }
 
@@ -212,6 +282,12 @@ impl Artifact<'_> {
         let bundle = match self {
             Self::Image(image) => {
                 return crate::image_refusal(image, session.image_format(lamella_wire::msg::tier::CIL));
+            }
+            Self::Tagged(_, format) => {
+                if format.format == LOADS_NONE {
+                    return Some(REBUILD_IMAGE);
+                }
+                return lamella_wire::image_format::refusal(session.image_format(format.tier), format.format);
             }
             Self::Bundle(bundle) => bundle,
         };
@@ -234,7 +310,7 @@ impl Artifact<'_> {
     fn refused(&self, ack: crate::TransferAck, board: Option<&str>) -> String {
         match self {
             Self::Image(_) => ack.describe(board),
-            Self::Bundle(_) => ack.describe_program(board),
+            Self::Bundle(_) | Self::Tagged(..) => ack.describe_program(board),
         }
     }
 
@@ -249,7 +325,7 @@ impl Artifact<'_> {
     ) -> Result<crate::TransferAck, TransportError> {
         match self {
             Self::Image(image) => deploy_image_reporting(transport, DEPLOY_SEQ, image, chunk_len, timeout, caps, report),
-            Self::Bundle(bundle) => {
+            Self::Bundle(bundle) | Self::Tagged(bundle, _) => {
                 crate::deploy_bundle_reporting(transport, DEPLOY_SEQ, bundle, chunk_len, timeout, caps, report)
             }
         }
@@ -1259,8 +1335,8 @@ mod tests {
     }
 
     /// **A BUNDLE THIS LAMELLA DOES NOT BUILD IS REFUSED AS ONE TO REBUILD**, through the library as
-    /// through the `lamella` command: 0.5.0's bundles carry 0x801F, a count this format has not
-    /// reached, so the board's firmware is not the older side, and the answer is the file's.
+    /// through the `lamella` command: a bundle stating 0x801F, a count this format has not reached,
+    /// does not make the board's firmware the older side, and the answer is the file's.
     #[test]
     fn a_bundle_this_lamella_does_not_build_is_refused_as_one_to_rebuild() {
         use lamella_wire::image_format::REBUILD_IMAGE;
@@ -1348,9 +1424,9 @@ mod tests {
     }
 
     /// **AN IMAGE THIS LAMELLA DOES NOT WRITE IS REFUSED AS ONE TO REBUILD, BEFORE THE BOARD IS TAKEN
-    /// BACK**: an image file of another format, 0.5.0's format 1 among them, and bytes without an
-    /// image's magic are no image this host writes, so the answer is the file's, whatever the board
-    /// loads. An image of the format the board loads passes.
+    /// BACK**: an image file of another format, format 1 among them, and bytes without an image's
+    /// magic are no image this host writes, so the answer is the file's, whatever the board loads. An
+    /// image of the format the board loads passes.
     #[test]
     fn an_image_this_lamella_does_not_write_is_refused_as_one_to_rebuild() {
         use lamella_wire::image_format::REBUILD_IMAGE;

@@ -955,7 +955,7 @@ mod tests {
     fn the_interface_naming_cmsis_dap_is_chosen_with_its_own_endpoints_whichever_its_number() {
         for (bridge, dap) in [(0u8, 1u8), (1, 0)] {
             let sysfs = FakeSysfs::new(&format!("two-names-{bridge}"));
-            let device = sysfs.device("1-8", 0x1209, 0x0001, "ABCD1234");
+            let device = sysfs.device("1-8", 0xffff, 0x0001, "ABCD1234");
             FakeSysfs::interface(&device, bridge, (0xFF, 0x00, 0x00), "Bridge");
             FakeSysfs::interface(&device, dap, (0xFF, 0x00, 0x00), "Acme CMSIS-DAP v2");
             let bridge_endpoints: &[u8] = &[0x01, 0x81];
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn with_no_name_the_spec_shape_with_a_pair_is_chosen_and_then_any_pair() {
         let sysfs = FakeSysfs::new("no-names");
-        let device = sysfs.device("1-9", 0x1209, 0x0002, "ABCD1235");
+        let device = sysfs.device("1-9", 0xffff, 0x0002, "ABCD1235");
         for (number, class) in [(0u8, (0xFFu8, 0x10u8, 0xFFu8)), (1, (0xFF, 0x00, 0x00)), (2, (0xFF, 0x00, 0x00))] {
             let directory = nameless_vendor_interface(&device, number);
             FakeSysfs::write(&directory, "bInterfaceSubClass", &format!("{:02x}\n", class.1));
@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     fn a_spec_shaped_interface_keeps_the_descriptors_order_of_endpoints() {
         let sysfs = FakeSysfs::new("swo");
-        let device = sysfs.device("1-10", 0x1209, 0x0003, "ABCD1236");
+        let device = sysfs.device("1-10", 0xffff, 0x0003, "ABCD1236");
         FakeSysfs::interface(&device, 0, (0xFF, 0x00, 0x00), "CMSIS-DAP v2");
         descriptors_of(&device, 2, &[(0, (0xFF, 0, 0), 4, &[0x02, 0x83, 0x81])]);
         let found = only_vendor_device(&sysfs.root);
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn a_missing_product_file_is_absent_only_where_the_descriptors_state_no_string() {
         let sysfs = FakeSysfs::new("product");
-        let device = sysfs.device("1-11", 0x1209, 0x0004, "ABCD1237");
+        let device = sysfs.device("1-11", 0xffff, 0x0004, "ABCD1237");
         FakeSysfs::interface(&device, 0, (0xFF, 0x00, 0x00), "Interface");
         descriptors_of(&device, 2, &[(0, (0xFF, 0, 0), 4, &[0x01, 0x81])]);
         assert!(!only_vendor_device(&sysfs.root).product_is_absent, "the index promises one the kernel could not read");
@@ -1041,7 +1041,7 @@ mod tests {
     #[test]
     fn a_listed_interface_has_its_own_name_and_number() {
         let sysfs = FakeSysfs::new("own-name");
-        let device = sysfs.device("1-12", 0x1209, 0x0005, "ABCD1238");
+        let device = sysfs.device("1-12", 0xffff, 0x0005, "ABCD1238");
         FakeSysfs::interface(&device, 0, (0xFF, 0x42, 0x01), "Zeta");
         FakeSysfs::interface(&device, 1, (0xFF, 0x42, 0x01), "Alpha");
         let class = InterfaceClass { class: 0xFF, subclass: 0x42, protocol: 0x01 };

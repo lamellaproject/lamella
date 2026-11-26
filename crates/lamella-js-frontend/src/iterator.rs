@@ -258,7 +258,12 @@ pub(crate) fn iterate_to_list(
         match iterator_step(interpreter, &mut record) {
             Ok(None) => return Ok(values),
             Ok(Some(result)) => match iterator_value(interpreter, result) {
-                Ok(value) => values.push(value),
+                Ok(value) => {
+                    if let Err(abrupt) = interpreter.grow(&mut values, 1) {
+                        return Err(iterator_close(interpreter, &record, abrupt));
+                    }
+                    values.push(value);
+                }
                 Err(abrupt) => return Err(abrupt),
             },
             Err(abrupt) => return Err(abrupt),
@@ -274,8 +279,8 @@ pub(crate) fn iterate_to_list(
 /// would intercept every iteration result in the realm and leave the object empty.
 pub(crate) fn iter_result(interpreter: &mut Interpreter, value: JsValue, done: bool) -> JsValue {
     let id = interpreter.allocate(Object::new(Some(interpreter.intrinsics.object_prototype)));
-    let _ = interpreter.create_data_property(id, PropertyKey::from_str("value"), value);
-    let _ = interpreter.create_data_property(id, PropertyKey::from_str("done"), JsValue::Boolean(done));
+    interpreter.set_record_field(id, PropertyKey::from_str("value"), value);
+    interpreter.set_record_field(id, PropertyKey::from_str("done"), JsValue::Boolean(done));
     JsValue::Object(id)
 }
 
@@ -365,7 +370,10 @@ fn group_by(
         let key = if by_property {
             match interpreter.to_property_key_value(&key) {
                 Ok(key) => match key {
-                    PropertyKey::String(text) => JsValue::String(text),
+                    PropertyKey::String(text) => match interpreter.key_text_into_value(text) {
+                        Ok(text) => JsValue::String(text),
+                        Err(abrupt) => return Err(iterator_close(interpreter, &record, abrupt)),
+                    },
                     PropertyKey::Symbol(id) => JsValue::Symbol(id),
                 },
                 Err(abrupt) => return Err(iterator_close(interpreter, &record, abrupt)),
@@ -808,7 +816,12 @@ pub(crate) fn array_from(
                 abrupt => return abrupt,
             };
             match map_one(interpreter, &mapper, &this_arg, value, index) {
-                Ok(value) => values.push(value),
+                Ok(value) => {
+                    if let Err(abrupt) = interpreter.grow(&mut values, 1) {
+                        return abrupt;
+                    }
+                    values.push(value);
+                }
                 Err(abrupt) => return abrupt,
             }
             index += 1.0;

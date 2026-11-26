@@ -1,4 +1,5 @@
-//! What the Python firmware's deploy window holds, read from its bytes alone.
+//! What a bundle firmware's deploy window holds, read from its bytes alone: the Python firmware's, and
+//! the JavaScript firmware's, each of which stores one program as a bundle of its own language.
 //!
 //! A stored bundle's header is at the start of the window: the bundle's length and the CRC-32 of its
 //! bytes, both `u32` little-endian. The bundle's bytes begin at `bundle_at`, on a page of their own.

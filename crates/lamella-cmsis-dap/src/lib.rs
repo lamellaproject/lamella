@@ -2273,10 +2273,9 @@ mod tests {
         read_reply((rev << 28) | (((num_code >> 4) & 0x7) << 12) | ((num_code & 0xf) << 4))
     }
 
-    /// Every breakpoint write now costs a preceding `FP_CTRL` READ, because the comparator layout
-    /// is a property of the part rather than of the architecture we assumed. That read is a
-    /// `TAR` write plus a `DRW` read, so it occupies the first two packets and every later index
-    /// here is two further along than it was.
+    /// Every breakpoint write costs a preceding `FP_CTRL` READ, because the comparator layout is a
+    /// property of the part rather than of the architecture. That read is a `TAR` write plus a
+    /// `DRW` read, so it occupies the first two packets and the programming begins at the third.
     #[test]
     fn set_breakpoint_reads_the_revision_then_enables_fpb_and_sets_comp() {
         let ack = echo(proto::cmd::TRANSFER, &[0x01, 0x01]);
@@ -2303,8 +2302,8 @@ mod tests {
     }
 
     /// The capacity comes off the part, so a unit reporting more than four gets more than four --
-    /// and the count is read from the SPLIT field, which is where a 16-comparator part used to
-    /// read back as zero.
+    /// and the count is read from BOTH halves of the SPLIT field, because a 16-comparator part's low
+    /// half is zero and reads back as zero on its own.
     #[test]
     fn a_unit_reporting_more_than_four_comparators_gets_all_of_them_programmed() {
         let ack = echo(proto::cmd::TRANSFER, &[0x01, 0x01]);
@@ -2317,9 +2316,9 @@ mod tests {
         assert_eq!(&dap.transport.sent[35][4..8], &0u32.to_le_bytes());
     }
 
-    /// THE CASE THAT WAS SILENTLY WRONG BEFORE. On a part reporting revision 1 the comparator is
-    /// `BPADDR` in bits [31:1] with no match field, so the V1 word -- which sets bit 30 or 31 and
-    /// drops the address above bit 28 -- would have armed a breakpoint at some other address
+    /// THE CASE THAT WOULD BE SILENTLY WRONG. On a part reporting revision 1 (FPB version 2) the
+    /// comparator is `BPADDR` in bits [31:1] with no match field, so the V1 word -- which sets bit
+    /// 30 or 31 and drops the address above bit 28 -- would arm a breakpoint at some other address
     /// entirely while every transfer acknowledged.
     #[test]
     fn a_revision_2_part_gets_the_bpaddr_layout_and_not_the_match_field() {
@@ -2342,9 +2341,10 @@ mod tests {
         assert!(matches!(dap.set_breakpoint(0x0000_0030), Err(DapError::Device(_))));
     }
 
-    /// AN EMPTY SET LEAVES THE UNIT OFF. Arming anything turns the FPB on and nothing used to turn
-    /// it off again, so "remove my last breakpoint" left the part enabled -- inert, because a
-    /// cleared comparator matches nothing, and still not the state the debugger found.
+    /// AN EMPTY SET LEAVES THE UNIT OFF. Arming anything turns the FPB on, and an empty set clears
+    /// every comparator and turns it off, whatever state it was found in: clearing the comparators
+    /// alone would leave "remove my last breakpoint" with the part enabled -- inert, because a
+    /// cleared comparator matches nothing, and still not off.
     #[test]
     fn an_empty_breakpoint_set_disables_the_unit_rather_than_only_clearing_it() {
         let ack = echo(proto::cmd::TRANSFER, &[0x01, 0x01]);

@@ -850,6 +850,51 @@ impl<'a> Program<'a> {
         self.instantiations_from_program_deriving(&|_| Vec::new())
     }
 
+    /// A delegate allocated inside a closed generic method can have an open constructor
+    /// token in the method body, one whose signature names the method's own type parameters
+    /// (ECMA-335 6th ed II.23.2.12). Its descriptor uses the caller's method arguments.
+    fn method_delegate_roots(&self, methods: &[MonoMethodBody]) -> Vec<TypeArg> {
+        let caller = &self.assemblies[0];
+        let mut roots = Vec::new();
+        for method in methods {
+            let owner_index = match method.owner {
+                BodyOwner::Own => 0,
+                BodyOwner::Reference(ordinal) => usize::from(ordinal) + 1,
+            };
+            let owner = &self.assemblies[owner_index];
+            let Some(body) = owner.method(method.rid).and_then(|m| m.body()) else {
+                continue;
+            };
+            let arguments = method.arguments.iter()
+                .map(|arg| sig_to_type_arg(caller, arg))
+                .collect::<Result<Vec<_>, _>>();
+            let Ok(arguments) = arguments else { continue };
+            for inst in body.code.iter() {
+                if inst.opcode != lamella_cil::Opcode::Newobj {
+                    continue;
+                }
+                let Operand::Token(ctor) = inst.operand else { continue };
+                if ctor.table() != table::MEMBER_REF {
+                    continue;
+                }
+                let Some(member) = owner.member_ref(ctor.row()) else { continue };
+                if member.parent().table() != table::TYPE_SPEC {
+                    continue;
+                }
+                let Ok(open) = self.type_spec(owner, member.parent()) else { continue };
+                let TypeArg::Instance { definition, .. } = &open else { continue };
+                let Some(&(index, row)) = self.definitions.get(definition) else { continue };
+                if self.assemblies[index].type_def(row).is_some_and(|ty| ty.is_delegate())
+                    && let Some(closed) = open.substitute(&[], &arguments)
+                    && closed.is_closed()
+                {
+                    roots.push(closed);
+                }
+            }
+        }
+        roots
+    }
+
     /// [`Self::instantiations_from_program`], widened by what a consumer DERIVES from it, as
     /// [`Self::instantiations_deriving`] widens [`Self::instantiations`].
     ///
@@ -1712,24 +1757,30 @@ pub struct MonoBody {
     pub parameters: Vec<SigType>,
     /// WHICH ASSEMBLY'S METADATA `rid` INDEXES. See [`BodyOwner`].
     pub owner: BodyOwner,
-    /// Whether this entry stands for a declaration with NO CIL -- an ABSTRACT method of the
-    /// definition -- rather than a body to substitute into. The emitter lays a TRAP at its index.
-    ///
-    /// **A DISPATCH TABLE NEEDS A SLOT FOR A DECLARATION THAT HAS NO BODY, and the slot cannot be
-    /// omitted.** A vtable with a slot left out is not a smaller vtable: every slot after it shifts,
-    /// so a `callvirt` computed against the numbering lands on a different method. The plan is where
-    /// the index comes from, so a declaration with no body still needs an entry here -- otherwise
-    /// `instantiation_dispatch` has nothing to name and refuses the whole instantiation, which is
-    /// what stood between this tier and any abstract generic (`EqualityComparer<T>` among them).
-    ///
-    /// **REACHING IT IS IMPOSSIBLE RATHER THAN MERELY UNLIKELY**, which is why a trap is honest and
-    /// not defensive: no instance of an abstract type exists, and a `callvirt` on a real object
-    /// dispatches through THAT object's descriptor -- the concrete derived type's, whose slot holds
-    /// the override. This type's descriptor is read for type tests and as a declared type, neither
-    /// of which touches the vtable. A trap rather than a returning stub because an unreachable slot
-    /// that answers a value is absence rendered as a confident value, which is the shape this
-    /// project has now been bitten by four times.
+    /// An abstract class method or an unsupported asynchronous delegate method reserves a
+    /// virtual slot (ECMA-335 6th ed II.10.3, II.14.6). The emitter places a trap at that index
+    /// to preserve slot numbering.
     pub declaration_only: bool,
+}
+
+/// A planned method either has an implementation or reserves a dispatch slot (ECMA-335 6th ed
+/// II.10.3). Interface declarations use the interface table and need no class slot (II.12.2).
+fn planned_declaration_only(
+    method: &Method<'_>,
+    is_interface: bool,
+    is_delegate: bool,
+) -> Option<bool> {
+    if method.body().is_some() {
+        return Some(false);
+    }
+    if is_delegate && method.is_virtual() && method.is_runtime_impl() {
+        return match method.name()? {
+            "Invoke" => Some(false),
+            "BeginInvoke" | "EndInvoke" => Some(true),
+            _ => None,
+        };
+    }
+    (method.is_abstract() && !is_interface).then_some(true)
 }
 
 /// Which assembly declares the definition whose CIL a [`MonoBody`] lowers.
@@ -1893,9 +1944,9 @@ impl MonoPlan {
     /// `first_index` is `max_rid + 1` for the module being built: every rid up to `max_rid` is a
     /// method's slot, so the first free index is the one after it.
     ///
-    /// Every instantiation the assembly SPELLS (a `TypeSpec` row) that is closed and whose definition
-    /// this assembly declares contributes one body per method the definition declares WITH A BODY --
-    /// an abstract or extern method has no CIL to substitute into and no body to emit.
+    /// Each closed type contributes its managed methods and the virtual slots its class
+    /// descriptor needs, including the runtime implementation of a delegate's `Invoke`
+    /// (ECMA-335 6th ed II.14.6).
     ///
     /// **An UNDECODABLE method signature REFUSES the whole plan rather than skipping the method.**
     /// A skipped method cannot be keyed, so a call to it would bind to a same-named sibling -- the
@@ -1924,20 +1975,14 @@ impl MonoPlan {
     /// **AN INSTANTIATION WHOSE ARGUMENTS CANNOT BE EXPRESSED IS SKIPPED, NOT GUESSED AT.** The call
     /// site then stays exactly as refused as it is today, which is the direction that cannot put a
     /// wrong type in an image.
-    fn extend_with_closure<'a>(
+    fn extend_with_instantiations<'a>(
         assembly: &Assembly<'a>,
         references: &[&Assembly<'a>],
         bodies: &mut Vec<MonoBody>,
         seen: &mut BTreeSet<Box<str>>,
         next: &mut u32,
-    ) -> Result<(), Refusal> {
-        let mut assemblies: Vec<Assembly<'a>> = Vec::with_capacity(1 + references.len());
-        assemblies.push(*assembly);
-        assemblies.extend(references.iter().map(|reference| **reference));
-        let walk = Program::new(&assemblies);
-        let Ok(closed) = walk.instantiations_from_program() else {
-            return Ok(());
-        };
+        closed: Vec<Instantiation>,
+    ) {
         let mut tokens: BTreeMap<String, Token> = BTreeMap::new();
         for type_ref in assembly.type_refs() {
             if let Some(name) = type_def_full_name(assembly, type_ref.token()) {
@@ -1976,12 +2021,13 @@ impl MonoPlan {
                 (BodyOwner::Reference(ordinal), type_def)
             };
             seen.insert(instantiation.name.clone());
+            let is_delegate = type_def.is_delegate();
             for method in type_def.methods() {
-                let declaration_only =
-                    method.body().is_none() && method.is_abstract() && !type_def.is_interface();
-                if method.body().is_none() && !declaration_only {
+                let Some(declaration_only) =
+                    planned_declaration_only(&method, type_def.is_interface(), is_delegate)
+                else {
                     continue;
-                }
+                };
                 let Some(method_name) = method.name() else {
                     continue;
                 };
@@ -2003,7 +2049,6 @@ impl MonoPlan {
                 *next += 1;
             }
         }
-        Ok(())
     }
 
     /// [`for_assembly`](Self::for_assembly), with the REFERENCES available so an instantiation of a
@@ -2074,12 +2119,13 @@ impl MonoPlan {
             } else {
                 continue;
             };
+            let is_delegate = type_def.is_delegate();
             for method in type_def.methods() {
-                let declaration_only =
-                    method.body().is_none() && method.is_abstract() && !type_def.is_interface();
-                if method.body().is_none() && !declaration_only {
+                let Some(declaration_only) =
+                    planned_declaration_only(&method, type_def.is_interface(), is_delegate)
+                else {
                     continue;
-                }
+                };
                 let method_name = method
                     .name()
                     .ok_or_else(|| undecodable("monomorphized method name"))?;
@@ -2102,8 +2148,19 @@ impl MonoPlan {
                 next += 1;
             }
         }
-        Self::extend_with_closure(assembly, references, &mut bodies, &mut seen, &mut next)?;
+        let mut assemblies = Vec::with_capacity(1 + references.len());
+        assemblies.push(*assembly);
+        assemblies.extend(references.iter().map(|reference| **reference));
+        let program = Program::new(&assemblies);
+        if let Ok(closed) = program.instantiations_from_program() {
+            Self::extend_with_instantiations(assembly, references, &mut bodies, &mut seen, &mut next, closed);
+        }
         let axis = Self::method_axis(assembly, references, &mut next)?;
+        let delegates = program.method_delegate_roots(&axis.method_bodies);
+        if !delegates.is_empty() {
+            let closed = program.close(delegates, &|_| Vec::new())?;
+            Self::extend_with_instantiations(assembly, references, &mut bodies, &mut seen, &mut next, closed);
+        }
         Ok(MonoPlan {
             bodies,
             method_bodies: axis.method_bodies,
@@ -2682,9 +2739,8 @@ mod tests {
     }
 
     /// A plan entry, so the LOOKUP can be tested without a generic-bearing assembly. Building the
-    /// plan needs one (no fixture in this tree declares generics -- see
-    /// `examples/dump-mono-bodies`); deciding which entry a call site binds to does not, and that
-    /// decision is where a wrong answer would be silent.
+    /// plan needs one; deciding which entry a call site binds to does not, and that decision is
+    /// where a wrong answer would be silent.
     fn body(index: u32, instantiation: &str, name: &str, parameters: Vec<SigType>) -> MonoBody {
         MonoBody {
             index,
@@ -2981,7 +3037,7 @@ mod tests {
     }
 
     /// A `MethodSpec`'s arguments are CONSECUTIVE in one blob, so the decoder must stop each type at
-    /// its own end and not run into the next. This module depends on that and no longer implements
+    /// its own end and not run into the next. This module depends on that and does not implement
     /// it, so the pin is on the CONTRACT rather than on the code.
     ///
     /// **`C<int>` followed by `string` is the row that matters.** A `GenericInst` is the only

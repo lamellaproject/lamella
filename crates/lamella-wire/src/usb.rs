@@ -11,41 +11,15 @@
 /// device has until the protocol gets a chance to speak.
 pub const VID: u16 = 0x39E9;
 
-/// The vendor id the Link enumerated under before it had one of its own: the shared open-source
-/// vendor id used by hobby and prototype devices.
+/// Whether a `(vendor_id, product_id)` pair is a Lamella Link: [`VID`] and [`PID`], and nothing
+/// else.
 ///
-/// **A device carries the identity it was FLASHED with**, so a board programmed under this pair
-/// keeps answering to it until it is next flashed. It is kept here so a host can FIND such a board
-/// and say what it is: a scan matching only the current pair would not report an older board as
-/// old, it would not report it at all, and a board that is not found is a board nobody thinks to
-/// reprogram.
-pub const LEGACY_VID: u16 = 0x1209;
-
-/// Which vendor id a board answered to: the Link's own, or the one it used beforehand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkIdentity {
-    /// The Link's own vendor id.
-    Current,
-    /// The shared vendor id used before the Link had one, so the firmware predates the change.
-    Legacy,
-}
-
-/// Whether a `(vendor_id, product_id)` pair is a Lamella Link at all, and which era it is from.
-///
-/// ONE definition, because two things act on it -- what a scan KEEPS and what a picker SAYS -- and a
-/// rule with two implementations gains its next case in one of them. Here that case is a whole era
-/// of boards: a filter written against the current pair alone drops them, and a renderer written
-/// against the current pair alone cannot explain the ones it is handed.
+/// ONE definition, because more than one thing acts on it -- what a scan KEEPS, and what a probe
+/// listing sets aside as a board rather than a probe -- and a rule with two implementations gains
+/// its next case in one of them.
 #[must_use]
-pub const fn identify(vendor_id: u16, product_id: u16) -> Option<LinkIdentity> {
-    if product_id != PID {
-        return None;
-    }
-    match vendor_id {
-        VID => Some(LinkIdentity::Current),
-        LEGACY_VID => Some(LinkIdentity::Legacy),
-        _ => None,
-    }
+pub const fn is_link(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == VID && product_id == PID
 }
 /// Product id: the Lamella Link vendor-specific bulk interface.
 ///

@@ -14,11 +14,12 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
     Image,
-    Bundle,
+    /// A bundle of the language whose runtime is this tier.
+    Bundle(u8),
 }
 
-/// Compile a C# program, store it on the named board, and follow it to its end. A Python program
-/// takes [`run_python_on_target`], which every build has.
+/// Compile a C# program, store it on the named board, and follow it to its end. A program of a
+/// language a board runs as a bundle takes [`run_bundle_on_target`], which every build has.
 #[cfg(feature = "bake")]
 pub fn run_on_target(path: &Path, target: &str, folders: &crate::folders::Folders) -> Ended {
     let board = match crate::project::BoardCheck::for_file("run", path) {
@@ -53,25 +54,35 @@ pub fn run_image_on_target(
         &mut std::io::stdout(), &mut err, &mut std::io::stderr(), &mut crate::ending::watch_for_ctrl_c, &crate::ending::ctrl_c_pressed)
 }
 
-/// Compile a Python program into a bundle for the board that answers, store it there, and follow it
-/// to its end, as a C# program is followed. Nothing here is behind `bake`: a bundle is not baked.
-pub(crate) fn run_python_on_target(path: &Path, target: &str) -> Ended {
+/// Build a program of `language` into a bundle for the board that answers, store it there, and
+/// follow it to its end, as a C# program is followed. Nothing here is behind `bake`: a bundle is not
+/// baked.
+pub(crate) fn run_bundle_on_target(language: &'static crate::bundle_on_device::Language, path: &Path, target: &str) -> Ended {
     let mut err = std::io::stderr();
-    if crate::python_on_device::is_bundle(path) {
+    if crate::bundle_on_device::is_bundle(path) {
         full_failure(&mut err, &format!(
-            "lamella run: {} is a Python bundle, and a run builds its program from source. A bundle is stored \
+            "lamella run: {} is a {} bundle, and a run builds its program from source. A bundle is stored \
              on a board and started there by deploy:\n    lamella deploy {} --device {target}",
             path.display(),
+            language.name,
             path.display()
         ));
         return Ended::Failed;
     }
-    let (mut transport, session) = match crate::deploy::connect_checked("run", target, on_device::run_caps(), None) {
+    let opened = crate::bundle_on_device::before_the_board(language, "run", path, || {
+        crate::deploy::connect_checked("run", target, on_device::run_caps(), None)
+    });
+    let (early, connected) = match opened {
+        Ok(both) => both,
+        Err(refusal) => { full_failure(&mut err, &refusal); return Ended::Failed; }
+    };
+    let (mut transport, session) = match connected {
         Ok(connected) => connected,
         Err(refusal) => { full_failure(&mut err, &refusal); return Ended::Failed; }
     };
+    let image_for = move |answered: Option<&str>| early.bundle(language, "run", path, answered);
     run_connected(path, target, &mut transport, &session, |_| None,
-        |answered| crate::python_on_device::bundle_for("run", path, answered), Wording::Full, Sent::Bundle,
+        image_for, Wording::Full, Sent::Bundle(language.tier),
         &mut std::io::stdout(), &mut err, &mut std::io::stderr(), &mut crate::ending::watch_for_ctrl_c, &crate::ending::ctrl_c_pressed)
 }
 
@@ -94,8 +105,11 @@ fn run_connected(
 ) -> Ended {
     let program = path.display().to_string();
     let takes = match sent {
-        Sent::Image => crate::python_on_device::takes_csharp("run", &program, target, session),
-        Sent::Bundle => crate::python_on_device::takes_python("run", path, target, session),
+        Sent::Image => crate::bundle_on_device::takes_csharp("run", &program, target, session),
+        Sent::Bundle(tier) => match crate::bundle_on_device::by_tier(tier) {
+            Some(language) => crate::bundle_on_device::takes(language, "run", path, target, session),
+            None => Err(format!("lamella run: {program} is no program of a language a board runs as a bundle.")),
+        },
     };
     if let Err(refusal) = takes {
         failure(err, &refusal, wording);
@@ -115,7 +129,12 @@ fn run_connected(
     }
     let stored = match sent {
         Sent::Image => on_device::store_image_worded(transport, session, target, &image, err, wording),
-        Sent::Bundle => on_device::store_bundle_worded(transport, session, target, &image, err, wording),
+        Sent::Bundle(tier) => match crate::bundle_on_device::by_tier(tier) {
+            Some(language) => on_device::store_tagged_bundle_worded(
+                transport, session, target, &image, crate::bundle_on_device::format_of(language), err, wording,
+            ),
+            None => Err(format!("{program} is no program of a language a board runs as a bundle.")),
+        },
     };
     if let Err(refusal) = stored {
         failure(err, &refusal, wording);
@@ -159,15 +178,24 @@ fn report_end(end: &RunEnd, target: &str, err: &mut dyn Write, wording: Wording,
 /// `run --device`'s wording for a source it cannot compile.
 ///
 /// **IT IS NOT `deploy`'s SENTENCE AND MUST NOT BECOME IT.** `deploy` says `--board` builds an
-/// image ahead of time, which is false for this verb, whose other mode runs the program on THIS
-/// machine. That is the one mode a Python program does have here, so it is the one named. A shared
-/// sentence would point the reader at something this verb cannot do.
+/// image ahead of time, which is false for this verb. A Python program runs here two ways -- on a
+/// board whose Lamella firmware runs Python (`--device`) and on THIS machine -- and those two are
+/// named. A shared sentence would point the reader at something this verb cannot do.
 #[cfg(feature = "bake")]
 fn cannot_run_on_a_target(path: &Path, what: &crate::deploy::Uncompilable) -> String {
     match what {
         crate::deploy::Uncompilable::Python => format!(
             "lamella run: {} is a Python program, which this route does not build. It runs on a \
              board whose\nLamella firmware runs Python, and on this machine:\n\
+             \x20   lamella run {} --device <device>\n\
+             \x20   lamella run {}",
+            path.display(),
+            path.display(),
+            path.display()
+        ),
+        crate::deploy::Uncompilable::JavaScript => format!(
+            "lamella run: {} is a JavaScript program, which this route does not build. It runs on a \
+             board whose\nLamella firmware runs JavaScript, and on this machine:\n\
              \x20   lamella run {} --device <device>\n\
              \x20   lamella run {}",
             path.display(),
@@ -191,7 +219,9 @@ pub fn forever_warning() -> String {
     "The program is deployed to the board and stays there: the board runs it at every reset\nuntil \
      another is deployed. A program that loops forever runs until you stop this tool, and\nstopping \
      it may leave the program running; the next `lamella run` or `lamella deploy` takes\nthe board \
-     back."
+     back. A Python program that is still running hears the link only when it prints,\nsleeps for a \
+     nanosecond or more (`time.sleep(0)` does not) or waits on the network: while it\nruns and does \
+     none of those, it is not taken back, and a reset runs it again."
         .to_owned()
 }
 
@@ -388,7 +418,7 @@ mod tests {
         bundle[..4].copy_from_slice(&lamella_py_bytecode::MAGIC);
         bundle[4..6].copy_from_slice(&lamella_py_bytecode::BUNDLE_FORMAT_VERSION.to_le_bytes());
         let ended = run_connected(Path::new("app.py"), "usb", &mut board, &python_session(), |_| None,
-            |_| Ok(bundle), Wording::Brief, Sent::Bundle, &mut out, &mut err, &mut program_err,
+            |_| Ok(bundle), Wording::Brief, Sent::Bundle(lamella_wire::msg::tier::PYTHON), &mut out, &mut err, &mut program_err,
             &mut || true, &|| false);
         assert_eq!(ended, Ended::Program(3));
         assert!(board.requests.contains(&deploy::DEPLOY_BUNDLE), "{:?}", board.requests);
@@ -406,7 +436,7 @@ mod tests {
             session
         };
         for (path, sent, session, said) in [
-            ("app.py", Sent::Bundle, csharp_board, "app.py is a Python program, and the board at usb runs C# programs."),
+            ("app.py", Sent::Bundle(lamella_wire::msg::tier::PYTHON), csharp_board, "app.py is a Python program, and the board at usb runs C# programs."),
             ("App.cs", Sent::Image, python_session(), "App.cs is C#, and the board at usb runs Python programs."),
         ] {
             let mut board = Board::new(None);
@@ -445,7 +475,7 @@ mod tests {
     #[test]
     fn a_python_run_a_trap_ended_is_said_without_the_csharp_table() {
         let mut err = Vec::new();
-        let ended = report_end(&RunEnd::Trapped(1), "usb", &mut err, Wording::Full, Sent::Bundle);
+        let ended = report_end(&RunEnd::Trapped(1), "usb", &mut err, Wording::Full, Sent::Bundle(lamella_wire::msg::tier::PYTHON));
         assert_eq!(ended, Ended::Stopped(1));
         let err = String::from_utf8(err).unwrap();
         assert_eq!(err, "The program stopped with code 1: it trapped, as reported above.\n");
@@ -460,21 +490,28 @@ mod tests {
         assert!(flat.contains("may leave the program running"), "the cost: {text}");
         assert!(flat.contains("takes the board back"), "the recovery: {text}");
         assert!(flat.contains("runs it at every reset"), "and what stays on the board: {text}");
+        for words in [
+            "A Python program that is still running hears the link only when it prints,",
+            "sleeps for a nanosecond or more (`time.sleep(0)` does not) or waits on the network:",
+            "while it runs and does none of those, it is not taken back, and a reset runs it again.",
+        ] {
+            assert!(flat.contains(words), "the Python limit: {text}");
+        }
         let mut said = Vec::new();
         say(&mut said, &text);
         let said = String::from_utf8(said).expect("text");
         assert!(said.lines().all(|line| line.chars().count() <= 100), "{said}");
     }
 
-    /// **A REFUSAL RECOMMENDS ONLY WHAT THIS TOOL STILL TAKES.** `run --board` was removed, and a
-    /// Python program's refusal went on recommending it, so a reader who followed it met a second
-    /// refusal for the flag the first one told them to type.
+    /// **A REFUSAL RECOMMENDS ONLY WHAT THIS TOOL TAKES.** One that recommends a flag the tool does
+    /// not take sends a reader who follows it to a second refusal, for the flag the first one told
+    /// them to type.
     #[cfg(feature = "bake")]
     #[test]
     fn a_python_program_is_pointed_at_a_run_this_tool_still_takes() {
         let text =
             cannot_run_on_a_target(Path::new("app.py"), &crate::deploy::Uncompilable::Python);
-        assert!(!text.contains("--board"), "a removed flag: {text}");
+        assert!(!text.contains("--board"), "`run` takes no --board: {text}");
         assert!(
             text.contains("lamella run app.py") && text.contains("on this machine"),
             "the run that works: {text}"

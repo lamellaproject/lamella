@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use lamella_ir::{BasicBlock, BinOp, BlockId, CmpOp, Function, Inst, MirType, Terminator, ValueId};
 
-use crate::resolver::ELEMENT_KIND_UTF16_UNIT;
+use crate::resolver::ELEMENT_KIND_UTF16_STRING;
 
 pub(crate) use crate::resolver::STORAGE_IS_BYTES;
 
@@ -20,10 +20,11 @@ pub(crate) use crate::resolver::STORAGE_IS_BYTES;
 /// layout is written down, so the three backends emit the same bytes by construction rather than by
 /// three transcriptions agreeing.
 ///
-/// - default (UTF-16): `[u32 unit_count][u16 units...]`
+/// - UTF-16 storage uses `[u32 unit_count][u16 units...][u16 zero]`.
 /// - `string-utf8` / `string-utf8-wtf8`: `[u32 unit_count][u32 byte_len][bytes...]`
 ///
-/// `unit_count` leads in BOTH, because `String.Length` is the UTF-16 unit count in every tier -- the
+/// `unit_count` leads in BOTH, because `String.Length` is the UTF-16 unit count in every tier
+/// (ECMA-335 6th ed IV.5.3, `String.Length`; a `char` is 16 bits, I.8.2.2) -- the
 /// encoding changes the storage, never the managed semantics.
 pub(crate) fn string_blob_bytes(utf16: &[u16]) -> Result<Vec<u8>, UnencodableUnit> {
     let mut blob = Vec::new();
@@ -36,6 +37,7 @@ pub(crate) fn string_blob_bytes(utf16: &[u16]) -> Result<Vec<u8>, UnencodableUni
         for &unit in utf16 {
             blob.extend_from_slice(&unit.to_le_bytes());
         }
+        blob.extend_from_slice(&0u16.to_le_bytes());
     }
     Ok(blob)
 }
@@ -422,107 +424,80 @@ fn storage_address(insts: &mut Vec<(ValueId, Inst)>, next: &mut u32, s: ValueId)
     start
 }
 
-/// Emits a runtime-BUILT string's allocation, binding `result` to a fresh `System.String` object of
-/// `unit_count` UTF-16 units, and writes the storage header word(s) the tier defines.
-///
-/// This is the RUN-TIME twin of [`string_blob_bytes`], which lays a literal's header at build time --
-/// and it is the only other place the AOT decides a string's layout, so the two answer the same
-/// question the same way: the unit count leads in every tier, and a byte tier carries a second
-/// `byte_len` word before its storage.
-///
-/// `AllocDescribed` rather than `AllocArray`, and that is the whole point rather than a detail: an
-/// `AllocArray` names the type by a SYNTHETIC array handle, so a built string carried an ARRAY's
-/// descriptor -- `s.ToString()` dispatched through `System.Array`'s vtable and `o is string` on one
-/// answered FALSE. Only `AllocDescribed` can both name `System.String` (through `TypeDescAddr`, which
-/// lays the type's ONE canonical descriptor) and take a RUN-TIME payload size, which the byte tiers
-/// need because their storage length is not a function of the unit count.
-///
-/// `byte_len` is `Some` exactly under a byte tier, where it is the storage length -- the payload is
-/// then `8 + byte_len` and both header words are written; `None` under the default tier, where the
-/// payload is `4 + unit_count * 2` and there is only the count word.
-///
-/// Every value appended is an `i32`; `next` advances past them so the caller extends `value_types` by
-/// the same count. Values are numbered in EMISSION order, so a definition never follows its use.
+/// Allocates string storage and writes the length. UTF-16 strings include a zero code unit
+/// at the end so a pinned pointer can read through the terminator (ECMA-334 2nd ed 25.6;
+/// 4th ed 27.6).
+/// A linked image supplies the string descriptor. A flat image uses an anonymous buffer.
 fn emit_string_alloc(
     insts: &mut Vec<(ValueId, Inst)>,
     next: &mut u32,
     result: ValueId,
-    string: u32,
-    unit_count: ValueId,
-    byte_len: Option<ValueId>,
+    string: Option<u32>,
+    units: ValueId,
+    bytes: Option<ValueId>,
 ) {
-    let i32t = MirType::I32;
     let mut fresh = || {
         let id = ValueId(*next);
         *next += 1;
         id
     };
-    let add = |lhs, rhs| Inst::Binary {
-        op: BinOp::Add,
-        lhs,
-        rhs,
-    };
-    let payload = match byte_len {
-        Some(bytes) => {
-            let eight = fresh();
-            insts.push((eight, Inst::ConstInt { ty: i32t, value: 8 }));
-            let payload = fresh();
-            insts.push((payload, add(bytes, eight)));
-            payload
-        }
+    let constant = |value| Inst::ConstInt { ty: MirType::I32, value };
+    let binary = |op, lhs, rhs| Inst::Binary { op, lhs, rhs };
+    let capacity = match bytes {
+        Some(len) => len,
         None => {
-            let two = fresh();
-            insts.push((two, Inst::ConstInt { ty: i32t, value: 2 }));
-            let scaled = fresh();
-            insts.push((
-                scaled,
-                Inst::Binary {
-                    op: BinOp::Mul,
-                    lhs: unit_count,
-                    rhs: two,
-                },
-            ));
-            let four = fresh();
-            insts.push((four, Inst::ConstInt { ty: i32t, value: 4 }));
-            let payload = fresh();
-            insts.push((payload, add(scaled, four)));
-            payload
+            let one = fresh();
+            insts.push((one, constant(1)));
+            let count = fresh();
+            insts.push((count, binary(BinOp::Add, units, one)));
+            count
         }
     };
-    let desc = fresh();
-    insts.push((
-        desc,
-        Inst::TypeDescAddr {
-            handle: lamella_ir::TypeHandle(string),
-        },
-    ));
-    insts.push((
-        result,
-        Inst::AllocDescribed {
-            descriptor: desc,
-            payload_size: payload,
-        },
-    ));
-    let unit_store = fresh();
-    insts.push((
-        unit_store,
-        Inst::FieldStore {
-            base: result,
-            offset: 0,
-            value: unit_count,
-        },
-    ));
-    if let Some(bytes) = byte_len {
-        let byte_store = fresh();
-        insts.push((
-            byte_store,
-            Inst::FieldStore {
-                base: result,
-                offset: 4,
-                value: bytes,
-            },
-        ));
+    if let Some(handle) = string {
+        let storage = if bytes.is_some() {
+            capacity
+        } else {
+            let two = fresh();
+            insts.push((two, constant(2)));
+            let size = fresh();
+            insts.push((size, binary(BinOp::Mul, capacity, two)));
+            size
+        };
+        let header = fresh();
+        insts.push((header, constant(if bytes.is_some() { 8 } else { 4 })));
+        let payload = fresh();
+        insts.push((payload, binary(BinOp::Add, storage, header)));
+        let descriptor = fresh();
+        insts.push((descriptor, Inst::TypeDescAddr { handle: lamella_ir::TypeHandle(handle) }));
+        insts.push((result, Inst::AllocDescribed { descriptor, payload_size: payload }));
+        if bytes.is_none() {
+            insts.push((fresh(), Inst::FieldStore { base: result, offset: 0, value: capacity }));
+        }
+    } else {
+        debug_assert!(bytes.is_none());
+        insts.push((result, Inst::AllocArray {
+            handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_UTF16_STRING),
+            element: None,
+            length: capacity,
+            element_size: 2,
+            element_kind: ELEMENT_KIND_UTF16_STRING,
+            element_cast_class: crate::resolver::ARRAY_CAST_CLASS_NONE,
+        }));
     }
+    if let Some(len) = bytes {
+        insts.push((fresh(), Inst::FieldStore { base: result, offset: 4, value: len }));
+    } else {
+        // The capacity includes the terminator while the checked store writes it.
+        let zero = fresh();
+        insts.push((zero, constant(0)));
+        insts.push((fresh(), Inst::ArrayStore {
+            array: result,
+            index: units,
+            value: zero,
+            element_size: 2,
+        }));
+    }
+    insts.push((fresh(), Inst::FieldStore { base: result, offset: 0, value: units }));
 }
 
 /// The `__int_to_string(v) -> ObjectRef` helper: formats a signed i32 as decimal. Branchlessly splits
@@ -532,7 +507,7 @@ fn emit_string_alloc(
 /// Built as MIR so it reloops + lowers like any function (uses Div/Rem).
 ///
 /// `string` is `System.String`'s handle where this build can name the type; see
-/// [`string_concat_mir`] for what that changes and why `None` keeps the old body verbatim.
+/// [`string_concat_mir`] for the corresponding storage layouts.
 fn int_to_string_mir(string: Option<u32>) -> Function {
     let i32t = MirType::I32;
     let objt = MirType::ObjectRef;
@@ -599,21 +574,7 @@ fn int_to_string_mir(string: Option<u32>) -> Function {
             },
             BasicBlock {
                 params: Vec::new(),
-                insts: vec![
-                    (v(18), bin(BinOp::Add, v(13), v(10))),
-                    (
-                        v(19),
-                        Inst::AllocArray {
-                            handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_UTF16_UNIT),
-                            element: None,
-                            length: v(18),
-                            element_size: 2,
-                            element_kind: ELEMENT_KIND_UTF16_UNIT,
-                            element_cast_class: crate::resolver::ARRAY_CAST_CLASS_NONE,
-                        },
-                    ),
-                    (v(20), bin(BinOp::Sub, v(18), v(2))),
-                ],
+                insts: Vec::new(),
                 terminator: Some(jump(4, vec![v(20), v(9)])),
             },
             BasicBlock {
@@ -649,9 +610,7 @@ fn int_to_string_mir(string: Option<u32>) -> Function {
             },
         ],
     };
-    if let Some(handle) = string {
-        patch_int_to_string_for_string(&mut f, handle);
-    }
+    patch_int_to_string_for_string(&mut f, string);
     f
 }
 
@@ -664,7 +623,8 @@ fn int_to_string_mir(string: Option<u32>) -> Function {
 /// helper writes is an ASCII digit or `-`, so the byte length EQUALS the unit count and one UTF-16 unit
 /// is one storage byte. That is why `byte_len` is the same value as the unit count here, where
 /// [`patch_string_concat_for_string`] has to read a second word.
-fn patch_int_to_string_for_string(f: &mut Function, handle: u32) {
+fn patch_int_to_string_for_string(f: &mut Function, string: Option<u32>) {
+    let byte_storage = string.is_some() && STORAGE_IS_BYTES;
     let i32t = MirType::I32;
     let mut next = f.value_types.len() as u32;
     let (total, sign, one, dash, result) =
@@ -687,12 +647,12 @@ fn patch_int_to_string_for_string(f: &mut Function, handle: u32) {
         &mut insts,
         &mut next,
         result,
-        handle,
+        string,
         total,
-        STORAGE_IS_BYTES.then_some(total),
+        byte_storage.then_some(total),
     );
     let mut storage = ValueId(next);
-    if STORAGE_IS_BYTES {
+    if byte_storage {
         storage = storage_address(&mut insts, &mut next, result);
     }
     insts.push((
@@ -705,7 +665,7 @@ fn patch_int_to_string_for_string(f: &mut Function, handle: u32) {
     ));
     f.blocks[3].insts = insts;
 
-    if STORAGE_IS_BYTES {
+    if byte_storage {
         let at = ValueId(next);
         next += 1;
         f.blocks[5].insts = vec![
@@ -757,11 +717,7 @@ fn patch_int_to_string_for_string(f: &mut Function, handle: u32) {
         .extend(core::iter::repeat_n(i32t, (next as usize) - f.value_types.len()));
 }
 
-/// The value-id base the null-substitution prologue occupies in `__string_concat`: just past the
-/// hand-numbered `0..=20` the body uses. **BOTH block-0 builders must pass this same base** --
-/// [`string_concat_mir`] lays the prologue and the copy loops name its results, and
-/// [`patch_string_concat_for_string`] REPLACES block 0 wholesale, so it has to re-emit the identical
-/// values at the identical ids or the loops read definitions that no longer exist.
+/// The first value ID after the concatenation loop's operands and temporaries.
 const CONCAT_GUARD_BASE: u32 = 21;
 /// How many value ids [`null_safe_concat_operands`] consumes from its base.
 const CONCAT_GUARD_VALUES: u32 = 18;
@@ -882,20 +838,14 @@ fn concat_guard_types() -> Vec<MirType> {
 /// The `__string_concat(a, b) -> ObjectRef` helper: allocates a `[u32 unit_count][u16 units]` blob of
 /// `a.length + b.length` units (an `AllocArray` of element size 2, which stores the count word) and
 /// copies a's then b's units in with two length-2 array-copy loops. A NULL operand contributes the
-/// empty string, as in .NET -- see [`null_safe_concat_operands`].
+/// empty string (ECMA-335 6th ed IV.5.3, `String.Concat`) -- see [`null_safe_concat_operands`].
 ///
-/// `string` is `System.String`'s handle where the build can name the type. With it the result is a real
-/// `System.String` object rather than a synthetic UTF-16-unit array (see [`emit_string_alloc`]), and
-/// under a byte tier the storage is the byte layout as well. `None` -- the FLAT/monolithic path, which
-/// has no linker, lays no canonical descriptors and gives a literal no object header either -- keeps
-/// this body exactly as it was: the two travel together because both need a nameable `System.String`,
-/// and under a byte tier the descriptor says "cannot stride", so unit storage under it would be a heap
-/// object nothing can size.
+/// A linked build names the result with its `System.String` descriptor. A flat build uses
+/// a buffer of UTF-16 units with the same count and terminator.
 fn string_concat_mir(string: Option<u32>) -> Function {
     let i32t = MirType::I32;
     let objt = MirType::ObjectRef;
     let ci = |v: i64| Inst::ConstInt { ty: i32t, value: v };
-    let len = |s| Inst::FieldLoad { base: s, offset: 0 };
     let unit = |array, index| Inst::ArrayLoad {
         array,
         index,
@@ -930,8 +880,6 @@ fn string_concat_mir(string: Option<u32>) -> Function {
         value_types.len() as u32,
         CONCAT_GUARD_BASE + CONCAT_GUARD_VALUES
     );
-    let mut block0 = guard;
-    block0.extend([(v(2), len(a_safe)), (v(3), len(b_safe))]);
     let mut f = Function {
         params: vec![objt, objt],
         ret: Some(objt),
@@ -940,21 +888,7 @@ fn string_concat_mir(string: Option<u32>) -> Function {
         blocks: vec![
             BasicBlock {
                 params: vec![v(0), v(1)],
-                insts: vec![
-                    (v(4), add(v(2), v(3))),
-                    (
-                        v(5),
-                        Inst::AllocArray {
-                            handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_UTF16_UNIT),
-                            element: None,
-                            length: v(4),
-                            element_size: 2,
-                            element_kind: ELEMENT_KIND_UTF16_UNIT,
-                            element_cast_class: crate::resolver::ARRAY_CAST_CLASS_NONE,
-                        },
-                    ),
-                    (v(6), ci(0)),
-                ],
+                insts: Vec::new(),
                 terminator: Some(Terminator::Jump {
                     target: BlockId(1),
                     args: vec![v(6)],
@@ -1024,10 +958,7 @@ fn string_concat_mir(string: Option<u32>) -> Function {
             },
         ],
     };
-    f.blocks[0].insts.splice(0..0, block0);
-    if let Some(handle) = string {
-        patch_string_concat_for_string(&mut f, handle);
-    }
+    patch_string_concat_for_string(&mut f, string, guard, a_safe, b_safe);
     f
 }
 
@@ -1053,7 +984,14 @@ fn string_concat_mir(string: Option<u32>) -> Function {
 /// them -- for that one input. Sizing, tracing and `Length` are unaffected. Combining would need a
 /// seam test over the last and first three bytes; it is a separate change and `string-utf8-wtf8` is
 /// enabled by nothing in the tree.
-fn patch_string_concat_for_string(f: &mut Function, handle: u32) {
+fn patch_string_concat_for_string(
+    f: &mut Function,
+    string: Option<u32>,
+    mut insts: Vec<(ValueId, Inst)>,
+    a_safe: ValueId,
+    b_safe: ValueId,
+) {
+    let byte_storage = string.is_some() && STORAGE_IS_BYTES;
     let i32t = MirType::I32;
     let mut next = f.value_types.len() as u32;
     let (la, lb, units, result) = (ValueId(2), ValueId(3), ValueId(4), ValueId(5));
@@ -1064,11 +1002,10 @@ fn patch_string_concat_for_string(f: &mut Function, handle: u32) {
     };
     let count = |s| Inst::FieldLoad { base: s, offset: 0 };
 
-    let (mut insts, a_safe, b_safe) = null_safe_concat_operands(CONCAT_GUARD_BASE);
     insts.extend([(la, count(a_safe)), (lb, count(b_safe)), (units, add(la, lb))]);
     let (bytes_a, bytes_b) = (ValueId(next), ValueId(next + 1));
     let total_bytes = ValueId(next + 2);
-    let byte_len = if STORAGE_IS_BYTES {
+    let byte_len = if byte_storage {
         next += 3;
         insts.push((bytes_a, Inst::FieldLoad { base: a_safe, offset: 4 }));
         insts.push((bytes_b, Inst::FieldLoad { base: b_safe, offset: 4 }));
@@ -1077,9 +1014,9 @@ fn patch_string_concat_for_string(f: &mut Function, handle: u32) {
     } else {
         None
     };
-    emit_string_alloc(&mut insts, &mut next, result, handle, units, byte_len);
+    emit_string_alloc(&mut insts, &mut next, result, string, units, byte_len);
     let (mut from_a, mut from_b, mut into) = (ValueId(next), ValueId(next), ValueId(next));
-    if STORAGE_IS_BYTES {
+    if byte_storage {
         from_a = storage_address(&mut insts, &mut next, a_safe);
         from_b = storage_address(&mut insts, &mut next, b_safe);
         into = storage_address(&mut insts, &mut next, result);
@@ -1087,7 +1024,7 @@ fn patch_string_concat_for_string(f: &mut Function, handle: u32) {
     insts.push((ValueId(6), Inst::ConstInt { ty: i32t, value: 0 }));
     f.blocks[0].insts = insts;
 
-    if STORAGE_IS_BYTES {
+    if byte_storage {
         let one = |id| (id, Inst::ConstInt { ty: i32t, value: 1 });
         let below = |lhs, rhs| Inst::Compare {
             op: CmpOp::SignedLt,
@@ -1456,7 +1393,7 @@ mod tests {
 
     /// A RUNTIME-BUILT string must be allocated against `System.String` itself, not a synthetic
     /// UTF-16-unit array -- otherwise `s.ToString()` on one dispatches through `System.Array`'s vtable
-    /// and `o is string` on one answers FALSE, which is what this whole shape is here to fix.
+    /// and `o is string` on one answers FALSE, which is what this whole shape is here to prevent.
     ///
     /// Follows the ALLOCATION'S OPERAND to the instruction that defines it rather than merely finding a
     /// `TypeDescAddr` somewhere in the body: an unrelated descriptor address in the same function would
@@ -1471,7 +1408,7 @@ mod tests {
             let insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).map(|(_, i)| i).collect();
             assert!(
                 !insts.iter().any(|i| matches!(i, Inst::AllocArray { .. })),
-                "{name} must no longer allocate an array"
+                "{name} must not allocate an array"
             );
             let descriptor = f
                 .blocks
@@ -1596,7 +1533,7 @@ mod tests {
             })
             .collect();
         if STORAGE_IS_BYTES {
-            assert_eq!(stores, vec![0, 4], "byte storage carries BOTH header words");
+            assert_eq!(stores, vec![4, 0], "byte storage carries BOTH header words");
             assert_eq!(
                 byte_len_reads, 2,
                 "the payload is sized from the operands' BYTE lengths -- a unit count cannot give it, \
@@ -1608,9 +1545,9 @@ mod tests {
                 "byte storage must NOT be reached through a bounds-checked array access"
             );
         } else {
-            assert_eq!(stores, vec![0], "unit storage has only the count word");
+            assert_eq!(stores, vec![0, 0], "the capacity becomes the managed length after termination");
             assert_eq!(byte_len_reads, 0, "there is no byte-length word in the unit tier");
-            assert_eq!(elements, vec![2, 2, 2, 2], "unit storage copies UTF-16 UNITS");
+            assert_eq!(elements, vec![2; 5], "the terminator and the copies use UTF-16 units");
             assert!(
                 direct.is_empty(),
                 "unit storage indexes by UNIT, where the array bound is exactly right"
@@ -1618,11 +1555,9 @@ mod tests {
         }
     }
 
-    /// Without a nameable `System.String` -- the FLAT path -- both helpers keep the body they have
-    /// always had, synthetic array handle included. Pinned because the flat path has no linker and no
-    /// canonical descriptors, so "improving" it would allocate against a descriptor that is not there.
+    /// Flat images use an anonymous buffer for the characters and their terminator.
     #[test]
-    fn no_string_handle_leaves_the_helpers_as_they_were() {
+    fn flat_strings_use_a_terminated_buffer() {
         for (name, f) in [
             ("__string_concat", string_concat_mir(None)),
             ("__int_to_string", int_to_string_mir(None)),
@@ -1638,7 +1573,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 handles,
-                vec![lamella_ir::synthetic_array_handle(ELEMENT_KIND_UTF16_UNIT).0],
+                vec![lamella_ir::synthetic_array_handle(ELEMENT_KIND_UTF16_STRING).0],
                 "{name} without a string handle"
             );
             assert!(
@@ -1671,8 +1606,8 @@ mod tests {
             );
             assert_eq!(&blob[8..], expected, "a surrogate PAIR is one 4-byte code point, not CESU-8");
         } else {
-            assert_eq!(blob.len(), 4 + units.len() * 2);
-            assert_eq!(&blob[4..], &[0x41, 0x00, 0x3D, 0xD8, 0x00, 0xDE]);
+            assert_eq!(&blob[4..], &[0x41, 0x00, 0x3D, 0xD8, 0x00, 0xDE, 0, 0]);
+            assert_eq!(string_blob_bytes(&[]).unwrap(), [0; 6]);
         }
     }
 

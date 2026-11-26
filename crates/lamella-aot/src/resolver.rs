@@ -15,7 +15,7 @@ use lamella_token::Token;
 
 use crate::cil::{
     Array2DOp, ArrayCastTest, ArrayElement, ArrayElementTest, ArrayMDOp, CallInfo, CallResolver,
-    CallTarget, CilError, ClosedCastTarget, Intrinsic,
+    CallTarget, CilError, ClosedCastTarget, Intrinsic, NullableLayout,
     PInvokeCall, ReferenceLayout, StringCtorForm, lower_method_typed,
 };
 
@@ -28,6 +28,29 @@ use crate::cil::{
 /// table-byte scheme above 0x07 would alias the flags when a handle rides a descriptor
 /// reference word). Capacity: 16 references, 2^20 rows each -- both loudly asserted at mint.
 pub const REFERENCE_HANDLE_TABLE: u32 = 0x03;
+/// An array whose shape includes another array or a rectangular rank.
+const COMPOSITE_ARRAY_HANDLE_TABLE: u32 = 0x0a;
+const POINTER_HANDLE_TABLE: u32 = 0x0b;
+const POINTER_OWNER_SHIFT: u32 = 19;
+const POINTER_OWNER_MASK: u32 = 0x1f << POINTER_OWNER_SHIFT;
+const POINTER_ROW_BITS: u32 = 15;
+
+/// A pointer identifies its leaf definition and indirection depth. The owner's ordinal is
+/// local to the object file. Its descriptor symbol uses the leaf assembly's qualifier.
+fn pointer_handle(ordinal: Option<usize>, row: u32, depth: usize) -> Option<TypeHandle> {
+    if row == 0 || row >= 1 << POINTER_ROW_BITS || !(1..=16).contains(&depth)
+        || ordinal.is_some_and(|index| index >= 16)
+    {
+        return None;
+    }
+    let owner = ordinal.map_or(0, |index| index as u32 + 1);
+    Some(TypeHandle((POINTER_HANDLE_TABLE << 24) | (owner << POINTER_OWNER_SHIFT)
+        | ((depth as u32 - 1) << POINTER_ROW_BITS) | row))
+}
+
+pub(crate) fn assembly_independent_handle(handle: TypeHandle) -> bool {
+    matches!(handle.0 >> 24, crate::generics::INSTANTIATION_HANDLE_TABLE | COMPOSITE_ARRAY_HANDLE_TABLE)
+}
 const REFERENCE_ORDINAL_SHIFT: u32 = 20;
 const REFERENCE_ROW_MASK: u32 = 0x000f_ffff;
 
@@ -207,7 +230,7 @@ pub(crate) fn rebased_handle(handle: TypeHandle, ordinal: u8) -> Option<TypeHand
     }
     if table == REFERENCE_HANDLE_TABLE
         || table == lamella_ir::SYNTHETIC_ARRAY_HANDLE_TABLE
-        || table == crate::generics::INSTANTIATION_HANDLE_TABLE
+        || assembly_independent_handle(handle)
     {
         return Some(handle);
     }
@@ -291,13 +314,20 @@ pub(crate) const STRING_ALLOCATING_SEAMS: [&str; 6] = [
 /// library's own build emits. Panics on a reference handle with no attached hash -- that is a
 /// build wiring bug, never a program's fault.
 pub(crate) fn descriptor_symbol(handle: u32, qualifiers: &DescQualifiers) -> String {
-    if let Some((ordinal, owner_token)) = reference_handle_parts(TypeHandle(handle)) {
+    let reference = reference_handle_parts(TypeHandle(handle)).or_else(|| {
+        if handle >> 24 != POINTER_HANDLE_TABLE {
+            return None;
+        }
+        let ordinal = ((handle & POINTER_OWNER_MASK) >> POINTER_OWNER_SHIFT).checked_sub(1)?;
+        Some((ordinal as usize, handle & !POINTER_OWNER_MASK))
+    });
+    if let Some((ordinal, owner_token)) = reference {
         let hash = qualifiers
             .references
             .get(ordinal)
             .unwrap_or_else(|| panic!("reference ordinal {ordinal} has no descriptor qualifier"));
         alloc::format!("{}{}_{}", lamella_elf::TYPE_DESC_PREFIX, hash, owner_token)
-    } else if handle >> 24 == crate::generics::INSTANTIATION_HANDLE_TABLE {
+    } else if assembly_independent_handle(TypeHandle(handle)) {
         alloc::format!("{}{}", lamella_elf::TYPE_DESC_PREFIX, handle)
     } else if let Some(own) = &qualifiers.own {
         alloc::format!("{}{}_{}", lamella_elf::TYPE_DESC_PREFIX, own, handle)
@@ -456,6 +486,10 @@ pub struct MetadataResolver<'a> {
     /// corlib's own bodies unbox. A box target already has a descriptor -- boxing it laid one -- so
     /// bounding the set this way costs compares instead of vtables.
     box_target_tokens: Vec<Token>,
+    /// Type specifications named by `ldtoken` in this assembly.
+    type_literals: Vec<Token>,
+    /// A separately linked library can receive boxes created by a later assembly.
+    linked_library: bool,
     /// Primitive and enum box descriptors resolved from planned bodies or carried from a caller.
     /// Caller handles retain the argument-world mark until the body's identities are rebased.
     resolved_box_targets: Vec<BoxTarget>,
@@ -517,36 +551,42 @@ pub(crate) struct ReferenceOwner {
     /// methods, which its own lowering skips and leaves as a `stub()` that RETURNS. Naming one
     /// would be a call that links and answers zero.
     symbols: Vec<Option<alloc::string::String>>,
+    /// Closed types for which the image compiling this body provides a descriptor.
+    described_types: Vec<alloc::boxed::Box<str>>,
 }
 
 impl ReferenceOwner {
     /// The caller-side view of an owner at `ordinal` whose own object defines `symbols`.
     pub(crate) fn new(ordinal: u8, symbols: Vec<Option<alloc::string::String>>) -> ReferenceOwner {
-        ReferenceOwner { ordinal, symbols }
+        ReferenceOwner { ordinal, symbols, described_types: Vec::new() }
     }
 }
 
-/// Every distinct type token `assembly`'s method bodies take a `box` of. A boxed value cannot exist
-/// unless some `box` created it, so this is the population an `unbox` in the same image can meet.
-fn box_target_tokens(assembly: &Assembly) -> Vec<Token> {
-    let mut tokens = Vec::new();
+/// The types that may be boxed or named by a type literal in this assembly.
+fn body_type_operands(assembly: &Assembly) -> (Vec<Token>, Vec<Token>) {
+    let mut boxed = Vec::new();
+    let mut literals = Vec::new();
     for type_def in assembly.type_defs() {
         for method in type_def.methods() {
             let Some(body) = method.body() else {
                 continue;
             };
             for inst in body.code.iter() {
-                if inst.opcode == Opcode::Box {
-                    if let Operand::Token(token) = inst.operand {
-                        tokens.push(token);
+                if let Operand::Token(token) = inst.operand {
+                    match inst.opcode {
+                        Opcode::Box => boxed.push(token),
+                        Opcode::Ldtoken if token.table() == table::TYPE_SPEC => literals.push(token),
+                        _ => {}
                     }
                 }
             }
         }
     }
-    tokens.sort_unstable_by_key(|t| t.0);
-    tokens.dedup_by_key(|t| t.0);
-    tokens
+    for tokens in [&mut boxed, &mut literals] {
+        tokens.sort_unstable_by_key(|t| t.0);
+        tokens.dedup_by_key(|t| t.0);
+    }
+    (boxed, literals)
 }
 
 /// A boxed primitive or enum descriptor and its exact primitive form for unbox compatibility.
@@ -576,9 +616,12 @@ fn planned_box_targets(
             .iter()
             .filter_map(|inst| match (inst.opcode, &inst.operand) {
                 (Opcode::Box, Operand::Token(token)) if token.table() == table::TYPE_SPEC => {
-                    match owner.type_spec_signature(*token)? {
-                        SigType::Var(n) if !method_level => Some(n as usize),
-                        SigType::MVar(n) if method_level => Some(n as usize),
+                    // `box Nullable<!n>` boxes the parameter's own type when the nullable has a
+                    // value (ECMA-335 6th ed III.4.1), so it is counted as `box !n` is.
+                    let boxed = owner.type_spec_signature(*token)?;
+                    match nullable_argument(owner, &boxed).unwrap_or(&boxed) {
+                        SigType::Var(n) if !method_level => Some(*n as usize),
+                        SigType::MVar(n) if method_level => Some(*n as usize),
                         _ => None,
                     }
                 }
@@ -636,9 +679,35 @@ fn planned_box_targets(
         let positions = boxed_positions(owner, body.rid, true);
         take(&body.arguments, positions);
     }
+    // A module body's `box Nullable<X>` at a closed X boxes an X when the nullable has a value
+    // (ECMA-335 6th ed III.4.1), so that X joins the population an unbox here can meet: a boxed
+    // enum from a `Shade?` unboxes as its underlying integer (III.4.33, III.1.8.1.2.3), and a
+    // boxed `int` from an `int?` as an enum over `int`.
+    for &spec in &resolver.box_target_tokens {
+        let Some(boxed) = resolver.assembly.type_spec_signature(spec) else { continue };
+        if let Some(inner) = nullable_argument(resolver.assembly, &boxed)
+            && !matches!(inner, SigType::Var(_) | SigType::MVar(_))
+        {
+            take(core::slice::from_ref(inner), alloc::vec![0]);
+        }
+    }
     targets.sort_unstable_by_key(|target| (target.handle.0, target.normal_form));
     targets.dedup_by_key(|target| (target.handle.0, target.normal_form));
     targets
+}
+
+/// The type argument of a `System.Nullable`1` instantiation, read in `assembly`; `None` for any
+/// other signature.
+fn nullable_argument<'s>(assembly: &Assembly<'_>, signature: &'s SigType) -> Option<&'s SigType> {
+    let SigType::GenericInst { definition, arguments } = signature else { return None };
+    let (SigType::Class(token) | SigType::ValueType(token)) = definition.as_ref() else {
+        return None;
+    };
+    let name = assembly.type_token_name(*token)?;
+    match arguments.as_slice() {
+        [argument] if name.namespace == "System" && name.name == "Nullable`1" => Some(argument),
+        _ => None,
+    }
 }
 
 /// How a value type answers for the method a `constrained.` call names -- ECMA-335 4th ed III.2.1's
@@ -678,6 +747,7 @@ impl<'a> MetadataResolver<'a> {
     /// Wraps an assembly to resolve the tokens of a single method (no inter-method calls).
     #[must_use]
     pub fn new(assembly: &'a Assembly<'a>) -> MetadataResolver<'a> {
+        let (box_target_tokens, type_literals) = body_type_operands(assembly);
         MetadataResolver {
             assembly,
             method_owners: assembly.method_owners(),
@@ -690,7 +760,9 @@ impl<'a> MetadataResolver<'a> {
             argument_references: None,
             method_arguments: Vec::new(),
             mono: crate::generics::MonoPlan::default(),
-            box_target_tokens: box_target_tokens(assembly),
+            box_target_tokens,
+            type_literals,
+            linked_library: false,
             resolved_box_targets: Vec::new(),
             type_init_thunks: Vec::new(),
             argument_type_init_thunks: Vec::new(),
@@ -704,6 +776,11 @@ impl<'a> MetadataResolver<'a> {
     /// CIL is being lowered into it.
     pub(crate) fn assembly(&self) -> &'a Assembly<'a> {
         self.assembly
+    }
+
+    pub(crate) fn with_linked_library(mut self, linked_library: bool) -> Self {
+        self.linked_library = linked_library;
+        self
     }
 
     /// This resolver READING the reference at `ordinal` instead of the module being built, for
@@ -734,6 +811,13 @@ impl<'a> MetadataResolver<'a> {
         symbols: Vec<Option<alloc::string::String>>,
     ) -> Option<MetadataResolver<'a>> {
         let owner = *self.references.get(usize::from(ordinal))?;
+        let (box_target_tokens, type_literals) = body_type_operands(owner);
+        let mut reference_owner = ReferenceOwner::new(ordinal, symbols);
+        if !type_literals.is_empty() {
+            reference_owner.described_types = self.instantiation_descriptors().into_iter()
+                .filter_map(|meta| meta.full_name)
+                .collect();
+        }
         // Resolve caller tokens before changing assemblies. These descriptors already name the
         // caller's types, so rebase_identities must remove their mark without remapping their rows.
         let mut resolved_box_targets: Vec<_> = self
@@ -765,12 +849,14 @@ impl<'a> MetadataResolver<'a> {
             argument_references: Some(self.references.clone()),
             method_arguments: Vec::new(),
             mono: self.mono.clone(),
-            box_target_tokens: box_target_tokens(owner),
+            box_target_tokens,
+            type_literals,
+            linked_library: self.linked_library,
             resolved_box_targets,
             type_init_thunks: Vec::new(),
             argument_type_init_thunks: self.type_init_thunks.clone(),
             generic_type_init_thunks: self.generic_type_init_thunks.clone(),
-            reference_owner: Some(ReferenceOwner::new(ordinal, symbols)),
+            reference_owner: Some(reference_owner),
         })
     }
 
@@ -1027,6 +1113,11 @@ impl<'a> MetadataResolver<'a> {
         let index = self
             .mono
             .index_of(&name, member.name()?, &signature.parameters)?;
+        if matches!(member.name(), Some("BeginInvoke" | "EndInvoke"))
+            && self.mono.bodies().iter().any(|body| body.index == index && body.declaration_only)
+        {
+            return None;
+        }
         let (_, _, arguments) = self.instantiated_parent(spec)?;
         self.monomorphized_call_info(index, signature, &arguments)
     }
@@ -1404,7 +1495,7 @@ impl<'a> MetadataResolver<'a> {
                 Some((_, VtableEntry::Extern(symbol))) => {
                     ValueTypeImplementation::Dispatched(CallTarget::External(symbol.into()))
                 }
-                None => ValueTypeImplementation::Unbound,
+                Some((_, VtableEntry::Membership)) | None => ValueTypeImplementation::Unbound,
             };
         }
         match self.class_virtual_override(declaring, type_def, method) {
@@ -1853,6 +1944,7 @@ impl<'a> MetadataResolver<'a> {
     /// callee's function index (what [`crate::cil::CallTarget::Internal`] names).
     #[must_use]
     pub fn for_module(assembly: &'a Assembly<'a>, method_rids: &[u32]) -> MetadataResolver<'a> {
+        let (box_target_tokens, type_literals) = body_type_operands(assembly);
         let rid_to_index = method_rids
             .iter()
             .enumerate()
@@ -1870,8 +1962,10 @@ impl<'a> MetadataResolver<'a> {
             argument_references: None,
             method_arguments: Vec::new(),
             mono: crate::generics::MonoPlan::default(),
-            box_target_tokens: box_target_tokens(assembly),
+            box_target_tokens,
+            type_literals,
             resolved_box_targets: Vec::new(),
+            linked_library: false,
             type_init_thunks: Vec::new(),
             argument_type_init_thunks: Vec::new(),
             generic_type_init_thunks: Vec::new(),
@@ -2414,17 +2508,19 @@ impl<'a> MetadataResolver<'a> {
                     .find(|(h, _)| *h == handle)
                     .and_then(|(_, b)| *b);
                 let words = words.iter().find(|(h, _)| *h == handle).map(|(_, w)| w.clone());
+                let definition = self.assembly.type_def(handle.0 & 0x00ff_ffff);
                 TypeMeta {
                     handle,
                     type_tag,
                     vtable,
                     itable,
                     base,
+                    pointee: None,
+                    reflection_kind: definition.map_or(0, |d| {
+                        reflection_kind(self.assembly, d, self.references())
+                    }),
                     words,
-                    exported: self
-                        .assembly
-                        .type_def(handle.0 & 0x00ff_ffff)
-                        .is_some_and(|type_def| type_def.is_public() || type_def.is_nested()),
+                    exported: definition.is_some_and(|d| d.is_public() || d.is_nested()),
                     full_name: names
                         .iter()
                         .find(|(h, _)| *h == handle)
@@ -2450,7 +2546,69 @@ impl<'a> MetadataResolver<'a> {
     pub fn image_descriptors(&self) -> Vec<TypeMeta> {
         let mut descriptors = self.type_descriptors();
         descriptors.extend(self.instantiation_descriptors());
+        for &token in &self.type_literals {
+            if let Some(pointers) = self.pointer_descriptors(token) {
+                for pointer in pointers {
+                    if !descriptors.iter().any(|d| d.handle == pointer.handle) {
+                        descriptors.push(pointer);
+                    }
+                }
+            }
+        }
         descriptors
+    }
+
+    /// Each indirection has its own type object and refers to the preceding element type
+    /// (ECMA-335 6th ed II.14.4).
+    fn pointer_descriptors(&self, token: Token) -> Option<Vec<TypeMeta>> {
+        let signature = self.assembly.type_spec_signature(token)?;
+        let SigType::Pointer(first) = &signature else { return None };
+        let mut leaf = first.as_ref();
+        let mut depth = 1;
+        while let SigType::Pointer(inner) = leaf {
+            leaf = inner.as_ref();
+            depth += 1;
+        }
+        let (ordinal, owner, definition) = match leaf {
+            SigType::Class(token) | SigType::ValueType(token) => self.type_home(self.assembly, *token)?,
+            element => {
+                let (ns, name) = match element {
+                    SigType::Void => ("System", "Void"),
+                    _ => row_free_element_name(element)?,
+                };
+                let (ordinal, owner) = if self.assembly.is_core_library() {
+                    (None, self.assembly)
+                } else {
+                    let (index, &core) = self.references.iter().enumerate().find(|(_, a)| a.is_core_library())?;
+                    (Some(index), core)
+                };
+                (ordinal, owner, owner.find_type(ns, name)?)
+            }
+        };
+        let token = definition.token();
+        let mut element = ordinal.map_or(TypeHandle(token.0), |index| reference_handle(index, token.0));
+        let mut name = crate::generics::type_def_full_name(owner, token)?;
+        let scope = fnv1a32(fnv1a32(0x811c_9dc5, owner.assembly_name()?.as_bytes()), &[0]);
+        let mut descriptors = Vec::with_capacity(depth);
+        for level in 1..=depth {
+            name.push('*');
+            let hash = fnv1a32(scope, name.as_bytes());
+            let handle = pointer_handle(ordinal, token.row(), level)?;
+            descriptors.push(TypeMeta {
+                handle,
+                type_tag: hash,
+                vtable: Vec::new(),
+                itable: Vec::new(),
+                base: None,
+                pointee: Some(element),
+                reflection_kind: POINTER_TYPE_KIND,
+                words: Some(alloc::vec![0, 0, hash, 0].into_boxed_slice()),
+                exported: false,
+                full_name: Some(name.as_str().into()),
+            });
+            element = handle;
+        }
+        Some(descriptors)
     }
 
     /// A [`TypeMeta`] per INSTANTIATION the attached [`MonoPlan`](crate::generics::MonoPlan) covers.
@@ -2488,18 +2646,29 @@ impl<'a> MetadataResolver<'a> {
     /// symbol twice; a build lays it because it REACHES it, which is one definition per image.
     #[must_use]
     pub fn instantiation_descriptors(&self) -> Vec<TypeMeta> {
-        self.mono
-            .instantiations()
-            .into_iter()
+        let mut types = self.required_instantiations();
+        for &spec in &self.type_literals {
+            if let Some(name) = self.literal_instantiation(spec)
+                && !types.iter().any(|(other, _)| other == &name)
+            {
+                types.push((name, spec));
+            }
+        }
+        let mut handles = alloc::collections::BTreeSet::new();
+        types.into_iter()
             .filter_map(|(name, spec)| {
-                let layout = self.instantiated_reference_layout_named(name, spec)?;
+                let name = name.as_str();
+                let layout = self.instantiated_reference_layout_named(name, spec)
+                    .or_else(|| self.constructed_box_layout(spec))?;
                 let (vtable, itable) = self.instantiation_dispatch(name, spec)?;
-                let base = self
-                    .instantiated_parent_named(name, spec)
-                    .and_then(|(owner, type_def, arguments)| {
-                        let layout_args = self.caller_resolved(&arguments)?;
-                        self.base_edge(owner, type_def.extends(), &layout_args)
-                    });
+                let definition = self.instantiated_parent_named(name, spec);
+                let reflection_kind = definition
+                    .as_ref()
+                    .map_or(0, |(owner, d, _)| reflection_kind(owner, *d, self.references()));
+                let base = definition.and_then(|(owner, type_def, arguments)| {
+                    let layout_args = self.caller_resolved(&arguments)?;
+                    self.base_edge(owner, type_def.extends(), &layout_args)
+                });
                 let mut words = alloc::vec![
                     layout.size,
                     layout.reference_offsets.len() as u32,
@@ -2507,18 +2676,56 @@ impl<'a> MetadataResolver<'a> {
                     0,
                 ];
                 words.extend(layout.reference_offsets.iter().copied());
+                if !handles.insert(layout.handle.0) {
+                    return None;
+                }
                 Some(TypeMeta {
                     handle: layout.handle,
                     type_tag: exception_tag_for_name("", name),
                     vtable,
                     itable,
                     base,
+                    pointee: None,
+                    reflection_kind,
                     words: Some(words.into_boxed_slice()),
                     exported: false,
                     full_name: Some(alloc::boxed::Box::from(name)),
                 })
             })
             .collect()
+    }
+
+    fn required_instantiations(&self) -> Vec<(String, Token)> {
+        let mut types: Vec<_> = self.mono.instantiations().into_iter()
+            .filter(|(name, spec)| self.instantiated_parent_named(name, *spec)
+                .is_some_and(|(_, def, _)| !def.is_value_type()))
+            .map(|(name, spec)| (String::from(name), spec))
+            .collect();
+        // A struct with only fields can be boxed without any method of its own in the plan
+        // (ECMA-335 6th ed III.4.1).
+        for &spec in &self.box_target_tokens {
+            if self.constructed_box_type(spec).is_some()
+                && let Some(name) = self.closed_instantiation_name(spec)
+                && !types.iter().any(|(other, _)| other == &name)
+            {
+                types.push((name, spec));
+            }
+        }
+        types
+    }
+
+    /// A closed constructed type can be named in metadata without any call to its methods
+    /// (ECMA-335 6th ed II.22.39).
+    fn literal_instantiation(&self, spec: Token) -> Option<String> {
+        if spec.table() != table::TYPE_SPEC {
+            return None;
+        }
+        let sig = self.assembly.type_spec_signature(spec)?;
+        if !matches!(sig, SigType::GenericInst { .. }) {
+            return None;
+        }
+        let ty = crate::generics::sig_to_type_arg(self.assembly, &sig).ok()?;
+        ty.is_closed().then(|| ty.name())
     }
 
     /// Every instantiation the attached plan carries that NEEDS a descriptor and did not get one
@@ -2530,27 +2737,19 @@ impl<'a> MetadataResolver<'a> {
     /// predicate to keep in step -- which is the whole reason the refusal moved out of the layout
     /// path in the first place.
     ///
-    /// **A VALUE-TYPE INSTANTIATION IS NOT MISSING A DESCRIPTOR, IT HAS NONE TO MISS.** `Holder<int>`
-    /// is laid IN a slot, sized and traced by [`instantiated_value_type_slot`]; nothing allocates it
-    /// on the heap and nothing dispatches through it, so there is no descriptor and refusing for the
-    /// absence of one would refuse every generic struct that declares a method. The applicability
-    /// rule is stated here, once, rather than being an accident of which fixtures have methods.
+    /// An unboxed struct is stored inline. A boxed struct also needs its closed type's descriptor
+    /// (ECMA-335 6th ed I.8.2.4, III.4.1).
     #[must_use]
     pub fn undescribed_instantiations(&self) -> Vec<alloc::boxed::Box<str>> {
         let described = self.instantiation_descriptors();
-        self.mono
-            .instantiations()
+        self.required_instantiations()
             .into_iter()
-            .filter(|(name, spec)| {
-                self.instantiated_parent_named(name, *spec)
-                    .is_some_and(|(_, type_def, _)| !type_def.is_value_type())
-            })
             .filter(|(name, _)| {
                 !described
                     .iter()
-                    .any(|meta| meta.full_name.as_deref() == Some(*name))
+                    .any(|meta| meta.full_name.as_deref() == Some(name.as_str()))
             })
-            .map(|(name, _)| alloc::boxed::Box::from(name))
+            .map(|(name, _)| name.into_boxed_str())
             .collect()
     }
 
@@ -2967,6 +3166,8 @@ impl<'a> MetadataResolver<'a> {
             vtable,
             itable: self.reference_itable(reference, type_def),
             base,
+            pointee: None,
+            reflection_kind: reflection_kind(reference, type_def, self.references()),
             words: self
                 .reference_layout_of(reference, type_def)
                 .map(|layout| (layout.size, layout.reference_offsets))
@@ -3027,7 +3228,7 @@ impl<'a> MetadataResolver<'a> {
         type_def: TypeDef<'a>,
     ) -> Vec<(u32, VtableEntry)> {
         let impls = reference_vtable_slots(&self.references, reference, type_def);
-        let mut entries: Vec<(u32, VtableEntry)> = Vec::new();
+        let mut entries = self.marker_entries(reference, type_def, &[]);
         for ChainLink {
             assembly: link_assembly,
             type_def: link,
@@ -3041,6 +3242,7 @@ impl<'a> MetadataResolver<'a> {
                     continue;
                 };
                 let iface_name = identity.type_name();
+                let row_arguments = interface_row_arguments(link_assembly, iface_token);
                 for method in iface.methods() {
                     let Some(name) = method.name() else { continue };
                     let Some(signature) = decodable_signature(&method) else {
@@ -3051,7 +3253,13 @@ impl<'a> MetadataResolver<'a> {
                     else {
                         continue;
                     };
-                    let key = param_key(iface_assembly, signature.generic_param_count, &params);
+                    let key = implemented_param_key(
+                        iface_assembly,
+                        signature.generic_param_count,
+                        &params,
+                        link_assembly,
+                        &row_arguments,
+                    );
                     let Some(slot) = impls
                         .iter()
                         .find(|slot| slot.name == Some(name) && slot.key == key)
@@ -3179,9 +3387,9 @@ impl<'a> MetadataResolver<'a> {
     /// **AND IT COSTS NOTHING, BECAUSE A C# COMPILER WRITES THE FLATTENED TRANSITIVE SET INTO THE
     /// IMPLEMENTING TYPE'S OWN ROWS.** A class reaching `IBase<int>` only through `IDerived<int>`
     /// still carries a row naming `IBase<int>` directly, so the closure never needs the extends
-    /// edge. That is a property of the PRODUCER rather than of this walk, so
-    /// `tests/generic_interface_extends.rs` asserts it: a producer that stopped flattening would
-    /// make this limit reachable, and the failure is a `callvirt` finding no itable entry.
+    /// edge. That is a property of the PRODUCER rather than of this walk: a producer that stopped
+    /// flattening would make this limit reachable, and the failure is a `callvirt` finding no itable
+    /// entry.
     ///
     /// Bounded against a malformed cyclic base or interface graph rather than trusting the metadata.
     ///
@@ -3492,15 +3700,28 @@ impl<'a> MetadataResolver<'a> {
     /// and the implementor's compare equal across a boundary -- `param_key`'s existing rule. The
     /// ARGUMENTS are the calling module's, spelled against `self.assembly`, because that is where
     /// the `MethodSpec` rows they were decoded from live.
+    ///
+    /// The KEY is the implementing method's, so it reads the interface's type parameters as the
+    /// implementing type's `InterfaceImpl` row gives them: `row` is the assembly that row lives in
+    /// and the arguments it writes ([`implemented_param_key`]). The TAG is the call site's, which
+    /// names the interface method by its own signature, so it keeps the parameters as declared.
     fn interface_method_keys(
         &self,
         iface_assembly: &Assembly<'_>,
         iface_name: &TypeName,
         name: &str,
         signature: &lamella_metadata::MethodSig,
+        row: (&Assembly<'_>, &[SigType]),
     ) -> Vec<(u32, String)> {
         let params = &signature.parameters;
-        let base = param_key(iface_assembly, signature.generic_param_count, params);
+        let (row_assembly, row_arguments) = row;
+        let base = implemented_param_key(
+            iface_assembly,
+            signature.generic_param_count,
+            params,
+            row_assembly,
+            row_arguments,
+        );
         if signature.generic_param_count == 0 {
             return match interface_method_tag(iface_assembly, iface_name, name, params) {
                 Some(tag) => alloc::vec![(tag, base)],
@@ -3524,6 +3745,63 @@ impl<'a> MetadataResolver<'a> {
             .collect()
     }
 
+    /// Marker interfaces have no dispatch slot. Follow the declared base and interface edges
+    /// with their closed arguments to record membership (ECMA-335 6th ed II.12.1).
+    fn marker_entries(
+        &self,
+        assembly: &'a Assembly<'a>,
+        type_def: TypeDef<'a>,
+        arguments: &[SigType],
+    ) -> Vec<(u32, VtableEntry)> {
+        use crate::generics::{TypeArg, sig_to_type_arg, type_def_full_name};
+        let Some(arguments) = arguments.iter()
+            .map(|arg| sig_to_type_arg(self.argument_world(), arg).ok())
+            .collect::<Option<Vec<_>>>()
+        else { return Vec::new() };
+        let mut entries = Vec::new();
+        let mut seen = alloc::collections::BTreeSet::new();
+        let mut pending = alloc::vec![(assembly, type_def, arguments, Vec::new())];
+        while let Some((owner, current, arguments, mut ancestors)) = pending.pop() {
+            let id = (core::ptr::from_ref(owner), current.token().0);
+            if ancestors.contains(&id) || !seen.insert((id, arguments.clone())) {
+                continue;
+            }
+            ancestors.push(id);
+            if current.is_interface() && current.methods().next().is_none() {
+                if let Some(name) = type_def_full_name(owner, current.token()) {
+                    let spelling = if arguments.is_empty() {
+                        name
+                    } else {
+                        TypeArg::Instance {
+                            definition: name.into(), value_type: false, arguments: arguments.clone(),
+                        }.name()
+                    };
+                    if let Some(tag) = marker_interface_tag(owner, &spelling) {
+                        entries.push((tag, VtableEntry::Membership));
+                    }
+                }
+            }
+            for edge in current.interfaces().chain(core::iter::once(current.extends())) {
+                let (definition, closed) = if edge.table() == table::TYPE_SPEC {
+                    let Some(SigType::GenericInst { definition, arguments: open }) =
+                        owner.type_spec_signature(edge) else { continue };
+                    let (SigType::Class(definition) | SigType::ValueType(definition)) =
+                        *definition else { continue };
+                    let Some(closed) = open.iter().map(|arg| {
+                        sig_to_type_arg(owner, arg).ok()?.substitute(&arguments, &[])
+                    }).collect::<Option<Vec<_>>>() else { continue };
+                    (definition, closed)
+                } else {
+                    (edge, Vec::new())
+                };
+                if let Some((_, home, next)) = self.type_home(owner, definition) {
+                    pending.push((home, next, closed, ancestors.clone()));
+                }
+            }
+        }
+        entries
+    }
+
     fn interface_entries(
         &self,
         assembly: &'a Assembly<'a>,
@@ -3533,7 +3811,30 @@ impl<'a> MetadataResolver<'a> {
         resolve: &dyn Fn(u32) -> Option<u32>,
     ) -> Vec<(u32, VtableEntry)> {
         {
-            let mut entries: Vec<(u32, VtableEntry)> = Vec::new();
+            let mut entries = self.marker_entries(assembly, type_def, arguments);
+            // An interface's own descriptor answers for every interface it requires, directly or
+            // through another (ECMA-335 6th ed II.12.1), and a type test reads it there when an
+            // array's element type is an interface: an `ISubAct[]` is an `IAct[]` when ISubAct
+            // requires IAct (I.8.7.1). Each required interface with methods is recorded as a
+            // membership, as a methodless one already is; no object's exact type is an interface,
+            // so no dispatch reads these entries.
+            if type_def.is_interface() {
+                for (iface_token, in_force) in self.interface_closure(assembly, type_def, arguments) {
+                    let Some((iface_assembly, iface, identity)) =
+                        self.interface_link(assembly, iface_token, &in_force)
+                    else {
+                        continue;
+                    };
+                    if iface.methods().next().is_none() {
+                        continue;
+                    }
+                    if let Some(tag) = interface_type_tag(iface_assembly, &identity.type_name(), iface)
+                        && !entries.iter().any(|(t, _)| *t == tag)
+                    {
+                        entries.push((tag, VtableEntry::Membership));
+                    }
+                }
+            }
             let own_rows: alloc::vec::Vec<_> = type_def.interfaces().collect();
             for (iface_token, in_force) in self.interface_closure(assembly, type_def, arguments) {
                 let Some((iface_assembly, iface, identity)) =
@@ -3542,14 +3843,19 @@ impl<'a> MetadataResolver<'a> {
                     continue;
                 };
                 let iface_name = identity.type_name();
+                let row_arguments = interface_row_arguments(assembly, iface_token);
                 for method in iface.methods() {
                     let Some(name) = method.name() else { continue };
                     let Some(signature) = decodable_signature(&method) else {
                         continue;
                     };
-                    for (tag, key) in
-                        self.interface_method_keys(iface_assembly, &iface_name, name, &signature)
-                    {
+                    for (tag, key) in self.interface_method_keys(
+                        iface_assembly,
+                        &iface_name,
+                        name,
+                        &signature,
+                        (assembly, &row_arguments),
+                    ) {
                         let matches_key =
                             |slot: &&VSlot<'_>| slot.name == Some(name) && slot.key == key;
                         let found = if own_rows.contains(&iface_token) {
@@ -3577,14 +3883,19 @@ impl<'a> MetadataResolver<'a> {
                         continue;
                     };
                     let iface_name = identity.type_name();
+                    let row_arguments = interface_row_arguments(link.assembly, iface_token);
                     for method in iface.methods() {
                         let Some(name) = method.name() else { continue };
                         let Some(signature) = decodable_signature(&method) else {
                             continue;
                         };
-                        for (tag, key) in
-                            self.interface_method_keys(iface_assembly, &iface_name, name, &signature)
-                        {
+                        for (tag, key) in self.interface_method_keys(
+                            iface_assembly,
+                            &iface_name,
+                            name,
+                            &signature,
+                            (link.assembly, &row_arguments),
+                        ) {
                             if entries.iter().any(|(t, _)| *t == tag) {
                                 continue;
                             }
@@ -3862,6 +4173,80 @@ fn param_key(assembly: &Assembly, generic_arity: u32, params: &[SigType]) -> Str
         encode_type(p, &|token| identified_type_name(assembly, token), &mut key);
     }
     key
+}
+
+/// The type arguments an `InterfaceImpl` row gives its interface, as the row writes them: `[int]`
+/// for `class C : IAsk<int>`, `[!0]` for `class Box<T> : IAsk<T>`, and none for an interface that is
+/// not generic.
+fn interface_row_arguments(row_assembly: &Assembly<'_>, interface: Token) -> Vec<SigType> {
+    match row_assembly.type_spec_signature(interface) {
+        Some(SigType::GenericInst { arguments, .. }) => arguments,
+        _ => Vec::new(),
+    }
+}
+
+/// The [`param_key`] of the method that implements an interface method, derived from the interface
+/// method's own signature: each of the interface's type parameters is replaced by the argument the
+/// implementing type's `InterfaceImpl` row gives it (ECMA-335 6th ed II.12.2).
+///
+/// `class C : IAsk<int>` implements `int Ask(T)` with `int Ask(int)`, so the interface side keys
+/// `Ask(T)` as `Ask(int)` and finds that method's slot, and not the slot of an `Ask(string)` beside
+/// it. A type parameter of the implementing type stays a type parameter: `class Box<T> : IAsk<T>`
+/// implements it with `Ask(T)`, which both sides key alike. The interface's own types are named in
+/// the interface's assembly and the row's arguments in the row's, as [`param_key`] names each side's
+/// types in its own.
+fn implemented_param_key(
+    interface_assembly: &Assembly,
+    generic_arity: u32,
+    params: &[SigType],
+    row_assembly: &Assembly,
+    row_arguments: &[SigType],
+) -> String {
+    let mut key = alloc::format!("{generic_arity}#");
+    for p in params {
+        encode_implemented_type(p, interface_assembly, row_assembly, row_arguments, &mut key);
+    }
+    key
+}
+
+/// [`encode_type`] for a parameter of an interface method, with a type parameter of the interface
+/// spelled as the argument the implementing type's row gives it.
+fn encode_implemented_type(
+    sig: &SigType,
+    interface_assembly: &Assembly,
+    row_assembly: &Assembly,
+    row_arguments: &[SigType],
+    out: &mut String,
+) {
+    let element = |inner: &SigType, out: &mut String| {
+        encode_implemented_type(inner, interface_assembly, row_assembly, row_arguments, out);
+    };
+    match sig {
+        SigType::Var(number) => match row_arguments.get(*number as usize) {
+            Some(argument) => {
+                encode_type(argument, &|token| identified_type_name(row_assembly, token), out);
+            }
+            None => out.push('x'),
+        },
+        SigType::SzArray(inner) => {
+            out.push('a');
+            element(inner, out);
+        }
+        SigType::Array { element: inner, rank } => {
+            out.push('A');
+            out.push_str(&alloc::format!("{rank}"));
+            element(inner, out);
+        }
+        SigType::Pointer(inner) => {
+            out.push('p');
+            element(inner, out);
+        }
+        SigType::ByRef(inner) => {
+            out.push('r');
+            element(inner, out);
+        }
+        other => encode_type(other, &|token| identified_type_name(interface_assembly, token), out),
+    }
 }
 
 /// A virtual method's slot key: its [`param_key`], or -- when the signature does not decode -- a key
@@ -4144,41 +4529,6 @@ fn generic_base_definition(assembly: &Assembly<'_>, base: Token) -> Option<Token
     }
 }
 
-/// Whether `type_def` is a delegate type, judged within its OWN `assembly` (the program's, or the
-/// referenced corlib's for a cross-assembly `new ThreadStart(...)`): its `extends` chain reaches
-/// `System.MulticastDelegate`/`System.Delegate`. The walk is bounded so a malformed cyclic base
-/// cannot loop.
-///
-/// **A CHAIN HOP THAT IS A `TypeSpec` ANSWERS `false`**, because `type_token_name` names no
-/// constructed type -- so a delegate reached only through a constructed generic base would be judged
-/// not-a-delegate, and its `Invoke` would keep the stub that `delegate_invoke_synthesis` exists to
-/// replace. The shape does not arise: a delegate's base is always the NON-generic
-/// `System.MulticastDelegate`, including for a generic delegate, and C# forbids deriving from
-/// `Delegate`/`MulticastDelegate` explicitly -- so the chain is one hop by construction and there is
-/// nowhere for a spec to appear.
-pub(crate) fn is_delegate_type_of<'x>(assembly: &'x Assembly<'x>, type_def: &TypeDef<'x>) -> bool {
-    let mut current = type_def.extends();
-    for _ in 0..64 {
-        if current.row() == 0 {
-            return false;
-        }
-        let Some(name) = assembly.type_token_name(current) else {
-            return false;
-        };
-        if name.namespace == "System" && matches!(name.name, "MulticastDelegate" | "Delegate") {
-            return true;
-        }
-        if current.table() != table::TYPE_DEF {
-            return false;
-        }
-        let Some(base_def) = assembly.type_def(current.row()) else {
-            return false;
-        };
-        current = base_def.extends();
-    }
-    false
-}
-
 /// `type_def`'s vtable slots as `assembly` numbers them, INCLUDING inherited virtuals from a base
 /// declared in a FURTHER referenced assembly. Same root-first newslot/override walk as
 /// [`MetadataResolver::vtable_methods`], and -- the fix a 3-assembly inheritance chain forced -- the
@@ -4356,6 +4706,8 @@ pub enum VtableEntry {
     Func(u32),
     /// A referenced-assembly implementation, by its stable extern symbol.
     Extern(String),
+    /// A marker interface's entry in the interface table. Its target word is zero.
+    Membership,
 }
 
 
@@ -4377,10 +4729,8 @@ pub const STORAGE_IS_BYTES: bool =
 /// `System.String`'s descriptor HEADER WORDS -- the ratified ARRAY form, conditioned on the storage
 /// tier.
 ///
-/// In the DEFAULT (UTF-16) build a Lamella string's payload is byte-identically a `char[]`:
-/// `[unit_count][UTF-16LE units]`, which is the array layout a collector already knows how to size
-/// and stride. So the descriptor is the array form with the frozen UTF-16-unit element code, and it
-/// is not a new encoding -- it is the ratified one applied to a layout that already matches.
+/// In UTF-16 storage the payload holds the character count, the code units and a terminating zero.
+/// The string element kind tells the collector to include that final unit in the object's size.
 ///
 /// Under `string-utf8` / `string-utf8-wtf8` IT CANNOT BE, and no element width fixes it: the blob is
 /// `[unit_count][byte_len][bytes]`, so the first payload word is a UNIT count while the storage is
@@ -4397,7 +4747,7 @@ pub fn string_descriptor_words(type_tag: u32) -> [u32; ARRAY_DESC_WORDS] {
     let element_kind = if STORAGE_IS_BYTES {
         ELEMENT_KIND_OPAQUE
     } else {
-        ELEMENT_KIND_UTF16_UNIT
+        ELEMENT_KIND_UTF16_STRING
     };
     [
         ARRAY_DESC_MARK | 1,
@@ -4426,14 +4776,19 @@ pub const ARRAY_ITABLE_OFFSET: u32 = ARRAY_DESC_WORDS as u32 * 4;
 
 /// The byte offset of an ARRAY descriptor's `element_cast_class` word, the sixth of its header.
 ///
-/// For a value element it is ECMA-335 III.4.3's array-element class, a signature byte. For an element
-/// that is an interface it is one of that interface's method tags, which is how a store into the
-/// array finds out what to ask the value's itable. The two cannot be confused, since every tag has
-/// its top bit set. Anything else is [`ARRAY_CAST_CLASS_NONE`].
+/// A value element uses its array cast class (ECMA-335 6th ed III.4.3). An interface element
+/// uses its type-test tag for a lookup in the stored object's interface table. Other elements
+/// use [`ARRAY_CAST_CLASS_NONE`].
 pub const ARRAY_CAST_CLASS_OFFSET: u32 = 20;
 
 /// The mask selecting [`ARRAY_DESC_MARK`] out of word 0; the remainder is the rank.
 pub const ARRAY_DESC_MARK_MASK: u32 = 0xFF00_0000;
+
+pub(crate) fn array_header(words: &[u32]) -> Option<(u32, u32, u32)> {
+    let &[marked_rank, kind, _, _, _, cast_class] = words else { return None };
+    (marked_rank & ARRAY_DESC_MARK_MASK == ARRAY_DESC_MARK)
+        .then_some((marked_rank & !ARRAY_DESC_MARK_MASK, kind, cast_class))
+}
 
 /// Element kind 0 -- the elements are REFERENCES (4-byte pointers a collector traces). Collision-free
 /// by construction rather than by convention: the frozen primitive code space starts at 1.
@@ -4446,12 +4801,11 @@ pub const ELEMENT_KIND_REFERENCE: u32 = 0;
 /// inviting a wrong answer. Chosen outside the frozen code space so it can never be mistaken for one.
 pub const ELEMENT_KIND_OPAQUE: u32 = 0xFF;
 
-/// The frozen code for a UTF-16 code unit -- `U2`, the same code `System.Char` and `System.UInt16`
-/// take. Named for the synthesized STRING blob, which is not a `char[]`: it is
-/// `[u32 unit_count][UTF-16LE]`, and its descriptor's whole job is to say the elements are 2-byte
-/// NON-references, so a collector strides past them instead of tracing code units as pointers.
-/// Pinned against [`primitive_element_kind`] by test rather than restated as a literal.
+/// The frozen element code for arrays of `System.Char` and `System.UInt16`.
 pub const ELEMENT_KIND_UTF16_UNIT: u32 = 4;
+
+/// String storage with a trailing zero code unit beyond the managed length.
+pub const ELEMENT_KIND_UTF16_STRING: u32 = 0xFE;
 
 /// The element KIND for an array element the name table cannot answer for -- a `TypeSpec`, which
 /// has no name row -- read off the signature that spells it.
@@ -4579,6 +4933,13 @@ pub struct TypeMeta {
     /// The immediate in-program base type's handle, or `None` at the chain's end (a BCL base or
     /// System.Object). The backend lays this as the TypeDesc base_ptr@12 a `castclass` scan walks.
     pub base: Option<TypeHandle>,
+    /// A pointer type's element type. A pointer type is defined by its location signature alone
+    /// (ECMA-335 6th ed I.8.9.2) and has no base class, so its descriptor can store the pointee
+    /// in the word a class uses for its parent.
+    pub pointee: Option<TypeHandle>,
+    /// One for an interface or the root object, the CLI primitive element code for a
+    /// boxed scalar or enum, and zero for other types.
+    pub reflection_kind: u8,
     /// The descriptor's own header WORDS -- `[payload, nrefs, tag, base_ptr=0]` then the ref_offsets,
     /// the SAME shape an `Alloc`'s `TypeDescLiteral` carries -- or `None` for a value type. Populated
     /// by [`type_descriptors`](Self::type_descriptors) (from [`reference_layout_of`](Self::reference_layout_of),
@@ -4605,6 +4966,60 @@ pub struct TypeMeta {
     /// backend already receives -- the alternative, a parallel table threaded to each `lower_object_*`
     /// entry point, is a second source keyed by the same handle.
     pub full_name: Option<alloc::boxed::Box<str>>,
+}
+
+pub(crate) const TYPE_KIND_OFFSET: u32 = 4;
+pub(crate) const ROOT_TYPE_KIND: u8 = 1;
+pub(crate) const POINTER_TYPE_KIND: u8 = lamella_metadata::signature::element::PTR;
+pub(crate) const ARRAY_TYPE_KIND: u8 = lamella_metadata::signature::element::ARRAY;
+
+impl TypeMeta {
+    pub(crate) fn descriptor_link(&self) -> Option<TypeHandle> {
+        self.pointee.or(self.base)
+    }
+}
+
+fn type_assembly_ref<'a>(assembly: &Assembly<'a>, token: Token) -> Option<(Token, &'a str)> {
+    if token.table() != table::TYPE_REF {
+        return None;
+    }
+    let scope = assembly.type_ref(token.row())?.resolution_scope();
+    if scope.table() != table::ASSEMBLY_REF {
+        return None;
+    }
+    Some((scope, assembly.assembly_ref(scope.row())?.name()?))
+}
+
+fn has_core_type_scope(assembly: &Assembly<'_>, token: Token, references: &[&Assembly<'_>]) -> bool {
+    if token.table() == table::TYPE_DEF {
+        return assembly.is_core_library();
+    }
+    let Some((scope, name)) = type_assembly_ref(assembly, token) else {
+        return false;
+    };
+    if let Some(owner) = references.iter().find(|owner| owner.assembly_name() == Some(name)) {
+        return owner.is_core_library();
+    }
+    matches!(name, "mscorlib" | "System.Private.CoreLib" | "System.Runtime" | "netstandard")
+        || assembly.type_refs().any(|r| {
+            r.resolution_scope() == scope
+                && r.name().is_some_and(|n| (n.namespace, n.name) == ("System", "Object"))
+        })
+}
+
+fn reflection_kind<'a>(
+    owner: &'a Assembly<'a>,
+    definition: TypeDef<'a>,
+    references: &[&'a Assembly<'a>],
+) -> u8 {
+    if definition.extends().row() == 0
+        && (definition.is_interface()
+            || owner.type_token_name(definition.token())
+                .is_some_and(|name| (name.namespace, name.name) == ("System", "Object")))
+    {
+        return ROOT_TYPE_KIND;
+    }
+    unbox_normal_form(owner, definition.token(), references).unwrap_or(0)
 }
 
 impl<'a> MetadataResolver<'a> {
@@ -4680,7 +5095,7 @@ impl<'a> MetadataResolver<'a> {
             }
             None => (self.method_home(self.assembly, token)?, Vec::new()),
         };
-        is_delegate_type_of(owner, &type_def).then_some((ordinal, owner, type_def, arguments))
+        type_def.is_delegate().then_some((ordinal, owner, type_def, arguments))
     }
 
     /// Whether `ctor` (of `arity` parameters, resolved in `world`) hands its FIRST argument on,
@@ -4933,6 +5348,70 @@ impl<'a> MetadataResolver<'a> {
         .or_else(|| crate::generics::spell_sig(self.assembly, &open))
     }
 
+    fn constructed_box_type(&self, spec: Token) -> Option<MirType> {
+        if spec.table() != table::TYPE_SPEC {
+            return None;
+        }
+        let sig = self.assembly.type_spec_signature(spec)?;
+        let SigType::GenericInst { definition, .. } = &sig else { return None };
+        let SigType::ValueType(token) = **definition else { return None };
+        // Boxing Nullable<T> produces a boxed T or a null reference (ECMA-335 6th ed III.4.1).
+        if self.assembly.type_token_name(token)
+            .is_some_and(|n| (n.namespace, n.name) == ("System", "Nullable`1"))
+            && has_core_type_scope(self.assembly, token, self.references())
+        {
+            return None;
+        }
+        instantiated_value_type_slot_across(
+            &sig, self.assembly, self.argument_assembly,
+            self.argument_world_references(), &TargetLayout::ilp32(),
+        )
+    }
+
+    fn constructed_box_layout(&self, spec: Token) -> Option<ReferenceLayout> {
+        let MirType::ValueType { handle, size, refs } = self.constructed_box_type(spec)? else {
+            return None;
+        };
+        Some(ReferenceLayout { handle, size, reference_offsets: refs.offsets().collect() })
+    }
+
+    fn nullable_storage(&self, closed: &SigType, definition: Token, value: &SigType) -> Option<NullableLayout> {
+        let (ordinal, corelib, nullable) = self.type_home(self.assembly, definition)?;
+        if !corelib.is_core_library() {
+            return None;
+        }
+        let mut fields = nullable.fields().filter(|field| !field.is_static());
+        let flag = fields.next()?;
+        let data = fields.next()?;
+        if flag.name()? != "hasValue" || flag.signature()? != SigType::Boolean
+            || data.name()? != "value" || data.signature()? != SigType::Var(0) || fields.next().is_some()
+        {
+            return None;
+        }
+        let target = TargetLayout::ilp32();
+        let layout = value_layout_across(closed, self.assembly, None, self.references(), &target)?;
+        let [has_value, value_offset] = layout.field_offsets.as_slice() else { return None };
+        let boxed = if let SigType::ValueType(token) = value {
+            let layout = value_type_layout_across(self.assembly, None, *token, self.references(), &target)?;
+            ReferenceLayout {
+                handle: self.qualified_type_handle(*token), size: layout.size,
+                reference_offsets: layout.reference_offsets,
+            }
+        } else {
+            let (namespace, name) = primitive_sig_name(value)?;
+            let size = match value {
+                SigType::IntPtr | SigType::UIntPtr => target.pointer_size,
+                _ => primitive_value_size(namespace, name)?,
+            };
+            let token = corelib.find_type(namespace, name)?.token();
+            let handle = ordinal.map_or(TypeHandle(token.0), |n| reference_handle(n, token.0));
+            ReferenceLayout { handle, size, reference_offsets: Vec::new() }
+        };
+        Some(NullableLayout {
+            slot: self.slot_type(closed)?, has_value: *has_value, value: *value_offset, boxed,
+        })
+    }
+
     /// A `TypeSpec`'s signature with the current type and method arguments substituted.
     /// Both parameter lists are independently in scope in a generic method's body
     /// (ECMA-335 4th ed II.9.3). Identity arguments retain named types instead of their layout forms.
@@ -5164,6 +5643,7 @@ impl<'a> MetadataResolver<'a> {
                     None => *token,
                 });
                 Some(ArrayElement {
+                    component: None,
                     handle: argument_world_array_handle(element),
                     element: Some(element),
                     element_size: 4,
@@ -5189,6 +5669,7 @@ impl<'a> MetadataResolver<'a> {
                 }
                 let element = self.argument_element_handle(*token);
                 Some(ArrayElement {
+                    component: None,
                     handle: argument_world_array_handle(element),
                     element: Some(element),
                     element_size: layout.size,
@@ -5203,6 +5684,7 @@ impl<'a> MetadataResolver<'a> {
             }
             composite if type_spec_element_kind(Some(composite)) == ELEMENT_KIND_REFERENCE => {
                 Some(ArrayElement {
+                    component: None,
                     handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_REFERENCE),
                     element: None,
                     element_size: 4,
@@ -5285,6 +5767,208 @@ impl<'a> MetadataResolver<'a> {
         closed
     }
 
+    /// Resolves a closed array in the assembly that wrote its named elements. The flag
+    /// identifies caller handles that a library body must carry through rebasing.
+    fn resolve_array_shape<R>(
+        &self,
+        open: &SigType,
+        closed: &SigType,
+        resolve: impl FnOnce(&Self, &SigType) -> Option<R>,
+    ) -> Option<(R, bool)> {
+        if self.argument_assembly.is_none() || open == closed || !crate::generics::names_a_type(closed) {
+            return Some((resolve(self, closed)?, false));
+        }
+        let mut leaf = open;
+        while let SigType::SzArray(element) | SigType::Array { element, .. } = leaf {
+            leaf = element;
+        }
+        if !matches!(leaf, SigType::Var(_) | SigType::MVar(_)) {
+            return None;
+        }
+        let caller = MetadataResolver::new(self.argument_world())
+            .with_references(self.argument_world_references());
+        Some((resolve(&caller, closed)?, true))
+    }
+
+    fn closed_array_component(&self, open: &SigType, closed: &SigType) -> Option<ArrayElement> {
+        let (mut outer, from_caller) = self.resolve_array_shape(open, closed, Self::array_of_component)?;
+        if !from_caller {
+            return Some(outer);
+        }
+        let mut current = &mut outer;
+        loop {
+            current.handle.0 |= ARGUMENT_WORLD_BIT;
+            if let Some(element) = &mut current.element {
+                element.0 |= ARGUMENT_WORLD_BIT;
+            }
+            match &mut current.component {
+                Some(next) => current = &mut next.1,
+                None => break,
+            }
+        }
+        Some(outer)
+    }
+
+    fn array_of_component(&self, signature: &SigType) -> Option<ArrayElement> {
+        let (element, rank) = match signature {
+            SigType::SzArray(element) => (element.as_ref(), 1),
+            SigType::Array { element, rank } if *rank >= 2 => (element.as_ref(), *rank),
+            _ => return None,
+        };
+        let mut layout = if matches!(element, SigType::SzArray(_) | SigType::Array { .. }) {
+            self.array_of_component(element)?
+        } else if let Some((namespace, name)) = row_free_element_name(element) {
+            let handle = self.row_free_definition(namespace, name).or_else(|| {
+                self.assembly.type_refs().find(|r| {
+                    r.name().is_some_and(|n| n.namespace == namespace && n.name == name)
+                }).map(|r| TypeHandle(r.token().0))
+            })?;
+            row_free_array_element(namespace, name, handle)
+        } else {
+            match element {
+                SigType::Class(token) | SigType::ValueType(token) => {
+                    self.array_element(&Operand::Token(*token))?
+                }
+                SigType::GenericInst { .. } => {
+                    let spelling = crate::generics::spell_sig(self.assembly, element)?;
+                    let handle = crate::generics::instantiation_handle(&spelling);
+                    let (size, _) = self.rectangular_element_size(element);
+                    ArrayElement {
+                        handle: lamella_ir::array_handle(handle),
+                        element: Some(handle),
+                        component: None,
+                        element_size: size,
+                        element_kind: sig_element_kind(element),
+                        // A constructed interface element carries its type-test tag, as a named
+                        // interface element does, so a store or a cast can ask whether the
+                        // value's element type implements it (ECMA-335 6th ed I.8.7.1).
+                        element_cast_class: self
+                            .constructed_interface_tag(element)
+                            .unwrap_or(ARRAY_CAST_CLASS_NONE),
+                    }
+                }
+                _ => return None,
+            }
+        };
+        let spelling = crate::generics::spell_sig(self.assembly, signature)?;
+        let mut leaf = &layout;
+        while let Some((_, next)) = leaf.component.as_deref() {
+            leaf = next;
+        }
+        let owner = match leaf.element.and_then(reference_handle_parts) {
+            Some((ordinal, _)) => self.references.get(ordinal)?.assembly_name()?,
+            None => self.assembly.assembly_name()?,
+        };
+        let prefix = fnv1a32(fnv1a32(0x811c_9dc5, owner.as_bytes()), &[0]);
+        let hash = fnv1a32(prefix, spelling.as_bytes());
+        let handle = |h| TypeHandle((COMPOSITE_ARRAY_HANDLE_TABLE << 24) | (h & 0x00ff_ffff));
+        if rank > 1 {
+            layout.handle = handle(hash);
+        }
+        Some(ArrayElement {
+            handle: handle(fnv1a32(hash, b"[]")),
+            element: Some(layout.handle),
+            component: Some(Box::new((rank, layout))),
+            element_size: 4,
+            element_kind: ELEMENT_KIND_REFERENCE,
+            element_cast_class: ARRAY_CAST_CLASS_NONE,
+        })
+    }
+
+    /// The type-test tag of a constructed interface a closed signature names (`IBox<int>`), by the
+    /// rule [`CallResolver::cast_interface_tag`] applies to one a `TypeSpec` names: a marker
+    /// interface's tag from its spelling, any other's from its first method. `None` for a type that
+    /// is not an interface.
+    fn constructed_interface_tag(&self, sig: &SigType) -> Option<u32> {
+        let SigType::GenericInst { definition, .. } = sig else { return None };
+        let (SigType::Class(token) | SigType::ValueType(token)) = definition.as_ref() else {
+            return None;
+        };
+        let (_, interface_assembly, interface) = self.type_home(self.assembly, *token)?;
+        if !interface.is_interface() {
+            return None;
+        }
+        if interface.methods().next().is_none() {
+            let spelling = crate::generics::spell_sig_across_with_methods(
+                self.assembly, self.argument_world(), sig, &self.type_arguments, &self.method_arguments,
+            )?;
+            return marker_interface_tag(interface_assembly, &spelling);
+        }
+        let identity = InterfaceIdentity::instantiated(self.assembly, sig)?;
+        interface_type_tag(interface_assembly, &identity.type_name(), interface)
+    }
+
+    fn signature_array_cast_test(&self, signature: SigType) -> Option<ArrayCastTest> {
+        let (element, rank) = match signature {
+            SigType::SzArray(element) => (element, 1),
+            SigType::Array { element, rank } if rank >= 2 => (element, rank),
+            _ => return None,
+        };
+        let element = *element;
+        if matches!(element, SigType::SzArray(_) | SigType::Array { .. }) {
+            return Some(ArrayCastTest {
+                rank,
+                element: ArrayElementTest::Nested(Box::new(self.signature_array_cast_test(element)?)),
+            });
+        }
+        if matches!(element, SigType::Object) {
+            return Some(ArrayCastTest {
+                rank,
+                element: ArrayElementTest::Reference,
+            });
+        }
+        if let Some((namespace, name)) = primitive_sig_name(&element) {
+            if let Some(class) = array_element_cast_class_by_name(namespace, name) {
+                return Some(ArrayCastTest {
+                    rank,
+                    element: ArrayElementTest::Class(u32::from(class)),
+                });
+            }
+            let token = self
+                .assembly
+                .find_type(namespace, name)
+                .map(|t| TypeHandle(t.token().0))
+                .or_else(|| {
+                    self.find_reference_type(namespace, name)
+                        .map(|(ordinal, _, t)| reference_handle(ordinal, t.token().0))
+                })?;
+            return Some(ArrayCastTest {
+                rank,
+                element: ArrayElementTest::Chain(token),
+            });
+        }
+        let element_token = match element {
+            SigType::ValueType(t) | SigType::Class(t) => t,
+            _ => return None,
+        };
+        if let Some(class) = array_element_cast_class(self.assembly, element_token, self.references())
+        {
+            return Some(ArrayCastTest {
+                rank,
+                element: ArrayElementTest::Class(u32::from(class)),
+            });
+        }
+        if matches!(element, SigType::ValueType(_)) {
+            return self
+                .cast_target_chain(&Operand::Token(element_token))
+                .map(|target| ArrayCastTest {
+                    rank,
+                    element: ArrayElementTest::Struct(target),
+                });
+        }
+        let element_operand = Operand::Token(element_token);
+        if let Some(tag) = self.cast_interface_tag(&element_operand) {
+            return Some(ArrayCastTest {
+                rank,
+                element: ArrayElementTest::Interface(tag),
+            });
+        }
+        self.cast_target_chain(&element_operand).map(|target| ArrayCastTest {
+            rank,
+            element: ArrayElementTest::Chain(target),
+        })
+    }
+
     /// The stride and the signedness of a [`Self::rectangular_element`]. A struct's stride is the size
     /// of the slot it is read into, so the two cannot disagree.
     fn rectangular_element_size(&self, element: &SigType) -> (u32, bool) {
@@ -5336,6 +6020,29 @@ impl<'a> MetadataResolver<'a> {
             ),
             _ => (None, ARRAY_CAST_CLASS_NONE),
         }
+    }
+
+    fn rectangular_allocation(
+        &self,
+        parent: Token,
+        open: &SigType,
+        element: &SigType,
+        element_size: u32,
+    ) -> Option<ArrayElement> {
+        if matches!(element, SigType::SzArray(_) | SigType::Array { .. }) {
+            let closed = self.closed_spec_signature(parent)?;
+            let array = self.closed_array_component(open, &closed)?;
+            return Some(array.component?.1);
+        }
+        let (identity, element_cast_class) = self.rectangular_element_identity(element);
+        Some(ArrayElement {
+            handle: self.rectangular_array_handle(parent)?,
+            element: identity,
+            component: None,
+            element_size,
+            element_kind: sig_element_kind(element),
+            element_cast_class,
+        })
     }
 
     /// The identity of the rectangular array the `TypeSpec` `parent` spells. Its own row, unless the
@@ -5797,9 +6504,15 @@ pub fn interface_method_tag(
     Some(interface_method_hash(assembly, interface, method, params)? | 0x8000_0000)
 }
 
-/// The one tag that answers for `interface` as a whole: every type implementing it carries an entry
-/// for each of its methods, so any one of them will do. `spelled` is the interface's name as a tag
-/// folds it. `None` for an interface with no method to ask about, a marker for one.
+/// A marker's tag uses the defining assembly and the complete nested or constructed type name.
+/// Bits 31 and 30 distinguish it from a dispatch key and from a primitive array element class.
+fn marker_interface_tag(owner: &Assembly<'_>, spelling: &str) -> Option<u32> {
+    let assembly = fnv1a32(0x811c_9dc5, owner.assembly_name()?.as_bytes());
+    let hash = fnv1a32(fnv1a32(assembly, &[0]), spelling.as_bytes());
+    Some((hash & 0x3fff_ffff) | 0x4000_0000)
+}
+
+/// An ordinary interface method's dispatch tag also identifies its declaring interface.
 ///
 /// A generic method does not qualify. Its entries are keyed per instantiation
 /// ([`instantiated_interface_method_tag`]), so a tag for the open declaration is in no type's itable,
@@ -5823,8 +6536,7 @@ fn interface_type_tag(
     })
 }
 
-/// [`interface_type_tag`] for the type `token` names in `world`, whose reference list is `references`:
-/// its method tag if it is an interface that has one, else `None`.
+/// Resolves a named interface's type-test tag in the assembly that declares it.
 fn interface_tag_of_token<'a>(
     world: &'a Assembly<'a>,
     references: &[&'a Assembly<'a>],
@@ -5843,6 +6555,10 @@ fn interface_tag_of_token<'a>(
     };
     if !interface.is_interface() {
         return None;
+    }
+    if interface.methods().next().is_none() {
+        let spelling = crate::generics::type_def_full_name(interface_assembly, interface.token())?;
+        return marker_interface_tag(interface_assembly, &spelling);
     }
     interface_type_tag(interface_assembly, &name, interface)
 }
@@ -6169,71 +6885,22 @@ impl CallResolver for MetadataResolver<'_> {
     }
 
     fn array_cast_test(&self, operand: &Operand) -> Option<ArrayCastTest> {
-        let Operand::Token(token) = operand else {
-            return None;
-        };
-        let (element, rank) = match self.assembly.type_spec_signature(*token)? {
-            SigType::SzArray(element) => (element, 1),
-            SigType::Array { element, rank } if rank >= 2 => (element, rank),
-            _ => return None,
-        };
-        let element = self.apply_instantiation(&element).unwrap_or(*element);
-        if matches!(element, SigType::Object) {
-            return Some(ArrayCastTest {
-                rank,
-                element: ArrayElementTest::Reference,
-            });
-        }
-        if let Some((namespace, name)) = primitive_sig_name(&element) {
-            if let Some(class) = array_element_cast_class_by_name(namespace, name) {
-                return Some(ArrayCastTest {
-                    rank,
-                    element: ArrayElementTest::Class(u32::from(class)),
-                });
+        let Operand::Token(token) = operand else { return None };
+        let open = self.assembly.type_spec_signature(*token)?;
+        let closed = self.closed_spec_signature(*token)?;
+        let (mut test, from_caller) = self.resolve_array_shape(&open, &closed, |resolver, shape| {
+            resolver.signature_array_cast_test(shape.clone())
+        })?;
+        if from_caller {
+            let mut element = &mut test.element;
+            while let ArrayElementTest::Nested(next) = element {
+                element = &mut next.element;
             }
-            let token = self
-                .assembly
-                .find_type(namespace, name)
-                .map(|t| TypeHandle(t.token().0))
-                .or_else(|| {
-                    self.find_reference_type(namespace, name)
-                        .map(|(ordinal, _, t)| reference_handle(ordinal, t.token().0))
-                })?;
-            return Some(ArrayCastTest {
-                rank,
-                element: ArrayElementTest::Chain(token),
-            });
+            if let ArrayElementTest::Chain(handle) | ArrayElementTest::Struct(handle) = element {
+                handle.0 |= ARGUMENT_WORLD_BIT;
+            }
         }
-        let element_token = match element {
-            SigType::ValueType(t) | SigType::Class(t) => t,
-            _ => return None,
-        };
-        if let Some(class) = array_element_cast_class(self.assembly, element_token, self.references())
-        {
-            return Some(ArrayCastTest {
-                rank,
-                element: ArrayElementTest::Class(u32::from(class)),
-            });
-        }
-        if matches!(element, SigType::ValueType(_)) {
-            return self
-                .cast_target_chain(&Operand::Token(element_token))
-                .map(|target| ArrayCastTest {
-                    rank,
-                    element: ArrayElementTest::Struct(target),
-                });
-        }
-        let element_operand = Operand::Token(element_token);
-        if let Some(tag) = self.cast_interface_tag(&element_operand) {
-            return Some(ArrayCastTest {
-                rank,
-                element: ArrayElementTest::Interface(tag),
-            });
-        }
-        self.cast_target_chain(&element_operand).map(|target| ArrayCastTest {
-            rank,
-            element: ArrayElementTest::Chain(target),
-        })
+        Some(test)
     }
 
     fn primitive_sizeof(&self, operand: &Operand) -> Option<u32> {
@@ -6414,18 +7081,42 @@ impl CallResolver for MetadataResolver<'_> {
         let Operand::Token(token) = operand else {
             return None;
         };
-        let (ordinal, _, type_def, _) = self.delegate_member_owner(*token)?;
-        Some(ReferenceLayout {
-            handle: match ordinal {
+        let (ordinal, _, type_def, arguments) = self.delegate_member_owner(*token)?;
+        // All delegate types share a payload layout. The descriptor identifies the concrete
+        // type, including its type arguments, for equality, casts and virtual calls.
+        let handle = if arguments.is_empty() {
+            match ordinal {
                 Some(ordinal) => reference_handle(ordinal, type_def.token().0),
                 None => TypeHandle(type_def.token().0),
-            },
+            }
+        } else {
+            let spec = self.assembly.member_ref(token.row())?.parent();
+            crate::generics::instantiation_handle(&self.closed_instantiation_name(spec)?)
+        };
+        Some(ReferenceLayout {
+            handle,
             size: crate::cil::DELEGATE_SIZE,
             reference_offsets: alloc::vec![
                 crate::cil::DELEGATE_TARGET_OFFSET,
                 crate::cil::DELEGATE_INVOCATION_LIST_OFFSET,
             ],
         })
+    }
+
+    fn delegate_allocation(&self, operand: &Operand) -> Result<Option<ReferenceLayout>, crate::cil::CilError> {
+        let layout = self.newobj_delegate(operand);
+        if let Some(layout) = &layout
+            && layout.handle.0 >> 24 == crate::generics::INSTANTIATION_HANDLE_TABLE
+        {
+            let Operand::Token(token) = operand else { return Err(crate::cil::CilError::BadOperand) };
+            let name = self.assembly.member_ref(token.row())
+                .and_then(|member| self.closed_instantiation_name(member.parent()))
+                .ok_or(crate::cil::CilError::BadOperand)?;
+            if !self.mono.bodies().iter().any(|body| body.instantiation.as_ref() == name) {
+                return Err(crate::cil::CilError::UnresolvedCall);
+            }
+        }
+        Ok(layout)
     }
 
     fn newobj_string_ctor(&self, operand: &Operand) -> Option<StringCtorForm> {
@@ -6503,6 +7194,13 @@ impl CallResolver for MetadataResolver<'_> {
             return None;
         };
         if token.table() == table::TYPE_SPEC {
+            let open = self.assembly.type_spec_signature(*token)?;
+            let closed = crate::generics::substitute_sig_with(
+                &open, &self.type_arguments, &self.method_arguments,
+            );
+            if let Some(array @ (SigType::SzArray(_) | SigType::Array { .. })) = closed {
+                return self.closed_array_component(&open, &array);
+            }
             if let Some(element) = self.substituted_array_element(*token) {
                 return Some(element);
             }
@@ -6564,6 +7262,7 @@ impl CallResolver for MetadataResolver<'_> {
             .type_token_name(*token)
             .map(|_| self.qualified_type_handle(*token));
         Some(ArrayElement {
+            component: None,
             handle: lamella_ir::array_handle(element.unwrap_or(TypeHandle(token.0))),
             element,
             element_size,
@@ -6584,23 +7283,25 @@ impl CallResolver for MetadataResolver<'_> {
         }
         let member = self.assembly.member_ref(token.row())?;
         let parent = member.parent();
-        let SigType::Array { element, rank } = self.assembly.type_spec_signature(parent)? else {
+        let open = self.assembly.type_spec_signature(parent)?;
+        let SigType::Array { ref element, rank } = open else {
             return None;
         };
         if rank != 2 {
             return None;
         }
-        let element = self.rectangular_element(&element);
+        let element = self.rectangular_element(element);
         let (element_size, signed) = self.rectangular_element_size(&element);
         match member.name()? {
             ".ctor" => {
-                let (identity, element_cast_class) = self.rectangular_element_identity(&element);
+                let layout = self.rectangular_allocation(parent, &open, &element, element_size)?;
                 Some(Array2DOp::New {
-                    handle: self.rectangular_array_handle(parent)?,
-                    element_size,
-                    element_kind: sig_element_kind(&element),
-                    element: identity,
-                    element_cast_class,
+                    handle: layout.handle,
+                    element_size: layout.element_size,
+                    element_kind: layout.element_kind,
+                    element: layout.element,
+                    component: layout.component,
+                    element_cast_class: layout.element_cast_class,
                 })
             }
             "Get" => Some(Array2DOp::Get {
@@ -6626,24 +7327,26 @@ impl CallResolver for MetadataResolver<'_> {
         }
         let member = self.assembly.member_ref(token.row())?;
         let parent = member.parent();
-        let SigType::Array { element, rank } = self.assembly.type_spec_signature(parent)? else {
+        let open = self.assembly.type_spec_signature(parent)?;
+        let SigType::Array { ref element, rank } = open else {
             return None;
         };
         if rank < 3 {
             return None;
         }
         let rank = rank as usize;
-        let element = self.rectangular_element(&element);
+        let element = self.rectangular_element(element);
         let (element_size, signed) = self.rectangular_element_size(&element);
         match member.name()? {
             ".ctor" => {
-                let (identity, element_cast_class) = self.rectangular_element_identity(&element);
+                let layout = self.rectangular_allocation(parent, &open, &element, element_size)?;
                 Some(ArrayMDOp::New {
-                    handle: self.rectangular_array_handle(parent)?,
-                    element_size,
-                    element_kind: sig_element_kind(&element),
-                    element: identity,
-                    element_cast_class,
+                    handle: layout.handle,
+                    element_size: layout.element_size,
+                    element_kind: layout.element_kind,
+                    element: layout.element,
+                    component: layout.component,
+                    element_cast_class: layout.element_cast_class,
                     rank,
                 })
             }
@@ -7035,6 +7738,24 @@ impl CallResolver for MetadataResolver<'_> {
         handles
     }
 
+    fn variant_marker_cast(&self, operand: &Operand) -> bool {
+        let Operand::Token(token) = operand else { return false };
+        let Some((owner, interface, arguments)) = self.type_token_of(*token)
+            .and_then(|target| self.instantiated_parent(target)) else {
+            return false;
+        };
+        if !interface.is_interface() || interface.methods().next().is_some() {
+            return false;
+        }
+        let interface_owner = interface.token().row() << 1;
+        owner.generic_params().any(|(number, flags, parent, _)| {
+            parent == interface_owner && flags & 3 != 0
+                && arguments.get(number as usize).is_some_and(|arg| {
+                    self.slot_type(arg).is_none_or(|ty| ty == MirType::ObjectRef)
+                })
+        })
+    }
+
     fn cast_interface_tag(&self, operand: &Operand) -> Option<u32> {
         let Operand::Token(token) = operand else {
             return None;
@@ -7045,12 +7766,46 @@ impl CallResolver for MetadataResolver<'_> {
             if !interface.is_interface() {
                 return None;
             }
+            if interface.methods().next().is_none() {
+                let open = self.assembly.type_spec_signature(target)?;
+                let spelling = crate::generics::spell_sig_across_with_methods(
+                    self.assembly, self.argument_world(), &open,
+                    &self.type_arguments, &self.method_arguments,
+                )?;
+                return marker_interface_tag(interface_assembly, &spelling);
+            }
             let closed = self.closed_spec_signature(target)?;
             let identity = InterfaceIdentity::instantiated(self.assembly, &closed)?;
             let spelled = identity.type_name();
             return interface_type_tag(interface_assembly, &spelled, interface);
         }
         interface_tag_of_token(self.assembly, &self.references, target)
+    }
+
+    fn runtime_type_handle(&self, operand: &Operand) -> Option<TypeHandle> {
+        let Operand::Token(token) = operand else { return None };
+        match token.table() {
+            table::TYPE_DEF => self.assembly.type_def(token.row()).map(|d| TypeHandle(d.token().0)),
+            table::TYPE_REF => {
+                let handle = self.qualified_type_handle(*token);
+                reference_handle_parts(handle).is_some().then_some(handle)
+            }
+            table::TYPE_SPEC => {
+                if self.reference_owner.is_none()
+                    && let Some(pointers) = self.pointer_descriptors(*token)
+                {
+                    return Some(pointers.last()?.handle);
+                }
+                let name = self.literal_instantiation(*token)?;
+                let described = match &self.reference_owner {
+                    Some(owner) => owner.described_types.iter().any(|ty| ty.as_ref() == name),
+                    None => self.instantiation_descriptors().iter()
+                        .any(|meta| meta.full_name.as_deref() == Some(name.as_str())),
+                };
+                described.then(|| crate::generics::instantiation_handle(&name))
+            }
+            _ => None,
+        }
     }
 
     fn cast_target_chain(&self, operand: &Operand) -> Option<TypeHandle> {
@@ -7065,10 +7820,22 @@ impl CallResolver for MetadataResolver<'_> {
         reference_handle_parts(qualified).is_some().then_some(qualified)
     }
 
+    fn linked_unbox_kind(&self, operand: &Operand) -> Option<u8> {
+        let Operand::Token(token) = operand else { return None };
+        if self.linked_library {
+            unbox_normal_form(self.assembly, *token, self.references())
+        } else {
+            None
+        }
+    }
+
     fn unbox_accepted_handles(&self, operand: &Operand) -> Vec<TypeHandle> {
         let Operand::Token(token) = operand else {
             return Vec::new();
         };
+        if let Some(MirType::ValueType { handle, .. }) = self.constructed_box_type(*token) {
+            return alloc::vec![handle];
+        }
         let own = self.qualified_type_handle(*token);
         if let Some(closed) = self.closed_type_parameter(*token) {
             if let Some(handles) = self.unbox_accepted_closed(&closed) {
@@ -7128,10 +7895,40 @@ impl CallResolver for MetadataResolver<'_> {
         }
     }
 
+    fn nullable_layout(&self, operand: &Operand) -> Result<Option<NullableLayout>, CilError> {
+        let Operand::Token(token) = operand else { return Ok(None) };
+        if token.table() != table::TYPE_SPEC {
+            return Ok(None);
+        }
+        let Some(open) = self.assembly.type_spec_signature(*token) else { return Ok(None) };
+        let parameter = matches!(open, SigType::Var(_) | SigType::MVar(_));
+        let Some(closed) = self.closed_spec_signature(*token) else { return Ok(None) };
+        let SigType::GenericInst { definition, arguments } = &closed else { return Ok(None) };
+        let SigType::ValueType(definition) = **definition else { return Ok(None) };
+        let (world, refs) = if parameter {
+            (self.argument_world(), self.argument_world_references())
+        } else {
+            (self.assembly, self.references())
+        };
+        if !world.type_token_name(definition).is_some_and(|n| (n.namespace, n.name) == ("System", "Nullable`1"))
+            || !has_core_type_scope(world, definition, refs)
+        {
+            return Ok(None);
+        }
+        let [value] = arguments.as_slice() else { return Err(CilError::BadOperand) };
+        if self.argument_assembly.is_some() && (parameter || crate::generics::names_a_type(value)) {
+            return Err(CilError::BadOperand);
+        }
+        self.nullable_storage(&closed, definition, value).map(Some).ok_or(CilError::BadOperand)
+    }
+
     fn boxed_layout(&self, operand: &Operand) -> Option<ReferenceLayout> {
         let Operand::Token(token) = operand else {
             return None;
         };
+        if let Some(layout) = self.constructed_box_layout(*token) {
+            return Some(layout);
+        }
         let handle = self.qualified_type_handle(*token);
         if let Some(SigType::ValueType(named)) = self.closed_type_parameter(*token) {
             return self.argument_box_layout(named);
@@ -7181,6 +7978,9 @@ impl CallResolver for MetadataResolver<'_> {
         let Operand::Token(token) = operand else {
             return None;
         };
+        if let Some(ty) = self.constructed_box_type(*token) {
+            return Some(ty);
+        }
         if let Some(closed) = self.closed_operand_sig(*token) {
             return self.slot_type(&closed);
         }
@@ -8793,27 +9593,38 @@ pub(crate) fn unbox_normal_form<'x>(
     token: Token,
     references: &[&'x Assembly<'x>],
 ) -> Option<u8> {
-    if let Some(name) = assembly.type_token_name(token) {
-        if let Some(sig) = primitive_sig_type(name.namespace, name.name) {
-            return Some(sig_element_byte(&sig));
-        }
+    let name = assembly.type_token_name(token)?;
+    if let Some(sig) = primitive_sig_type(name.namespace, name.name)
+        && has_core_type_scope(assembly, token, references)
+    {
+        return Some(sig_element_byte(&sig));
     }
-    let (owner, type_def) = resolve_value_type_def(assembly, token, references)?;
+    let scoped_owner = type_assembly_ref(assembly, token).and_then(|(_, scope)| {
+        references.iter().copied().find(|owner| owner.assembly_name() == Some(scope))
+    });
+    let (owner, type_def) = match scoped_owner {
+        Some(owner) => (owner, owner.find_type(name.namespace, name.name)?),
+        None => resolve_value_type_def(assembly, token, references)?,
+    };
     let base = owner.type_token_name(type_def.extends())?;
-    if base.namespace != "System" || base.name != "Enum" {
+    if (base.namespace, base.name) != ("System", "Enum")
+        || !has_core_type_scope(owner, type_def.extends(), references)
+    {
         return None;
     }
     let underlying = type_def
         .fields()
         .find(|field| !field.is_static())?
         .signature()?;
-    if matches!(
-        underlying,
-        SigType::Var(_) | SigType::MVar(_) | SigType::GenericInst { .. }
-    ) {
-        return None;
+    // ECMA-335 6th ed II.14.3 lists the permitted underlying integer types.
+    // A shared metadata tag such as CLASS cannot identify the type of a box.
+    match underlying {
+        SigType::Boolean | SigType::Char | SigType::I1 | SigType::U1 | SigType::I2 | SigType::U2
+        | SigType::I4 | SigType::U4 | SigType::I8 | SigType::U8 | SigType::IntPtr | SigType::UIntPtr => {
+            Some(sig_element_byte(&underlying))
+        }
+        _ => None,
     }
-    Some(sig_element_byte(&underlying))
 }
 
 /// The class two ARRAY ELEMENTS must share for a `castclass`/`isinst` between their ARRAY types to
@@ -8834,7 +9645,7 @@ pub(crate) fn unbox_normal_form<'x>(
 /// question about WIDTH, so it collapses `Byte`/`Boolean` into code 2 and `UInt16`/`Char` into code 4
 /// (which must be DISTINCT here) while splitting `SByte`/`Byte` and `Int16`/`UInt16` (which must be
 /// the SAME here). A cast built on it would accept and reject the wrong rows in both directions,
-/// which is worse to debug than the missing check it replaced.
+/// which is worse to debug than no check at all.
 ///
 /// I.8.7 (assignment compatibility) is NOT this rule and using it fails the oracle: its array
 /// clause requires both elements to be reference types or interfaces, which makes `int[]` ->
@@ -8962,6 +9773,7 @@ fn row_free_element_name(sig: &SigType) -> Option<(&'static str, &'static str)> 
 /// one traced word, whose only partner in a cast is its own identity.
 fn row_free_array_element(namespace: &str, name: &str, element: TypeHandle) -> ArrayElement {
     ArrayElement {
+        component: None,
         handle: lamella_ir::array_handle(element),
         element: Some(element),
         element_size: primitive_value_size(namespace, name).unwrap_or(4),
@@ -9640,10 +10452,11 @@ mod tests {
             "OPAQUE must not alias a frozen primitive code"
         );
         assert_ne!(ELEMENT_KIND_OPAQUE, ELEMENT_KIND_REFERENCE);
+        // Arrays of characters and unsigned 16-bit integers share an element kind.
         assert_eq!(
             ELEMENT_KIND_UTF16_UNIT,
             primitive_element_kind("System", "Char").expect("Char is a frozen primitive"),
-            "the string blob's element kind must be the frozen UTF-16 code unit"
+            "the char array kind"
         );
         assert_eq!(
             primitive_element_kind("System", "UInt16"),

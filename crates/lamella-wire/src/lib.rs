@@ -1738,8 +1738,8 @@ impl HelloAck {
     ///
     /// [`TargetIdentity`] is a settled record with a fixed field order, and widening it moves every
     /// byte after the inserted field on both sides at once. A tail moves nothing: this message's
-    /// decoder already skipped whatever followed the identity, so a build predating a trailing
-    /// field ignores it by the rule it was already written to rather than by luck.
+    /// decoder skips whatever follows the fields it knows, so a build without a trailing field
+    /// ignores it by the rule it is written to rather than by luck.
     ///
     /// **Trailing fields are therefore APPEND-ONLY.** A reader stops at the first one it does not
     /// know, so removing or reordering one silently re-points every field after it -- and silently
@@ -1768,11 +1768,12 @@ impl HelloAck {
         payload
     }
 
-    /// Decode, tolerating a longer payload (a newer peer's trailing fields are skipped).
+    /// Decode, tolerating a longer payload: trailing fields this build does not know are skipped.
     ///
-    /// A trailing field that is absent decodes as `None` rather than failing: a payload ending
-    /// early is what a peer built against an earlier revision of this message sends, and it is a
-    /// complete answer to every question that revision could ask.
+    /// The fixed prefix and the whole identity are required. After them each trailing field is read
+    /// only when its bytes are there, and one that is absent decodes as `None` rather than failing: a
+    /// payload may end after the identity, or after the payload limit, and what it carries is a
+    /// complete answer to every question its fields can answer.
     #[must_use]
     pub fn decode(payload: &[u8]) -> Option<Self> {
         let caps = payload.get(2..Self::FIXED_LEN)?;
@@ -2420,11 +2421,10 @@ mod tests {
 
     /// EVERY named bit sits in exactly one family, and the families do not overlap.
     ///
-    /// This is what replaced a contiguity check, and it is the assertion the grouping actually
-    /// needs: bits are no longer packed from zero, so contiguity would now fail on correct code
-    /// while saying nothing about the property that matters. A bit outside every family is one that
-    /// no family mask can see, and a mask that silently misses a bit answers "this board cannot be
-    /// debugged" about a board that can.
+    /// This is the assertion the grouping actually needs: bits are not packed from zero, so a
+    /// contiguity check would fail on correct code while saying nothing about the property that
+    /// matters. A bit outside every family is one that no family mask can see, and a mask that
+    /// silently misses a bit answers "this board cannot be debugged" about a board that can.
     #[test]
     fn every_named_capability_sits_in_exactly_one_family() {
         let families = [
@@ -2469,9 +2469,9 @@ mod tests {
     /// The boundary, from both sides, because only one of the two is easy to get right.
     ///
     /// A payload of exactly [`MAX_PAYLOAD`] is the largest this wire can carry and must still frame
-    /// and survive a round trip; one byte more has no representation and must be REFUSED. The old
-    /// code clamped instead, producing a frame whose CRC validated over truncated content -- so a
-    /// test that only checked "a big payload still returns bytes" passed on the defect.
+    /// and survive a round trip; one byte more has no representation and must be REFUSED. Clamping
+    /// instead would produce a frame whose CRC validates over truncated content, so the test checks
+    /// the refusal and the exact round trip rather than that "a big payload still returns bytes".
     #[test]
     fn the_largest_payload_frames_and_one_byte_more_is_refused() {
         let largest = alloc::vec![0xA5u8; MAX_PAYLOAD];
@@ -2696,15 +2696,13 @@ mod tests {
         assert_eq!(roomy.max_inbound_payload, Some(MAX_PAYLOAD as u16));
     }
 
-    /// BOTH DIRECTIONS OF THE VERSION SKEW, which is the property that let this field be added
-    /// after the message-type space was settled.
-    ///
-    /// An older peer's acknowledgement simply ends after the identity, and a newer one's carries
-    /// two bytes an older reader was already skipping. Neither is a decode failure and neither
-    /// changes what the identity says -- so the two builds interoperate, each getting the answer
-    /// its own version can act on.
+    /// BOTH DIRECTIONS OF THE VERSION SKEW: an acknowledgement that ends after the identity, and one
+    /// that carries two bytes a reader skips because it does not know them. Neither is a decode
+    /// failure and neither changes what the identity says -- so two builds on either side of a
+    /// trailing field interoperate, each getting the answer its own version can act on, and a field
+    /// can be added after the message-type space is settled.
     #[test]
-    fn an_ack_decodes_across_a_build_that_predates_the_trailing_field() {
+    fn an_ack_decodes_with_or_without_a_trailing_field() {
         let identity = an_identity();
         let modern = HelloAck {
             chosen: 1,
@@ -2717,14 +2715,14 @@ mod tests {
         let with_tail = modern.encode();
 
         let without_tail = &with_tail[..with_tail.len() - 2];
-        let old_target = HelloAck::decode(without_tail).expect("an older ack still decodes");
+        let old_target = HelloAck::decode(without_tail).expect("an ack ending after the identity decodes");
         assert_eq!(old_target.max_inbound_payload, None);
         assert_eq!(old_target.identity, identity, "the identity is untouched by the tail");
 
         let (as_old_host_sees_it, consumed) =
             TargetIdentity::decode_from(&with_tail[HelloAck::FIXED_LEN..])
                 .expect("the identity decodes out of a tail-bearing payload");
-        assert_eq!(as_old_host_sees_it, identity, "an older host reads the same board");
+        assert_eq!(as_old_host_sees_it, identity, "a reader of the identity alone reads the same board");
         assert_eq!(
             HelloAck::FIXED_LEN + consumed + 2,
             with_tail.len(),
@@ -3031,19 +3029,14 @@ mod tests {
         }
     }
 
-    /// A board carries the identity it was FLASHED with, so both eras have to be findable.
-    ///
-    /// The failure this guards is not a wrong answer, it is an ABSENCE: a scan matching only the
-    /// current vendor id does not report an older board as older, it does not report it at all --
-    /// and a board nobody lists is a board nobody reprograms.
+    /// A Link is the pair [`usb::VID`] and [`usb::PID`], and only that pair: the PRODUCT id keeps
+    /// another device of this vendor off a listing, and the vendor id another vendor's device.
     #[test]
-    fn a_link_is_recognized_under_either_vendor_id_it_has_ever_had() {
-        use usb::{LEGACY_VID, LinkIdentity, PID, VID, identify};
-        assert_eq!(identify(VID, PID), Some(LinkIdentity::Current));
-        assert_eq!(identify(LEGACY_VID, PID), Some(LinkIdentity::Legacy));
-        assert_ne!(VID, LEGACY_VID, "two eras, or this test proves nothing");
-        assert_eq!(identify(LEGACY_VID, PID + 1), None, "another device under the shared id");
-        assert_eq!(identify(VID + 1, PID), None, "another vendor entirely");
+    fn a_link_is_its_own_vendor_and_product_id_and_nothing_else() {
+        use usb::{PID, VID, is_link};
+        assert!(is_link(VID, PID));
+        assert!(!is_link(VID, PID + 1), "another product under this vendor id");
+        assert!(!is_link(VID + 1, PID), "another vendor entirely");
     }
 
     #[test]

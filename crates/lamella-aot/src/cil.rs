@@ -33,7 +33,7 @@ pub(crate) const G_EXCEPTION_TAG_OFFSET: u32 = 0;
 ///
 /// **WHAT IT THEREFORE DOES NOT CARRY:** a DERIVED exception's own fields. `throw new
 /// CodedException(7)` still binds a zeroed `Code`, because no constructor ran -- that is the price
-/// of the word, not a gap in it, and `tools/probes/aot-eh-ctor-payload` stays red BY DESIGN.
+/// of the word, not a gap in it.
 pub(crate) const G_EXCEPTION_MESSAGE_OFFSET: u32 = 4;
 
 /// How many words at the base of EVERY assembly's static region belong to the exception model
@@ -121,7 +121,7 @@ impl<L: Copy> CheckStubs<L> {
 /// `System.Delegate`/`MulticastDelegate` the corlib defines, and the `InvokeDelegate` lowering reads
 /// `_invocationList` at `[obj+8]` to choose single-cast vs multicast dispatch.
 pub(crate) const DELEGATE_TARGET_OFFSET: u32 = 0;
-const DELEGATE_METHODPTR_OFFSET: u32 = 4;
+pub(crate) const DELEGATE_METHODPTR_OFFSET: u32 = 4;
 pub(crate) const DELEGATE_INVOCATION_LIST_OFFSET: u32 = 8;
 /// The heap size of every delegate instance: `_target` + `_methodPtr` + `_invocationList`, three words.
 /// (The metadata layout of a program's delegate type reports 0 own fields -- they are all inherited from
@@ -165,12 +165,12 @@ pub enum CilError {
     /// tier cannot type: the MIR type carries a SIZE and a trace map, and both need the substituted
     /// layout that only monomorphizing value types produces.
     ///
-    /// A refusal rather than a fallback, because the fallback was `int32` and it BUILT. Every word
-    /// it produced was wrong in the same direction: an eight-byte struct got a four-byte cell, so
-    /// the second field's store ran past the end of it; and the cell's identity was
-    /// `TypeHandle(0)`, the anonymous no-type handle, so two instantiations of one definition were
-    /// one type and that type was none. Neither is visible in a size, and no test that checks only
-    /// the arithmetic can see either.
+    /// A refusal rather than a fallback, because a fallback to `int32` BUILDS, and every word it
+    /// produces is wrong in the same direction: an eight-byte struct gets a four-byte cell, so the
+    /// second field's store runs past the end of it; and the cell's identity is `TypeHandle(0)`,
+    /// the anonymous no-type handle, so two instantiations of one definition are one type and that
+    /// type is none. Neither is visible in a size, and no test that checks only the arithmetic can
+    /// see either.
     ///
     /// Carries the instantiation's canonical spelling so a failing build names what it refused.
     GenericValueTypeSlot(alloc::string::String),
@@ -189,8 +189,8 @@ pub enum CilError {
     /// would be silently dead.
     ///
     /// Named separately from `Unsupported(Throw)` because `throw` is not what this is about -- the
-    /// clause is. Reporting it as a throw failure sends a reader to the throw lowering, which is
-    /// correct and always was. Same reasoning [`CilError::UnsupportedControlFlow`] carries one
+    /// clause is. Reporting it as a throw failure sends a reader to the throw lowering, which is not
+    /// where the fault is. Same reasoning [`CilError::UnsupportedControlFlow`] carries one
     /// variant up: a refusal that names the wrong instruction is worse than one that names none.
     UnmatchableCatchType,
     /// An `ldind.ref` or `stind.ref` whose slot does not hold an object reference: the store's value
@@ -440,8 +440,7 @@ pub trait CallResolver {
     /// **ONE CALL RATHER THAN TWO, AND THAT IS THE WHOLE REASON IT IS SHAPED THIS WAY.** These were
     /// a size alone, and the trace map went unasked -- so a struct local holding a live reference
     /// was laid with the right number of bytes and no GC map, and the reference was collectable
-    /// while live on a mark-compact heap (measured; `tests/fixtures/structroot.cs`). Two calls are
-    /// two chances to ask only the first.
+    /// while live on a mark-compact heap. Two calls are two chances to ask only the first.
     fn value_type_cell(&self, _operand: &Operand) -> Option<(u32, lamella_ir::RefWords)> {
         None
     }
@@ -507,6 +506,12 @@ pub trait CallResolver {
     /// bodyless `Delegate(object, native int)` ctor. Defaults to `None`.
     fn newobj_delegate(&self, _operand: &Operand) -> Option<ReferenceLayout> {
         None
+    }
+
+    /// Resolves a delegate allocation for emission. Constructed delegates require a descriptor
+    /// with their inherited virtual slots before an object can carry their type handle.
+    fn delegate_allocation(&self, operand: &Operand) -> Result<Option<ReferenceLayout>, CilError> {
+        Ok(self.newobj_delegate(operand))
     }
 
     /// Which [`StringCtorForm`] a `newobj` names, or `None` for any other constructor. Both forms
@@ -688,16 +693,20 @@ pub trait CallResolver {
         None
     }
 
-    /// For a `castclass`/`isinst` whose target is an INTERFACE, ONE of that interface's method tags --
-    /// enough to answer "does this object's type implement it", because a type's itable carries an entry
-    /// for every interface method it implements ([`Inst::InterfaceHasTag`]).
-    ///
-    /// `None` for a class target, and `None` for a MARKER interface (no methods), which has no tag to
-    /// test: such a cast keeps the old compare cascade, which for an interface answers a permanent
-    /// false. That is a DECLINE and not a fix, and it is the honest one -- a marker interface's
-    /// implementers are not written down anywhere the object can reach.
+    /// The descriptor of a type named by `ldtoken` (ECMA-335 6th ed III.4.17).
+    fn runtime_type_handle(&self, _operand: &Operand) -> Option<TypeHandle> {
+        None
+    }
+
+    /// The interface table tag for a type test. A methodless interface has a membership entry.
     fn cast_interface_tag(&self, _operand: &Operand) -> Option<u32> {
         None
+    }
+
+    /// Whether an exact membership tag would miss a conversion allowed by interface variance
+    /// (ECMA-335 6th ed I.8.7.1, rule 8).
+    fn variant_marker_cast(&self, _operand: &Operand) -> bool {
+        false
     }
 
     /// The exception tag of a BUILTIN throwable named directly (no token), so a synthesized check
@@ -715,6 +724,12 @@ pub trait CallResolver {
         None
     }
 
+    /// The fields of a core-library nullable and the box of its underlying type. An operand
+    /// recognized as nullable must have a complete layout before it can be converted.
+    fn nullable_layout(&self, _operand: &Operand) -> Result<Option<NullableLayout>, CilError> {
+        Ok(None)
+    }
+
     /// The type HANDLES an `unbox`/`unbox.any` to the operand type ACCEPTS -- the descriptors a boxed
     /// value may legally carry for the cast to succeed (III.4.32, III.4.33).
     ///
@@ -727,6 +742,12 @@ pub trait CallResolver {
     /// resolver that does not implement this is no worse off than before.
     fn unbox_accepted_handles(&self, _operand: &Operand) -> Vec<TypeHandle> {
         Vec::new()
+    }
+
+    /// The primitive element code for unboxing in a library that can receive boxes
+    /// from assemblies linked after it.
+    fn linked_unbox_kind(&self, _operand: &Operand) -> Option<u8> {
+        None
     }
 
     /// How a `castclass`/`isinst` tests an ARRAY target, or `None` when the target is not an array
@@ -907,6 +928,18 @@ pub struct ReferenceLayout {
     pub reference_offsets: Vec<u32>,
 }
 
+/// The storage involved in converting a nullable value to or from an object reference.
+pub struct NullableLayout {
+    /// The inline nullable, including its reference map.
+    pub slot: MirType,
+    /// The byte offset of the Boolean presence field.
+    pub has_value: u32,
+    /// The byte offset of the underlying value.
+    pub value: u32,
+    /// The heap object that holds a present value.
+    pub boxed: ReferenceLayout,
+}
+
 /// The element of an array a `newarr` allocates: the array type's identity (for its TypeDesc) and
 /// the size in bytes of one element.
 pub struct ArrayElement {
@@ -914,12 +947,10 @@ pub struct ArrayElement {
     /// [`array_handle`](lamella_ir::array_handle) of `element`, so an array and its element type
     /// never share a descriptor.
     pub handle: TypeHandle,
-    /// The ELEMENT type's identity, qualified to its OWNER (a referenced assembly's type resolves
-    /// to the 0x03 encoding), so the array descriptor's `element_desc@16` names the one canonical
-    /// descriptor for that type rather than minting a second. `None` for an element the metadata
-    /// reader cannot resolve to a type -- a TypeSpec (a nested array or a generic instantiation) --
-    /// which is the same set the element KIND calls opaque.
+    /// The element's canonical descriptor handle, when its type can be resolved.
     pub element: Option<TypeHandle>,
+    /// The rank and layout of an array-valued element, including arrays with no allocation site.
+    pub component: Option<Box<(u32, ArrayElement)>>,
     /// The size in bytes of one element.
     pub element_size: u32,
     /// What one element IS, as the array descriptor's word-1 code (see
@@ -961,7 +992,7 @@ pub enum ClosedCastTarget {
 /// compatibility (that one requires reference elements, and the CLR performs `(uint[])intArr`).
 ///
 /// The object must be an array of the same rank whose ELEMENT passes [`ArrayCastTest::element`].
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ArrayCastTest {
     /// The rank the object's descriptor must carry beside the array mark in word 0.
     pub rank: u32,
@@ -978,8 +1009,10 @@ pub struct ArrayCastTest {
 /// 0 and would read alike for `int[]`, `uint[]` and `long[]`); and `System.Object` as a target
 /// element reads `element_kind@4`, because for THAT target the question is not which type the
 /// element is.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ArrayElementTest {
+    /// An array element has its own rank and element compatibility test.
+    Nested(Box<ArrayCastTest>),
     /// A VALUE element: `element_cast_class@20` must equal this exactly. Sign-folded, so `int[]` and
     /// `uint[]` share one class and `bool[]`/`byte[]` and `char[]`/`ushort[]` do not.
     Class(u32),
@@ -1057,6 +1090,8 @@ pub enum Array2DOp {
         element_kind: u32,
         /// The element's identity -- see `Inst::AllocArray2D`.
         element: Option<TypeHandle>,
+        /// The layout to emit when the element is itself an array.
+        component: Option<Box<(u32, ArrayElement)>>,
         /// What the array may be cast between -- see `Inst::AllocArray2D`.
         element_cast_class: u32,
     },
@@ -1099,6 +1134,8 @@ pub enum ArrayMDOp {
         element_kind: u32,
         /// The element's identity -- see `Inst::AllocArrayMD`.
         element: Option<TypeHandle>,
+        /// The layout to emit when the element is itself an array.
+        component: Option<Box<(u32, ArrayElement)>>,
         /// What the array may be cast between -- see `Inst::AllocArrayMD`.
         element_cast_class: u32,
         /// The array's rank -- the number of dimension arguments.
@@ -1218,7 +1255,7 @@ fn lower_with_source(
         };
         running = running.wrapping_add(opcode + operand);
     }
-    let blocks = control_flow::discover_blocks(
+    let mut blocks = control_flow::discover_blocks(
         code,
         &body.handlers,
         &|op| resolver.field_on_reference_type(op),
@@ -1282,6 +1319,23 @@ fn lower_with_source(
             promoted_arg[n] = Some(local_count + promoted_types.len());
             promoted_types.push(MirType::ObjectRef);
         }
+    }
+
+    // A branch to the first instruction can revisit a written argument or its address.
+    // Initialize those arguments once on method entry. The empty block falls through to
+    // the loop header, which receives loop-carried locals from every predecessor.
+    if preds.first().is_some_and(|incoming| {
+        !incoming.is_empty()
+            && (incoming.len() > 1
+                || arg_written.contains(&true)
+                || arg_addr_taken.contains(&true))
+    }) {
+        blocks.insert(0, (0, 0));
+        for pred in preds.iter_mut().flatten() {
+            *pred += 1;
+        }
+        preds[0].insert(0, 0);
+        preds.insert(0, Vec::new());
     }
 
     let mut mem_elem: Vec<Option<MirType>> = alloc::vec![None; local_count];
@@ -1406,16 +1460,16 @@ fn lower_with_source(
         .map(|clause| {
             blocks
                 .iter()
-                .position(|&(start, _)| start == clause.handler_range.start as usize)
+                .position(|&(start, end)| start < end && start == clause.handler_range.start as usize)
                 .unwrap_or(0)
         })
         .collect();
     let handler_clause: Vec<Option<usize>> = blocks
         .iter()
-        .map(|&(start, _)| {
+        .map(|&(start, end)| {
             catch_clauses
                 .iter()
-                .position(|clause| clause.handler_range.start as usize == start)
+                .position(|clause| start < end && clause.handler_range.start as usize == start)
         })
         .collect();
     let throw_clauses: Vec<Vec<usize>> = blocks
@@ -1425,7 +1479,7 @@ fn lower_with_source(
                 .iter()
                 .enumerate()
                 .filter(|(_, clause)| {
-                    clause.try_range.start as usize <= start && end <= clause.try_range.end as usize
+                    start < end && clause.try_range.start as usize <= start && end <= clause.try_range.end as usize
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -1442,7 +1496,7 @@ fn lower_with_source(
         .map(|clause| {
             blocks
                 .iter()
-                .position(|&(start, _)| start == clause.handler_range.start as usize)
+                .position(|&(start, end)| start < end && start == clause.handler_range.start as usize)
                 .unwrap_or(0)
         })
         .collect();
@@ -1451,10 +1505,10 @@ fn lower_with_source(
     };
     let finally_handler: Vec<Option<usize>> = blocks
         .iter()
-        .map(|&(start, _)| {
+        .map(|&(start, end)| {
             finally_clauses
                 .iter()
-                .position(|clause| clause.handler_range.start as usize == start)
+                .position(|clause| start < end && clause.handler_range.start as usize == start)
         })
         .collect();
     let finally_continuation: Vec<bool> = (0..blocks.len())
@@ -1540,7 +1594,10 @@ fn lower_with_source(
     let trap_access: Vec<Option<TrapKind>> = blocks
         .iter()
         .enumerate()
-        .map(|(b, &(start, _))| {
+        .map(|(b, &(start, end))| {
+            if start == end {
+                return None;
+            }
             let kind = trap_kind_at(code, start, widths[start], resolver);
             if throw_clauses[b].is_empty()
                 && finally_protect[b].is_none()
@@ -1553,16 +1610,6 @@ fn lower_with_source(
             kind
         })
         .collect();
-
-    if preds.first().is_some_and(|entry_preds| !entry_preds.is_empty())
-        && (is_merge(0)
-            || mem_arg.iter().any(|arg| arg.is_some())
-            || promoted_arg.iter().any(|arg| arg.is_some()))
-    {
-        return Err(CilError::UnsupportedControlFlow(
-            ControlFlowGap::EntryLoopArgs,
-        ));
-    }
 
     let mut value_types: Vec<MirType> = Vec::new();
     let mut strings: Vec<(ValueId, Box<[u16]>)> = Vec::new();
@@ -1614,6 +1661,9 @@ fn lower_with_source(
     let mut split_blocks: Vec<BasicBlock> = Vec::new();
     let mut split_source: Vec<(Vec<u32>, Vec<(u32, u16, Option<ValueId>)>)> = Vec::new();
     let mut propagate_fixups: Vec<usize> = Vec::new();
+    // Limit the space fixed buffers can add to a native frame. Larger requests take
+    // the checked local memory pool even when their sizes are known at build time.
+    let mut fixed_buffer_budget = 256u32;
 
     for (b, &(start, end)) in blocks.iter().enumerate() {
         if b != 0
@@ -1983,7 +2033,7 @@ fn lower_with_source(
                     );
                 }
             }
-            let before = insts.len();
+            let mut before = insts.len();
             if is_last
                 && (control_flow::branch_kind(inst.opcode).is_some()
                     || inst.opcode == Opcode::Switch)
@@ -2160,6 +2210,87 @@ fn lower_with_source(
                     &mut split_blocks,
                     original_block_count,
                 )?);
+            } else if inst.opcode == Opcode::Localloc {
+                let size = stack.pop().ok_or(CilError::StackUnderflow)?;
+                if !stack.is_empty() || last_local_addr.is_some()
+                    || !matches!(value_types[size.index()], MirType::NativeInt | MirType::I32)
+                    || body.handlers.iter().any(|clause| {
+                        let start = match clause.kind {
+                            EhKind::Filter { filter_start } => filter_start,
+                            _ => clause.handler_range.start,
+                        };
+                        (start..clause.handler_range.end).contains(&(i as u32))
+                    })
+                {
+                    return Err(CilError::BadOperand);
+                }
+                // A back edge spanning this site can execute it twice in one invocation.
+                // Exception transfers also reach blocks outside the ordinary predecessor graph.
+                let single_execution = body.handlers.is_empty()
+                    && !preds[..=b].iter().any(|ps| ps.iter().any(|&p| p >= b));
+                let bytes = const_value(&insts, &value_types, size).and_then(|n| u32::try_from(n).ok());
+                let address = if bytes == Some(0) {
+                    let zero = new_value(&mut value_types, MirType::NativeInt);
+                    insts.push((zero, zero_inst(MirType::NativeInt)));
+                    zero
+                } else if single_execution
+                    && let Some(bytes) = bytes
+                    && let Some(reserved) = bytes.checked_add(7)
+                    && reserved <= fixed_buffer_budget
+                {
+                    fixed_buffer_budget -= reserved.next_multiple_of(4);
+                    fixed_buffer_address(reserved, &mut value_types, &mut insts)
+                } else {
+                    let count = if value_types[size.index()] == MirType::NativeInt {
+                        size
+                    } else {
+                        to_native_int(size, &mut value_types, &mut insts)
+                    };
+                    let ptr = new_value(&mut value_types, MirType::NativeInt);
+                    insts.push((ptr, Inst::LocalAlloc { size: count }));
+                    ptr
+                };
+                stack.push(address);
+            } else if matches!(inst.opcode, Opcode::Box | Opcode::Unbox | Opcode::UnboxAny)
+                && let Some(layout) = resolver.nullable_layout(&inst.operand)?
+            {
+                // An immediate ldobj consumes the reconstructed nullable within this frame. A
+                // managed pointer that escapes the pair would need storage with a longer lifetime.
+                if inst.opcode == Opcode::Unbox && !(i + 1 < end && code[i + 1].opcode == Opcode::Ldobj
+                    && code[i + 1].operand == inst.operand)
+                {
+                    return Err(CilError::Unsupported(inst.opcode));
+                }
+                let input = stack.pop().ok_or(CilError::StackUnderflow)?;
+                let present = split_blocks.len();
+                let (check, continuation, result) = lower_nullable_conversion(
+                    inst.opcode, layout, input, &mut value_types, &mut insts,
+                    &mut split_blocks, original_block_count,
+                )?;
+                il_index.resize(insts.len(), byte_offsets[i]);
+                split_source.resize_with(split_blocks.len(), Default::default);
+                split_source[present] = (
+                    vec![byte_offsets[i]; split_blocks[present].insts.len()],
+                    locals.iter().enumerate().filter_map(|(slot, &v)| {
+                        Some((0, u16::try_from(slot).ok()?, Some(known_local(slot, v)?)))
+                    }).collect(),
+                );
+                close_segment_at_check(
+                    check, continuation, &mut segment, &block_params[b], &locals, &known_local,
+                    &mut insts, &mut il_index, &mut prev_locals, &mut segment_changes,
+                    &mut mir_blocks, &mut source_map, &mut split_blocks, &mut split_source,
+                );
+                if inst.opcode == Opcode::Unbox {
+                    let address = new_value(&mut value_types, MirType::ManagedPtr);
+                    insts.push((address, Inst::FieldAddr { base: result, offset: 0 }));
+                    stack.push(address);
+                } else {
+                    stack.push(result);
+                }
+                if let Some((_, made)) = statement.as_mut() {
+                    *made = true;
+                }
+                before = 0;
             } else {
                 apply_value_op(
                     inst,
@@ -2329,11 +2460,8 @@ fn lower_with_source(
                 source_map.push((il_index, segment_changes));
             }
             Some(slot) => {
-                split_blocks[slot] = BasicBlock {
-                    params: Vec::new(),
-                    insts,
-                    terminator: Some(terminator),
-                };
+                split_blocks[slot].insts = insts;
+                split_blocks[slot].terminator = Some(terminator);
                 if split_source.len() <= slot {
                     split_source.resize(slot + 1, (Vec::new(), Vec::new()));
                 }
@@ -2796,22 +2924,10 @@ fn emit_type_init_check(
     ));
 }
 
-/// The compile-time integer a stack value holds, if it FOLDS to one in this block. Used for a constant
-/// `localloc`/`stackalloc` size -- a value that does not fold is a runtime size, which this
-/// SP-relative backend does not lower -- and to mask a constant shift count at no runtime cost.
-///
-/// IT FOLDS AN EXPRESSION AND NOT ONLY A LITERAL, because the producers do not fold it for us. This
-/// function's first version accepted a bare `ConstInt`, on the documented assumption that
-/// `stackalloc T[n]` reaches CIL as `ldc <n*sizeof(T)>; conv.u; localloc` with the multiply already
-/// done. Measured: it reaches us as `ldc 5; ldc 4; mul; localloc` -- the multiply is left to the
-/// consumer -- so every `stackalloc` in the corpus was refused as a runtime size. Six programs.
-///
-/// **A DIVIDE IS DELIBERATELY NOT FOLDED.** A zero divisor is a program that must TRAP, and folding
-/// it here would either panic or invent an answer for it; leaving it unfolded routes it to the
-/// runtime check that already exists.
-///
+/// Folds a block-local integer expression for a fixed buffer or a constant shift count.
 /// The result is truncated to the OPERAND's width at every step, because CIL `int32` arithmetic wraps
-/// at 32 bits: folding in `i64` throughout would answer `0x8000_0000` where the program computes
+/// at 32 bits (ECMA-335 6th ed III.3.1, III.1.5): folding in `i64` throughout would answer
+/// `0x8000_0000` where the program computes
 /// `-2147483648`, which is the shape of silent fold bug this tree has paid for elsewhere.
 fn const_value(insts: &[(ValueId, Inst)], value_types: &[MirType], value: ValueId) -> Option<i64> {
     const_fold(insts, value_types, value, 16)
@@ -2859,6 +2975,29 @@ fn const_fold(
         }
         _ => None,
     }
+}
+
+/// Aligns the start of a fixed frame buffer for every primitive load and store
+/// (ECMA-335 6th ed III.3.47). The cell includes the seven bytes alignment can consume.
+fn fixed_buffer_address(reserved: u32, types: &mut Vec<MirType>, insts: &mut Vec<(ValueId, Inst)>) -> ValueId {
+    let cell = new_value(types, MirType::ValueType {
+        handle: TypeHandle(0),
+        size: reserved,
+        refs: lamella_ir::RefWords::NONE,
+    });
+    insts.push((cell, Inst::InitStruct));
+    let base = new_value(types, MirType::ManagedPtr);
+    insts.push((base, Inst::FieldAddr { base: cell, offset: 0 }));
+    let native = to_native_int(base, types, insts);
+    let padding = new_value(types, MirType::NativeInt);
+    insts.push((padding, Inst::ConstInt { ty: MirType::NativeInt, value: 7 }));
+    let upper = new_value(types, MirType::NativeInt);
+    insts.push((upper, Inst::Binary { op: BinOp::Add, lhs: native, rhs: padding }));
+    let mask = new_value(types, MirType::NativeInt);
+    insts.push((mask, Inst::ConstInt { ty: MirType::NativeInt, value: -8 }));
+    let aligned = new_value(types, MirType::NativeInt);
+    insts.push((aligned, Inst::Binary { op: BinOp::And, lhs: upper, rhs: mask }));
+    aligned
 }
 
 /// Pushes an integer constant: a new value defined by a `ConstInt`.
@@ -2944,7 +3083,10 @@ fn binary(
         insts.push((result, Inst::Binary { op, lhs: li, rhs: ri }));
         let native = lty == MirType::NativeInt || rty == MirType::NativeInt;
         let managed = lty == MirType::ManagedPtr || rty == MirType::ManagedPtr;
-        if native && !managed {
+        // The difference between two managed pointers is a signed native integer
+        // (ECMA-335 6th ed III.1.5, Table III.2).
+        let difference = op == BinOp::Sub && lty == MirType::ManagedPtr && rty == MirType::ManagedPtr;
+        if difference || (native && !managed) {
             let retyped = new_value(value_types, MirType::NativeInt);
             insts.push((
                 retyped,
@@ -3288,6 +3430,7 @@ fn pending_operand_reads(opcode: Opcode) -> Option<usize> {
         | Opcode::Starg
         | Opcode::Stsfld => 1,
         Opcode::ConvI | Opcode::ConvU => 1,
+        Opcode::Sub => 2,
         Opcode::LdindI1
         | Opcode::LdindU1
         | Opcode::LdindI2
@@ -3854,36 +3997,11 @@ fn apply_value_op(
         }
         Opcode::Ldtoken => {
             let handle = resolver
-                .cast_target_chain(&inst.operand)
+                .runtime_type_handle(&inst.operand)
                 .ok_or(CilError::Unsupported(inst.opcode))?;
             let result = new_value(value_types, MirType::I32);
             insts.push((result, Inst::TypeDescAddr { handle }));
             stack.push(result);
-        }
-        Opcode::Localloc => {
-            let size = stack.pop().ok_or(CilError::StackUnderflow)?;
-            let bytes = const_value(insts, value_types, size)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or(CilError::Unsupported(Opcode::Localloc))?;
-            let cell = new_value(
-                value_types,
-                MirType::ValueType {
-                    handle: TypeHandle(0),
-                    size: bytes,
-                    refs: lamella_ir::RefWords::NONE,
-                },
-            );
-            insts.push((cell, Inst::InitStruct));
-            let ptr = new_value(value_types, MirType::ManagedPtr);
-            insts.push((
-                ptr,
-                Inst::FieldAddr {
-                    base: cell,
-                    offset: 0,
-                },
-            ));
-            stack.push(ptr);
         }
         Opcode::LdcR4 => {
             let Operand::Float32(v) = &inst.operand else {
@@ -3961,15 +4079,14 @@ fn apply_value_op(
         }
         Opcode::Not => {
             let x = stack.pop().ok_or(CilError::StackUnderflow)?;
-            let ones = new_value(value_types, MirType::I32);
-            insts.push((
-                ones,
-                Inst::ConstInt {
-                    ty: MirType::I32,
-                    value: -1,
-                },
-            ));
-            let result = new_value(value_types, MirType::I32);
+            let ty = value_types[x.index()];
+            if !matches!(ty, MirType::I32 | MirType::I64 | MirType::NativeInt) {
+                return Err(CilError::Unsupported(Opcode::Not));
+            }
+            // Complement every bit of the operand at its own width (ECMA-335 6th ed III.3.52).
+            let ones = new_value(value_types, ty);
+            insts.push((ones, Inst::ConstInt { ty, value: -1 }));
+            let result = new_value(value_types, ty);
             insts.push((
                 result,
                 Inst::Binary {
@@ -5023,6 +5140,7 @@ fn apply_value_op(
                 .ok_or(CilError::BadOperand)?;
             let length = stack.pop().ok_or(CilError::StackUnderflow)?;
             let length = sizable_length(length, element.element_size, value_types, insts);
+            emit_array_components(element.component.as_deref(), value_types, insts);
             let array = new_value(value_types, MirType::ObjectRef);
             insts.push((
                 array,
@@ -5578,7 +5696,7 @@ fn apply_value_op(
                 stack.push(result);
                 return Ok(());
             }
-            if let Some(layout) = resolver.newobj_delegate(&inst.operand) {
+            if let Some(layout) = resolver.delegate_allocation(&inst.operand)? {
                 let method_ptr = stack.pop().ok_or(CilError::StackUnderflow)?;
                 let target = stack.pop().ok_or(CilError::StackUnderflow)?;
                 let obj = new_value(value_types, MirType::ObjectRef);
@@ -5621,11 +5739,13 @@ fn apply_value_op(
                 element_size,
                 element_kind,
                 element,
+                component,
                 element_cast_class,
             }) = resolver.array_2d_op(&inst.operand)
             {
                 let dim1 = stack.pop().ok_or(CilError::StackUnderflow)?;
                 let dim0 = stack.pop().ok_or(CilError::StackUnderflow)?;
+                emit_array_components(component.as_deref(), value_types, insts);
                 let array = new_value(value_types, MirType::ObjectRef);
                 insts.push((
                     array,
@@ -5647,6 +5767,7 @@ fn apply_value_op(
                 element_size,
                 element_kind,
                 element,
+                component,
                 element_cast_class,
                 rank,
             }) = resolver.array_md_op(&inst.operand)
@@ -5656,6 +5777,7 @@ fn apply_value_op(
                     dims.push(stack.pop().ok_or(CilError::StackUnderflow)?);
                 }
                 dims.reverse();
+                emit_array_components(component.as_deref(), value_types, insts);
                 let array = new_value(value_types, MirType::ObjectRef);
                 insts.push((
                     array,
@@ -5802,7 +5924,11 @@ fn apply_value_op(
             let object = stack.pop().ok_or(CilError::StackUnderflow)?;
             stack.push(object);
         }
+        Opcode::Castclass | Opcode::Isinst if resolver.variant_marker_cast(&inst.operand) => {
+            return Err(CilError::Unsupported(inst.opcode));
+        }
         Opcode::Castclass => {
+            resolver.nullable_layout(&inst.operand)?;
             let object = stack.pop().ok_or(CilError::StackUnderflow)?;
             stack.push(object);
         }
@@ -5813,7 +5939,12 @@ fn apply_value_op(
             let chain_target = resolver
                 .cast_target_chain(&inst.operand)
                 .filter(|target| crate::resolver::reference_handle_parts(*target).is_some());
-            let matched = if let Some(test) = resolver.array_cast_test(&inst.operand) {
+            let matched = if let Some(nullable) = resolver.nullable_layout(&inst.operand)? {
+                // A nullable type test asks whether the object is a boxed T (ECMA-335 6th ed III.4.6).
+                let descriptor = new_value(value_types, MirType::I32);
+                insts.push((descriptor, Inst::TypeDescAddr { handle: nullable.boxed.handle }));
+                cmp_value(CmpOp::Eq, object_desc, descriptor, value_types, insts)
+            } else if let Some(test) = resolver.array_cast_test(&inst.operand) {
                 array_cast_match(&test, object_desc, value_types, insts)
             } else if let Some(tag) = resolver.cast_interface_tag(&inst.operand) {
                 let present = new_value(value_types, MirType::I32);
@@ -5964,6 +6095,90 @@ fn zero_inst(ty: MirType) -> Inst {
     } else {
         Inst::ConstInt { ty, value: 0 }
     }
+}
+
+/// Boxing an empty nullable yields null. Unboxing null yields the zero-initialized nullable.
+/// Only the present path allocates a box or reads its payload (ECMA-335 6th ed III.4.1 and III.4.33).
+fn lower_nullable_conversion(
+    opcode: Opcode,
+    layout: NullableLayout,
+    input: ValueId,
+    types: &mut Vec<MirType>,
+    insts: &mut Vec<(ValueId, Inst)>,
+    blocks: &mut Vec<BasicBlock>,
+    block_count: usize,
+) -> Result<(Terminator, usize, ValueId), CilError> {
+    let boxing = opcode == Opcode::Box;
+    let (source_ty, result_ty) = if boxing {
+        (layout.slot, MirType::ObjectRef)
+    } else {
+        (MirType::ObjectRef, layout.slot)
+    };
+    if types.get(input.index()) != Some(&source_ty) {
+        return Err(CilError::BadOperand);
+    }
+    let absent = new_value(types, result_ty);
+    insts.push((absent, zero_inst(result_ty)));
+    let cond = new_value(types, MirType::I32);
+    let mut present = Vec::new();
+    let (nullable, object) = if boxing {
+        insts.push((cond, Inst::FieldLoadNarrow {
+            base: input, offset: layout.has_value, size: 1, signed: false,
+        }));
+        let object = new_value(types, MirType::ObjectRef);
+        present.push((object, Inst::Alloc {
+            handle: layout.boxed.handle,
+            payload_size: layout.boxed.size,
+            ref_offsets: layout.boxed.reference_offsets.into_boxed_slice(),
+        }));
+        (input, object)
+    } else {
+        insts.push((cond, Inst::Convert { value: input, kind: ConvKind::RefToInt }));
+        let one = new_value(types, MirType::I32);
+        present.push((one, Inst::ConstInt { ty: MirType::I32, value: 1 }));
+        present.push((new_value(types, MirType::I32), Inst::FieldStoreNarrow {
+            base: absent, offset: layout.has_value, value: one, size: 1,
+        }));
+        (absent, input)
+    };
+    if layout.boxed.size != 0 {
+        let field = new_value(types, MirType::ManagedPtr);
+        present.push((field, Inst::FieldAddr { base: nullable, offset: layout.value }));
+        let size = new_value(types, MirType::I32);
+        present.push((size, Inst::ConstInt { ty: MirType::I32, value: i64::from(layout.boxed.size) }));
+        let (dst, src) = if boxing { (object, field) } else { (field, object) };
+        present.push((new_value(types, MirType::I32), Inst::CopyBlock { dst, src, size }));
+    }
+    let present_id = BlockId((block_count + blocks.len()) as u32);
+    let continuation = blocks.len() + 1 + usize::from(boxing);
+    let join = BlockId((block_count + continuation) as u32);
+    let result = if boxing { new_value(types, result_ty) } else { absent };
+    blocks.push(BasicBlock {
+        params: Vec::new(),
+        insts: present,
+        terminator: Some(Terminator::Jump {
+            target: join, args: if boxing { vec![object] } else { Vec::new() },
+        }),
+    });
+    let empty_path = if boxing {
+        let block = BlockId((block_count + blocks.len()) as u32);
+        blocks.push(BasicBlock {
+            params: Vec::new(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Jump { target: join, args: vec![absent] }),
+        });
+        block
+    } else {
+        join
+    };
+    blocks.push(BasicBlock {
+        params: if boxing { vec![result] } else { Vec::new() },
+        insts: Vec::new(),
+        terminator: None,
+    });
+    Ok((Terminator::Branch {
+        cond, if_true: present_id, true_args: Vec::new(), if_false: empty_path, false_args: Vec::new(),
+    }, continuation, result))
 }
 
 /// How a synthesized dispatch decides a catch clause matches the in-flight exception.
@@ -6729,6 +6944,8 @@ enum TrapKind {
     /// is just itself, so it costs the single compare this always emitted. See
     /// `resolver::unbox_accepted_handles` for why the set is bounded to BOX TARGETS.
     Cast(Vec<TypeHandle>),
+    /// A separately linked library reads the concrete box's primitive element code.
+    UnboxPrimitive(u8),
     /// `castclass T`: the object's runtime TypeDesc must be one of the target's accepted handles
     /// (`T` plus its in-program subtypes); if none match -> `InvalidCastException`.
     CastClass(Vec<TypeHandle>),
@@ -6776,6 +6993,7 @@ impl TrapKind {
     fn raises_without_local_try(&self) -> bool {
         match self {
             TrapKind::Cast(_)
+            | TrapKind::UnboxPrimitive(_)
             | TrapKind::CastClass(_)
             | TrapKind::CastClassChain(_)
             | TrapKind::CastArray(_)
@@ -7050,6 +7268,13 @@ fn trap_kind_at(
         return Some(TrapKind::NullRef);
     }
     let opcode = inst.opcode;
+    if matches!(opcode, Opcode::Unbox | Opcode::UnboxAny | Opcode::Castclass)
+        && let Ok(Some(nullable)) = resolver.nullable_layout(&inst.operand)
+    {
+        // Both casts and nullable unboxing accept null and a box of exactly T
+        // (ECMA-335 6th ed III.4.3, III.4.32 and III.4.33).
+        return Some(TrapKind::CastClass(vec![nullable.boxed.handle]));
+    }
     if control_flow::is_may_trap_access(opcode) {
         if control_flow::is_covariant_store(inst, &|op| stores_a_reference(resolver, op)) {
             return Some(TrapKind::BoundsThenArrayStore);
@@ -7070,6 +7295,9 @@ fn trap_kind_at(
         return castclass_check(resolver, &inst.operand);
     }
     if matches!(opcode, Opcode::Unbox | Opcode::UnboxAny) {
+        if let Some(kind) = resolver.linked_unbox_kind(&inst.operand) {
+            return Some(TrapKind::UnboxPrimitive(kind));
+        }
         let accepted = resolver.unbox_accepted_handles(&inst.operand);
         if !accepted.is_empty() {
             return Some(TrapKind::Cast(accepted));
@@ -7437,10 +7665,50 @@ fn trap_operand_types(
     vec![MirType::ObjectRef, MirType::I32, value]
 }
 
-/// Emits the overflow test for a checked add/sub into `insts`, returning the value that is nonzero on
-/// overflow (a trap-leader's failure condition). Signed add/sub use the sign-bit identity; unsigned use
-/// the carry/borrow. The op itself (a plain Add/Sub) runs after, recomputing the result -- a redundant
-/// add a later MIR pass can fold.
+/// Tests a 64-bit product against the range required by ECMA-335 6th ed III.3.49.
+/// Dividing the largest permitted magnitude by one operand bounds the other operand
+/// without first forming a product that could wrap.
+fn wide_multiply_overflows(
+    a: ValueId,
+    b: ValueId,
+    signed: bool,
+    value_types: &mut Vec<MirType>,
+    insts: &mut Vec<(ValueId, Inst)>,
+) -> ValueId {
+    let mut emit = |ty, inst| {
+        let id = new_value(value_types, ty);
+        insts.push((id, inst));
+        id
+    };
+    let wide = MirType::I64;
+    let constant = |value| Inst::ConstInt { ty: wide, value };
+    let binary = |op, lhs, rhs| Inst::Binary { op, lhs, rhs };
+    let (lhs, rhs, limit) = if signed {
+        let count = emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: 63 });
+        let mut magnitude = |value| {
+            let sign = emit(wide, binary(BinOp::ShrSigned, value, count));
+            let flipped = emit(wide, binary(BinOp::Xor, value, sign));
+            (emit(wide, binary(BinOp::Sub, flipped, sign)), sign)
+        };
+        let (lhs, lhs_sign) = magnitude(a);
+        let (rhs, rhs_sign) = magnitude(b);
+        // A negative product can have magnitude 2^63. A positive product can reach 2^63 - 1.
+        let sign = emit(wide, binary(BinOp::Xor, lhs_sign, rhs_sign));
+        let positive_limit = emit(wide, constant(i64::MAX));
+        (lhs, rhs, emit(wide, binary(BinOp::Sub, positive_limit, sign)))
+    } else {
+        (a, b, emit(wide, constant(-1)))
+    };
+    // When rhs is zero the product fits. Using one as the divisor then admits every lhs.
+    let zero = emit(wide, constant(0));
+    let is_zero = emit(MirType::I32, Inst::Compare { op: CmpOp::Eq, lhs: rhs, rhs: zero });
+    let adjustment = emit(wide, Inst::Widen { value: is_zero, signed: false });
+    let divisor = emit(wide, binary(BinOp::Add, rhs, adjustment));
+    let largest_lhs = emit(wide, binary(BinOp::DivUnsigned, limit, divisor));
+    emit(MirType::I32, Inst::Compare { op: CmpOp::UnsignedGt, lhs, rhs: largest_lhs })
+}
+
+/// Emits a condition that is true when a checked integer operation overflows.
 fn emit_overflow_check(
     kind: OverflowKind,
     a: ValueId,
@@ -7469,13 +7737,13 @@ fn emit_overflow_check(
         is.push((zero, Inst::ConstInt { ty, value: 0 }));
         cmp_value(CmpOp::SignedLt, value, zero, vts, is)
     };
-    if matches!(kind, OverflowKind::MulSigned | OverflowKind::MulUnsigned)
-        && value_types[a.index()] != MirType::I32
-    {
-        return Err(CilError::Unsupported(match kind {
-            OverflowKind::MulUnsigned => Opcode::MulOvfUn,
-            _ => Opcode::MulOvf,
-        }));
+    if matches!(kind, OverflowKind::MulSigned | OverflowKind::MulUnsigned) {
+        let signed = matches!(kind, OverflowKind::MulSigned);
+        match value_types[a.index()] {
+            MirType::I64 => return Ok(wide_multiply_overflows(a, b, signed, value_types, insts)),
+            MirType::I32 => {}
+            _ => return Err(CilError::Unsupported(if signed { Opcode::MulOvf } else { Opcode::MulOvfUn })),
+        }
     }
     Ok(match kind {
         OverflowKind::AddUnsigned => {
@@ -7756,6 +8024,28 @@ fn null_passes_the_cast(
     mismatch
 }
 
+/// Materializes the component array descriptors even when the program allocates no elements.
+fn emit_array_components(
+    mut component: Option<&(u32, ArrayElement)>,
+    value_types: &mut Vec<MirType>,
+    insts: &mut Vec<(ValueId, Inst)>,
+) {
+    while let Some((rank, layout)) = component {
+        let desc = new_value(value_types, MirType::I32);
+        let words = alloc::vec![
+            crate::resolver::ARRAY_DESC_MARK | rank, layout.element_kind, 0, 0, 0,
+            layout.element_cast_class,
+        ];
+        insts.push((desc, Inst::TypeDescLiteral {
+            handle: layout.handle.0,
+            words: words.into_boxed_slice(),
+            vtable: Box::default(),
+            element: layout.element.map(|h| h.0),
+        }));
+        component = layout.component.as_deref();
+    }
+}
+
 /// Builds the terminator for a block that flows into a may-trap access (the next block): the
 /// synthesized runtime check. `operands` is what the block left on its stack -- `[array, index]` for
 /// an array load, `[array, index, value]` for a store, `[object]` for a field load. By `kind` it
@@ -7768,8 +8058,7 @@ fn null_passes_the_cast(
 #[allow(clippy::too_many_arguments)]
 /// The byte offset of `element_desc` in an ARRAY type descriptor -- the fifth word of
 /// `[MARK|rank@0][element_kind@4][type_tag@8][base_ptr@12][element_desc@16]`, the layout
-/// `resolver::string_descriptor_words` and the array-descriptor emitter both write and
-/// `tests/array_element_desc.rs` pins against a real assembly.
+/// `resolver::string_descriptor_words` and the array-descriptor emitter both write.
 ///
 /// It is 0 when the build had no descriptor to name for the element type, which is a real emitted
 /// shape rather than a defect -- see the covariant-store check, which must not throw on it.
@@ -7870,6 +8159,10 @@ fn array_cast_match(
     let zero = konst(0, value_types, insts);
 
     let element_ok = match &test.element {
+        ArrayElementTest::Nested(inner) => {
+            let component = array_element_descriptor(object_desc, value_types, insts);
+            array_cast_match(inner, component, value_types, insts)
+        }
         ArrayElementTest::Class(class) => {
             let laid = descriptor_word(object_desc, ARRAY_CAST_CLASS_OFFSET, value_types, insts);
             let want = konst(i64::from(*class), value_types, insts);
@@ -8044,7 +8337,7 @@ fn array_cast_match(
             rhs: zero,
         },
     ));
-    let element_ok = if matches!(test.element, ArrayElementTest::Chain(_) | ArrayElementTest::Interface(_)) {
+    let element_ok = if matches!(test.element, ArrayElementTest::Chain(_) | ArrayElementTest::Interface(_) | ArrayElementTest::Nested(_)) {
         let kind = descriptor_word(object_desc, ARRAY_ELEMENT_KIND_OFFSET, value_types, insts);
         let want = konst(
             i64::from(crate::resolver::ELEMENT_KIND_REFERENCE),
@@ -8163,13 +8456,16 @@ fn array_element_descriptor(
             rhs: marked,
         },
     ));
+    let has_element = cmp_value(CmpOp::Ne, rel, zero, value_types, insts);
+    let has_descriptor = new_value(value_types, MirType::I32);
+    insts.push((has_descriptor, Inst::Binary { op: BinOp::And, lhs: described, rhs: has_element }));
     let mask = new_value(value_types, MirType::I32);
     insts.push((
         mask,
         Inst::Binary {
             op: BinOp::Sub,
             lhs: zero,
-            rhs: described,
+            rhs: has_descriptor,
         },
     ));
     let guarded = new_value(value_types, MirType::I32);
@@ -8360,11 +8656,8 @@ fn close_segment_at_check(
             source_map.push((done_map, done_locals));
         }
         Some(slot) => {
-            split_blocks[slot] = BasicBlock {
-                params: Vec::new(),
-                insts: done,
-                terminator: Some(check),
-            };
+            split_blocks[slot].insts = done;
+            split_blocks[slot].terminator = Some(check);
             if split_source.len() <= slot {
                 split_source.resize(slot + 1, (Vec::new(), Vec::new()));
             }
@@ -8400,12 +8693,14 @@ fn build_trap_access_check(
     propagate_fixups: &mut Vec<usize>,
 ) -> Result<Terminator, CilError> {
     let covariant_store = matches!(kind, TrapKind::BoundsThenArrayStore);
-    let null_array = matches!(
+    // Read an array's dimensions or a box's type kind only after its address is available.
+    let primitive_unbox = matches!(kind, TrapKind::UnboxPrimitive(_));
+    let mut missing_address = matches!(
         kind,
         TrapKind::Bounds | TrapKind::BoundsThenArrayStore | TrapKind::RectangularBounds { .. }
     )
     .then(|| object_is_null(operands[0], value_types, insts));
-    let mut bounds_insts: Vec<(ValueId, Inst)> = Vec::new();
+    let mut checked_insts = Vec::new();
     let (failed, exception_name) = match kind {
         TrapKind::Bounds | TrapKind::BoundsThenArrayStore => {
             let oob = dimension_out_of_range(
@@ -8413,24 +8708,24 @@ fn build_trap_access_check(
                 0,
                 operands[1],
                 value_types,
-                &mut bounds_insts,
+                &mut checked_insts,
             );
             (oob, "IndexOutOfRangeException")
         }
         TrapKind::RectangularBounds { rank } => {
             let array = operands[0];
             let mut failed =
-                dimension_out_of_range(array, 0, operands[1], value_types, &mut bounds_insts);
+                dimension_out_of_range(array, 0, operands[1], value_types, &mut checked_insts);
             for k in 1..rank {
                 let oob = dimension_out_of_range(
                     array,
                     (4 * k) as u32,
                     operands[1 + k],
                     value_types,
-                    &mut bounds_insts,
+                    &mut checked_insts,
                 );
                 let either = new_value(value_types, MirType::I32);
-                bounds_insts.push((
+                checked_insts.push((
                     either,
                     Inst::Binary {
                         op: BinOp::Or,
@@ -8446,6 +8741,22 @@ fn build_trap_access_check(
             object_is_null(operands[0], value_types, insts),
             "NullReferenceException",
         ),
+        TrapKind::UnboxPrimitive(kind) => {
+            let descriptor = new_value(value_types, MirType::I32);
+            insts.push((descriptor, Inst::LoadTypeDesc { object: operands[0] }));
+            let zero = new_value(value_types, MirType::I32);
+            insts.push((zero, zero_inst(MirType::I32)));
+            missing_address = Some(cmp_value(CmpOp::Eq, descriptor, zero, value_types, insts));
+
+            let reflected = new_value(value_types, MirType::ObjectRef);
+            checked_insts.push((reflected, Inst::TypeObject { descriptor }));
+            let actual = new_value(value_types, MirType::I32);
+            checked_insts.push((actual, Inst::FieldLoad { base: reflected, offset: crate::resolver::TYPE_KIND_OFFSET }));
+            let expected = new_value(value_types, MirType::I32);
+            checked_insts.push((expected, Inst::ConstInt { ty: MirType::I32, value: i64::from(kind) }));
+            let mismatch = cmp_value(CmpOp::Ne, actual, expected, value_types, &mut checked_insts);
+            (mismatch, "InvalidCastException")
+        }
         TrapKind::Cast(handles) => {
             let object = operands[0];
             let box_desc = new_value(value_types, MirType::I32);
@@ -8888,13 +9199,16 @@ fn build_trap_access_check(
             block_count,
             propagate_fixups,
         )?;
+        // An interface implementation or an array conversion can permit a store after
+        // the class hierarchy check fails (ECMA-335 6th ed III.4.27, I.8.7.1). The array
+        // supplies the run-time element type.
         let asked = new_value(value_types, MirType::I32);
-        let interface_check = block_count + split_blocks.len();
+        let element_check = block_count + split_blocks.len();
         split_blocks.push(BasicBlock {
             params: Vec::new(),
             insts: alloc::vec![(
                 asked,
-                Inst::InterfaceHasArrayElementTag {
+                Inst::ArrayStoreTypeTest {
                     descriptor: value_desc,
                     array_descriptor: array_desc,
                 },
@@ -8913,7 +9227,7 @@ fn build_trap_access_check(
             insts: check_insts,
             terminator: Some(Terminator::Branch {
                 cond: mismatch,
-                if_true: BlockId(interface_check as u32),
+                if_true: BlockId(element_check as u32),
                 true_args: Vec::new(),
                 if_false: BlockId(pass as u32),
                 false_args: Vec::new(),
@@ -8924,7 +9238,7 @@ fn build_trap_access_check(
         pass
     };
 
-    if let Some(null_array) = null_array {
+    if let Some(missing_address) = missing_address {
         let null_trap = build_builtin_throw_block(
             "NullReferenceException",
             throw_clauses,
@@ -8942,10 +9256,32 @@ fn build_trap_access_check(
             block_count,
             propagate_fixups,
         )?;
-        let bounds = block_count + split_blocks.len();
+        // ECMA-335 6th ed III.4.32 and III.4.33 require NullReferenceException for
+        // a null box of a non-nullable value type. A non-null object without a box
+        // descriptor cannot supply that type and follows the invalid-cast edge.
+        let missing = if primitive_unbox {
+            let block = block_count + split_blocks.len();
+            let mut test = Vec::new();
+            let is_null = object_is_null(operands[0], value_types, &mut test);
+            split_blocks.push(BasicBlock {
+                params: Vec::new(),
+                insts: test,
+                terminator: Some(Terminator::Branch {
+                    cond: is_null,
+                    if_true: BlockId(null_trap as u32),
+                    true_args: Vec::new(),
+                    if_false: BlockId(trap as u32),
+                    false_args: Vec::new(),
+                }),
+            });
+            block
+        } else {
+            null_trap
+        };
+        let check = block_count + split_blocks.len();
         split_blocks.push(BasicBlock {
             params: Vec::new(),
-            insts: bounds_insts,
+            insts: checked_insts,
             terminator: Some(Terminator::Branch {
                 cond: failed,
                 if_true: BlockId(trap as u32),
@@ -8955,10 +9291,10 @@ fn build_trap_access_check(
             }),
         });
         return Ok(Terminator::Branch {
-            cond: null_array,
-            if_true: BlockId(null_trap as u32),
+            cond: missing_address,
+            if_true: BlockId(missing as u32),
             true_args: Vec::new(),
-            if_false: BlockId(bounds as u32),
+            if_false: BlockId(check as u32),
             false_args: Vec::new(),
         });
     }
@@ -9139,7 +9475,7 @@ fn finally_exit_analysis(
                 .iter()
                 .enumerate()
                 .filter(|(_, clause)| {
-                    clause.try_range.start as usize <= start && end <= clause.try_range.end as usize
+                    start < end && clause.try_range.start as usize <= start && end <= clause.try_range.end as usize
                 })
                 .min_by_key(|(_, clause)| clause.try_range.end - clause.try_range.start)
                 .map(|(index, _)| index)
@@ -9543,6 +9879,7 @@ fn split_edge_to_merge(
     split_blocks: &mut Vec<BasicBlock>,
     block_count: usize,
 ) -> usize {
+    // A loop sharing the method entry takes its original arguments on the back edge.
     let entry_loop_header = block == 0 && !entry_args.is_empty();
     if !takes_edge_params(block) && !entry_loop_header {
         return block;
@@ -9812,9 +10149,7 @@ fn push_local(
 /// untrack one), and anything else takes a [`ConvKind::ToNativeInt`].
 ///
 /// Re-emitting rather than converting is not only cheaper -- it keeps a constant VISIBLE as one to
-/// the passes that look back for it. `localloc` accepts only a constant frame size, and `ldc 16;
-/// conv.u; localloc` is exactly how a `stackalloc int[4]` arrives, so a `Convert` interposed here
-/// would turn a supported shape into a refusal.
+/// the passes that fold buffer sizes and shift counts.
 ///
 /// **This is the point at which the collector stops tracking the word**, so it is deliberately not
 /// applied by inference anywhere: only where the CIL says a pointer is being formed -- an explicit
@@ -9873,6 +10208,18 @@ fn store_local(
         )
     {
         to_native_int(value, value_types, insts)
+    } else if local_types.get(index) == Some(&MirType::ManagedPtr)
+        && value_types[value.index()] == MirType::NativeInt
+        && insts.iter().rev().any(|(id, inst)| {
+            *id == value && matches!(inst, Inst::ConstInt { value: 0, .. })
+        })
+    {
+        // A fixed statement releases its pin when it ends (ECMA-334 2nd ed 25.6), which csc
+        // and lcsc emit as a store of a native zero. The empty root still has the local's
+        // declared type on every outgoing edge.
+        let cleared = new_value(value_types, MirType::ManagedPtr);
+        insts.push((cleared, zero_inst(MirType::ManagedPtr)));
+        cleared
     } else {
         value
     };
@@ -11444,8 +11791,8 @@ mod tests {
     /// `obj.R = ref p`'s `stfld` stores `&p` as the VALUE into the object below it; `h.Item = new
     /// Box(5, out p)` hands the constructor `(this, 5, &p)` and stores the object into `h`; an import
     /// taking `(int, ref S)` gets `(5, &p)`; and a delegate taking `out S` is invoked on the delegate
-    /// with `&p`. Each used to take the record as the wrong operand: the `stfld` as its object, the
-    /// constructor and the delegate not at all, the import as its first argument.
+    /// with `&p`. Each has a wrong place the record could land: as the `stfld`'s object, nowhere at
+    /// all for the constructor and the delegate, and as the import's first argument.
     #[test]
     fn a_struct_local_s_address_above_the_deepest_operand_stays_in_its_place() {
         let p = || Instruction::new(Opcode::LdlocaS, Operand::Variable(0));
@@ -11659,6 +12006,39 @@ mod tests {
 
     /// A recorded address's FIELD OFFSET is part of the address its consumer takes.
     ///
+    #[test]
+    fn subtracting_two_field_addresses_returns_the_signed_byte_distance() {
+        for (left, right, distance) in [(8, 4, 4), (4, 8, -4)] {
+            let (func, insts) = lower_recorded(
+                "field address difference",
+                vec![
+                    Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+                    Instruction::new(Opcode::Ldflda, field(left)),
+                    Instruction::new(Opcode::LdlocaS, Operand::Variable(0)),
+                    Instruction::new(Opcode::Ldflda, field(right)),
+                    Instruction::simple(Opcode::Sub),
+                    Instruction::simple(Opcode::Ret),
+                ],
+            );
+            assert_eq!(func.ret, Some(MirType::NativeInt));
+            let address = |word| {
+                let Inst::Convert { value, kind: ConvKind::RefToInt } =
+                    insts.iter().find(|(id, _)| *id == word).unwrap().1
+                else { panic!("expected address bits") };
+                let Inst::FieldAddr { base, offset } =
+                    insts.iter().find(|(id, _)| *id == value).unwrap().1
+                else { panic!("expected a field address") };
+                (base, offset as i32)
+            };
+            let (lhs, rhs) = insts.iter().find_map(|(_, inst)| match inst {
+                Inst::Binary { op: BinOp::Sub, lhs, rhs } => Some((address(*lhs), address(*rhs))),
+                _ => None,
+            }).expect("subtract the two addresses");
+            assert_eq!(lhs.0, rhs.0);
+            assert_eq!(lhs.1 - rhs.1, distance);
+        }
+    }
+
     /// `s.B.ToString()` is `ldloca s; ldflda B; call Int32::ToString`, so the `int` printed is the one
     /// at `B`'s offset; and `p.f = default` as csc writes it, `ldloca p; ldflda f; initobj T`, zeroes
     /// that field alone, through its address, leaving `p` the same slot with its other fields intact.
@@ -12618,7 +12998,7 @@ mod tests {
             fn resolve(&self, _: &Operand) -> Option<CallInfo> {
                 None
             }
-            fn cast_target_chain(&self, _: &Operand) -> Option<lamella_ir::TypeHandle> {
+            fn runtime_type_handle(&self, _: &Operand) -> Option<lamella_ir::TypeHandle> {
                 Some(lamella_ir::TypeHandle(0x0200_0037))
             }
         }
@@ -12811,16 +13191,13 @@ mod tests {
 
 
 
-    /// Asserts that the one `I32` multiply in `func` -- the checked operation itself, where the
-    /// check's own product is `I64` -- is entered ONLY through its overflow check: the block holding it
-    /// has a single predecessor, that predecessor ends in a `Branch`, and the branch's other edge
-    /// raises (its block begins with the exception tag).
+    /// The multiply at the operand width must be reachable only after the overflow check.
     fn assert_multiply_is_entered_only_through_its_check(func: &Function) {
         let tag = i64::from(0x00C0_FFEE_u32);
         let holds_operation = |block: &BasicBlock| {
             block.insts.iter().any(|(value, inst)| {
                 matches!(inst, Inst::Binary { op: BinOp::Mul, .. })
-                    && func.value_types[value.index()] == MirType::I32
+                    && func.value_types[value.index()] == func.value_types[func.blocks[0].params[0].index()]
             })
         };
         let operation: Vec<usize> = (0..func.blocks.len())
@@ -13020,13 +13397,7 @@ mod tests {
 
     /// A `stackalloc` SIZE IS FOLDED FROM AN EXPRESSION, not just read off a literal.
     ///
-    /// `localloc` lowers only a compile-time-constant size -- a runtime one needs a dynamic stack
-    /// pointer this SP-relative backend does not have.
-    ///
-    /// **THE MULTIPLY IS LEFT TO THE CONSUMER, so a size lookup that accepts a bare `ConstInt`
-    /// refuses every `stackalloc` as a runtime size.** `stackalloc int[5]` reaches CIL as
-    /// `ldc.i4 5; ldc.i4 4; mul; localloc` -- `n * sizeof(T)` is NOT already folded, and assuming
-    /// it is fails on every backend at once.
+    /// A constant element count times its element size can use a fixed frame cell.
     #[test]
     fn a_stackalloc_size_folds_through_a_constant_expression() {
         let folded = MethodBodyImage {
@@ -13060,10 +13431,10 @@ mod tests {
             cell,
             MirType::ValueType {
                 handle: lamella_ir::TypeHandle(0),
-                size: 20,
+                size: 27,
                 refs: lamella_ir::RefWords::NONE,
             },
-            "20 bytes: the multiply is folded, not one of its operands taken"
+            "the cell has 20 bytes plus room to align its base"
         );
 
         let runtime = MethodBodyImage {
@@ -13081,13 +13452,10 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        assert!(
-            matches!(
-                lower_method_typed(&runtime, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default()),
-                Err(CilError::Unsupported(Opcode::Localloc))
-            ),
-            "a size multiplied by an ARGUMENT is a runtime size and stays refused"
-        );
+        let (func, _) = lower_method_typed(
+            &runtime, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default(),
+        ).unwrap();
+        assert!(func.uses_local_memory());
 
         let divided = MethodBodyImage {
             max_stack: 2,
@@ -13104,10 +13472,10 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        assert!(
-            lower_method_typed(&divided, &NoCalls, &[], &[], Returns::FromBody, Narrowing::default()).is_err(),
-            "a divided size is left to run rather than folded"
-        );
+        let (func, _) = lower_method_typed(
+            &divided, &NoCalls, &[], &[], Returns::FromBody, Narrowing::default(),
+        ).unwrap();
+        assert!(func.uses_local_memory());
     }
 
     /// A rectangular array's `Address` PSEUDO-METHOD yields the element's address.
@@ -13641,33 +14009,14 @@ mod tests {
         );
     }
 
-    /// A 64-BIT CHECKED MULTIPLY IS REFUSED, NOT LOWERED AT 32 BITS. The multiply arms of the
-    /// overflow check are a 32-bit strategy: they WIDEN both operands to `i64` and test the exact
-    /// product against the 32-bit range. On 64-bit operands the widen has nothing to widen and the
-    /// range tested is the wrong one, and the opcode alone selected the strategy -- nothing consulted
-    /// the operand WIDTH.
-    ///
-    /// The emitted module was invalid on WASM (`i64.extend_i32_s` applied to an `i64`, which the
-    /// assembler rejects) and sign-extended a half on the native targets, where it is a wrong answer.
-    /// A refusal that names the opcode is what a caller can act on.
     #[test]
-    fn a_64_bit_checked_multiply_is_refused_rather_than_checked_at_32_bits() {
-        for (op, refused) in [
-            (Opcode::MulOvf, Opcode::MulOvf),
-            (Opcode::MulOvfUn, Opcode::MulOvfUn),
-        ] {
-            match lower_two_arg(binary_body(op), MirType::I64) {
-                Err(CilError::Unsupported(named)) => assert_eq!(
-                    named, refused,
-                    "the refusal names the opcode that could not be lowered"
-                ),
-                other => panic!("{op:?} on i64 operands must be refused, got {other:?}"),
-            }
-        }
+    fn checked_multiply_tests_overflow_at_the_operand_width() {
         for op in [Opcode::MulOvf, Opcode::MulOvfUn] {
-            let func = lower_two_arg(binary_body(op), MirType::I32)
-                .unwrap_or_else(|e| panic!("{op:?} on i32 operands lowers: {e:?}"));
-            assert!(lamella_ir::verify(&func).is_ok());
+            for ty in [MirType::I32, MirType::I64] {
+                let func = lower_two_arg(binary_body(op), ty).unwrap();
+                assert_eq!(lamella_ir::verify(&func), Ok(()));
+                assert_multiply_is_entered_only_through_its_check(&func);
+            }
         }
     }
 
@@ -15177,7 +15526,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_memory_backed_arg_entry_loop_header() {
+    fn a_back_edge_preserves_the_argument_cell_initialized_at_entry() {
         let body = MethodBodyImage {
             max_stack: 1,
             init_locals: false,
@@ -15192,12 +15541,22 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        assert_eq!(
-            lower_method_typed(&body, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default()).err(),
-            Some(CilError::UnsupportedControlFlow(
-                ControlFlowGap::EntryLoopArgs
-            ))
-        );
+        let (func, _) = lower_method_typed(
+            &body, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default(),
+        ).unwrap();
+        assert_eq!(lamella_ir::verify(&func), Ok(()));
+        let entry = &func.blocks[func.entry.index()];
+        assert!(entry.insts.iter().any(|(_, inst)| matches!(inst, Inst::InitStruct)));
+        for block in &func.blocks {
+            match block.terminator.as_ref().unwrap() {
+                Terminator::Jump { target, .. } => assert_ne!(*target, func.entry),
+                Terminator::Branch { if_true, if_false, .. } => {
+                    assert_ne!(*if_true, func.entry);
+                    assert_ne!(*if_false, func.entry);
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]
@@ -15370,6 +15729,7 @@ mod tests {
             }
             fn array_element(&self, _: &Operand) -> Option<ArrayElement> {
                 Some(ArrayElement {
+                    component: None,
                     handle: lamella_ir::TypeHandle(9),
                     element: None,
                     element_size: 4,
@@ -15429,6 +15789,7 @@ mod tests {
             }
             fn array_element(&self, _: &Operand) -> Option<ArrayElement> {
                 Some(ArrayElement {
+                    component: None,
                     handle: lamella_ir::TypeHandle(8),
                     element: None,
                     element_size: 8,
@@ -16111,7 +16472,7 @@ mod tests {
         assert!(
             func.value_types
                 .iter()
-                .any(|t| matches!(t, MirType::ValueType { size: 16, .. }))
+                .any(|t| matches!(t, MirType::ValueType { size: 23, .. }))
         );
         let insts: Vec<_> = func.blocks.iter().flat_map(|b| &b.insts).collect();
         assert!(insts.iter().any(|(_, i)| matches!(i, Inst::InitStruct)));
@@ -16133,7 +16494,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_sized_localloc_is_unsupported() {
+    fn runtime_sized_localloc_returns_a_native_pointer() {
         let body = MethodBodyImage {
             max_stack: 1,
             init_locals: false,
@@ -16147,11 +16508,12 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        let result = lower_method_typed(&body, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default());
-        assert!(matches!(
-            result,
-            Err(CilError::Unsupported(Opcode::Localloc))
-        ));
+        let (func, _) = lower_method_typed(
+            &body, &NoCalls, &[MirType::I32], &[], Returns::FromBody, Narrowing::default(),
+        ).unwrap();
+        assert!(lamella_ir::verify(&func).is_ok());
+        assert!(func.uses_local_memory());
+        assert_eq!(func.ret, Some(MirType::NativeInt));
     }
 
     #[test]

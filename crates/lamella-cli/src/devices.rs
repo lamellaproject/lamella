@@ -887,10 +887,12 @@ fn board_from<T: lamella_wire::Transport>(target: &str, opening: &dyn Fn(&str) -
         Err(error) => return Err(format!("The device {target} did not say which board it is: {}", answer_of(target, Err(error)).detail)),
     };
     let model = negotiated.identity.product_model;
-    if lamella_wire_host::on_device::runs_python_only(&negotiated) {
+    if let Some(language) = lamella_wire_host::on_device::bundle_runtime_only(&negotiated)
+        .and_then(lamella_wire_host::on_device::language_of_tier)
+    {
         return Err(format!(
-            "The device {target} answered as {}, whose firmware runs Python programs, so no C# image can be \
-             made for it.",
+            "The device {target} answered as {}, whose firmware runs {language} programs, so no C# image can \
+             be made for it.",
             answered_as(model)
         ));
     }
@@ -1589,7 +1591,10 @@ mod tests {
     #[test]
     fn the_sdk_is_offered_lamella_firmware_and_the_probe_bridges() {
         assert!(names_lamella_firmware(Some((lamella_wire::usb::VID, lamella_wire::usb::PID))));
-        assert!(!names_lamella_firmware(Some((lamella_wire::usb::LEGACY_VID, lamella_wire::usb::PID))), "a shared hobby id");
+        assert!(
+            !names_lamella_firmware(Some((lamella_wire::usb::VID + 1, lamella_wire::usb::PID))),
+            "another vendor's device with this product number"
+        );
         for (usb, what) in [
             ((0x2e8a, 0x000c), "a Raspberry Pi Debug Probe"),
             ((0x0d28, 0x0204), "a DAPLink"),
@@ -1996,8 +2001,8 @@ mod tests {
     }
 
     /// **THE EMPTY CASE IS THE ONE MOST READERS WILL SEE FIRST**, and it must not read as a fault
-    /// in the board. Asserting on the text keeps a later edit from shortening it back to a bare
-    /// "no boards found", which is the sentence this function exists to replace.
+    /// in the board. Asserting on the text keeps a later edit from shortening it to a bare "no
+    /// boards found", which says neither what was looked for nor what to check.
     #[test]
     fn the_empty_listing_says_what_was_looked_for_and_what_to_check() {
         let text = nothing_found(false);
@@ -2021,8 +2026,8 @@ mod tests {
 
     /// **AN ST-LINK IS LISTED AS THE PROBE IT IS.** The CMSIS-DAP filter declines it, and its
     /// vendor and product id bring it back: named by its id, `probe:` and its serial number, its
-    /// family `st-link`, its description the generation the id names -- and it no longer counts
-    /// among the devices that are not probes, while a device that really is not one still does.
+    /// family `st-link`, its description the generation the id names -- and it is not counted among
+    /// the devices that are not probes, while a device that really is not one is.
     #[test]
     fn an_st_link_the_cmsis_dap_filter_passed_over_is_listed_as_a_probe() {
         let passed_over = vec![

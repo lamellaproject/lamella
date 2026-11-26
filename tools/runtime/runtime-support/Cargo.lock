@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamella-alloc"
+version = "0.6.0"
+
+[[package]]
 name = "lamella-board-buses"
 version = "0.6.0"
 
@@ -187,6 +191,7 @@ version = "0.6.0"
 name = "lamella-runtime-support"
 version = "0.0.0"
 dependencies = [
+ "lamella-alloc",
  "lamella-board-buses",
  "lamella-board-support",
  "lamella-console-ring",

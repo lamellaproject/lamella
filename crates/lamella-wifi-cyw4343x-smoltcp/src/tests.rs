@@ -12,13 +12,27 @@ use std::vec::Vec;
 /// Microseconds the test clock moves on every read, so a wait loop always reaches its deadline.
 const TICK: Micros = 10;
 
-/// A clock that moves forward on every read.
+std::thread_local! {
+    /// Reads of the test clock during which it stands still, on this test's thread: a clock that
+    /// stopped, for a case that needs one.
+    static STILL_READS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Every read of the test clock on this test's thread.
+    static CLOCK_READS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// A clock that moves forward on every read, unless a case has stopped it for some reads.
 struct TestClock {
     now: Micros,
 }
 
 impl Clock for TestClock {
     fn now_us(&mut self) -> Micros {
+        CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
+        let still = STILL_READS.with(|still| still.get());
+        if still > 0 {
+            STILL_READS.with(|reads| reads.set(still - 1));
+            return self.now;
+        }
         self.now += TICK;
         self.now
     }
@@ -34,10 +48,12 @@ struct Step {
     frame: Vec<u8>,
     link: Option<LinkState>,
     ready: Option<bool>,
+    /// Whether the chip's credit window is open from this poll on.
+    window: Option<bool>,
 }
 
 fn step(wake: Wake) -> Step {
-    Step { wake, frame: Vec::new(), link: None, ready: None }
+    Step { wake, frame: Vec::new(), link: None, ready: None, window: None }
 }
 
 fn frame_step(frame: &[u8]) -> Step {
@@ -70,6 +86,11 @@ struct Script {
     scan_names: Vec<Vec<u8>>,
     backoff: Option<Micros>,
     seeds: Vec<u32>,
+    /// Disconnects still to be refused, as a driver refuses one while it cannot take it yet.
+    busy_disconnects: u32,
+    /// Whether the poll after an accepted disconnect hands back its end, as the driver's polls carry
+    /// the disassociation out.
+    answers_disconnects: bool,
 }
 
 impl Script {
@@ -91,6 +112,8 @@ impl Script {
             scan_names: Vec::new(),
             backoff: None,
             seeds: Vec::new(),
+            busy_disconnects: 0,
+            answers_disconnects: false,
         }
     }
 
@@ -120,8 +143,12 @@ impl Radio for Script {
         self.polls.push(now);
         // A poll services the chip's interrupt, and the chip lowers the line.
         self.interrupt = false;
+        let step = self.steps.pop_front();
+        if let Some(open) = step.as_ref().and_then(|step| step.window) {
+            self.window_open = open;
+        }
         self.write_held();
-        let Some(step) = self.steps.pop_front() else {
+        let Some(step) = step else {
             return Wake::Irq(now + SERVICE_POLL_US);
         };
         if let Some(link) = step.link {
@@ -215,9 +242,18 @@ impl<'b> Control<'b> for Script {
         if self.driver_like && self.link == LinkState::Detached {
             return false;
         }
+        if self.busy_disconnects > 0 {
+            self.busy_disconnects -= 1;
+            self.requests.push("disconnect refused");
+            return false;
+        }
         let accepted = self.request("disconnect");
         if accepted && self.driver_like {
             self.link = LinkState::Detached;
+            self.staged = None;
+        }
+        if accepted && self.answers_disconnects {
+            self.steps.push_front(step(Wake::Done(Outcome::Disconnected)));
         }
         accepted
     }
@@ -233,6 +269,18 @@ impl<'b> Control<'b> for Script {
 
     fn capabilities(&mut self) -> bool {
         self.request("capabilities")
+    }
+
+    /// The driver made anew with the chip's power gone: nothing ready, no network, nothing staged,
+    /// and none of the outcomes the old driver still had to hand back.
+    fn power_off(&mut self) {
+        self.requests.push("power off");
+        self.steps.clear();
+        self.ready = false;
+        self.link = LinkState::Detached;
+        self.staged = None;
+        self.backoff = None;
+        self.interrupt = false;
     }
 }
 
@@ -323,6 +371,44 @@ fn an_interrupt_wait_ends_at_its_instant_or_at_the_interrupt_and_a_timed_wait_on
     s.clock.now = 1_000_000;
     s.service();
     assert_eq!(s.radio().polls.len(), 2, "at its instant");
+}
+
+/// **A DISCONNECT THE DRIVER REFUSES LEAVES ITS TIMED WAIT AS IT WAS**: the station is made due for a
+/// request the driver took alone, so a power-off that asks a busy driver again on every pass does not
+/// poll it before the instant it named.
+#[test]
+fn a_refused_disconnect_leaves_the_drivers_timed_wait_as_it_was() {
+    let mut script = Script::joined(vec![step(Wake::At(1_000_000))]);
+    script.busy_disconnects = 3;
+    let mut s = station(script);
+    s.service();
+    assert_eq!(s.radio().polls.len(), 1);
+    for _ in 0..3 {
+        assert!(!s.disconnect());
+        s.service();
+    }
+    assert_eq!(s.radio().polls.len(), 1, "a refused disconnect polled the driver before the instant it named");
+    assert!(s.disconnect(), "the driver takes the fourth");
+    s.service();
+    assert_eq!(s.radio().polls.len(), 2, "a disconnect the driver took is polled at once");
+}
+
+/// **A RADIO BROUGHT UP BEFORE ITS STATION WAS MADE IS THE STATION's**: the address the driver hands
+/// back for an up a caller asked of it before making the station is the radio's, so the radio counts
+/// as started and a power-off takes it. Only after a power-off, with no bring-up since, is an up not
+/// this radio's: the driver made anew with the power has nothing of the old one's to hand back.
+#[test]
+fn a_radio_brought_up_before_its_station_was_made_is_the_stations_until_a_power_off() {
+    let mut s = station(Script::new(vec![step(Wake::Done(Outcome::Up { address: OURS }))]));
+    s.service();
+    assert_eq!(s.address(), Some(OURS), "the up the station was handed was not the radio's");
+    assert!(s.started(), "a radio that is up may be powered");
+    s.power_off();
+    assert_eq!(s.radio().requests, ["power off"]);
+    s.radio.steps.push_back(step(Wake::Done(Outcome::Up { address: OURS })));
+    s.service();
+    assert_eq!(s.address(), None, "an up after a power-off, with no bring-up since, is not the radio's");
+    assert!(!s.started());
 }
 
 #[test]
@@ -420,16 +506,19 @@ std::thread_local! {
     static SEED_SOURCE: core::cell::Cell<(u32, Option<u32>)> = const { core::cell::Cell::new((0, None)) };
 }
 
+/// The source's word, moved on by the count of draws before it, so no two draws hand the same seed.
 fn draw_seed() -> Option<u32> {
     SEED_SOURCE.with(|source| {
         let (calls, value) = source.get();
         source.set((calls + 1, value));
-        value
+        value.map(|word| word.wrapping_add(calls))
     })
 }
 
+/// One start of the radio draws one seed, however often its bring-up is asked for while it starts or
+/// runs.
 #[test]
-fn the_seed_is_drawn_once_at_radio_start_even_across_repeated_program_starts() {
+fn the_seed_is_drawn_once_per_start_of_the_radio_however_often_its_bring_up_is_asked() {
     for seed in [Some(0x1234_5678), Some(0), None] {
         SEED_SOURCE.with(|source| source.set((0, seed)));
         let mut s = station(Script::new(vec![
@@ -603,6 +692,109 @@ fn a_smoltcp_interface_answers_an_arp_request_through_the_station() {
     assert_eq!(&reply[20..22], &[0x00, 0x02], "a reply");
     assert_eq!(&reply[28..32], &[192, 168, 1, 2], "for our address");
 }
+
+/// The bring-up's outcomes, attach to up, each after the request it answers.
+fn station_bring_up_steps() -> Vec<Step> {
+    vec![
+        step(Wake::Done(Outcome::Attached { chip_id: 0x1515_a9af })),
+        step(Wake::Done(Outcome::Uploaded { save_restore: true })),
+        Step { ready: Some(true), ..step(Wake::Done(Outcome::Ready { version: lamella_wifi_cyw4343x::Version::EMPTY })) },
+        step(Wake::Done(Outcome::Up { address: OURS })),
+    ]
+}
+
+/// A station brought up in the background, as a join brings it up.
+fn station_up() -> Station<Script, TestClock> {
+    let mut s = station(Script::new(station_bring_up_steps()));
+    assert!(s.start_bring_up(IMAGES, 1_000_000));
+    passes(&mut s, 12);
+    assert_eq!(s.bring_up_state(), BringUp::Up);
+    s
+}
+
+/// **A POWER-OFF PUTS THE STATION BACK AS IT WAS BUILT**: the radio's power goes, and with it the
+/// bring-up, the address, the frame held and the scan in flight. The journal's counts go on, and the
+/// firmware's answers go with the chip. The next bring-up starts from the attach, as the first did.
+#[test]
+fn a_power_off_puts_the_station_back_as_it_was_built_and_the_next_bring_up_starts_from_the_attach() {
+    let mut s = station_up();
+    s.radio.steps.extend([
+        step(Wake::Done(Outcome::Capabilities(lamella_wifi_cyw4343x::Capabilities {
+            answered: true,
+            status: 0,
+            len: 16,
+            sae: true,
+            mfp: true,
+        }))),
+        link_step(Wake::Done(Outcome::Joined { bssid: PEER }), LinkState::Up),
+        frame_step(&arp_request()),
+    ]);
+    for _ in 0..4 {
+        s.next_poll = 0;
+        s.service();
+    }
+    assert!(s.start_scan(b"lab-net"));
+    assert!(s.journal().capabilities.is_some());
+    assert_eq!(s.journal().joins, 1);
+    assert_ne!(s.rx_len, 0, "a frame held for the stack");
+
+    s.power_off();
+    assert_eq!(s.radio().requests.last(), Some(&"power off"));
+    assert_eq!(s.bring_up_state(), BringUp::Off);
+    assert_eq!(s.address(), None);
+    assert_eq!(s.refusal(), None);
+    assert!(!s.scan_pending(), "the scan went with the chip");
+    assert_eq!(s.rx_len, 0, "and the frame held");
+    assert_eq!(s.journal().capabilities, None, "the firmware's answers go with the chip");
+    assert_eq!(s.journal().joins, 1, "the counts go on");
+
+    let before = s.radio().requests.len();
+    s.radio.steps.extend(station_bring_up_steps());
+    assert!(s.start_bring_up(IMAGES, 1_000_000));
+    assert_eq!(&s.radio().requests[before..], ["attach"], "the next bring-up starts from the attach");
+    passes(&mut s, 12);
+    assert_eq!(s.bring_up_state(), BringUp::Up);
+    assert_eq!(s.address(), Some(OURS));
+}
+
+/// A radio that a refusal stopped is off again after a power-off, and the next bring-up tries it
+/// again from the attach: what a fresh start of the board does.
+#[test]
+fn a_radio_a_refusal_stopped_is_off_after_a_power_off_and_starts_again() {
+    let refusal = Refusal::new("chip identity", 0x4373);
+    let mut s = station(Script::new(vec![step(Wake::Done(Outcome::Refused(refusal)))]));
+    assert!(s.start_bring_up(IMAGES, 1_000_000));
+    passes(&mut s, 3);
+    assert_eq!(s.bring_up_state(), BringUp::Stopped(Stop::Refused(refusal)));
+    s.power_off();
+    assert_eq!((s.bring_up_state(), s.refusal()), (BringUp::Off, None));
+    s.radio.steps.extend(station_bring_up_steps());
+    assert!(s.start_bring_up(IMAGES, 1_000_000), "a stopped radio starts again after a power-off");
+    passes(&mut s, 12);
+    assert_eq!(s.bring_up_state(), BringUp::Up);
+    assert_eq!(s.radio().requests, ["attach", "power off", "attach", "upload", "open", "up"]);
+}
+
+/// **EACH START OF THE RADIO DRAWS ITS OWN SEED**: the driver made anew by a power-off has no
+/// spread on its rests until it is seeded again, so the start after a power-off draws a fresh one.
+#[test]
+fn each_start_of_the_radio_draws_its_own_seed() {
+    SEED_SOURCE.with(|source| source.set((0, Some(0x00c0_ffee))));
+    let mut s = station(Script::new(station_bring_up_steps()));
+    s.seed_with(draw_seed);
+    assert!(s.start_bring_up(IMAGES, 1_000_000));
+    passes(&mut s, 12);
+    s.power_off();
+    s.radio.steps.extend(station_bring_up_steps());
+    assert!(s.start_bring_up(IMAGES, 1_000_000));
+    passes(&mut s, 12);
+    assert_eq!(SEED_SOURCE.with(|source| source.get().0), 2, "one draw at each start");
+    assert_eq!(s.radio().seeds, [0x00c0_ffee, 0x00c0_ffef], "each start hands the driver the word it drew, not the first");
+    assert_eq!(s.radio().requests, ["attach", "seed", "upload", "open", "up", "power off", "attach", "seed", "upload", "open", "up"]);
+}
+
+/// The chip over a real gSPI bus, its wire recording what reaches it.
+mod chip;
 
 /// The controller against the same scripted radio, run as the driver runs.
 mod controller;

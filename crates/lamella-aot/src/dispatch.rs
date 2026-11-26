@@ -128,6 +128,8 @@ mod tests {
             itable: vec![],
             base: base.map(TypeHandle),
             words: None,
+            pointee: None,
+            reflection_kind: 0,
             exported: true,
             full_name: Some(full_name.into()),
         }

@@ -226,7 +226,7 @@ pub extern "C" fn lamella_is_ready() -> i32 {
 
 /// Runs an embedded fixture and returns its exit code, so a wasm host can validate
 /// the whole interpret-in-wasm path with one `--invoke` and no memory marshaling.
-/// The fixture `arith.dll` returns 5. Behind the `selftest` feature; not shipped.
+/// The fixture returns 5. Behind the `selftest` feature.
 #[cfg(feature = "selftest")]
 #[unsafe(no_mangle)]
 pub extern "C" fn lamella_selftest() -> i32 {
