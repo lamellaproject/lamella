@@ -30,6 +30,10 @@ namespace System.Threading
 
         public static bool TryEnter(object obj) { RequireObject(obj); return TryEnterLock(obj); }
 
+#if LAMELLA_SURFACE_NETFX_4_5
+        public static bool IsEntered(object obj) { RequireObject(obj); return IsEnteredLock(obj); }
+#endif
+
         public static bool TryEnter(object obj, int millisecondsTimeout)
         {
             RequireObject(obj);
@@ -86,6 +90,9 @@ namespace System.Threading
         [Lamella.Runtime.RuntimeProvided] private static void EnterLock(object obj) { }
         [Lamella.Runtime.RuntimeProvided] private static void ExitLock(object obj) { }
         [Lamella.Runtime.RuntimeProvided] private static bool TryEnterLock(object obj) { return false; }
+#if LAMELLA_SURFACE_NETFX_4_5
+        [Lamella.Runtime.RuntimeProvided] private static bool IsEnteredLock(object obj) { return false; }
+#endif
         [Lamella.Runtime.RuntimeProvided] private static void WaitLock(object obj) { }
         [Lamella.Runtime.RuntimeProvided] private static void WaitLockTimeout(object obj, int millisecondsTimeout) { }
         [Lamella.Runtime.RuntimeProvided] private static void TryEnterLockTimeout(object obj, int millisecondsTimeout) { }

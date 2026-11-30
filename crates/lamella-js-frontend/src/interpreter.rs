@@ -1062,6 +1062,23 @@ pub const ERROR_KINDS: [&str; 10] = [
 /// The last entry of [`ERROR_KINDS`] that the standard defines, and therefore that gets a global.
 pub const STANDARD_ERROR_KINDS: usize = 8;
 
+/// `message`, the key of an error's own message, as the UTF-16 code units of constant data.
+const MESSAGE_UNITS: [u16; 7] = ascii_units(b"message");
+
+/// The message of the `RangeError` a refusal throws, as the UTF-16 code units of constant data.
+const OUT_OF_MEMORY_UNITS: [u16; 13] = ascii_units(b"out of memory");
+
+/// ASCII text as the UTF-16 code units a String value holds, made at compile time.
+const fn ascii_units<const N: usize>(text: &[u8; N]) -> [u16; N] {
+    let mut units = [0; N];
+    let mut index = 0;
+    while index < N {
+        units[index] = text[index] as u16;
+        index += 1;
+    }
+    units
+}
+
 /// Every feature this profile does not implement AT RUN TIME, as a closed set.
 ///
 /// # THE LIST HAS TO BE A TYPE, NOT A HABIT
@@ -1546,6 +1563,15 @@ impl Interpreter {
             return id;
         }
         self.heap.allocate(object)
+    }
+
+    /// [`Self::allocate`], asked of the heap in a way it can refuse: `None` where it cannot give
+    /// the object its place.
+    pub(crate) fn try_allocate(&mut self, object: Object) -> Option<ObjectId> {
+        if self.replay.is_some() {
+            return Some(self.allocate(object));
+        }
+        self.heap.try_allocate(object)
     }
 
     pub(crate) fn object(&self, id: ObjectId) -> &Object {
@@ -2120,16 +2146,43 @@ impl Interpreter {
     /// rule under test. `assert.throws` is worse -- it reports "Thrown value was not an object!",
     /// burying the real cause under a harness message.
     pub(crate) fn make_error(&mut self, kind: &str, message: &str) -> JsValue {
-        let index = ERROR_KINDS.iter().position(|k| *k == kind).unwrap_or(0);
-        let prototype = self.intrinsics.native_error_prototypes[index];
-        let mut object = Object::new(Some(prototype));
-        object.error = true;
+        let object = self.error_object(kind);
         let id = self.allocate(object);
         self.object_mut(id).set_own(
             PropertyKey::from_str("message"),
             Property::builtin(JsValue::string(message)),
         );
         JsValue::Object(id)
+    }
+
+    /// An Error object of the named kind, with no properties of its own yet and no place in the
+    /// object table.
+    fn error_object(&self, kind: &str) -> Object {
+        let index = ERROR_KINDS.iter().position(|k| *k == kind).unwrap_or(0);
+        let prototype = self.intrinsics.native_error_prototypes[index];
+        let mut object = Object::new(Some(prototype));
+        object.error = true;
+        object
+    }
+
+    /// A new `RangeError: out of memory`, its place in the object table and the room for its
+    /// `message` asked of the heap in a way it can refuse, out of what is free beyond the reserve:
+    /// `None` where the heap cannot give them. Its key and its text are constant data, so those
+    /// are its only requests.
+    fn new_out_of_memory_error(&mut self) -> Option<JsValue> {
+        let mut error = self.error_object("RangeError");
+        let key = PropertyKey::from_static_units(&MESSAGE_UNITS);
+        let request = error.growth_for_new(&key).saturating_add(self.heap.growth_for_next());
+        let room =
+            self.heap_free().is_none_or(|free| free.saturating_sub(self.heap_reserve) >= request);
+        if !room || !error.reserve_for_new(&key) {
+            return None;
+        }
+        error.set_own(
+            key,
+            Property::builtin(JsValue::String(JsString::from_static_units(&OUT_OF_MEMORY_UNITS))),
+        );
+        self.try_allocate(error).map(JsValue::Object)
     }
 
     /// The abrupt completion that throws a fresh error of the named kind.
@@ -2317,7 +2370,13 @@ impl Interpreter {
     /// - the room a new property takes in an object's store, an array's elements included, when the
     ///   program adds it by assignment (to an undeclared name too), `Object.defineProperty`, `push`,
     ///   `fill`, a literal (its accessors too), an object's spread, `Array.from`, or by filling a
-    ///   hole, which asks for the whole run of elements the fill makes dense;
+    ///   hole, which asks for the whole run of elements the fill makes dense; on a built-in object
+    ///   nothing has written to yet, that room and the copy of the object's own table, asked for at
+    ///   once;
+    /// - the room a `var` or a function declaration at a script's top level takes on the global
+    ///   object, in the same way (ECMA-262 17th ed, 16.1.7 steps 16.c and 17.a). The declarations
+    ///   are made before the script's first statement runs, so the script has no `catch` of its own
+    ///   around a refusal of one (16.1.6 steps 12, 13 and 17);
     /// - the list a spread, in a call or in an array literal, or `Array.from` gathers from an
     ///   iterator or an array-like;
     /// - a key's text when it becomes a String value the program is handed -- each key
@@ -2335,19 +2394,26 @@ impl Interpreter {
     /// array-like, the list of an object's own keys a built-in or a spread reads before it walks
     /// them, the properties the engine gives an object it makes (a String wrapper's code units, an
     /// iterator's result), the array a rest element or parameter gathers, a string literal's text,
-    /// the list of a block's statements a run makes, and a built-in object's own table, copied to
-    /// the heap at the first write to it. A heap that cannot meet one of those is the allocator's to
-    /// refuse, and the host's to report.
+    /// the list of a block's statements a run makes, the binding a declaration makes in its scope
+    /// (a top-level `var`'s or function's beside its property), and a built-in object's own
+    /// table, copied to the heap at the first write to it when that write adds none of the
+    /// properties above: a change to a property the object has, or a delete. A heap that cannot
+    /// meet one of those is the allocator's to refuse, and the host's to report.
     ///
-    /// With a probe the error is made here, once, and needs no room when it is thrown, and the
-    /// reserve the safe points keep is what the program's `catch` runs in. Without one the engine
-    /// cannot know its heap and keeps nothing back: a request in the list above that the allocator
-    /// refuses is still the same `RangeError`, but it is made when it is thrown, and making it, like
-    /// what the program then does on the way to its `catch` and in it, asks for room the allocator
-    /// cannot refuse. So a program is promised its `catch` only by a host that sets a probe, as a
-    /// board's image does before each run. Without one, where the heap has no room left for the
-    /// error and the `catch`, the allocator's refusal is the host's to report, as anything else it
-    /// refuses is.
+    /// Each such error is a new `RangeError` where the heap can give one, as every error the
+    /// standard throws is newly created (ECMA-262 17th ed, 5.2.4.2): the error is asked for after
+    /// the refusal, in a way the heap can refuse, out of what is free beyond the reserve. Where the
+    /// heap cannot give it -- below the reserve, whatever a `catch` has been given -- an error made
+    /// here, once, is thrown instead: it needs no room, so a program that catches it more than once
+    /// is handed one object, with whatever it wrote to it. The reserve the safe points keep is what
+    /// the program's `catch` runs in. Without a probe the engine cannot know its heap and keeps
+    /// nothing back: a request in the list above that the allocator refuses is still a new
+    /// `RangeError`, asked for in the same way, but where the allocator refuses that too the error
+    /// is made in requests it cannot refuse, as what the program then does on the way to its
+    /// `catch` and in it is. So a program is promised its `catch` only by a host that sets a
+    /// probe, as a board's image does before each run. Without one, where the heap has no room
+    /// left for the error and the `catch`, the allocator's refusal is the host's to report, as
+    /// anything else it refuses is.
     pub fn set_heap_probe(&mut self, probe: fn() -> (usize, usize), reserve: usize) {
         self.heap_probe = Some(probe);
         self.heap_reserve = reserve;
@@ -2365,6 +2431,13 @@ impl Interpreter {
     /// conversion runs the program's own methods (`ToPrimitive`, 7.1.1, from `ToString`, 7.1.17), so
     /// `print` can throw, and a conversion that throws prints nothing of the line, on every host
     /// alike.
+    ///
+    /// So a Symbol prints as `String(symbol)` gives it, `Symbol(description)` (22.1.1.1 step 2.a;
+    /// 20.4.3.3.1), and `print` never throws for one where `ToString` would (7.1.17 step 2). A
+    /// Symbol object is converted as any object is, so its Symbol reaches `ToString`, and `print`
+    /// throws for it the `TypeError` `String` throws (22.1.1.1 step 2.b; 7.1.17 steps 10, 12 and
+    /// 2). `print` is the host's, not ECMA-262's, and hosts differ for a Symbol; this one prints
+    /// what `String` gives.
     pub fn install_print(&mut self, sink: fn(&str)) {
         self.host_print = Some(sink);
         self.define_host_function("print", 0, print_line);
@@ -2398,12 +2471,17 @@ impl Interpreter {
         }
     }
 
-    /// Throws `RangeError: out of memory`, and gives the `catch` half of what is free now.
+    /// Throws `RangeError: out of memory`, and gives the `catch` half of what is free now: a new
+    /// error where the heap can give one beyond its reserve, and the one [`Self::set_heap_probe`]
+    /// made where it cannot.
     pub(crate) fn out_of_memory(&mut self) -> Completion {
         if let Some(free) = self.heap_free() {
             if free < self.heap_reserve {
                 self.heap_floor = Some(free / 2);
             }
+        }
+        if let Some(error) = self.new_out_of_memory_error() {
+            return Completion::Throw(error);
         }
         match &self.heap_error {
             Some(error) => Completion::Throw(error.clone()),
@@ -4316,12 +4394,18 @@ impl Interpreter {
     /// THE EXTENSIBILITY TEST IS HERE AND ALSO IN [`Self::can_declare_global_var`]. That is the
     /// standard's own duplication: the predicate decides whether to THROW, and this decides whether
     /// to write, and a `[[Set]]` between them can change the answer.
-    pub(crate) fn create_global_var_binding(&mut self, name: &str) {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return };
+    ///
+    /// The new property's room is asked for in a way the heap can refuse, so a heap that cannot
+    /// give it is the program's `RangeError` and the global object is left as it was. The operation
+    /// returns a completion (ECMA-262 17th ed, 9.1.1.4.16), and so does the declaration
+    /// instantiation that calls it (16.1.7 step 17.a).
+    pub(crate) fn create_global_var_binding(&mut self, name: &str) -> Result<(), Completion> {
+        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         if self.object(global).own(&key).is_some() || !self.object(global).extensible {
-            return;
+            return Ok(());
         }
+        self.make_room_for_property(global, &key)?;
         self.object_mut(global).set_own(
             key,
             Property {
@@ -4330,6 +4414,7 @@ impl Interpreter {
                 configurable: false,
             },
         );
+        Ok(())
     }
 
     /// `CreateGlobalFunctionBinding(N, V, D)`: a top-level function declaration, which unlike a
@@ -4345,8 +4430,17 @@ impl Interpreter {
     /// with a value-only descriptor over a NON-WRITABLE property is legal and changes nothing, and
     /// the `Set` is then what actually refuses -- silently, because its `Throw` argument is false.
     /// Both are needed and neither is sufficient.
-    pub(crate) fn create_global_function_binding(&mut self, name: &str, value: JsValue) {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return };
+    ///
+    /// A property the global object does not have yet has its room asked for in a way the heap can
+    /// refuse, so a heap that cannot give it is the program's `RangeError` and the global object is
+    /// left as it was. The operation returns a completion (ECMA-262 17th ed, 9.1.1.4.17), and so
+    /// does the declaration instantiation that calls it (16.1.7 step 16.c).
+    pub(crate) fn create_global_function_binding(
+        &mut self,
+        name: &str,
+        value: JsValue,
+    ) -> Result<(), Completion> {
+        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         let existing = self.object(global).own(&key).cloned();
         let replace = match &existing {
@@ -4354,6 +4448,9 @@ impl Interpreter {
             Some(property) => property.configurable,
         };
         if replace {
+            if existing.is_none() {
+                self.make_room_for_property(global, &key)?;
+            }
             self.object_mut(global).set_own(
                 key,
                 Property {
@@ -4362,15 +4459,29 @@ impl Interpreter {
                     configurable: false,
                 },
             );
-            return;
+            return Ok(());
         }
-        let Some(property) = existing else { return };
+        let Some(property) = existing else { return Ok(()) };
         if !property.is_writable() || property.is_accessor() {
-            return;
+            return Ok(());
         }
         let kept =
             Property { kind: PropertyKind::Data { value, writable: true }, ..property.clone() };
         self.object_mut(global).set_own(key, kept);
+        Ok(())
+    }
+
+    /// Asks, in a way the heap can refuse, for the room a top-level function declaration's new
+    /// property takes on the global object, before the function is made: a refusal then leaves
+    /// nothing of the declaration behind, and the room the function would have taken is there for
+    /// the error. Nothing is asked for a name the global object has already.
+    pub(crate) fn make_room_for_global_function(&mut self, name: &str) -> Result<(), Completion> {
+        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let key = PropertyKey::from_str(name);
+        if self.object(global).own(&key).is_some() {
+            return Ok(());
+        }
+        self.make_room_for_property(global, &key)
     }
 
     /// `HasLexicalDeclaration(N)`: whether the global DECLARATIVE record holds this name -- a

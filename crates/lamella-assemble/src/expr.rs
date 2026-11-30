@@ -1339,7 +1339,7 @@ fn ldelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
             }
         },
         TypeSymbol::Named(_) | TypeSymbol::Array { .. } => Opcode::LdelemRef,
-        TypeSymbol::Pointer(_) => return Err(EmitError::Unsupported("ldelem on a pointer")),
+        TypeSymbol::Pointer(_) => Opcode::LdelemI,
         TypeSymbol::ByRef(_) => return Err(EmitError::Unsupported("ldelem on a byref")),
         TypeSymbol::Instantiation { .. } => Opcode::LdelemRef,
         TypeSymbol::Error => return Err(EmitError::Unsupported("element access of an error type")),

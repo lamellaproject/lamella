@@ -402,9 +402,10 @@ impl Heap {
             + (self.end as usize - self.frontier as usize)
     }
 
-    /// Bytes carved from every region so far (the high-water frontiers). Monotonic -- a
-    /// frontier never retreats (freed blocks recycle via their class list, they do not
-    /// un-carve), so a lock-free mirror of this value is a sound diagnostic.
+    /// Bytes carved from every region so far (the high-water frontiers). Monotonic until
+    /// [`Heap::init`] gives the heap its region again -- a frontier never retreats (freed blocks
+    /// recycle via their class list, they do not un-carve), so a lock-free mirror of this value,
+    /// refreshed at that `init` too, is a sound diagnostic.
     #[must_use]
     fn carved(&self) -> usize {
         self.spill[..self.spill_count]
@@ -497,11 +498,13 @@ pub struct LockedHeap {
     locked: AtomicBool,
     heap: UnsafeCell<Heap>,
     /// A lock-free mirror of the heap's carved high-water (see [`Heap::carved`]), refreshed
-    /// after each allocation. Read WITHOUT the lock -- for a diagnostic or a panic-path
-    /// number that must never risk the lock (an alloc-error panic fires with the lock
-    /// already released, but a panic from elsewhere could hold it).
+    /// after each allocation and when [`LockedHeap::init`] gives the heap its region. Read WITHOUT
+    /// the lock -- for a diagnostic or a panic-path number that must never risk the lock (an
+    /// alloc-error panic fires with the lock already released, but a panic from elsewhere could
+    /// hold it).
     carved: core::sync::atomic::AtomicUsize,
-    /// A lock-free mirror of [`Heap::live`], refreshed after each allocation and each free.
+    /// A lock-free mirror of [`Heap::live`], refreshed after each allocation, each free, and when
+    /// [`LockedHeap::init`] gives the heap its region.
     ///
     /// Read WITHOUT the lock, for the same reason as `carved` and one more: a collector's arena
     /// probe reads it at every safe point, before every operation, so it must not be able to
@@ -522,12 +525,18 @@ impl LockedHeap {
         }
     }
 
-    /// Points the heap at the `size`-byte region at `base` (see [`Heap::init`]).
+    /// Points the heap at the `size`-byte region at `base` (see [`Heap::init`]). The lock-free
+    /// counts read the heap this makes from here: nothing carved and nothing live.
     ///
     /// # Safety
     /// As [`Heap::init`]: `base`/`size` describe a valid, exclusively-owned region.
     pub unsafe fn init(&self, base: *mut u8, size: usize) {
-        self.with(|heap| unsafe { heap.init(base, size) });
+        let (carved, live) = self.with(|heap| {
+            unsafe { heap.init(base, size) };
+            (heap.carved(), heap.live())
+        });
+        self.carved.store(carved, Ordering::Relaxed);
+        self.live.store(live, Ordering::Relaxed);
     }
 
     /// Adds the `size`-byte region at `base` after the heap's others (see [`Heap::add_region`]):
@@ -575,8 +584,8 @@ impl LockedHeap {
         self.with(|heap| heap.frontier_free())
     }
 
-    /// The carved high-water, read LOCK-FREE (the mirror refreshed after each alloc). Safe
-    /// in a panic handler where taking the lock could deadlock.
+    /// The carved high-water, read LOCK-FREE (the mirror refreshed after each alloc and at
+    /// [`LockedHeap::init`]). Safe in a panic handler where taking the lock could deadlock.
     #[must_use]
     pub fn carved_lockfree(&self) -> usize {
         self.carved.load(Ordering::Relaxed)
@@ -1137,6 +1146,28 @@ mod tests {
         assert_eq!(h.frontier_free(), 64 * 1024, "init forgets the added region");
         free_region(region, layout);
         free_region(slow, slow_layout);
+    }
+
+    /// A heap given its region again reads, lock-free, the heap it now is: nothing carved and nothing
+    /// live, from that moment and not from its next allocation.
+    #[test]
+    fn init_leaves_the_lock_free_counts_at_the_heap_it_makes() {
+        let (h, region, layout) = heap(64 * 1024);
+        let l = Layout::from_size_align(1000, 8).unwrap();
+        let freed = unsafe { h.alloc(l) };
+        assert!(!freed.is_null());
+        unsafe { h.dealloc(freed, l) };
+        assert!(h.carved_lockfree() > 0, "the block was carved");
+        assert_eq!(h.live_lockfree(), 0);
+        unsafe { h.init(region, 64 * 1024) };
+        assert_eq!(h.carved_lockfree(), 0, "the high-water of the heap init replaced");
+        let abandoned = unsafe { h.alloc(l) };
+        assert!(!abandoned.is_null());
+        assert!(h.live_lockfree() > 0);
+        unsafe { h.init(region, 64 * 1024) };
+        assert_eq!(h.live_lockfree(), 0, "the live bytes of the heap init replaced");
+        assert_eq!(h.carved_lockfree(), 0);
+        free_region(region, layout);
     }
 
     /// The heap takes three regions beyond the first, and refuses a fourth.

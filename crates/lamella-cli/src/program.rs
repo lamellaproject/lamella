@@ -2436,10 +2436,10 @@ mod tests {
         assert_eq!((big.ended, big.stderr.as_str()), (Ended::Program(1_073_741_824), ""));
     }
 
-    /// **A `SystemExit`'s CODE IS ITS `code` ATTRIBUTE**, as CPython 3.14's `python` reads it: a code
+    /// **A `SystemExit`'s CODE IS ITS `code` ATTRIBUTE**, as CPython's `python` reads it: a code
     /// the program assigned wins over the arguments the exception was made with, the program reads the
     /// code it would end with, and a subclass whose `__init__` passes nothing up ends with 0. Each
-    /// expectation is CPython 3.14.6's for the same program.
+    /// expectation is CPython's for the same program.
     #[test]
     fn a_system_exits_code_is_its_code_attribute() {
         let cases = [
@@ -2471,7 +2471,7 @@ mod tests {
     /// **A `SystemExit`'s CODE IS WHAT ITS `__init__` LAST SET, NOT ITS `args`**: `__init__` sets the
     /// code from the arguments it is given, and sets nothing when given none; a later change to `args`
     /// leaves the code alone; and a class attribute named `code` on a subclass is what the program and
-    /// its exit read. Each expectation is CPython 3.14.6's for the same program.
+    /// its exit read. Each expectation is CPython's for the same program.
     #[test]
     fn a_system_exits_code_is_set_by_its_init_and_not_read_from_its_args() {
         let cases = [
@@ -2499,7 +2499,7 @@ mod tests {
 
     /// **A `SystemExit`'s CODE IS READ AS THE PROGRAM READS IT**: a `code` property on a subclass runs
     /// its getter for the exit as it does for the program, and a getter that raises ends the run with
-    /// 1, the exception's text on standard error. Each expectation is CPython 3.14.6's.
+    /// 1, the exception's text on standard error. Each expectation is CPython's.
     #[test]
     fn a_system_exits_code_is_read_as_the_program_reads_it() {
         let property = "class Exit(SystemExit):\n    @property\n    def code(self):\n        return 7\n";

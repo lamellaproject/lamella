@@ -57,6 +57,12 @@ pub(crate) fn converts_at_version(
     if matches!(from, TypeSymbol::Special(SpecialType::Void)) {
         return false;
     }
+    // A pointer does not convert to object, which the reference conversions below would otherwise
+    // admit for any source: no conversion exists between a pointer type and object (ECMA-334 2nd ed
+    // 25.2, Pointer types).
+    if is_pointer(from) && is_object(to) {
+        return false;
+    }
     if matches!(from, TypeSymbol::Named(parts) if parts.len() == 1 && &**parts.first().expect("len checked") == "__arglist")
     {
         return false;
@@ -168,8 +174,10 @@ fn can_cast_in(scope: ReferenceConversions<'_>, from: &TypeSymbol, to: &TypeSymb
     implicit(from, to)
         || implicit(to, from)
         || (is_numeric_type(from) && is_numeric_type(to))
-        || is_object(from)
-        || is_object(to)
+        // A pointer type casts neither to nor from object: no conversion exists between a pointer
+        // type and object (ECMA-334 2nd ed 25.2, Pointer types).
+        || (is_object(from) && !is_pointer(to))
+        || (is_object(to) && !is_pointer(from))
         || enum_cast(model, from, to)
         || interface_cast(model, from, to)
         || pointer_cast(from, to)
@@ -391,6 +399,12 @@ fn csharp1_array_interface(to: &TypeSymbol) -> bool {
 
 fn is_object(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Special(SpecialType::Object))
+}
+
+/// Whether `ty` is a pointer type, which converts neither to nor from `object` (ECMA-334 2nd ed
+/// 25.2, Pointer types).
+fn is_pointer(ty: &TypeSymbol) -> bool {
+    matches!(ty, TypeSymbol::Pointer(_))
 }
 
 /// Whether `ty` is a reference type (4.2) -- the test array covariance (13.1.4) applies to
@@ -657,8 +671,10 @@ pub fn has_implicit_conversion(from: &TypeSymbol, to: &TypeSymbol) -> bool {
     if from == to {
         return true;
     }
+    // A pointer type is neither: it does not inherit from object, and it does not box (ECMA-334
+    // 2nd ed 25.2, Pointer types), so it does not convert to object.
     if matches!(to, TypeSymbol::Special(SpecialType::Object)) {
-        return true;
+        return !is_pointer(from);
     }
     if let (TypeSymbol::Special(source), TypeSymbol::Special(target)) = (from, to) {
         return implicit_numeric(*source, *target);
@@ -859,6 +875,25 @@ mod tests {
                 !can_cast(&model, &t(rejected), &ptr),
                 "{rejected:?} -> ptr is CS0030"
             );
+        }
+    }
+
+    /// Pointer types do not inherit from object, and no conversion exists between a pointer type
+    /// and object, implicit or explicit, in either direction (ECMA-334 2nd ed 25.2, Pointer types).
+    #[test]
+    fn a_pointer_converts_neither_to_nor_from_object() {
+        let model = Model::new();
+        let object = t(SpecialType::Object);
+        for pointer in [
+            TypeSymbol::Pointer(alloc::boxed::Box::new(t(SpecialType::Int32))),
+            TypeSymbol::Pointer(alloc::boxed::Box::new(t(SpecialType::Void))),
+        ] {
+            assert!(!has_implicit_conversion(&pointer, &object), "{pointer:?} -> object");
+            assert!(!converts(&model, &pointer, &object), "{pointer:?} -> object");
+            assert!(!can_cast(&model, &pointer, &object), "({pointer:?})object");
+            assert!(!can_cast(&model, &object, &pointer), "(object){pointer:?}");
+            assert!(can_cast(&model, &pointer, &t(SpecialType::Int64)));
+            assert!(converts(&model, &t(SpecialType::Null), &pointer));
         }
     }
 

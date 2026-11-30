@@ -2179,6 +2179,43 @@ impl Binder {
         self.unsafe_regions = Some(regions);
     }
 
+    /// CS0214 at `span`'s start unless it is in an unsafe context: an operator or a statement only
+    /// an unsafe context admits (ECMA-334 2nd ed 25.5, Pointers in expressions; 25.6, The fixed
+    /// statement).
+    pub(crate) fn require_unsafe_context(&mut self, span: Span) {
+        if !self.in_unsafe_context(span) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::PointerInSafeContext,
+                Span::empty_at(span.start),
+            ));
+        }
+    }
+
+    /// Runs `bind` with `span` an unsafe context: the extent of an `unsafe` local function, whose
+    /// modifier makes its whole declaration an unsafe context as a member's does (ECMA-334 7th ed
+    /// 23.2, Unsafe contexts). Where no unit set the regions, nothing changes: every context counts
+    /// as unsafe there already.
+    pub(crate) fn with_unsafe_region<R>(
+        &mut self,
+        span: Span,
+        bind: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let pushed = match &mut self.unsafe_regions {
+            Some(regions) => {
+                regions.push(span);
+                true
+            }
+            None => false,
+        };
+        let result = bind(self);
+        if pushed {
+            if let Some(regions) = &mut self.unsafe_regions {
+                regions.pop();
+            }
+        }
+        result
+    }
+
     /// Whether `span` is in an unsafe context -- true where the regions are not known.
     fn in_unsafe_context(&self, span: Span) -> bool {
         self.unsafe_regions.as_ref().is_none_or(|regions| {
@@ -2465,6 +2502,29 @@ impl Binder {
     /// been the keyword under any reading, and they keep the ordinary path so their inner
     /// diagnostics and constraint checks are unaffected.
     pub(crate) fn resolve_type_ref(&mut self, ty: &TypeRef) -> TypeSymbol {
+        self.check_pointer_types(ty);
+        self.resolve_type_ref_anywhere(ty)
+    }
+
+    /// CS0214 at each pointer type `ty` writes outside an unsafe context: "In an unsafe context, a
+    /// type may be a pointer-type" (ECMA-334 2nd ed 25.2, Pointer types). Reported once per pointer
+    /// type, where it starts: `int**` once, and `int*[]` at its `int*`.
+    pub(crate) fn check_pointer_types(&mut self, ty: &TypeRef) {
+        let mut pointers = Vec::new();
+        written_pointer_types(ty, &mut pointers);
+        for span in pointers {
+            if !self.in_unsafe_context(span) {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::PointerInSafeContext,
+                    Span::empty_at(span.start),
+                ));
+            }
+        }
+    }
+
+    /// [`Self::resolve_type_ref`] for the one position a pointer type may take outside an unsafe
+    /// context: a typeof expression's operand, from C# 3 (C# 3.0 spec 18.2, Pointer types).
+    fn resolve_type_ref_anywhere(&mut self, ty: &TypeRef) -> TypeSymbol {
         let bare = matches!(&ty.kind, TypeRefKind::Name(parts) if parts.len() == 1);
         if !(ty.verbatim_name && bare) {
             let symbol = self.bind_annotated_type(ty, true);
@@ -2534,8 +2594,8 @@ impl Binder {
 
     /// Reports what a nullable ANNOTATION at `question` (its `?`) draws: nothing where annotations
     /// are enabled; where they are not, CS8632 -- a warning -- from C# 8.0, and before it the
-    /// feature's version error (CS8370 at C# 7.3). Measured against csc 10.0.301: under a
-    /// `#nullable enable` that is itself refused at C# 7.3, the annotations after it draw nothing.
+    /// feature's version error (CS8370 at C# 7.3). As csc does, under a `#nullable enable` that is
+    /// itself refused at C# 7.3, the annotations after it draw nothing.
     pub(crate) fn report_nullable_annotation(&mut self, question: Span) {
         if self.nullable_context.annotations_enabled_at(question.start) {
             return;
@@ -6540,10 +6600,20 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             .iter()
             .map(|(parameter, ..)| parameter.clone())
             .collect();
+        let typed_out_parameters: Vec<(Box<str>, TypeSymbol)> = out_parameters
+            .iter()
+            .map(|name| {
+                let ty = parameters
+                    .iter()
+                    .find(|(parameter, ..)| parameter == name)
+                    .map_or(TypeSymbol::Error, |(_, ty, _)| ty.clone());
+                (name.clone(), ty)
+            })
+            .collect();
         let unassigned = crate::flow::check_definite_assignment(
             &bound,
             &parameter_names,
-            out_parameters,
+            &typed_out_parameters,
             &self.model,
             &self.method_local_functions,
         );
@@ -9151,6 +9221,35 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
 
     /// Binds an expression (14).
     pub fn bind_expression(&mut self, expr: &Expr) -> BoundExpr {
+        let bound = self.bind_expression_form(expr);
+        self.check_pointer_value(expr, &bound);
+        bound
+    }
+
+    /// CS0214 where `bound`, bound from `expr`, is of a pointer type outside an unsafe context and
+    /// `expr` is one of the four forms the rule names: "outside an unsafe context a compile-time
+    /// error occurs if any simple-name, member-access, invocation-expression, or element-access is
+    /// of a pointer type" (ECMA-334 2nd ed 25.5, Pointers in expressions).
+    fn check_pointer_value(&mut self, expr: &Expr, bound: &BoundExpr) {
+        if matches!(bound.ty, TypeSymbol::Pointer(_))
+            && matches!(
+                expr.kind,
+                ExprKind::Name { .. }
+                    | ExprKind::MemberAccess { .. }
+                    | ExprKind::Invocation { .. }
+                    | ExprKind::ElementAccess { .. }
+            )
+            && !self.in_unsafe_context(expr.span)
+        {
+            self.report(Diagnostic::new(
+                DiagnosticKind::PointerInSafeContext,
+                Span::empty_at(expr.span.start),
+            ));
+        }
+    }
+
+    /// The forms of [`Self::bind_expression`], before the check every bound expression takes.
+    fn bind_expression_form(&mut self, expr: &Expr) -> BoundExpr {
         match &expr.kind {
             ExprKind::Literal(literal) => {
                 let ty = match literal_type(literal) {
@@ -9524,7 +9623,12 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                     self.resolve_unbound_generic_type(&bind_type(target), target.span)
                 } else {
                     let annotated = self.is_top_level_annotation(target);
-                    let resolved = self.resolve_type_ref(target);
+                    let version = self.language_version();
+                    let resolved = if version.typeof_admits_pointer_type_outside_unsafe() {
+                        self.resolve_type_ref_anywhere(target)
+                    } else {
+                        self.resolve_type_ref(target)
+                    };
                     if annotated {
                         self.report(Diagnostic::new(
                             DiagnosticKind::TypeofNullableReferenceType,
@@ -9616,6 +9720,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             }
             ExprKind::StackAlloc { .. } => self.bind_stackalloc_nested(expr),
             ExprKind::Dereference(operand) => {
+                // Pointer indirection -- and `p->x`, which is `(*p).x` -- is an unsafe-context
+                // operator (ECMA-334 2nd ed 25.5, Pointers in expressions).
+                self.require_unsafe_context(expr.span);
                 let pointer = self.bind_expression(operand);
                 let ty = match &pointer.ty {
                     TypeSymbol::Pointer(element) => (**element).clone(),
@@ -9629,6 +9736,9 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 }
             }
             ExprKind::AddressOf(operand) => {
+                // The address-of operator is an unsafe-context operator (ECMA-334 2nd ed 25.5,
+                // Pointers in expressions).
+                self.require_unsafe_context(expr.span);
                 let variable = self.bind_expression(operand);
                 let ty = if variable.ty.is_error() {
                     TypeSymbol::Error
@@ -16418,6 +16528,11 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
             .iter()
             .map(|argument| self.bind_argument_expression(&argument.value))
             .collect();
+        // A pointer's element access is an unsafe-context operator (ECMA-334 2nd ed 25.5, Pointers
+        // in expressions).
+        if matches!(receiver.ty, TypeSymbol::Pointer(_)) {
+            self.require_unsafe_context(span);
+        }
         let element = match &receiver.ty {
             TypeSymbol::Array { element, .. } => Some((**element).clone()),
             TypeSymbol::Special(SpecialType::String) if indices.len() == 1 => {
@@ -17381,12 +17496,16 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
                 .bind_target_typed(lambda, &target_ty)
                 .unwrap_or_else(error_expr);
         }
-        let bound_initializer =
-            initializer.map(|initializer| self.bind_initializer(&target_ty, initializer, span));
         let arguments: Vec<BoundExpr> = argument_exprs
             .iter()
             .map(|argument| self.bind_argument_value(&argument.value))
             .collect();
+        // The constructor is processed before the object initializer (ECMA-334 7th ed 12.8.16.2,
+        // Object creation expressions), so the initializer is bound after the arguments, and a
+        // variable an `out` argument declares (7th ed 12.17, Declaration expressions) is the one its
+        // names find.
+        let bound_initializer =
+            initializer.map(|initializer| self.bind_initializer(&target_ty, initializer, span));
         self.bind_object_creation_from(
             target_ty,
             argument_exprs,
@@ -17412,6 +17531,19 @@ pub(crate) fn deref_ref_return(call: BoundExpr, declared: &TypeSymbol) -> BoundE
         bound_initializer: Option<BoundInitializer>,
         span: Span,
     ) -> BoundExpr {
+        // The type of an object creation is a class type or a value type (ECMA-334 2nd ed
+        // 14.5.10.1, Object creation expressions), or from C# 2 a type parameter too (4th ed
+        // 14.5.10.1, Object creation expressions), and a pointer type is none of them (2nd ed 25.2,
+        // Pointer types): CS1919 at the `new`, and nothing about a constructor is resolved.
+        if matches!(target_ty, TypeSymbol::Pointer(_)) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::PointerTypeInObjectCreation {
+                    type_name: target_ty.to_string().into(),
+                },
+                span,
+            ));
+            return error_expr();
+        }
         let names = argument_names(argument_exprs);
         let mut ctor_spill: Vec<BoundExpr> = Vec::new();
         if self
@@ -23891,7 +24023,7 @@ impl<'a> Judged<'a> {
     ///
     /// When neither is better, and from C# 8, newer than any edition of the standard, also when each
     /// is better for some argument, csc tells two candidates apart by the parameters their forms use:
-    /// measured on csc 10.0.301, the normal form over the expanded one when the counts differ
+    /// the normal form over the expanded one when the counts differ
     /// (`J(string, int[] b = null)` over `J(char[], params int[])` for `J(null)`), and otherwise the
     /// candidate with an argument for every parameter (`A(char[])` over `A(string, int o = 0)` for
     /// `A(null)`, and `Q<T>(T)` over `Q(int, int b = 0)` for `Q(1)`, so non-generic over generic is NOT
@@ -24019,7 +24151,7 @@ enum Better {
     /// The argument converts as well to one as to the other, which is no worse for either: every
     /// edition asks only that "the implicit conversion from EX to QX is not better than the implicit
     /// conversion from EX to PX". `null` to `char[]` and to `string` is this, so `F(null, 1)` takes
-    /// `F(char[], int)` over `F(string, long)`, as every edition and csc 10.0.301 do.
+    /// `F(char[], int)` over `F(string, long)`, as every edition and csc do.
     Neither,
     /// The relation between the two types is one this code does not model.
     NotJudged,
@@ -24986,8 +25118,8 @@ pub(crate) struct RefLocal {
 }
 
 /// Where a write happens. Whether its target is a variable is one rule
-/// ([`Binder::check_variable`]); each position names the refusal with codes of its own, every one
-/// measured on csc 10.0.301.
+/// ([`Binder::check_variable`]); each position names the refusal with codes of its own, as csc
+/// names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritePosition {
     /// `=` and a compound assignment.
@@ -25170,6 +25302,31 @@ enum ManagedKind {
 /// The `?` that ends a `T?` node, where an annotation's diagnostics point (csc's position).
 fn question_of(node: &TypeRef) -> Span {
     Span::new(node.span.end.saturating_sub(1), node.span.end)
+}
+
+/// The span of each pointer type `ty` writes, outermost first and none inside another: `int**`
+/// is one, `int*[]` is its `int*`, and `Pair<int*, long*>` holds two.
+fn written_pointer_types(ty: &TypeRef, found: &mut Vec<Span>) {
+    match &ty.kind {
+        TypeRefKind::Pointer(_) => found.push(ty.span),
+        TypeRefKind::Array { element, .. } => written_pointer_types(element, found),
+        TypeRefKind::Nullable(underlying) => written_pointer_types(underlying, found),
+        TypeRefKind::ByRef { referent, .. } => written_pointer_types(referent, found),
+        TypeRefKind::Generic { parts } => {
+            for argument in parts.iter().flat_map(|part| &part.arguments) {
+                written_pointer_types(argument, found);
+            }
+        }
+        TypeRefKind::Tuple(elements) => {
+            for element in elements {
+                written_pointer_types(&element.ty, found);
+            }
+        }
+        TypeRefKind::Predefined(_)
+        | TypeRefKind::Name(_)
+        | TypeRefKind::Unbound { .. }
+        | TypeRefKind::Error => {}
+    }
 }
 
 /// Whether an arm of a conditional is one of the forms that has no type without a target -- a

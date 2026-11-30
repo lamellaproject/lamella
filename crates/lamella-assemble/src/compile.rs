@@ -1029,7 +1029,10 @@ fn exception_base_chain_tags(model: &Model, symbol: &TypeSymbol) -> Option<Vec<u
 /// 24.2, ECMA-334 4th ed 24.2, C# 3.0 spec, 17.2, C# 4.0 spec, 17.2, ECMA-334 5th ed
 /// 22.3, ECMA-334 6th ed 21.3 and ECMA-334 7th ed 22.3).
 ///
-/// Returns the sequence-zero parameter created for a method's `[return:]` sections, if any.
+/// Returns the sequence-zero parameter a method's `[return:]` sections are on, if any: the row the
+/// method already has for its return value, or one created for them. A return value has one such
+/// row (ECMA-335 6th ed II.22.33), so the `IsReadOnlyAttribute` of a `ref readonly` return and
+/// these attributes share it.
 fn emit_attributes<'a>(
     image: &mut ImageBuilder,
     binder: &mut Binder,
@@ -1052,7 +1055,11 @@ fn emit_attributes<'a>(
             | (Some("event"), table::EVENT) => parent,
             (Some("return"), METHOD_DEF) => {
                 if return_param.is_none() {
-                    return_param = Some(image.add_return_param());
+                    let existing = image
+                        .method_parameters(parent)
+                        .into_iter()
+                        .find(|&param| image.param_sequence(param) == Some(0));
+                    return_param = Some(existing.unwrap_or_else(|| image.add_return_param()));
                 }
                 return_param.expect("return param just set")
             }
@@ -5262,18 +5269,29 @@ fn is_pseudo_custom_parameter_attribute(name: Option<&str>) -> bool {
     )
 }
 
+/// The attribute sections that apply to the parameter itself: an untargeted section, and one that
+/// names `param`, the parameter's own target (ECMA-334 2nd ed 24.2, 4th ed 24.2, 7th ed 22.3).
+/// Each is returned untargeted, so every reader of a parameter's attributes takes both alike.
+fn parameter_sections(parameter: &Parameter) -> Vec<AttributeSection> {
+    parameter
+        .attributes
+        .iter()
+        .filter(|section| matches!(section.target.as_deref(), None | Some("param")))
+        .map(|section| AttributeSection {
+            target: None,
+            ..section.clone()
+        })
+        .collect()
+}
+
 /// The `ParameterAttributes` bits an `[In]` / `[Out]` on a declaration asks for (II.23.1.13).
 ///
 /// Matched on the LAST name part, so `In`, `InAttribute` and a namespace-qualified
 /// `System.Runtime.InteropServices.In` all answer alike -- the rule the surrounding attribute
-/// readers use. A TARGETED section (`[return: ...]`) is about something else and is skipped, the
-/// same rule [`method_impl_flags`] applies.
-fn param_attribute_flags(parameter: &Parameter) -> u16 {
+/// readers use. `sections` are the parameter's own ([`parameter_sections`]).
+fn param_attribute_flags(sections: &[AttributeSection]) -> u16 {
     let mut flags = 0u16;
-    for section in &parameter.attributes {
-        if section.target.is_some() {
-            continue;
-        }
+    for section in sections {
         for attribute in &section.attributes {
             match attribute.name.parts.last().map(|part| &**part) {
                 Some("In" | "InAttribute") => flags |= PARAM_IN,
@@ -5368,7 +5386,7 @@ fn emit_declared_parameter_metadata(
 ) {
     let rows = image.method_parameters(method);
     for (index, parameter) in parameters.iter().enumerate() {
-        let attribute_flags = param_attribute_flags(parameter);
+        let attribute_flags = param_attribute_flags(&parameter_sections(parameter));
         if attribute_flags == 0 {
             continue;
         }
@@ -5381,7 +5399,8 @@ fn emit_declared_parameter_metadata(
         let Some(&param) = rows.get(index) else {
             continue;
         };
-        if let Some(spec) = interop::marshal_spec(binder, enclosing, &parameter.attributes) {
+        if let Some(spec) = interop::marshal_spec(binder, enclosing, &parameter_sections(parameter))
+        {
             image.add_field_marshal(param, &spec.encode());
         }
     }
@@ -5389,10 +5408,8 @@ fn emit_declared_parameter_metadata(
         let Some(&param) = rows.get(index) else {
             continue;
         };
-        let sections: Vec<AttributeSection> = parameter
-            .attributes
+        let sections: Vec<AttributeSection> = parameter_sections(parameter)
             .iter()
-            .filter(|section| section.target.is_none())
             .map(|section| AttributeSection {
                 target: None,
                 span: section.span,
@@ -16979,7 +16996,7 @@ mod tests {
     /// **A `const` IS WRITTEN WITH THE VALUE ITS BOUND INITIALIZER HAS, AT ITS OWN TYPE.** Each of
     /// these was written wrong with no diagnostic: `Big`, `C` and `All` as fields with no `Constant`
     /// row at all -- plain statics every use read as zero -- and `A` and `D` with the value a
-    /// signed 64-bit fold truncated. The values are csc's, measured on .NET 8.
+    /// signed 64-bit fold truncated. The values are csc's.
     #[test]
     fn a_const_is_written_with_the_value_of_its_bound_initializer() {
         use lamella_metadata::ConstantValue;
@@ -19007,7 +19024,7 @@ mod tests {
     }
 
     /// A layout argument written as an EXPRESSION is its value, as any attribute argument is:
-    /// csc 10.0.301 writes `.pack 2` for `Pack = 1 + 1`, `.size 16` for `Size = 4 * 4` and offset 4
+    /// csc writes `.pack 2` for `Pack = 1 + 1`, `.size 16` for `Size = 4 * 4` and offset 4
     /// for `[FieldOffset(2 * 2)]`, and a `const` of the type is in reach.
     #[test]
     fn a_layout_argument_written_as_an_expression_is_its_value() {

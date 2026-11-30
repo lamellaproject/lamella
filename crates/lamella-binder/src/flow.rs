@@ -287,8 +287,63 @@ fn is_const_false(expr: &BoundExpr) -> bool {
     matches!(&expr.kind, BoundExprKind::Literal(Literal::Boolean(false)))
 }
 
-/// The set of locals definitely assigned at a program point.
+/// The variables definitely assigned at a program point, each named by its PATH: a local or a
+/// parameter by its name, and an instance variable of a struct-type variable by the path of the
+/// variable containing it, [`MEMBER`] and the field's name (`lo.A.X`).
+///
+/// The instance variables of a struct-type variable are tracked "individually as well as
+/// collectively" (ECMA-334 2nd ed 12.3, Definite assignment): an instance variable is definitely
+/// assigned when the variable containing it is, and a struct-type variable when each
+/// of its instance variables is. So a path in the set stands for every instance variable under it
+/// as well ([`covered`]), and a struct-type variable whose path is not in the set is assigned when
+/// each of its instance variables is (`Analyzer::is_assigned`).
 type Assigned = BTreeSet<Box<str>>;
+
+/// What joins a variable's path to the name of one of its instance variables. An identifier never
+/// holds it (ECMA-334 2nd ed 9.4.2, Identifiers), so a path splits at it unambiguously.
+const MEMBER: char = '.';
+
+/// Whether `path` is definitely assigned by `set` without asking about its instance variables:
+/// `path` is in it, or a variable containing it is.
+fn covered(path: &str, set: &Assigned) -> bool {
+    let mut end = path.len();
+    loop {
+        if set.contains(&path[..end]) {
+            return true;
+        }
+        match path[..end].rfind(MEMBER) {
+            Some(at) => end = at,
+            None => return false,
+        }
+    }
+}
+
+/// The variable a path starts from: the local or parameter itself.
+fn root(path: &str) -> &str {
+    path.split(MEMBER).next().unwrap_or(path)
+}
+
+/// The type definition `ty` names: an instantiation's generic definition, a by-reference type's
+/// referent's, and any other type itself.
+fn definition_of(ty: &TypeSymbol) -> TypeSymbol {
+    match ty {
+        TypeSymbol::ByRef(referent) => definition_of(referent),
+        TypeSymbol::Instantiation {
+            definition,
+            arguments,
+        } => crate::symbols::definition_symbol(definition, arguments.len()),
+        other => other.clone(),
+    }
+}
+
+/// What two ways of reaching one point both definitely assign. A path survives when the other way
+/// assigns it, or a variable containing it: one way assigning `p` whole and the other only `p.X`
+/// leave `p.X` assigned, and not `p`.
+fn meet(left: &Assigned, right: &Assigned) -> Assigned {
+    let mut both: Assigned = left.iter().filter(|path| covered(path, right)).cloned().collect();
+    both.extend(right.iter().filter(|path| covered(path, left)).cloned());
+    both
+}
 
 /// The definite-assignment state a BOOLEAN expression leaves, split by the value it produced
 /// (12.3.1). `if (o is string s)` assigns `s` on the true branch and nothing on the false one, and
@@ -338,7 +393,7 @@ impl BoolState {
 fn both(left: Option<Assigned>, right: Option<Assigned>) -> Option<Assigned> {
     match (left, right) {
         (None, other) | (other, None) => other,
-        (Some(left), Some(right)) => Some(left.intersection(&right).cloned().collect()),
+        (Some(left), Some(right)) => Some(meet(&left, &right)),
     }
 }
 
@@ -652,6 +707,30 @@ fn never_completes(expr: &BoundExpr) -> bool {
 /// included (counting a target as a use only makes the unused check more conservative) -- calling
 /// `f` with each local's name. Shared by [`collect_uses`], which gathers the names, and
 /// [`UnusedScan`], which resolves each name to its declaration.
+/// The local uses in an object or collection initializer's values, which [`visit_local_uses`]
+/// reaches through the object creation that holds them.
+fn visit_initializer_local_uses(initializer: &BoundInitializer, f: &mut dyn FnMut(&str)) {
+    match initializer {
+        BoundInitializer::Object(members) => {
+            for member in members {
+                match &member.value {
+                    BoundMemberInitializerValue::Expression(value) => visit_local_uses(value, f),
+                    BoundMemberInitializerValue::Nested(nested) => {
+                        visit_initializer_local_uses(nested, f);
+                    }
+                }
+            }
+        }
+        BoundInitializer::Collection(elements) => {
+            for element in elements {
+                for argument in &element.arguments {
+                    visit_local_uses(argument, f);
+                }
+            }
+        }
+    }
+}
+
 fn visit_local_uses(expr: &BoundExpr, f: &mut dyn FnMut(&str)) {
     match &expr.kind {
         BoundExprKind::Local(name) => f(name),
@@ -725,9 +804,16 @@ fn visit_local_uses(expr: &BoundExpr, f: &mut dyn FnMut(&str)) {
                 visit_local_uses(element, f);
             }
         }
-        BoundExprKind::ObjectCreation { arguments, .. } => {
+        BoundExprKind::ObjectCreation {
+            arguments,
+            initializer,
+            ..
+        } => {
             for argument in arguments {
                 visit_local_uses(argument, f);
+            }
+            if let Some(initializer) = initializer {
+                visit_initializer_local_uses(initializer, f);
             }
         }
         BoundExprKind::DelegateCreation { receiver, .. } => {
@@ -1741,21 +1827,24 @@ pub fn switch_section_reachability(
 }
 
 /// Reports `CS0165` for every read of a local that is not definitely assigned on
-/// all paths to it (clause 12, Annex A). `parameters` start definitely assigned.
-/// `model` distinguishes a struct (whose field assignment assigns the local) from a
-/// reference type (whose field assignment reads the local).
+/// all paths to it, and `CS0170` for every read of a field of a struct local that is not
+/// (ECMA-334 2nd ed 12.3, Definite assignment). `parameters` start definitely assigned; each of
+/// `out_parameters`, given with its type, must be definitely assigned wherever control leaves the
+/// body normally (`CS0177`; 2nd ed 12.1.6, Output parameters).
+/// `model` distinguishes a struct (whose fields are its instance variables, each assigned in
+/// place) from a reference type (whose field assignment reads the local).
 #[must_use]
 pub fn check_definite_assignment(
     body: &BoundStmt,
     parameters: &[Box<str>],
-    out_parameters: &[Box<str>],
+    out_parameters: &[(Box<str>, TypeSymbol)],
     model: &Model,
     functions: &[crate::local_function::BoundLocalFunction],
 ) -> Vec<Diagnostic> {
     let summaries = local_function_summaries(functions, model);
     let mut analyzer = Analyzer::new(model, &summaries, out_parameters);
     let mut assigned: Assigned = parameters.iter().cloned().collect();
-    for out in out_parameters {
+    for (out, _) in out_parameters {
         assigned.remove(out);
     }
     let flow = analyzer.statement(body, assigned);
@@ -1772,12 +1861,14 @@ pub fn check_definite_assignment(
     analyzer.diagnostics
 }
 
-/// What a local function does to the variables it captures, as a call to it sees it (9.4.4.33).
+/// What a local function does to the variables it captures, as a call to it sees it (ECMA-334
+/// 7th ed 9.4.4.33, Rules for variables in local functions).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FunctionSummary {
     /// The captured variables it reads before it assigns them -- through the functions it calls
-    /// too -- each of which must be definitely assigned before every call and conversion.
-    reads: Assigned,
+    /// too -- each of which must be definitely assigned before every call and conversion. Each is
+    /// a path, with its type: a read of a field of a captured struct names that field.
+    reads: BTreeMap<Box<str>, TypeSymbol>,
     /// The captured variables definitely assigned at every point that leaves it normally, which
     /// a CALL leaves definitely assigned. A conversion to a delegate assigns nothing.
     writes: Assigned,
@@ -1812,7 +1903,7 @@ fn local_function_summaries(
             (
                 function.id,
                 FunctionSummary {
-                    reads: Assigned::new(),
+                    reads: BTreeMap::new(),
                     writes,
                 },
             )
@@ -1827,7 +1918,7 @@ fn local_function_summaries(
             let mut analyzer = Analyzer::new(model, &snapshot, &[]);
             analyzer.summary = Some(SummaryState {
                 captures: captures.clone(),
-                reads: Assigned::new(),
+                reads: BTreeMap::new(),
                 writes: None,
             });
             let flow = analyzer.statement(&function.body, entry_assigned(function));
@@ -1857,9 +1948,9 @@ fn local_function_summaries(
 struct SummaryState {
     /// The function's captures: a read of one unassigned is recorded, not reported.
     captures: Assigned,
-    /// The captures read before they are assigned.
-    reads: Assigned,
-    /// The captures assigned at every exit seen so far; `None` before the first.
+    /// The captures read before they are assigned, by path, with their types.
+    reads: BTreeMap<Box<str>, TypeSymbol>,
+    /// The captures assigned at every exit seen so far, by path; `None` before the first.
     writes: Option<Assigned>,
 }
 
@@ -1874,8 +1965,9 @@ struct Analyzer<'a> {
     /// records the definitely-assigned set at that point into the top frame; a `switch`
     /// then intersects its breaks (and fall-throughs) to know what is assigned after it.
     break_frames: Vec<Vec<Assigned>>,
-    /// The method's `out` parameters, each of which must be assigned before every exit (CS0177).
-    out_parameters: BTreeSet<Box<str>>,
+    /// The method's `out` parameters, with their types, each of which must be assigned before
+    /// every normal exit (CS0177; ECMA-334 2nd ed 12.1.6, Output parameters).
+    out_parameters: BTreeMap<Box<str>, TypeSymbol>,
     /// The `out` parameters found unassigned at some exit (a `return` or the reachable endpoint),
     /// accumulated across the walk and reported once each at the end.
     unassigned_out: BTreeSet<Box<str>>,
@@ -1885,7 +1977,7 @@ impl<'a> Analyzer<'a> {
     fn new(
         model: &'a Model,
         functions: &'a BTreeMap<crate::local_function::LocalFunctionId, FunctionSummary>,
-        out_parameters: &[Box<str>],
+        out_parameters: &[(Box<str>, TypeSymbol)],
     ) -> Analyzer<'a> {
         Analyzer {
             diagnostics: Vec::new(),
@@ -1898,31 +1990,39 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// A read of `name` with `assigned` definitely assigned: CS0165 when it is not -- or, while a
-    /// local function is being summarized, a read of one of its captures, recorded for its
-    /// callers to answer for.
-    fn read(&mut self, name: &Box<str>, assigned: &Assigned, span: Span) {
-        if assigned.contains(name) {
+    /// A read of the variable at `path`, of type `ty`, with `assigned` definitely assigned:
+    /// CS0165 when a local or parameter is not definitely assigned, and CS0170 when an instance
+    /// variable of a struct-type variable is not -- or, while a local function is being
+    /// summarized, a read of one of its captures, recorded for its callers to answer for.
+    fn read(&mut self, path: &str, ty: &TypeSymbol, assigned: &Assigned, span: Span) {
+        if self.is_assigned(path, ty, assigned) {
             return;
         }
         if let Some(state) = &mut self.summary {
-            if state.captures.contains(name) {
-                state.reads.insert(name.clone());
+            if state.captures.contains(root(path)) {
+                state.reads.insert(path.into(), ty.clone());
             }
             return;
         }
-        self.diagnostics.push(Diagnostic::new(
-            DiagnosticKind::UseOfUnassignedLocal { name: name.clone() },
-            span,
-        ));
+        let kind = match path.rfind(MEMBER) {
+            Some(at) => DiagnosticKind::UseOfPossiblyUnassignedField {
+                name: path[at + MEMBER.len_utf8()..].into(),
+            },
+            None => DiagnosticKind::UseOfUnassignedLocal { name: path.into() },
+        };
+        self.diagnostics.push(Diagnostic::new(kind, span));
     }
 
     /// An exit from the body being summarized, with `assigned` definitely assigned there.
     fn record_summary_exit(&mut self, assigned: &Assigned) {
         if let Some(state) = &mut self.summary {
-            let here: Assigned = state.captures.intersection(assigned).cloned().collect();
+            let here: Assigned = assigned
+                .iter()
+                .filter(|path| state.captures.contains(root(path)))
+                .cloned()
+                .collect();
             state.writes = Some(match state.writes.take() {
-                Some(earlier) => earlier.intersection(&here).cloned().collect(),
+                Some(earlier) => meet(&earlier, &here),
                 None => here,
             });
         }
@@ -1944,8 +2044,8 @@ impl<'a> Analyzer<'a> {
             return;
         };
         let (reads, writes) = (summary.reads.clone(), summary.writes.clone());
-        for name in &reads {
-            self.read(name, assigned, span);
+        for (path, ty) in &reads {
+            self.read(path, ty, assigned, span);
         }
         if call {
             assigned.extend(writes);
@@ -1959,14 +2059,179 @@ impl<'a> Analyzer<'a> {
             .is_some_and(|info| info.kind == TypeKind::Struct)
     }
 
-    /// Records every `out` parameter not in `assigned` as unassigned at this exit (CS0177). A
-    /// `throw` is not an exit for this purpose -- an out parameter need not be assigned before it.
-    fn record_unassigned_out(&mut self, assigned: &Assigned) {
-        for parameter in &self.out_parameters {
-            if !assigned.contains(parameter) {
-                self.unassigned_out.insert(parameter.clone());
-            }
+    /// The instance variables of a variable of type `ty`, each named and typed, when they are
+    /// tracked one by one (ECMA-334 2nd ed 12.3, Definite assignment): the instance fields of a
+    /// struct, an auto-property's backing field (C# 3.0 spec 10.7.3, Automatically implemented
+    /// properties) and a field-like event's (2nd ed 17.7.1, Field-like events) among them,
+    /// since each is one. `None` for every other type, whose variable is assigned only whole: a
+    /// class, an enum, a type parameter, a predefined type (each simple type is a single variable
+    /// in its own right), and a struct from a referenced assembly with an instance field this
+    /// compilation cannot name, which no program here can assign field by field -- unless that
+    /// field holds no instance variable ([`Self::holds_no_instance_variables`]), and so is
+    /// definitely assigned with nothing assigned.
+    fn instance_variables(&self, ty: &TypeSymbol) -> Option<Vec<(Box<str>, TypeSymbol)>> {
+        let ty = match ty {
+            TypeSymbol::ByRef(referent) => referent,
+            other => other,
+        };
+        if matches!(ty, TypeSymbol::Special(_)) {
+            return None;
         }
+        let info = self.model.get_by_symbol(ty)?;
+        if info.kind != TypeKind::Struct
+            || !info
+                .hidden_instance_field_types
+                .iter()
+                .all(|hidden| self.holds_no_instance_variables(hidden, &mut Vec::new()))
+        {
+            return None;
+        }
+        Some(
+            info.fields
+                .iter()
+                .filter(|field| !field.is_static && field.constant.is_none())
+                .map(|field| (field.name.clone(), field.ty.clone()))
+                .collect(),
+        )
+    }
+
+    /// Whether a variable of type `ty` has no instance variables, and so is definitely assigned
+    /// with nothing assigned (ECMA-334 2nd ed 12.3, Definite assignment): it is a struct each of
+    /// whose instance fields, the ones a referenced assembly hides included, is of such a type in
+    /// turn -- an empty struct, or one holding only empty structs. `open` holds the struct
+    /// definitions the walk is inside ([`Self::enters_layout_cycle`]).
+    fn holds_no_instance_variables(&self, ty: &TypeSymbol, open: &mut Vec<TypeSymbol>) -> bool {
+        if matches!(ty, TypeSymbol::Special(_)) {
+            return false;
+        }
+        let Some(info) = self.model.get_by_symbol(ty) else {
+            return false;
+        };
+        if info.kind != TypeKind::Struct || self.enters_layout_cycle(ty, open) {
+            return false;
+        }
+        open.push(definition_of(ty));
+        let none = info
+            .fields
+            .iter()
+            .filter(|field| !field.is_static && field.constant.is_none())
+            .map(|field| &field.ty)
+            .chain(&info.hidden_instance_field_types)
+            .all(|field| self.holds_no_instance_variables(field, open));
+        open.pop();
+        none
+    }
+
+    /// Whether the variable at `path`, of type `ty`, is definitely assigned by `assigned`: it is
+    /// [`covered`], or it is a struct-type variable each of whose instance variables is
+    /// definitely assigned (ECMA-334 2nd ed 12.3, Definite assignment) -- which a struct with none
+    /// satisfies.
+    fn is_assigned(&self, path: &str, ty: &TypeSymbol, assigned: &Assigned) -> bool {
+        self.is_assigned_within(path, ty, assigned, &mut Vec::new())
+    }
+
+    /// [`Self::is_assigned`] inside the struct definitions in `open`, the ones the walk has
+    /// entered and not yet left ([`Self::enters_layout_cycle`]).
+    fn is_assigned_within(
+        &self,
+        path: &str,
+        ty: &TypeSymbol,
+        assigned: &Assigned,
+        open: &mut Vec<TypeSymbol>,
+    ) -> bool {
+        if covered(path, assigned) {
+            return true;
+        }
+        let Some(fields) = self.instance_variables(ty) else {
+            return false;
+        };
+        if self.enters_layout_cycle(ty, open) {
+            return false;
+        }
+        open.push(definition_of(ty));
+        let each = fields.iter().all(|(name, field_ty)| {
+            let mut field = String::from(path);
+            field.push(MEMBER);
+            field.push_str(name);
+            self.is_assigned_within(&field, field_ty, assigned, open)
+        });
+        open.pop();
+        each
+    }
+
+    /// Whether a walk down struct fields, inside the struct definitions in `open`, would loop at
+    /// the struct `ty`: its definition is already open, and the definition holds itself by value,
+    /// directly or through other structs or types constructed from it -- a layout cycle, refused
+    /// as CS0523 (ECMA-334 5th ed 16.4.2, Value semantics). Over generic structs such a walk can
+    /// meet a new constructed type at every level (`struct Loop<T> { Loop<Loop<T>> Next; }`), so
+    /// the question is asked of the definition, where it has an answer; a definition met again
+    /// without a cycle (`Node<Node<int>>` over `struct Node<T> { T Value; }`) is walked on, so a
+    /// valid program's walk reaches its leaves at any depth.
+    fn enters_layout_cycle(&self, ty: &TypeSymbol, open: &[TypeSymbol]) -> bool {
+        let definition = definition_of(ty);
+        open.contains(&definition)
+            && self.model.get_by_symbol(&definition).is_some_and(|info| {
+                crate::struct_layout::contains_itself(self.model, &info)
+            })
+    }
+
+    /// The path of the variable `expr` denotes, when definite assignment tracks it: a local or a
+    /// parameter, or an instance field of a struct-type variable it tracks, which is itself a
+    /// variable (ECMA-334 2nd ed 12.3, Definite assignment). `None` for anything else -- a field of
+    /// a class instance, an array element, a static field, a value no variable holds.
+    fn variable_path(&self, expr: &BoundExpr) -> Option<String> {
+        match &expr.kind {
+            BoundExprKind::Local(name) => Some(String::from(&**name)),
+            BoundExprKind::FieldAccess {
+                receiver,
+                field: Some(field),
+                ..
+            } if !field.is_static && self.is_struct(&receiver.ty) => {
+                let mut path = self.variable_path(receiver)?;
+                path.push(MEMBER);
+                path.push_str(&field.name);
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    /// Walks the arguments of an invocation or an object creation in order, and returns the
+    /// variables its output arguments name: one passed `out` is definitely assigned only after
+    /// the whole expression (ECMA-334 2nd ed 12.3.3.21, Invocation expressions and object creation
+    /// expressions), so a later argument reads it as it was before the call, and the caller adds
+    /// them once the invocation has run. Every other argument is walked as it is anywhere else.
+    fn arguments(
+        &mut self,
+        arguments: &[BoundExpr],
+        assigned: &mut Assigned,
+        span: Span,
+    ) -> Vec<Box<str>> {
+        let mut outputs = Vec::new();
+        for argument in arguments {
+            if let BoundExprKind::Ref { out: true, operand } = &argument.kind
+                && let Some(path) = self.variable_path(operand)
+            {
+                outputs.push(Box::<str>::from(path));
+                continue;
+            }
+            self.expression(argument, assigned, span);
+        }
+        outputs
+    }
+
+    /// Records every `out` parameter not definitely assigned by `assigned` as unassigned at this
+    /// exit (CS0177). Only a normal exit counts: an out parameter is assigned at "the normal
+    /// completion" of its invocation (ECMA-334 2nd ed 12.1.6, Output parameters), so it need not be
+    /// assigned before a `throw`.
+    fn record_unassigned_out(&mut self, assigned: &Assigned) {
+        let unassigned: Vec<Box<str>> = self
+            .out_parameters
+            .iter()
+            .filter(|(parameter, ty)| !self.is_assigned(parameter, ty, assigned))
+            .map(|(parameter, _)| parameter.clone())
+            .collect();
+        self.unassigned_out.extend(unassigned);
     }
 
     fn statement(&mut self, stmt: &BoundStmt, assigned: Assigned) -> Flow {
@@ -1975,12 +2240,12 @@ impl<'a> Analyzer<'a> {
             BoundStmtKind::Empty | BoundStmtKind::Error => Flow::Reaches(assigned),
             BoundStmtKind::LocalFunction(function) => {
                 if self.summary.is_none() {
-                    let outs: Vec<Box<str>> = function
+                    let outs: Vec<(Box<str>, TypeSymbol)> = function
                         .parameters
                         .iter()
                         .zip(&function.parameter_modes)
                         .filter(|(_, mode)| **mode == crate::symbols::ParameterMode::Out)
-                        .map(|((name, _), _)| name.clone())
+                        .map(|((name, ty), _)| (name.clone(), ty.clone()))
                         .collect();
                     let mut inner = Analyzer::new(self.model, self.functions, &outs);
                     let mut start = assigned.clone();
@@ -2174,7 +2439,7 @@ impl<'a> Analyzer<'a> {
                         };
                         entry = Some(match entry {
                             None => state,
-                            Some(previous) => previous.intersection(&state).cloned().collect(),
+                            Some(previous) => meet(&previous, &state),
                         });
                     }
                     let entry = entry.unwrap_or_else(|| assigned.clone());
@@ -2438,9 +2703,38 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// An object or collection initializer, after its constructor has run: each member initializer
+    /// is processed as an assignment to its member, and each element as a call of `Add`, in the
+    /// order written (C# 3.0 specification, 7.5.10.2 Object initializers and 7.5.10.3 Collection
+    /// initializers; the C# 4.0 specification's 7.6.10.2 and 7.6.10.3), so each value is read in
+    /// the state the values before it leave.
+    fn initializer(&mut self, initializer: &BoundInitializer, assigned: &mut Assigned, span: Span) {
+        match initializer {
+            BoundInitializer::Object(members) => {
+                for member in members {
+                    match &member.value {
+                        BoundMemberInitializerValue::Expression(value) => {
+                            self.expression(value, assigned, span);
+                        }
+                        BoundMemberInitializerValue::Nested(nested) => {
+                            self.initializer(nested, assigned, span);
+                        }
+                    }
+                }
+            }
+            BoundInitializer::Collection(elements) => {
+                for element in elements {
+                    for argument in &element.arguments {
+                        self.expression(argument, assigned, span);
+                    }
+                }
+            }
+        }
+    }
+
     fn expression(&mut self, expr: &BoundExpr, assigned: &mut Assigned, span: Span) {
         match &expr.kind {
-            BoundExprKind::Local(name) => self.read(name, assigned, span),
+            BoundExprKind::Local(name) => self.read(name, &expr.ty, assigned, span),
             BoundExprKind::Lambda {
                 captures,
                 parameters,
@@ -2448,7 +2742,17 @@ impl<'a> Analyzer<'a> {
                 ..
             } => {
                 for capture in captures {
-                    self.read(&capture.name, assigned, span);
+                    // A captured struct is read through what the body reads of it, which (2)
+                    // checks against the state here (ECMA-334 4th ed 12.3.3.27, Anonymous method
+                    // expressions; for a lambda, C# 3.0 spec 5.3.3.29, Anonymous functions): a
+                    // body that reads only `p.X` needs only `p.X` assigned, and one that reads `p`
+                    // whole needs all of it -- a struct from a referenced assembly with a field
+                    // this compilation cannot name as much as one declared here. A predefined type
+                    // is a single variable, read here as any other capture is.
+                    if self.is_struct(&capture.ty) && !matches!(capture.ty, TypeSymbol::Special(_)) {
+                        continue;
+                    }
+                    self.read(&capture.name, &capture.ty, assigned, span);
                 }
                 let mut inner = assigned.clone();
                 for (name, _) in parameters {
@@ -2474,21 +2778,26 @@ impl<'a> Analyzer<'a> {
             | BoundExprKind::DefaultValue(_)
             | BoundExprKind::Temp(_)
             | BoundExprKind::Error => {}
-            BoundExprKind::FieldAccess { receiver, .. }
-            | BoundExprKind::PropertyAccess { receiver, .. }
+            // A field of a struct-type variable is a variable in its own right, read as such: the
+            // struct on its left is not read (ECMA-334 2nd ed 12.3, Definite assignment), only the
+            // field.
+            BoundExprKind::FieldAccess { receiver, .. } => match self.variable_path(expr) {
+                Some(path) => self.read(&path, &expr.ty, assigned, span),
+                None => self.expression(receiver, assigned, span),
+            },
+            BoundExprKind::PropertyAccess { receiver, .. }
             | BoundExprKind::MethodGroup { receiver, .. } => {
                 self.expression(receiver, assigned, span);
             }
             BoundExprKind::Dereference { operand } => {
                 self.expression(operand, assigned, span);
             }
-            BoundExprKind::AddressOf { operand } => {
-                if let BoundExprKind::Local(name) = &operand.kind {
-                    assigned.insert(name.clone());
-                } else {
-                    self.expression(operand, assigned, span);
+            BoundExprKind::AddressOf { operand } => match self.variable_path(operand) {
+                Some(path) => {
+                    assigned.insert(path.into());
                 }
-            }
+                None => self.expression(operand, assigned, span),
+            },
             BoundExprKind::StackAlloc {
                 count, initializer, ..
             } => {
@@ -2503,12 +2812,11 @@ impl<'a> Analyzer<'a> {
                 method,
             } => {
                 self.expression(callee, assigned, span);
-                for argument in arguments {
-                    self.expression(argument, assigned, span);
-                }
+                let outputs = self.arguments(arguments, assigned, span);
                 if let Some(method) = method {
                     self.local_function_reference(method, assigned, span, true);
                 }
+                assigned.extend(outputs);
             }
             BoundExprKind::ElementAccess { receiver, indices } => {
                 self.expression(receiver, assigned, span);
@@ -2532,9 +2840,15 @@ impl<'a> Analyzer<'a> {
                     self.expression(element, assigned, span);
                 }
             }
-            BoundExprKind::ObjectCreation { arguments, .. } => {
-                for argument in arguments {
-                    self.expression(argument, assigned, span);
+            BoundExprKind::ObjectCreation {
+                arguments,
+                initializer,
+                ..
+            } => {
+                let outputs = self.arguments(arguments, assigned, span);
+                assigned.extend(outputs);
+                if let Some(initializer) = initializer {
+                    self.initializer(initializer, assigned, span);
                 }
             }
             BoundExprKind::DelegateCreation {
@@ -2562,28 +2876,28 @@ impl<'a> Analyzer<'a> {
                     operator,
                     UnaryOperator::PreIncrement | UnaryOperator::PreDecrement
                 ) {
-                    if let BoundExprKind::Local(name) = &operand.kind {
-                        assigned.insert(name.clone());
+                    if let Some(path) = self.variable_path(operand) {
+                        assigned.insert(path.into());
                     }
                 }
             }
             BoundExprKind::Await { operand, .. } => self.expression(operand, assigned, span),
             BoundExprKind::Ref { out, operand } => {
                 if *out {
-                    if let BoundExprKind::Local(name) = &operand.kind {
-                        assigned.insert(name.clone());
+                    if let Some(path) = self.variable_path(operand) {
+                        assigned.insert(path.into());
                     }
                 } else {
                     self.expression(operand, assigned, span);
-                    if let BoundExprKind::Local(name) = &operand.kind {
-                        assigned.insert(name.clone());
+                    if let Some(path) = self.variable_path(operand) {
+                        assigned.insert(path.into());
                     }
                 }
             }
             BoundExprKind::Postfix { operand, .. } => {
                 self.expression(operand, assigned, span);
-                if let BoundExprKind::Local(name) = &operand.kind {
-                    assigned.insert(name.clone());
+                if let Some(path) = self.variable_path(operand) {
+                    assigned.insert(path.into());
                 }
             }
             BoundExprKind::Cast { operand, .. }
@@ -2596,8 +2910,8 @@ impl<'a> Analyzer<'a> {
             }
             BoundExprKind::MakeRef(operand) => {
                 self.expression(operand, assigned, span);
-                if let BoundExprKind::Local(name) = &operand.kind {
-                    assigned.insert(name.clone());
+                if let Some(path) = self.variable_path(operand) {
+                    assigned.insert(path.into());
                 }
             }
             BoundExprKind::RefType(reference) => {
@@ -2646,7 +2960,7 @@ impl<'a> Analyzer<'a> {
                     }
                     merged = Some(match merged {
                         None => entry,
-                        Some(previous) => previous.intersection(&entry).cloned().collect(),
+                        Some(previous) => meet(&previous, &entry),
                     });
                 }
                 if let Some(merged) = merged {
@@ -2667,7 +2981,7 @@ impl<'a> Analyzer<'a> {
                     (true, true) => assigned.clone(),
                     (true, false) => if_false,
                     (false, true) => if_true,
-                    (false, false) => if_true.intersection(&if_false).cloned().collect(),
+                    (false, false) => meet(&if_true, &if_false),
                 };
             }
             BoundExprKind::NullCoalescing { left, right } => {
@@ -2681,9 +2995,9 @@ impl<'a> Analyzer<'a> {
                     // Taking an out argument's address does not assign it. Its invocation
                     // must finish before subsequent expressions may read the variable.
                     if let BoundExprKind::Ref { out: true, operand } = &operand.kind
-                        && let BoundExprKind::Local(name) = &operand.kind
+                        && let Some(path) = self.variable_path(operand)
                     {
-                        outputs.push(name.clone());
+                        outputs.push(Box::<str>::from(path));
                         continue;
                     }
                     self.expression(operand, assigned, span);
@@ -2711,22 +3025,21 @@ impl<'a> Analyzer<'a> {
     ) {
         if matches!(operator, AssignmentOperator::Assign) {
             self.expression(value, assigned, span);
-            match &target.kind {
-                BoundExprKind::Local(name) => {
-                    assigned.insert(name.clone());
+            match self.variable_path(target) {
+                // A local, or an instance variable of a struct local at any depth, is written
+                // without being read, and so is the struct holding the field: it is the left
+                // operand of a member access (ECMA-334 2nd ed 12.3, Definite assignment). The
+                // field alone becomes assigned, and the struct once each of its instance variables
+                // is.
+                Some(path) => {
+                    assigned.insert(path.into());
                 }
-                BoundExprKind::FieldAccess { receiver, .. } => match &receiver.kind {
-                    BoundExprKind::Local(name) if self.is_struct(&receiver.ty) => {
-                        assigned.insert(name.clone());
-                    }
-                    _ => self.expression(target, assigned, span),
-                },
-                _ => self.expression(target, assigned, span),
+                None => self.expression(target, assigned, span),
             }
         } else {
-            match &target.kind {
-                BoundExprKind::Local(name) => {
-                    if !assigned.contains(name) {
+            match (&target.kind, self.variable_path(target)) {
+                (BoundExprKind::Local(name), _) => {
+                    if !self.is_assigned(name, &target.ty, assigned) {
                         self.diagnostics.push(Diagnostic::new(
                             DiagnosticKind::UseOfUnassignedLocal { name: name.clone() },
                             span,
@@ -2735,7 +3048,14 @@ impl<'a> Analyzer<'a> {
                     self.expression(value, assigned, span);
                     assigned.insert(name.clone());
                 }
-                _ => {
+                // A field of a struct local is read as the variable it is (CS0170 while it is
+                // unassigned), then written.
+                (_, Some(path)) => {
+                    self.read(&path, &target.ty, assigned, span);
+                    self.expression(value, assigned, span);
+                    assigned.insert(path.into());
+                }
+                (_, None) => {
                     self.expression(target, assigned, span);
                     self.expression(value, assigned, span);
                 }
@@ -2745,12 +3065,10 @@ impl<'a> Analyzer<'a> {
 }
 
 /// Merges the flow of two branches: the endpoint is reachable if either branch
-/// reaches it, with only the locals both branches assign.
+/// reaches it, with only the variables both branches assign ([`meet`]).
 fn merge(left: Flow, right: Flow) -> Flow {
     match (left, right) {
         (Flow::Exits, other) | (other, Flow::Exits) => other,
-        (Flow::Reaches(left), Flow::Reaches(right)) => {
-            Flow::Reaches(left.intersection(&right).cloned().collect())
-        }
+        (Flow::Reaches(left), Flow::Reaches(right)) => Flow::Reaches(meet(&left, &right)),
     }
 }

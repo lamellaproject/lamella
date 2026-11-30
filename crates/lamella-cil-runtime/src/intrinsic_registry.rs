@@ -38,6 +38,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(array_rank),
     entry!(array_set_value),
     #[cfg(feature = "reflection")]
+    entry!(assembly_entry_point),
+    #[cfg(feature = "reflection")]
     entry!(assembly_full_name),
     #[cfg(feature = "reflection")]
     entry!(assembly_get_type),
@@ -196,6 +198,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "gc")]
     entry!(gc_collect),
     entry!(get_custom_attributes),
+    #[cfg(feature = "reflection")]
+    entry!(get_custom_attributes_of_type),
     entry!(initialize_array),
     #[cfg(feature = "NETMFv4_4")]
     entry!(int32_parse),
@@ -207,6 +211,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(intptr_from_raw_value),
     entry!(intptr_size),
     entry!(intptr_to_raw_value),
+    #[cfg(feature = "reflection")]
+    entry!(is_custom_attribute_defined),
     #[cfg(feature = "collections")]
     entry!(list_add),
     #[cfg(feature = "collections")]
@@ -332,6 +338,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "reflection")]
     entry!(method_is_final),
     #[cfg(feature = "reflection")]
+    entry!(method_get_parameter_row),
+    #[cfg(feature = "reflection")]
     entry!(method_is_public),
     #[cfg(feature = "reflection")]
     entry!(method_is_static),
@@ -345,8 +353,11 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(method_parameter_name),
     #[cfg(feature = "reflection")]
     entry!(method_parameter_type),
+    #[cfg(feature = "reflection")]
+    entry!(module_get_assembly),
     entry!(monitor_enter),
     entry!(monitor_exit),
+    entry!(monitor_is_entered),
     entry!(monitor_pulse),
     entry!(monitor_pulse_all),
     entry!(monitor_try_enter),
@@ -505,6 +516,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(tls_wants_write),
     entry!(tls_write_plain),
     entry!(tls_write_tls),
+    entry!(type_contains_generic_parameters),
     entry!(type_from_handle),
     #[cfg(feature = "reflection")]
     entry!(type_get_assembly),
@@ -512,6 +524,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "reflection")]
     entry!(type_get_constructor),
     entry!(type_get_element_type),
+    #[cfg(feature = "reflection")]
+    entry!(type_get_event_row),
     entry!(type_get_field),
     #[cfg(feature = "reflection")]
     entry!(type_get_fields),
@@ -519,6 +533,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(type_get_method),
     #[cfg(feature = "reflection")]
     entry!(type_get_methods),
+    #[cfg(feature = "reflection")]
+    entry!(type_get_module),
     entry!(type_get_name),
     #[cfg(feature = "exceptions")]
     entry!(type_initialization_exception_runtime_type_name),
@@ -526,11 +542,15 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(type_get_namespace),
     entry!(type_get_property),
     #[cfg(feature = "reflection")]
+    entry!(type_get_property_row),
+    #[cfg(feature = "reflection")]
     entry!(type_is_abstract),
     entry!(type_is_array),
     entry!(type_is_assignable_from),
     entry!(type_is_class),
     entry!(type_is_enum),
+    entry!(type_is_generic_type),
+    entry!(type_is_generic_type_definition),
     entry!(type_is_interface),
     #[cfg(feature = "reflection")]
     entry!(type_is_not_public),

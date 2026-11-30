@@ -2829,7 +2829,7 @@ mod tests {
     }
 
     /// The spelling is .NET's own `Type.ToString()`. Each expectation here was READ OFF a running
-    /// .NET 8 rather than recalled -- `typeof(T).ToString()` for the same type.
+    /// .NET rather than recalled -- `typeof(T).ToString()` for the same type.
     #[test]
     fn spelling_matches_the_dotnet_oracle() {
         assert_eq!(
@@ -2950,7 +2950,7 @@ mod tests {
     /// value pinned to whatever the code already did is the shape this project rules against. What
     /// makes it meaningful is the pair of tests either side of it, and they are independent of it:
     /// [`spelling_matches_the_dotnet_oracle`] checks the rule against an EXTERNAL authority (a
-    /// running .NET 8), and [`the_fingerprint_moves_for_every_clause_of_the_rule`] checks that this
+    /// running .NET), and [`the_fingerprint_moves_for_every_clause_of_the_rule`] checks that this
     /// number can SEE each clause. The literal only carries that verified state forward in time.
     #[test]
     fn the_spelling_rule_fingerprint_is_pinned() {

@@ -210,9 +210,15 @@ fn driver_joins<S: RecordStore>(c: &Controller<'static, Script, TestClock, S, Sl
 /// A controller over a radio that is off, which it can bring up from the images, with `flash` as
 /// the board's stored settings.
 fn off_controller(flash: Flash) -> Under {
+    off_controller_over(flash)
+}
+
+/// A controller over a radio that is off, which it can bring up from the images, with `store` as
+/// the board's stored settings, whatever store that is.
+fn off_controller_over<S: RecordStore>(store: S) -> Controller<'static, Script, TestClock, S, Slot> {
     let mut script = Script::new(Vec::new());
     script.driver_like = true;
-    Controller::new(Station::new(script, TestClock { now: 0 }), flash, Slot::default()).with_images(IMAGES, 10_000_000)
+    Controller::new(Station::new(script, TestClock { now: 0 }), store, Slot::default()).with_images(IMAGES, 10_000_000)
 }
 
 /// The bring-up's outcomes, attach to up, each after the request it answers.
@@ -1231,4 +1237,89 @@ fn on_request_no_programs_start_or_end_powers_the_radio_and_only_the_programs_ow
     assert!(requests(&c).is_empty(), "{:?}", requests(&c));
     assert!(c.join_stored().is_some());
     assert_eq!(requests(&c), ["attach"]);
+}
+
+/// Stored settings as a replacement cut short leaves them: `older-net`, stored with the start setting
+/// `older`, and `newer-net`, stored over it with `newer`, each copy in its own slot and both
+/// undamaged, so the newer one is current.
+fn two_copies(older: BootConnection, newer: BootConnection) -> Flash {
+    let first = crate::record::Record::new(b"older-net", b"older-pass", security::WPA2, Reconnection::Automatic, older)
+        .expect("a network");
+    let second = crate::record::Record::new(b"newer-net", b"newer-pass", security::WPA2, Reconnection::Automatic, newer)
+        .expect("a network");
+    let mut flash = empty_flash();
+    assert_eq!(crate::record::store(&mut flash, &first), RecordWrite::Written);
+    let before = flash.units;
+    assert_eq!(crate::record::store(&mut flash, &second), RecordWrite::Written);
+    // The older copy goes back where it was, as a cut between writing the newer copy and erasing the
+    // older one leaves it.
+    for (unit, held) in flash.units.iter_mut().zip(before) {
+        if held != [0xFF; UNIT] {
+            *unit = held;
+        }
+    }
+    assert!(flash.units.iter().all(|unit| unit != &[0xFF; UNIT]), "both slots hold a copy");
+    flash
+}
+
+/// A store over `flash` that counts the erases asked of it in `erases`, and takes every write, as a
+/// board's own store does, or refuses every write, as the store of a firmware that never writes the
+/// board's settings does.
+struct Counted {
+    flash: Flash,
+    erases: std::rc::Rc<core::cell::Cell<u32>>,
+    takes_writes: bool,
+}
+
+impl RecordStore for Counted {
+    fn read(&self, slot: usize) -> &[u8] {
+        self.flash.read(slot)
+    }
+
+    fn erase(&mut self, slot: usize) -> bool {
+        self.erases.set(self.erases.get() + 1);
+        self.takes_writes && self.flash.erase(slot)
+    }
+
+    fn program(&mut self, slot: usize, offset: usize, page: &[u8; PAGE]) -> bool {
+        self.takes_writes && self.flash.program(slot, offset, page)
+    }
+}
+
+/// **A PROGRAM's START READS THE STORED NETWORK ONCE**: the start setting it follows and the network
+/// it joins are the current copy's, and the copy that one replaced is erased on the way, by that one
+/// reading. A store that refuses the erase is asked once, and the older copy is read past.
+#[test]
+fn a_programs_start_reads_the_stored_network_once_and_joins_the_copy_whose_setting_it_follows() {
+    for takes_writes in [true, false] {
+        // The newer copy joins at start and the older one on request: the start joins the newer network.
+        let erases = std::rc::Rc::new(core::cell::Cell::new(0));
+        let store = Counted {
+            flash: two_copies(BootConnection::OnConnect, BootConnection::Background),
+            erases: erases.clone(),
+            takes_writes,
+        };
+        let mut c = off_controller_over(store);
+        assert!(c.program_start().is_some(), "the newer copy joins at start (writes taken: {takes_writes})");
+        assert_eq!(erases.get(), 1, "one reading, so one erase asked of the older copy (writes taken: {takes_writes})");
+        feed(&mut c, bring_up_steps());
+        feed(&mut c, vec![joined()]);
+        let joins = driver_joins(&c);
+        assert_eq!(joins.len(), 1, "one join (writes taken: {takes_writes})");
+        assert_eq!((joins[0].0.as_slice(), joins[0].2.as_slice()), (&b"newer-net"[..], &b"newer-pass"[..]));
+        let state = c.state();
+        assert_eq!((state.link, state.source), (WifiLink::Connected, CredentialSource::StoredRecord));
+
+        // The newer copy joins on request and the older one at start: the start leaves the radio off.
+        let erases = std::rc::Rc::new(core::cell::Cell::new(0));
+        let store = Counted {
+            flash: two_copies(BootConnection::Background, BootConnection::OnConnect),
+            erases: erases.clone(),
+            takes_writes,
+        };
+        let mut c = off_controller_over(store);
+        assert_eq!(c.program_start(), None, "the newer copy joins on request (writes taken: {takes_writes})");
+        assert_eq!(erases.get(), 1, "one reading (writes taken: {takes_writes})");
+        assert!(c.station().radio().requests.is_empty(), "the radio is left off (writes taken: {takes_writes})");
+    }
 }

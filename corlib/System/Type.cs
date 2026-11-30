@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.Type
 namespace System
 {
-    public class Type : System.Reflection.MemberInfo
+    public abstract class Type : System.Reflection.MemberInfo
     {
         protected Type() { }
 
@@ -10,15 +10,11 @@ namespace System
 
 
 #if LAMELLA_SURFACE_REFLECTION
-        public string Namespace
-        {
-            [Lamella.Runtime.RuntimeProvided] get { return null; }
-        }
+        public abstract string Namespace { get; }
 
-        public System.Reflection.Assembly Assembly
-        {
-            [Lamella.Runtime.RuntimeProvided] get { return null; }
-        }
+        public abstract System.Reflection.Assembly Assembly { get; }
+
+        public abstract System.Reflection.Module Module { get; }
 
         public bool IsAbstract
         {
@@ -35,25 +31,15 @@ namespace System
             [Lamella.Runtime.RuntimeProvided] get { return false; }
         }
 
-        public string AssemblyQualifiedName
-        {
-            get
-            {
-                string full = FullName;
-                if ((object)full == null) return null;
-                System.Reflection.Assembly owner = Assembly;
-                if ((object)owner == null) return full;
-                return full + ", " + owner.FullName;
-            }
-        }
+        public abstract string AssemblyQualifiedName { get; }
 
         [Lamella.Runtime.RuntimeProvided] public System.Reflection.FieldInfo GetField(string name) { return null; }
 
         [Lamella.Runtime.RuntimeProvided] public System.Reflection.MethodInfo GetMethod(string name) { return null; }
 
-        [Lamella.Runtime.RuntimeProvided] public System.Reflection.FieldInfo[] GetFields(System.Reflection.BindingFlags bindingAttr) { return null; }
+        public abstract System.Reflection.FieldInfo[] GetFields(System.Reflection.BindingFlags bindingAttr);
 
-        [Lamella.Runtime.RuntimeProvided] public System.Reflection.MethodInfo[] GetMethods(System.Reflection.BindingFlags bindingAttr) { return null; }
+        public abstract System.Reflection.MethodInfo[] GetMethods(System.Reflection.BindingFlags bindingAttr);
 
         [Lamella.Runtime.RuntimeProvided] public System.Reflection.ConstructorInfo GetConstructor(Type[] types) { return null; }
 
@@ -73,15 +59,7 @@ namespace System
                 | System.Reflection.BindingFlags.Static);
         }
 
-        public System.Reflection.FieldInfo GetField(string name, System.Reflection.BindingFlags bindingAttr)
-        {
-            System.Reflection.FieldInfo[] fields = GetFields(bindingAttr);
-            for (int i = 0; i < fields.Length; i++)
-            {
-                if (fields[i].Name == name) return fields[i];
-            }
-            return null;
-        }
+        public abstract System.Reflection.FieldInfo GetField(string name, System.Reflection.BindingFlags bindingAttr);
 
         public System.Reflection.MethodInfo GetMethod(string name, System.Reflection.BindingFlags bindingAttr)
         {
@@ -115,8 +93,8 @@ namespace System
             return null;
         }
 
-        [Lamella.Runtime.RuntimeProvided] internal object[] GetPropertyCustomAttributes(string name, bool inherit) { return null; }
-        [Lamella.Runtime.RuntimeProvided] internal object[] GetEventCustomAttributes(string name, bool inherit) { return null; }
+        [Lamella.Runtime.RuntimeProvided] internal System.Reflection.MemberInfo GetPropertyRow(string name) { return null; }
+        [Lamella.Runtime.RuntimeProvided] internal System.Reflection.MemberInfo GetEventRow(string name) { return null; }
 
         public System.Reflection.PropertyInfo GetProperty(string name)
         {
@@ -162,7 +140,7 @@ namespace System
             return new System.Reflection.EventInfo(name, add, remove, declaringType);
         }
 
-        public System.Reflection.EventInfo[] GetEvents()
+        public virtual System.Reflection.EventInfo[] GetEvents()
         {
             System.Reflection.MethodInfo[] methods = GetMethods(
                 System.Reflection.BindingFlags.Public
@@ -195,30 +173,33 @@ namespace System
             [Lamella.Runtime.RuntimeProvided] get { return false; }
         }
 
-        [Lamella.Runtime.RuntimeProvided] public Type GetElementType() { return null; }
+        public abstract Type GetElementType();
 
-        public int GetArrayRank()
+        public virtual int GetArrayRank()
         {
-            if (!IsArray) throw new ArgumentException("The current Type is not an array.");
-            return 1;
+            throw new NotSupportedException("Derived classes must provide an implementation.");
         }
 
-        [Lamella.Runtime.RuntimeProvided] public bool IsAssignableFrom(Type c) { return false; }
+        public virtual bool IsAssignableFrom(Type c)
+        {
+            if ((object)c == null) return false;
+            if (this == c) return true;
+            if (c.IsSubclassOf(this)) return true;
+            if (IsInterface) throw new NotSupportedException("Derived classes must provide an implementation.");
+            return false;
+        }
 
-        public bool IsInstanceOfType(object o)
+        public virtual bool IsInstanceOfType(object o)
         {
             if ((object)o == null) return false;
             return IsAssignableFrom(o.GetType());
         }
 
-        public string FullName
-        {
-            [Lamella.Runtime.RuntimeProvided] get { return null; }
-        }
+        public abstract string FullName { get; }
 
-        public bool IsEnum
+        public virtual bool IsEnum
         {
-            [Lamella.Runtime.RuntimeProvided] get { return false; }
+            get { return IsSubclassOf(typeof(Enum)); }
         }
 
         public bool IsValueType
@@ -241,29 +222,52 @@ namespace System
             [Lamella.Runtime.RuntimeProvided] get { return false; }
         }
 
-        public Type BaseType
+        public abstract Type BaseType { get; }
+
+#if LAMELLA_SURFACE_NETFX_2_0
+        public virtual bool IsGenericType
         {
-            [Lamella.Runtime.RuntimeProvided] get { return null; }
+            get { return false; }
         }
 
-        public bool IsSubclassOf(Type c)
+        public virtual bool IsGenericTypeDefinition
         {
-            if ((object)c == null) throw new ArgumentNullException("c");
-            if (HandleEquals(this, c)) return false;
-            Type walk = BaseType;
-            while ((object)walk != null)
+            get { return false; }
+        }
+
+        public virtual bool ContainsGenericParameters
+        {
+            get
             {
-                if (HandleEquals(walk, c)) return true;
-                walk = walk.BaseType;
+                Type element = GetElementType();
+                if ((object)element != null) return element.ContainsGenericParameters;
+                if (!IsGenericType) return false;
+                throw new NotSupportedException("Derived classes must provide an implementation.");
             }
-            return HandleEquals(c, typeof(object));
+        }
+#endif
+
+        public virtual bool IsSubclassOf(Type c)
+        {
+            Type p = this;
+            if (p == c) return false;
+            while ((object)p != null)
+            {
+                if (p == c) return true;
+                p = p.BaseType;
+            }
+            return false;
         }
 
-        [Lamella.Runtime.RuntimeProvided] public override string ToString() { return null; }
+#if LAMELLA_SURFACE_REFLECTION
+        public override string ToString() { return "Type: " + Name; }
+#else
+        public override string ToString() { return base.ToString(); }
+#endif
 
         [Lamella.Runtime.RuntimeProvided] public static Type GetTypeFromHandle(RuntimeTypeHandle handle) { return null; }
 
-        [Lamella.Runtime.RuntimeProvided] private static bool HandleEquals(Type left, Type right) { return false; }
+        [Lamella.Runtime.RuntimeProvided] internal static bool HandleEquals(Type left, Type right) { return false; }
         public static bool operator ==(Type left, Type right) { return HandleEquals(left, right); }
 
         public static bool operator !=(Type left, Type right) { return !HandleEquals(left, right); }

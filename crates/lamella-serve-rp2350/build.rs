@@ -17,10 +17,20 @@ fn main() {
         [serves_csharp, serves_python, serves_ecmascript].iter().filter(|&&on| on).count() <= 1,
         "`serve` builds the C# firmware, `python-serve` the Python one and `ecmascript-serve` the JavaScript one, so give one of them"
     );
-    // Without their serves too: each sizes the stack for its own runtime.
+    // Without their serves too: each sizes the stack for its own runtime, and a build links every
+    // firmware it names with the one stack `stack_bytes` gives.
+    let runtimes = [
+        ("serve", serves_csharp),
+        ("python", std::env::var_os("CARGO_FEATURE_PYTHON").is_some()),
+        ("ecmascript", std::env::var_os("CARGO_FEATURE_ECMASCRIPT").is_some()),
+    ];
+    let named: Vec<String> =
+        runtimes.iter().filter(|(_, on)| *on).map(|(feature, _)| format!("`{feature}`")).collect();
     assert!(
-        !(std::env::var_os("CARGO_FEATURE_PYTHON").is_some() && std::env::var_os("CARGO_FEATURE_ECMASCRIPT").is_some()),
-        "`python` builds the Python firmware and `ecmascript` the JavaScript one, so give one of them"
+        named.len() <= 1,
+        "`serve` builds the C# firmware, `python` the Python one and `ecmascript` the JavaScript one, each \
+         with the stack its own runtime needs, so give one of them; this build names {}",
+        named.join(" and ")
     );
     // The target this firmware is built for, which a Python serve's HELLO names.
     println!("cargo:rustc-env=LAMELLA_TARGET_TRIPLE={}", std::env::var("TARGET").expect("TARGET"));
@@ -286,6 +296,12 @@ fn board() -> &'static str {
         panic!("a firmware is built for one board, and this build names {}", features.join(", "));
     }
     let Some(&&(feature, folder, ref radio)) = named.first() else {
+        if on("ECMASCRIPT") && on("CYW43") {
+            panic!(
+                "the JavaScript firmware drives no radio, since ECMA-262 has no socket, so it takes no \
+                 `cyw43`; the Pico 2 W's is built with `ecmascript-pico-2-w`"
+            );
+        }
         return if on("CYW43") || on("ECMASCRIPT_PICO_2_W") { "raspberrypi-pico-2-w" } else { "raspberrypi-pico-2" };
     };
     if on("CYW43") {

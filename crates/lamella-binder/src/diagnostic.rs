@@ -309,7 +309,7 @@ impl NonGenericName {
 
 /// What a write does with a target that turns out to be a value rather than a variable. The rule
 /// that decides it is one; csc names the refusal by what the write was doing, so the codes come in
-/// a row for each of these (measured on csc 10.0.301).
+/// a row for each of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteUse {
     /// `=`, a compound assignment, `++` or `--`, or the source of a ref reassignment (`r = ref e`).
@@ -1446,6 +1446,14 @@ pub enum DiagnosticKind {
         /// The abstract type named, as the message spells it.
         type_name: Box<str>,
     },
+    /// `CS1919`: `new` on a pointer type. The type of an object creation is a class type or a
+    /// value type (ECMA-334 2nd ed 14.5.10.1, Object creation expressions), or from C# 2 a type
+    /// parameter too (4th ed 14.5.10.1, Object creation expressions), and a pointer type is a
+    /// separate category of types, none of them (2nd ed 25.2, Pointer types).
+    PointerTypeInObjectCreation {
+        /// The pointer type, as the message spells it.
+        type_name: Box<str>,
+    },
     /// `CS0515`: a static constructor declares an accessibility modifier. It is never called by
     /// user code -- the runtime runs it -- so it has no accessibility to declare (17.11).
     StaticConstructorAccessibility {
@@ -2361,6 +2369,13 @@ pub enum DiagnosticKind {
         /// The local variable's name.
         name: Box<str>,
     },
+    /// `CS0170`: an instance variable of a struct-type variable -- a field of a struct local, at
+    /// any depth -- is read before it is definitely assigned (ECMA-334 2nd ed 12.3, Definite
+    /// assignment).
+    UseOfPossiblyUnassignedField {
+        /// The field's name.
+        name: Box<str>,
+    },
     /// `CS0177`: an `out` parameter is not definitely assigned before control leaves the method.
     OutParameterNotAssigned {
         /// The `out` parameter's name.
@@ -2785,6 +2800,7 @@ impl DiagnosticKind {
             DiagnosticKind::DivisionByConstantZero => 20,
             DiagnosticKind::LockRequiresReferenceType { .. } => 185,
             DiagnosticKind::CannotCreateAbstractInstance { .. } => 144,
+            DiagnosticKind::PointerTypeInObjectCreation { .. } => 1919,
             DiagnosticKind::StaticConstructorAccessibility { .. } => 515,
             DiagnosticKind::MethodMustHaveReturnType => 1520,
             DiagnosticKind::BaseTypeNotInterface { .. } => 527,
@@ -2946,6 +2962,7 @@ impl DiagnosticKind {
             DiagnosticKind::AsTargetMustBeReference { .. } => 77,
             DiagnosticKind::AsTypeParameterMustBeReference { .. } => 413,
             DiagnosticKind::UseOfUnassignedLocal { .. } => 165,
+            DiagnosticKind::UseOfPossiblyUnassignedField { .. } => 170,
             DiagnosticKind::OutParameterNotAssigned { .. } => 177,
             DiagnosticKind::NamespaceMemberNotFound { .. } => 234,
             DiagnosticKind::GlobalNamespaceMemberNotFound { .. } => 400,
@@ -3899,6 +3916,10 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Cannot create an instance of the abstract type or interface '{type_name}'"
             ),
+            DiagnosticKind::PointerTypeInObjectCreation { type_name } => write!(
+                f,
+                "Unsafe type '{type_name}' cannot be used in object creation"
+            ),
             DiagnosticKind::StaticConstructorAccessibility { member } => write!(
                 f,
                 "'{member}': access modifiers are not allowed on static constructors"
@@ -4535,6 +4556,9 @@ impl fmt::Display for DiagnosticKind {
             ),
             DiagnosticKind::UseOfUnassignedLocal { name } => {
                 write!(f, "Use of unassigned local variable '{name}'")
+            }
+            DiagnosticKind::UseOfPossiblyUnassignedField { name } => {
+                write!(f, "Use of possibly unassigned field '{name}'")
             }
             DiagnosticKind::OutParameterNotAssigned { parameter } => write!(
                 f,

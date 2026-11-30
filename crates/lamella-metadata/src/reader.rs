@@ -227,10 +227,25 @@ pub enum AttrArg<'a> {
     /// A `System.Type` argument (`typeof(X)`): the borrowed type NAME the blob serializes
     /// (its reflection name, e.g. `"Program"`). The caller resolves it to a type handle.
     Type(&'a str),
-    /// A single-dimension array argument (`new int[]{...}` / `new string[]{...}`): the decoded
-    /// elements in order. A NULL array (`NumElem == 0xFFFF_FFFF`, II.23.3) decodes as
-    /// [`AttrArg::Null`], not as an empty `Array`.
-    Array(Vec<AttrArg<'a>>),
+    /// A single-dimension array argument (`new int[]{...}` / `new string[]{...}`): the type its
+    /// elements were written at, then the decoded elements in order. A NULL array (`NumElem ==
+    /// 0xFFFF_FFFF`, ECMA-335 6th ed II.23.3) decodes as [`AttrArg::Null`], not as an empty `Array`.
+    Array(AttrElement<'a>, Vec<AttrArg<'a>>),
+}
+
+/// The element type of an array argument (ECMA-335 6th ed II.23.3), as the constructor's parameter
+/// signature or the blob gives it, so the array the attribute holds can be created at that type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttrElement<'a> {
+    /// An element of this signature type: a primitive's or `string`'s own, `object`, a class (a
+    /// `System.Type`, the one class an attribute argument may have besides those: ECMA-334 2nd ed
+    /// 24.1.3, ECMA-335 6th ed II.23.3), or an enum as a constructor's signature names it.
+    Sig(SigType),
+    /// An enum the blob names by its serialized type name (the elements of a named argument's array,
+    /// or of a boxed array), whose elements were read at the enum's underlying width (ECMA-335 6th ed
+    /// II.23.3: such an enum is the byte `0x55` and the name, and its value that of its underlying
+    /// integer type).
+    Enum(&'a str),
 }
 
 /// One decoded named argument of a custom attribute (II.23.3): which member it sets and
@@ -301,27 +316,90 @@ fn read_attr_value<'a>(
         },
         SigType::ValueType(_) => read_attr_value(reader, &SigType::I4, enum_width)?,
         SigType::SzArray(element) => {
-            let count = reader.read_u32().ok()?;
-            if count == 0xFFFF_FFFF {
-                AttrArg::Null
-            } else {
-                let mut elements = Vec::with_capacity((count as usize).min(4096));
-                for _ in 0..count {
-                    elements.push(read_attr_value(reader, element, enum_width)?);
-                }
-                AttrArg::Array(elements)
-            }
+            return read_array(reader, element, AttrElement::Sig((**element).clone()), enum_width);
         }
-        SigType::Class(_) | SigType::Object => return read_tagged_value(reader, enum_width),
+        SigType::Class(_) => match read_ser_string(reader)? {
+            Some(name) => AttrArg::Type(name),
+            None => AttrArg::Null,
+        },
+        SigType::Object => return read_tagged_value(reader, enum_width),
         _ => return None,
     })
 }
 
-/// The [`SigType`] a one-byte `FieldOrPropType` element tag names, for the primitive tags an
-/// `object`-boxed / named-argument ARRAY may carry as its element type (II.23.3). `None` for a
-/// tag with no direct primitive mapping (enum/type/tagged-object elements are not modeled here).
-fn tag_element_sig(tag: u8) -> Option<SigType> {
-    Some(match tag {
+/// Reads an array argument (ECMA-335 6th ed II.23.3): `NumElem` (a u32; `0xFFFF_FFFF` is a null
+/// array), then that many elements, each read at `element`; the array keeps `declared`, the element
+/// type it is created at.
+fn read_array<'a>(
+    reader: &mut Reader<'a>,
+    element: &SigType,
+    declared: AttrElement<'a>,
+    enum_width: &dyn Fn(&str) -> u8,
+) -> Option<AttrArg<'a>> {
+    let count = reader.read_u32().ok()?;
+    if count == 0xFFFF_FFFF {
+        return Some(AttrArg::Null);
+    }
+    let mut elements = Vec::with_capacity((count as usize).min(4096));
+    for _ in 0..count {
+        elements.push(read_attr_value(reader, element, enum_width)?);
+    }
+    Some(AttrArg::Array(declared, elements))
+}
+
+/// Reads a value written at a `FieldOrPropType` that [`read_field_or_prop_type`] read: at its
+/// [`SigType`], except that an array keeps its element type, an enum's as the blob names it
+/// (ECMA-335 6th ed II.23.3: an array is the byte `0x1D` and its element type's `FieldOrPropType`,
+/// an enum the byte `0x55` and its name).
+fn read_field_or_prop_value<'a>(
+    reader: &mut Reader<'a>,
+    (value_type, enum_name): &(SigType, Option<&'a str>),
+    enum_width: &dyn Fn(&str) -> u8,
+) -> Option<AttrArg<'a>> {
+    match value_type {
+        SigType::SzArray(element) => {
+            let declared = match enum_name {
+                Some(name) => AttrElement::Enum(name),
+                None => AttrElement::Sig((**element).clone()),
+            };
+            read_array(reader, element, declared, enum_width)
+        }
+        _ => read_attr_value(reader, value_type, enum_width),
+    }
+}
+
+/// Reads a `FieldOrPropType` (ECMA-335 6th ed II.23.3) -- the type a named argument or a boxed
+/// `object` value is
+/// written with -- as the [`SigType`] its value is read at: a primitive's or `string`'s own, a
+/// `System.Type` (`0x50`) as a class (whose value is a SerString), a boxed value (`0x51`) as
+/// `object` (whose value carries a type of its own), an enum (`0x55`, then its type name) at its
+/// underlying width, and a single-dimension array (`SZARRAY`, then its element's type) of any of
+/// these. Beside it, the enum's serialized type name, for an enum or an array of one. `None` for a
+/// malformed type.
+fn read_field_or_prop_type<'a>(
+    reader: &mut Reader<'a>,
+    enum_width: &dyn Fn(&str) -> u8,
+) -> Option<(SigType, Option<&'a str>)> {
+    let tag = reader.read_u8().ok()?;
+    if tag == SERIALIZATION_ENUM {
+        let name = read_ser_string(reader)??;
+        let width = match enum_width(name) {
+            element::I1 => SigType::I1,
+            element::U1 => SigType::U1,
+            element::I2 => SigType::I2,
+            element::U2 => SigType::U2,
+            element::U4 => SigType::U4,
+            element::I8 => SigType::I8,
+            element::U8 => SigType::U8,
+            _ => SigType::I4,
+        };
+        return Some((width, Some(name)));
+    }
+    if tag == element::SZARRAY {
+        let (element, enum_name) = read_field_or_prop_type(reader, enum_width)?;
+        return Some((SigType::SzArray(Box::new(element)), enum_name));
+    }
+    Some((match tag {
         element::BOOLEAN => SigType::Boolean,
         element::CHAR => SigType::Char,
         element::I1 => SigType::I1,
@@ -335,57 +413,21 @@ fn tag_element_sig(tag: u8) -> Option<SigType> {
         element::R4 => SigType::R4,
         element::R8 => SigType::R8,
         element::STRING => SigType::String,
+        SERIALIZATION_TYPE => SigType::Class(Token(0)),
+        SERIALIZATION_TAGGED_OBJECT | element::OBJECT => SigType::Object,
         _ => return None,
-    })
+    }, None))
 }
 
-/// Reads a tagged value (a `System.Type`/`object` fixed argument, a named-argument value, or a
-/// boxed `object` element): a one-byte `FieldOrPropType` describing the value's type, then the
-/// value (II.23.3).
+/// Reads a tagged value (an `object` fixed argument, a named-argument value, or a boxed `object`
+/// element): its `FieldOrPropType` ([`read_field_or_prop_type`]), then the value (ECMA-335 6th ed
+/// II.23.3).
 fn read_tagged_value<'a>(
     reader: &mut Reader<'a>,
     enum_width: &dyn Fn(&str) -> u8,
 ) -> Option<AttrArg<'a>> {
-    let tag = reader.read_u8().ok()?;
-    match tag {
-        SERIALIZATION_TYPE => match read_ser_string(reader)? {
-            Some(name) => Some(AttrArg::Type(name)),
-            None => Some(AttrArg::Null),
-        },
-        SERIALIZATION_ENUM => {
-            let enum_name = read_ser_string(reader)??;
-            let width_sig = match enum_width(enum_name) {
-                element::I1 => SigType::I1,
-                element::U1 => SigType::U1,
-                element::I2 => SigType::I2,
-                element::U2 => SigType::U2,
-                element::U4 => SigType::U4,
-                element::I8 => SigType::I8,
-                element::U8 => SigType::U8,
-                _ => SigType::I4,
-            };
-            read_attr_value(reader, &width_sig, enum_width)
-        }
-        SERIALIZATION_TAGGED_OBJECT => read_tagged_value(reader, enum_width),
-        element::BOOLEAN => read_attr_value(reader, &SigType::Boolean, enum_width),
-        element::CHAR => read_attr_value(reader, &SigType::Char, enum_width),
-        element::I1 => read_attr_value(reader, &SigType::I1, enum_width),
-        element::U1 => read_attr_value(reader, &SigType::U1, enum_width),
-        element::I2 => read_attr_value(reader, &SigType::I2, enum_width),
-        element::U2 => read_attr_value(reader, &SigType::U2, enum_width),
-        element::I4 => read_attr_value(reader, &SigType::I4, enum_width),
-        element::U4 => read_attr_value(reader, &SigType::U4, enum_width),
-        element::I8 => read_attr_value(reader, &SigType::I8, enum_width),
-        element::U8 => read_attr_value(reader, &SigType::U8, enum_width),
-        element::R4 => read_attr_value(reader, &SigType::R4, enum_width),
-        element::R8 => read_attr_value(reader, &SigType::R8, enum_width),
-        element::STRING => read_attr_value(reader, &SigType::String, enum_width),
-        element::SZARRAY => {
-            let element_sig = tag_element_sig(reader.read_u8().ok()?)?;
-            read_attr_value(reader, &SigType::SzArray(Box::new(element_sig)), enum_width)
-        }
-        _ => None,
-    }
+    let value_type = read_field_or_prop_type(reader, enum_width)?;
+    read_field_or_prop_value(reader, &value_type, enum_width)
 }
 
 /// Decodes a custom-attribute value blob (II.23.3) against its constructor's parameter
@@ -418,24 +460,9 @@ pub fn decode_custom_attribute<'a>(
             0x54 => false,
             _ => return None,
         };
-        let field_or_prop = reader.read_u8().ok()?;
-        let enum_name = if field_or_prop == SERIALIZATION_ENUM {
-            Some(read_ser_string(&mut reader)??)
-        } else {
-            None
-        };
+        let value_type = read_field_or_prop_type(&mut reader, enum_width)?;
         let name = read_ser_string(&mut reader)??;
-        let value = match field_or_prop {
-            SERIALIZATION_TYPE => match read_ser_string(&mut reader)? {
-                Some(type_name) => AttrArg::Type(type_name),
-                None => AttrArg::Null,
-            },
-            SERIALIZATION_ENUM => read_enum_value(&mut reader, enum_name?, enum_width)?,
-            SERIALIZATION_TAGGED_OBJECT | element::OBJECT => {
-                read_tagged_value(&mut reader, enum_width)?
-            }
-            elem => read_attr_value(&mut reader, &elem_to_sig(elem)?, enum_width)?,
-        };
+        let value = read_field_or_prop_value(&mut reader, &value_type, enum_width)?;
         named.push(AttrNamed {
             is_field,
             name,
@@ -443,48 +470,6 @@ pub fn decode_custom_attribute<'a>(
         });
     }
     Some(DecodedAttribute { fixed, named })
-}
-
-/// Maps a named-argument `FieldOrPropType` element-type byte to the signature type its value
-/// is read as (the subset a custom attribute may carry, II.23.3). `None` for an unsupported
-/// element type.
-fn elem_to_sig(elem: u8) -> Option<SigType> {
-    Some(match elem {
-        element::BOOLEAN => SigType::Boolean,
-        element::CHAR => SigType::Char,
-        element::I1 => SigType::I1,
-        element::U1 => SigType::U1,
-        element::I2 => SigType::I2,
-        element::U2 => SigType::U2,
-        element::I4 => SigType::I4,
-        element::U4 => SigType::U4,
-        element::I8 => SigType::I8,
-        element::U8 => SigType::U8,
-        element::R4 => SigType::R4,
-        element::R8 => SigType::R8,
-        element::STRING => SigType::String,
-        element::OBJECT => SigType::Object,
-        _ => return None,
-    })
-}
-
-/// Reads an enum-typed value at the enum's underlying width, resolved through `enum_width`.
-fn read_enum_value<'a>(
-    reader: &mut Reader<'a>,
-    enum_name: &str,
-    enum_width: &dyn Fn(&str) -> u8,
-) -> Option<AttrArg<'a>> {
-    let sig = match enum_width(enum_name) {
-        element::I1 => SigType::I1,
-        element::U1 => SigType::U1,
-        element::I2 => SigType::I2,
-        element::U2 => SigType::U2,
-        element::U4 => SigType::U4,
-        element::I8 => SigType::I8,
-        element::U8 => SigType::U8,
-        _ => SigType::I4,
-    };
-    read_attr_value(reader, &sig, enum_width)
 }
 
 /// A read-only, navigable view of one assembly's metadata.
@@ -2823,6 +2808,112 @@ mod tests {
                 value: AttrArg::Type("Program"),
             }]
         );
+    }
+
+    #[test]
+    fn decodes_positional_typeof_arguments_without_a_tag() {
+        let type_parameter = SigType::Class(Token::new(table::TYPE_REF, 1));
+        let blob = [
+            0x01, 0x00, 0x07, b'P', b'r', b'o', b'g', b'r', b'a', b'm', 0x00, 0x00,
+        ];
+        let decoded =
+            decode_custom_attribute(&blob, &[type_parameter.clone()], &|_| element::I4).unwrap();
+        assert_eq!(decoded.fixed, [AttrArg::Type("Program")]);
+        assert!(decoded.named.is_empty());
+        let null = [0x01, 0x00, 0xFF, 0x00, 0x00];
+        let decoded =
+            decode_custom_attribute(&null, &[type_parameter.clone()], &|_| element::I4).unwrap();
+        assert_eq!(decoded.fixed, [AttrArg::Null]);
+        let mixed = [
+            0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x01, b'A', 0x05, b'a', b'f', b't', b'e', b'r',
+            0x00, 0x00,
+        ];
+        let decoded = decode_custom_attribute(
+            &mixed,
+            &[SigType::I4, type_parameter.clone(), SigType::String],
+            &|_| element::I4,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.fixed,
+            [AttrArg::Int(7), AttrArg::Type("A"), AttrArg::Str("after")]
+        );
+        let array = [
+            0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, b'A', 0xFF, 0x00, 0x00,
+        ];
+        let decoded = decode_custom_attribute(
+            &array,
+            &[SigType::SzArray(Box::new(type_parameter.clone()))],
+            &|_| element::I4,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.fixed,
+            [AttrArg::Array(AttrElement::Sig(type_parameter), alloc::vec![AttrArg::Type("A"), AttrArg::Null])]
+        );
+    }
+
+    #[test]
+    fn decodes_a_positional_object_typeof_argument_by_its_tag() {
+        let blob = [0x01, 0x00, 0x50, 0x01, b'C', 0x00, 0x00];
+        let decoded = decode_custom_attribute(&blob, &[SigType::Object], &|_| element::I4).unwrap();
+        assert_eq!(decoded.fixed, [AttrArg::Type("C")]);
+    }
+
+    #[test]
+    fn decodes_named_array_arguments() {
+        let numbers = [
+            0x01, 0x00, 0x01, 0x00, 0x53, 0x1D, 0x08, 0x07, b'N', b'u', b'm', b'b', b'e', b'r', b's',
+            0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00,
+        ];
+        let decoded = decode_custom_attribute(&numbers, &[], &|_| element::I4).unwrap();
+        assert_eq!(
+            decoded.named,
+            [AttrNamed {
+                is_field: true,
+                name: "Numbers",
+                value: AttrArg::Array(AttrElement::Sig(SigType::I4), alloc::vec![AttrArg::Int(7), AttrArg::Int(12)]),
+            }]
+        );
+        let types = [
+            0x01, 0x00, 0x01, 0x00, 0x54, 0x1D, 0x50, 0x05, b'T', b'y', b'p', b'e', b's', 0x02, 0x00,
+            0x00, 0x00, 0x01, b'A', 0xFF,
+        ];
+        let decoded = decode_custom_attribute(&types, &[], &|_| element::I4).unwrap();
+        assert_eq!(
+            decoded.named,
+            [AttrNamed {
+                is_field: false,
+                name: "Types",
+                value: AttrArg::Array(
+                    AttrElement::Sig(SigType::Class(Token(0))),
+                    alloc::vec![AttrArg::Type("A"), AttrArg::Null],
+                ),
+            }]
+        );
+        let kinds = [
+            0x01, 0x00, 0x01, 0x00, 0x53, 0x1D, 0x55, 0x05, b'S', b'm', b'a', b'l', b'l', 0x05, b'K',
+            b'i', b'n', b'd', b's', 0x01, 0x00, 0x00, 0x00, 0x02,
+        ];
+        let decoded = decode_custom_attribute(&kinds, &[], &|name| {
+            assert_eq!(name, "Small");
+            element::U1
+        })
+        .unwrap();
+        assert_eq!(decoded.named[0].value, AttrArg::Array(AttrElement::Enum("Small"), alloc::vec![AttrArg::UInt(2)]));
+    }
+
+    #[test]
+    fn a_boxed_array_keeps_its_element_type() {
+        let blob = [
+            0x01, 0x00, 0x1D, 0x55, 0x05, b'S', b'm', b'a', b'l', b'l', 0x01, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x00,
+        ];
+        let decoded = decode_custom_attribute(&blob, &[SigType::Object], &|_| element::U1).unwrap();
+        assert_eq!(decoded.fixed, [AttrArg::Array(AttrElement::Enum("Small"), alloc::vec![AttrArg::UInt(2)])]);
+        let blob = [0x01, 0x00, 0x1D, 0x08, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let decoded = decode_custom_attribute(&blob, &[SigType::Object], &|_| element::I4).unwrap();
+        assert_eq!(decoded.fixed, [AttrArg::Array(AttrElement::Sig(SigType::I4), alloc::vec![AttrArg::Int(7)])]);
     }
 
     #[test]

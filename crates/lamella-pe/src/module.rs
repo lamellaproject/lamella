@@ -1106,6 +1106,19 @@ impl ImageBuilder {
         }
     }
 
+    /// An already-written `Param` row's `Sequence` (II.22.33): 0 for a method's return value, and
+    /// a parameter's position, from 1, for a parameter. `None` for a token that is no `Param` row.
+    #[must_use]
+    pub fn param_sequence(&self, param: Token) -> Option<u16> {
+        if param.table() != table::PARAM {
+            return None;
+        }
+        match self.tables.cell(table::PARAM, param.row(), 1) {
+            Some(&Column::U16(sequence)) => Some(sequence),
+            _ => None,
+        }
+    }
+
     /// Adds a `Param` row (II.22.33) for a method's return value: `Flags` 0, `Sequence` 0,
     /// no name. Call immediately after the owning method's [`add_method`] and before any
     /// later method, so the row falls inside this method's `ParamList` run; it is then the

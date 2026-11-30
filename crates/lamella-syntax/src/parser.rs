@@ -5710,7 +5710,11 @@ impl Parser {
         base
     }
 
-    fn parse_type_suffixes_inner(&mut self, base: TypeRef, allow_nullable: bool) -> TypeRef {
+    /// Takes the pointer suffixes `T*`, `T**` (ECMA-334 2nd ed 25.2, Pointer types) on an
+    /// already-parsed type, or returns `base` unchanged when there is none. Separate from the
+    /// suffix loop so ARRAY CREATION can take them too: `new int*[2]` parses its element type with
+    /// [`parse_non_array_type`](Self::parse_non_array_type) and dispatches on the `[` itself.
+    fn parse_pointer_suffixes(&mut self, base: TypeRef) -> TypeRef {
         let mut base = base;
         let start = base.span.start;
         while !matches!(base.kind, TypeRefKind::Error)
@@ -5720,6 +5724,12 @@ impl Parser {
             self.bump();
             base = TypeRef::new(TypeRefKind::Pointer(Box::new(base)), Span::new(start, end));
         }
+        base
+    }
+
+    fn parse_type_suffixes_inner(&mut self, base: TypeRef, allow_nullable: bool) -> TypeRef {
+        let start = base.span.start;
+        let mut base = self.parse_pointer_suffixes(base);
         base = self.parse_nullable_suffix(base, allow_nullable);
         let mut ranks = Vec::new();
         while let Some(rank) = self.try_rank_specifier() {
@@ -5790,6 +5800,7 @@ impl Parser {
             );
         }
         let element = self.parse_non_array_type();
+        let element = self.parse_pointer_suffixes(element);
         let element = self.parse_nullable_suffix(element, true);
         match self.current_punctuator() {
             Some(Punctuator::OpenParen) => {

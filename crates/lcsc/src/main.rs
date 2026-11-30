@@ -383,7 +383,11 @@ fn print_diagnostics(path: &str, text: &str, options: &LexOptions, diagnostics: 
         .into_iter()
         .map(|directive| {
             let (physical_line, _) = lines.position(text, directive.position);
-            let file = directive.file.map(|span| original_path.with_file_name(span.slice(text)));
+            // An empty file name maps the lines to no file, so their diagnostics carry no path.
+            let file = directive.file.map(|span| match span.slice(text) {
+                "" => std::path::PathBuf::new(),
+                name => original_path.with_file_name(name),
+            });
             (physical_line + 1, directive.line, file)
         })
         .collect();

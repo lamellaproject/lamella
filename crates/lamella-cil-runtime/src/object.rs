@@ -589,6 +589,11 @@ pub struct Heap {
     /// would mean every object ever used as a dictionary key lived forever.
     ///
     identity_hashes: Vec<(u32, i32)>,
+    /// The integer image of each storage a pointer into which has been converted to an integer
+    /// ([`crate::pointer_image`]). Lazy and weak, as the identity hashes are: a program that never
+    /// converts a pointer pays nothing, an object's image moves with it, and a collected object's
+    /// range is given to later storages.
+    pub(crate) images: crate::pointer_image::PointerImages,
     /// The counter the next identity hash is mixed from. Not the hash itself: consecutive counter
     /// values would put every object in adjacent buckets, which is the distribution failure this
     /// whole change exists to remove.
@@ -613,6 +618,7 @@ impl Default for Heap {
             objects: Vec::new(),
             intern: BTreeMap::new(),
             identity_hashes: Vec::new(),
+            images: crate::pointer_image::PointerImages::default(),
             next_identity_hash: 0,
             gc_threshold: INITIAL_GC_THRESHOLD,
             collection_interval: None,
@@ -1984,6 +1990,7 @@ impl Heap {
             }
             None => false,
         });
+        self.images.relocate(&remap);
         self.gc_threshold = self
             .objects
             .len()

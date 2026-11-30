@@ -16,8 +16,8 @@ mod char_names_table;
 #[cfg(feature = "char-names-full")]
 mod char_names_table_full;
 
-/// The Unicode version these tables are generated from (matches CPython 3.14.6's
-/// `unicodedata.unidata_version`).
+/// The Unicode version these tables are generated from, the one Python 3.14 implements
+/// (`unicodedata.unidata_version`).
 pub const UNICODE_VERSION: &str = "16.0.0";
 
 /// A Unicode general category, in `System.Globalization.UnicodeCategory` order so the C#

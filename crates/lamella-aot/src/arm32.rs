@@ -2358,6 +2358,26 @@ fn emit_i2f(enc: &mut Encoder) -> Result<(), LowerError> {
     Ok(())
 }
 
+/// Negating the minimum signed word sets the overflow flag. A divisor of minus
+/// one makes this the unrepresentable quotient for both division and remainder (ECMA-335 6th ed
+/// III.3.31 and III.3.55).
+fn check_division_overflow_word(
+    enc: &mut Encoder,
+    dividend: Reg,
+    divisor: Reg,
+    scratch: Reg,
+    stubs: &mut CheckStubs<Label>,
+) -> Result<(), LowerError> {
+    let ok = enc.new_label();
+    let overflow = stubs.entry(InlineCheck::Overflow, || enc.new_label());
+    enc.adds_imm3(scratch, divisor, 1).map_err(|_| LowerError::TooManyValues)?;
+    enc.b_cond(Cond::Ne, ok);
+    enc.rsbs(scratch, dividend).map_err(|_| LowerError::TooManyValues)?;
+    enc.b_cond(Cond::OverflowSet, overflow);
+    enc.bind_label(ok);
+    Ok(())
+}
+
 /// Emits a 32-bit integer divide/remainder for the divide-less Cortex-M0: dividend in r0, divisor in
 /// r1, the quotient (or the remainder, when `remainder`) left in r0. `signed` divides the magnitudes
 /// and re-applies the sign (the quotient's is `sign(n) ^ sign(d)`, the remainder's is `sign(n)`). The
@@ -2375,6 +2395,9 @@ fn emit_divmod32(
     let zero = stubs.entry(InlineCheck::DivideByZero, || enc.new_label());
     enc.cmp_imm(Reg::R1, 0).map_err(oops)?;
     enc.b_cond(Cond::Eq, zero);
+    if signed {
+        check_division_overflow_word(enc, Reg::R0, Reg::R1, Reg::R2, stubs)?;
+    }
     enc.push_registers(0xF0, false);
     if signed {
         enc.movs_imm(Reg::R4, 31).map_err(oops)?;
@@ -2450,6 +2473,18 @@ fn emit_divmod64(
     enc.cmp_imm(Reg::R3, 0).map_err(oops)?;
     enc.b_cond(Cond::Eq, zero);
     enc.bind_label(div_ok);
+    if signed {
+        let ok = enc.new_label();
+        enc.cmp_imm(Reg::R0, 0).map_err(oops)?;
+        enc.b_cond(Cond::Ne, ok);
+        enc.cmp_reg(Reg::R2, Reg::R3).map_err(oops)?;
+        enc.b_cond(Cond::Ne, ok);
+        // The dividend's low word is zero and the divisor's words agree.
+        // Use the low dividend register as scratch, then restore its zero.
+        check_division_overflow_word(enc, Reg::R1, Reg::R2, Reg::R0, stubs)?;
+        enc.movs_imm(Reg::R0, 0).map_err(oops)?;
+        enc.bind_label(ok);
+    }
     enc.push_registers(0xF0, false);
     if signed {
         enc.movs_imm(Reg::R4, 31).map_err(oops)?;
@@ -3070,28 +3105,103 @@ fn spilled_slot_offsets(func: &Function) -> (Vec<u16>, u16) {
             }
         }
     }
-    for (value, ty) in func.value_types.iter().enumerate() {
-        if let Some(owner) = storage
+    let entry_params: Vec<usize> = func
+        .blocks
+        .get(func.entry.index())
+        .map(|block| block.params.iter().map(|param| param.index()).collect())
+        .unwrap_or_default();
+    let mut laid: Vec<Option<u16>> = alloc::vec![None; func.value_types.len()];
+    let order = entry_params
+        .iter()
+        .copied()
+        .chain((0..func.value_types.len()).filter(|value| !entry_params.contains(value)));
+    for value in order {
+        if laid[value].is_some() {
+            continue;
+        }
+        let owner = storage
             .slot_owner(ValueId(value as u32))
-            .filter(|owner| owner.index() < value)
-        {
-            offsets.push(offsets[owner.index()]);
+            .map_or(value, |owner| owner.index());
+        if let Some(offset) = laid[owner] {
+            laid[value] = Some(offset);
             continue;
         }
         if placeholder[value] {
-            offsets.push(used);
+            laid[value] = Some(used);
             continue;
         }
-        offsets.push(used);
-        used = used.saturating_add(ty.stack_slot_bytes() as u16);
+        laid[owner] = Some(used);
+        laid[value] = Some(used);
+        used = used.saturating_add(func.value_types[owner].stack_slot_bytes() as u16);
     }
+    offsets.extend(laid.into_iter().map(|offset| offset.unwrap_or(used)));
     (offsets, used)
 }
 
 #[derive(Clone, Copy, Default)]
 struct RuntimeSymbols {
     console: Option<u32>,
+    allocator: Option<u32>,
     local_memory: Option<(u32, u32)>,
+}
+
+/// Emits an uncaught heap-exhaustion diagnostic when the link supplies both the exception
+/// word and the allocator's failure record. A normal return preserves the result in r0.
+pub fn emit_unhandled_heap_failure(
+    enc: &mut Encoder,
+    symbols: &[(alloc::string::String, u32)],
+    code_base: u32,
+) -> bool {
+    let address = |name| symbols.iter().find(|(s, _)| s == name)
+        .map(|(_, offset)| code_base.wrapping_add(*offset));
+    let (Some(tag), Some(record)) = (address(lamella_elf::EH_TAG_SYMBOL), address("__lamella_heap_failure")) else {
+        return false;
+    };
+    let tag_word = enc.new_label();
+    let record_word = enc.new_label();
+    let resume = enc.new_label();
+    enc.ldr_literal(Reg::R1, tag_word).unwrap();
+    enc.ldr_imm(Reg::R1, Reg::R1, 0).unwrap();
+    enc.cmp_imm(Reg::R1, crate::cil::HEAP_EXHAUSTED_TAG as u8).unwrap();
+    enc.b_cond(Cond::Ne, resume);
+    enc.ldr_literal(Reg::R2, record_word).unwrap();
+    enc.ldr_imm(Reg::R0, Reg::R2, 0).unwrap();
+    enc.ldr_imm(Reg::R1, Reg::R2, 4).unwrap();
+    enc.ldr_imm(Reg::R2, Reg::R2, 8).unwrap();
+    enc.bx(Reg::R2);
+    enc.align_to_word();
+    enc.bind_label(tag_word);
+    enc.emit_word(tag);
+    enc.bind_label(record_word);
+    enc.emit_word(record);
+    enc.bind_label(resume);
+    true
+}
+
+fn clamp_rectangular_count(
+    enc: &mut Encoder,
+    pool: &mut Vec<(Label, u32)>,
+    rank: usize,
+    element_size: u32,
+) -> Result<(), LowerError> {
+    let fits = enc.new_label();
+    load_const_word(enc, pool, Reg::R1, crate::cil::max_rectangular_count(rank, element_size))?;
+    enc.cmp_reg(Reg::R0, Reg::R1).map_err(|_| LowerError::TooManyValues)?;
+    enc.b_cond(Cond::LowerOrSame, fits);
+    enc.mov_reg(Reg::R0, Reg::R1);
+    enc.bind_label(fits);
+    Ok(())
+}
+
+fn check_allocation_result(
+    enc: &mut Encoder,
+    stubs: &mut CheckStubs<Label>,
+    exhausted: Option<Label>,
+) -> Result<(), LowerError> {
+    let failed = exhausted.unwrap_or_else(|| stubs.entry(InlineCheck::OutOfMemory, || enc.new_label()));
+    enc.cmp_imm(Reg::R0, 0).map_err(|_| LowerError::TooManyValues)?;
+    enc.b_cond(Cond::Eq, failed);
+    Ok(())
 }
 
 fn lower_spilled_into(
@@ -3314,6 +3424,7 @@ fn lower_spilled_into(
     for (index, block) in func.blocks.iter().enumerate() {
         enc.bind_label(block_labels[index]);
         for (inst_pos, (result, inst)) in block.insts.iter().enumerate() {
+            let exhausted = block.allocation_failure(*result).map(|b| block_labels[b.index()]);
             for &(at, label) in &change_labels[index] {
                 if at as usize == inst_pos {
                     enc.bind_mark(label);
@@ -3606,12 +3717,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
                 continue;
             }
@@ -3630,12 +3736,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
                 continue;
             }
@@ -3650,12 +3751,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 slot_store(enc, Reg::R0, slot(*result), Reg::R2)?;
                 continue;
             }
@@ -3759,12 +3855,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 slot_load(enc, Reg::R1, slot(*length))?;
                 enc.str_imm(Reg::R1, Reg::R0, 0)
                     .map_err(|_| LowerError::TooManyValues)?;
@@ -3802,6 +3893,7 @@ fn lower_spilled_into(
                 slot_load(enc, Reg::R1, slot(*dim1))?;
                 enc.muls(Reg::R0, Reg::R1)
                     .map_err(|_| LowerError::TooManyValues)?;
+                clamp_rectangular_count(enc, &mut pool, 2, *element_size)?;
                 if *element_size != 1 {
                     if element_size.is_power_of_two() {
                         enc.lsls_imm(Reg::R0, Reg::R0, element_size.trailing_zeros() as u8)
@@ -3819,12 +3911,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 slot_load(enc, Reg::R1, slot(*dim0))?;
                 enc.str_imm(Reg::R1, Reg::R0, 0)
                     .map_err(|_| LowerError::TooManyValues)?;
@@ -3872,6 +3959,7 @@ fn lower_spilled_into(
                     enc.muls(Reg::R0, Reg::R1)
                         .map_err(|_| LowerError::TooManyValues)?;
                 }
+                clamp_rectangular_count(enc, &mut pool, n, *element_size)?;
                 if *element_size != 1 {
                     if element_size.is_power_of_two() {
                         enc.lsls_imm(Reg::R0, Reg::R0, element_size.trailing_zeros() as u8)
@@ -3889,12 +3977,7 @@ fn lower_spilled_into(
                 load_const_word(enc, &mut pool, Reg::R2, alloc)?;
                 enc.blx(Reg::R2);
                 record_safepoint(stack_maps, index, inst_pos, enc.safepoint_label());
-                let ok = enc.new_label();
-                enc.cmp_imm(Reg::R0, 0)
-                    .map_err(|_| LowerError::TooManyValues)?;
-                enc.b_cond(Cond::Ne, ok);
-                enc.udf(0);
-                enc.bind_label(ok);
+                check_allocation_result(enc, &mut stubs, exhausted)?;
                 for (k, d) in dims.iter().enumerate() {
                     slot_load(enc, Reg::R1, slot(*d))?;
                     enc.str_imm(Reg::R1, Reg::R0, (4 * k) as u16)
@@ -3921,6 +4004,9 @@ fn lower_spilled_into(
             )?;
             if let Some(return_pc) = call_pc {
                 record_safepoint(stack_maps, index, inst_pos, return_pc);
+                if matches!(inst, Inst::CallNative { symbol, .. } if exhausted.is_some() || Some(*symbol) == runtime.allocator) {
+                    check_allocation_result(enc, &mut stubs, exhausted)?;
+                }
             }
             if matches!(inst, Inst::NullCheck { .. }) {
                 continue;
@@ -4025,6 +4111,11 @@ fn lower_spilled_into(
                     .map_err(|_| LowerError::TooManyValues)?;
                 branch_on_nonzero(enc, index, *if_true, true_label, *if_false, false_label);
             }
+            Some(Terminator::Allocation { success, .. }) => {
+                if !falls_through(index, *success) {
+                    enc.b(block_labels[success.index()]);
+                }
+            }
             Some(Terminator::Unreachable) => {
                 enc.udf(0);
             }
@@ -4053,8 +4144,7 @@ fn lower_spilled_into(
         )?;
         enc.str_imm(Reg::R1, Reg::R0, 0)
             .map_err(|_| LowerError::TooManyValues)?;
-        enc.movs_imm(Reg::R1, 0)
-            .map_err(|_| LowerError::TooManyValues)?;
+        enc.movs_imm(Reg::R1, 0).map_err(|_| LowerError::TooManyValues)?;
         enc.str_imm(Reg::R1, Reg::R0, crate::cil::G_EXCEPTION_MESSAGE_OFFSET as u16)
             .map_err(|_| LowerError::TooManyValues)?;
         release_local_memory(enc)?;
@@ -4626,6 +4716,7 @@ fn lower_into(
                     .map_err(|_| LowerError::TooManyValues)?;
                 branch_on_nonzero(enc, index, *if_true, true_label, *if_false, false_label);
             }
+            Some(Terminator::Allocation { .. }) => return Err(LowerError::ControlFlowUnsupported),
             Some(Terminator::Unreachable) => {
                 enc.udf(0);
             }
@@ -4780,6 +4871,7 @@ fn lower_mixed_into(
                 enc.cmp_imm(c, 0).map_err(|_| LowerError::TooManyValues)?;
                 branch_on_nonzero(enc, index, *if_true, true_label, *if_false, false_label);
             }
+            Some(Terminator::Allocation { .. }) => return Err(LowerError::ControlFlowUnsupported),
             Some(Terminator::Unreachable) => {
                 enc.udf(0);
             }
@@ -5629,6 +5721,8 @@ fn rewrite_md_alloc(
         ));
         acc = p;
     }
+    let maximum = crate::cil::max_rectangular_count(dims.len(), element_size);
+    let acc = crate::cil::clamp_array_count(acc, maximum, value_types, insts);
     let esize = fresh(value_types);
     insts.push((
         esize,
@@ -6633,6 +6727,7 @@ fn emit_object_pass(
     let symbol = |name: &str| externs.iter().position(|s| s == name).map(|i| i as u32);
     let runtime = RuntimeSymbols {
         console: symbol(crate::stringgen::CONSOLE_WRITE_BYTES),
+        allocator: symbol("lamella_gc_alloc"),
         local_memory: symbol("lamella_local_alloc").zip(symbol("lamella_local_release")),
     };
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
@@ -6668,7 +6763,7 @@ fn emit_object_pass(
         (handle, vtable_bytes)
     };
     let string_header: Option<(u32, i32)> = mode.qualifiers.string.map(header_for);
-    let type_header: Option<(u32, i32)> = mode.qualifiers.system_type.map(header_for);
+    let type_header: Option<(u32, i32)> = mode.qualifiers.type_object_class.map(header_for);
     let type_names = !cfg!(feature = "strip-type-names");
     let mut map_ranges: Vec<(usize, usize)> = Vec::with_capacity(funcs.len());
     let mut stub_report: LibraryStubReport = Vec::new();
@@ -7628,6 +7723,38 @@ mod tests {
     use super::*;
     use lamella_ir::{BasicBlock, BlockId, MirType};
 
+    /// An entry block given to a body after lowering has its parameters past every other value, as a
+    /// struct's precise initializer run before an instance method does, and the prologue stores them
+    /// with no scratch register, in `STR [SP,#imm]` reach only. Their slots are the lowest whatever
+    /// their numbers, so 300 words of locals ahead of them leave both in reach.
+    #[test]
+    fn entry_parameters_take_the_lowest_slots_whatever_their_numbers() {
+        let locals = 300u32;
+        let i32t = MirType::I32;
+        let func = Function {
+            params: alloc::vec![i32t, i32t],
+            ret: None,
+            value_types: alloc::vec![i32t; locals as usize + 2],
+            entry: BlockId(1),
+            blocks: alloc::vec![
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: (0..locals).map(|v| (ValueId(v), Inst::ConstInt { ty: i32t, value: 1 })).collect(),
+                    terminator: Some(Terminator::Return(None)),
+                },
+                BasicBlock {
+                    params: alloc::vec![ValueId(locals), ValueId(locals + 1)],
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Jump { target: BlockId(0), args: Vec::new() }),
+                },
+            ],
+        };
+        let (offsets, used) = spilled_slot_offsets(&func);
+        assert_eq!((offsets[locals as usize], offsets[locals as usize + 1]), (0, 4));
+        assert_eq!(offsets[0], 8, "the first local follows the two parameters");
+        assert_eq!(used, 4 * (locals as u16 + 2));
+    }
+
     /// A `NativeInt` base is an UNMANAGED POINTER and is dereferenced, not read as an inline struct.
     ///
     /// The two branches here are not "fast and slow" -- they read DIFFERENT MEMORY. A pointer base
@@ -7686,7 +7813,7 @@ mod tests {
         );
         let lib = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: Some("0bd4d82a".into()),
             references: alloc::vec::Vec::new(),
         };
@@ -7697,7 +7824,7 @@ mod tests {
         let handle = (crate::resolver::REFERENCE_HANDLE_TABLE << 24) | (1 << 20) | 5;
         let refs = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: None,
             references: alloc::vec!["aaaaaaaa".into(), "0bd4d82a".into()],
         };
@@ -7747,7 +7874,7 @@ mod tests {
         );
         let lib = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: Some("0bd4d82a".into()),
             references: alloc::vec::Vec::new(),
         };
@@ -11880,7 +12007,7 @@ mod tests {
             roots: Vec::new(),
         };
         let qualifiers = DescQualifiers {
-            system_type: Some(system_type.0),
+            type_object_class: Some(system_type.0),
             ..DescQualifiers::default()
         };
         let bytes =
@@ -11952,7 +12079,7 @@ mod tests {
             roots: Vec::new(),
         };
         let qualifiers = DescQualifiers {
-            system_type: Some(system_type.0),
+            type_object_class: Some(system_type.0),
             ..DescQualifiers::default()
         };
         let bytes =
@@ -13428,7 +13555,7 @@ mod tests {
         };
         let qualifiers = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: None,
             references: alloc::vec![
                 alloc::string::String::from("aaaa0001"),

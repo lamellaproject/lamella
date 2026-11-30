@@ -406,7 +406,7 @@ pub fn live_intervals(func: &Function, live: &Liveness) -> Vec<Interval> {
                     mark(&mut lo, &mut hi, &mut defined, *a, term);
                 }
             }
-            Some(Terminator::Return(Some(v))) => mark(&mut lo, &mut hi, &mut defined, *v, term),
+            Some(Terminator::Allocation { object: v, .. } | Terminator::Return(Some(v))) => mark(&mut lo, &mut hi, &mut defined, *v, term),
             _ => {}
         }
         for v in 0..m {
@@ -801,7 +801,7 @@ fn each_terminator_use(terminator: &Option<Terminator>, mut f: impl FnMut(ValueI
             true_args.iter().for_each(|a| f(*a));
             false_args.iter().for_each(|a| f(*a));
         }
-        Some(Terminator::Return(Some(v))) => f(*v),
+        Some(Terminator::Allocation { object: v, .. } | Terminator::Return(Some(v))) => f(*v),
         _ => {}
     }
 }
@@ -813,7 +813,7 @@ fn successors(terminator: &Option<Terminator>) -> Vec<BlockId> {
         Some(Terminator::Jump { target, .. }) => succ.push(*target),
         Some(Terminator::Branch {
             if_true, if_false, ..
-        }) => {
+        } | Terminator::Allocation { success: if_true, exhausted: if_false, .. }) => {
             succ.push(*if_true);
             succ.push(*if_false);
         }

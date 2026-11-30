@@ -322,33 +322,31 @@ fn slot_store_byte(enc: &mut Encoder, rs: Reg, off: i32) {
     enc.sb(rs, far, 0);
 }
 
+/// Returns a base register and displacement for a pointer access. A displacement outside the
+/// signed 12-bit range needs a temporary distinct from the base and any live store value.
+fn pointer_operand(enc: &mut Encoder, base: Reg, off: i32, temp: Reg) -> (Reg, i32) {
+    if (-2048..=FRAME_IMM_MAX).contains(&off) {
+        return (base, off);
+    }
+    enc.li(temp, off);
+    enc.add(temp, temp, base);
+    (temp, 0)
+}
+
 /// `lw rd, off(base)` for an offset from a POINTER rather than from sp, extended past
 /// [`FRAME_IMM_MAX`]: a value type wider than 2 KB is copied word by word from the address it
 /// travels by. The far address is assembled in `rd`, or in [`far_scratch`] when `rd` is the base
 /// itself. Byte-identical to a bare `lw` in range.
 fn load_word_at(enc: &mut Encoder, rd: Reg, base: Reg, off: i32) {
-    if (-2048..=FRAME_IMM_MAX).contains(&off) {
-        enc.lw(rd, base, off);
-        return;
-    }
-    let at = if rd == base { far_scratch() } else { rd };
-    enc.li(at, off);
-    enc.add(at, at, base);
-    enc.lw(rd, at, 0);
+    let temp = if rd == base { far_scratch() } else { rd };
+    let (addr, imm) = pointer_operand(enc, base, off, temp);
+    enc.lw(rd, addr, imm);
 }
 
-/// `sw rs, off(base)` for an offset from a pointer, extended past [`FRAME_IMM_MAX`] through
-/// [`far_scratch`]: the twin of [`load_word_at`] for a result written through the caller's buffer.
-/// Byte-identical to a bare `sw` in range.
-fn store_word_at(enc: &mut Encoder, rs: Reg, base: Reg, off: i32) {
-    if (-2048..=FRAME_IMM_MAX).contains(&off) {
-        enc.sw(rs, base, off);
-        return;
-    }
-    let far = far_scratch();
-    enc.li(far, off);
-    enc.add(far, far, base);
-    enc.sw(rs, far, 0);
+/// Stores a word through a pointer using the caller's temporary for a far address.
+fn store_word_at(enc: &mut Encoder, rs: Reg, base: Reg, off: i32, temp: Reg) {
+    let (addr, imm) = pointer_operand(enc, base, off, temp);
+    enc.sw(rs, addr, imm);
 }
 
 /// Ends a block on `value`: control goes to `if_true` when it is nonzero and to `if_false`
@@ -516,16 +514,55 @@ fn emit_divisor_zero_test(enc: &mut Encoder, divisor: Reg, stubs: &mut CheckStub
     enc.branch(BranchCond::Eq, divisor, Reg::ZERO, zero);
 }
 
-/// [`emit_divisor_zero_test`] for a 64-bit divisor held in `low` and `high`; `scratch` takes their OR.
-fn emit_divisor_zero_test64(
+fn check_division_overflow_word(
     enc: &mut Encoder,
-    low: Reg,
-    high: Reg,
+    dividend: Reg,
+    divisor: Reg,
     scratch: Reg,
     stubs: &mut CheckStubs<Label>,
 ) {
-    enc.or(scratch, low, high);
+    let ok = enc.new_label();
+    let overflow = stubs.entry(InlineCheck::Overflow, || enc.new_label());
+    enc.li(scratch, i32::MIN);
+    enc.branch(BranchCond::Ne, dividend, scratch, ok);
+    enc.addi(scratch, divisor, 1);
+    enc.branch(BranchCond::Eq, scratch, Reg::ZERO, overflow);
+    enc.bind_label(ok);
+}
+
+fn emit_division_checks32(
+    enc: &mut Encoder,
+    op: BinOp,
+    dividend: Reg,
+    divisor: Reg,
+    scratch: Reg,
+    stubs: &mut CheckStubs<Label>,
+) {
+    if is_divide_op(op) {
+        emit_divisor_zero_test(enc, divisor, stubs);
+        if matches!(op, BinOp::DivSigned | BinOp::RemSigned) {
+            check_division_overflow_word(enc, dividend, divisor, scratch, stubs);
+        }
+    }
+}
+
+fn emit_division_checks64(
+    enc: &mut Encoder,
+    op: BinOp,
+    (lhs_low, lhs_high): (Reg, Reg),
+    (rhs_low, rhs_high): (Reg, Reg),
+    scratch: Reg,
+    stubs: &mut CheckStubs<Label>,
+) {
+    enc.or(scratch, rhs_low, rhs_high);
     emit_divisor_zero_test(enc, scratch, stubs);
+    if matches!(op, BinOp::DivSigned | BinOp::RemSigned) {
+        let ok = enc.new_label();
+        enc.branch(BranchCond::Ne, lhs_low, Reg::ZERO, ok);
+        enc.branch(BranchCond::Ne, rhs_low, rhs_high, ok);
+        check_division_overflow_word(enc, lhs_high, rhs_low, scratch, stubs);
+        enc.bind_label(ok);
+    }
 }
 
 /// Whether `value` is a float (`f32`/`f64`). The RV32IM/RV32E cores have no FPU, so every float op lowers
@@ -797,6 +834,14 @@ fn rewrite_pinvoke(func: &Function, externs: &mut Vec<alloc::string::String>) ->
     func
 }
 
+fn clamp_rectangular_count(enc: &mut Encoder, count: Reg, rank: usize, element_size: u32) {
+    let fits = enc.new_label();
+    enc.li(Reg::T1, crate::cil::max_rectangular_count(rank, element_size) as i32);
+    enc.branch(BranchCond::GeU, Reg::T1, count, fits);
+    enc.mv(count, Reg::T1);
+    enc.bind_label(fits);
+}
+
 /// Emits the `lamella_gc_alloc` call (a0 = size, a1 = &TypeDesc already set by the caller; result in
 /// a0). The flat path calls the fixed runtime address via a scratch register; the object path emits an
 /// `R_RISCV_CALL_PLT` to the interned extern (like [`emit_call`] of a `CallNative`). No allocator wired
@@ -807,6 +852,8 @@ fn emit_alloc_call(
     func_labels: &[Label],
     relocs: &mut Vec<(u32, u32)>,
     relocate: bool,
+    stubs: &mut CheckStubs<Label>,
+    exhausted: Option<Label>,
 ) -> Result<(), LowerError> {
     match alloc {
         AllocSite::None => Err(LowerError::Unsupported),
@@ -822,7 +869,17 @@ fn emit_alloc_call(
             relocate,
             EXTERN_SYMBOL_FLAG | symbol,
         ),
-    }
+    }?;
+    check_allocation_result(enc, stubs, exhausted);
+    Ok(())
+}
+
+fn check_allocation_result(enc: &mut Encoder, stubs: &mut CheckStubs<Label>, exhausted: Option<Label>) {
+    let failed = exhausted.unwrap_or_else(|| stubs.entry(InlineCheck::OutOfMemory, || enc.new_label()));
+    let allocated = enc.new_label();
+    enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, allocated);
+    enc.j(failed);
+    enc.bind_label(allocated);
 }
 
 /// Lowers a single [`Function`] to RV32IM machine code -- a one-function module.
@@ -1636,7 +1693,7 @@ fn lower_object_relocatable(
         tolerant,
         debug,
         qualifiers.string,
-        qualifiers.system_type,
+        qualifiers.type_object_class,
     )?;
     let method_records: Vec<(usize, MethodRecordInfo)> = method_records
         .into_iter()
@@ -2314,6 +2371,7 @@ fn lower_function_body(
                 let false_label = block_labels[if_false.index()];
                 branch_on_nonzero(enc, reg(*cond), index, *if_true, true_label, *if_false, false_label);
             }
+            Some(Terminator::Allocation { .. }) => return Err(LowerError::ControlFlowUnsupported),
             Some(Terminator::Unreachable) => enc.ebreak(),
             None => return Err(LowerError::ControlFlowUnsupported),
         }
@@ -2428,7 +2486,7 @@ fn lower_inst(
                 return Err(LowerError::Unsupported);
             }
             emit_null_test(enc, value_types, *base, reg(*base), stubs);
-            enc.lw(reg(result), reg(*base), field_offset(*offset)?);
+            load_word_at(enc, reg(result), reg(*base), *offset as i32);
         }
         Inst::NullCheck { object } => {
             emit_null_test(enc, value_types, *object, reg(*object), stubs)
@@ -2442,7 +2500,7 @@ fn lower_inst(
                 return Err(LowerError::Unsupported);
             }
             emit_null_test(enc, value_types, *base, reg(*base), stubs);
-            enc.sw(reg(*value), reg(*base), field_offset(*offset)?);
+            store_word_at(enc, reg(*value), reg(*base), *offset as i32, scratch());
         }
         Inst::FieldLoadNarrow {
             base,
@@ -2454,12 +2512,12 @@ fn lower_inst(
                 return Err(LowerError::Unsupported);
             }
             emit_null_test(enc, value_types, *base, reg(*base), stubs);
-            let off = field_offset(*offset)?;
+            let (addr, off) = pointer_operand(enc, reg(*base), *offset as i32, scratch());
             match (*size, *signed) {
-                (1, false) => enc.lbu(reg(result), reg(*base), off),
-                (1, true) => enc.lb(reg(result), reg(*base), off),
-                (2, false) => enc.lhu(reg(result), reg(*base), off),
-                (2, true) => enc.lh(reg(result), reg(*base), off),
+                (1, false) => enc.lbu(reg(result), addr, off),
+                (1, true) => enc.lb(reg(result), addr, off),
+                (2, false) => enc.lhu(reg(result), addr, off),
+                (2, true) => enc.lh(reg(result), addr, off),
                 _ => return Err(LowerError::Unsupported),
             }
         }
@@ -2473,10 +2531,10 @@ fn lower_inst(
                 return Err(LowerError::Unsupported);
             }
             emit_null_test(enc, value_types, *base, reg(*base), stubs);
-            let off = field_offset(*offset)?;
+            let (addr, off) = pointer_operand(enc, reg(*base), *offset as i32, scratch());
             match *size {
-                1 => enc.sb(reg(*value), reg(*base), off),
-                2 => enc.sh(reg(*value), reg(*base), off),
+                1 => enc.sb(reg(*value), addr, off),
+                2 => enc.sh(reg(*value), addr, off),
                 _ => return Err(LowerError::Unsupported),
             }
         }
@@ -2485,7 +2543,8 @@ fn lower_inst(
                 return Err(LowerError::Unsupported);
             }
             emit_null_test(enc, value_types, *base, reg(*base), stubs);
-            enc.addi(reg(result), reg(*base), field_offset(*offset)?);
+            let (addr, off) = pointer_operand(enc, reg(*base), *offset as i32, scratch());
+            enc.addi(reg(result), addr, off);
         }
         Inst::ArrayLoad {
             array,
@@ -2552,9 +2611,7 @@ fn lower_inst(
         }
         Inst::Binary { op, lhs, rhs } => {
             let (d, a, b) = (reg(result), reg(*lhs), reg(*rhs));
-            if is_divide_op(*op) {
-                emit_divisor_zero_test(enc, b, stubs);
-            }
+            emit_division_checks32(enc, *op, a, b, scratch(), stubs);
             match op {
                 BinOp::Add => enc.add(d, a, b),
                 BinOp::Sub => enc.sub(d, a, b),
@@ -2959,6 +3016,7 @@ fn lower_function_spilled(
                 relocate,
                 mc_off,
                 &mut stubs,
+                block.allocation_failure(*result).map(|b| block_labels[b.index()]),
             )?;
         }
         if let Some(&cil) = source_map.get(index).and_then(|b| b.last()) {
@@ -2973,7 +3031,7 @@ fn lower_function_spilled(
                         slot_load(enc, Reg::T0, sret_off);
                         for w in 0..slot_words(&func.value_types, *v) as i32 {
                             slot_load(enc, Reg::T1, slot(*v) + w * 4);
-                            store_word_at(enc, Reg::T1, Reg::T0, w * 4);
+                            store_word_at(enc, Reg::T1, Reg::T0, w * 4, far_scratch());
                         }
                         enc.mv(Reg::A0, Reg::T0);
                     } else {
@@ -3042,6 +3100,11 @@ fn lower_function_spilled(
                 let false_label = block_labels[if_false.index()];
                 slot_load(enc, Reg::T0, slot(*cond));
                 branch_on_nonzero(enc, Reg::T0, index, *if_true, true_label, *if_false, false_label);
+            }
+            Some(Terminator::Allocation { success, .. }) => {
+                if !falls_through(index, *success) {
+                    enc.j(block_labels[success.index()]);
+                }
             }
             Some(Terminator::Unreachable) => enc.ebreak(),
             None => return Err(LowerError::ControlFlowUnsupported),
@@ -3264,6 +3327,7 @@ fn lower_inst_spilled(
     relocate: bool,
     mc_off: i32,
     stubs: &mut CheckStubs<Label>,
+    exhausted: Option<Label>,
 ) -> Result<(), LowerError> {
     let (t0, t1, t2) = (Reg::T0, Reg::T1, Reg::T2);
     let scratch = spilled_scratch(profile);
@@ -3310,7 +3374,7 @@ fn lower_inst_spilled(
                     slot_load(enc, a2, slot(*rhs));
                     slot_load(enc, a3, slot(*rhs) + 4);
                     if is_divide_op(*op) {
-                        emit_divisor_zero_test64(enc, a2, a3, t0, stubs);
+                        emit_division_checks64(enc, *op, (Reg::A0, Reg::A1), (a2, a3), t0, stubs);
                     }
                     let target = EXTERN_SYMBOL_FLAG | intern_extern(externs, routine);
                     emit_call(enc, func_labels, relocs, relocate, target)?;
@@ -3349,18 +3413,14 @@ fn lower_inst_spilled(
             } else if matches!(profile, RiscvProfile::Rv32ec) && is_soft_int_binop(*op) {
                 slot_load(enc, Reg::A0, slot(*lhs));
                 slot_load(enc, Reg::A1, slot(*rhs));
-                if is_divide_op(*op) {
-                    emit_divisor_zero_test(enc, Reg::A1, stubs);
-                }
+                emit_division_checks32(enc, *op, Reg::A0, Reg::A1, t0, stubs);
                 let target = EXTERN_SYMBOL_FLAG | intern_extern(externs, soft_int_routine(*op));
                 emit_call(enc, func_labels, relocs, relocate, target)?;
                 slot_store(enc, Reg::A0, slot(result));
             } else {
                 slot_load(enc, t0, slot(*lhs));
                 slot_load(enc, t1, slot(*rhs));
-                if is_divide_op(*op) {
-                    emit_divisor_zero_test(enc, t1, stubs);
-                }
+                emit_division_checks32(enc, *op, t0, t1, t2, stubs);
                 match op {
                     BinOp::Add => enc.add(t0, t0, t1),
                     BinOp::Sub => enc.sub(t0, t0, t1),
@@ -3450,7 +3510,7 @@ fn lower_inst_spilled(
             if let Some(MirType::ValueType { size, .. }) = value_types.get(result.index()).copied() {
                 let full_words = size / 4;
                 let rem = size % 4;
-                field_offset(size.saturating_sub(1))?;
+                check_static_copy_size(size)?;
                 emit_static_addr(enc, t0, t1, owner, *offset, statics_ptr_pool, relocate)?;
                 for w in 0..full_words {
                     enc.lw(t1, t0, (w * 4) as i32);
@@ -3486,7 +3546,7 @@ fn lower_inst_spilled(
             if let Some(MirType::ValueType { size, .. }) = value_types.get(value.index()).copied() {
                 let full_words = size / 4;
                 let rem = size % 4;
-                field_offset(size.saturating_sub(1))?;
+                check_static_copy_size(size)?;
                 emit_static_addr(enc, t0, t1, owner, *offset, statics_ptr_pool, relocate)?;
                 for w in 0..full_words {
                     slot_load(enc, t1, slot(*value) + (w * 4) as i32);
@@ -3558,6 +3618,7 @@ fn lower_inst_spilled(
             slot_load(enc, t0, slot(*dim0));
             slot_load(enc, t1, slot(*dim1));
             emit_soft_mul32(enc, t2, t0, t1, scratch, profile);
+            clamp_rectangular_count(enc, t2, 2, *element_size);
             if element_size.is_power_of_two() {
                 enc.slli(t2, t2, element_size.trailing_zeros());
             } else {
@@ -3566,11 +3627,7 @@ fn lower_inst_spilled(
             }
             enc.addi(Reg::A0, t2, if has_descriptor { 12 } else { 8 });
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             if has_descriptor {
                 emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
                 enc.sw(t1, Reg::A0, 0);
@@ -3706,6 +3763,7 @@ fn lower_inst_spilled(
                 slot_load(enc, t1, slot(*d));
                 enc.mul(t0, t0, t1);
             }
+            clamp_rectangular_count(enc, t0, dims.len(), *element_size);
             if element_size.is_power_of_two() {
                 enc.slli(t0, t0, element_size.trailing_zeros());
             } else {
@@ -3714,11 +3772,7 @@ fn lower_inst_spilled(
             }
             enc.addi(Reg::A0, t0, if has_descriptor { header + 4 } else { header });
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             if has_descriptor {
                 emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
                 enc.sw(t1, Reg::A0, 0);
@@ -3867,7 +3921,7 @@ fn lower_inst_spilled(
                 for w in 0..full_words {
                     let foff = *offset + w * 4;
                     if ptr {
-                        enc.lw(t1, t0, field_offset(foff)?);
+                        load_word_at(enc, t1, t0, foff as i32);
                     } else {
                         slot_load(enc, t1, slot(*base) + foff as i32);
                     }
@@ -3876,7 +3930,8 @@ fn lower_inst_spilled(
                 for k in 0..rem {
                     let at = full_words * 4 + k;
                     if ptr {
-                        enc.lbu(t1, t0, field_offset(*offset + at)?);
+                        let (addr, off) = pointer_operand(enc, t0, (*offset + at) as i32, scratch);
+                        enc.lbu(t1, addr, off);
                     } else {
                         slot_load_byte(enc, t1, slot(*base) + (*offset + at) as i32);
                     }
@@ -3885,7 +3940,7 @@ fn lower_inst_spilled(
             } else if ptr {
                 slot_load(enc, t0, slot(*base));
                 emit_null_test(enc, value_types, *base, t0, stubs);
-                enc.lw(t1, t0, field_offset(*offset)?);
+                load_word_at(enc, t1, t0, *offset as i32);
                 slot_store(enc, t1, slot(result));
             } else {
                 slot_load(enc, t1, slot(*base) + *offset as i32);
@@ -3907,7 +3962,7 @@ fn lower_inst_spilled(
                     let foff = *offset + w * 4;
                     slot_load(enc, t1, slot(*value) + (w * 4) as i32);
                     if ptr {
-                        enc.sw(t1, t0, field_offset(foff)?);
+                        store_word_at(enc, t1, t0, foff as i32, scratch);
                     } else {
                         slot_store(enc, t1, slot(*base) + foff as i32);
                     }
@@ -3916,7 +3971,8 @@ fn lower_inst_spilled(
                     let at = full_words * 4 + k;
                     slot_load_byte(enc, t1, slot(*value) + at as i32);
                     if ptr {
-                        enc.sb(t1, t0, field_offset(*offset + at)?);
+                        let (addr, off) = pointer_operand(enc, t0, (*offset + at) as i32, scratch);
+                        enc.sb(t1, addr, off);
                     } else {
                         slot_store_byte(enc, t1, slot(*base) + (*offset + at) as i32);
                     }
@@ -3925,7 +3981,7 @@ fn lower_inst_spilled(
                 slot_load(enc, t0, slot(*base));
                 emit_null_test(enc, value_types, *base, t0, stubs);
                 slot_load(enc, t1, slot(*value));
-                enc.sw(t1, t0, field_offset(*offset)?);
+                store_word_at(enc, t1, t0, *offset as i32, scratch);
             } else {
                 slot_load(enc, t1, slot(*value));
                 slot_store(enc, t1, slot(*base) + *offset as i32);
@@ -3943,12 +3999,12 @@ fn lower_inst_spilled(
             } else {
                 slot_addr(enc, t0, slot(*base));
             }
-            let off = field_offset(*offset)?;
+            let (addr, off) = pointer_operand(enc, t0, *offset as i32, scratch);
             match (*size, *signed) {
-                (1, false) => enc.lbu(t1, t0, off),
-                (1, true) => enc.lb(t1, t0, off),
-                (2, false) => enc.lhu(t1, t0, off),
-                (2, true) => enc.lh(t1, t0, off),
+                (1, false) => enc.lbu(t1, addr, off),
+                (1, true) => enc.lb(t1, addr, off),
+                (2, false) => enc.lhu(t1, addr, off),
+                (2, true) => enc.lh(t1, addr, off),
                 _ => return Err(LowerError::Unsupported),
             }
             slot_store(enc, t1, slot(result));
@@ -3966,10 +4022,10 @@ fn lower_inst_spilled(
                 slot_addr(enc, t0, slot(*base));
             }
             slot_load(enc, t1, slot(*value));
-            let off = field_offset(*offset)?;
+            let (addr, off) = pointer_operand(enc, t0, *offset as i32, scratch);
             match *size {
-                1 => enc.sb(t1, t0, off),
-                2 => enc.sh(t1, t0, off),
+                1 => enc.sb(t1, addr, off),
+                2 => enc.sh(t1, addr, off),
                 _ => return Err(LowerError::Unsupported),
             }
         }
@@ -3977,7 +4033,8 @@ fn lower_inst_spilled(
             if is_pointer(value_types, *base) {
                 slot_load(enc, t0, slot(*base));
                 emit_null_test(enc, value_types, *base, t0, stubs);
-                enc.addi(t1, t0, field_offset(*offset)?);
+                let (addr, off) = pointer_operand(enc, t0, *offset as i32, scratch);
+                enc.addi(t1, addr, off);
             } else {
                 slot_addr(enc, t1, slot(*base) + *offset as i32);
             }
@@ -4087,11 +4144,7 @@ fn lower_inst_spilled(
                 (*payload_size + if has_descriptor { 4 } else { 0 }) as i32,
             );
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             if has_descriptor {
                 emit_desc_words_addr(enc, t0, t1, *handle, desc_label, desc_ptr_pool, relocate);
                 enc.sw(t0, Reg::A0, 0);
@@ -4106,11 +4159,7 @@ fn lower_inst_spilled(
             slot_load(enc, t0, slot(*proto));
             enc.lw(Reg::A1, t0, -4);
             enc.li(Reg::A0, (*payload_size + 4) as i32);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             slot_load(enc, t0, slot(*proto));
             enc.lw(t1, t0, -4);
             enc.sw(t1, Reg::A0, 0);
@@ -4124,11 +4173,7 @@ fn lower_inst_spilled(
             slot_load(enc, Reg::A1, slot(*descriptor));
             slot_load(enc, Reg::A0, slot(*payload_size));
             enc.addi(Reg::A0, Reg::A0, 4);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             slot_load(enc, t0, slot(*descriptor));
             enc.sw(t0, Reg::A0, 0);
             enc.addi(Reg::A0, Reg::A0, 4);
@@ -4181,11 +4226,7 @@ fn lower_inst_spilled(
             }
             enc.addi(Reg::A0, t0, if has_descriptor { 8 } else { 4 });
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-            emit_alloc_call(enc, alloc, func_labels, relocs, relocate)?;
-            let ok = enc.new_label();
-            enc.branch(BranchCond::Ne, Reg::A0, Reg::ZERO, ok);
-            enc.ebreak();
-            enc.bind_label(ok);
+            emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
             if has_descriptor {
                 emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
                 enc.sw(t1, Reg::A0, 0);
@@ -4216,6 +4257,9 @@ fn lower_inst_spilled(
                 relocate,
                 EXTERN_SYMBOL_FLAG | *symbol,
             )?;
+            if exhausted.is_some() || matches!(alloc, AllocSite::Extern(id) if id == *symbol) {
+                check_allocation_result(enc, stubs, exhausted);
+            }
             if first == 0 {
                 store_call_result(enc, slot, value_types, result);
             }
@@ -5504,12 +5548,10 @@ fn slot_words(value_types: &[MirType], value: ValueId) -> u32 {
         .map_or(0, |t| t.stack_slot_bytes() / 4)
 }
 
-/// Converts a field/element byte offset to the signed 12-bit immediate RISC-V `lw`/`sw`/`addi`
-/// take, or `Unsupported` if it does not fit. This backend does not materialize a large offset into
-/// the base register yet -- every struct/array layout it lowers is well within the 2 KiB reach.
-fn field_offset(offset: u32) -> Result<i32, LowerError> {
-    if offset <= 2047 {
-        Ok(offset as i32)
+/// A static value copy addresses every byte with a signed 12-bit displacement from its first byte.
+fn check_static_copy_size(size: u32) -> Result<(), LowerError> {
+    if size.saturating_sub(1) <= FRAME_IMM_MAX as u32 {
+        Ok(())
     } else {
         Err(LowerError::Unsupported)
     }
@@ -5828,10 +5870,8 @@ mod tests {
         }
     }
 
-    /// A reference-field round-trip: store 40 at `[base+4]`, load it back, add 2, store the 42
-    /// through a computed field address, and load it -- exercising FieldStore/FieldLoad/FieldAddr
-    /// and raw Store/Load over a pointer base. `base` is a ConstInt typed as an ObjectRef.
-    fn field_function() -> Function {
+    /// Loads the first field, adds two, and stores the result through the address of the next field.
+    fn field_function(first_offset: u32) -> Function {
         let i32t = MirType::I32;
         Function {
             params: Vec::new(),
@@ -5869,7 +5909,7 @@ mod tests {
                         ValueId(2),
                         Inst::FieldStore {
                             base: ValueId(0),
-                            offset: 4,
+                            offset: first_offset,
                             value: ValueId(1),
                         },
                     ),
@@ -5877,7 +5917,7 @@ mod tests {
                         ValueId(3),
                         Inst::FieldLoad {
                             base: ValueId(0),
-                            offset: 4,
+                            offset: first_offset,
                         },
                     ),
                     (ValueId(4), Inst::ConstInt { ty: i32t, value: 2 }),
@@ -5893,7 +5933,7 @@ mod tests {
                         ValueId(6),
                         Inst::FieldAddr {
                             base: ValueId(0),
-                            offset: 8,
+                            offset: first_offset + 4,
                         },
                     ),
                     (
@@ -5920,10 +5960,23 @@ mod tests {
 
     #[test]
     fn lowers_reference_field_access() {
-        let func = field_function();
+        let func = field_function(4);
         assert!(lamella_ir::verify(&func).is_ok());
         let code = lower(&func).expect("field access lowers to RV32IM");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn far_instance_fields_lower_on_both_register_profiles() {
+        let func = field_function(2048);
+        assert!(lamella_ir::verify(&func).is_ok());
+        for profile in [RiscvProfile::Rv32im, RiscvProfile::Rv32ec] {
+            let code = lower_module_profile(core::slice::from_ref(&func), profile)
+                .expect("a field past the immediate range has a computed address");
+            if profile == RiscvProfile::Rv32ec {
+                assert!(memory_accesses(&code).iter().all(|&(_, base, _)| base < 16));
+            }
+        }
     }
 
     #[test]
@@ -6504,7 +6557,7 @@ mod tests {
         };
         let lib_qualifiers = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: Some("0bd4d82a".into()),
             references: Vec::new(),
         };
@@ -6524,7 +6577,7 @@ mod tests {
         let reference_handle = (crate::resolver::REFERENCE_HANDLE_TABLE << 24) | (1 << 20) | 5;
         let prog_qualifiers = DescQualifiers {
             string: None,
-            system_type: None,
+            type_object_class: None,
             own: None,
             references: vec!["aaaaaaaa".into(), "0bd4d82a".into()],
         };
@@ -6614,7 +6667,7 @@ mod tests {
                 &[],
                 &DescQualifiers {
                     string: None,
-                    system_type: None,
+                    type_object_class: None,
                     own: Some("0bd4d82a".into()),
                     references: Vec::new(),
                 },
@@ -6632,7 +6685,7 @@ mod tests {
                 &[],
                 &DescQualifiers {
                     string: None,
-                    system_type: None,
+                    type_object_class: None,
                     own: None,
                     references: Vec::new(),
                 },

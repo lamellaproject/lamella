@@ -1,5 +1,7 @@
 //! Objects: property attributes and prototype chains.
 
+use alloc::collections::TryReserveError;
+
 use crate::{format, String, Vec};
 use crate::string_value::KeyText;
 use crate::value::{JsValue, ObjectId, SymbolId};
@@ -260,10 +262,9 @@ pub enum Callable {
 ///
 /// # THE WRITE BARRIER IS THE TYPE, NOT A RULE SOMEBODY FOLLOWS
 ///
-/// A realm costs a quarter of a megabyte before a line of JavaScript runs, and almost none of it is
-/// ever written -- measured: a typical program writes ONE realm object and the worst of 37,500
-/// conformance runs wrote five. So the realm belongs in flash, materialized per object on first
-/// write.
+/// A realm's properties would take much of a board's RAM before a line of JavaScript runs, and a
+/// program writes to few of the realm's objects. So the realm's tables are constant data, read where
+/// they lie, and an object's table is copied to RAM at the first write to it.
 ///
 /// **The failure mode of that design is a store that does not stick**: a write that reaches a
 /// flash-backed object, does nothing, and reports nothing. No crash, no refusal, no test failure
@@ -276,14 +277,14 @@ pub enum Callable {
 /// [`Store::as_slice`], which cannot mutate. A new mutating method that forgets the barrier does not
 /// compile, because there is nothing for it to write THROUGH.
 ///
-/// # IT COSTS NOTHING, WHICH IS WHY IT CAN LAND BEFORE THE TABLES DO
+/// # IT COSTS NOTHING
 ///
-/// `Store<T>` is 24 bytes -- exactly `Vec<T>` -- because the enum's discriminant fits a niche.
-/// Measured rather than hoped for: the alternative was a hand-packed representation needing
-/// `unsafe`, in a crate whose whole posture is that it does not.
+/// `Store<T>` is the size of `Vec<T>`, because the enum's discriminant fits a niche, and a test holds
+/// it to that. The alternative was a hand-packed representation needing `unsafe`, in a crate whose
+/// whole posture is that it does not.
 ///
-/// Every object is `Owned` today. The static arm exists, is exercised by tests, and waits for the
-/// build-time tables that will fill it.
+/// A built-in object's two stores are static, from the realm's tables. An object a program makes has
+/// owned ones, and so does a built-in object once something has written to it.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub(crate) enum Store<T: Clone + 'static> {
@@ -312,7 +313,8 @@ impl<T: Clone + 'static> Store<T> {
 
     /// Writing, and **the only way to obtain mutable access to the contents.**
     ///
-    /// A static store is copied into RAM here, once, and every later write finds it already owned.
+    /// A static store is copied into RAM at its first write, here or in [`Store::try_reserve`], and
+    /// every later write finds it already owned.
     pub(crate) fn owned(&mut self) -> &mut Vec<T> {
         if let Store::Static(items) = self {
             *self = Store::Owned(items.to_vec());
@@ -320,6 +322,24 @@ impl<T: Clone + 'static> Store<T> {
         match self {
             Store::Owned(items) => items,
             Store::Static(_) => unreachable!("a static store was just promoted"),
+        }
+    }
+
+    /// Room for `additional` more items, asked of the allocator in a way it can refuse; a refusal
+    /// leaves the store as it was. An owned store grows as a `Vec` grows. A static store is copied
+    /// into RAM here with that room, in one request of the size [`growth_bytes`] answers for a store
+    /// with room for none: the copy and the room are asked for together, and the items copied are a
+    /// built-in table's constant data, whose copies ask for nothing more.
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        match self {
+            Store::Owned(items) => items.try_reserve(additional),
+            Store::Static(items) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(grown_capacity(items.len().saturating_add(additional), 0))?;
+                copy.extend_from_slice(items);
+                *self = Store::Owned(copy);
+                Ok(())
+            }
         }
     }
 
@@ -878,13 +898,20 @@ pub(crate) struct ResidentObject {
 }
 
 /// The bytes a vector of `len` items with room for `capacity` asks for to take `additional` more,
-/// growing as a `Vec` grows (doubling, and never to fewer than four): 0 when it has room.
-fn growth_bytes(len: usize, capacity: usize, additional: usize, size: usize) -> usize {
+/// growing as a `Vec` grows: 0 when it has room. A static store has room for none, and
+/// [`Store::try_reserve`] asks for its copy at this size.
+pub(crate) fn growth_bytes(len: usize, capacity: usize, additional: usize, size: usize) -> usize {
     let needed = len.saturating_add(additional);
     if needed <= capacity {
         return 0;
     }
-    needed.max(capacity.saturating_mul(2)).max(4).saturating_mul(size)
+    grown_capacity(needed, capacity).saturating_mul(size)
+}
+
+/// The room a vector with room for `capacity` grows to when it needs `needed` items in all, as a
+/// `Vec` grows: doubling, and never to fewer than four.
+fn grown_capacity(needed: usize, capacity: usize) -> usize {
+    needed.max(capacity.saturating_mul(2)).max(4)
 }
 
 impl Object {
@@ -990,7 +1017,9 @@ impl Object {
         }
         if let Some(index) = key.as_array_index() {
             if index as usize == self.elements.len() {
-                self.named.owned().retain(|(k, _)| k.as_array_index() != Some(index));
+                if self.named.as_slice().iter().any(|(k, _)| k.as_array_index() == Some(index)) {
+                    self.named.owned().retain(|(k, _)| k.as_array_index() != Some(index));
+                }
                 self.elements.owned().push(Some(property));
                 while let Some(position) = {
                     let dense = self.elements.len() as u32;
@@ -1035,16 +1064,17 @@ impl Object {
     }
 
     /// Makes room for a new property under `key` in a way the heap can refuse, so that
-    /// [`Self::set_own`] then has nothing to grow. Answers whether the heap gave the room.
+    /// [`Self::set_own`] then has nothing to grow: on a built-in object whose table is still static,
+    /// the table's copy with that room. Answers whether the heap gave the room.
     #[must_use]
     pub(crate) fn reserve_for_new(&mut self, key: &PropertyKey) -> bool {
         if self.dense_slot(key).is_some() {
             return true;
         }
         if let Some(moved) = self.elements_appended_by(key) {
-            return self.elements.owned().try_reserve(moved).is_ok();
+            return self.elements.try_reserve(moved).is_ok();
         }
-        self.named.owned().try_reserve(1).is_ok()
+        self.named.try_reserve(1).is_ok()
     }
 
     /// When a new property under `key` lands at the end of the dense store: how many elements it
@@ -1141,13 +1171,12 @@ impl Object {
         self.elements.as_slice()
     }
 
-    /// Moves the named store into leaked memory and marks it static, so a test can build the object
-    /// a build-time table will emit.
+    /// Moves the named store into leaked memory and marks it static, so a test can build an object of
+    /// the kind the realm's tables make.
     ///
-    /// **TEST-ONLY, AND IT LEAKS ON PURPOSE.** `PropertyKey` and `Property` are not
-    /// const-constructible today -- see [`Store`] -- so leaking is the only way to obtain the
-    /// borrowed arm at all. The tables will be genuine `.rodata`; the ARM under test is the same
-    /// one, which is what makes a fixture built this way evidence about the real thing.
+    /// **TEST-ONLY, AND IT LEAKS ON PURPOSE.** A test's keys and properties are made at run time, so
+    /// leaking them is how it obtains the borrowed arm. The arm under test is the one the tables'
+    /// objects have, which is what makes a fixture built this way evidence about the real thing.
     #[cfg(test)]
     pub(crate) fn make_named_static_for_test(&mut self) {
         let items = self.named.as_slice().to_vec();
@@ -1156,11 +1185,10 @@ impl Object {
 
     /// Both property stores into leaked memory, for the same reason and with the same caveat.
     ///
-    /// **THE SECOND STORE IS NOT OPTIONAL AND MEASURING IS WHAT SAID SO.** Making the object TABLE
-    /// resident and leaving the stores owned reported **158,720 bytes** of property store on a host --
-    /// the whole of that cause, unmoved, and it is the dominant one. An `Object` living in flash and a
-    /// `Vec` hanging off it are two allocations, and only one of them is addressed by where the struct
-    /// lives.
+    /// **THE SECOND STORE IS NOT OPTIONAL.** An object whose struct is resident and whose stores are
+    /// owned still holds its properties in RAM, and they are the larger part of what a realm costs:
+    /// an `Object` living in flash and a `Vec` hanging off it are two allocations, and only one of
+    /// them is addressed by where the struct lives.
     #[cfg(test)]
     pub(crate) fn make_stores_static_for_test(&mut self) {
         self.make_named_static_for_test();
@@ -1219,7 +1247,7 @@ impl Object {
 mod the_write_barrier {
     use super::*;
 
-    /// The property list a build-time table would emit, standing in for one until the tables exist.
+    /// A property list in the shape of one of the realm's tables, standing in for one.
     fn static_named() -> &'static [(PropertyKey, Property)] {
         Box::leak(Box::new([(
             PropertyKey::from_str("shape"),

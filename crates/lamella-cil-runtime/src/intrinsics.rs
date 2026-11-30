@@ -1,7 +1,7 @@
 //! Runtime-native intrinsics: the Rust implementations a few BCL methods bind to.
 
 use crate::interp::{Session, Vm};
-use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, Module, TypeId};
+use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, LoadedAttribute, Module, NamedMember, TypeId};
 #[cfg(feature = "reflection")]
 use crate::module::param_attr_key;
 use crate::net::{Interest, NetResult};
@@ -6280,6 +6280,23 @@ pub fn monitor_try_enter(
     Ok(Some(Value::Int32(i32::from(vm.lock_try(obj.0, thread)))))
 }
 
+/// `System.Threading.Monitor.IsEnteredLock(object)` (behind `Monitor.IsEntered`): whether the running
+/// thread owns the object's lock, at any recursion depth -- `true` (an `int32` 1) from its `Enter` to
+/// the `Exit` that releases the outermost level, `false` (0) for a lock that is free or another
+/// thread's.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the argument is not an object reference.
+pub fn monitor_is_entered(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let obj = monitor_object(vm, module, args.first())?;
+    let thread = vm.current_thread_id();
+    Ok(Some(Value::Int32(i32::from(vm.lock_is_owner(obj.0, thread)))))
+}
+
 /// `System.Threading.Monitor.WaitLock(object)`: the running thread (which MUST own the lock)
 /// FULLY releases it, parks in the object's condition wait-set, and blocks until a `Pulse`/`PulseAll`
 /// moves it to the acquire-queue and a later release hands it the lock -- at which point it resumes
@@ -6477,6 +6494,11 @@ pub fn object_get_type(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<O
     let reference = match args.first() {
         Some(Value::Object(reference)) => *reference,
         Some(Value::Null) => return Err(Trap::NullReference),
+        Some(&Value::NativeInt(handle)) => {
+            let class = crate::interp::runtime_type_class_handle(module, handle as u64)
+                .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+            return Ok(Some(type_reference(vm, module, class)));
+        }
         _ => return Err(Trap::TypeMismatch(Opcode::Callvirt)),
     };
     let handle = vm
@@ -7051,8 +7073,8 @@ fn same_bits(a: CastPrim, b: CastPrim) -> bool {
 }
 
 /// Whether a value of primitive `from` widens to primitive `to` without loss, the table
-/// `Array.SetValue` and `Array.Copy` share (measured on .NET 8 for every pair of the twelve numeric
-/// primitives; `IntPtr` and `UIntPtr` widen to nothing but themselves).
+/// `Array.SetValue` and `Array.Copy` share, .NET's for every pair of the twelve numeric primitives
+/// (`IntPtr` and `UIntPtr` widen to nothing but themselves).
 fn widens(from: CastPrim, to: CastPrim) -> bool {
     const WIDENS: [u16; 14] = [
         0b00_0000_0000_0001, // Bool
@@ -7309,6 +7331,46 @@ pub fn type_is_enum(_vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
     type_kind_bit(module, args, |info| info.is_enum)
 }
 
+/// `System.RuntimeType.get_IsGenericType` (`Type.IsGenericType`): a generic type definition or a
+/// type constructed from one.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a recorded type handle.
+pub fn type_is_generic_type(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    type_kind_bit(module, args, |info| info.generic_definition || info.constructed_generic)
+}
+
+/// `System.RuntimeType.get_IsGenericTypeDefinition` (`Type.IsGenericTypeDefinition`): a type
+/// definition that owns generic parameters, never a type constructed from one.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a recorded type handle.
+pub fn type_is_generic_type_definition(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    type_kind_bit(module, args, |info| info.generic_definition)
+}
+
+/// `System.RuntimeType.get_ContainsGenericParameters` (`Type.ContainsGenericParameters`): whether
+/// the type names a generic parameter no argument has replaced. A definition names its own; every
+/// type this interpreter constructs is closed, so a constructed type names none.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a recorded type handle.
+pub fn type_contains_generic_parameters(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    type_kind_bit(module, args, |info| info.generic_definition)
+}
+
 /// `System.Type.get_IsValueType` (`Type.IsValueType`).
 ///
 /// # Errors
@@ -7394,40 +7456,76 @@ pub fn type_is_array(
     Ok(Some(Value::Int32(0)))
 }
 
-/// `System.Type.get_IsPointer` (`Type.IsPointer`): false, for the same reason `type_is_array`
-/// answers false -- a `Type` here is a `TypeDef` handle, and a pointer type is a `TypeSpec`.
-///
-/// KEPT AS A SEAM RATHER THAN A MANAGED `return false`, and that is the whole point of writing it
-/// this way: the constant belongs to the runtime's TYPE MODEL, not to the class library. When a
-/// `Type` can name a `TypeSpec`, this function and `type_is_array` become real together, and a
-/// managed constant would have had to be found and changed instead.
+/// `System.Type.get_IsPointer` (`Type.IsPointer`): whether the receiver names an unmanaged pointer
+/// type -- a `TypeSpec` (`typeof(int*)`) whose signature the loader recorded as a pointer shape.
+/// False for any other handle, a `TypeDef` among them.
 ///
 /// # Errors
 /// Never errors.
 pub fn type_is_pointer(
     _vm: &mut Vm,
-    _module: &Module,
-    _args: &[Value],
+    module: &Module,
+    args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    Ok(Some(Value::Int32(0)))
+    let pointer = matches!(args.first(), Some(&Value::NativeInt(handle))
+        if matches!(module.cast_elem(handle as u64), Some(CastElem::Pointer(_))));
+    Ok(Some(Value::Int32(i32::from(pointer))))
 }
 
-/// `System.Type.GetElementType()`: the array/pointer/byref element type, or null.
-///
-/// Null on this runtime, and the standard says null is the right answer rather than a failure:
-/// Partition IV gives the element type when the receiver represents an array, a pointer or an
-/// argument passed by reference, and specifies "Otherwise, returns null" for anything else. A
-/// `TypeDef` handle is none of those three, so every receiver reachable here takes the
-/// "otherwise" arm. Same seam reasoning as `type_is_pointer`.
+/// `System.Type.GetElementType()`: the element type of a pointer type (`typeof(int*)`'s is
+/// `typeof(int)`), as the handle of the type the pointer's recorded shape names; null for anything
+/// else. ECMA-335 6th ed IV.5.3 (System.Type.GetElementType) gives the element type when the receiver
+/// represents an array, a pointer or an argument passed by reference, and specifies "Otherwise,
+/// returns null". An array type's element is
+/// not answered here: `Type.IsArray` answers false for every type on this runtime, and the two answer
+/// together. A pointer whose element is itself a constructed type (`int**`, `int[]*`) has no handle
+/// to answer with, and answers null.
 ///
 /// # Errors
 /// Never errors.
 pub fn type_get_element_type(
     _vm: &mut Vm,
-    _module: &Module,
-    _args: &[Value],
+    module: &Module,
+    args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    Ok(Some(Value::Null))
+    let element = match args.first() {
+        Some(&Value::NativeInt(handle)) => match module.cast_elem(handle as u64) {
+            Some(CastElem::Pointer(element)) => element_handle(module, &element),
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(Some(element.map_or(Value::Null, |handle| Value::NativeInt(handle as i64))))
+}
+
+/// The handle of the type a recorded element shape names: a named type's own handle, or the class
+/// library's definition of a primitive, `void`, `string` or `object`. `None` for a constructed shape
+/// (a pointer, an array), which no handle names.
+fn element_handle(module: &Module, element: &CastElem) -> Option<u64> {
+    let name = match element {
+        CastElem::Named(handle) => return Some(*handle),
+        CastElem::Void => "System.Void",
+        CastElem::String => "System.String",
+        CastElem::Object => "System.Object",
+        CastElem::Prim(prim) => match prim {
+            CastPrim::Bool => "System.Boolean",
+            CastPrim::Char => "System.Char",
+            CastPrim::I1 => "System.SByte",
+            CastPrim::U1 => "System.Byte",
+            CastPrim::I2 => "System.Int16",
+            CastPrim::U2 => "System.UInt16",
+            CastPrim::I4 => "System.Int32",
+            CastPrim::U4 => "System.UInt32",
+            CastPrim::I8 => "System.Int64",
+            CastPrim::U8 => "System.UInt64",
+            CastPrim::F4 => "System.Single",
+            CastPrim::F8 => "System.Double",
+            CastPrim::I => "System.IntPtr",
+            CastPrim::U => "System.UIntPtr",
+        },
+        _ => return None,
+    };
+    module.type_handle_by_name(name)
 }
 
 /// `System.Type.IsAssignableFrom(Type)`: whether an instance of the receiver can be assigned from
@@ -7475,23 +7573,89 @@ pub fn type_is_assignable_from(
     Ok(Some(Value::Int32(i32::from(assignable))))
 }
 
-/// `System.Type.get_Assembly` (`Type.Assembly`): the declaring assembly, modeled as the
-/// asm-folded handle with a zero token (the assembly/module itself). The handle's high 32 bits
-/// carry the assembly id the type was folded with.
+/// `System.Type.get_Assembly` (`Type.Assembly`): the declaring assembly, modeled as its id in
+/// the high 32 bits (the id the type was folded with) and the Assembly row's token
+/// ([`ASSEMBLY_ROW`]) in the low. A pointer or array type belongs to the
+/// assembly of its element type, as .NET answers (`typeof(int*).Assembly` and
+/// `typeof(int[]).Assembly` are the class library's), whichever assembly's type specification
+/// named it; ECMA-335 6th ed IV.5.3's System.Type.Assembly is the assembly in which the type is
+/// declared, which it does not define for a pointer or an array.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
 #[cfg(feature = "reflection")]
 pub fn type_get_assembly(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let assembly_handle = (handle as u64) & 0xFFFF_FFFF_0000_0000;
+    let assembly_handle = (declaring_type_handle(module, handle as u64) & ASSEMBLY_ID) | ASSEMBLY_ROW;
     Ok(Some(Value::NativeInt(assembly_handle as i64)))
+}
+
+/// The handle of the type whose assembly declares the type `handle` names: for a pointer or array
+/// type, its innermost element type's defining handle (`int**` and `int*[]` are the class library's,
+/// as `int` is, and an element another assembly declares is that assembly's, as .NET answers;
+/// ECMA-335 6th ed IV.5.3's System.Type.Assembly, the assembly in which the type is
+/// declared, does not define it for a pointer or an array); for any other type, its defining handle;
+/// `handle` itself where no handle names the element.
+#[cfg(feature = "reflection")]
+fn declaring_type_handle(module: &Module, handle: u64) -> u64 {
+    let Some(mut shape) = canonical_reflect_handle(module, handle as i64) else {
+        return handle;
+    };
+    loop {
+        shape = match shape {
+            CastElem::Pointer(element) | CastElem::Array(element) | CastElem::MdArray { element, .. } => *element,
+            leaf => return element_handle(module, &leaf).unwrap_or(handle),
+        };
+    }
+}
+
+/// The high half of an asm-folded handle: the assembly id.
+#[cfg(feature = "reflection")]
+const ASSEMBLY_ID: u64 = 0xFFFF_FFFF_0000_0000;
+
+/// The low half of an `Assembly` value: the token of the Assembly table's one row (ECMA-335 6th
+/// ed II.22.2), beside the assembly's id. Never zero, so the class library's assembly, whose id is
+/// 0, is not the integer 0, which `brtrue` and `brfalse` read as a null reference (ECMA-335 6th ed
+/// III.3.18 and III.3.17).
+#[cfg(feature = "reflection")]
+const ASSEMBLY_ROW: u64 = 0x2000_0001;
+
+/// The low half of a `Module` value: the token of the Module table's one row (ECMA-335 6th ed
+/// II.22.30), beside the id of the assembly the module belongs to.
+#[cfg(feature = "reflection")]
+const MODULE_ROW: u64 = 0x0000_0001;
+
+/// `System.Type.Module` (`Type.Module`): the module that declares the type -- the one module of
+/// the assembly [`type_get_assembly`] answers for it, as that assembly's id with the Module row's
+/// token.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a type handle.
+#[cfg(feature = "reflection")]
+pub fn type_get_module(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let Some(Value::NativeInt(assembly)) = type_get_assembly(vm, module, args)? else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+    };
+    Ok(Some(Value::NativeInt((((assembly as u64) & ASSEMBLY_ID) | MODULE_ROW) as i64)))
+}
+
+/// `System.Reflection.Module.Assembly`: the assembly the receiver module belongs to, its handle with
+/// the Module row's token replaced by the Assembly row's.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a module handle.
+#[cfg(feature = "reflection")]
+pub fn module_get_assembly(_vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+    };
+    Ok(Some(Value::NativeInt((((handle as u64) & ASSEMBLY_ID) | ASSEMBLY_ROW) as i64)))
 }
 
 /// `System.Type.GetFields(BindingFlags)` (and the parameterless overload): the type's fields that
@@ -7750,6 +7914,27 @@ pub fn assembly_full_name(
     Ok(Some(alloc_str(vm, name)))
 }
 
+/// `Assembly.get_EntryPoint()`: the method the program entered, as a `MethodInfo`, for the assembly
+/// that carried it (the receiver `this` handle's assembly id, in its high 32 bits); null for every
+/// other assembly -- a class library, whatever methods it declares, has none (ECMA-334 2nd ed 4 and
+/// 10.1: an application is an assembly that has an entry point).
+///
+/// # Errors
+/// Never errors.
+#[cfg(feature = "reflection")]
+pub fn assembly_entry_point(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let asm = (reflect_handle(args.first()) as u64 >> 32) as u8;
+    let entry = module
+        .entry_method()
+        .filter(|_| module.entry_assembly() == Some(asm))
+        .and_then(|method| method_handle_of(module, method));
+    Ok(Some(entry.map_or(Value::Null, |handle| Value::NativeInt(handle as i64))))
+}
+
 /// `System.AppDomain.DomainFriendlyName()`: the ENTRY ASSEMBLY'S SIMPLE NAME, which is what .NET
 /// answers for `AppDomain.CurrentDomain.FriendlyName` (measured: a program built as `ad-oracle.dll`
 /// reports `ad-oracle`).
@@ -7784,9 +7969,10 @@ pub fn app_domain_friendly_name(
 /// load order (corlib, then each deployed library, then the program -- which is ascending assembly
 /// id).
 ///
-/// An `Assembly` handle is its assembly id in the high 32 bits with a zero token, the same shape
-/// `Type.get_Assembly` produces by masking a type handle -- so a handle from here and one reached
-/// through `typeof(T).Assembly` compare equal for the same assembly.
+/// An `Assembly` handle is its assembly id in the high 32 bits with the Assembly row's token
+/// ([`ASSEMBLY_ROW`]), the same shape `Type.get_Assembly` produces from a type handle -- so a
+/// handle from here and one reached through `typeof(T).Assembly` compare equal for the same
+/// assembly.
 ///
 /// # Errors
 /// Never errors.
@@ -7799,7 +7985,7 @@ pub fn app_domain_assemblies(
     let elements: Vec<Value> = module
         .assembly_ids()
         .into_iter()
-        .map(|asm| Value::NativeInt(((u64::from(asm)) << 32) as i64))
+        .map(|asm| Value::NativeInt(((u64::from(asm) << 32) | ASSEMBLY_ROW) as i64))
         .collect();
     let array = vm.heap_mut().alloc_array(elements);
     Ok(Some(Value::Object(array)))
@@ -8639,18 +8825,22 @@ fn reflected_dispatch(
 ) -> Option<crate::module::MethodId> {
     let method = module.resolve_by_handle(handle);
     let is_virtual = module.method_attrs(handle).is_some_and(|attrs| attrs & 0x0040 != 0);
-    let &Value::Object(this) = target else {
-        return method;
-    };
     if !is_virtual {
         return method;
     }
+    let runtime_type = match *target {
+        Value::Object(this) => crate::interp::receiver_type_id(module, vm, this),
+        Value::NativeInt(value) => crate::interp::reflection_class_of(module, value as u64),
+        _ => return method,
+    };
     let asm = (handle >> 32) as u8;
     let token = lamella_token::Token(handle as u32);
-    let runtime_type = crate::interp::receiver_type_id(module, vm, this);
     let explicit_override =
         runtime_type.and_then(|type_id| module.explicit_override(asm, type_id, token));
-    let sig_key = module.call_target(asm, token).map(|(key, _)| key);
+    let sig_key = module
+        .call_target(asm, token)
+        .map(|(key, _)| key)
+        .or_else(|| module.abstract_method_sig(handle));
     crate::interp::resolve_callvirt(module, method, sig_key, runtime_type, explicit_override)
 }
 
@@ -8833,12 +9023,33 @@ fn materialize_attr_value(vm: &mut Vm, module: &Module, value: &AttrValue) -> Re
         AttrValue::R4(_) | AttrValue::R8(_) => Value::Null,
         AttrValue::Str(units) => Value::Object(vm.heap_mut().alloc_string(units)?),
         AttrValue::Type(handle) => type_reference(vm, module, *handle),
-        AttrValue::Array(elements) => {
+        AttrValue::Array { element, elements } => {
+            let packed = match element {
+                CastElem::Prim(prim) => Some(*prim),
+                CastElem::Named(handle) => module.enum_underlying_prim_by_handle(*handle),
+                _ => None,
+            }
+            .and_then(CastPrim::prim_kind)
+            .filter(|kind| kind.packable());
+            let whole = packed == Some(crate::object::PrimKind::I8);
             let values: Vec<Value> = elements
                 .iter()
-                .map(|element| materialize_attr_value(vm, module, element))
+                .map(|element| match element {
+                    AttrValue::Int { value, .. } if whole => Ok(Value::Int64(*value)),
+                    element => materialize_attr_value(vm, module, element),
+                })
                 .collect::<Result<Vec<Value>, Trap>>()?;
-            Value::Object(vm.heap_mut().alloc_array(values))
+            let element_type = element_handle(module, element).unwrap_or(0);
+            Value::Object(match packed {
+                Some(kind) => {
+                    let array = vm.heap_mut().alloc_packed_array(kind, values.len(), element_type);
+                    for (index, value) in values.into_iter().enumerate() {
+                        vm.heap_mut().array_set(array, index, value);
+                    }
+                    array
+                }
+                None => vm.heap_mut().alloc_typed_array(values, element_type),
+            })
         }
         AttrValue::Null => Value::Null,
     })
@@ -8863,18 +9074,34 @@ fn instantiate_attribute(
     for argument in &attribute.positional {
         ctor_args.push(materialize_attr_value(vm, module, argument)?);
     }
-    Session::new(module, attribute.ctor, ctor_args)?.run(module, vm)?;
-    for (slot, value) in &attribute.named_fields {
+    run_attribute_code(vm, module, attribute.ctor, ctor_args)?;
+    for (member, value) in &attribute.named {
         let materialized = materialize_attr_value(vm, module, value)?;
-        vm.heap_mut()
-            .set_instance_field(instance, *slot, materialized);
-    }
-    for (setter, value) in &attribute.named_properties {
-        let materialized = materialize_attr_value(vm, module, value)?;
-        Session::new(module, *setter, alloc::vec![Value::Object(instance), materialized])?
-            .run(module, vm)?;
+        match *member {
+            NamedMember::Field(slot) => {
+                vm.heap_mut().set_instance_field(instance, slot, materialized);
+            }
+            NamedMember::Property(setter) => {
+                Session::new(module, setter, alloc::vec![Value::Object(instance), materialized])?
+                    .run(module, vm)?;
+            }
+        }
     }
     Ok(instance)
+}
+
+/// Runs an attribute's constructor to completion on a session of its own. An exception the
+/// constructor raises and does not catch reaches the reader's caller as itself, as .NET raises
+/// it (ECMA-334 2nd ed 24.3.2: the steps that retrieve an attribute instance "either result in an
+/// exception, or produce an instance"): it is held on the `Vm` and returned as
+/// [`Trap::RaisedInNestedRun`], which the handler search answers with that exception.
+fn run_attribute_code(vm: &mut Vm, module: &Module, method: crate::module::MethodId, args: Vec<Value>) -> Result<(), Trap> {
+    match Session::new(module, method, args)?.run(module, vm) {
+        Ok(_) => Ok(()),
+        #[cfg(feature = "exceptions")]
+        Err(Trap::UnhandledException(_)) if vm.hold_raised_in_nested_run() => Err(Trap::RaisedInNestedRun),
+        Err(trap) => Err(trap),
+    }
 }
 
 /// `Type.GetPropertyCustomAttributes(string, bool)`: the custom attributes of the type's named
@@ -8975,7 +9202,274 @@ pub fn get_custom_attributes(
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let attributes = module.custom_attributes_of(handle as u64);
+    let attributes = selected_attributes(module, handle as u64, None, inherit_argument(args.get(1)));
+    attribute_instances(vm, module, &attributes, object_array_element(module))
+}
+
+/// The `inherit` argument of an attribute read: `true` only for a passed nonzero `bool` (a reader
+/// called with the receiver alone does not inherit).
+fn inherit_argument(argument: Option<&Value>) -> bool {
+    matches!(argument, Some(&Value::Int32(value)) if value != 0)
+}
+
+/// The element type of an `object[]` result: `System.Object`'s handle, so the array is an `object[]`
+/// and not an `Attribute[]` or an `int[]` to a type test, as on .NET (ECMA-335 6th
+/// ed IV.5.5's MemberInfo has no attribute readers); `0` (an untyped array) only in a module that
+/// records no `System.Object`.
+fn object_array_element(module: &Module) -> u64 {
+    module.type_handle_by_name("System.Object").unwrap_or(0)
+}
+
+/// `MemberInfo.GetCustomAttributesCore(Type, bool)` (corlib-internal, behind
+/// `GetCustomAttributes(Type, bool)` and `Attribute.GetCustomAttributes`): the attributes applied to
+/// the receiver whose type the filter type is assignable from -- the filter itself, a class derived
+/// from it, or a type implementing it -- constructed in application order. Only those are
+/// constructed. The array's element type is the filter type, as on .NET (`typeof(T)
+/// .GetCustomAttributes(typeof(MarkAttribute), false)` is a `MarkAttribute[]`), except that a
+/// value-type filter gives an `object[]`; ECMA-335 6th ed IV.5.5's MemberInfo has no such reader.
+/// The receiver is any handle the unfiltered reader takes.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver or the filter is not a handle; propagates a [`Trap`] from
+/// running an attribute's constructor.
+#[cfg(feature = "reflection")]
+pub fn get_custom_attributes_of_type(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let (Some(&Value::NativeInt(handle)), Some(&Value::NativeInt(filter))) = (args.first(), args.get(1)) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let filter_type = module.type_id_by_handle(filter as u64);
+    let inherit = inherit_argument(args.get(2));
+    let attributes = match filter_type {
+        Some(filter_type) => selected_attributes(module, handle as u64, Some(filter_type), inherit),
+        None => Vec::new(),
+    };
+    let element_type = match filter_type {
+        Some(filter_type) if !module.type_is_value_type(filter_type) => filter as u64,
+        _ => object_array_element(module),
+    };
+    attribute_instances(vm, module, &attributes, element_type)
+}
+
+/// `MemberInfo.IsDefinedCore(Type, bool)` (corlib-internal, behind `IsDefined` and
+/// `Attribute.IsDefined`): whether the receiver carries an attribute the filtered reader would
+/// select. Nothing is constructed: the answer is read from the recorded attributes, so a
+/// constructor that throws or has side effects does not run, as on .NET (ECMA-335
+/// 6th ed IV.5.5's MemberInfo has no IsDefined).
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver or the filter is not a handle.
+#[cfg(feature = "reflection")]
+pub fn is_custom_attribute_defined(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let (Some(&Value::NativeInt(handle)), Some(&Value::NativeInt(filter))) = (args.first(), args.get(1)) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let inherit = inherit_argument(args.get(2));
+    let defined = module.type_id_by_handle(filter as u64).is_some_and(|filter_type| {
+        !selected_attributes(module, handle as u64, Some(filter_type), inherit).is_empty()
+    });
+    Ok(Some(Value::Int32(i32::from(defined))))
+}
+
+/// The recorded attributes a read of `handle` selects: those applied to the target itself, in
+/// application order, then -- with `inherit` -- those of each target it inherits from, nearest
+/// first ([`attribute_ancestors`]), as .NET selects them: an attribute an ancestor
+/// carries is left out when its class's `[AttributeUsage]` says `Inherited = false`, or when its class
+/// allows one attribute to a target and an attribute of exactly that class was already selected from
+/// a nearer target (the two named parameters: ECMA-334 2nd ed 24.1.1; walking an inherited one up
+/// the chain: ECMA-335 6th ed IV.5.3, System.AttributeUsageAttribute.Inherited). With a `filter`,
+/// only those whose type the filter type is assignable from
+/// (`Type.IsAssignableFrom`: the filter itself, a class derived from it, or a type implementing it).
+fn selected_attributes(module: &Module, handle: u64, filter: Option<TypeId>, inherit: bool) -> Vec<&LoadedAttribute> {
+    let mut selected: Vec<&LoadedAttribute> = module.custom_attributes_of(handle).iter().collect();
+    if inherit {
+        for ancestor in attribute_ancestors(module, handle) {
+            for attribute in module.custom_attributes_of(ancestor) {
+                let (inherited, allow_multiple) = module.attribute_usage(attribute.type_id);
+                if !inherited
+                    || (!allow_multiple && selected.iter().any(|chosen| chosen.type_id == attribute.type_id))
+                {
+                    continue;
+                }
+                selected.push(attribute);
+            }
+        }
+    }
+    selected.retain(|attribute| {
+        filter.is_none_or(|filter| {
+            module.is_subtype(attribute.type_id, filter) || module.implements_interface(attribute.type_id, filter)
+        })
+    });
+    selected
+}
+
+/// The handles an inheriting attribute read of `handle` also reads, nearest first, as .NET
+/// walks them: for a type, each base type up to but not including `System.Object`; for a
+/// virtual method, each method it overrides ([`method_ancestors`]; ECMA-335 6th ed II.10.3.1); for a
+/// property or an event, the member of the same name declared where each method its accessor
+/// overrides is declared; for a parameter, the parameter at the same position of each method its
+/// method overrides. Nothing for a field. The managed `PropertyInfo`, `EventInfo` and
+/// `ParameterInfo` readers pass no `inherit` here, since on .NET those readers do not walk; the
+/// `System.Attribute` statics do.
+fn attribute_ancestors(module: &Module, handle: u64) -> Vec<u64> {
+    let mut ancestors = Vec::new();
+    if handle >> 63 != 0 {
+        let method = handle & 0x0000_00FF_FFFF_FFFF;
+        let sequence = ((handle >> 40) & 0xFFFF) as u16;
+        return attribute_ancestors(module, method)
+            .into_iter()
+            .map(|parent| crate::module::param_attr_key(parent, sequence))
+            .collect();
+    }
+    let token = lamella_token::Token(handle as u32);
+    match token.table() {
+        0x01 | 0x02 | 0x1B => {
+            let mut walk = module.type_id_by_handle(handle).and_then(|type_id| module.type_base(type_id));
+            while let Some(base) = walk {
+                if module.type_full_name(base) == Some("System.Object") {
+                    break;
+                }
+                if let Some(base_handle) = module.type_handle_of(base) {
+                    ancestors.push(base_handle);
+                }
+                walk = module.type_base(base);
+            }
+        }
+        0x06 => {
+            ancestors.extend(method_ancestors(module, handle).into_iter().map(|(parent, _)| parent));
+        }
+        0x17 | 0x14 => {
+            let property = token.table() == 0x17;
+            let Some((owner, name)) = module.member_row_owner(handle) else {
+                return ancestors;
+            };
+            let prefixes: [&str; 2] = if property { ["get_", "set_"] } else { ["add_", "remove_"] };
+            let Some(accessor) = prefixes
+                .iter()
+                .find_map(|prefix| module.type_method_handle(owner, &alloc::format!("{prefix}{name}")))
+            else {
+                return ancestors;
+            };
+            for (_, declaring) in method_ancestors(module, accessor) {
+                let row = module.type_handle_of(declaring).and_then(|declaring| {
+                    if property {
+                        module.type_property_handle(declaring, name)
+                    } else {
+                        module.type_event_handle(declaring, name)
+                    }
+                });
+                if let Some(row) = row {
+                    ancestors.push(row);
+                }
+            }
+        }
+        _ => {}
+    }
+    ancestors
+}
+
+/// `MethodAttributes.NewSlot` (ECMA-335 6th ed II.23.1.10): the method starts a vtable slot of its
+/// own, so it overrides nothing.
+const METHOD_NEW_SLOT: u32 = 0x0100;
+
+/// `MethodAttributes.Abstract` (ECMA-335 6th ed II.23.1.10).
+const METHOD_ABSTRACT: u32 = 0x0400;
+
+/// The definitions the method whose asm-folded `MethodDef` token is `handle` overrides, nearest
+/// first, each with the type that declares it: the walk .NET's inheriting read makes, base type by
+/// base type.
+/// A definition not marked `newslot` overrides the inherited
+/// virtual method of the same name and signature, and one marked `newslot` starts a new one
+/// (ECMA-335 6th ed II.10.3.1). An override takes the slot of the method it overrides, so a base's
+/// vtable entry at that slot, when that base declares it, is the next definition. An ABSTRACT
+/// method has no body and so no vtable entry here (abstract calls dispatch by signature), so an
+/// abstract method a base declares is the next definition in its place when its dispatch signature
+/// is one the method's own type dispatches to the method -- the name-and-parameter-types key an
+/// abstract call is dispatched by, so overloads that differ in a parameter's array or element type
+/// stay apart. A `newslot` definition starts its slot, so the walk ends with it; a method with no
+/// slot is not virtual and overrides nothing.
+fn method_ancestors(module: &Module, handle: u64) -> Vec<(u64, TypeId)> {
+    let mut ancestors = Vec::new();
+    let Some(method) = module.resolve((handle >> 32) as u8, lamella_token::Token(handle as u32)) else {
+        return ancestors;
+    };
+    let Some(slot) = module.method_slot(method) else {
+        return ancestors;
+    };
+    if starts_its_slot(module, handle) {
+        return ancestors;
+    }
+    let Some(owner) = module.method_type(method) else {
+        return ancestors;
+    };
+    let mut walk = module.type_base(owner);
+    while let Some(base) = walk {
+        let declared = abstract_declaration(module, base, owner, method)
+            .or_else(|| {
+                module
+                    .vtable_entry(base, slot)
+                    .filter(|&parent| module.method_type(parent) == Some(base))
+                    .and_then(|parent| method_handle_of(module, parent))
+            });
+        if let Some(parent) = declared {
+            ancestors.push((parent, base));
+            if starts_its_slot(module, parent) {
+                break;
+            }
+        }
+        walk = module.type_base(base);
+    }
+    ancestors
+}
+
+/// Whether the method whose asm-folded `MethodDef` token is `handle` was declared `newslot`.
+fn starts_its_slot(module: &Module, handle: u64) -> bool {
+    module.method_attrs(handle).is_some_and(|attributes| attributes & METHOD_NEW_SLOT != 0)
+}
+
+/// The asm-folded `MethodDef` token of the abstract method `declaring` declares that `method`, of
+/// type `owner`, overrides: the one whose recorded dispatch signature `owner` dispatches to `method`
+/// ([`Module::sig_dispatch`]), so the match is by name and signature, as an override's is (ECMA-335
+/// 6th ed II.10.3.1); `None` if `declaring` declares no such abstract method.
+fn abstract_declaration(
+    module: &Module,
+    declaring: TypeId,
+    owner: TypeId,
+    method: crate::module::MethodId,
+) -> Option<u64> {
+    let declaring = module.type_handle_of(declaring)?;
+    module.type_methods(declaring).into_iter().map(|entry| entry.handle).find(|&candidate| {
+        module.method_attrs(candidate).is_some_and(|attributes| attributes & METHOD_ABSTRACT != 0)
+            && module
+                .abstract_method_sig(candidate)
+                .is_some_and(|signature| module.sig_dispatch(owner, signature) == Some(method))
+    })
+}
+
+/// The asm-folded `MethodDef` token `method` was recorded under for reflection: the entry of its
+/// declaring type's method list that resolves to it.
+fn method_handle_of(module: &Module, method: crate::module::MethodId) -> Option<u64> {
+    let declaring = module.type_handle_of(module.method_type(method)?)?;
+    module.type_methods(declaring).into_iter().map(|entry| entry.handle).find(|&handle| {
+        module.resolve((handle >> 32) as u8, lamella_token::Token(handle as u32)) == Some(method)
+    })
+}
+
+/// Constructs each of `attributes` in order and returns them in a new array whose element type is
+/// `element_type` (`0`: `object`).
+fn attribute_instances(
+    vm: &mut Vm,
+    module: &Module,
+    attributes: &[&LoadedAttribute],
+    element_type: u64,
+) -> Result<Option<Value>, Trap> {
     #[cfg(feature = "gc")]
     vm.suspend_collection();
     let mut elements: Vec<Value> = Vec::with_capacity(attributes.len());
@@ -8990,12 +9484,62 @@ pub fn get_custom_attributes(
         }
     }
     let result = outcome.map(|()| {
-        let array = vm.heap_mut().alloc_array(elements);
+        let array = vm.heap_mut().alloc_typed_array(elements, element_type);
         Some(Value::Object(array))
     });
     #[cfg(feature = "gc")]
     vm.resume_collection();
     result
+}
+
+/// `Type.GetPropertyRow(string)` (corlib-internal): the asm-folded `Property` token of the type's
+/// named property -- the handle the managed `PropertyInfo` reads its attributes through, as a
+/// handle-backed member does -- or null if the type records no such property.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a type handle.
+#[cfg(feature = "reflection")]
+pub fn type_get_property_row(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(type_handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    Ok(Some(
+        string_value(vm, args.get(1))
+            .and_then(|name| module.type_property_handle(type_handle as u64, &name))
+            .map_or(Value::Null, |row| Value::NativeInt(row as i64)),
+    ))
+}
+
+/// `Type.GetEventRow(string)` (corlib-internal): the asm-folded `Event` token of the type's named
+/// event, which the managed `EventInfo` reads its attributes through, or null if there is none.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a type handle.
+#[cfg(feature = "reflection")]
+pub fn type_get_event_row(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(type_handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    Ok(Some(
+        string_value(vm, args.get(1))
+            .and_then(|name| module.type_event_handle(type_handle as u64, &name))
+            .map_or(Value::Null, |row| Value::NativeInt(row as i64)),
+    ))
+}
+
+/// `MethodBase.GetParameterRow(int)` (corlib-internal): the key the loader recorded the attributes
+/// of this method's parameter `position` under ([`param_attr_key`]; `-1` is the return value), which
+/// the managed `ParameterInfo` reads its attributes through.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a method handle or the position is not an `Int32`.
+#[cfg(feature = "reflection")]
+pub fn method_get_parameter_row(_vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let (Some(&Value::NativeInt(method_handle)), Some(&Value::Int32(position))) = (args.first(), args.get(1)) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let sequence = position.saturating_add(1).max(0) as u16;
+    Ok(Some(Value::NativeInt(param_attr_key(method_handle as u64, sequence) as i64)))
 }
 
 /// `System.Type.GetField(string)`: the `FieldInfo` for the named field of the type the receiver
@@ -9970,8 +10514,8 @@ mod tests {
         assert_eq!(vm.heap().delegate_invocations(right), Some(&[(Value::Null, 8)][..]));
     }
 
-    /// The bit table in [`widens`] answers exactly the relation it encodes -- the widening .NET 8
-    /// applies to Array.SetValue and Array.Copy, measured for every pair of the twelve numeric
+    /// The bit table in [`widens`] answers exactly the relation it encodes -- the widening .NET
+    /// applies to Array.SetValue and Array.Copy, for every pair of the twelve numeric
     /// primitives -- for all fourteen kinds, both ends included.
     #[test]
     fn widens_is_dotnets_widening_relation() {
@@ -10349,6 +10893,8 @@ mod tests {
                 is_abstract: false,
                 is_public: true,
                 base_handle: 0,
+                generic_definition: false,
+                constructed_generic: false,
             },
         );
 

@@ -15,6 +15,8 @@ pub enum VerifyError {
     MissingTerminator(BlockId),
     /// A branch names a block that does not exist.
     BadBlockRef(BlockId),
+    /// An allocation branch names no allocation in its block.
+    BadAllocationBranch(BlockId),
     /// A value id is out of range, or used before it is defined.
     UndefinedValue(ValueId),
     /// A value is defined by more than one parameter or instruction.
@@ -68,7 +70,15 @@ pub fn verify(func: &Function) -> Result<(), Vec<VerifyError>> {
         }
         match &block.terminator {
             None => errors.push(VerifyError::MissingTerminator(block_id)),
-            Some(terminator) => check_terminator(func, &defined, terminator, &mut errors),
+            Some(terminator) => {
+                if let Terminator::Allocation { object, .. } = terminator
+                    && !block.insts.iter().any(|(v, i)| v == object
+                        && (i.is_heap_allocation() || matches!(i, Inst::CallNative { .. })))
+                {
+                    errors.push(VerifyError::BadAllocationBranch(block_id));
+                }
+                check_terminator(func, &defined, terminator, &mut errors);
+            }
         }
     }
 
@@ -480,6 +490,13 @@ fn check_terminator(
             }
             check_branch(func, defined, *if_true, true_args, errors);
             check_branch(func, defined, *if_false, false_args, errors);
+        }
+        Terminator::Allocation { object, success, exhausted } => {
+            if let Some(ty) = use_value(func, defined, *object, errors) {
+                expect(MirType::ObjectRef, ty, errors);
+            }
+            check_branch(func, defined, *success, &[], errors);
+            check_branch(func, defined, *exhausted, &[], errors);
         }
         Terminator::Return(value) => {
             let found = match value {

@@ -63,7 +63,7 @@ namespace System.Reflection
         [Lamella.Runtime.RuntimeProvided] internal Type GetParameterType(int index) { return null; }
         [Lamella.Runtime.RuntimeProvided] internal string GetParameterName(int index) { return null; }
 
-        [Lamella.Runtime.RuntimeProvided] internal object[] GetParameterCustomAttributes(int position, bool inherit) { return null; }
+        [Lamella.Runtime.RuntimeProvided] internal MemberInfo GetParameterRow(int position) { return null; }
 
         public bool IsPublic { [Lamella.Runtime.RuntimeProvided] get { return false; } }
 

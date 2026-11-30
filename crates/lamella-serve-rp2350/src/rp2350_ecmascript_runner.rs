@@ -98,15 +98,6 @@ fn monotonic_millis() -> f64 {
     crate::systick_clock::now_ms() as f64
 }
 
-/// Runs `body` with the serve tier's own heap: what the serve tier allocates when the engine calls
-/// into it -- a frame read, a frame sent -- is the serve tier's to keep, not the run's.
-fn in_the_serve_tiers_heap<T>(body: impl FnOnce() -> T) -> T {
-    let in_run = crate::run_heap::to_serve();
-    let answer = body();
-    crate::run_heap::resume(in_run);
-    answer
-}
-
 /// Where `print`'s line goes: to the host, with its line ending, and no copy of the line made.
 fn print_line(line: &str) {
     send_output_pieces(output::STDOUT, &[line, "\n"]);
@@ -116,10 +107,11 @@ fn print_line(line: &str) {
 static POLLS: AtomicU32 = AtomicU32::new(0);
 static POLL_CYCLES: AtomicU32 = AtomicU32::new(0);
 
-/// The engine's poll at its safe points: the serve tier's, counted with the cycles it takes.
+/// The engine's poll at its safe points: the serve tier's, counted with the cycles it takes. What the
+/// serve tier allocates there -- a frame read, a frame sent -- it allocates in its own heap.
 fn poll() -> bool {
     let started = crate::cycles::now();
-    let stop = in_the_serve_tiers_heap(crate::bundle_serve::poll_during_run);
+    let stop = crate::bundle_serve::poll_during_run();
     POLL_CYCLES.fetch_add(crate::cycles::now().wrapping_sub(started), Ordering::Relaxed);
     POLLS.fetch_add(1, Ordering::Relaxed);
     stop

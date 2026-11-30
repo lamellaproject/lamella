@@ -21,7 +21,7 @@ use lamella_cil::{Opcode, Operand};
 #[cfg(feature = "exceptions")]
 use lamella_cil::EhKind;
 use lamella_metadata::{
-    Assembly, AttrArg, ConstantValue, Method, MethodSig, SigType, TargetLayout, TypeDef,
+    Assembly, AttrArg, AttrElement, ConstantValue, Method, MethodSig, SigType, TargetLayout, TypeDef,
     TypeLayout, TypeName, decode_custom_attribute, layout_value_type,
 };
 #[cfg(feature = "exceptions")]
@@ -76,7 +76,7 @@ use lamella_cil_runtime::intrinsics::{
     string_create_from_chars, string_not_equals, string_substring, string_substring_len,
     type_from_handle, type_get_name,
     thread_start, thread_finished, thread_join, thread_join_timeout, thread_yield, thread_sleep,
-    monitor_enter, monitor_exit,
+    monitor_enter, monitor_exit, monitor_is_entered,
     monitor_try_enter, monitor_try_enter_timeout, monitor_wait, monitor_wait_timeout,
     monitor_wait_timed_out, monitor_pulse,
     monitor_pulse_all,
@@ -124,13 +124,14 @@ use lamella_cil_runtime::intrinsics::{
 };
 use lamella_cil_runtime::intrinsics::{
     reflect_handle_equals, reflect_handle_not_equals, type_get_base_type, type_get_element_type,
-    type_get_full_name, type_is_array, type_is_assignable_from, type_is_class, type_is_enum,
+    type_contains_generic_parameters, type_get_full_name, type_is_array, type_is_assignable_from,
+    type_is_class, type_is_generic_type, type_is_generic_type_definition,
     type_is_interface, type_is_pointer, type_is_value_type,
 };
 #[cfg(feature = "reflection")]
 use lamella_cil_runtime::intrinsics::{
-    activator_create_instance, app_domain_assemblies, assembly_full_name, assembly_get_type,
-    assembly_get_types,
+    activator_create_instance, app_domain_assemblies, assembly_entry_point, assembly_full_name,
+    assembly_get_type, assembly_get_types,
     constructor_invoke, field_get_raw_constant, field_get_value, field_is_literal,
     field_is_static, field_set_value, member_declaring_type, member_get_type, method_invoke, method_is_abstract,
     method_is_final, method_is_public, method_is_static, method_is_virtual,
@@ -139,6 +140,8 @@ use lamella_cil_runtime::intrinsics::{
     type_get_constructor, type_get_field, type_get_fields,
     type_get_method, type_get_methods, type_get_namespace,
     type_get_property, type_is_abstract, type_is_not_public, type_is_public,
+    get_custom_attributes_of_type, is_custom_attribute_defined, method_get_parameter_row,
+    type_get_event_row, type_get_property_row, module_get_assembly, type_get_module,
 };
 #[cfg(feature = "text")]
 use lamella_cil_runtime::intrinsics::{
@@ -187,7 +190,7 @@ use lamella_cil_runtime::intrinsics::{
     math_pow_f64, math_sin_f64, math_sinh_f64, math_sqrt_f64, math_tan_f64, math_tanh_f64,
 };
 use lamella_cil_runtime::module::{
-    AttrValue, BoxedPrimitive, IntrinsicType, LoadedAttribute, RawCil, SlotKind, VarargSite, asm_key,
+    AttrValue, BoxedPrimitive, IntrinsicType, LoadedAttribute, NamedMember, RawCil, SlotKind, VarargSite, asm_key,
 };
 #[cfg(feature = "reflection")]
 use lamella_cil_runtime::module::{
@@ -476,10 +479,17 @@ fn name_key(
 /// (or an array / pointer / byref of one) resolves to the named type so the encoding is the
 /// same across assemblies; every token-free type keeps its stable `{:?}` form (so a
 /// primitive-only signature, like `Concat(string, string)`, encodes exactly as before).
+///
+/// A type is named by the name that identifies it, [`Assembly::type_token_full_name`]: a nested
+/// type's own row has an empty namespace and its enclosing type is in another table (ECMA-335 6th
+/// ed II.22.32 for a `TypeDef`, II.22.38 for a `TypeRef`), so two nested types of one simple name
+/// under different enclosing types are two names, and a nested type reached by a `TypeRef` from
+/// another assembly is named as its `TypeDef` is. A multi-dimensional array is its element type,
+/// encoded the same way, and its rank (II.23.2.13).
 pub(crate) fn encode_sig_type(assembly: &Assembly, sig: &SigType) -> String {
     match sig {
-        SigType::Class(token) | SigType::ValueType(token) => match assembly.type_token_name(*token) {
-            Some(name) => match canonical_sig_type(name.namespace, name.name) {
+        SigType::Class(token) | SigType::ValueType(token) => match assembly.type_token_full_name(*token) {
+            Some((namespace, name)) => match canonical_sig_type(&namespace, &name) {
                 Some(canonical) => alloc::format!("{canonical:?}"),
                 None => {
                     let kind = if matches!(sig, SigType::Class(_)) {
@@ -487,13 +497,16 @@ pub(crate) fn encode_sig_type(assembly: &Assembly, sig: &SigType) -> String {
                     } else {
                         "ValueType"
                     };
-                    alloc::format!("{kind}({}.{})", name.namespace, name.name)
+                    alloc::format!("{kind}({namespace}.{name})")
                 }
             },
             None => alloc::format!("{sig:?}"),
         },
         SigType::SzArray(element) => {
             alloc::format!("SzArray({})", encode_sig_type(assembly, element))
+        }
+        SigType::Array { element, rank } => {
+            alloc::format!("Array({},{rank})", encode_sig_type(assembly, element))
         }
         SigType::Pointer(pointee) => {
             alloc::format!("Pointer({})", encode_sig_type(assembly, pointee))
@@ -3172,6 +3185,9 @@ fn materialize_corlib_type<'c>(
         module.set_sig_methods(type_id, sig_methods);
     }
     resolution.materializing.pop();
+    if (name.namespace, name.name) == ("System", "Type") {
+        materialize_intrinsic_type(module, resolution, corlib, walk, IntrinsicType::RuntimeType);
+    }
     type_id
 }
 
@@ -4374,8 +4390,9 @@ fn load_assembly_collecting<'pe>(
     bind_explicit_overrides(module, &[(asm, assembly)], type_index);
     record_custom_attributes(assembly, module, asm, type_index);
     record_field_offsets(module, assembly, type_offset, type_index);
-    if entry.is_some() {
+    if let Some(method) = entry {
         module.bind_entry_assembly(asm);
+        module.bind_entry_method(method);
     }
     entry
 }
@@ -4923,37 +4940,41 @@ mod type_baseline_binding_tests {
     //! `System.Type`'s ECMA-335 1st-ed BCL-BASELINE members must reach an intrinsic on a build with
     //! NO reflection capability, and the member-lookup surface must not.
 
-    /// Does this build bind `System.Type::method` to an intrinsic at all?
-    fn binds(method: &str) -> bool {
-        super::bcl_intrinsic("System", "Type", method, None).is_some()
+    /// Does this build bind `System.<class>::method` to an intrinsic at all? `class` is the one that
+    /// declares the seam: `Type` for a member that is not virtual on .NET, `RuntimeType` for the
+    /// override of an abstract or virtual one.
+    fn binds(class: &str, method: &str) -> bool {
+        super::bcl_intrinsic("System", class, method, None).is_some()
     }
 
-    /// The baseline members, which must bind at EVERY tier. `GetArrayRank` and `IsInstanceOfType`
-    /// are absent on purpose: both are managed methods written over the seams below, so neither has
-    /// an arm here and neither should.
+    /// The baseline members, which must bind at EVERY tier. `GetArrayRank`, `IsInstanceOfType` and
+    /// `IsEnum` are absent on purpose: each is a managed method written over the seams below, so none
+    /// has an arm here and none should ([`the_managed_type_members_bind_nowhere`]).
     #[test]
     fn the_bcl_baseline_of_system_type_binds_without_the_reflection_capability() {
-        for method in [
-            "GetTypeFromHandle",
-            "get_Name",
-            "get_FullName",
-            "get_BaseType",
-            "get_IsEnum",
-            "get_IsValueType",
-            "get_IsClass",
-            "get_IsInterface",
-            "get_IsArray",
-            "get_IsPointer",
-            "GetElementType",
-            "IsAssignableFrom",
-            "op_Equality",
-            "op_Inequality",
-            "HandleEquals",
-            "ToString",
+        for (class, method) in [
+            ("Type", "GetTypeFromHandle"),
+            ("Type", "get_Name"),
+            ("RuntimeType", "get_FullName"),
+            ("RuntimeType", "get_BaseType"),
+            ("Type", "get_IsValueType"),
+            ("Type", "get_IsClass"),
+            ("Type", "get_IsInterface"),
+            ("Type", "get_IsArray"),
+            ("Type", "get_IsPointer"),
+            ("RuntimeType", "GetElementType"),
+            ("RuntimeType", "IsAssignableFrom"),
+            ("RuntimeType", "get_IsGenericType"),
+            ("RuntimeType", "get_IsGenericTypeDefinition"),
+            ("RuntimeType", "get_ContainsGenericParameters"),
+            ("Type", "op_Equality"),
+            ("Type", "op_Inequality"),
+            ("Type", "HandleEquals"),
+            ("RuntimeType", "ToString"),
         ] {
             assert!(
-                binds(method),
-                "System.Type::{method} does not reach an intrinsic in this build. It is BCL \
+                binds(class, method),
+                "System.{class}::{method} does not reach an intrinsic in this build. It is BCL \
                  baseline -- Partition IV leaves it unmarked, so the Kernel Profile owes it with \
                  the reflection knob off -- and an unbound [RuntimeProvided] member does not fail: \
                  it keeps its placeholder body and answers null / false / 0."
@@ -4966,23 +4987,65 @@ mod type_baseline_binding_tests {
     /// capability and present with it.
     #[test]
     fn the_member_lookup_surface_follows_the_reflection_capability() {
-        for method in [
-            "get_Namespace",
-            "get_Assembly",
-            "get_IsAbstract",
-            "get_IsPublic",
-            "get_IsNotPublic",
-            "GetFields",
-            "GetMethods",
-            "GetEventCustomAttributes",
+        for (class, method) in [
+            ("RuntimeType", "get_Namespace"),
+            ("RuntimeType", "get_Assembly"),
+            ("RuntimeType", "get_Module"),
+            ("Type", "get_IsAbstract"),
+            ("Type", "get_IsPublic"),
+            ("Type", "get_IsNotPublic"),
+            ("RuntimeType", "GetFields"),
+            ("RuntimeType", "GetMethods"),
+            ("Type", "GetEventCustomAttributes"),
         ] {
             assert_eq!(
-                binds(method),
+                binds(class, method),
                 cfg!(feature = "reflection"),
-                "System.Type::{method} is a member Partition IV marks \"must be implemented if the \
+                "System.{class}::{method} is a member Partition IV marks \"must be implemented if the \
                  Reflection library is present\", so it should bind exactly when this build has \
                  that capability and not otherwise."
             );
+        }
+    }
+
+    /// A seam that moved to `RuntimeType` binds there only: an arm left under `Type` would bind
+    /// nothing, as no member of that name is declared on Type with a body, or, for `ToString`, would
+    /// stand in for Type's own managed body, which a class deriving from Type inherits.
+    #[test]
+    fn the_overridden_seams_bind_on_runtime_type_not_on_type() {
+        for method in [
+            "get_FullName",
+            "get_BaseType",
+            "GetElementType",
+            "IsAssignableFrom",
+            "get_Namespace",
+            "get_Assembly",
+            "get_Module",
+            "GetFields",
+            "GetMethods",
+            "ToString",
+        ] {
+            assert!(
+                !binds("Type", method),
+                "System.Type::{method} is abstract or virtual on .NET, so its seam is \
+                 RuntimeType's override, and an arm under Type names no member with a body."
+            );
+        }
+    }
+
+    /// The members whose answer is Type's own managed body bind in neither class. `IsEnum` is
+    /// .NET's `IsSubclassOf(typeof(Enum))`, which RuntimeType does not override, so it answers on
+    /// both tiers over the seams that walk answers through; an arm would make it a seam again, and
+    /// the AOT tier, which backs no such seam, would trap at the call.
+    #[test]
+    fn the_managed_type_members_bind_nowhere() {
+        for method in ["get_IsEnum", "GetArrayRank", "IsInstanceOfType"] {
+            for class in ["Type", "RuntimeType"] {
+                assert!(
+                    !binds(class, method),
+                    "System.{class}::{method} is a managed body over other seams, not a seam itself."
+                );
+            }
         }
     }
 }
@@ -5048,6 +5111,16 @@ fn bcl_intrinsic(
         };
     }
     #[cfg(feature = "reflection")]
+    if namespace == "System.Reflection" && type_name == "MemberInfo" {
+        match (method, parameters_of(signature)) {
+            ("GetCustomAttributesCore", [_, SigType::Boolean]) => {
+                return Some(intrinsic!(get_custom_attributes_of_type));
+            }
+            ("IsDefinedCore", [_, SigType::Boolean]) => return Some(intrinsic!(is_custom_attribute_defined)),
+            _ => {}
+        }
+    }
+    #[cfg(feature = "reflection")]
     if namespace == "System.Reflection" && type_name == "FieldInfo" {
         match (method, parameters_of(signature)) {
             ("GetValue" | "GetValueCore", [SigType::Object]) => {
@@ -5094,6 +5167,7 @@ fn bcl_intrinsic(
             "GetParameterCustomAttributes" => {
                 return Some(intrinsic!(method_parameter_custom_attributes));
             }
+            "GetParameterRow" => return Some(intrinsic!(method_get_parameter_row)),
             _ => {}
         }
     }
@@ -5104,7 +5178,23 @@ fn bcl_intrinsic(
                 return Some(intrinsic!(assembly_get_type));
             }
             "get_FullName" => return Some(intrinsic!(assembly_full_name)),
+            "get_EntryPoint" => return Some(intrinsic!(assembly_entry_point)),
             "GetTypes" => return Some(intrinsic!(assembly_get_types)),
+            _ => {}
+        }
+    }
+    #[cfg(feature = "reflection")]
+    if namespace == "System.Reflection" && type_name == "Module" && method == "get_Assembly" {
+        return Some(intrinsic!(module_get_assembly));
+    }
+    #[cfg(feature = "reflection")]
+    if namespace == "System.Reflection" && matches!(type_name, "Assembly" | "Module") {
+        match (method, parameters_of(signature)) {
+            ("GetCustomAttributes", [SigType::Boolean]) => return Some(intrinsic!(get_custom_attributes)),
+            ("GetCustomAttributesCore", [_, SigType::Boolean]) => {
+                return Some(intrinsic!(get_custom_attributes_of_type));
+            }
+            ("IsDefinedCore", [_, SigType::Boolean]) => return Some(intrinsic!(is_custom_attribute_defined)),
             _ => {}
         }
     }
@@ -5161,6 +5251,21 @@ fn bcl_intrinsic(
             _ => {}
         }
     }
+    if namespace == "Lamella.Runtime" && type_name == "ArrayAccess" {
+        let sig = signature?;
+        if sig.has_this || sig.explicit_this || sig.is_vararg || sig.generic_param_count != 0 {
+            return None;
+        }
+        return match (method, sig.parameters.as_slice(), &sig.return_type) {
+            ("GetFlatValue", [SigType::Class(_), SigType::I4], SigType::Object) => {
+                Some(intrinsic!(array_get_value))
+            }
+            ("SetFlatValue", [SigType::Class(_), SigType::Object, SigType::I4], SigType::Void) => {
+                Some(intrinsic!(array_set_value))
+            }
+            _ => None,
+        };
+    }
     if namespace == "Lamella.Runtime" && type_name == "Clock" {
         match (method, parameters_of(signature)) {
             ("MonotonicMilliseconds", []) => return Some(intrinsic!(clock_monotonic_millis)),
@@ -5206,6 +5311,7 @@ fn bcl_intrinsic(
             "EnterLock" => return Some(intrinsic!(monitor_enter)),
             "ExitLock" => return Some(intrinsic!(monitor_exit)),
             "TryEnterLock" => return Some(intrinsic!(monitor_try_enter)),
+            "IsEnteredLock" => return Some(intrinsic!(monitor_is_entered)),
             "TryEnterLockTimeout" => return Some(intrinsic!(monitor_try_enter_timeout)),
             "WaitLock" => return Some(intrinsic!(monitor_wait)),
             "WaitLockTimeout" => return Some(intrinsic!(monitor_wait_timeout)),
@@ -5461,13 +5567,14 @@ fn bcl_intrinsic(
         ("WeakReference", "WriteWeakCell") => Some(intrinsic!(weak_write_cell)),
         ("Type", "GetTypeFromHandle") => Some(intrinsic!(type_from_handle)),
         ("Type", "get_Name") => Some(intrinsic!(type_get_name)),
-        ("Type", "get_FullName") => Some(intrinsic!(type_get_full_name)),
+        ("RuntimeType", "get_FullName") => Some(intrinsic!(type_get_full_name)),
         #[cfg(feature = "reflection")]
-        ("Type", "get_Namespace") => Some(intrinsic!(type_get_namespace)),
+        ("RuntimeType", "get_Namespace") => Some(intrinsic!(type_get_namespace)),
         #[cfg(feature = "reflection")]
-        ("Type", "get_Assembly") => Some(intrinsic!(type_get_assembly)),
-        ("Type", "get_BaseType") => Some(intrinsic!(type_get_base_type)),
-        ("Type", "get_IsEnum") => Some(intrinsic!(type_is_enum)),
+        ("RuntimeType", "get_Assembly") => Some(intrinsic!(type_get_assembly)),
+        #[cfg(feature = "reflection")]
+        ("RuntimeType", "get_Module") => Some(intrinsic!(type_get_module)),
+        ("RuntimeType", "get_BaseType") => Some(intrinsic!(type_get_base_type)),
         ("Type", "get_IsValueType") => Some(intrinsic!(type_is_value_type)),
         ("Type", "get_IsClass") => Some(intrinsic!(type_is_class)),
         ("Type", "get_IsInterface") => Some(intrinsic!(type_is_interface)),
@@ -5479,21 +5586,24 @@ fn bcl_intrinsic(
         ("Type", "get_IsNotPublic") => Some(intrinsic!(type_is_not_public)),
         ("Type", "get_IsArray") => Some(intrinsic!(type_is_array)),
         ("Type", "get_IsPointer") => Some(intrinsic!(type_is_pointer)),
-        ("Type", "GetElementType") => Some(intrinsic!(type_get_element_type)),
-        ("Type", "IsAssignableFrom") => Some(intrinsic!(type_is_assignable_from)),
+        ("RuntimeType", "GetElementType") => Some(intrinsic!(type_get_element_type)),
+        ("RuntimeType", "IsAssignableFrom") => Some(intrinsic!(type_is_assignable_from)),
+        ("RuntimeType", "get_IsGenericType") => Some(intrinsic!(type_is_generic_type)),
+        ("RuntimeType", "get_IsGenericTypeDefinition") => Some(intrinsic!(type_is_generic_type_definition)),
+        ("RuntimeType", "get_ContainsGenericParameters") => Some(intrinsic!(type_contains_generic_parameters)),
         ("Type", "op_Equality") => Some(intrinsic!(reflect_handle_equals)),
         ("Type", "op_Inequality") => Some(intrinsic!(reflect_handle_not_equals)),
         ("Type", "HandleEquals") => Some(intrinsic!(reflect_handle_equals)),
-        ("Type", "ToString") => to_string_overload(intrinsic!(object_to_string), signature),
+        ("RuntimeType", "ToString") => to_string_overload(intrinsic!(object_to_string), signature),
         #[cfg(feature = "reflection")]
         ("Type", "GetField") => match parameters_of(signature) {
             [SigType::String] | [SigType::String, _] => Some(intrinsic!(type_get_field)),
             _ => None,
         },
         #[cfg(feature = "reflection")]
-        ("Type", "GetFields") => Some(intrinsic!(type_get_fields)),
+        ("RuntimeType", "GetFields") => Some(intrinsic!(type_get_fields)),
         #[cfg(feature = "reflection")]
-        ("Type", "GetMethods") => Some(intrinsic!(type_get_methods)),
+        ("RuntimeType", "GetMethods") => Some(intrinsic!(type_get_methods)),
         #[cfg(feature = "reflection")]
         ("Type", "GetMethod") => match parameters_of(signature) {
             [SigType::String] | [SigType::String, _] => Some(intrinsic!(type_get_method)),
@@ -5508,6 +5618,10 @@ fn bcl_intrinsic(
         ("Type", "GetPropertyCustomAttributes") => Some(intrinsic!(type_property_custom_attributes)),
         #[cfg(feature = "reflection")]
         ("Type", "GetEventCustomAttributes") => Some(intrinsic!(type_event_custom_attributes)),
+        #[cfg(feature = "reflection")]
+        ("Type", "GetPropertyRow") => Some(intrinsic!(type_get_property_row)),
+        #[cfg(feature = "reflection")]
+        ("Type", "GetEventRow") => Some(intrinsic!(type_get_event_row)),
         #[cfg(feature = "reflection")]
         ("Type", "GetConstructor") => match parameters_of(signature) {
             [SigType::SzArray(_)] => Some(intrinsic!(type_get_constructor)),
@@ -6284,6 +6398,8 @@ fn record_reflect_type(
                 .unwrap_or(0)
         }
     };
+    let own_row = type_def.token().0 & 0x00ff_ffff;
+    let generic_definition = assembly.generic_params().any(|(_, _, owner, _)| owner == own_row << 1);
     module.bind_reflect_type(
         type_handle,
         ReflectType {
@@ -6295,6 +6411,8 @@ fn record_reflect_type(
             is_abstract: type_def.is_abstract(),
             is_public: type_def.is_public(),
             base_handle,
+            generic_definition,
+            constructed_generic: false,
         },
     );
 }
@@ -6313,6 +6431,13 @@ fn record_custom_attributes(
     asm: u8,
     #[cfg_attr(not(feature = "NETMFv4_4"), allow(unused_variables))] type_index: &TypeNameIndex,
 ) {
+    #[cfg(feature = "reflection")]
+    {
+        use lamella_metadata::tables::table::{ASSEMBLY, MODULE};
+        for row in [Token::new(ASSEMBLY, 1), Token::new(MODULE, 1)] {
+            record_target_attributes(assembly, module, asm, asm_key(asm, row.0), row);
+        }
+    }
     for (local_index, type_def) in assembly.type_defs().enumerate() {
         let type_token = Token::new(TYPE_DEF, (local_index + 1) as u32);
         let type_handle = asm_key(asm, type_token.0);
@@ -6411,6 +6536,18 @@ fn record_custom_attributes(
                         is_public: method_flags & 0x0007 == 0x0006,
                     });
                     module.bind_method_attrs(handle, method_flags);
+                    if method_flags & 0x0400 != 0 {
+                        if let Some(method_sig) = method.signature() {
+                            let key = sig_encode(
+                                assembly,
+                                name,
+                                &method_sig.parameters,
+                                method_sig.generic_param_count,
+                                &[],
+                            );
+                            module.bind_abstract_method_sig(handle, &key);
+                        }
+                    }
                     if let Some(method_sig) = method.signature() {
                         if let Some(return_handle) = sigtype_to_type_handle(
                             assembly,
@@ -6503,32 +6640,48 @@ fn record_target_attributes(
         let Some(type_id) = module.method_type(ctor) else {
             continue;
         };
-        let ctor_params = assembly
+        let declared: Vec<SigType> = assembly
             .resolve_method(ctor_token)
             .and_then(|method| method.signature)
             .map(|signature| signature.parameters)
             .unwrap_or_default();
+        let ctor_params: Vec<SigType> = declared
+            .iter()
+            .cloned()
+            .map(|parameter| enum_parameter_at_width(module, asm, parameter))
+            .collect();
         let Some(decoded) = decode_custom_attribute(attribute.value, &ctor_params, &|enum_name| {
             enum_underlying_element_type(assembly, enum_name)
         }) else {
             continue;
         };
+        if module.type_full_name(type_id) == Some("System.AttributeUsageAttribute") {
+            let mut inherited = true;
+            let mut allow_multiple = false;
+            for named in &decoded.named {
+                match (named.name, &named.value) {
+                    ("Inherited", AttrArg::Bool(value)) => inherited = *value,
+                    ("AllowMultiple", AttrArg::Bool(value)) => allow_multiple = *value,
+                    _ => {}
+                }
+            }
+            module.bind_attribute_usage(target_handle, inherited, allow_multiple);
+        }
         let positional = decoded
             .fixed
             .iter()
-            .map(|argument| attr_arg_to_value(argument, assembly, asm))
+            .zip(&declared)
+            .map(|(argument, declared)| positional_attr_value(argument, declared, assembly, module, asm))
             .collect();
-        let mut named_fields = Vec::new();
-        let mut named_properties = Vec::new();
-        for named in &decoded.named {
-            if named.is_field {
-                if let Some(slot) = attribute_field_slot(assembly, module, asm, type_id, named.name) {
-                    named_fields.push((slot, attr_arg_to_value(&named.value, assembly, asm)));
-                }
-            } else if let Some(setter) =
-                attribute_setter_method(assembly, module, asm, type_id, named.name)
-            {
-                named_properties.push((setter, attr_arg_to_value(&named.value, assembly, asm)));
+        let mut named = Vec::new();
+        for argument in &decoded.named {
+            let member = if argument.is_field {
+                attribute_field_slot(assembly, module, asm, type_id, argument.name).map(NamedMember::Field)
+            } else {
+                attribute_setter_method(assembly, module, asm, type_id, argument.name).map(NamedMember::Property)
+            };
+            if let Some(member) = member {
+                named.push((member, attr_arg_to_value(&argument.value, assembly, module, asm)));
             }
         }
         module.add_custom_attribute(
@@ -6537,16 +6690,18 @@ fn record_target_attributes(
                 ctor,
                 type_id,
                 positional,
-                named_fields,
-                named_properties,
+                named,
             },
         );
     }
 }
 
-/// The instance-field slot of the field named `name` on the attribute type `type_id` (a
-/// same-module type): its position among the type's instance fields, the slot a `stfld` /
-/// `set_instance_field` addresses. `None` if the type declares no such instance field.
+/// The instance-field slot of the field named `name` that a named argument of an attribute of
+/// class `type_id` assigns: its position among the class's instance fields, the slot a `stfld` /
+/// `set_instance_field` addresses. The field is the class's own or a base class's (ECMA-334 2nd ed
+/// 24.2: a named parameter is a non-static public field or property of the attribute class), declared
+/// in this assembly -- read from its `TypeDef`s -- or in one loaded before it, read from the names the
+/// module recorded for it. `None` if no class in the chain declares such an instance field.
 fn attribute_field_slot(
     assembly: &Assembly,
     module: &Module,
@@ -6554,26 +6709,37 @@ fn attribute_field_slot(
     type_id: TypeId,
     name: &str,
 ) -> Option<u32> {
-    for type_def in assembly.type_defs() {
-        if module.type_id_of(asm, type_def.token()) != Some(type_id) {
-            continue;
-        }
-        for field in type_def.fields() {
-            if field.is_static() {
+    let mut walk = Some(type_id);
+    for _ in 0..=module.type_count() {
+        let Some(class) = walk else { break };
+        for type_def in assembly.type_defs() {
+            if module.type_id_of(asm, type_def.token()) != Some(class) {
                 continue;
             }
-            if field.name() == Some(name) {
-                return module.field_slot(asm, field.token());
+            for field in type_def.fields() {
+                if !field.is_static() && field.name() == Some(name) {
+                    return module.field_slot(asm, field.token());
+                }
             }
         }
+        #[cfg(feature = "reflection")]
+        if let Some(field) = module.type_handle_of(class).and_then(|handle| module.type_field_handle(handle, name)) {
+            if module.field_meta(field).is_some_and(|(_, is_static)| !is_static) {
+                return module.field_slot((field >> 32) as u8, Token(field as u32));
+            }
+        }
+        walk = module.type_base(class);
     }
     None
 }
 
-/// The bound [`MethodId`] of the property setter `set_<name>` on the attribute type `type_id` (a
-/// same-module type) -- the method a named-PROPERTY custom-attribute argument invokes. Invoking the
-/// setter (rather than guessing a backing field) handles auto- AND explicit-property setters alike.
-/// `None` if the type declares no such setter.
+/// The bound [`MethodId`] of the property setter `set_<name>` (ECMA-335 6th ed I.10.4) a
+/// named-PROPERTY argument of an attribute of class `type_id` invokes (ECMA-334 2nd ed 24.3.2: a
+/// named argument naming a property sets that property). Invoking the setter (rather than guessing
+/// a backing field)
+/// handles auto- AND explicit-property setters alike. Found as [`attribute_field_slot`] finds a field:
+/// on the class or a base class, in this assembly or in one loaded before it. `None` if no class in
+/// the chain declares such a setter.
 fn attribute_setter_method(
     assembly: &Assembly,
     module: &Module,
@@ -6582,17 +6748,47 @@ fn attribute_setter_method(
     name: &str,
 ) -> Option<MethodId> {
     let setter = alloc::format!("set_{name}");
-    for type_def in assembly.type_defs() {
-        if module.type_id_of(asm, type_def.token()) != Some(type_id) {
-            continue;
-        }
-        for method in type_def.methods() {
-            if method.name() == Some(setter.as_str()) {
-                return module.resolve(asm, Token::new(METHOD_DEF, method.rid()));
+    let mut walk = Some(type_id);
+    for _ in 0..=module.type_count() {
+        let Some(class) = walk else { break };
+        for type_def in assembly.type_defs() {
+            if module.type_id_of(asm, type_def.token()) != Some(class) {
+                continue;
+            }
+            for method in type_def.methods() {
+                if method.name() == Some(setter.as_str()) {
+                    return module.resolve(asm, Token::new(METHOD_DEF, method.rid()));
+                }
             }
         }
+        #[cfg(feature = "reflection")]
+        if let Some(method) = module.type_handle_of(class).and_then(|handle| module.type_method_handle(handle, &setter)) {
+            return module.resolve((method >> 32) as u8, Token(method as u32));
+        }
+        walk = module.type_base(class);
     }
     None
+}
+
+/// An attribute constructor's parameter as its custom attribute's blob writes the argument: an enum,
+/// or an array of one, at the enum's underlying integer type, which the module records for an enum any
+/// loaded assembly declares (ECMA-335 6th ed II.23.3); any other parameter as it is.
+fn enum_parameter_at_width(module: &Module, asm: u8, parameter: SigType) -> SigType {
+    match parameter {
+        SigType::ValueType(token) => match module.enum_underlying_prim_by_handle(asm_key(asm, token.0)) {
+            Some(CastPrim::I1) => SigType::I1,
+            Some(CastPrim::U1) => SigType::U1,
+            Some(CastPrim::I2) => SigType::I2,
+            Some(CastPrim::U2) => SigType::U2,
+            Some(CastPrim::U4) => SigType::U4,
+            Some(CastPrim::I8) => SigType::I8,
+            Some(CastPrim::U8) => SigType::U8,
+            Some(_) => SigType::I4,
+            None => SigType::ValueType(token),
+        },
+        SigType::SzArray(element) => SigType::SzArray(Box::new(enum_parameter_at_width(module, asm, *element))),
+        other => other,
+    }
 }
 
 /// The underlying integer element-type byte of the enum named (by its reflection name) in this
@@ -6672,11 +6868,14 @@ fn field_constant_of(constant: ConstantValue) -> lamella_cil_runtime::module::Fi
 
 /// Materializes a decoded custom-attribute argument into the load-time [`AttrValue`] the module
 /// stores: an integer at its width, a string's UTF-16 units, a resolved `Type` handle for a
-/// `typeof(X)` argument (the asm-folded `TypeDef` token of a same-assembly `X`, which is exactly
-/// the handle `typeof(X)` pushes at runtime; `0` for a type this assembly does not define -- a
-/// cross-assembly `typeof`), or null. The interpreter turns these into runtime
-/// values when it instantiates the attribute.
-fn attr_arg_to_value(argument: &AttrArg, assembly: &Assembly, asm: u8) -> AttrValue {
+/// `typeof(X)` argument, or null. The interpreter turns these into runtime values when it
+/// instantiates the attribute. A `typeof(X)` argument's handle is the asm-folded `TypeDef` token of
+/// a same-assembly `X`, which is exactly the handle `typeof(X)` pushes at runtime, or else the
+/// handle of the type an assembly loaded before this one declares under that name: the blob names a
+/// class library type by its full name alone (`System.Int32`), and another assembly's type with
+/// that assembly's name after it (ECMA-335 6th ed II.23.3), which [`type_name_of`] sets aside.
+/// `0` (no type) where neither knows it.
+fn attr_arg_to_value(argument: &AttrArg, assembly: &Assembly, module: &Module, asm: u8) -> AttrValue {
     match argument {
         AttrArg::Bool(value) => AttrValue::Int {
             value: i64::from(*value),
@@ -6698,20 +6897,81 @@ fn attr_arg_to_value(argument: &AttrArg, assembly: &Assembly, asm: u8) -> AttrVa
         AttrArg::R8(value) => AttrValue::R8(*value),
         AttrArg::Str(text) => AttrValue::Str(text.encode_utf16().collect()),
         AttrArg::Null => AttrValue::Null,
-        AttrArg::Type(name) => {
-            let (namespace, simple) = split_reflection_name(name);
-            let handle = assembly
-                .find_type(namespace, simple)
-                .map_or(0, |type_def| asm_key(asm, type_def.token().0));
-            AttrValue::Type(handle)
-        }
-        AttrArg::Array(elements) => AttrValue::Array(
-            elements
+        AttrArg::Type(name) => AttrValue::Type(attr_type_handle(name, assembly, module, asm).unwrap_or(0)),
+        AttrArg::Array(element, elements) => AttrValue::Array {
+            element: attr_array_element(element, assembly, module, asm),
+            elements: elements
                 .iter()
-                .map(|element| attr_arg_to_value(element, assembly, asm))
+                .map(|element| attr_arg_to_value(element, assembly, module, asm))
                 .collect(),
-        ),
+        },
     }
+}
+
+/// A positional argument's value, as [`attr_arg_to_value`] makes it, except that an array of an
+/// enum is created at the enum the constructor's signature names: the decoder read it at the
+/// enum's underlying width ([`enum_parameter_at_width`]), which is all it was told (ECMA-335 6th ed
+/// II.23.3: a fixed argument's type is the constructor's parameter's, which the blob does not repeat,
+/// and an enum is stored as the value of its underlying integer type).
+fn positional_attr_value(
+    argument: &AttrArg,
+    declared: &SigType,
+    assembly: &Assembly,
+    module: &Module,
+    asm: u8,
+) -> AttrValue {
+    let mut value = attr_arg_to_value(argument, assembly, module, asm);
+    if let (AttrValue::Array { element, .. }, SigType::SzArray(declared)) = (&mut value, declared) {
+        if let SigType::ValueType(token) = declared.as_ref() {
+            *element = CastElem::Named(asm_key(asm, token.0));
+        }
+    }
+    value
+}
+
+/// The handle of the type a custom attribute's blob names by its serialized name (a `typeof`
+/// argument's, or an enum's): the applying assembly's definition of it, else any loaded assembly's
+/// (ECMA-335 6th ed II.23.3: a System.Type argument is stored as its canonical name, and one that
+/// omits the assembly is looked for first in the current assembly, then in the system library).
+fn attr_type_handle(name: &str, assembly: &Assembly, module: &Module, asm: u8) -> Option<u64> {
+    let full = type_name_of(name);
+    let (namespace, simple) = split_reflection_name(full);
+    assembly
+        .find_type(namespace, simple)
+        .map(|type_def| asm_key(asm, type_def.token().0))
+        .or_else(|| module.type_handle_by_name(full))
+}
+
+/// The element type an array argument is created at, as a cast shape: a primitive, `string` or
+/// `object` by its own; a `System.Type` (the class a blob's element type `0x50` reads as, with no
+/// token: ECMA-335 6th ed II.23.1.16) and an enum (`0x55` and its name, ECMA-335 6th ed II.23.3) by
+/// the handle of their definition; [`CastElem::Lenient`] (an untyped array) where none resolves.
+fn attr_array_element(element: &AttrElement, assembly: &Assembly, module: &Module, asm: u8) -> CastElem {
+    match element {
+        AttrElement::Sig(SigType::Class(Token(0))) => {
+            module.type_handle_by_name("System.Type").map_or(CastElem::Lenient, CastElem::Named)
+        }
+        AttrElement::Sig(sig) => cast_elem_of_sig(asm, sig),
+        AttrElement::Enum(name) => {
+            attr_type_handle(name, assembly, module, asm).map_or(CastElem::Lenient, CastElem::Named)
+        }
+    }
+}
+
+/// A serialized type name without the assembly that may follow it (`"N.T, Lib, Version=1.0.0.0,
+/// ..."` -> `"N.T"`): everything before the first comma outside the brackets a generic type's
+/// arguments are written in (ECMA-335 6th ed II.23.3).
+fn type_name_of(serialized: &str) -> &str {
+    let mut depth = 0usize;
+    for (at, character) in serialized.char_indices() {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return serialized[..at].trim(),
+            _ => {}
+        }
+    }
+    serialized.trim()
 }
 fn classify_type_test_tokens(
     assembly: &Assembly,
@@ -6994,7 +7254,7 @@ fn record_field_offsets(
 /// The bytes are .NET's, in declaration order. A struct is laid out by the shared value-type rule
 /// ([`lamella_metadata::layout_value_type`]: each field at its natural alignment, the size rounded
 /// up to the largest). A class's own fields continue right after its base's last field, each at its
-/// natural alignment, with no rounding between the two, as .NET 8 places them on x64: a byte field
+/// natural alignment, with no rounding between the two, as .NET places them on x64: a byte field
 /// of a class whose base holds one byte sits at byte 1, a short after a base of an int and a byte
 /// at byte 6, and a long after a base of three ints at byte 16. A struct field takes the size and
 /// alignment recorded for its type. .NET's auto layout may also reorder a class's fields of

@@ -29,11 +29,11 @@ authenticate their X.509 devices. The engine checks that the key belongs to the 
 stores the configuration, so a mismatched pair is refused by name rather than at the server. An
 encrypted key is not read.
 
-The mbedTLS pool is 48 KiB on a device (`DEVICE_POOL_BYTES`). `pool_peak_bytes` reports the most it
-has held since `reset_pool_peak`. On a host build of this engine, the heaviest mutual handshake
-measured, an RSA-2048 client certificate to a server with an RSA chain, peaks at about 40 KiB. That
-figure is from a host, whose 64-bit pointers and sizes make mbedTLS's structures larger than a
-board's.
+On a device the mbedTLS pool is `DEVICE_POOL_BYTES`. `pool_peak_bytes` reports the most it has held
+since `reset_pool_peak`. On a host build of this engine, every mutual handshake the tests measure,
+an EC P-256 or an RSA-2048 client certificate to a server with an EC or an RSA leaf, peaks below
+`DEVICE_POOL_BYTES`, and a host's peak is the larger: its 64-bit pointers and sizes make mbedTLS's
+structures larger than a board's.
 
 ## Toolchain
 

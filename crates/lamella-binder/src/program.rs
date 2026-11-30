@@ -1434,7 +1434,14 @@ fn collect_unsafe_regions(member: &NamespaceMember, regions: &mut Vec<Span>) {
                 }
             }
         }
-        NamespaceMember::Enum(_) | NamespaceMember::Delegate(_) => {}
+        // A delegate's `unsafe` makes its declaration -- its signature, all it has -- an unsafe
+        // context (ECMA-334 2nd ed 25.1, Unsafe contexts).
+        NamespaceMember::Delegate(declaration) => {
+            if is_unsafe(&declaration.modifiers) {
+                regions.push(declaration.span);
+            }
+        }
+        NamespaceMember::Enum(_) => {}
     }
 }
 
@@ -1756,6 +1763,10 @@ fn bind_namespace_member(binder: &mut Binder, namespace: &str, member: &Namespac
             );
             let outer = binder.replace_current_type(Some(enclosing.clone()));
             check_optional_parameters(binder, &enclosing, &declaration.parameters);
+            binder.check_pointer_types(&declaration.return_type);
+            for parameter in &declaration.parameters {
+                binder.check_pointer_types(&parameter.ty);
+            }
             binder.replace_current_type(outer);
             binder.exit_type_parameters(scope);
         }
@@ -9407,7 +9418,7 @@ mod tests {
     /// A class derived from any construction of a generic class reaches its protected members
     /// (ECMA-334 4th ed 10.5.3): its constructors through `base(...)` and the implicit `base()`, its
     /// methods and fields by simple name, and an instance member through a qualifier of any
-    /// construction of the deriving class -- csc 10.0.402 compiles all of these.
+    /// construction of the deriving class -- csc compiles all of these.
     #[test]
     fn protected_members_of_a_generic_base_are_reachable_from_derived_classes() {
         for source in [

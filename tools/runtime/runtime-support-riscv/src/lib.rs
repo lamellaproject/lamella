@@ -1058,8 +1058,10 @@ fn monitor_table_full_trap() -> ! {
 /// `Monitor.Wait`/`Pulse`/`PulseAll` by a thread that does not own the lock -- the interpreter's
 /// `SynchronizationLockException` site. A native seam cannot raise a managed exception, so fail
 /// LOUD (finisher FAIL with exit code 4 -- the trap-code map at [`sched_deadlock_trap`]; the ARM
-/// twin prints `MONITOR`) rather than silently diverge. (A non-owner `Exit` is different: the
-/// interp releases nothing and stays silent -- mirrored.)
+/// twin prints `MONITOR`) rather than silently diverge. (A non-owner `Exit` does not come here: the
+/// compiled `Monitor.ExitLock` asks [`lamella_monitor_is_entered`] first and raises
+/// `SynchronizationLockException` itself, so through `Monitor.Exit` only the owner reaches
+/// [`lamella_monitor_exit`].)
 fn monitor_not_owner_trap() -> ! {
     const FINISHER: *mut u32 = 0x0010_0000 as *mut u32;
     unsafe { core::ptr::write_volatile(FINISHER, 0x0004_3333) };
@@ -1131,7 +1133,8 @@ unsafe fn lock_release_outermost(t: &mut LockTable, i: usize) {
 }
 
 /// Whether `me` holds the lock on `obj` right now -- what a woken contender re-checks (it may only
-/// run after further hand-offs) and the Wait/Pulse ownership precondition.
+/// run after further hand-offs), the Wait/Pulse ownership precondition, and `Monitor.IsEntered`'s
+/// answer.
 unsafe fn lock_owned_by(obj: u32, me: u32) -> bool {
     (*LOCKS)
         .entries
@@ -1170,8 +1173,9 @@ extern "C" fn lamella_monitor_enter_impl(obj: u32) {
 }
 
 /// C# `Monitor.Exit(obj)`: release one level; the outermost release hands the lock to the
-/// lowest-id waiter and wakes it. A non-owner (or never-entered) Exit is a silent no-op -- the
-/// interp `lock_release`'s `None` path.
+/// lowest-id waiter and wakes it. A non-owner (or never-entered) Exit releases nothing and returns;
+/// `Monitor.Exit` never brings one here, since its compiled body raises
+/// `SynchronizationLockException` for anyone but the owner, as the library text requires.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_exit(obj: u32) {
     unsafe {
@@ -1202,6 +1206,20 @@ pub extern "C" fn lamella_monitor_try_enter(obj: u32) -> i32 {
         sched_ensure_init();
         let me = (*SCHED).current;
         i32::from(lock_try_acquire(obj, me))
+    }
+}
+
+/// C# `Monitor.IsEntered(obj)`: 1 while the running thread holds the object's lock, at any
+/// recursion depth, and 0 otherwise -- for a lock another thread holds, one released at its
+/// outermost level, and one never entered. It reads the table and changes nothing. The managed
+/// wrapper refuses a null `obj` before this runs; a 0 here would match no held entry, since only a
+/// free slot has the key 0 and a free slot's depth is 0.
+#[no_mangle]
+pub extern "C" fn lamella_monitor_is_entered(obj: u32) -> i32 {
+    unsafe {
+        sched_ensure_init();
+        let me = (*SCHED).current;
+        i32::from(lock_owned_by(obj, me))
     }
 }
 

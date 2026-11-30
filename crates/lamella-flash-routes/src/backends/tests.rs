@@ -2967,6 +2967,9 @@ struct FakeSam4sDual {
     /// What each controller reports for `FL_NB_PLANE`.
     planes: u32,
     page_size: u32,
+    /// Whether EEFC1 answers. A single-plane SAM4S has one controller, and an access to the second's
+    /// registers is refused as a part with nothing there refuses it.
+    second_controller: bool,
     dhcsr: Dhcsr,
 }
 
@@ -2982,8 +2985,9 @@ impl FakeSam4sDual {
             gpnvm: 0,
             errors: 0,
             plane_size,
-            planes: 2,
+            planes: 1,
             page_size: SAM4S_PAGE as u32,
+            second_controller: true,
         }
     }
 
@@ -3018,7 +3022,10 @@ impl TargetAccess for FakeSam4sDual {
         if address == SAM4_CHIPID_EXID {
             return Ok(0);
         }
-        if FakeSam4sDual::controller(address & !0xf).is_some() {
+        if let Some(unit) = FakeSam4sDual::controller(address & !0xf) {
+            if unit == 1 && !self.second_controller {
+                return Err(ProbeError::Device("no peripheral answers here on a single-plane part"));
+            }
             return match address & 0xf {
                 offset if offset == L4S_FSR => {
                     let fsr = L4S_FRDY | self.errors;
@@ -3052,6 +3059,9 @@ impl TargetAccess for FakeSam4sDual {
             return Ok(());
         }
         if let Some(unit) = FakeSam4sDual::controller(address & !0xf) {
+            if unit == 1 && !self.second_controller {
+                return Err(ProbeError::Device("no peripheral answers here on a single-plane part"));
+            }
             if address & 0xf != L4S_FCR {
                 return Err(ProbeError::Device("a write to an EEFC register this fake refuses"));
             }
@@ -3252,9 +3262,9 @@ fn the_dual_plane_sam4s_erases_in_blocks_then_writes_in_pages() {
     assert_eq!(
         backend.target.log,
         vec![
-            "ggpb", "getd0", "glb0",
+            "ggpb", "getd0", "getd1", "glb0",
             "halt", "epa0:0",
-            "ggpb", "getd0", "glb0",
+            "ggpb", "getd0", "getd1", "glb0",
             "wp0:0", "wp0:1", "clear_breakpoints", "reset_and_run",
             "clear_breakpoints", "halting_debug_off",
         ],
@@ -3342,7 +3352,9 @@ fn a_descriptor_describes_the_controller_that_answered_so_its_size_words_agree()
     let mut sam4s = FakeSam4sDual::new(L4S_PLANE);
     let d = sam4s.sam4s_flash_descriptor(SAM4S_EEFC0).expect("GETD answers");
     assert_eq!(d.plane_bytes, d.size, "the same agreement one family over");
-    assert_eq!(d.planes, 2);
+    assert_eq!(d.planes, 1);
+    let d1 = sam4s.sam4s_flash_descriptor(SAM4S_EEFC1).expect("the second controller answers");
+    assert_eq!(d1, d);
 }
 
 /// The plane-swap fuse is READ, and a part carrying it set is refused rather than driven.
@@ -3370,23 +3382,60 @@ fn a_swapped_sam4s_plane_fuse_is_refused_before_anything_is_erased() {
 
 /// A single-plane part on this route is refused, and it names the route that drives it.
 ///
-/// **THE TWO SAM4S ROUTES REFUSE EACH OTHER'S PARTS**, on the same reading, from opposite sides:
-/// the single-plane arm refuses a part reporting two planes and this one refuses a part reporting
-/// one. Neither refusal is redundant, because both parts answer the same CHIPID family.
+/// **WHAT MAKES A PART DUAL-PLANE IS ITS SECOND CONTROLLER**, answering for a plane of its own:
+/// each controller of a dual-plane part reports one plane, so the count cannot tell the parts
+/// apart, and a single-plane part has no second controller to answer. Both parts answer the same
+/// CHIPID family, so the refusal is on the part's own report.
 #[test]
 fn a_single_plane_part_on_the_dual_route_is_refused_on_the_parts_own_report() {
     let bytes = vec![0x5au8; SAM4S_PAGE];
     let mut backend = sam4s_dual_backend(L4S_PLANE);
-    backend.target.planes = 1;
+    backend.target.second_controller = false;
     let error = flash(
         &mut backend,
         &Image { bytes: &bytes, base: SAM4S_FLASH0_BASE },
         VerifyPolicy::ReadBack,
         &Allow::Any,
     )
-    .expect_err("one plane is not this route");
+    .expect_err("one controller is not this route");
 
-    assert!(format!("{error}").contains("1 flash plane"), "{error}");
+    assert!(format!("{error}").contains("no second flash controller"), "{error}");
+    assert!(backend.target.flash.iter().all(|byte| *byte == 0xff), "nothing was erased");
+}
+
+/// The part the route was written for is driven, not refused: one plane behind EACH controller,
+/// as the SAM4S Xplained Pro's ATSAM4SD32C reports it.
+#[test]
+fn a_dual_plane_part_reporting_one_plane_per_controller_is_driven() {
+    let bytes = vec![0x5au8; SAM4S_PAGE];
+    let mut backend = sam4s_dual_backend(L4S_PLANE);
+    assert_eq!(backend.target.planes, 1, "the measured reading");
+    flash(
+        &mut backend,
+        &Image { bytes: &bytes, base: SAM4S_FLASH0_BASE },
+        VerifyPolicy::ReadBack,
+        &Allow::Any,
+    )
+    .expect("one plane per controller is the dual-plane part");
+    assert_eq!(&backend.target.flash[..SAM4S_PAGE], &bytes[..], "the page was written");
+}
+
+/// A controller reporting more than one plane is refused before anything is erased: no SAM4S
+/// this route drives fronts more than one.
+#[test]
+fn a_controller_reporting_two_planes_is_refused() {
+    let bytes = vec![0x5au8; SAM4S_PAGE];
+    let mut backend = sam4s_dual_backend(L4S_PLANE);
+    backend.target.planes = 2;
+    let error = flash(
+        &mut backend,
+        &Image { bytes: &bytes, base: SAM4S_FLASH0_BASE },
+        VerifyPolicy::ReadBack,
+        &Allow::Any,
+    )
+    .expect_err("two planes behind one controller is no SAM4S this route drives");
+
+    assert!(format!("{error}").contains("2 flash planes"), "{error}");
     assert!(backend.target.flash.iter().all(|byte| *byte == 0xff), "nothing was erased");
 }
 

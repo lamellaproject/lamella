@@ -160,7 +160,7 @@ impl Value {
 
     /// The integer value of an `int` or a `bool`, else `None`.
     ///
-    /// `bool` is a subtype of `int` (Python 3.14.6 Library Reference, "Numeric Types
+    /// `bool` is a subtype of `int` (Python 3.14 Library Reference, "Numeric Types
     /// -- int, float, complex"; the data model gives `None`'s truth value as false but
     /// `True`/`False` act as `1`/`0` in numeric and comparison contexts). So `True`
     /// yields `1` and `False` yields `0` here, while each keeps its own object identity
@@ -311,7 +311,7 @@ impl Value {
 
     /// Truth-value testing for a `PopJumpIfFalse` / boolean context.
     ///
-    /// Per the official rule (Python 3.14.6 Library Reference, "Truth Value Testing"):
+    /// Per the official rule (Python 3.14 Library Reference, "Truth Value Testing"):
     /// an object is true by default unless its class defines `__bool__()` returning
     /// `False` or `__len__()` returning `0`; the built-in false values include `None`,
     /// `False`, and zero of any numeric type. So a fixnum is true when non-zero, `None`

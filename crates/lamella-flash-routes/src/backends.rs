@@ -2201,12 +2201,31 @@ impl<A: TargetAccess> SamProbe<A> {
             )));
         }
         let plane0 = self.target.sam4s_flash_descriptor(SAM4S_EEFC0)?;
-        if plane0.planes != 2 {
+        if plane0.planes != 1 {
             return Err(FlashError::Refused(format!(
-                "this part reports {} flash plane(s) behind its first controller and this route \
-                 drives the dual-plane SAM4S; a single-plane part is driven by the route that \
-                 commands one EEFC and never reaches for a second",
+                "this part reports {} flash planes behind its first controller, and every SAM4S \
+                 controller this route drives fronts one",
                 plane0.planes
+            )));
+        }
+        let plane1 = self.target.sam4s_flash_descriptor(SAM4S_EEFC1).map_err(|error| {
+            FlashError::Refused(format!(
+                "no second flash controller answered on this part ({error}), and this route \
+                 drives the dual-plane SAM4S; a single-plane part is driven by the route that \
+                 commands one EEFC and never reaches for a second"
+            ))
+        })?;
+        if (plane1.planes, plane1.page_size, plane1.plane_bytes)
+            != (plane0.planes, plane0.page_size, plane0.plane_bytes)
+        {
+            return Err(FlashError::Refused(format!(
+                "this part's two flash controllers describe different planes: {} KB in {} B \
+                 pages behind the first, {} KB in {} B pages behind the second, and this route \
+                 drives two planes of one geometry",
+                plane0.plane_bytes / 1024,
+                plane0.page_size,
+                plane1.plane_bytes / 1024,
+                plane1.page_size
             )));
         }
         let page = SAM4S_PAGE as u32;

@@ -54,12 +54,18 @@ pub enum IntrinsicType {
     /// type so the call is a real `callvirt`. (`foreach` never reaches this: csc calls
     /// `Array::GetEnumerator` directly and dispatches through no interface at all.)
     Array,
+    /// `System.RuntimeType`: the class of the runtime's own `System.Type` values, as .NET does.
+    /// A Type value is the token of the type it stands for, so a call to one of Type's abstract or
+    /// virtual members dispatches through this type's vtable, which holds the runtime's bodies, and
+    /// `typeof(int).GetType()` answers it.
+    RuntimeType,
 }
 
 impl IntrinsicType {
     /// Every position. A caller that must consider all of them iterates this rather than listing
     /// the variants itself, so adding one reaches that caller.
-    pub const ALL: [IntrinsicType; 2] = [IntrinsicType::String, IntrinsicType::Array];
+    pub const ALL: [IntrinsicType; 3] =
+        [IntrinsicType::String, IntrinsicType::Array, IntrinsicType::RuntimeType];
 
     /// The stable key this position is recorded under inside a baked image.
     ///
@@ -68,6 +74,7 @@ impl IntrinsicType {
         match self {
             IntrinsicType::String => 0,
             IntrinsicType::Array => 1,
+            IntrinsicType::RuntimeType => 2,
         }
     }
 
@@ -78,6 +85,7 @@ impl IntrinsicType {
         match self {
             IntrinsicType::String => ("System", "String"),
             IntrinsicType::Array => ("System", "Array"),
+            IntrinsicType::RuntimeType => ("System", "RuntimeType"),
         }
     }
 
@@ -97,6 +105,7 @@ impl IntrinsicType {
         match self {
             IntrinsicType::String => true,
             IntrinsicType::Array => false,
+            IntrinsicType::RuntimeType => true,
         }
     }
 }
@@ -124,19 +133,26 @@ pub enum AttrValue {
     Str(Box<[u16]>),
     /// A `System.Type` (`typeof(X)`): the resolved asm-folded type handle, or `0` if unresolved.
     Type(u64),
-    /// A single-dimension array argument (`new int[]{...}`): the decoded elements in order.
-    /// A NULL array decodes as [`AttrValue::Null`], never as an empty `Array`.
-    Array(Box<[AttrValue]>),
+    /// A single-dimension array argument (`new int[]{...}`): its element type and the decoded
+    /// elements in order. A NULL array decodes as [`AttrValue::Null`], never as an empty `Array`.
+    Array {
+        /// The element type the array is created at (ECMA-335 6th ed II.23.3 gives it), as .NET
+        /// creates it: a primitive, `string` or
+        /// `object` by its own shape, a `System.Type` or an enum by its handle ([`CastElem::Named`]);
+        /// [`CastElem::Lenient`] where the loader named none, which leaves the array untyped.
+        element: CastElem,
+        /// The elements, in order.
+        elements: Box<[AttrValue]>,
+    },
     /// A null reference (a null `string` / `Type` / `object` argument).
     Null,
 }
 
 /// One custom attribute applied to a target, decoded and resolved at load: the constructor to
-/// run, its positional arguments, and the named field assignments to apply after. The
-/// interpreter instantiates it by allocating the attribute type, running `ctor` with `positional`,
-/// then storing each `named` value into its field slot ([`crate::intrinsics`]). Only same-module
-/// attribute types (with an instantiable [`MethodId`] ctor) are recorded; a named PROPERTY is not
-/// modeled (the corpus uses only named fields).
+/// run, its positional arguments, and the named arguments to apply after. The interpreter
+/// instantiates it by allocating the attribute type, running `ctor` with `positional`, then
+/// applying each `named` argument in turn ([`crate::intrinsics`]). Only attribute types with an
+/// instantiable [`MethodId`] ctor are recorded.
 #[derive(Clone, Debug)]
 pub struct LoadedAttribute {
     /// The attribute's constructor.
@@ -145,12 +161,24 @@ pub struct LoadedAttribute {
     pub type_id: TypeId,
     /// The positional (constructor) argument values, in declaration order.
     pub positional: Vec<AttrValue>,
-    /// The named field assignments: `(field slot, value)`, applied after the ctor.
-    pub named_fields: Vec<(u32, AttrValue)>,
-    /// The named PROPERTY assignments: `(setter MethodId, value)`, applied after the named fields by
-    /// INVOKING the setter -- so an explicit property's hand-written setter runs (not just an
+    /// The named arguments, in the order the attribute's blob lists them (ECMA-335 6th ed II.23.3),
+    /// applied after the ctor one at a time in that order (ECMA-334 2nd ed 24.3.2: each named
+    /// argument, in order, sets its field or property of the constructed instance), as .NET
+    /// applies them: a property setter that writes a field sees a later named argument of that field
+    /// replace its value.
+    pub named: Vec<(NamedMember, AttrValue)>,
+}
+
+/// The member one named argument of a custom attribute assigns (ECMA-335 6th ed II.23.3: a FIELD
+/// or a PROPERTY of the attribute class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamedMember {
+    /// An instance field, by its slot: the value is stored into it.
+    Field(u32),
+    /// A property, by its setter: the setter is INVOKED with the value (ECMA-334 2nd ed 24.3.2 sets
+    /// the property), so an explicit property's hand-written setter runs (not just an
     /// auto-property's backing field).
-    pub named_properties: Vec<(MethodId, AttrValue)>,
+    Property(MethodId),
 }
 
 /// The exact CTS primitive a cast-test token names -- unlike [`PrimKind`] (which folds
@@ -486,6 +514,13 @@ pub struct ReflectType {
     /// `Type.BaseType`: the asm-folded handle of the type's base class, or 0 for none (an interface,
     /// or `System.Object` itself).
     pub base_handle: u64,
+    /// `Type.IsGenericTypeDefinition`: a type definition that owns a generic parameter row
+    /// (ECMA-335 6th ed II.22.20), so `typeof(List<>)`, and a type nested in a generic one, which
+    /// owns its enclosing type's parameters.
+    pub generic_definition: bool,
+    /// A type constructed from a generic type definition (II.23.2.12's GENERICINST): `typeof(List<int>)`.
+    /// Generic and no definition, and closed, since every instantiation this interpreter builds is.
+    pub constructed_generic: bool,
 }
 
 /// One field of a type, for `Type.GetFields` enumeration: the field's asm-folded handle plus the
@@ -1506,6 +1541,19 @@ pub struct Module {
     /// field values); the interpreter instantiates them on demand. A target with no recorded
     /// (instantiable) attributes is absent.
     custom_attributes: BTreeMap<u64, Vec<LoadedAttribute>>,
+    /// The `[AttributeUsage]` an attribute class declares itself, keyed by the class's asm-folded
+    /// `TypeDef` token: `(inherited, allow_multiple)`, decoded from the applied attribute's blob at
+    /// load. What an inheriting attribute read consults ([`Self::attribute_usage`]). A class that
+    /// declares none is absent and reads as the default, `(true, false)`.
+    attribute_usage: BTreeMap<u64, (bool, bool)>,
+    /// The dispatch signature (its interned id, [`Self::intern_sig`]) of each ABSTRACT method, keyed
+    /// by the method's asm-folded `MethodDef` token: an abstract method has no body and so no
+    /// [`MethodId`] and no vtable entry, and an inheriting attribute read finds the abstract
+    /// definition a method overrides as the one whose signature the method's own type dispatches to
+    /// the method ([`Self::sig_dispatch`]): an override names the method it overrides by name and
+    /// signature (ECMA-335 6th ed II.10.3.1). Recorded for abstract methods alone, which are few. Like
+    /// the attribute records, live only: a baked image carries neither.
+    abstract_method_sigs: BTreeMap<u64, u32>,
     /// Per-field reflection flags, keyed by the field's asm-folded token: `(is_literal,
     /// is_static)` -- `FieldInfo.IsLiteral` / `IsStatic`. Live-tier only (see [`FieldConstant`]).
     field_meta: BTreeMap<u64, (bool, bool)>,
@@ -1565,6 +1613,9 @@ pub struct Module {
     /// it has read rather than from a new field. Adding a word would have moved a positional image
     /// format for a fact the image already contains.
     entry_assembly: Option<u8>,
+    /// The entry point method itself (`Assembly.EntryPoint`), recorded beside
+    /// [`entry_assembly`](Self::entry_assembly), by the same rule and from the same facts.
+    entry_method: Option<MethodId>,
     /// Each loaded assembly's declared type handles (`Assembly.GetTypes`, `<Module>` excluded), keyed
     /// by its assembly id. The `NETMFv4_4` reflection tier only.
     assembly_types: BTreeMap<u8, Vec<u64>>,
@@ -2268,6 +2319,8 @@ const REFLECT_VALUE_TYPE: u32 = 2;
 const REFLECT_INTERFACE: u32 = 4;
 const REFLECT_ABSTRACT: u32 = 8;
 const REFLECT_PUBLIC: u32 = 16;
+const REFLECT_GENERIC_DEFINITION: u32 = 32;
+const REFLECT_CONSTRUCTED_GENERIC: u32 = 64;
 
 /// One way a program exceeds the baking build's capability profile -- found at BAKE time by
 /// [`Module::validate_profile`], so a deployment fails on the workstation with a nameable
@@ -3102,7 +3155,7 @@ impl SortedWideTable {
 
 
 /// Decomposes `value` into the comma-joined member names of a `[Flags]` enum, exactly as
-/// .NET's `Enum.FormatFlags` does (verified against the .NET 8 oracle):
+/// .NET's `Enum.FormatFlags` does:
 ///
 /// - `value == 0` renders the member named for 0 if one exists, else `"0"`.
 /// - Otherwise the members are walked from HIGHEST value to lowest; a member whose bits are all
@@ -3490,6 +3543,8 @@ impl Module {
                         is_abstract: flags & REFLECT_ABSTRACT != 0,
                         is_public: flags & REFLECT_PUBLIC != 0,
                         base_handle: base,
+                        generic_definition: flags & REFLECT_GENERIC_DEFINITION != 0,
+                        constructed_generic: flags & REFLECT_CONSTRUCTED_GENERIC != 0,
                     },
                 )
             })
@@ -3676,6 +3731,12 @@ impl Module {
                     }
                     if info.is_public {
                         flags |= REFLECT_PUBLIC;
+                    }
+                    if info.generic_definition {
+                        flags |= REFLECT_GENERIC_DEFINITION;
+                    }
+                    if info.constructed_generic {
+                        flags |= REFLECT_CONSTRUCTED_GENERIC;
                     }
                     (
                         key,
@@ -5109,6 +5170,7 @@ impl Module {
         if let Some(entry) = entry {
             let asm = module.method_asm(entry);
             module.bind_entry_assembly(asm);
+            module.bind_entry_method(entry);
         }
         module.baked_first_access_init = module.static_ctors.iter().all(|&cctor| {
             module.method_type(cctor).and_then(|type_id| module.cctor_of_type(type_id)) == Some(cctor)
@@ -5639,10 +5701,13 @@ impl Module {
             .retain(|handle, _| kept_method(&by_token, *handle));
         self.method_attrs
             .retain(|handle, _| kept_method(&by_token, *handle));
+        self.abstract_method_sigs
+            .retain(|handle, _| kept_method(&by_token, *handle));
         self.custom_attributes.retain(|handle, _| {
             handle_of_kept_type.contains(handle) || kept_method(&by_token, *handle)
                 || kept_events.contains(handle)
         });
+        self.attribute_usage.retain(|handle, _| handle_of_kept_type.contains(handle));
         self.by_token = by_token;
         self.strings.retain(|key, _| strings.contains(key));
         self.enum_constants
@@ -5780,6 +5845,7 @@ impl Module {
             ("call_targets", call_targets),
             ("strings (ldstr UTF-16)", strings),
             ("custom_attributes", custom_attrs),
+            ("abstract_method_sigs", self.abstract_method_sigs.len() * 48),
             ("type_names+full_names", type_names),
             ("data (asm/static/rva/enum)", data),
             (
@@ -7706,6 +7772,46 @@ impl Module {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Records the `[AttributeUsage]` the attribute class whose asm-folded `TypeDef` token is
+    /// `class_handle` declares: whether its attributes are inherited and whether several may be
+    /// applied to one target.
+    pub fn bind_attribute_usage(&mut self, class_handle: u64, inherited: bool, allow_multiple: bool) {
+        self.attribute_usage.insert(class_handle, (inherited, allow_multiple));
+    }
+
+    /// Records the dispatch signature key (the loader's name-and-parameter-types key, the one a
+    /// `callvirt` site and an implementing method are keyed by) of the abstract method whose
+    /// asm-folded `MethodDef` token is `handle`.
+    pub fn bind_abstract_method_sig(&mut self, handle: u64, key: &str) {
+        let sig = self.intern_sig(key);
+        self.abstract_method_sigs.insert(handle, sig);
+    }
+
+    /// The interned dispatch signature of the abstract method whose asm-folded `MethodDef` token is
+    /// `handle`, if the loader recorded one ([`Self::bind_abstract_method_sig`]).
+    #[must_use]
+    pub fn abstract_method_sig(&self, handle: u64) -> Option<u32> {
+        self.abstract_method_sigs.get(&handle).copied()
+    }
+
+    /// `(inherited, allow_multiple)` for attributes of the class `attribute_type`: what the class's
+    /// own `[AttributeUsage]` says, as .NET reads it (one a base attribute class
+    /// declares is not consulted), or `AttributeUsageAttribute`'s defaults, `(true, false)`, for a
+    /// class that declares none (ECMA-335 6th ed IV.5.3, System.AttributeUsageAttribute's
+    /// constructor; ECMA-334 2nd ed 24.1.1).
+    #[must_use]
+    pub fn attribute_usage(&self, attribute_type: TypeId) -> (bool, bool) {
+        self.type_handle_of(attribute_type)
+            .and_then(|handle| {
+                self.attribute_usage.get(&handle).or_else(|| {
+                    self.canonical_type_handle(handle)
+                        .and_then(|canonical| self.attribute_usage.get(&canonical))
+                })
+            })
+            .copied()
+            .unwrap_or((true, false))
+    }
+
     /// Records the managed wall clock's setter -- `Lamella.Runtime.Clock::SetTicks(long)`.
     ///
     /// # Why the runtime records a corlib method by name at all
@@ -7953,6 +8059,27 @@ impl Module {
         self.type_events_by_name.insert((type_handle, name.to_string()), event_handle);
     }
 
+    /// The declaring type's handle and the name of the property or event whose asm-folded token is
+    /// `row`, read back from what [`Self::bind_type_property_name`] and
+    /// [`Self::bind_type_event_name`] recorded -- from the frozen tables, where a frozen module keeps
+    /// them, and from the builder maps; `None` for a row they did not record.
+    #[must_use]
+    pub fn member_row_owner(&self, row: u64) -> Option<(u64, &str)> {
+        for table in [self.frozen.properties_by_name, self.frozen.events_by_name] {
+            for (key, high, low) in table.entries_of(&self.arena) {
+                if (u64::from(high) << 32) | u64::from(low) == row {
+                    let name = self.frozen.name_pool.str_at(&self.arena, (key & 0xFF_FFFF) as u32)?;
+                    return Some((key >> 24, name));
+                }
+            }
+        }
+        self.type_properties_by_name
+            .iter()
+            .chain(self.type_events_by_name.iter())
+            .find(|&(_, &handle)| handle == row)
+            .map(|((type_handle, name), _)| (*type_handle, name.as_str()))
+    }
+
     /// The named event's asm-folded token, resolving type aliases across assemblies.
     /// Event and property names occupy distinct indexes.
     #[must_use]
@@ -8098,6 +8225,8 @@ impl Module {
                 is_abstract: flags & REFLECT_ABSTRACT != 0,
                 is_public: flags & REFLECT_PUBLIC != 0,
                 base_handle: base,
+                generic_definition: flags & REFLECT_GENERIC_DEFINITION != 0,
+                constructed_generic: flags & REFLECT_CONSTRUCTED_GENERIC != 0,
             });
         }
         self.reflect_types.get(&handle).cloned()
@@ -8292,6 +8421,20 @@ impl Module {
         self.entry_assembly
     }
 
+    /// Records `method` as the entry point (`Assembly.EntryPoint`). The FIRST binding wins, as for
+    /// [`Module::bind_entry_assembly`], and for the same reasons.
+    pub fn bind_entry_method(&mut self, method: MethodId) {
+        if self.entry_method.is_none() {
+            self.entry_method = Some(method);
+        }
+    }
+
+    /// The entry point method, or `None` when nothing entered an assembly.
+    #[must_use]
+    pub fn entry_method(&self) -> Option<MethodId> {
+        self.entry_method
+    }
+
     /// Every loaded assembly's id, ascending -- which IS load order: corlib is 0, each deployed
     /// library takes the next id in deployment order, and the program takes the last.
     /// (`AppDomain.GetAssemblies`.)
@@ -8469,8 +8612,7 @@ mod tests {
         for (target, code) in [(property, 11), (event, 17), (other_event, 23)] {
             module.add_custom_attribute(target, LoadedAttribute {
                 ctor, type_id: attr_type, positional: Vec::new(),
-                named_fields: alloc::vec![(0, AttrValue::Int { value: code, wide: false })],
-                named_properties: Vec::new(),
+                named: alloc::vec![(NamedMember::Field(0), AttrValue::Int { value: code, wide: false })],
             });
         }
         let check = |module: &Module, phase| {
@@ -8503,6 +8645,29 @@ mod tests {
         assert_eq!(module.type_event_handle(first, "Earlier"), Some(asm_key(0, 0x1400_0002)));
     }
 
+    /// The trim keeps an abstract method's dispatch signature with the type that declares it and drops it
+    /// with that type, as it does the method's other reflection records, and the heap report counts it.
+    #[cfg(feature = "code-in-place")]
+    #[test]
+    fn a_trim_keeps_an_abstract_methods_signature_only_with_its_type() {
+        let mut module = Module::new();
+        let kept = module.add_type(Vec::new());
+        let dropped = module.add_type(Vec::new());
+        module.bind_type_token(0, Token(0x0200_0001), kept);
+        module.bind_type_token(0, Token(0x0200_0002), dropped);
+        let keep_method = asm_key(0, 0x0600_0001);
+        let drop_method = asm_key(0, 0x0600_0002);
+        let method = |handle| ReflectMethod { handle, is_static: false, is_public: true };
+        module.bind_type_methods(asm_key(0, 0x0200_0001), alloc::vec![method(keep_method)]);
+        module.bind_type_methods(asm_key(0, 0x0200_0002), alloc::vec![method(drop_method)]);
+        module.bind_abstract_method_sig(keep_method, "R|SzArray(Class(N.Left.Item)),");
+        module.bind_abstract_method_sig(drop_method, "R|SzArray(Class(N.Right.Item)),");
+        assert!(module.heap_report().iter().any(|&(name, size)| name == "abstract_method_sigs" && size > 0));
+        module.retain_reachable(&[], &[true, false], &BTreeSet::new());
+        assert!(module.abstract_method_sig(keep_method).is_some());
+        assert_eq!(module.abstract_method_sig(drop_method), None);
+    }
+
     #[cfg(feature = "code-in-place")]
     #[test]
     fn event_attributes_keep_their_event_index_through_trimming_and_baking() {
@@ -8522,7 +8687,7 @@ mod tests {
         for target in [keep_event, drop_event] {
             module.add_custom_attribute(target, LoadedAttribute {
                 ctor, type_id: kept, positional: Vec::new(),
-                named_fields: Vec::new(), named_properties: Vec::new(),
+                named: Vec::new(),
             });
         }
         module.retain_reachable(&[true], &[true, false], &BTreeSet::new());
@@ -9063,9 +9228,11 @@ mod tests {
         assert_eq!(string_type, 0, "the first added type is id 0, which is what makes this a test");
         let array_type = module.add_type(Vec::new());
         let delegate_type = module.add_type(Vec::new());
+        let runtime_type = module.add_type(Vec::new());
 
         module.set_intrinsic_type_id(IntrinsicType::String, string_type);
         module.set_intrinsic_type_id(IntrinsicType::Array, array_type);
+        module.set_intrinsic_type_id(IntrinsicType::RuntimeType, runtime_type);
         module.mark_delegate_ctor(0, Token::new(METHOD_DEF, 7), Some(delegate_type));
         module.mark_delegate_ctor(0, Token::new(METHOD_DEF, 9), None);
 
@@ -9082,6 +9249,7 @@ mod tests {
 
         assert_eq!(baked.intrinsic_type_id(IntrinsicType::String), Some(string_type));
         assert_eq!(baked.intrinsic_type_id(IntrinsicType::Array), Some(array_type));
+        assert_eq!(baked.intrinsic_type_id(IntrinsicType::RuntimeType), Some(runtime_type));
         assert_eq!(
             baked.delegate_ctor_type(0, Token::new(METHOD_DEF, 7)),
             Some(delegate_type),

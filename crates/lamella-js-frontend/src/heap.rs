@@ -66,6 +66,14 @@ fn new_chunk() -> Box<[Object; CHUNK]> {
     }
 }
 
+/// [`new_chunk`], asked of the allocator in a way it can refuse: `None` where it cannot give one.
+fn try_new_chunk() -> Option<Box<[Object; CHUNK]>> {
+    let mut slots: Vec<Object> = Vec::new();
+    slots.try_reserve_exact(CHUNK).ok()?;
+    slots.extend((0..CHUNK).map(|_| Object::new(None)));
+    slots.into_boxed_slice().try_into().ok()
+}
+
 impl Heap {
     /// A heap with no flash-resident realm: every object is allocated in RAM.
     ///
@@ -159,10 +167,41 @@ impl Heap {
     }
 
     pub(crate) fn allocate(&mut self, object: Object) -> ObjectId {
-        let id = ObjectId((self.resident.len() + self.made) as u32);
         if self.made % CHUNK == 0 {
             self.program.push(new_chunk());
         }
+        self.place(object)
+    }
+
+    /// [`Self::allocate`], asked of the allocator in a way it can refuse: `None`, with the table as
+    /// it was, where it cannot give the chunk the object needs or the directory's room for it.
+    pub(crate) fn try_allocate(&mut self, object: Object) -> Option<ObjectId> {
+        if self.made % CHUNK == 0 {
+            let chunk = try_new_chunk()?;
+            self.program.try_reserve(1).ok()?;
+            self.program.push(chunk);
+        }
+        Some(self.place(object))
+    }
+
+    /// The bytes [`Self::try_allocate`] asks the allocator for: none while the last chunk has a
+    /// place left, and otherwise a chunk and the directory's growth.
+    pub(crate) fn growth_for_next(&self) -> usize {
+        if self.made % CHUNK != 0 {
+            return 0;
+        }
+        let directory = crate::object::growth_bytes(
+            self.program.len(),
+            self.program.capacity(),
+            1,
+            core::mem::size_of::<Box<[Object; CHUNK]>>(),
+        );
+        (CHUNK * core::mem::size_of::<Object>()).saturating_add(directory)
+    }
+
+    /// Puts `object` in the next place of the last chunk, which has one.
+    fn place(&mut self, object: Object) -> ObjectId {
+        let id = ObjectId((self.resident.len() + self.made) as u32);
         self.program[self.made >> CHUNK_BITS][self.made & (CHUNK - 1)] = object;
         self.made += 1;
         id

@@ -10,5 +10,5 @@ for the machine the .NET SDK runs on, at its own version.
 The package holds the tool and the debugger under `tools/`, the notices of the third-party software
 they are built with, and Lamella's license texts.
 
-A tools package is published for each of these hosts: win-x64, win-arm64, linux-x64, linux-arm64
-and osx-arm64.
+A tools package is published for each of these hosts: Windows (`win-x64`, `win-arm64`), Linux
+(`linux-x64`, `linux-arm64`, `linux-riscv64`) and macOS on Apple silicon (`osx-arm64`).

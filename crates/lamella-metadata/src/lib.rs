@@ -32,7 +32,7 @@ pub use layout::{LayoutError, TargetLayout, TypeLayout, layout_value_type};
 pub use pdb::{LocalVariable, PortablePdb, SequencePoint};
 pub use pe::{PeError, PeImage};
 pub use reader::{
-    Assembly, AssemblyRef, AttrArg, AttrNamed, CharSet, CustomAttribute, DecodedAttribute, Event,
+    Assembly, AssemblyRef, AttrArg, AttrElement, AttrNamed, CharSet, CustomAttribute, DecodedAttribute, Event,
     ExceptionClause, ExceptionHandlerKind, Field, MemberRef, Method, MethodKind, MethodOwners, Param,
     Property, ResolvedMethod, TypeDef, TypeName, TypeRef, decode_custom_attribute,
     encode_exception_base_chain, exception_tag_for_name, fnv1a32,

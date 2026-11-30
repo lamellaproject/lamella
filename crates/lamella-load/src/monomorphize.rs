@@ -1250,7 +1250,9 @@ impl Lowering {
 
     /// The instantiation the `TypeSpec` base `token` of `asm` means, where it names a type more than
     /// one assembly declares: `None` for any other base, which its spelling finds, and `Some(None)`
-    /// for one that no instantiation lowered here means.
+    /// for one that no instantiation lowered here means. Only the `generics` capability relinks a
+    /// base, so only it asks: without it nothing is lowered and every base stays where it is.
+    #[cfg(feature = "generics")]
     pub(crate) fn same_named_base(&self, asm: u8, token: Token) -> Option<Option<TypeId>> {
         self.same_named_bases
             .iter()
@@ -2042,6 +2044,8 @@ pub(crate) fn monomorphize<'pe>(
                     .type_base(entry.type_id)
                     .and_then(|base| module.type_handle_of(base))
                     .unwrap_or(0),
+                generic_definition: false,
+                constructed_generic: true,
             },
         );
         #[cfg(feature = "reflection")]
@@ -3208,6 +3212,10 @@ fn encode_across<'pe>(
         }
         SigType::SzArray(element) => alloc::format!(
             "SzArray({})",
+            encode_across(definition, arguments_from, element, arguments)?
+        ),
+        SigType::Array { element, rank } => alloc::format!(
+            "Array({},{rank})",
             encode_across(definition, arguments_from, element, arguments)?
         ),
         SigType::Pointer(pointee) => alloc::format!(

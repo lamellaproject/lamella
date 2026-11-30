@@ -1,12 +1,11 @@
 //! Which struct values keep ONE storage across a function's edges, rather than a copy per block.
 //!
-//! The front end threads every local through a join's or a loop head's block parameters, an
-//! address-taken one included: a scalar whose address is taken as a one-word struct cell, and a
-//! struct as its own storage. A struct block parameter normally takes a COPY: on every edge, each
-//! argument's bytes move into the parameter's storage, all of them as one simultaneous move. That
-//! copy is what keeps a value intact across a loop's back edge while the code that made it runs
-//! again and refills its own storage -- in `for (...) { F(prev, prev = cur); }` the first argument
-//! is `prev` as it was before the assignment.
+//! CIL locals whose addresses can be observed have storage for the whole invocation (ECMA-335
+//! 6th ed I.12.3.2 and III.3.44). A struct on the evaluation stack can cross a join in a block
+//! parameter. Each edge copies its arguments into the target parameters as one simultaneous move.
+//! The copy preserves a value across a loop iteration while the code that produced it refills its
+//! storage. In `F(prev, prev = cur)` the first argument holds the value of `prev` before the
+//! assignment, since the arguments are evaluated from left to right (ECMA-334 2nd ed 14.4.1).
 //!
 //! A copy is wrong only when a POINTER into the storage outlives the block that took it: `int* p =
 //! &x;` before a loop that writes through `p`, and a read of `x` after it, name one storage two ways,

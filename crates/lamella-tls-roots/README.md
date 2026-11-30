@@ -41,18 +41,18 @@ A baked bundle is a **point-in-time snapshot** and the trust store is a living t
     so a build/deploy step can warn past a chosen staleness threshold.
   - **Prefer pinning for long-lived, single-endpoint devices.** If a device only ever talks to one
     service you control, pin that service's certificate (`VerifyMode::PinnedCert`) rather than
-    carrying the whole web's roots -- it never goes stale against a store you don't control, costs
-    ~130 KB less flash, and is the tighter trust decision. System-roots is for a device that must
+    carrying the whole web's roots -- it never goes stale against a store you don't control, saves
+    the flash the store takes, and is the tighter trust decision. System-roots is for a device that must
     reach arbitrary public servers.
   - A **clockless** board additionally cannot check the roots' validity windows; see the
     `surface.net.tls.clock` knob (skip-with-warning) -- but a real clock is the correct answer.
 
 ## RAM: the lazy lookup
 
-The device mbedTLS pool is small (~32 KiB) -- far too little to parse ~120 roots at once. So the
-device does not: `roots_for_issuer(issuer_dn)` returns only the root(s) whose subject matches a
-peer chain's issuer, and mbedTLS's trusted-cert callback parses just those (usually one) per
-handshake. The full store stays flash-resident DER; only the matching root is ever in RAM.
+The device mbedTLS pool (`DEVICE_POOL_BYTES` in `lamella-tls-mbedtls`) is far too small to parse
+the whole store at once. So the device does not: `roots_for_issuer(issuer_dn)` returns only the
+root(s) whose subject matches a peer chain's issuer, and mbedTLS's trusted-cert callback parses
+just those (usually one) per handshake. The full store stays flash-resident DER; only the matching root is ever in RAM.
 
 ## Regenerate
 

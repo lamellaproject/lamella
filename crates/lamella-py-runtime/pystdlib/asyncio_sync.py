@@ -405,7 +405,7 @@ class TaskGroup:
     # children do, so a failure has somewhere to go the moment it happens. CPython's own documentation
     # now steers people here rather than to `gather` for the same reason.
     #
-    # THE FOUR BEHAVIOURS, each measured against CPython 3.14.6 rather than read off a description:
+    # THE FOUR BEHAVIOURS, each CPython's rather than read off a description:
     #
     #     the happy path      the block waits for every child with no explicit await, and each task's
     #                         `result()` is there afterwards

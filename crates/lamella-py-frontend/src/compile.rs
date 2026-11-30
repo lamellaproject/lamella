@@ -260,7 +260,7 @@ fn collect_stmt_bindings(stmt: &Stmt, bound: &mut BTreeSet<String>) {
 /// name lets a declaration wrongly pass, which keeps an over-accept; a use that gains one REFUSES A
 /// WORKING PROGRAM. So a construct whose status was not measured contributes nothing.
 ///
-/// What counts was measured against CPython 3.14.6, and three answers are not the obvious ones. A
+/// What counts is what CPython counts, and three answers are not the obvious ones. A
 /// nested function's DEFAULT ARGUMENTS and DECORATORS are uses out here, because that is where they
 /// are evaluated. A comprehension's OUTERMOST ITERABLE is a use out here for the same reason, while
 /// its element, conditions and inner iterables are not. And an ANNOTATION is not a use at all.
@@ -3451,7 +3451,7 @@ impl Compiler {
     ///         raise rest if isinstance(e, BaseExceptionGroup) else e
     /// ```
     ///
-    /// Four behaviours here were measured against CPython 3.14.6 rather than read off the PEP, and
+    /// Four behaviours here follow CPython rather than a reading of the PEP, and
     /// three of them are what a plausible reading gets wrong.
     ///
     /// EVERY MATCHING CLAUSE RUNS. `except*` is not first-match: a group holding a `ValueError` and
@@ -7995,7 +7995,7 @@ global x
 
     /// A docstring carrying a surrogate is REFUSED, in every position a docstring can occupy.
     ///
-    /// Each row is CPython 3.14.6's own answer, measured rather than reasoned about: it raises
+    /// Each row is CPython's own answer, measured rather than reasoned about: it raises
     /// `UnicodeEncodeError` while COMPILING each of these, because a docstring must be encodable as
     /// UTF-8. Accepting them would have made this front end compile programs the oracle rejects, and
     /// that is the direction a portability trap runs -- the program is written here and breaks there.

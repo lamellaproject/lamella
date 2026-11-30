@@ -50,6 +50,22 @@ pub(crate) fn first_field_containing_itself(model: &Model, info: &TypeInfo) -> O
     })
 }
 
+/// Whether the struct `info` is laid out inside itself through any of its instance fields, the
+/// ones a referenced assembly hides included: whether it is in a layout cycle, wherever it was
+/// declared. Asked of a definition, it has a finite answer where the constructed types the
+/// layout reaches grow without end.
+pub(crate) fn contains_itself(model: &Model, info: &TypeInfo) -> bool {
+    let own = definition_of(info);
+    let layouts = Layouts::summarize(model, info);
+    layout_field_types(info).any(|ty| {
+        !layouts.is_primitive(ty)
+            && layouts
+                .contents(ty, &info.type_parameters)
+                .structs
+                .contains(&own)
+    })
+}
+
 fn definition_of(info: &TypeInfo) -> Definition {
     (info.namespace.clone(), info.name.clone())
 }

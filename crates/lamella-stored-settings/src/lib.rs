@@ -89,11 +89,11 @@
 //! that hides its name, and for one that broadcasts its name only while it is out of range.
 //!
 //! **The three settings.** Whether a network is stored is chosen when it is joined: one that is not
-//! stored is joined that once. The start setting says what the board does when it starts: join the
-//! stored network in the background, beside the program -- a join that keeps trying until the
-//! network is there -- or join it only when the program asks. Reconnection says what the board does
-//! after a working link drops, and only then: join again by itself, or leave the next join to the
-//! program. A background join retries a refused secret after rests of 5, 10, 20, 40, 80, 160, 300
+//! stored is joined that once. The start setting says what the board does at each program's start:
+//! join the stored network in the background, beside the program -- a join that keeps trying until
+//! the network is there -- or join it only when the program asks. Reconnection says what the board
+//! does after a working link drops, and only then: join again by itself, or leave the next join to
+//! the program. A background join retries a refused secret after rests of 5, 10, 20, 40, 80, 160, 300
 //! seconds, then 300 seconds without a limit on attempts. A hardware random seed, drawn once when
 //! the radio starts, adds up to 20% to each rest when available. A completed join resets the next
 //! rest to five seconds. WPA2 reason 15 and any failed WPA3 authentication start these rests; a
@@ -101,8 +101,8 @@
 //! reading this record, returns the refusal at once. The common setups:
 //!
 //! - **Connect just this once:** joined, not stored, and not joined again after a drop.
-//! - **Remember the network and stay on it,** the default: stored, joined in the background at start
-//!   (boot 0), and joined again by itself (reconnection 0).
+//! - **Remember the network and stay on it,** the default: stored, joined in the background at each
+//!   program's start (boot 0), and joined again by itself (reconnection 0).
 //! - **Join only when the program has data:** stored, and joined when the program asks (boot 2).
 //!
 

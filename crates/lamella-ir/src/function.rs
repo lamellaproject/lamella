@@ -59,6 +59,16 @@ pub enum Terminator {
         /// Arguments passed to `if_false`'s parameters.
         false_args: Vec<ValueId>,
     },
+    /// On allocation failure, jump to the exceptional edge before initializing the object.
+    /// On success, finish this block and take its normal edge. Both edges take no arguments.
+    Allocation {
+        /// The reference defined by the allocation or returned by its native provider.
+        object: ValueId,
+        /// The block that receives the initialized object.
+        success: BlockId,
+        /// The block that raises the exception for this allocation site.
+        exhausted: BlockId,
+    },
     /// Return from the function, with a value unless the return type is `void`.
     Return(Option<ValueId>),
     /// A point control can never reach; lowers to a trap.
@@ -75,6 +85,16 @@ pub struct BasicBlock {
     pub insts: Vec<(ValueId, Inst)>,
     /// The terminator; `None` only while the block is under construction.
     pub terminator: Option<Terminator>,
+}
+
+impl BasicBlock {
+    /// The local failure target for this allocation, when its exception is handled in this frame.
+    pub fn allocation_failure(&self, result: ValueId) -> Option<BlockId> {
+        match self.terminator {
+            Some(Terminator::Allocation { object, exhausted, .. }) if result == object => Some(exhausted),
+            _ => None,
+        }
+    }
 }
 
 /// A function in MIR: a typed signature and a control-flow graph over a shared

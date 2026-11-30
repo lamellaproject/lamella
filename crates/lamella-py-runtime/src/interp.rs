@@ -284,7 +284,7 @@ fn const_value(c: &Const) -> Result<Value, Trap> {
 /// Evaluates a binary arithmetic / bitwise operator over two `int`/`bool` operands
 /// (`bool` is an int subtype -- see `value.rs::as_int`), computed in `i128` so a fixnum
 /// overflow is detected exactly (no wrap). Operands of inappropriate type are a
-/// `TypeError` (Python 3.14.6 "Built-in Exceptions"); the dynamic `py_binop` over
+/// `TypeError` (Python 3.14 Library Reference, "Built-in Exceptions"); the dynamic `py_binop` over
 /// arbitrary types (the reflected `__add__`/`__radd__` protocol) composes with the broader
 /// object model.
 ///
@@ -294,8 +294,8 @@ fn const_value(c: &Const) -> Result<Value, Trap> {
 /// a `ValueError`. A result outside the 31-bit fixnum range promotes to a heap `long` (an i128;
 /// the i128-range first increment, a result beyond i128 is `Trap::Overflow`). `//` floors toward
 /// negative infinity
-/// and `%` takes the divisor's sign (with `x == (x // y) * y + (x % y)`, Python 3.14.6
-/// "Binary arithmetic operations"); a zero divisor raises `ZeroDivisionError`.
+/// and `%` takes the divisor's sign (with `x == (x // y) * y + (x % y)`, Python 3.14
+/// Language Reference, "Binary arithmetic operations"); a zero divisor raises `ZeroDivisionError`.
 pub(crate) fn binary(op: BinOp, a: Value, b: Value, model: &mut ObjectModel) -> Result<Value, Trap> {
     #[cfg(feature = "complex")]
     if model.is_complex(a) || model.is_complex(b) {
@@ -1916,7 +1916,7 @@ pub(crate) fn unary(op: UnaryOp, v: Value, model: &mut ObjectModel) -> Result<Va
     model.new_long(result)
 }
 
-/// Evaluates a comparison (Python 3.14.6 Language Reference, "Comparisons", 6.10).
+/// Evaluates a comparison (Python 3.14 Language Reference, "Comparisons", 6.10).
 ///
 /// `int`/`bool` operands compare numerically (numbers compare mathematically correct).
 /// For any other operands the default applies: `==`/`!=` are based on object identity
@@ -2019,7 +2019,7 @@ fn float_compare(_op: CmpOp, _a: Value, _b: Value, _model: &ObjectModel) -> Opti
 /// one -- silent, and the failure mode with no tell at all. Both halves are built here, together,
 /// out of the same walk.
 ///
-/// Three behaviours were measured against CPython 3.14.6 rather than read off the PEP:
+/// Three behaviours follow CPython rather than a reading of the PEP:
 ///
 /// * **A group that matches AS A WHOLE is returned unchanged**, with its identity intact, and `rest`
 ///   is `None`. `eg.split(ExceptionGroup)` and `eg.split(Exception)` both take this path, because the

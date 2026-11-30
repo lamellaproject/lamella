@@ -31,7 +31,7 @@ impl Timeouts {
     /// # A binding language may still have to translate, and Python has to twice
     ///
     /// This once claimed no caller would need to translate. That is false for the second consumer,
-    /// which is the thing a second consumer is for. Measured against CPython 3.14.6:
+    /// which is the thing a second consumer is for. CPython answers:
     ///
     /// ```text
     /// after settimeout(0)    -> gettimeout: 0.0  | getblocking: False

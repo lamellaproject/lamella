@@ -109,11 +109,7 @@ const HEAP_PTR: *mut u32 = 0x2000_0100 as *mut u32;
 /// board, exactly like the console sink. So the image supplies the number and the archive enforces
 /// it, which is the same split the `console_sink` knob makes for the UART.
 ///
-/// **A zero end is not "unbounded", it is "no heap": the first allocation stops the program.** That
-/// direction is deliberate. The opposite reading -- treat 0 as no limit -- would make an un-seeded
-/// stub silently keep an unbounded heap -- the invisible-default shape, where the safe-looking
-/// reading of a missing value is the dangerous one. A stub that forgets to seed this instead stops
-/// at its first allocation, printing `HEAPFULL`, where the cause is unmistakable.
+/// A zero end leaves no space to allocate. The provider returns null and records zero free bytes.
 const HEAP_END: *mut u32 = 0x2000_0104 as *mut u32;
 
 /// The smallest heap, in bytes, that is worth handing to the collector: the reserved null word plus
@@ -134,30 +130,15 @@ const HEAP_MIN_BYTES: usize = 12;
 /// allocation onward, so that word stops advancing once the heap is adopted. Nothing reads it for
 /// its value: every other site that names it WRITES it, as the reset stub does.
 ///
-/// **It never returns on an exhausted heap, and a COLLECTION happens first.** A request that does
-/// not fit runs one collection against this image's own roots and retries; only then does it end the
-/// program through [`lamella_heap_exhausted`]. So every pointer this returns is a usable block and
-/// no caller -- emitted code or a seam in this archive -- has a null to test. Emitted code tests
-/// none: a null handed back from here would reach the program as a reference nothing compares, a
-/// store through it would be discarded, and a read would answer low memory, which on a Cortex-M part
-/// is the vector table. That is a plausible wrong answer, and a stop is the better failure by
-/// exactly that difference.
-///
-/// Refusing to hand out memory past the end is the half that protects everything else. Without the
-/// bound the cursor runs past the end of the heap and overwrites whatever sits above it: a program
-/// that keeps running on corrupted memory, presenting as whatever happens to occupy that address --
-/// a statics window looks like a backend fault, a stack looks like a codegen defect. The bound now
-/// belongs to the `DeviceHeap`, which cannot hand out an offset past the region it was given, and
-/// [`collector::ensure_device_heap`] is what gives it that region.
-///
-/// `payload_size` reaches this seam from a managed `newarr` count, so a hostile or merely wrong
-/// length must not wrap into a request that appears to fit. Every step of the reservation is checked
-/// arithmetic on the `DeviceHeap` side, and a length that overflows answers `None` -- which arrives
-/// here as the null this stops on.
+/// A request that does not fit runs a collection and retries. On exhaustion the entry saves
+/// the requested and available bytes for the startup code and returns null to the managed caller.
 #[no_mangle]
 extern "C" fn lamella_gc_alloc_impl(payload_size: u32, type_desc: *const u32) -> *mut u8 {
     unsafe {
-        collector::ensure_device_heap(payload_size);
+        if !collector::ensure_device_heap() {
+            record_heap_failure(block_bytes(payload_size), 0);
+            return core::ptr::null_mut();
+        }
         let payload = lamella_gc::lamella_gc_alloc_impl(
             payload_size,
             type_desc as *const lamella_gc::DeviceTypeDesc,
@@ -165,10 +146,37 @@ extern "C" fn lamella_gc_alloc_impl(payload_size: u32, type_desc: *const u32) ->
             0,
         );
         if payload.is_null() {
-            lamella_heap_exhausted(block_bytes(payload_size), lamella_gc::lamella_gc_device_free_bytes());
+            record_heap_failure(block_bytes(payload_size), lamella_gc::lamella_gc_device_free_bytes());
         }
         payload
     }
+}
+
+/// Diagnostic data for an uncaught allocation failure. The reporting function pointer keeps
+/// the console diagnostic reachable in images that discard unused runtime code.
+#[repr(C)]
+struct HeapFailure {
+    asked: u32,
+    free: u32,
+    report: Option<extern "C" fn(u32, u32) -> !>,
+}
+
+#[no_mangle]
+static mut __lamella_heap_failure: HeapFailure = HeapFailure { asked: 0, free: 0, report: None };
+
+fn record_heap_failure(asked: u32, free: u32) {
+    let failure = HeapFailure { asked, free, report: Some(lamella_heap_exhausted) };
+    unsafe { core::ptr::write_volatile(&raw mut __lamella_heap_failure, failure) };
+}
+
+/// Allocates for native code whose ABI requires a usable pointer.
+fn required_allocation(bytes: u32, descriptor: *const u32) -> *mut u8 {
+    let object = lamella_gc_alloc_impl(bytes, descriptor);
+    if object.is_null() {
+        let failure = unsafe { core::ptr::read_volatile(&raw const __lamella_heap_failure) };
+        lamella_heap_exhausted(failure.asked, failure.free);
+    }
+    object
 }
 
 /// The bytes the heap is asked for when an object's payload is `payload_size` bytes: its header word
@@ -726,8 +734,8 @@ unsafe extern "C" {
 /// refuses such a build on the host, and it is kept because a degradation that is dead is still
 /// cheaper than a hang that is not.
 ///
-/// An exhausted heap never returns here: [`lamella_gc_alloc_impl`] stops the program, and so does a
-/// length whose byte count overflows, since no heap could serve it.
+/// A length that overflows or exceeds the available heap ends the program through the native
+/// allocation failure reporter.
 fn alloc_string(units: u32) -> *mut u32 {
     let type_desc = unsafe { core::ptr::read_volatile(&raw const __lamella_string_typedesc) };
     if type_desc == 0 {
@@ -737,7 +745,7 @@ fn alloc_string(units: u32) -> *mut u32 {
     let Some(payload) = units.checked_mul(2).and_then(|n| n.checked_add(6)) else {
         lamella_heap_exhausted(u32::MAX, lamella_gc::lamella_gc_device_free_bytes());
     };
-    let obj = lamella_gc_alloc_impl(payload, type_desc as *const u32) as *mut u32;
+    let obj = required_allocation(payload, type_desc as *const u32) as *mut u32;
     unsafe { core::ptr::write(obj, units) };
     obj
 }
@@ -2706,7 +2714,9 @@ fn monitor_table_full_trap() -> ! {
 /// `Monitor.Wait`/`Pulse`/`PulseAll` by a thread that does not own the lock -- the interpreter's
 /// `SynchronizationLockException` site. A native seam cannot raise a managed exception, so fail
 /// LOUD (`MONITOR` + halt) rather than silently diverge from the interp on an erroneous program.
-/// (A non-owner `Exit` is different: the interp releases nothing and stays silent -- mirrored.)
+/// (A non-owner `Exit` does not come here: the compiled `Monitor.ExitLock` asks
+/// [`lamella_monitor_is_entered`] first and raises `SynchronizationLockException` itself, so through
+/// `Monitor.Exit` only the owner reaches [`lamella_monitor_exit`].)
 fn monitor_not_owner_trap() -> ! {
     fatal_stop(*b"MONITOR")
 }
@@ -2775,7 +2785,8 @@ unsafe fn lock_release_outermost(t: &mut LockTable, i: usize) {
 }
 
 /// Whether `me` holds the lock on `obj` right now -- what a woken contender re-checks (it may only
-/// run after further hand-offs) and the Wait/Pulse ownership precondition.
+/// run after further hand-offs), the Wait/Pulse ownership precondition, and `Monitor.IsEntered`'s
+/// answer.
 unsafe fn lock_owned_by(obj: u32, me: u32) -> bool {
     (*locks())
         .entries
@@ -2814,8 +2825,9 @@ extern "C" fn lamella_monitor_enter_impl(obj: u32) {
 }
 
 /// C# `Monitor.Exit(obj)`: release one level; the outermost release hands the lock to the
-/// lowest-id waiter and wakes it. A non-owner (or never-entered) Exit is a silent no-op -- the
-/// interp `lock_release`'s `None` path.
+/// lowest-id waiter and wakes it. A non-owner (or never-entered) Exit releases nothing and returns;
+/// `Monitor.Exit` never brings one here, since its compiled body raises
+/// `SynchronizationLockException` for anyone but the owner, as the library text requires.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_exit(obj: u32) {
     unsafe {
@@ -2846,6 +2858,20 @@ pub extern "C" fn lamella_monitor_try_enter(obj: u32) -> i32 {
         sched_ensure_init();
         let me = (*sched()).current;
         i32::from(lock_try_acquire(obj, me))
+    }
+}
+
+/// C# `Monitor.IsEntered(obj)`: 1 while the running thread holds the object's lock, at any
+/// recursion depth, and 0 otherwise -- for a lock another thread holds, one released at its
+/// outermost level, and one never entered. It reads the table and changes nothing. The managed
+/// wrapper refuses a null `obj` before this runs; a 0 here would match no held entry, since only a
+/// free slot has the key 0 and a free slot's depth is 0.
+#[no_mangle]
+pub extern "C" fn lamella_monitor_is_entered(obj: u32) -> i32 {
+    unsafe {
+        sched_ensure_init();
+        let me = (*sched()).current;
+        i32::from(lock_owned_by(obj, me))
     }
 }
 
@@ -3128,7 +3154,7 @@ mod collector {
     /// overflow is not something to absorb quietly. **A pin the collector does not know about is an
     /// object it may MOVE**, which leaves a parked native callee holding an address that now names
     /// something else: a silent wrong answer, not a crash. So an overflow REFUSES the collection
-    /// instead, and the allocation that triggered it fails loudly through `lamella_heap_exhausted`.
+    /// instead, and a request that still cannot fit returns an allocation failure.
     const MAX_PINS: usize = 32;
 
     /// The mark bitmap the device collection works in: the TOP of the image's own heap band, carved
@@ -3249,9 +3275,8 @@ mod collector {
     ///
     /// **It REFUSES rather than collecting partially.** A pin list that overflowed would let the
     /// compaction move an object a parked native callee still addresses; a bitmap short of the region
-    /// would report everything past its end as unreachable. Both answer `false`, the allocation fails,
-    /// and `lamella_heap_exhausted` says so loudly -- which is the honest outcome, because a collector
-    /// that cannot prove an object dead must not reclaim it.
+    /// would report everything past its end as unreachable. Both conditions return `false` and
+    /// leave all objects in place. The allocator then reports failure if the request still cannot fit.
     ///
     /// In a build whose heap can have a SECOND SEGMENT, the PSRAM, it is handed that segment too:
     /// `None` when the board's startup did not bring the PSRAM up, and it then collects the band
@@ -3399,31 +3424,30 @@ mod collector {
     /// would allocate onto an uninitialised heap -- a fault with no message, and one that every new
     /// board bring-up would get the chance to make. Here there is nothing to remember.
     ///
-    /// `payload_size` is the first allocation's, which a heap that cannot be adopted reports as the
-    /// bytes asked for when it stops.
+    /// Returns whether the seed supplies a usable heap.
     ///
     /// # Safety
     /// The heap words must hold the base and end the reset stub seeded, and that band must be owned
     /// by the GC for the program's lifetime -- which is what the stub's cleared band is.
-    pub(super) unsafe fn ensure_device_heap(payload_size: u32) {
+    pub(super) unsafe fn ensure_device_heap() -> bool {
         unsafe {
             if HEAP_ADOPTED {
-                return;
+                return true;
             }
             let base = core::ptr::read_volatile(super::HEAP_PTR);
             let end = core::ptr::read_volatile(super::HEAP_END);
             if end <= base {
-                super::lamella_heap_exhausted(super::block_bytes(payload_size), 0);
+                return false;
             }
-            HEAP_ADOPTED = true;
 
             let total = (end - base) as usize;
             let mark_bytes = lamella_gc::mark_words_for(total) * 4;
             let index_bytes = lamella_gc::forwarding_index_words_for(total) * 4;
             let heap_len = total.saturating_sub(mark_bytes + index_bytes) & !3;
             if heap_len <= super::HEAP_MIN_BYTES {
-                super::lamella_heap_exhausted(super::block_bytes(payload_size), 0);
+                return false;
             }
+            HEAP_ADOPTED = true;
             INDEX_BASE = base.wrapping_add(heap_len as u32) as *mut u32;
             INDEX_WORDS = index_bytes / 4;
             MARK_BASE = base.wrapping_add((heap_len + index_bytes) as u32) as *mut u32;
@@ -3433,6 +3457,7 @@ mod collector {
             lamella_gc::set_device_collect_hook(collect_device_heap);
             #[cfg(feature = "second-segment")]
             adopt_second_segment();
+            true
         }
     }
 

@@ -470,7 +470,7 @@ mod tests {
         assert!(board.requests.is_empty(), "nothing was sent: {:?}", board.requests);
     }
 
-    /// A Python program an exception stopped ends with 1, as CPython 3.14's `python` ends it, and is
+    /// A Python program an exception stopped ends with 1, as CPython's `python` ends it, and is
     /// said in the words a trap has on every board, not in the C# runtime's table of codes.
     #[test]
     fn a_python_run_a_trap_ended_is_said_without_the_csharp_table() {

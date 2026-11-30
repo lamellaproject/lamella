@@ -802,7 +802,7 @@ enum TargetAtom {
 /// they believe is an assignment, and which PART of it cannot be one is what they need told.
 ///
 /// The hint -- *"here. Maybe you meant '==' instead of '='?"* -- is NOT added to every kind, and
-/// which kinds take it was measured against CPython 3.14.6 rather than assumed. It goes on the
+/// which kinds take it follows CPython rather than an assumption. It goes on the
 /// shapes a reader might plausibly have been comparing, and NOT on `True` / `False` / `None`, a
 /// comparison (already one), or a generator expression. Adding it everywhere would put a suggestion
 /// on lines where `==` makes no sense either.
@@ -840,7 +840,7 @@ fn describe_target(expr: &Expr) -> (&'static str, bool) {
 
 /// The first `break`, `continue` or `return` in `body` that would jump OUT of it.
 ///
-/// Measured against CPython 3.14.6, because the rule is narrower than its own message: a `break` or
+/// The rule is CPython's, and it is narrower than its own message: a `break` or
 /// `continue` inside a loop the body ITSELF introduces belongs to that loop and is accepted, and a
 /// `return` inside a nested `def` belongs to that function. What is refused is a jump that leaves
 /// the handler -- and the reason it must be is that an `except*` body can run for SOME of a group

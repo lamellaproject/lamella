@@ -25,7 +25,34 @@ namespace System.Reflection
 
         public override object[] GetCustomAttributes(bool inherit)
         {
-            return _declaringType.GetPropertyCustomAttributes(_name, inherit);
+            MemberInfo row = _declaringType.GetPropertyRow(_name);
+            if ((object)row == null) return new object[0];
+            return row.GetCustomAttributes(false);
+        }
+
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit)
+        {
+            return AttributesForStatics(attributeType, false);
+        }
+
+        public override bool IsDefined(Type attributeType, bool inherit)
+        {
+            return IsDefinedForStatics(attributeType, false);
+        }
+
+        internal override object[] AttributesForStatics(Type attributeType, bool inherit)
+        {
+            if ((object)attributeType == null) throw new ArgumentNullException("attributeType");
+            MemberInfo row = _declaringType.GetPropertyRow(_name);
+            if ((object)row == null) return NoAttributes(attributeType);
+            return row.GetCustomAttributes(attributeType, inherit);
+        }
+
+        internal override bool IsDefinedForStatics(Type attributeType, bool inherit)
+        {
+            if ((object)attributeType == null) throw new ArgumentNullException("attributeType");
+            MemberInfo row = _declaringType.GetPropertyRow(_name);
+            return (object)row != null && row.IsDefined(attributeType, inherit);
         }
 
         public Type PropertyType { get { return _propertyType; } }

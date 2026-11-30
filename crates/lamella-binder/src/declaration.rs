@@ -2189,7 +2189,7 @@ mod tests {
     /// SYNTAX as signed 64-bit values, each row would read a wrong value with no diagnostic: a
     /// member access through a keyword type and `nameof` would not fold at all, so the field would be
     /// written as a plain static reading 0, and an operation would be computed at 64 bits and
-    /// truncated where it is stored. Every expected value is csc's, measured on .NET 8.
+    /// truncated where it is stored. Every expected value is csc's.
     #[test]
     fn a_const_takes_the_value_its_bound_initializer_has_at_its_own_type() {
         let unit = parse_compilation_unit(

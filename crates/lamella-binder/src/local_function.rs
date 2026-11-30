@@ -169,7 +169,13 @@ impl Binder {
                 self.duplicate_local_functions.push(declaration);
                 continue;
             }
-            let symbol = self.local_function_symbol(function, declaration, scope);
+            let symbol = if function.modifiers.contains(&Modifier::Unsafe) {
+                self.with_unsafe_region(declaration, |binder| {
+                    binder.local_function_symbol(function, declaration, scope)
+                })
+            } else {
+                self.local_function_symbol(function, declaration, scope)
+            };
             self.local_functions.push(symbol);
         }
     }
@@ -298,6 +304,15 @@ impl Binder {
     /// Binds a local function's declaration statement: its body, bound here in the scope it is
     /// written in, with what it captures recorded.
     pub(crate) fn bind_local_function(&mut self, function: &LocalFunction, span: Span) -> BoundStmtKind {
+        if function.modifiers.contains(&Modifier::Unsafe) {
+            self.with_unsafe_region(span, |binder| binder.bind_local_function_body(function, span))
+        } else {
+            self.bind_local_function_body(function, span)
+        }
+    }
+
+    /// [`Self::bind_local_function`] in the context its modifiers give it.
+    fn bind_local_function_body(&mut self, function: &LocalFunction, span: Span) -> BoundStmtKind {
         let Some(symbol) = self
             .local_functions
             .iter()

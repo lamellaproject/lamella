@@ -2,7 +2,7 @@
 #if LAMELLA_SURFACE_REFLECTION
 namespace System.Reflection
 {
-    public class ParameterInfo
+    public class ParameterInfo : ICustomAttributeProvider
     {
         private MethodBase _member;
         private int _position;
@@ -22,33 +22,33 @@ namespace System.Reflection
         public string Name { get { return _name; } }
         public MemberInfo Member { get { return _member; } }
 
-        public object[] GetCustomAttributes(bool inherit)
+        public virtual object[] GetCustomAttributes(bool inherit)
         {
             if ((object)_member == null) return new object[0];
-            object[] all = _member.GetParameterCustomAttributes(_position, inherit);
-            if ((object)all == null) return new object[0];
-            return all;
+            return _member.GetParameterRow(_position).GetCustomAttributes(false);
         }
 
-        public object[] GetCustomAttributes(Type attributeType, bool inherit)
+        public virtual object[] GetCustomAttributes(Type attributeType, bool inherit)
         {
-            object[] all = GetCustomAttributes(inherit);
-            int count = 0;
-            for (int i = 0; i < all.Length; i++)
-            {
-                if (MemberInfo.MatchesFilter(all[i], attributeType)) count++;
-            }
-            object[] result = new object[count];
-            int at = 0;
-            for (int i = 0; i < all.Length; i++)
-            {
-                if (MemberInfo.MatchesFilter(all[i], attributeType))
-                {
-                    result[at] = all[i];
-                    at = at + 1;
-                }
-            }
-            return result;
+            return AttributesForStatics(attributeType, false);
+        }
+
+        public virtual bool IsDefined(Type attributeType, bool inherit)
+        {
+            return IsDefinedForStatics(attributeType, false);
+        }
+
+        internal object[] AttributesForStatics(Type attributeType, bool inherit)
+        {
+            if ((object)attributeType == null) throw new ArgumentNullException("attributeType");
+            if ((object)_member == null) return MemberInfo.NoAttributes(attributeType);
+            return _member.GetParameterRow(_position).GetCustomAttributes(attributeType, inherit);
+        }
+
+        internal bool IsDefinedForStatics(Type attributeType, bool inherit)
+        {
+            if ((object)attributeType == null) throw new ArgumentNullException("attributeType");
+            return (object)_member != null && _member.GetParameterRow(_position).IsDefined(attributeType, inherit);
         }
     }
 }

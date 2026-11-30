@@ -160,3 +160,20 @@ pub use interpreter::{Completion, Interpreter};
 pub use value::JsValue;
 pub use token::{Goal, Punctuator, TemplateKind, TemplatePart, Token, TokenKind};
 
+#[cfg(test)]
+mod the_image_format {
+    use super::{ENGINE_VERSION, IMAGE_FORMAT};
+
+    /// **A NEW FORMAT OR A NEW ENGINE IS A NEW IMAGE FORMAT.** This pins the tag to the pair it stands
+    /// for: changing either number fails here until [`IMAGE_FORMAT`] has moved too, and this line with it.
+    #[test]
+    fn the_tag_stands_for_this_format_and_this_engine() {
+        assert_eq!(
+            (lamella_js_bytecode::FORMAT_VERSION, ENGINE_VERSION, IMAGE_FORMAT),
+            (3, 1, 0x8001),
+            "the format or the engine moved: give IMAGE_FORMAT a new number"
+        );
+        assert_ne!(IMAGE_FORMAT & 0x8000, 0, "a board's format is a pre-release one until the format is released");
+    }
+}
+

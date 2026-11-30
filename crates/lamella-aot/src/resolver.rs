@@ -15,9 +15,12 @@ use lamella_token::Token;
 
 use crate::cil::{
     Array2DOp, ArrayCastTest, ArrayElement, ArrayElementTest, ArrayMDOp, CallInfo, CallResolver,
-    CallTarget, CilError, ClosedCastTarget, Intrinsic, NullableLayout,
+    CallTarget, CilError, ClosedCastTarget, InlineCheck, Intrinsic, NullableLayout,
     PInvokeCall, ReferenceLayout, StringCtorForm, lower_method_typed,
 };
+
+mod value_equals;
+pub(crate) use value_equals::{EqualityField, value_type_equals};
 
 /// Reference-owned [`TypeHandle`]s ride table byte 0x03: a handle only ever carries a TypeRef
 /// (0x01) or TypeDef (0x02) token today, so 0x03 marks "a REFERENCE's TypeDef" with the
@@ -268,11 +271,12 @@ pub struct DescQualifiers {
     /// what this struct already carries to every object-emitting path. `None` (a build with no
     /// resolvable `System.String`) lays literals exactly as before.
     pub string: Option<u32>,
-    /// `System.Type`'s handle, when this build can name the type -- the header of the `Type` object
-    /// every descriptor carries (see [`lamella_ir::Inst::TypeObject`]). Set only by a build that also
-    /// stages the type's description among its descriptors, so the header's addend is known wherever
-    /// the copy is laid. `None` lays the header as 0, in a build that has nothing to hand a `Type` out.
-    pub system_type: Option<u32>,
+    /// The handle of the class a `Type` object dispatches as, when this build can name it -- the
+    /// header of the `Type` object every descriptor carries (see [`lamella_ir::Inst::TypeObject`] and
+    /// [`MetadataResolver::type_object_class_meta`]). Set only by a build that also stages the
+    /// class's description among its descriptors, so the header's addend is known wherever the copy
+    /// is laid. `None` lays the header as 0, in a build that has nothing to hand a `Type` out.
+    pub type_object_class: Option<u32>,
 }
 
 /// The AMBIENT `System.String` descriptor: one data word holding the address of `System.String`'s
@@ -505,7 +509,7 @@ pub struct MetadataResolver<'a> {
     /// The CALLER's [`Self::type_init_thunks`] while this resolver is rebased, and empty otherwise:
     /// how a body lowered out of another assembly runs the initializer of a struct its type arguments
     /// name in the caller, before a constrained call on that struct calls the struct's own method, as
-    /// .NET 11.0.0 does (measured; ECMA-335 4th ed I.8.9.5 names no trigger for an instance call).
+    /// .NET does (ECMA-335 4th ed I.8.9.5 names no trigger for an instance call).
     argument_type_init_thunks: Vec<(u32, u32)>,
     /// The initialization thunk of each generic INSTANTIATION whose definition declares a type
     /// initializer, as `(canonical instantiation spelling, function index)` -- keyed by spelling,
@@ -995,10 +999,40 @@ impl<'a> MetadataResolver<'a> {
         })
     }
 
+    fn closed_type_init_thunk(&self, name: &str) -> Option<crate::cil::TypeInitThunk> {
+        self.generic_type_init_thunks
+            .iter()
+            .find(|(instantiation, _)| instantiation == name)
+            .map(|(_, index)| crate::cil::TypeInitThunk::Local(*index))
+    }
+
+    /// Selects the precise initializer for a struct's own instance method, including methods
+    /// reached through a box (ECMA-335 6th ed I.8.9.5). A constructed struct has its own thunk.
+    pub(crate) fn instance_method_init(
+        &self,
+        method: &Method<'_>,
+        closed_type: Option<&str>,
+    ) -> Option<crate::cil::TypeInitThunk> {
+        if method.is_static() || method.name() == Some(".ctor") {
+            return None;
+        }
+        let owner = self.method_owners.owner_of(method.token())?;
+        if !owner.is_value_type() || owner.is_before_field_init() {
+            return None;
+        }
+        match closed_type {
+            Some(name) => self.closed_type_init_thunk(name),
+            None => self.type_init_thunk(
+                &Operand::Token(owner.token()),
+                crate::cil::InitTrigger::ValueTypeCall,
+            ),
+        }
+    }
+
     /// The `TypeSpec` a type-initializer trigger site names, when the type it touches is a generic
     /// instantiation: a static field's parent, a static method's or constructor's parent, or the
-    /// `constrained.` operand itself. `None` for a site naming a plain type, and for an instance
-    /// call, which triggers nothing.
+    /// `constrained.` operand itself. An ordinary instance call checks its declaring struct on
+    /// method entry (ECMA-335 6th ed I.8.9.5). A site naming a plain type has no instantiation.
     fn instantiation_named(&self, token: Token, trigger: crate::cil::InitTrigger) -> Option<Token> {
         use crate::cil::InitTrigger;
         let spec = match trigger {
@@ -1875,6 +1909,11 @@ impl<'a> MetadataResolver<'a> {
         }
         let (namespace, name) = assembly.type_token_full_name(type_ref)?;
         self.find_reference_type(&namespace, &name)
+    }
+
+    fn names_value_type(&self, token: Token) -> bool {
+        resolve_value_type_def(self.assembly, token, self.references())
+            .is_some_and(|(_, definition)| definition.is_value_type())
     }
 
     /// Where the type `type_token` names is declared, `type_token` being a `TypeDef` or `TypeRef` row
@@ -3011,15 +3050,31 @@ impl<'a> MetadataResolver<'a> {
         self.system_namespace_meta("String")
     }
 
-    /// `System.Type`'s own [`TypeMeta`] -- the header of the `Type` object every descriptor carries
-    /// ([`lamella_ir::Inst::TypeObject`]), so a virtual call on a `Type` (`ToString`, `Equals`,
-    /// `GetHashCode`) dispatches through this vtable like a call on any object.
+    /// The [`TypeMeta`] of the class a `Type` object dispatches as -- the header of the `Type` object
+    /// every descriptor carries ([`lamella_ir::Inst::TypeObject`]), so a virtual call on a `Type`
+    /// (`FullName`, `ToString`, `Equals`) dispatches through this vtable like a call on any object.
+    ///
+    /// That class is `System.RuntimeType`, the class of the runtime's own `Type` objects, where a
+    /// corlib declares it: `System.Type` is abstract, and the bodies of its abstract members are
+    /// `RuntimeType`'s overrides, so `Type`'s own slots for them hold no body. A corlib that declares
+    /// no `RuntimeType` keeps those bodies on a concrete `System.Type`, which answers instead.
     ///
     /// Answers in both directions, as [`string_type_meta`](Self::string_type_meta) does: this-assembly
     /// when building corlib, reference-owned in a program.
+    ///
+    /// The choice is made on whether `RuntimeType` is DECLARED, never on whether its description
+    /// was found: a corlib that declares it and a description that went missing would otherwise
+    /// fall back to `Type`'s bodiless slots without a word.
     #[must_use]
-    pub fn system_type_meta(&self) -> Option<TypeMeta> {
-        self.system_namespace_meta("Type")
+    pub fn type_object_class_meta(&self) -> Option<TypeMeta> {
+        let declared = |name: &str| {
+            self.assembly.type_defs().any(|type_def| {
+                self.assembly
+                    .type_token_name(type_def.token())
+                    .is_some_and(|n| n.namespace == "System" && n.name == name)
+            }) || self.find_reference_type("System", name).is_some()
+        };
+        self.system_namespace_meta(if declared("RuntimeType") { "RuntimeType" } else { "Type" })
     }
 
     /// The [`TypeMeta`] of `System.<name>`, declared by this assembly or by a reference.
@@ -3219,9 +3274,8 @@ impl<'a> MetadataResolver<'a> {
     /// entry is an [`VtableEntry::Extern`] the linker resolves against the owning library object,
     /// the same reloc family an inherited vtable slot rides.
     ///
-    /// IMPLICIT IMPLEMENTATIONS ONLY: this reads the interface map and not `MethodImpl`, so a
-    /// LIBRARY type implementing an interface member EXPLICITLY gets no entry here and dispatches
-    /// nowhere. A caller across an assembly boundary must not rely on an explicit implementation.
+    /// An explicit implementation names the method in its declaring assembly. A public
+    /// reimplementation selects a virtual slot whose numbering comes from that assembly.
     fn reference_itable(
         &self,
         reference: &'a Assembly<'a>,
@@ -3229,11 +3283,12 @@ impl<'a> MetadataResolver<'a> {
     ) -> Vec<(u32, VtableEntry)> {
         let impls = reference_vtable_slots(&self.references, reference, type_def);
         let mut entries = self.marker_entries(reference, type_def, &[]);
+        let mut chain = self.cross_class_chain(reference, type_def, &[]);
         for ChainLink {
             assembly: link_assembly,
             type_def: link,
             ..
-        } in self.cross_class_chain(reference, type_def, &[])
+        } in &chain
         {
             for iface_token in link.interfaces() {
                 let Some((iface_assembly, iface, identity)) =
@@ -3276,15 +3331,11 @@ impl<'a> MetadataResolver<'a> {
                 }
             }
         }
-        let links: Vec<(&'a Assembly<'a>, TypeDef<'a>, Vec<SigType>)> = self
-            .cross_class_chain(reference, type_def, &[])
-            .into_iter()
-            .rev()
-            .map(|link| (link.assembly, link.type_def, link.arguments))
-            .collect();
+        chain.reverse();
         self.fold_explicit_itable_entries(
-            &links,
-            &|link, link_type, body| reference_explicit_entry(link, link_type, body),
+            &chain,
+            &|index| slot_entry(impls.get(index)?, &Some),
+            &reference_explicit_entry,
             &mut entries,
         );
         entries
@@ -3523,66 +3574,106 @@ impl<'a> MetadataResolver<'a> {
         Some((joined_full_name(&spelled), tag))
     }
 
-    /// Folds every EXPLICIT (`MethodImpl`) interface implementation reachable from a type into
-    /// `entries`, overriding any entry already keyed by the same tag.
-    ///
-    /// **`links` IS THE BASE CHAIN, DERIVED-FIRST, AND THAT IS THE WHOLE POINT OF THIS FUNCTION.** An
-    /// interface map is established at the type whose `InterfaceImpl` row declares it and is INHERITED
-    /// by everything below, so `class D : B` answers for `IFoo` exactly as `B : IFoo` does -- and the
-    /// `MethodImpl` rows that say HOW are written on `B`, never copied down. Reading only `D`'s own rows
-    /// therefore leaves `D`'s itable missing every explicitly implemented interface its base declares,
-    /// and an itable that is missing an entry is not a dispatch that fails to link: the emitted scan
-    /// runs off the end of the table and traps (`unreachable` on wasm, `udf` on Cortex-M), and
-    /// `Inst::InterfaceHasTag` answers a confident FALSE for a cast .NET performs.
-    ///
-    /// **NEITHER "ALWAYS OVERRIDE" NOR "FILL ONLY WHEN ABSENT" IS THE RULE, AND EACH IS WRONG ON A
-    /// PROGRAM C# CAN WRITE.** An inherited row must beat the implicit entry for
-    /// `class B : IFoo { int IFoo.Bar() {...} public virtual int Bar() {...} }` seen through
-    /// `class D : B`, because the implicit pass matches `D`'s override by name and II.12.2 says `B`'s
-    /// explicit mapping still governs. It must NOT beat it for `class D : B, IFoo` with a public
-    /// `Bar()`, where `D` RE-IMPLEMENTS `IFoo` and .NET calls `D`'s. The two differ only in whether a
-    /// more derived type DECLARES the interface, which is what `reimplemented` tracks.
-    ///
-    /// Two limits, both narrower than they look. Re-implementation is compared by the interface's
-    /// FULL NAME, so a type re-implementing `IFoo<int>` also masks a base's `IFoo<string>` rows --
-    /// the tag still distinguishes the two instantiations, so their entries cannot collide; only the
-    /// mask is coarse. And an inherited row resolves to the BASE's body, which is what every shape C#
-    /// can emit needs: csc marks an explicit implementation `private final virtual`, so no derived
-    /// type can override it.
-    ///
-    ///
-    /// `body_impl` is the half that genuinely differs between callers and is the only reason this takes
-    /// a closure: a body in THIS module is a function index, and a body in a REFERENCED assembly is an
-    /// extern symbol the linker resolves. The chain walk, the tag derivation and the override order are
-    /// the parts that must not differ, so they live here rather than at each call site.
+    /// A derived class can replace an inherited explicit implementation one member at a time
+    /// (ECMA-335 6th ed II.12.2). The most derived class that lists the interface again maps each
+    /// of its members afresh, from itself toward its bases (ECMA-334 2nd ed 20.4.2 and 20.4.4): the
+    /// first class there that declares a matching public instance virtual method implements the
+    /// member, whether or not that class lists the interface itself, and when none does before the
+    /// class with the explicit implementation, that implementation stays. The slot number stays
+    /// fixed when a subclass hides the method.
+    fn reimplementation_slot(
+        &self,
+        nearer: &[ChainLink<'a>],
+        base: &ChainLink<'a>,
+        interface: &str,
+        declaration: Token,
+    ) -> Option<usize> {
+        let declared = base.assembly.resolve_method(declaration)?;
+        let name = declared.name?;
+        let signature = declared.signature?;
+        let parent = match declaration.table() {
+            table::MEMBER_REF => Some(base.assembly.member_ref(declaration.row())?.parent()),
+            _ => None,
+        };
+        let arguments = match parent {
+            Some(spec) if spec.table() == table::TYPE_SPEC => {
+                composed_base_instantiation(base.assembly, spec, &base.arguments)?.1
+            }
+            _ => Vec::new(),
+        };
+        let types = implementation_types(base.assembly, &signature, &arguments)?;
+        let lists_interface = |link: &ChainLink<'a>| {
+            link.type_def.interfaces().any(|token| {
+                let identity = if token.table() == table::TYPE_SPEC {
+                    composed_base_instantiation(link.assembly, token, &link.arguments)
+                        .map(|(name, _)| name)
+                } else {
+                    identified_type_name(link.assembly, token)
+                };
+                identity.as_deref() == Some(interface)
+            })
+        };
+        let relisted = nearer.iter().position(lists_interface)?;
+        nearer[relisted..].iter().find_map(|link| {
+            let method = link.type_def.methods().find(|method| {
+                method.name() == Some(name)
+                    && method.is_virtual()
+                    && !method.is_static()
+                    && method.flags() & 0x7 == 0x6
+                    && decodable_signature(method).is_some_and(|candidate| {
+                        candidate.generic_param_count == signature.generic_param_count
+                            && candidate.is_vararg == signature.is_vararg
+                            && implementation_types(link.assembly, &candidate, &link.arguments)
+                                .as_ref() == Some(&types)
+                    })
+            })?;
+            if core::ptr::eq(link.assembly, self.assembly) {
+                return self.vtable_methods(link.type_def).iter().position(|slot| {
+                    matches!(slot.impl_, SlotImpl::Rid(rid) if rid == method.rid())
+                });
+            }
+            let entry = reference_explicit_entry(link.assembly, link.type_def, method.token())?;
+            reference_vtable_slots(&self.references, link.assembly, link.type_def)
+                .iter()
+                .position(|slot| slot_entry(slot, &Some).as_ref() == Some(&entry))
+        })
+    }
+
+    /// Visit the class chain from the receiver to its bases. The nearest `MethodImpl` for a
+    /// member takes precedence, unless a nearer class declares a public reimplementation.
     fn fold_explicit_itable_entries(
         &self,
-        links: &[(&'a Assembly<'a>, TypeDef<'a>, Vec<SigType>)],
+        links: &[ChainLink<'a>],
+        slot_impl: &dyn Fn(usize) -> Option<VtableEntry>,
         body_impl: &dyn Fn(&'a Assembly<'a>, TypeDef<'a>, Token) -> Option<VtableEntry>,
         entries: &mut Vec<(u32, VtableEntry)>,
     ) {
-        let mut reimplemented: Vec<String> = Vec::new();
-        for (assembly, type_def, in_force) in links {
-            for (body, declaration) in type_def.method_impls() {
+        let mut seen = alloc::collections::BTreeSet::new();
+        for (depth, link) in links.iter().enumerate() {
+            for (body, declaration) in link.type_def.method_impls() {
                 let Some((interface, tag)) =
-                    self.explicit_interface_dispatch(assembly, declaration, in_force)
+                    self.explicit_interface_dispatch(link.assembly, declaration, &link.arguments)
                 else {
                     continue;
                 };
-                if reimplemented.iter().any(|name| *name == interface) {
+                if !seen.insert(tag) {
                     continue;
                 }
-                let Some(implementation) = body_impl(assembly, *type_def, body) else {
-                    continue;
+                let slot = if depth == 0 {
+                    None
+                } else {
+                    self.reimplementation_slot(&links[..depth], link, &interface, declaration)
                 };
-                match entries.iter_mut().find(|(other, _)| *other == tag) {
-                    Some(slot) => slot.1 = implementation,
-                    None => entries.push((tag, implementation)),
-                }
-            }
-            for token in type_def.interfaces() {
-                if let Some(name) = identified_type_name(assembly, token) {
-                    reimplemented.push(name);
+                let implementation = match slot {
+                    Some(index) => slot_impl(index),
+                    None => body_impl(link.assembly, link.type_def, body),
+                };
+                match implementation {
+                    Some(entry) => match entries.iter_mut().find(|(other, _)| *other == tag) {
+                        Some(slot) => slot.1 = entry,
+                        None => entries.push((tag, entry)),
+                    },
+                    None => entries.retain(|(other, _)| *other != tag),
                 }
             }
         }
@@ -3745,8 +3836,8 @@ impl<'a> MetadataResolver<'a> {
             .collect()
     }
 
-    /// Marker interfaces have no dispatch slot. Follow the declared base and interface edges
-    /// with their closed arguments to record membership (ECMA-335 6th ed II.12.1).
+    /// Follow base types and interfaces with their closed arguments to record membership
+    /// where a dispatch slot cannot identify the interface (ECMA-335 6th ed II.12.1).
     fn marker_entries(
         &self,
         assembly: &'a Assembly<'a>,
@@ -3767,7 +3858,7 @@ impl<'a> MetadataResolver<'a> {
                 continue;
             }
             ancestors.push(id);
-            if current.is_interface() && current.methods().next().is_none() {
+            if current.is_interface() && needs_membership_tag(current, !arguments.is_empty()) {
                 if let Some(name) = type_def_full_name(owner, current.token()) {
                     let spelling = if arguments.is_empty() {
                         name
@@ -3912,20 +4003,19 @@ impl<'a> MetadataResolver<'a> {
                     }
                 }
             }
-            let mut chain: Vec<(&'a Assembly<'a>, TypeDef<'a>, Vec<SigType>)> =
-                assembly_base_chain_under(assembly, type_def, arguments)
-                    .into_iter()
-                    .map(|link| (assembly, link.type_def, link.in_force))
-                    .collect();
+            let mut chain: Vec<_> = assembly_base_chain_under(assembly, type_def, arguments)
+                .into_iter()
+                .map(|link| ChainLink { assembly, type_def: link.type_def, arguments: link.in_force })
+                .collect();
             chain.extend(
                 self.cross_class_chain(assembly, type_def, arguments)
                     .into_iter()
                     .rev()
-                    .filter(|link| !core::ptr::eq(link.assembly, assembly))
-                    .map(|link| (link.assembly, link.type_def, link.arguments)),
+                    .filter(|link| !core::ptr::eq(link.assembly, assembly)),
             );
             self.fold_explicit_itable_entries(
                 &chain,
+                &|index| slot_entry(impls.get(index)?, resolve),
                 &|link, link_type, body| {
                     if !core::ptr::eq(link, assembly) {
                         return reference_explicit_entry(link, link_type, body);
@@ -4104,8 +4194,8 @@ enum SlotImpl {
 ///
 /// **A caller must SKIP the member, never substitute.** Present-but-unreadable is not absent, and it
 /// is certainly not nullary. Undecodable methods are the ORDINARY case for a real csc-produced
-/// assembly rather than an exotic one -- on the .NET 8 reference assemblies they run to a fifth of
-/// `System.Runtime` and nearly all of `System.Linq`.
+/// assembly rather than an exotic one -- in .NET's own reference assemblies, `System.Linq` most of
+/// all.
 ///
 /// The sibling handling in `lamella-binder` (`LAM0002`) does NOT cover this crate:
 /// `lamella-aot` has no dependency on `lamella-binder`, direct or transitive, and reaches
@@ -4268,8 +4358,8 @@ fn encode_implemented_type(
 /// is exactly how two overloads collapse.
 ///
 /// **THE ARM IS UNREACHABLE OVER WELL-FORMED METADATA AND THE GUARD IS STILL RIGHT.** Generic
-/// signatures decode, and they were the whole undecodable population on the .NET 8 reference
-/// assemblies. What this covers is a TRUNCATED OR MALFORMED signature blob, which still refuses.
+/// signatures decode, as every other well-formed signature does. What this covers is a TRUNCATED
+/// OR MALFORMED signature blob, which still refuses.
 /// A virtual GENERIC method's slot key at one instantiation: its ordinary [`param_key`] with the
 /// call site's type arguments appended.
 ///
@@ -4502,6 +4592,30 @@ struct ChainLink<'a> {
     assembly: &'a Assembly<'a>,
     type_def: TypeDef<'a>,
     arguments: Vec<SigType>,
+}
+
+/// The return and parameter types of an implementation with its declaring class's arguments
+/// in scope. Type names allow signatures from different assemblies to compare across a base edge.
+fn implementation_types(
+    assembly: &Assembly<'_>,
+    signature: &MethodSig,
+    arguments: &[SigType],
+) -> Option<Vec<crate::generics::TypeArg>> {
+    use crate::generics::sig_to_type_arg;
+    let arguments = arguments.iter()
+        .map(|ty| sig_to_type_arg(assembly, ty).ok())
+        .collect::<Option<Vec<_>>>()?;
+    core::iter::once(&signature.return_type)
+        .chain(&signature.parameters)
+        .map(|ty| {
+            let ty = sig_to_type_arg(assembly, ty).ok()?;
+            if arguments.is_empty() {
+                Some(ty)
+            } else {
+                ty.substitute(&arguments, &[])
+            }
+        })
+        .collect()
 }
 
 /// The chain in the order every caller reads it: BASE-FIRST, `System.Object`-most ancestor at index
@@ -5380,17 +5494,9 @@ impl<'a> MetadataResolver<'a> {
         if !corelib.is_core_library() {
             return None;
         }
-        let mut fields = nullable.fields().filter(|field| !field.is_static());
-        let flag = fields.next()?;
-        let data = fields.next()?;
-        if flag.name()? != "hasValue" || flag.signature()? != SigType::Boolean
-            || data.name()? != "value" || data.signature()? != SigType::Var(0) || fields.next().is_some()
-        {
-            return None;
-        }
         let target = TargetLayout::ilp32();
         let layout = value_layout_across(closed, self.assembly, None, self.references(), &target)?;
-        let [has_value, value_offset] = layout.field_offsets.as_slice() else { return None };
+        let (has_value, value_offset) = nullable_offsets(nullable, &layout)?;
         let boxed = if let SigType::ValueType(token) = value {
             let layout = value_type_layout_across(self.assembly, None, *token, self.references(), &target)?;
             ReferenceLayout {
@@ -5408,7 +5514,7 @@ impl<'a> MetadataResolver<'a> {
             ReferenceLayout { handle, size, reference_offsets: Vec::new() }
         };
         Some(NullableLayout {
-            slot: self.slot_type(closed)?, has_value: *has_value, value: *value_offset, boxed,
+            slot: self.slot_type(closed)?, has_value, value: value_offset, boxed,
         })
     }
 
@@ -5652,6 +5758,7 @@ impl<'a> MetadataResolver<'a> {
                         self.argument_world(),
                         self.argument_world_references(),
                         argument_world_token(*token).unwrap_or(*token),
+                        None,
                     )
                     .unwrap_or(ARRAY_CAST_CLASS_NONE),
                 })
@@ -5680,16 +5787,6 @@ impl<'a> MetadataResolver<'a> {
                         self.references(),
                     )
                     .map_or(ARRAY_CAST_CLASS_NONE, u32::from),
-                })
-            }
-            composite if type_spec_element_kind(Some(composite)) == ELEMENT_KIND_REFERENCE => {
-                Some(ArrayElement {
-                    component: None,
-                    handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_REFERENCE),
-                    element: None,
-                    element_size: 4,
-                    element_kind: ELEMENT_KIND_REFERENCE,
-                    element_cast_class: ARRAY_CAST_CLASS_NONE,
                 })
             }
             _ => None,
@@ -5829,7 +5926,7 @@ impl<'a> MetadataResolver<'a> {
                 SigType::Class(token) | SigType::ValueType(token) => {
                     self.array_element(&Operand::Token(*token))?
                 }
-                SigType::GenericInst { .. } => {
+                SigType::GenericInst { definition, .. } => {
                     let spelling = crate::generics::spell_sig(self.assembly, element)?;
                     let handle = crate::generics::instantiation_handle(&spelling);
                     let (size, _) = self.rectangular_element_size(element);
@@ -5842,9 +5939,7 @@ impl<'a> MetadataResolver<'a> {
                         // A constructed interface element carries its type-test tag, as a named
                         // interface element does, so a store or a cast can ask whether the
                         // value's element type implements it (ECMA-335 6th ed I.8.7.1).
-                        element_cast_class: self
-                            .constructed_interface_tag(element)
-                            .unwrap_or(ARRAY_CAST_CLASS_NONE),
+                        element_cast_class: self.constructed_element_tag(element, definition, &spelling),
                     }
                 }
                 _ => return None,
@@ -5873,29 +5968,6 @@ impl<'a> MetadataResolver<'a> {
             element_kind: ELEMENT_KIND_REFERENCE,
             element_cast_class: ARRAY_CAST_CLASS_NONE,
         })
-    }
-
-    /// The type-test tag of a constructed interface a closed signature names (`IBox<int>`), by the
-    /// rule [`CallResolver::cast_interface_tag`] applies to one a `TypeSpec` names: a marker
-    /// interface's tag from its spelling, any other's from its first method. `None` for a type that
-    /// is not an interface.
-    fn constructed_interface_tag(&self, sig: &SigType) -> Option<u32> {
-        let SigType::GenericInst { definition, .. } = sig else { return None };
-        let (SigType::Class(token) | SigType::ValueType(token)) = definition.as_ref() else {
-            return None;
-        };
-        let (_, interface_assembly, interface) = self.type_home(self.assembly, *token)?;
-        if !interface.is_interface() {
-            return None;
-        }
-        if interface.methods().next().is_none() {
-            let spelling = crate::generics::spell_sig_across_with_methods(
-                self.assembly, self.argument_world(), sig, &self.type_arguments, &self.method_arguments,
-            )?;
-            return marker_interface_tag(interface_assembly, &spelling);
-        }
-        let identity = InterfaceIdentity::instantiated(self.assembly, sig)?;
-        interface_type_tag(interface_assembly, &identity.type_name(), interface)
     }
 
     fn signature_array_cast_test(&self, signature: SigType) -> Option<ArrayCastTest> {
@@ -5978,24 +6050,62 @@ impl<'a> MetadataResolver<'a> {
         }
     }
 
-    /// What a rectangular array's descriptor records about a [`Self::rectangular_element`], as
-    /// `(element_desc@16, cast_class@20)`: a reference element's identity and any interface tag, for a
-    /// cast to walk or ask; a struct's identity, for a collector to stride and trace by; a primitive's
-    /// cast class, its kind saying the rest.
-    fn rectangular_element_identity(&self, element: &SigType) -> (Option<TypeHandle>, u32) {
+    /// A store into an array of a constructed interface uses its closed dispatch or membership tag.
+    /// A type parameter takes its definition token from the assembly that supplied the argument.
+    fn constructed_element_tag(&self, open: &SigType, definition: &SigType, spelling: &str) -> u32 {
+        let SigType::Class(token) = *definition else {
+            return ARRAY_CAST_CLASS_NONE;
+        };
+        let (world, references) = if matches!(open, SigType::Var(_) | SigType::MVar(_)) {
+            (self.argument_world(), self.argument_world_references())
+        } else {
+            (self.assembly, self.references())
+        };
+        interface_tag_of_token(world, references, token, Some(spelling))
+            .unwrap_or(ARRAY_CAST_CLASS_NONE)
+    }
+
+    /// Whether the generic type an instantiation names declares a covariant or contravariant type
+    /// parameter. A type parameter takes its definition from the assembly that supplied the argument.
+    fn variant_generic_definition(&self, open: &SigType, definition: &SigType) -> bool {
+        let SigType::Class(token) = *definition else {
+            return false;
+        };
+        let world = if matches!(open, SigType::Var(_) | SigType::MVar(_)) {
+            self.argument_world()
+        } else {
+            self.assembly
+        };
+        let Some((_, owner, type_def)) = self.type_home(world, token) else {
+            return false;
+        };
+        let coded_owner = type_def.token().row() << 1;
+        owner.generic_params().any(|(_, flags, parent, _)| parent == coded_owner && flags & 3 != 0)
+    }
+
+    /// A rectangular array boxes each value as its declared element type (ECMA-335 6th ed
+    /// I.8.9.1 and III.4.1). The cast class follows the storage type, so an enum keeps its
+    /// identity and its integer stride (II.14.3).
+    fn rectangular_element_identity(
+        &self,
+        declared: &SigType,
+        element: &SigType,
+    ) -> (Option<TypeHandle>, u32) {
         if let Some((namespace, name)) = row_free_element_name(element) {
-            if let Some(class) = array_element_cast_class_by_name(namespace, name) {
-                return (None, u32::from(class));
-            }
-            let handle = self
-                .assembly
-                .find_type(namespace, name)
-                .map(|type_def| TypeHandle(type_def.token().0))
-                .or_else(|| {
-                    self.find_reference_type(namespace, name)
-                        .map(|(ordinal, _, type_def)| reference_handle(ordinal, type_def.token().0))
-                });
-            return (handle, ARRAY_CAST_CLASS_NONE);
+            let argument = match declared {
+                SigType::Var(index) => self.type_arguments.get(*index as usize),
+                SigType::MVar(index) => self.method_arguments.get(*index as usize),
+                _ => None,
+            };
+            let handle = match (declared, argument) {
+                (SigType::ValueType(token), _) => Some(self.qualified_type_handle(*token)),
+                (_, Some(SigType::ValueType(token))) => {
+                    self.argument_box_layout(*token).map(|layout| layout.handle)
+                }
+                _ => self.row_free_definition(namespace, name),
+            };
+            let class = array_element_cast_class_by_name(namespace, name);
+            return (handle, class.map_or(ARRAY_CAST_CLASS_NONE, u32::from));
         }
         match element {
             SigType::Class(token) => (
@@ -6007,6 +6117,7 @@ impl<'a> MetadataResolver<'a> {
                     self.argument_world(),
                     self.argument_world_references(),
                     argument_world_token(*token).unwrap_or(*token),
+                    None,
                 )
                 .unwrap_or(ARRAY_CAST_CLASS_NONE),
             ),
@@ -6034,7 +6145,8 @@ impl<'a> MetadataResolver<'a> {
             let array = self.closed_array_component(open, &closed)?;
             return Some(array.component?.1);
         }
-        let (identity, element_cast_class) = self.rectangular_element_identity(element);
+        let SigType::Array { element: declared, .. } = open else { return None };
+        let (identity, element_cast_class) = self.rectangular_element_identity(declared, element);
         Some(ArrayElement {
             handle: self.rectangular_array_handle(parent)?,
             element: identity,
@@ -6536,13 +6648,22 @@ fn interface_type_tag(
     })
 }
 
-/// Resolves a named interface's type-test tag in the assembly that declares it.
+/// A constructed interface with only generic methods has no dispatch tag independent
+/// of method type arguments. Its membership entry identifies it even before any call.
+fn needs_membership_tag(interface: TypeDef<'_>, constructed: bool) -> bool {
+    interface.methods().all(|method| {
+        constructed && method.signature().is_some_and(|sig| sig.generic_param_count != 0)
+    })
+}
+
+/// Resolves an interface's type-test tag in its declaring assembly, using its full
+/// instantiation name when the operand names a constructed type.
 fn interface_tag_of_token<'a>(
     world: &'a Assembly<'a>,
     references: &[&'a Assembly<'a>],
     token: Token,
+    instantiation: Option<&str>,
 ) -> Option<u32> {
-    let name = world.type_token_name(token)?;
     let (interface_assembly, interface) = match token.table() {
         table::TYPE_DEF => (world, world.type_def(token.row())?),
         table::TYPE_REF => {
@@ -6556,10 +6677,17 @@ fn interface_tag_of_token<'a>(
     if !interface.is_interface() {
         return None;
     }
-    if interface.methods().next().is_none() {
+    if needs_membership_tag(interface, instantiation.is_some()) {
+        if let Some(spelling) = instantiation {
+            return marker_interface_tag(interface_assembly, spelling);
+        }
         let spelling = crate::generics::type_def_full_name(interface_assembly, interface.token())?;
         return marker_interface_tag(interface_assembly, &spelling);
     }
+    let name = match instantiation {
+        Some(spelling) => TypeName { namespace: "", name: spelling },
+        None => world.type_token_name(token)?,
+    };
     interface_type_tag(interface_assembly, &name, interface)
 }
 
@@ -6723,7 +6851,30 @@ fn fold_tag_element(assembly: &Assembly<'_>, hash: u32, ty: &SigType) -> Option<
 /// variants.
 pub(crate) use lamella_metadata::signature::element_byte as sig_element_byte;
 
+fn nullable_offsets(nullable: TypeDef<'_>, layout: &TypeLayout) -> Option<(u32, u32)> {
+    let mut fields = nullable.fields().filter(|field| !field.is_static());
+    let flag = fields.next()?;
+    let data = fields.next()?;
+    if flag.name()? != "hasValue" || flag.signature()? != SigType::Boolean
+        || data.name()? != "value" || data.signature()? != SigType::Var(0) || fields.next().is_some()
+    {
+        return None;
+    }
+    let &[flag, data] = layout.field_offsets.as_slice() else { return None };
+    Some((flag, data))
+}
+
 impl CallResolver for MetadataResolver<'_> {
+    fn calls_value_type_equals(&self, operand: &Operand) -> bool {
+        let Operand::Token(token) = operand else { return false };
+        let Some(method) = self.method_owners.resolve_method(*token) else { return false };
+        let Some(name) = method.declaring_type else { return false };
+        if !method.signature.as_ref().is_some_and(|sig| value_type_equals(name, method.name, sig)) {
+            return false;
+        }
+        self.method_home(self.assembly, *token).is_some_and(|(_, owner, _)| owner.is_core_library())
+    }
+
     fn resolve(&self, operand: &Operand) -> Option<CallInfo> {
         let Operand::Token(token) = operand else {
             return None;
@@ -7103,6 +7254,19 @@ impl CallResolver for MetadataResolver<'_> {
         })
     }
 
+    fn delegate_binds_receiver(&self, method: &Operand, constructor: &Operand) -> bool {
+        let Operand::Token(constructor) = constructor else { return false };
+        let Some(target) = self.resolve(method) else { return false };
+        if !target.has_this {
+            return false;
+        }
+        // A closed delegate supplies the receiver that an open delegate takes from its caller
+        // (ECMA-335 6th ed II.14.6.1).
+        self.delegate_member_owner(*constructor)
+            .and_then(|(_, _, ty, _)| ty.methods().find(|m| m.name() == Some("Invoke"))?.signature())
+            .is_some_and(|invoke| invoke.parameters.len() + 1 == target.args)
+    }
+
     fn delegate_allocation(&self, operand: &Operand) -> Result<Option<ReferenceLayout>, crate::cil::CilError> {
         let layout = self.newobj_delegate(operand);
         if let Some(layout) = &layout
@@ -7198,33 +7362,43 @@ impl CallResolver for MetadataResolver<'_> {
             let closed = crate::generics::substitute_sig_with(
                 &open, &self.type_arguments, &self.method_arguments,
             );
-            if let Some(array @ (SigType::SzArray(_) | SigType::Array { .. })) = closed {
-                return self.closed_array_component(&open, &array);
+            match closed {
+                Some(array @ (SigType::SzArray(_) | SigType::Array { .. })) => {
+                    return self.closed_array_component(&open, &array);
+                }
+                Some(SigType::GenericInst { definition, .. }) if matches!(*definition, SigType::Class(_)) => {
+                    // An instantiation of a variant interface or delegate is compatible with other
+                    // instantiations by its variance (ECMA-335 6th ed II.9.5 and II.9.6), which an
+                    // element named by one instantiation cannot express. Such an array names no
+                    // element, like an array of references no row names, so a store is not refused.
+                    if self.variant_generic_definition(&open, &definition) {
+                        return Some(ArrayElement {
+                            component: None,
+                            handle: lamella_ir::synthetic_array_handle(ELEMENT_KIND_REFERENCE),
+                            element: None,
+                            element_size: 4,
+                            element_kind: ELEMENT_KIND_REFERENCE,
+                            element_cast_class: ARRAY_CAST_CLASS_NONE,
+                        });
+                    }
+                    let spelling = self.closed_instantiation_name(*token)?;
+                    let element = crate::generics::instantiation_handle(&spelling);
+                    return Some(ArrayElement {
+                        handle: lamella_ir::array_handle(element),
+                        element: Some(element),
+                        component: None,
+                        element_size: 4,
+                        element_kind: ELEMENT_KIND_REFERENCE,
+                        element_cast_class: self.constructed_element_tag(&open, &definition, &spelling),
+                    });
+                }
+                _ => {}
             }
             if let Some(element) = self.substituted_array_element(*token) {
                 return Some(element);
             }
         }
-        let definition = match token.table() {
-            table::TYPE_DEF => self
-                .assembly
-                .type_def(token.row())
-                .map(|type_def| (self.assembly, type_def)),
-            table::TYPE_REF => self
-                .reference_type_of(self.assembly, *token)
-                .map(|(_, owner, type_def)| (owner, type_def)),
-            _ => None,
-        };
-        let value_type_size = || {
-            definition
-                .filter(|(_, type_def)| type_def.is_value_type())
-                .and_then(|(owner, type_def)| {
-                    owner
-                        .value_type_layout(type_def.token(), &TargetLayout::ilp32())
-                        .ok()
-                        .map(|layout| layout.size)
-                })
-        };
+        // A closed value-type instantiation has its own stride even when its operand has no type name.
         let instantiation_size = if token.table() == table::TYPE_SPEC {
             let spec = self
                 .closed_operand_sig(*token)
@@ -7241,20 +7415,25 @@ impl CallResolver for MetadataResolver<'_> {
         } else {
             None
         };
-        let element_size = self
-            .assembly
-            .type_token_name(*token)
-            .and_then(|name| primitive_value_size(name.namespace, name.name))
-            .or_else(value_type_size)
-            .or(instantiation_size)
-            .unwrap_or(4);
-        let element_kind = match self.assembly.type_token_name(*token) {
-            Some(name) => primitive_element_kind(name.namespace, name.name).unwrap_or({
-                match definition {
-                    Some((_, type_def)) if type_def.is_value_type() => ELEMENT_KIND_OPAQUE,
-                    _ => ELEMENT_KIND_REFERENCE,
-                }
-            }),
+        let name = self.assembly.type_token_name(*token);
+        let named_value = self.names_value_type(*token);
+        let primitive_size = name.and_then(|name| primitive_value_size(name.namespace, name.name));
+        let element_size = if let Some(size) = primitive_size {
+            size
+        } else if named_value {
+            // Each element occupies its complete field block, including fields from referenced
+            // assemblies (ECMA-335 6th ed I.8.9.1).
+            let layout = value_type_layout_across(
+                self.assembly, None, *token, self.references(), &TargetLayout::ilp32(),
+            )?;
+            layout.size
+        } else {
+            instantiation_size.unwrap_or(4)
+        };
+        let element_kind = match name {
+            Some(name) => primitive_element_kind(name.namespace, name.name).unwrap_or(
+                if named_value { ELEMENT_KIND_OPAQUE } else { ELEMENT_KIND_REFERENCE },
+            ),
             None => type_spec_element_kind(self.assembly.type_spec_signature(*token).as_ref()),
         };
         let element = self
@@ -7269,7 +7448,7 @@ impl CallResolver for MetadataResolver<'_> {
             element_kind,
             element_cast_class: array_element_cast_class(self.assembly, *token, self.references())
                 .map(u32::from)
-                .or_else(|| interface_tag_of_token(self.assembly, &self.references, *token))
+                .or_else(|| interface_tag_of_token(self.assembly, &self.references, *token, None))
                 .unwrap_or(ARRAY_CAST_CLASS_NONE),
         })
     }
@@ -7446,11 +7625,7 @@ impl CallResolver for MetadataResolver<'_> {
         }
         if let Some(spec) = self.instantiation_named(*token, trigger) {
             let name = self.closed_instantiation_name(spec)?;
-            return self
-                .generic_type_init_thunks
-                .iter()
-                .find(|(instantiation, _)| *instantiation == name)
-                .map(|(_, index)| TypeInitThunk::Local(*index));
+            return self.closed_type_init_thunk(&name);
         }
         let named = match trigger {
             InitTrigger::StaticField => match token.table() {
@@ -7616,16 +7791,28 @@ impl CallResolver for MetadataResolver<'_> {
                 }
             }
         }
-        if catch_name.namespace == "System" && catch_name.name == "SystemException" {
-            for trap in [
-                "IndexOutOfRangeException",
-                "NullReferenceException",
-                "InvalidCastException",
-            ] {
-                let tag = exception_tag_for_name("System", trap);
+        // An instruction can raise an exception whose type has no metadata reference.
+        // A catch for a base class must still accept it (ECMA-335 6th ed I.12.4.2).
+        if catch_name.namespace == "System" {
+            let mut include = |tag| {
                 if !tags.contains(&tag) {
                     tags.push(tag);
                 }
+            };
+            if matches!(catch_name.name, "OutOfMemoryException" | "SystemException") {
+                include(InlineCheck::OutOfMemory.tag());
+                include(crate::cil::ARRAY_DIMENSION_TAG);
+            }
+            if catch_name.name == "SystemException" {
+                include(InlineCheck::IndexOutOfRange.tag());
+                include(InlineCheck::NullReference.tag());
+                include(exception_tag_for_name("System", "InvalidCastException"));
+                include(exception_tag_for_name("System", "ArgumentException"));
+                include(exception_tag_for_name("System", "ArrayTypeMismatchException"));
+            }
+            if matches!(catch_name.name, "ArithmeticException" | "SystemException") {
+                include(InlineCheck::DivideByZero.tag());
+                include(InlineCheck::Overflow.tag());
             }
         }
         tags
@@ -7779,7 +7966,7 @@ impl CallResolver for MetadataResolver<'_> {
             let spelled = identity.type_name();
             return interface_type_tag(interface_assembly, &spelled, interface);
         }
-        interface_tag_of_token(self.assembly, &self.references, target)
+        interface_tag_of_token(self.assembly, &self.references, target, None)
     }
 
     fn runtime_type_handle(&self, operand: &Operand) -> Option<TypeHandle> {
@@ -7955,18 +8142,9 @@ impl CallResolver for MetadataResolver<'_> {
                 reference_offsets: Vec::new(),
             });
         }
-        if let Ok(layout) = self.assembly.value_type_layout(*token, &TargetLayout::ilp32()) {
-            return Some(ReferenceLayout {
-                handle,
-                size: layout.size,
-                reference_offsets: layout.reference_offsets,
-            });
-        }
-        let (namespace, name) = self.assembly.type_token_full_name(*token)?;
-        let (_, owner, type_def) = self.find_reference_type(&namespace, &name)?;
-        let layout = owner
-            .value_type_layout(type_def.token(), &TargetLayout::ilp32())
-            .ok()?;
+        // A box contains the entire field layout, including fields declared in another assembly
+        // (ECMA-335 6th ed III.4.1).
+        let layout = value_type_layout_across(self.assembly, None, *token, self.references(), &TargetLayout::ilp32())?;
         Some(ReferenceLayout {
             handle,
             size: layout.size,
@@ -7996,10 +8174,7 @@ impl CallResolver for MetadataResolver<'_> {
                 }
             }
         }
-        let layout = self
-            .assembly
-            .value_type_layout(*token, &TargetLayout::ilp32())
-            .ok()?;
+        let layout = value_type_layout_across(self.assembly, None, *token, self.references(), &TargetLayout::ilp32())?;
         Some(MirType::ValueType {
             handle: TypeHandle(token.0),
             size: layout.size,
@@ -8052,25 +8227,10 @@ impl CallResolver for MetadataResolver<'_> {
                 }
             }
         }
-        if let Some(underlying) =
-            enum_underlying(self.assembly, *token, self.references(), &TargetLayout::ilp32())
-        {
-            return Some(underlying);
-        }
-        if let Some((declaring, type_def)) =
-            resolve_value_type_def(self.assembly, *token, self.references())
-        {
-            if type_def.is_value_type() {
-                if let Ok(layout) =
-                    declaring.value_type_layout(type_def.token(), &TargetLayout::ilp32())
-                {
-                    return Some(MirType::ValueType {
-                        handle: qualified_handle_across(self.assembly, *token, self.references()),
-                        size: layout.size,
-                        refs: ref_words_of(&layout.reference_offsets)?,
-                    });
-                }
-            }
+        // Enums use their underlying stack type (ECMA-335 6th ed II.14.3). Other structs carry their
+        // full layout and reference map.
+        if self.names_value_type(*token) {
+            return self.slot_type(&SigType::ValueType(*token));
         }
         Some(MirType::ObjectRef)
     }

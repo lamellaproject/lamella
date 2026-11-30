@@ -25,14 +25,25 @@ namespace System
         public bool IsSynchronized { get { return false; } }
         public object SyncRoot { get { return this; } }
 
-        [Lamella.Runtime.RuntimeProvided] public object GetValue(int index) { return null; }
-        [Lamella.Runtime.RuntimeProvided] public void SetValue(object value, int index) { }
+        public object GetValue(int index)
+        {
+            Lamella.Runtime.ArrayAccess.CheckSingleIndex(this, index);
+            return Lamella.Runtime.ArrayAccess.GetFlatValue(this, index);
+        }
+
+        public void SetValue(object value, int index)
+        {
+            Lamella.Runtime.ArrayAccess.CheckSingleIndex(this, index);
+            Lamella.Runtime.ArrayAccess.SetFlatValue(this, value, index);
+        }
 
         public System.Collections.IEnumerator GetEnumerator()
         {
             return new ArrayEnumerator(this);
         }
 
+        // A shallow copy has the same element type and shares its reference elements (ECMA-335
+        // 6th ed IV.5.3, the BCL's System.Array.Clone).
         [Lamella.Runtime.RuntimeProvided] public object Clone() { return null; }
 
         public static int IndexOf(Array array, object value)
@@ -157,12 +168,14 @@ namespace System
             if (backward)
             {
                 for (int i = length - 1; i >= 0; i--)
-                    destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
+                    Lamella.Runtime.ArrayAccess.SetFlatValue(destinationArray,
+                        Lamella.Runtime.ArrayAccess.GetFlatValue(sourceArray, sourceIndex + i), destinationIndex + i);
             }
             else
             {
                 for (int i = 0; i < length; i++)
-                    destinationArray.SetValue(sourceArray.GetValue(sourceIndex + i), destinationIndex + i);
+                    Lamella.Runtime.ArrayAccess.SetFlatValue(destinationArray,
+                        Lamella.Runtime.ArrayAccess.GetFlatValue(sourceArray, sourceIndex + i), destinationIndex + i);
             }
         }
 
@@ -263,6 +276,7 @@ namespace System
         }
     }
 
+    // The rightmost dimension varies fastest in a row-major traversal (ECMA-335 6th ed I.8.9.1).
     internal sealed class ArrayEnumerator : System.Collections.IEnumerator
     {
         private readonly Array array;
@@ -276,17 +290,18 @@ namespace System
 
         public bool MoveNext()
         {
-            if (index + 1 >= array.Length) return false;
-            index = index + 1;
-            return true;
+            int length = array.Length;
+            if (index < length) index++;
+            return index < length;
         }
 
         public object Current
         {
             get
             {
-                if (index < 0 || index >= array.Length) throw new InvalidOperationException("Enumeration has either not started or has already finished.");
-                return array.GetValue(index);
+                if (index < 0) throw new InvalidOperationException("Enumeration has not started. Call MoveNext.");
+                if (index >= array.Length) throw new InvalidOperationException("Enumeration already finished.");
+                return Lamella.Runtime.ArrayAccess.GetFlatValue(array, index);
             }
         }
 

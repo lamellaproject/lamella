@@ -289,14 +289,14 @@ impl<'b, R: Control<'b>, C: Clock, S: RecordStore, K: CredentialSlot<'b>> Contro
     }
 
     /// What a program's start asks of the radio: the stored network's start setting, applied at
-    /// every program's start as at the board's. Joining at start begins the background join of the
-    /// stored network, which powers the radio; joining on request, or no network stored that this
-    /// firmware can use, leaves the radio off until the program joins one. Returns the join's number
-    /// when one began.
+    /// every program's start. Joining at start begins the background join of the stored network,
+    /// which powers the radio; joining on request, or no network stored that this firmware can use,
+    /// leaves the radio off until the program joins one. Returns the join's number when one began.
     pub fn program_start(&mut self) -> Option<u32> {
-        match self.stored_boot()?.in_effect() {
+        let (_, stored) = record::load(&mut self.records)?;
+        match stored.boot.in_effect() {
             BootConnection::OnConnect => None,
-            _ => self.begin_stored(),
+            _ => Some(self.begin_record(&stored, true)),
         }
     }
 
@@ -384,14 +384,20 @@ impl<'b, R: Control<'b>, C: Clock, S: RecordStore, K: CredentialSlot<'b>> Contro
 
     fn stored_request(&mut self, background: bool) -> Option<u32> {
         let (_, stored) = record::load(&mut self.records)?;
-        Some(self.begin_request(
+        Some(self.begin_record(&stored, background))
+    }
+
+    /// Begins the join of the network `stored` holds, with its name, secret, kinds and reconnection,
+    /// as a join from the stored record.
+    fn begin_record(&mut self, stored: &Record, background: bool) -> u32 {
+        self.begin_request(
             stored.ssid(),
             stored.secret(),
             stored.security,
             stored.reconnection,
             CredentialSource::StoredRecord,
             background,
-        ))
+        )
     }
 
     /// The boot setting of the stored network as the record holds it, [`BootConnection::BeforeMain`]

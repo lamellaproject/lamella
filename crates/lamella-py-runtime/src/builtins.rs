@@ -682,7 +682,7 @@ pub fn builtin_id(name: &str) -> Option<u32> {
     Some(builtin.id())
 }
 
-/// Calls the site module's `exit` or `quit` as CPython 3.14.6 calls them: their one parameter is `code`,
+/// Calls the site module's `exit` or `quit` as CPython calls them: their one parameter is `code`,
 /// given by position or by name and `None` when not given, and the call raises `SystemExit(code)`, so
 /// `exit()` has the args `(None,)`. A call they cannot take is refused in CPython's words, which name
 /// the callable `Quitter.__call__()`: an unknown keyword first, then `code` given twice, then too many
@@ -736,7 +736,7 @@ fn is_self_match_type(cls: Value) -> bool {
     )
 }
 
-/// Calls built-in `id` with `args` (Python 3.14.6 "Built-in Functions").
+/// Calls built-in `id` with `args` (Python 3.14 Library Reference, "Built-in Functions").
 pub fn call_builtin(
     id: u32,
     args: &[Value],
@@ -786,7 +786,7 @@ pub fn call_builtin(
         Builtin::Str => match args {
             [] => model.new_str(""),
             // A string is its own `str()`: `str(object)` returns `type(object).__str__(object)`, which for
-            // a string is the string itself (Python 3.14.6 Library Reference, "Built-in Types", "Text
+            // a string is the string itself (Python 3.14 Library Reference, "Built-in Types", "Text
             // Sequence Type -- str"). The same object comes back, not a copy, so a string holding a lone
             // surrogate passes through whole instead of being rendered as text it cannot be.
             [arg] if model.is_str(*arg) => Ok(*arg),

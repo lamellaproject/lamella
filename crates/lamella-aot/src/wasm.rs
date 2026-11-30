@@ -1328,11 +1328,15 @@ enum Raise {
     NullReference,
     /// An allocation the heap cannot hold, because linear memory could not grow to fit it.
     OutOfMemory,
+    /// An integer division or remainder by zero.
+    DivideByZero,
+    /// A signed integer division or remainder of the minimum value by -1.
+    Overflow,
 }
 
 impl Raise {
     /// Every kind, in the order a function lays its exits.
-    const ALL: [Raise; 2] = [Raise::NullReference, Raise::OutOfMemory];
+    const ALL: [Raise; 4] = [Raise::NullReference, Raise::OutOfMemory, Raise::DivideByZero, Raise::Overflow];
 
     /// The tag the raise puts in flight: the builtin exception's, the word a `catch` of that type
     /// matches. The null reference takes the ARM and RISC-V stubs' own, so one `catch` matches all
@@ -1343,7 +1347,22 @@ impl Raise {
             Raise::OutOfMemory => {
                 lamella_metadata::exception_tag_for_name("System", "OutOfMemoryException")
             }
+            Raise::DivideByZero => crate::cil::InlineCheck::DivideByZero.tag(),
+            Raise::Overflow => crate::cil::InlineCheck::Overflow.tag(),
         }
+    }
+}
+
+/// Whether `op` over operands of type `ty` is an integer division or remainder, and if so whether it
+/// is signed: the operations whose divisor is tested before they run. A float division is not one.
+fn integer_division(op: BinOp, ty: MirType) -> Option<bool> {
+    if !ty.is_integer() {
+        return None;
+    }
+    match op {
+        BinOp::DivSigned | BinOp::RemSigned => Some(true),
+        BinOp::DivUnsigned | BinOp::RemUnsigned => Some(false),
+        _ => None,
     }
 }
 
@@ -1388,6 +1407,12 @@ fn raises_of(func: &Function) -> Vec<Raise> {
                         | Inst::AllocArray2D { .. }
                         | Inst::AllocArrayMD { .. }
                 )
+            }),
+            Raise::DivideByZero | Raise::Overflow => insts().any(|inst| match inst {
+                Inst::Binary { op, lhs, .. } => func.value_types.get(lhs.index()).is_some_and(|ty| {
+                    integer_division(*op, *ty).is_some_and(|signed| signed || *raise == Raise::DivideByZero)
+                }),
+                _ => false,
             }),
         })
         .collect()
@@ -1481,7 +1506,9 @@ impl Cfg {
             Some(Terminator::Jump { target, .. }) => alloc::vec![target.index()],
             Some(Terminator::Branch {
                 if_true, if_false, ..
-            }) => alloc::vec![if_true.index(), if_false.index()],
+            } | Terminator::Allocation { success: if_true, exhausted: if_false, .. }) => {
+                alloc::vec![if_true.index(), if_false.index()]
+            }
             _ => Vec::new(),
         }
     }
@@ -1696,6 +1723,11 @@ fn emit_node(
     let block = &func.blocks[x.index()];
     let local = |v: ValueId| homes.local_of[v.index()];
     for (result, inst) in &block.insts {
+        let handles_failure = block.allocation_failure(*result).is_some();
+        if handles_failure {
+            body.block(BlockType::Empty);
+            scopes.push(Scope { kind: ScopeKind::Raise(Raise::OutOfMemory), block: x });
+        }
         lower_inst(
             body,
             &local,
@@ -1706,6 +1738,10 @@ fn emit_node(
             *result,
             inst,
         )?;
+        if handles_failure {
+            scopes.pop();
+            body.end();
+        }
         adopt_struct_result(body, ctx, homes, &func.value_types, *result, inst)?;
     }
     match block.terminator.as_ref() {
@@ -1734,6 +1770,9 @@ fn emit_node(
             cfg, func, ctx, homes, body, scopes, x, *cond, *if_true, true_args, *if_false,
             false_args,
         ),
+        Some(Terminator::Allocation { object, success, exhausted }) => {
+            emit_cond_branch(cfg, func, ctx, homes, body, scopes, x, *object, *success, &[], *exhausted, &[])
+        }
         None => Err(LowerError::ControlFlowUnsupported),
     }
 }
@@ -1984,6 +2023,23 @@ fn lower_inst(
             body.local_set(local(result));
         }
         Inst::Binary { op, lhs, rhs } => {
+            let ty = value_types[lhs.index()];
+            if let Some(signed) = integer_division(*op, ty) {
+                let is64 = matches!(ty, MirType::I64);
+                body.local_get(local(*rhs));
+                if is64 { body.i64_eqz() } else { body.i32_eqz() }
+                body.br_if(raise_depth(scopes, Raise::DivideByZero)?);
+                if signed {
+                    body.local_get(local(*lhs));
+                    if is64 { body.i64_const(i64::MIN) } else { body.i32_const(i32::MIN) }
+                    if is64 { body.i64_eq() } else { body.i32_eq() }
+                    body.local_get(local(*rhs));
+                    if is64 { body.i64_const(-1) } else { body.i32_const(-1) }
+                    if is64 { body.i64_eq() } else { body.i32_eq() }
+                    body.i32_and();
+                    body.br_if(raise_depth(scopes, Raise::Overflow)?);
+                }
+            }
             body.local_get(local(*lhs));
             body.local_get(local(*rhs));
             emit_binary(
@@ -3440,6 +3496,36 @@ mod tests {
                 terminator: Some(Terminator::Return(Some(ValueId(2)))),
             }],
         }
+    }
+
+    /// An integer division or remainder raises DivideByZeroException, and a signed one
+    /// OverflowException as well, through the function's own exits, so a caller's handler catches
+    /// either where WebAssembly's own `div` would trap the machine. A float division raises neither.
+    #[test]
+    fn an_integer_division_raises_through_the_functions_exits() {
+        let with = |op: BinOp, ty: MirType| Function {
+            params: alloc::vec![ty, ty],
+            ret: Some(ty),
+            value_types: alloc::vec![ty, ty, ty],
+            entry: BlockId(0),
+            blocks: alloc::vec![BasicBlock {
+                params: alloc::vec![ValueId(0), ValueId(1)],
+                insts: alloc::vec![(ValueId(2), Inst::Binary { op, lhs: ValueId(0), rhs: ValueId(1) })],
+                terminator: Some(Terminator::Return(Some(ValueId(2)))),
+            }],
+        };
+        for ty in [MirType::I32, MirType::I64] {
+            for op in [BinOp::DivSigned, BinOp::RemSigned] {
+                assert!(raises_of(&with(op, ty)) == alloc::vec![Raise::DivideByZero, Raise::Overflow]);
+                lower(&with(op, ty)).expect("a signed division lowers");
+            }
+            for op in [BinOp::DivUnsigned, BinOp::RemUnsigned] {
+                assert!(raises_of(&with(op, ty)) == alloc::vec![Raise::DivideByZero]);
+                lower(&with(op, ty)).expect("an unsigned division lowers");
+            }
+        }
+        assert!(raises_of(&with(BinOp::DivSigned, MirType::F64)).is_empty());
+        lower(&with(BinOp::DivSigned, MirType::F64)).expect("a float division lowers");
     }
 
     #[test]

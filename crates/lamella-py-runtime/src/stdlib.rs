@@ -598,7 +598,7 @@ pub fn stdlib_module_of(id: u32) -> Option<&'static str> {
 
 /// Whether stdlib type `id` spells its `tp_name` DOTTED in CPython's hash/attribute error
 /// messages: the C-implemented collections types do (`collections.deque`); the pure-Python
-/// `Counter` does not. Probed CPython 3.14 behavior, consumed by the error-message sites only.
+/// `Counter` does not. CPython's behavior, consumed by the error-message sites only.
 #[must_use]
 pub fn stdlib_tp_name_dotted(id: u32) -> bool {
     matches!(
@@ -1237,7 +1237,7 @@ fn build_platform_module(model: &mut ObjectModel) -> Result<Value, Trap> {
 }
 
 /// Builds the `collections` module: the container types, each member both the constructor and the
-/// type object. Semantics follow Python 3.14.6 "collections -- Container datatypes".
+/// type object. Semantics follow the Python 3.14 Library Reference, "collections -- Container datatypes".
 fn build_collections_module(model: &mut ObjectModel) -> Result<Value, Trap> {
     let mut entries: Vec<(Value, Value)> = Vec::new();
     for f in [
@@ -1255,7 +1255,7 @@ fn build_collections_module(model: &mut ObjectModel) -> Result<Value, Trap> {
 }
 
 /// Builds the `math` module: a namespace dict of its constants + functions, wrapped in a module
-/// object. Constants follow Python 3.14.6 "math".
+/// object. Constants follow the Python 3.14 Library Reference, "math".
 fn build_math_module(model: &mut ObjectModel) -> Result<Value, Trap> {
     use StdlibFn::*;
     let mut entries: Vec<(Value, Value)> = Vec::new();

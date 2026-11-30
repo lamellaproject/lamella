@@ -2,7 +2,7 @@
 //! bundle serve tier, `rp2350_bundle_serve.rs`, runs a stored program with.
 //!
 //! - A HELLO states the Python tier, and the one format this firmware loads: a Python bundle's.
-//! - A run ends with the exit code CPython 3.14's `python` gives the same program: 0, the code
+//! - A run ends with the exit code CPython's `python` gives the same program: 0, the code
 //!   `sys.exit` was given (Python 3.14 Library Reference, `sys.exit` and "Built-in Exceptions",
 //!   `SystemExit`), or 1 for an exception nothing caught, whose type and message go to standard error
 //!   first.
@@ -178,7 +178,7 @@ fn run_in_the_runs_heap(bundle: &'static [u8], setup: &Setup) -> (u8, i32) {
     }
 }
 
-/// How a run a trap stopped ended: its stop reason and exit code, as CPython 3.14's `python` ends the
+/// How a run a trap stopped ended: its stop reason and exit code, as CPython's `python` ends the
 /// same program. `SystemExit` ends it with its own code, as an exit ([`lamella_py_runtime::system_exit`]);
 /// any other exception nothing caught ends it with 1, as a trap, its type and message said on standard
 /// error first.

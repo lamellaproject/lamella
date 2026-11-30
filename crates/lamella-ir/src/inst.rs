@@ -1179,6 +1179,14 @@ pub enum Inst {
     },
 }
 
+impl Inst {
+    /// Whether this instruction allocates an object on the managed heap.
+    pub fn is_heap_allocation(&self) -> bool {
+        matches!(self, Self::Alloc { .. } | Self::AllocLike { .. } | Self::AllocDescribed { .. }
+            | Self::AllocArray { .. } | Self::AllocArray2D { .. } | Self::AllocArrayMD { .. })
+    }
+}
+
 /// Whose static storage region a [`Inst::StaticLoad`]/[`Inst::StaticStore`] addresses. Every
 /// assembly's statics live in the assembly's OWN region; a cross-assembly `ldsfld`/`stsfld` (a
 /// field `MemberRef` into a referenced assembly, ECMA-335 II.22.25) must address the OWNER's

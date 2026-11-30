@@ -15,7 +15,7 @@ use crate::interp::Frame;
 use crate::trap::Trap;
 use crate::value::{Value, FIXNUM_MAX, FIXNUM_MIN};
 
-/// The `str` method ids stored in a bound method's payload (Python 3.14.6 "String
+/// The `str` method ids stored in a bound method's payload (Python 3.14 Library Reference, "String
 /// Methods"). The set grows as methods are added.
 const STR_UPPER: u32 = 0;
 const STR_LOWER: u32 = 1;
@@ -1009,7 +1009,7 @@ fn frozenset_method_id(name: &str) -> Option<u32> {
 }
 
 /// Whether `s` satisfies a `str` predicate (`isdigit`/`isalpha`/`isalnum`/`isspace`/
-/// `isupper`/`islower`, Python 3.14.6 "String Methods"). The category predicates require
+/// `isupper`/`islower`, Python 3.14 Library Reference, "String Methods"). The category predicates require
 /// at least one character; `isupper`/`islower` require at least one CASED character and
 /// that every cased character has that case. Classification is exact vs CPython: the
 /// predicates derive from the shared [`lamella_unicode`] UCD properties (validated against
@@ -1177,7 +1177,7 @@ fn byte_rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// match rather than restarting inside it (`'aaa'.count('aa')` is 1, not 2).
 ///
 /// An EMPTY needle counts the POSITIONS BETWEEN CODE POINTS, one more than the length --
-/// `'abc'.count('')` is 4 and `'\ud800'.count('')` is 2, both checked against CPython 3.14.6. That is
+/// `'abc'.count('')` is 4 and `'\ud800'.count('')` is 2, both as CPython counts them. That is
 /// the one place the count is not a byte question, because a position is between code points and not
 /// between bytes.
 fn byte_count(haystack: &[u8], needle: &[u8]) -> usize {
@@ -1219,7 +1219,7 @@ fn cp_slice(bytes: &[u8], a: i64, b: i64) -> &[u8] {
 }
 
 /// Python slice-bound adjustment for `[start:stop:step]` over `len` code points
-/// (`PySlice_Unpack` + `PySlice_AdjustIndices`, Python 3.14.6 `slice.indices`): a `None`
+/// (`PySlice_Unpack` + `PySlice_AdjustIndices`, Python 3.14 Language Reference, `slice.indices`): a `None`
 /// bound takes its default for the step direction, a negative bound counts from the end,
 /// and an out-of-range bound CLAMPS. Returns the `(start, stop)` to iterate with `step`. A
 /// non-int, non-`None` bound is a `TypeError`.
@@ -4382,7 +4382,7 @@ impl ObjectModel {
     }
 
     /// The dynamic comparison dispatch (`py_compare`) for object operands. `str`/`str`
-    /// compares by code point (Python 3.14.6, "Comparisons"); a `str` against a non-`str`
+    /// compares by code point (Python 3.14 Language Reference, "Comparisons"); a `str` against a non-`str`
     /// is unequal for `==`/`!=` but a `TypeError` for the ordering operators (Python:
     /// `"a" == 1` is `False`, `"a" < 1` raises). `Ok(None)` when neither operand is an
     /// object, so the caller falls back to the numeric / identity path.
@@ -4541,7 +4541,7 @@ impl ObjectModel {
     }
 
     /// The dynamic subscript dispatch (`py_getitem`) for `container[index]` -- currently
-    /// `str`. A `str` indexes by code point (Python 3.14.6, Common Sequence Operations):
+    /// `str`. A `str` indexes by code point (Python 3.14 Library Reference, Common Sequence Operations):
     /// the index is an `int` (`bool` too, an int subtype), a negative index counts from
     /// the end (`len + i`), an index outside `[-len, len)` is an `IndexError`, and the
     /// result is a length-1 `str` (Python has no char type). A non-`int` index is a
@@ -4701,7 +4701,7 @@ impl ObjectModel {
     }
 
     /// `str` slicing -- `container[slice]`. Reads the slice's `[start, stop, step]` and
-    /// builds the substring per Python 3.14.6 (`slice.indices`): a `None` start/stop takes
+    /// builds the substring per the Python 3.14 Language Reference (`slice.indices`): a `None` start/stop takes
     /// its default for the step direction, a negative bound counts from the end, out-of-range
     /// bounds CLAMP (no IndexError, unlike integer indexing), and the step may be negative
     /// (reversing). `step == 0` is a `ValueError`; a non-int, non-`None` bound a `TypeError`.
@@ -7581,7 +7581,7 @@ impl ObjectModel {
     /// **CPython refuses most built-ins** and the refusal is not arbitrary: a type supports weak
     /// references only if its instances carry a `__weakref__` slot, which the common immutable and
     /// container built-ins do not (`weakref.ref([])` and `weakref.ref(1)` are both `TypeError`,
-    /// verified against CPython 3.14.6). So the question is which types opt IN, and the answer here
+    /// as CPython has it). So the question is which types opt IN, and the answer here
     /// is the set whose identity a program can hold and want to stop holding: an instance of a
     /// user-defined class, a class, and a Python function.
     ///
@@ -8108,8 +8108,8 @@ impl ObjectModel {
     /// several. Given none, it leaves the code as it was.
     ///
     /// The code is kept apart from `args`, so a later change to `args` does not change it, and only
-    /// `SystemExit.__init__` sets it: CPython 3.14.6 keeps the code a program assigned when the
-    /// program then calls `BaseException.__init__` on the same exception (measured).
+    /// `SystemExit.__init__` sets it: CPython keeps the code a program assigned when the
+    /// program then calls `BaseException.__init__` on the same exception.
     fn exception_init(&mut self, exception: Value, args: &[Value], system_exit: bool) -> Result<(), Trap> {
         let args_tuple = self.new_tuple(args.to_vec())?;
         self.set_exception_slot(exception, EXCEPTION_ARGS_SLOT, args_tuple);
@@ -8121,7 +8121,7 @@ impl ObjectModel {
     }
 
     /// The instance an UNBOUND built-in exception initializer was called on -- its first argument -- or
-    /// CPython 3.14.6's TypeError when there is none, or when it is not an instance of the class that
+    /// CPython's TypeError when there is none, or when it is not an instance of the class that
     /// owns the initializer (`SystemExit` for its own, `BaseException` for every other's).
     fn unbound_exception_init_receiver(&mut self, args: &[Value], system_exit: bool) -> Result<Value, Trap> {
         let owner = if system_exit { "SystemExit" } else { "BaseException" };
@@ -8140,7 +8140,7 @@ impl ObjectModel {
     }
 
     /// The refusal a built-in exception initializer gives keyword arguments when `callee` is one, called
-    /// with `posargs`; `None` for any other callee. It names the instance's class, as CPython 3.14.6
+    /// with `posargs`; `None` for any other callee. It names the instance's class, as CPython
     /// does whichever class the initializer was reached through (`BaseException.__init__(e, x=1)` on a
     /// SystemExit says `SystemExit() takes no keyword arguments`).
     pub(crate) fn exception_init_keywords_refusal(&mut self, callee: Value, posargs: &[Value]) -> Option<Trap> {
@@ -8646,7 +8646,7 @@ impl ObjectModel {
     }
 
     /// `d.name` for the slot descriptor `d` (`BaseException.args`, `SystemExit.code`): what CPython
-    /// 3.14.6's answer (measured): its `__name__`, its `__qualname__`, the class that owns it as
+    /// answers: its `__name__`, its `__qualname__`, the class that owns it as
     /// `__objclass__`, its documentation (`"exception code"` for the code's, none for `args`'), and the
     /// descriptor protocol's `__get__`, `__set__` and `__delete__` (Python 3.14 Language Reference,
     /// 3.3.2.2, "Implementing Descriptors"). Any other name is an AttributeError, as for any object
@@ -8670,7 +8670,7 @@ impl ObjectModel {
 
     /// The TypeError a slot descriptor's `__get__`, `__set__` or `__delete__` raises for an `instance`
     /// outside the class that owns it -- `args` applies to every exception, the code to a SystemExit --
-    /// in CPython 3.14.6's words (measured): "descriptor 'code' for 'SystemExit' objects doesn't apply
+    /// in CPython's words: "descriptor 'code' for 'SystemExit' objects doesn't apply
     /// to a 'ValueError' object". `None` when it applies.
     pub(crate) fn slot_descriptor_refusal(&mut self, descriptor: Value, instance: Value) -> Option<Trap> {
         let slot = self.slot_descriptor_slot(descriptor)?;
@@ -8700,7 +8700,7 @@ impl ObjectModel {
     }
 
     /// `del instance.name` for the slot [`Self::exception_slot_named`] found: the code goes back to
-    /// `None`, every time and never an error; `args` cannot be deleted (Python 3.14.6, measured).
+    /// `None`, every time and never an error; `args` cannot be deleted, as in CPython.
     pub(crate) fn delete_exception_slot(&mut self, instance: Value, slot: u32) -> Result<(), Trap> {
         if slot == EXCEPTION_ARGS_SLOT {
             return Err(self.raise_named_exception("TypeError", "args may not be deleted"));
@@ -9617,7 +9617,7 @@ impl ObjectModel {
     /// | `settimeout(0)`       | never wait               | the non-blocking set          |
     /// | `settimeout(n > 0)`   | wait at most n seconds   | a deadline of `n` in millis   |
     ///
-    /// **Measured against CPython 3.14.6 rather than recalled**, because the middle row is a silent
+    /// **CPython's answers, not recalled ones**, because the middle row is a silent
     /// inversion and not a gap:
     ///
     /// ```text
@@ -9783,7 +9783,7 @@ impl ObjectModel {
         self.py_setitem(namespace, key, value)
     }
 
-    /// The `TypeError` for indexing a sequence with a non-int, non-slice index -- CPython 3.14's
+    /// The `TypeError` for indexing a sequence with a non-int, non-slice index -- CPython's
     /// per-container message: `string indices must be integers, not 'X'` for a str; `KIND indices must
     /// be integers or slices, not X` for a list/tuple/range. Attached as a trap arg (like the sibling
     /// IndexError), at the per-container index site in [`Self::py_getitem`].
@@ -9805,7 +9805,7 @@ impl ObjectModel {
     }
 
     /// The `TypeError` for a binary operator with no applicable operation on `lhs`/`rhs` -- a raised
-    /// exception whose message matches CPython 3.14. The default is `unsupported operand type(s) for
+    /// exception whose message matches CPython's. The default is `unsupported operand type(s) for
     /// OP: 'L' and 'R'` (with `** or pow()` naming `**`); the sequence cases are special: `+` on a
     /// str/list/tuple reports `can only concatenate L (not "R") to L`, `+` on a bytes/bytearray
     /// reports `can't concat R to L`, and `*` of a sequence (incl. bytes) by a non-int reports
@@ -9894,7 +9894,7 @@ impl ObjectModel {
     }
 
     /// The `TypeError` for an ORDERING comparison (`< <= > >=`) between values that do not support it
-    /// -- a raised exception matching CPython 3.14's `'OP' not supported between instances of 'L' and
+    /// -- a raised exception matching CPython's `'OP' not supported between instances of 'L' and
     /// 'R'`. Only ordering comparisons reach here: `==`/`!=` fall back to identity (never a TypeError)
     /// and `is`/`is not` are handled before the dispatch. Called on a bare `Trap::TypeError`, so a user
     /// comparison dunder that itself raised (`Trap::Raised`) keeps its own message.
@@ -9914,7 +9914,7 @@ impl ObjectModel {
         self.raise_named_exception("TypeError", &message)
     }
 
-    /// The `TypeError` for `len(x)` on a value with no length -- CPython 3.14's `object of type 'X' has
+    /// The `TypeError` for `len(x)` on a value with no length -- CPython's `object of type 'X' has
     /// no len()`. Raised at the `len` built-in on a bare `Trap::TypeError` from [`Self::py_len`].
     pub(crate) fn len_type_error(&mut self, value: Value) -> Trap {
         let name = self.type_name_of(value);
@@ -9922,7 +9922,7 @@ impl ObjectModel {
     }
 
     /// The `TypeError` for using `value` where a runtime operation requires it to be `what` (`callable`
-    /// / `iterable` / `subscriptable` / ...) -- CPython 3.14's `'X' object is not WHAT`. Raised at the
+    /// / `iterable` / `subscriptable` / ...) -- CPython's `'X' object is not WHAT`. Raised at the
     /// operation's source (e.g. calling a non-callable, iterating a non-iterable) on the type decision.
     pub(crate) fn object_is_not(&mut self, value: Value, what: &str) -> Trap {
         let name = self.type_name_of(value);
@@ -9946,7 +9946,7 @@ impl ObjectModel {
     /// disturb `getattr`'s own contract (`hasattr` / `getattr(o, n, default)` still catch the bare
     /// trap and never see this message).
     ///
-    /// **Three shapes, because CPython 3.14 words them differently on purpose** -- the subject a
+    /// **Three shapes, because CPython words them differently on purpose** -- the subject a
     /// reader needs is the object itself for a class or a module, and its TYPE for everything else:
     ///
     /// ```text
@@ -9986,7 +9986,7 @@ impl ObjectModel {
     ///
     /// **`del m.x` is the one that needs it, and that is CPython's own asymmetry rather than ours:**
     /// a module READ is answered by `module_getattro`, which names the module, while a module DELETE
-    /// falls to the generic object path, which names its type. Measured against CPython 3.14.6:
+    /// falls to the generic object path, which names its type. CPython answers:
     ///
     /// ```text
     /// sys.nope        module 'sys' has no attribute 'nope'
@@ -10300,7 +10300,7 @@ impl ObjectModel {
     /// linear-scan `__eq__` and never call `__hash__`, so this is the guard that rejects an
     /// unhashable key/element the way CPython's hashing does.
     ///
-    /// `use_` names the USE, which CPython 3.14 puts in the message:
+    /// `use_` names the USE, which CPython puts in the message:
     /// `cannot use 'list' as a dict key (unhashable type: 'list')`.
     ///
     /// Caveat: the test is by MRO presence, so a subclass that adds `__eq__` while a BASE supplies
@@ -11419,7 +11419,7 @@ impl ObjectModel {
     }
 
     /// `py_getattr`: the value of attribute `name` on `obj` -- equivalent to `obj.name`,
-    /// the built-in `getattr(object, name)` (Python 3.14.6 Library Reference, "Built-in
+    /// the built-in `getattr(object, name)` (Python 3.14 Library Reference, "Built-in
     /// Functions"). Uses and updates the call-site inline `cache`: on a hit the resolved
     /// slot is reused, on a miss the type's attribute table is consulted and recorded.
     ///
@@ -16184,7 +16184,7 @@ impl ObjectModel {
 
     /// Calls a bound method -- the `Call` dispatch when [`ObjectModel::is_bound_method`]. Reads the
     /// stored `[receiver, method_id]` and runs the receiver's method: a builtin value's exposed
-    /// dunder, list/dict/set/tuple/gpio/pin methods, else a `str` method (Python 3.14.6 "String
+    /// dunder, list/dict/set/tuple/gpio/pin methods, else a `str` method (Python 3.14 Library Reference, "String
     /// Methods"). A wrong argument count, or a wrong-typed argument, is a `TypeError`.
     pub fn call_bound_method(&mut self, callee: Value, args: &[Value]) -> Result<Value, Trap> {
         let reference = callee.as_ref().ok_or(Trap::TypeError)?;
@@ -18981,7 +18981,7 @@ const EXCEPTION_ATTRIBUTES: &[&str] = &["__cause__", "__context__", "__suppress_
 /// What printing the site module's `exit` or `quit` shows: the Python 3.14 Library Reference ("Built-in
 /// Constants", "Constants added by the site module") says they print "a message like "Use quit() or Ctrl-D
 /// (i.e. EOF) to exit"". The key named is the one that ends input where this runs: Ctrl-Z plus Return on
-/// Windows, as CPython 3.14.6 names it there (measured).
+/// Windows, as CPython names it there.
 fn quitter_hint(name: &str) -> String {
     let eof = if cfg!(windows) { "Ctrl-Z plus Return" } else { "Ctrl-D (i.e. EOF)" };
     alloc::format!("Use {name}() or {eof} to exit")
@@ -19153,8 +19153,8 @@ mod tests {
         assert_eq!(model.display(empty).unwrap(), "");
     }
 
-    /// The site module's `exit` and `quit` print a hint, not a function's repr: CPython 3.14.6's own words
-    /// on Windows (measured), and elsewhere the Library Reference's example ("Constants added by the site
+    /// The site module's `exit` and `quit` print a hint, not a function's repr: CPython's own words
+    /// on Windows, and elsewhere the Library Reference's example ("Constants added by the site
     /// module").
     #[test]
     fn exit_and_quit_print_how_to_leave_a_session() {

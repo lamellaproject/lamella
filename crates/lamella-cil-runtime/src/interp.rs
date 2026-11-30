@@ -7,6 +7,7 @@ use crate::module::{
     asm_key,
 };
 use crate::object::{Heap, ObjectRef, PrimKind};
+use crate::pointer_image::{FrameStorage, Storage};
 use crate::trap::{Trap, UnhandledException};
 use crate::value::{Location, Value};
 use alloc::borrow::Cow;
@@ -155,6 +156,12 @@ pub struct Vm {
     /// without the `exceptions` feature.
     #[cfg(feature = "exceptions")]
     unhandled: Option<ObjectRef>,
+    /// An exception a nested run raised and nothing in it caught, held to be raised again, as
+    /// itself, in the frame that started the run ([`Trap::RaisedInNestedRun`]): an attribute's
+    /// constructor's, which reaches the caller of `GetCustomAttribute`. A root of the collector while
+    /// it is held, which [`unhandled`](Self::unhandled) is not.
+    #[cfg(feature = "exceptions")]
+    raised_in_nested_run: Option<ObjectRef>,
     /// The wall clock, ANCHORED to the monotonic clock: `(monotonic_ms_at_set, ticks_at_set)`,
     /// where ticks are 100-nanosecond units since the .NET epoch (0001-01-01 00:00:00). The
     /// interpreter core is no_std and has no clock of its own -- the embedder sets the wall time
@@ -1707,10 +1714,39 @@ impl Vm {
         self.unhandled = Some(exception);
     }
 
+    /// How many runs are suspended beneath the running one: the activations parked across a nested run
+    /// ([`ParkedFrames`]). A nested run starts its call stack again at index 0, so this is what tells its
+    /// frames from those of the run beneath it ([`crate::pointer_image`]). Always 0 without `gc`, which
+    /// parks nothing.
+    pub(crate) fn nested_runs(&self) -> u32 {
+        #[cfg(feature = "gc")]
+        {
+            u32::try_from(self.parked.activations.len()).unwrap_or(u32::MAX)
+        }
+        #[cfg(not(feature = "gc"))]
+        {
+            0
+        }
+    }
+
     /// Takes the exception that escaped without a handler, if one did.
     #[cfg(feature = "exceptions")]
     fn take_unhandled(&mut self) -> Option<ObjectRef> {
         self.unhandled.take()
+    }
+
+    /// Holds the exception that escaped a nested run without a handler, to be raised again in the
+    /// frame that started the run: the trap to return for it is [`Trap::RaisedInNestedRun`]. `false`
+    /// when no exception escaped, so the run's own trap stands.
+    #[cfg(feature = "exceptions")]
+    pub(crate) fn hold_raised_in_nested_run(&mut self) -> bool {
+        match self.unhandled.take() {
+            Some(exception) => {
+                self.raised_in_nested_run = Some(exception);
+                true
+            }
+            None => false,
+        }
     }
 
     /// What this tier can say about the exception that escaped, for [`Trap::UnhandledException`].
@@ -7482,6 +7518,9 @@ fn catchable_fault(
     if let Trap::TypeInitializationFailed(type_id) = *trap {
         return vm.cctor_failure(type_id);
     }
+    if let Trap::RaisedInNestedRun = *trap {
+        return vm.raised_in_nested_run.take();
+    }
     let (text, chain_names) = fault_exception(trap)?;
     let chain: Vec<u32> = chain_names
         .iter()
@@ -8041,7 +8080,16 @@ fn step(
                 None if matches!(a, Value::ByRef(_)) || matches!(b, Value::ByRef(_)) => {
                     match field_pointer_arithmetic(module, vm, opcode, &a, &b)? {
                         Some(pointer) => pointer,
-                        None => binary_numeric(opcode, a, b)?,
+                        None if matches!((&a, &b), (Value::ByRef(left), Value::ByRef(right))
+                            if pointer_storage(left) == pointer_storage(right)) =>
+                        {
+                            binary_numeric(opcode, a, b)?
+                        }
+                        None => {
+                            let a = imaged(vm, module, frame, frame_index, callers, a)?;
+                            let b = imaged(vm, module, frame, frame_index, callers, b)?;
+                            binary_numeric(opcode, a, b)?
+                        }
                     }
                 }
                 None => binary_numeric(opcode, a, b)?,
@@ -8050,18 +8098,23 @@ fn step(
         }
         Opcode::DivUn | Opcode::RemUn | Opcode::And | Opcode::Or | Opcode::Xor => {
             let (a, b) = frame.pop2()?;
+            let a = imaged(vm, module, frame, frame_index, callers, a)?;
+            let b = imaged(vm, module, frame, frame_index, callers, b)?;
             frame.stack.push(binary_integer(opcode, a, b)?);
         }
         Opcode::Shl | Opcode::Shr | Opcode::ShrUn => {
             let (value, amount) = frame.pop2()?;
+            let value = imaged(vm, module, frame, frame_index, callers, value)?;
             frame.stack.push(shift(opcode, value, amount)?);
         }
         Opcode::Neg => {
             let value = frame.pop()?;
+            let value = imaged(vm, module, frame, frame_index, callers, value)?;
             frame.stack.push(negate(value)?);
         }
         Opcode::Not => {
             let value = frame.pop()?;
+            let value = imaged(vm, module, frame, frame_index, callers, value)?;
             frame.stack.push(bitwise_not(value)?);
         }
         #[cfg(feature = "float")]
@@ -8099,13 +8152,20 @@ fn step(
                     Value::ByRef(Location::StringChar { string, byte_offset: 0 })
                 }
                 Value::Null if matches!(opcode, Opcode::ConvI | Opcode::ConvU) => Value::NativeInt(0),
-                Value::ByRef(_)
-                    if matches!(
-                        opcode,
-                        Opcode::ConvU | Opcode::ConvI | Opcode::ConvU8 | Opcode::ConvI8
-                    ) =>
-                {
-                    value
+                Value::ByRef(_) if matches!(opcode, Opcode::ConvU | Opcode::ConvI) => value,
+                // ECMA-334 2nd ed 25.4: a pointer converted to sbyte, byte, short, ushort, int, uint,
+                // long or ulong is an integer by the implementation's mapping, which is this one.
+                Value::ByRef(location) => {
+                    let image = pointer_image(vm, module, frame, frame_index, callers, &location)?;
+                    convert(opcode, Value::NativeInt(image))?
+                }
+                // And that integer converted back to a pointer type is the pointer, while its storage
+                // lives. A program that never converted a pointer has no image to look up.
+                other if matches!(opcode, Opcode::ConvI | Opcode::ConvU) && !vm.heap().images.is_empty() => {
+                    match image_location(vm, module, frame_index + 1, &other) {
+                        Some(location) => Value::ByRef(location),
+                        None => convert(opcode, other)?,
+                    }
                 }
                 other => convert(opcode, other)?,
             };
@@ -8132,13 +8192,33 @@ fn step(
         | Opcode::ConvOvfU
         | Opcode::ConvOvfUUn => {
             let value = frame.pop()?;
-            frame.stack.push(convert_checked(opcode, value)?);
+            let converted = match value {
+                Value::ByRef(_)
+                    if matches!(opcode, Opcode::ConvOvfI | Opcode::ConvOvfIUn | Opcode::ConvOvfU | Opcode::ConvOvfUUn) =>
+                {
+                    value
+                }
+                Value::ByRef(location) => {
+                    let image = pointer_image(vm, module, frame, frame_index, callers, &location)?;
+                    convert_checked(opcode, Value::NativeInt(image))?
+                }
+                other => convert_checked(opcode, other)?,
+            };
+            frame.stack.push(converted);
         }
 
         Opcode::Ceq | Opcode::Cgt | Opcode::CgtUn | Opcode::Clt | Opcode::CltUn => {
             let (a, b) = frame.pop2()?;
             let (a, b) = variable_bytes_pair(module, frame.method, frame_index, callers, a, b);
-            let result = compare(vm.heap(), &field_offset_in(module, vm, frame.method, frame_index, callers), opcode, a, b)?;
+            let (a, b) = compared(vm, module, frame, frame_index, callers, a, b)?;
+            let result = compare(
+                vm.heap(),
+                &field_offset_in(module, vm, frame.method, frame_index, callers),
+                &place_in(module, vm, &*frame, frame_index, callers),
+                opcode,
+                a,
+                b,
+            )?;
             frame.stack.push(Value::Int32(i32::from(result)));
         }
 
@@ -8177,7 +8257,15 @@ fn step(
         | Opcode::BltUnS => {
             let (a, b) = frame.pop2()?;
             let (a, b) = variable_bytes_pair(module, frame.method, frame_index, callers, a, b);
-            if compare(vm.heap(), &field_offset_in(module, vm, frame.method, frame_index, callers), opcode, a, b)? {
+            let (a, b) = compared(vm, module, frame, frame_index, callers, a, b)?;
+            if compare(
+                vm.heap(),
+                &field_offset_in(module, vm, frame.method, frame_index, callers),
+                &place_in(module, vm, &*frame, frame_index, callers),
+                opcode,
+                a,
+                b,
+            )? {
                 frame.ip = branch_target(instruction, code_len)?;
             }
         }
@@ -8290,11 +8378,20 @@ fn step(
                 }
                 other => other,
             };
+            // A value-type constraint's receiver is a pointer to a value of that type (ECMA-335 6th ed III.2.1),
+            // which names the struct of the type at its address, as a field access through it does: a struct
+            // starts where the struct holding it starts (II.10.1.2), and a pointer an integer gave back names the
+            // outermost value there.
+            if let (Some(token), Some(Value::ByRef(location))) = (constraint, args.first_mut()) {
+                let wanted = module.type_id_of(asm, token);
+                *location = struct_place_in(module, vm, frame.method, frame_index, callers, location.clone(), wanted);
+            }
             let runtime_type = match constraint {
                 Some(constraint) => module.type_id_of(asm, constraint),
                 None => match args.first().ok_or(Trap::StackUnderflow)? {
                     Value::Object(this) => receiver_type_id(module, vm, *this),
                     Value::Null => return Err(Trap::NullReference),
+                    Value::NativeInt(handle) => reflection_class_of(module, *handle as u64),
                     _ => None,
                 },
             };
@@ -8578,8 +8675,9 @@ fn step(
                     frame.stack.push(value);
                 }
                 Value::ByRef(location) => {
+                    let wanted = module.field_type(asm, token);
                     return Ok(Flow::LoadField {
-                        location,
+                        location: struct_place_in(module, vm, frame.method, frame_index, callers, location, wanted),
                         field: token,
                     });
                 }
@@ -8614,8 +8712,9 @@ fn step(
                     }
                 }
                 Value::ByRef(location) => {
+                    let wanted = module.field_type(asm, token);
                     return Ok(Flow::StoreField {
-                        location,
+                        location: struct_place_in(module, vm, frame.method, frame_index, callers, location, wanted),
                         field: token,
                         value,
                     });
@@ -8642,6 +8741,8 @@ fn step(
                     frame.stack.push(Value::ByRef(address));
                 }
                 Value::ByRef(base) => {
+                    let wanted = module.field_type(asm, token);
+                    let base = struct_place_in(module, vm, frame.method, frame_index, callers, base, wanted);
                     frame.stack.push(Value::ByRef(Location::Nested {
                         base: alloc::boxed::Box::new(base),
                         slot,
@@ -8697,6 +8798,13 @@ fn step(
             let token = token_operand(instruction)?;
             match frame.pop()? {
                 Value::ByRef(location) => {
+                    let location = match module {
+                        Some(module) => {
+                            let wanted = module.type_id_of(asm, token);
+                            struct_place_in(module, vm, frame.method, frame_index, callers, location, wanted)
+                        }
+                        None => location,
+                    };
                     return Ok(Flow::InitObj {
                         location,
                         kind: token,
@@ -8720,17 +8828,32 @@ fn step(
                 _ => return Err(Trap::TypeMismatch(Opcode::Stobj)),
             }
         }
+        // Each pointer names the struct of the token's type at its address, as `initobj`'s does: `cpobj`
+        // copies the value of the type its token names from the one address to the other (ECMA-335 6th ed
+        // III.4.4), and a struct starts where the struct holding it starts (II.10.1.2).
         Opcode::Cpobj => {
+            let token = token_operand(instruction)?;
             let src = match frame.pop()? {
                 Value::ByRef(location) => location,
                 Value::Null => return Err(Trap::NullReference),
                 _ => return Err(Trap::TypeMismatch(Opcode::Cpobj)),
             };
-            match frame.pop()? {
-                Value::ByRef(dest) => return Ok(Flow::CopyObj { dest, src }),
+            let dest = match frame.pop()? {
+                Value::ByRef(dest) => dest,
                 Value::Null => return Err(Trap::NullReference),
                 _ => return Err(Trap::TypeMismatch(Opcode::Cpobj)),
-            }
+            };
+            let (dest, src) = match module {
+                Some(module) => {
+                    let wanted = module.type_id_of(asm, token);
+                    (
+                        struct_place_in(module, vm, frame.method, frame_index, callers, dest, wanted),
+                        struct_place_in(module, vm, frame.method, frame_index, callers, src, wanted),
+                    )
+                }
+                None => (dest, src),
+            };
+            return Ok(Flow::CopyObj { dest, src });
         }
         Opcode::Constrained => {
             frame.pending_constraint = Some(token_operand(instruction)?);
@@ -9780,13 +9903,15 @@ fn pointer_offset(value: &Value) -> Option<i64> {
 /// inter-object distances unstable. This collector is moving-capable, so an address would be a
 /// fiction.
 ///
-/// So a pointer's unsigned native value here IS its byte offset, and its representable range is
-/// its allocation's offset space -- `[0, 2^32)`, the target's pointer width (`TargetLayout::ilp32`,
-/// what `sizeof(IntPtr)` reports and what the `u32` offsets already encode). The check is that
-/// offset arithmetic carrying or borrowing out of the range. Equivalently: the allocation is
-/// modelled as based at 0. That is the only choice that is deterministic and independent of
-/// allocation order -- a synthetic base address would make a program's behaviour depend on heap
-/// layout.
+/// So for this check a pointer's unsigned native value is its byte offset, and its representable
+/// range is its allocation's offset space -- `[0, 2^32)`, the target's pointer width
+/// (`TargetLayout::ilp32`, what `sizeof(IntPtr)` reports and what the `u32` offsets already encode).
+/// The check is that offset arithmetic carrying or borrowing out of the range. Equivalently: the
+/// allocation is modelled as based at 0. That is the only choice that is deterministic and
+/// independent of allocation order. The integer a pointer CONVERTS to is its image
+/// ([`crate::pointer_image`]), whose base is given in the order a program converts pointers rather
+/// than by heap layout; this check does not read it, so whether `add.ovf.un` throws never depends
+/// on which pointers were converted first.
 ///
 /// Against a real flat-address device the model is exact for `pointer - pointer` (the base
 /// cancels), LOOSER by the base for `pointer + offset` (a device based at B carries where we do
@@ -10313,6 +10438,388 @@ fn same_place(heap: &Heap, a: &Location, b: &Location) -> bool {
     }
 }
 
+/// The integer image of the pointer `location` ([the mapping](crate::pointer_image)): the image of the
+/// storage it points into, given now if that storage has none, plus the pointer's byte displacement
+/// there. `frame` is the running frame, at `frame_index`, and `callers` the frames beneath it.
+fn pointer_image(
+    vm: &mut Vm, module: Option<&Module>, frame: &Frame, frame_index: usize, callers: &[Frame], location: &Location,
+) -> Result<i64, Trap> {
+    let at = |index: usize| if index == frame_index { Some(frame) } else { callers.get(index) };
+    let method_of = |index: usize| at(index).map(|frame| frame.method);
+    let buffer_len = |index: usize, buffer: usize| at(index).and_then(|frame| frame.buffers.get(buffer)).map_or(0, Vec::len);
+    let (storage, len, displacement) = image_storage(&method_of, &buffer_len, vm, module, location)?;
+    vm.heap_mut().images.image(storage, len, displacement).map(i64::from).map_err(|_| {
+        Trap::PointerImage(Cow::Borrowed(
+            "a pointer was converted to an integer, and every integer image the interpreter gives a pointer, \
+             from 2^30 to 2^31, is in use",
+        ))
+    })
+}
+
+/// The storage the pointer `location` points into, the storage's length in bytes, and the pointer's
+/// byte displacement in it, for [`pointer_image`]: a frame's variable or `localloc` buffer, an array's
+/// elements, a string's characters, an object's fields or a static. A field's address is its
+/// container's storage at the field's offset. A pointer into a storage this cannot name -- a field of a
+/// struct whose byte layout the loader did not record -- is refused by name.
+fn image_storage(
+    method_of: &impl Fn(usize) -> Option<MethodId>,
+    buffer_len: &impl Fn(usize, usize) -> usize,
+    vm: &Vm,
+    module: Option<&Module>,
+    location: &Location,
+) -> Result<(Storage, u32, u32), Trap> {
+    use crate::module::FieldStorage;
+    let native = crate::native_pointer_size();
+    let length = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
+    let declared_length = |whole: &Location| -> Result<u32, Trap> {
+        let Some(module) = module else {
+            return Ok(native);
+        };
+        match declared_storage_at(method_of, vm, module, whole) {
+            Some(FieldStorage::ValueType(id)) if holds_pointer_width(module, id, 0) => Err(pointer_width_layout()),
+            Some(storage) => storage_length(module, storage).ok_or_else(no_image),
+            None if declared_kind_recorded(method_of, module, whole) => Err(no_image()),
+            None => Ok(native),
+        }
+    };
+    let in_frame = |frame: usize, kind: FrameStorage, index: usize| Storage::Frame {
+        thread: vm.current_thread_id(),
+        nest: vm.nested_runs(),
+        frame: frame as u32,
+        kind,
+        index: index as u32,
+    };
+    Ok(match *location {
+        Location::Local { frame, slot } => {
+            (in_frame(frame, FrameStorage::Local, slot), declared_length(location)?, 0)
+        }
+        Location::LocalBytes { frame, slot, byte_offset } => {
+            (in_frame(frame, FrameStorage::Local, slot), declared_length(&Location::Local { frame, slot })?, byte_offset)
+        }
+        Location::Arg { frame, slot } => (in_frame(frame, FrameStorage::Arg, slot), declared_length(location)?, 0),
+        Location::ArgBytes { frame, slot, byte_offset } => {
+            (in_frame(frame, FrameStorage::Arg, slot), declared_length(&Location::Arg { frame, slot })?, byte_offset)
+        }
+        Location::Stack { frame, buffer, offset } => {
+            (in_frame(frame, FrameStorage::Buffer, buffer), length(buffer_len(frame, buffer)), offset)
+        }
+        Location::Element { array, index, byte_offset } => {
+            let heap = vm.heap();
+            let width = heap.array_element_width(array).unwrap_or(native as usize);
+            let count = heap.array_len(array).unwrap_or(0);
+            let start = (index as u64).wrapping_mul(width as u64) as u32;
+            let element = module.and_then(|module| {
+                Some((module, storage_of_type(module, module.type_id_by_handle(heap.array_element_type(array)?)?)))
+            });
+            let held = match element {
+                Some((module, FieldStorage::ValueType(id))) if holds_pointer_width(module, id, 0) => {
+                    return Err(pointer_width_layout());
+                }
+                Some((_, FieldStorage::Native | FieldStorage::Reference)) => count.saturating_mul(8),
+                _ => count.saturating_mul(width),
+            };
+            (Storage::Object(array.index()), length(held), start.wrapping_add(byte_offset))
+        }
+        Location::StringChar { string, byte_offset } => {
+            let units = vm.heap().as_string(string).map_or(0, |units| units.len());
+            (Storage::Object(string.index()), length(units.saturating_add(1).saturating_mul(2)), byte_offset)
+        }
+        Location::Static { slot } => (Storage::Static(slot as u32), declared_length(location)?, 0),
+        Location::StaticBytes { slot, byte_offset } => {
+            (Storage::Static(slot as u32), declared_length(&Location::Static { slot })?, byte_offset)
+        }
+        Location::Field { object, slot } => {
+            let owner = match vm.heap().get(object) {
+                Some(crate::object::Object::Instance { type_id, .. }) => Some(*type_id),
+                _ => None,
+            };
+            let (Some(module), Some(owner)) = (module, owner) else {
+                return Err(no_image());
+            };
+            if holds_pointer_width(module, owner, 0) {
+                return Err(pointer_width_layout());
+            }
+            let field = module
+                .type_field_offsets(owner)
+                .and_then(|offsets| Some((offsets.end(), offsets.offset_of(slot as usize)?)));
+            let Some((len, offset)) = field else {
+                return Err(no_image());
+            };
+            (Storage::Object(object.index()), len, offset)
+        }
+        Location::Boxed { object } => (Storage::Object(object.index()), declared_length(location)?, 0),
+        Location::Nested { ref base, .. } => {
+            let offset = module.and_then(|module| recorded_field_offset(method_of, vm, module, location)).ok_or_else(no_image)?;
+            let (storage, len, displacement) = image_storage(method_of, buffer_len, vm, module, base)?;
+            (storage, len, displacement.wrapping_add(offset))
+        }
+    })
+}
+
+/// The trap for a pointer into a storage laid out by the loading host's pointer width ([`image_storage`]).
+fn pointer_width_layout() -> Trap {
+    Trap::PointerImage(Cow::Borrowed(
+        "a pointer into a struct or an object that holds a pointer, a native int or a reference was converted \
+         to an integer: its layout is the loading host's pointer width, which a 32-bit board baked by a \
+         64-bit host does not share, so the interpreter gives it no integer image",
+    ))
+}
+
+/// The trap for a pointer [`image_storage`] cannot name.
+fn no_image() -> Trap {
+    Trap::PointerImage(Cow::Borrowed(
+        "a pointer into a struct or an object whose byte layout the loader did not record was converted to \
+         an integer, so the interpreter can give it no integer image",
+    ))
+}
+
+/// Whether the loader recorded a slot kind for the local or argument `location` names, for
+/// [`image_storage`]: a variable it described, as against a frame of a synthetic method.
+fn declared_kind_recorded(method_of: &impl Fn(usize) -> Option<MethodId>, module: &Module, location: &Location) -> bool {
+    match *location {
+        Location::Local { frame, slot } => method_of(frame).and_then(|method| module.method_local_kind(method, slot)).is_some(),
+        Location::Arg { frame, slot } => method_of(frame).and_then(|method| module.method_arg_kind(method, slot)).is_some(),
+        _ => false,
+    }
+}
+
+/// The width in bytes of a value of declared storage `storage`: a primitive's, the target's pointer
+/// width for a native int, a pointer or a reference, and a struct's laid-out size where it was recorded.
+fn storage_length(module: &Module, storage: crate::module::FieldStorage) -> Option<u32> {
+    use crate::module::FieldStorage;
+    Some(match storage {
+        FieldStorage::Primitive(kind) => kind.byte_width() as u32,
+        FieldStorage::Native | FieldStorage::Reference => crate::native_pointer_size(),
+        FieldStorage::ValueType(id) => module.type_field_offsets(id)?.end(),
+    })
+}
+
+/// The field of a value of type `owner` whose bytes hold byte `displacement` of the value, and the
+/// displacement within that field, by the offsets and field storages the loader recorded; `None` for a
+/// byte in padding or past the fields. A field of no bytes (an empty struct's) holds none.
+fn field_holding(module: &Module, owner: TypeId, displacement: u32) -> Option<(u32, u32)> {
+    let offsets = module.type_field_offsets(owner)?;
+    (0..offsets.slot_count()).find_map(|slot| {
+        let start = offsets.offset_of(slot)?;
+        let length = storage_length(module, module.type_field_storage(owner, slot)?)?;
+        (start <= displacement && displacement - start < length).then(|| (slot as u32, displacement - start))
+    })
+}
+
+/// The struct type the loader recorded for the whole value `location` names: a local's or an argument's
+/// struct type, an object's struct field's, a static's, a boxed value's, an array element's, or a struct
+/// field's of any of those, as the loader recorded it. `None` where nothing was recorded, for a value
+/// that is no struct, and for a pointer moved into a value, which names no whole one.
+fn recorded_struct_at(
+    method_of: &impl Fn(usize) -> Option<MethodId>, vm: &Vm, module: &Module, location: &Location,
+) -> Option<TypeId> {
+    use crate::module::FieldStorage;
+    let storage = match location {
+        Location::Local { frame, slot } | Location::LocalBytes { frame, slot, byte_offset: 0 } => {
+            return module.method_local_struct_type(method_of(*frame)?, *slot);
+        }
+        Location::Arg { frame, slot } | Location::ArgBytes { frame, slot, byte_offset: 0 } => {
+            return module.method_arg_struct_type(method_of(*frame)?, *slot);
+        }
+        Location::Field { object, slot } => match vm.heap().get(*object) {
+            Some(crate::object::Object::Instance { type_id, .. }) => module.type_field_storage(*type_id, *slot as usize)?,
+            _ => return None,
+        },
+        Location::Static { slot } | Location::StaticBytes { slot, byte_offset: 0 } => module.static_storage(*slot)?,
+        Location::Boxed { object } => return module.type_id_by_handle(vm.heap().boxed_type_token(*object)?),
+        Location::Element { array, index, byte_offset } => {
+            array_element_index(vm, *array, *index, *byte_offset)?;
+            return module.type_id_by_handle(vm.heap().array_element_type(*array)?);
+        }
+        Location::Nested { base, slot } => {
+            module.type_field_storage(recorded_struct_at(method_of, vm, module, base)?, *slot as usize)?
+        }
+        _ => return None,
+    };
+    match storage {
+        FieldStorage::ValueType(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The pointer `location`, through which a field of the struct type `wanted` is reached or a value of it
+/// initialized, copied or called, as the place of the `wanted` struct at its address: a pointer to a `T`
+/// names the variable of type `T` there, and `P->I` is `(*P).I` (ECMA-334 2nd ed 25.5.1 and 25.5.2), as
+/// `ldfld`, `ldflda` and `stfld` take the field of the class their token names, `initobj` and `cpobj` the
+/// type their token names, and a constrained call's receiver the constraint's type (ECMA-335 6th ed
+/// III.4.10, III.4.11, III.4.28, III.4.5, III.4.4 and III.2.1). One address is the start of each value
+/// that starts there -- a struct laid out in sequence starts with its first field (ECMA-335 6th ed
+/// II.10.1.2), so `&h.o`, `&h.o.a` and `&h.o.a.x` are one -- and a pointer an integer gave back
+/// ([`image_location`]), or one cast from another struct's pointer type, names the outermost (a conversion
+/// between pointer types does not change the pointer, ECMA-334 2nd ed 25.4); a pointer moved into a value
+/// names the value's byte. So where the struct recorded there is of another type, the
+/// struct field holding the byte is stepped into, and its struct field in turn, until a struct of
+/// `wanted`'s type starts at the byte. `location` as it is where its struct is of that type, where no
+/// struct was recorded for it, where none of that type starts at the byte, and where the pointer was moved
+/// by bytes into a struct holding a pointer, a native int or a reference ([`holds_pointer_width`]): that
+/// struct is laid out by the loading host's pointer width, which a 32-bit board running a 64-bit host's
+/// baked image does not share, so a byte in it names no one field on every target.
+fn place_of_struct(
+    method_of: &impl Fn(usize) -> Option<MethodId>, vm: &Vm, module: &Module, location: Location, wanted: TypeId,
+) -> Location {
+    use crate::module::FieldStorage;
+    let moved = match location {
+        Location::LocalBytes { frame, slot, byte_offset } if byte_offset != 0 => Some((Location::Local { frame, slot }, byte_offset)),
+        Location::ArgBytes { frame, slot, byte_offset } if byte_offset != 0 => Some((Location::Arg { frame, slot }, byte_offset)),
+        Location::StaticBytes { slot, byte_offset } if byte_offset != 0 => Some((Location::Static { slot }, byte_offset)),
+        Location::Element { array, index, byte_offset } if array_element_index(vm, array, index, byte_offset).is_none() => {
+            let heap = vm.heap();
+            let within_array = heap.array_declared_element_width(array).filter(|&stride| stride > 0).and_then(|stride| {
+                let at = element_byte_position(index, byte_offset, stride)?;
+                let element = at / stride;
+                (element < heap.array_len(array)?).then(|| (element, u32::try_from(at % stride).ok()))
+            });
+            match within_array {
+                Some((element, Some(within))) => Some((Location::Element { array, index: element, byte_offset: 0 }, within)),
+                _ => return location,
+            }
+        }
+        _ => None,
+    };
+    let whole = moved.as_ref().map_or(&location, |(whole, _)| whole);
+    let Some(mut owner) = recorded_struct_at(method_of, vm, module, whole) else {
+        return location;
+    };
+    if moved.is_some() && holds_pointer_width(module, owner, 0) {
+        return location;
+    }
+    let (mut place, mut rest) = match moved {
+        Some(moved) => moved,
+        None if owner == wanted => return location,
+        None => (location.clone(), 0),
+    };
+    for _ in 0..MAX_STACK_FIELD_DEPTH {
+        if owner == wanted && rest == 0 {
+            return place;
+        }
+        let Some((slot, within)) = field_holding(module, owner, rest) else {
+            break;
+        };
+        let Some(FieldStorage::ValueType(inner)) = module.type_field_storage(owner, slot as usize) else {
+            break;
+        };
+        place = Location::Nested { base: alloc::boxed::Box::new(place), slot };
+        (owner, rest) = (inner, within);
+    }
+    location
+}
+
+/// [`place_of_struct`] in the frame at `frame_index`, which runs `method` above `callers`, for the struct
+/// type `wanted`, where the token naming it was resolved.
+fn struct_place_in(
+    module: &Module, vm: &Vm, method: MethodId, frame_index: usize, callers: &[Frame], location: Location, wanted: Option<TypeId>,
+) -> Location {
+    let Some(wanted) = wanted else {
+        return location;
+    };
+    let method_of = |index: usize| if index == frame_index { Some(method) } else { callers.get(index).map(|caller| caller.method) };
+    place_of_struct(&method_of, vm, module, location, wanted)
+}
+
+/// The pointer the integer `value` is the image of ([the mapping](crate::pointer_image)), while its
+/// storage lives, as a location of the kind a pointer into that storage takes, a field of a struct
+/// inside an object by the field path `ldflda` takes to it (`&h.o.b` is the address of field `b` of the
+/// struct at the address of field `o` of `h`: ECMA-334 2nd ed 25.5.4, ECMA-335 6th ed III.4.11): `None`
+/// for an integer that is no storage's image, for the image of a frame's storage on another thread or
+/// in a frame that has returned (`frames` is how many frames the running call stack holds), and for a
+/// byte inside an object's number field rather than at a field's start. Where several values start at
+/// the byte, it names the outermost, and a field access through it finds the struct of its own type
+/// there ([`place_of_struct`]).
+fn image_location(vm: &Vm, module: Option<&Module>, frames: usize, value: &Value) -> Option<Location> {
+    let integer = match *value {
+        Value::Int32(value) => i64::from(value),
+        Value::Int64(value) | Value::NativeInt(value) => value,
+        _ => return None,
+    };
+    let (storage, displacement) = vm.heap().images.storage_at(integer)?;
+    Some(match storage {
+        Storage::Frame { thread, nest, frame, kind, index } => {
+            let frame = frame as usize;
+            if thread != vm.current_thread_id() || nest != vm.nested_runs() || frame >= frames {
+                return None;
+            }
+            let slot = index as usize;
+            match (kind, displacement) {
+                (FrameStorage::Local, 0) => Location::Local { frame, slot },
+                (FrameStorage::Local, byte_offset) => Location::LocalBytes { frame, slot, byte_offset },
+                (FrameStorage::Arg, 0) => Location::Arg { frame, slot },
+                (FrameStorage::Arg, byte_offset) => Location::ArgBytes { frame, slot, byte_offset },
+                (FrameStorage::Buffer, offset) => Location::Stack { frame, buffer: slot, offset },
+            }
+        }
+        Storage::Static(slot) if displacement == 0 => Location::Static { slot: slot as usize },
+        Storage::Static(slot) => Location::StaticBytes { slot: slot as usize, byte_offset: displacement },
+        Storage::Object(index) => {
+            let object = ObjectRef(index);
+            let heap = vm.heap();
+            if heap.is_string(object) {
+                Location::StringChar { string: object, byte_offset: displacement }
+            } else if let Some(width) = heap.array_element_width(object).and_then(|width| u32::try_from(width).ok()).filter(|&width| width > 0) {
+                Location::Element { array: object, index: (displacement / width) as usize, byte_offset: displacement % width }
+            } else {
+                let module = module?;
+                let (owner, boxed) = match heap.get(object)? {
+                    crate::object::Object::Instance { type_id, .. } => (*type_id, false),
+                    crate::object::Object::Boxed { type_token, .. } => (module.type_id_by_handle(*type_token)?, true),
+                    _ => return None,
+                };
+                if boxed && displacement == 0 {
+                    return Some(Location::Boxed { object });
+                }
+                let (slot, mut rest) = field_holding(module, owner, displacement)?;
+                let mut location = if boxed {
+                    Location::Nested { base: alloc::boxed::Box::new(Location::Boxed { object }), slot }
+                } else {
+                    Location::Field { object, slot }
+                };
+                let (mut container, mut field) = (owner, slot);
+                for _ in 0..MAX_STACK_FIELD_DEPTH {
+                    if rest == 0 {
+                        return Some(location);
+                    }
+                    let crate::module::FieldStorage::ValueType(inner) = module.type_field_storage(container, field as usize)? else {
+                        return None;
+                    };
+                    let (slot, within) = field_holding(module, inner, rest)?;
+                    location = Location::Nested { base: alloc::boxed::Box::new(location), slot };
+                    (container, field, rest) = (inner, slot, within);
+                }
+                return None;
+            }
+        }
+    })
+}
+
+/// The operands of a comparison: a pointer compared with an integer other than 0 is its image ([the
+/// mapping](crate::pointer_image)); any other pair is itself, so two pointers compare as the places
+/// they name and a pointer against 0 as against the null pointer, which no live pointer is.
+fn compared(
+    vm: &mut Vm, module: Option<&Module>, frame: &Frame, frame_index: usize, callers: &[Frame], a: Value, b: Value,
+) -> Result<(Value, Value), Trap> {
+    let nonzero = |value: &Value| pointer_offset(value).is_some_and(|integer| integer != 0);
+    if matches!(a, Value::ByRef(_)) && nonzero(&b) {
+        return Ok((imaged(vm, module, frame, frame_index, callers, a)?, b));
+    }
+    if matches!(b, Value::ByRef(_)) && nonzero(&a) {
+        return Ok((a, imaged(vm, module, frame, frame_index, callers, b)?));
+    }
+    Ok((a, b))
+}
+
+/// `value` as an integer for an operation that reads its operands as integers: a pointer is its image
+/// ([the mapping](crate::pointer_image)), and any other value is itself.
+fn imaged(vm: &mut Vm, module: Option<&Module>, frame: &Frame, frame_index: usize, callers: &[Frame], value: Value) -> Result<Value, Trap> {
+    match value {
+        Value::ByRef(ref location) => Ok(Value::NativeInt(pointer_image(vm, module, frame, frame_index, callers, location)?)),
+        other => Ok(other),
+    }
+}
+
 /// The byte offset within its container of the field whose address `location` is ([`Location::Nested`]),
 /// by the layout the loader recorded for the container's declared struct type ([`declared_storage_at`]).
 /// `None` for any other pointer and where no layout was recorded: the loader records none for an
@@ -10338,6 +10845,20 @@ fn field_offset_in<'a>(
     move |location| {
         let method_of = |index: usize| if index == frame_index { Some(method) } else { callers.get(index).map(|frame| frame.method) };
         recorded_field_offset(&method_of, vm, module?, location)
+    }
+}
+
+/// The storage a pointer points into and its byte displacement there, for [`compare`], in the frame at
+/// `frame_index` above `callers`: [`image_storage`]'s answer, which gives the pointer no image (no base
+/// is taken); `None` where that refuses the pointer.
+fn place_in<'a>(
+    module: Option<&'a Module>, vm: &'a Vm, frame: &'a Frame, frame_index: usize, callers: &'a [Frame],
+) -> impl Fn(&Location) -> Option<(Storage, u32)> + 'a {
+    move |location| {
+        let at = |index: usize| if index == frame_index { Some(frame) } else { callers.get(index) };
+        let method_of = |index: usize| at(index).map(|frame| frame.method);
+        let buffer_len = |index: usize, buffer: usize| at(index).and_then(|frame| frame.buffers.get(buffer)).map_or(0, Vec::len);
+        image_storage(&method_of, &buffer_len, vm, module, location).ok().map(|(storage, _, displacement)| (storage, displacement))
     }
 }
 
@@ -10379,8 +10900,9 @@ fn integer_op_32(opcode: Opcode, x: i32, y: i32) -> Result<i32, Trap> {
         Opcode::And => x & y,
         Opcode::Or => x | y,
         Opcode::Xor => x ^ y,
-        Opcode::Div => x.checked_div(y).ok_or(Trap::DivideByZero)?,
-        Opcode::Rem => x.checked_rem(y).ok_or(Trap::DivideByZero)?,
+        Opcode::Div | Opcode::Rem if y == 0 => return Err(Trap::DivideByZero),
+        Opcode::Div => x.checked_div(y).ok_or(Trap::Overflow)?,
+        Opcode::Rem => x.checked_rem(y).ok_or(Trap::Overflow)?,
         Opcode::DivUn => (checked_div_u32(x as u32, y as u32)?) as i32,
         Opcode::RemUn => (checked_rem_u32(x as u32, y as u32)?) as i32,
         _ => return Err(Trap::Unsupported(opcode)),
@@ -10401,8 +10923,9 @@ fn integer_op_64(opcode: Opcode, x: i64, y: i64) -> Result<i64, Trap> {
         Opcode::And => x & y,
         Opcode::Or => x | y,
         Opcode::Xor => x ^ y,
-        Opcode::Div => x.checked_div(y).ok_or(Trap::DivideByZero)?,
-        Opcode::Rem => x.checked_rem(y).ok_or(Trap::DivideByZero)?,
+        Opcode::Div | Opcode::Rem if y == 0 => return Err(Trap::DivideByZero),
+        Opcode::Div => x.checked_div(y).ok_or(Trap::Overflow)?,
+        Opcode::Rem => x.checked_rem(y).ok_or(Trap::Overflow)?,
         Opcode::DivUn => (checked_div_u64(x as u64, y as u64)?) as i64,
         Opcode::RemUn => (checked_rem_u64(x as u64, y as u64)?) as i64,
         _ => return Err(Trap::Unsupported(opcode)),
@@ -10554,8 +11077,8 @@ fn convert(opcode: Opcode, value: Value) -> Result<Value, Trap> {
 /// modern .NET does, and from .NET 9 these conversions saturate on every platform.
 ///
 /// The narrow targets (`conv.i1`, `u1`, `i2`, `u2`) saturate at `int`'s range and are then truncated,
-/// as .NET 9 does it: `(byte)1e10` is 255 and `(short)1e10` is -1, the low bits of `int.MaxValue`,
-/// not the narrow type's own maximum.
+/// as .NET does from .NET 9 on: `(byte)1e10` is 255 and `(short)1e10` is -1, the low bits of
+/// `int.MaxValue`, not the narrow type's own maximum.
 #[cfg(feature = "float")]
 fn float_to_intermediate(opcode: Opcode, float: f64) -> i64 {
     match opcode {
@@ -10660,7 +11183,14 @@ fn relation_of(opcode: Opcode) -> Option<(Relation, bool)> {
 /// compare signed unless the unsigned variant is used; floats compare ordered,
 /// with the unordered (NaN) result chosen by the `.un` variant. `field_offset` gives a
 /// field's address its recorded offset in its container ([`recorded_field_offset`]).
-fn compare(heap: &Heap, field_offset: &dyn Fn(&Location) -> Option<u32>, opcode: Opcode, a: Value, b: Value) -> Result<bool, Trap> {
+fn compare(
+    heap: &Heap,
+    field_offset: &dyn Fn(&Location) -> Option<u32>,
+    place: &dyn Fn(&Location) -> Option<(Storage, u32)>,
+    opcode: Opcode,
+    a: Value,
+    b: Value,
+) -> Result<bool, Trap> {
     let (relation, unordered_or_unsigned) = relation_of(opcode).ok_or(Trap::Unsupported(opcode))?;
     #[cfg(feature = "float")]
     if let (Some(x), Some(y)) = (as_double(&a), as_double(&b)) {
@@ -10682,6 +11212,11 @@ fn compare(heap: &Heap, field_offset: &dyn Fn(&Location) -> Option<u32>, opcode:
             return Ok(apply_relation(relation, Some(ordering)));
         }
         if (field(la) || field(lb)) && pointer_storage(la) == pointer_storage(lb) {
+            if let (Some((storage_a, at_a)), Some((storage_b, at_b))) = (place(la), place(lb))
+                && storage_a == storage_b
+            {
+                return Ok(apply_relation(relation, Some(at_a.cmp(&at_b))));
+            }
             return Err(Trap::Unsupported(opcode));
         }
         let ordering = pointer_compare(heap, la, lb);
@@ -10844,6 +11379,51 @@ pub(crate) fn receiver_type_id(module: &Module, vm: &Vm, this: ObjectRef) -> Opt
                 .structural_type(this)
                 .and_then(|which| module.intrinsic_type_id(which))
         })
+}
+
+/// The class a reflection value is an instance of, read off the token it is: a type handle a
+/// `System.RuntimeType` (the class of .NET's own type objects, which overrides `System.Type`'s
+/// abstract and virtual members), a field a `FieldInfo`, a method a `MethodBase` (a method and a
+/// constructor alike), an assembly's id with token 0 an `Assembly`, with the Module row's token a
+/// `Module`, and a property's, an event's or a parameter's row a `MemberInfo` (the class library reads
+/// its attributes through one). `None` for any other number, and where the class library declares no
+/// such class.
+pub(crate) fn reflection_class_of(module: &Module, handle: u64) -> Option<u32> {
+    let name = if handle >> 63 != 0 {
+        "System.Reflection.MemberInfo"
+    } else {
+        match (Token(handle as u32).table(), handle as u32 & 0x00FF_FFFF) {
+            (0x20, 1) => "System.Reflection.Assembly",
+            (0x00, 1) => "System.Reflection.Module",
+            (0x01 | 0x02 | 0x1B, _) => return module.intrinsic_type_id(IntrinsicType::RuntimeType),
+            (0x04, _) => "System.Reflection.FieldInfo",
+            (0x06, _) => "System.Reflection.MethodBase",
+            (0x14 | 0x17, _) => "System.Reflection.MemberInfo",
+            _ if is_type_token(module, handle) => return module.intrinsic_type_id(IntrinsicType::RuntimeType),
+            _ => return None,
+        }
+    };
+    module.type_handle_by_name(name).and_then(|class| module.type_id_by_handle(class))
+}
+
+/// Whether `handle` is a type's token, so that a value holding it is a `Type`: a `TypeRef`, `TypeDef`
+/// or `TypeSpec` token (ECMA-335 6th ed II.22.38, II.22.37, II.22.39), or the token an instantiation
+/// was bound under. That token lies in a row space no metadata table uses, which methods share, so it
+/// is a type's exactly when the module binds it to a type.
+fn is_type_token(module: &Module, handle: u64) -> bool {
+    matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B) || module.type_id_by_handle(handle).is_some()
+}
+
+/// The handle of the class a `System.Type` value is an instance of, `System.RuntimeType`, as .NET
+/// does: `typeof(int).GetType()` answers it. `None` for a value that is no type's token, and where the
+/// class library declares no such class.
+pub(crate) fn runtime_type_class_handle(module: &Module, handle: u64) -> Option<u64> {
+    if !is_type_token(module, handle) {
+        return None;
+    }
+    module
+        .intrinsic_type_id(IntrinsicType::RuntimeType)
+        .and_then(|class| module.type_handle_of(class))
 }
 
 /// Resolves a `callvirt` target on a `this` of `runtime_type`: an explicit interface
@@ -11532,7 +12112,7 @@ fn is_recorded_plain_struct(module: &Module, type_id: TypeId) -> bool {
             .is_some_and(|base| base != "System.Enum")
 }
 
-/// The full names of the reference types a `System.Type` value is an instance of on .NET 11.0.0: the type of
+/// The full names of the reference types a `System.Type` value is an instance of on .NET: the type of
 /// .NET's runtime type object, each of its base types and each of its interfaces.
 const TYPE_VALUE_IS_AN_INSTANCE_OF: [&str; 9] = [
     "System.Object",
@@ -11767,9 +12347,21 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         lock_states.push(state);
     }
 
-    let Vm { heap, statics, parked, reflection_monitors, .. } = vm;
+    let Vm {
+        heap,
+        statics,
+        parked,
+        reflection_monitors,
+        #[cfg(feature = "exceptions")]
+        raised_in_nested_run,
+        ..
+    } = vm;
     let finalizable = heap.collect(|visit| {
         roots(&mut *visit);
+        #[cfg(feature = "exceptions")]
+        if let Some(exception) = raised_in_nested_run {
+            visit_ref(exception, visit);
+        }
         for frames in parked.activations.iter_mut() {
             visit_frames(frames, visit);
         }
@@ -12400,6 +12992,40 @@ mod tests {
     }
 
     #[test]
+    fn integer_division_of_the_minimum_by_minus_one_overflows() {
+        for opcode in [Opcode::Div, Opcode::Rem] {
+            let narrow = run(vec![
+                Instruction::new(Opcode::LdcI4, Operand::Int32(i32::MIN)),
+                Instruction::simple(Opcode::LdcI4M1),
+                Instruction::simple(opcode),
+                Instruction::simple(Opcode::Ret),
+            ]);
+            assert_eq!(narrow, Err(Trap::Overflow), "{opcode:?} at int32");
+            let wide = run(vec![
+                Instruction::new(Opcode::LdcI8, Operand::Int64(i64::MIN)),
+                Instruction::new(Opcode::LdcI8, Operand::Int64(-1)),
+                Instruction::simple(opcode),
+                Instruction::simple(Opcode::Ret),
+            ]);
+            assert_eq!(wide, Err(Trap::Overflow), "{opcode:?} at int64");
+            let by_zero = run(vec![
+                Instruction::new(Opcode::LdcI8, Operand::Int64(i64::MIN)),
+                Instruction::new(Opcode::LdcI8, Operand::Int64(0)),
+                Instruction::simple(opcode),
+                Instruction::simple(Opcode::Ret),
+            ]);
+            assert_eq!(by_zero, Err(Trap::DivideByZero), "{opcode:?} by zero");
+        }
+        let ordinary = run(vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(i32::MIN)),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(-2)),
+            Instruction::simple(Opcode::Div),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        assert_eq!(ordinary, Ok(Some(Value::Int32(1 << 30))));
+    }
+
+    #[test]
     fn allocation_budget_guard_traps_out_of_memory_at_the_ceiling() {
         let mut vm = Vm::new();
         assert_eq!(check_alloc_budget(&vm), Ok(()));
@@ -12957,6 +13583,92 @@ mod tests {
                 assert_eq!(convert_value(&mut vm, opcode, value), Err(Trap::TypeMismatch(opcode)));
             }
         }
+    }
+
+    #[test]
+    fn an_element_pointer_converts_to_its_image_and_the_image_back_to_the_pointer() {
+        let mut vm = Vm::new();
+        let array = vm.heap_mut().alloc_packed_array(PrimKind::I4, 4, 0);
+        let third = Value::ByRef(Location::Element { array, index: 2, byte_offset: 0 });
+        let Ok(Some(Value::Int64(image))) = convert_value(&mut vm, Opcode::ConvU8, third.clone()) else {
+            panic!("an element's pointer converts to a long");
+        };
+        assert!((0x4000_0000..0x8000_0000).contains(&image), "an image is at least 2^30 and below 2^31");
+        assert_eq!((image - 8) % 16, 0, "the array's image is a multiple of 16, the third int 8 bytes in");
+        assert_eq!(convert_value(&mut vm, Opcode::ConvI8, third.clone()), Ok(Some(Value::Int64(image))));
+        assert_eq!(convert_value(&mut vm, Opcode::ConvI4, third.clone()), Ok(Some(Value::Int32(image as i32))));
+        assert_eq!(convert_value(&mut vm, Opcode::ConvU1, third.clone()), Ok(Some(Value::Int32(i32::from(image as u8)))));
+        let first = Value::ByRef(Location::Element { array, index: 0, byte_offset: 0 });
+        assert_eq!(convert_value(&mut vm, Opcode::ConvU8, first), Ok(Some(Value::Int64(image - 8))));
+        for opcode in [Opcode::ConvU, Opcode::ConvI] {
+            assert_eq!(convert_value(&mut vm, opcode, Value::Int64(image)), Ok(Some(third.clone())));
+            assert_eq!(
+                convert_value(&mut vm, opcode, Value::Int64(image + 1)),
+                Ok(Some(Value::ByRef(Location::Element { array, index: 2, byte_offset: 1 })))
+            );
+            assert_eq!(convert_value(&mut vm, opcode, Value::Int64(7)), Ok(Some(Value::NativeInt(7))));
+        }
+    }
+
+    #[cfg(feature = "gc")]
+    #[test]
+    fn an_element_pointers_image_survives_a_collection_that_moves_its_array() {
+        let mut vm = Vm::new();
+        vm.heap_mut().alloc_text("garbage before the array");
+        let array = vm.heap_mut().alloc_packed_array(PrimKind::I4, 2, 0);
+        let pointer = Value::ByRef(Location::Element { array, index: 1, byte_offset: 0 });
+        let before = convert_value(&mut vm, Opcode::ConvU8, pointer.clone());
+        let mut root = pointer;
+        vm.heap_mut().collect(|visit| visit(&mut root));
+        let Value::ByRef(Location::Element { array: moved, .. }) = root else {
+            panic!("the element's pointer survives");
+        };
+        assert_ne!(moved, array, "the array moved");
+        assert_eq!(convert_value(&mut vm, Opcode::ConvU8, root.clone()), before);
+        let Ok(Some(image)) = before else { panic!("an image") };
+        assert_eq!(convert_value(&mut vm, Opcode::ConvU, image), Ok(Some(root)));
+    }
+
+    #[test]
+    fn a_locals_pointer_converts_to_one_image_and_back_to_the_local() {
+        let local = || Instruction::new(Opcode::LdlocaS, Operand::Variable(0));
+        let twice = run(vec![
+            local(),
+            Instruction::simple(Opcode::ConvU8),
+            local(),
+            Instruction::simple(Opcode::ConvU8),
+            Instruction::simple(Opcode::Ceq),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        assert_eq!(twice, Ok(Some(Value::Int32(1))));
+        let four_on = run(vec![
+            local(),
+            Instruction::simple(Opcode::LdcI44),
+            Instruction::simple(Opcode::Add),
+            Instruction::simple(Opcode::ConvU8),
+            local(),
+            Instruction::simple(Opcode::ConvU8),
+            Instruction::simple(Opcode::Sub),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        assert_eq!(four_on, Ok(Some(Value::Int64(4))));
+        let back = run(vec![
+            local(),
+            Instruction::simple(Opcode::ConvU8),
+            Instruction::simple(Opcode::ConvU),
+            local(),
+            Instruction::simple(Opcode::Ceq),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        assert_eq!(back, Ok(Some(Value::Int32(1))));
+        let aligned = run(vec![
+            local(),
+            Instruction::simple(Opcode::ConvU),
+            Instruction::new(Opcode::LdcI4S, Operand::Int8(15)),
+            Instruction::simple(Opcode::And),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        assert_eq!(aligned, Ok(Some(Value::NativeInt(0))), "a native int pointer's low bits are its image's");
     }
 
     #[test]
@@ -17220,7 +17932,7 @@ mod tests {
         assert_eq!(super::run(&module, &mut Vm::new(), main, a_pair()), Err(Trap::TypeMismatch(Opcode::UnboxAny)));
     }
 
-    /// A `System.Type` value cast to another reference type it is an instance of on .NET 11.0.0 -- `System.Type`,
+    /// A `System.Type` value cast to another reference type it is an instance of on .NET -- `System.Type`,
     /// `System.Reflection.MemberInfo` or `System.ICloneable`, which castclass returns it unchanged at (ECMA-335 6th
     /// ed III.4.3) -- is refused by `unbox.any` (III.4.33) as at `System.Object`, rather than answered with an
     /// InvalidCastException a program could catch: this runtime's cast test does not see such a value as an object.

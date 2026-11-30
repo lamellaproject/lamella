@@ -197,8 +197,10 @@ impl Interpreter {
             self.current_program = outer_program;
             return abrupt;
         }
-        self.hoist_vars_nodes(artifact, &body, &scope, true, &scope);
-        self.hoist_nodes(artifact, &body, &scope);
+        if let Err(abrupt) = self.instantiate_global_declarations(artifact, &body, &scope) {
+            self.current_program = outer_program;
+            return abrupt;
+        }
         let completion = self.statement_nodes(artifact, &body, &scope, coverage);
         coverage.walked += self.nested_walked;
         coverage.refused += self.nested_refused;
@@ -275,7 +277,9 @@ impl Interpreter {
                     return self.host_error("unreadable block body");
                 };
                 let inner = new_scope(Some(Rc::clone(scope)));
-                self.hoist_nodes(artifact, &body, &inner);
+                if let Err(abrupt) = self.hoist_nodes(artifact, &body, &inner) {
+                    return abrupt;
+                }
                 self.statement_nodes(artifact, &body, &inner, coverage)
             }
             Tag::StmtDeclaration => {
@@ -333,8 +337,10 @@ impl Interpreter {
                     return self.host_error("unreadable try block");
                 };
                 let inner = new_scope(Some(Rc::clone(scope)));
-                self.hoist_nodes(artifact, &block, &inner);
-                let mut completion = self.statement_nodes(artifact, &block, &inner, coverage);
+                let mut completion = match self.hoist_nodes(artifact, &block, &inner) {
+                    Ok(()) => self.statement_nodes(artifact, &block, &inner, coverage),
+                    Err(abrupt) => abrupt,
+                };
 
                 let handler = match f.option_child() {
                     Ok(handler) => handler,
@@ -365,8 +371,10 @@ impl Interpreter {
                         return self.host_error("unreadable catch body");
                     };
                     let block_scope = new_scope(Some(Rc::clone(&catch_scope)));
-                    self.hoist_nodes(artifact, &body, &block_scope);
-                    completion = self.statement_nodes(artifact, &body, &block_scope, coverage);
+                    completion = match self.hoist_nodes(artifact, &body, &block_scope) {
+                        Ok(()) => self.statement_nodes(artifact, &body, &block_scope, coverage),
+                        Err(abrupt) => abrupt,
+                    };
                 }
 
                 if self.terminating {
@@ -378,9 +386,16 @@ impl Interpreter {
                             return self.host_error("unreadable finally block");
                         };
                         let finally_scope = new_scope(Some(Rc::clone(scope)));
-                        self.hoist_nodes(artifact, &finalizer, &finally_scope);
                         let finally_completion =
-                            self.statement_nodes(artifact, &finalizer, &finally_scope, coverage);
+                            match self.hoist_nodes(artifact, &finalizer, &finally_scope) {
+                                Ok(()) => self.statement_nodes(
+                                    artifact,
+                                    &finalizer,
+                                    &finally_scope,
+                                    coverage,
+                                ),
+                                Err(abrupt) => abrupt,
+                            };
                         if finally_completion.is_abrupt() {
                             return finally_completion;
                         }
@@ -485,7 +500,9 @@ impl Interpreter {
                     let Ok(body) = collect_body(&mut c) else {
                         return self.host_error("unreadable switch case body");
                     };
-                    self.hoist_nodes(artifact, &body, &inner);
+                    if let Err(abrupt) = self.hoist_nodes(artifact, &body, &inner) {
+                        return abrupt;
+                    }
                     bodies.push((test, body));
                 }
                 let mut matched = None;
@@ -3252,8 +3269,14 @@ impl Interpreter {
                         Some(existing) => existing,
                         None => body_environment(scope, simple),
                     };
-                    self.hoist_vars_nodes(&artifact, &body, &body_scope, simple, scope);
-                    self.hoist_nodes(&artifact, &body, &body_scope);
+                    if let Err(abrupt) =
+                        self.hoist_vars_nodes(&artifact, &body, &body_scope, simple, scope)
+                    {
+                        break 'body abrupt;
+                    }
+                    if let Err(abrupt) = self.hoist_nodes(&artifact, &body, &body_scope) {
+                        break 'body abrupt;
+                    }
                     let completion =
                         self.statement_nodes(&artifact, &body, &body_scope, &mut coverage);
                     finish_body(completion)
@@ -3284,14 +3307,20 @@ impl Interpreter {
                                 break 'body self.host_error("unreadable arrow block body");
                             };
                             let body_scope = body_environment(scope, simple);
-                            self.hoist_vars_nodes(
+                            if let Err(abrupt) = self.hoist_vars_nodes(
                                 &artifact,
                                 &statements,
                                 &body_scope,
                                 simple,
                                 scope,
-                            );
-                            self.hoist_nodes(&artifact, &statements, &body_scope);
+                            ) {
+                                break 'body abrupt;
+                            }
+                            if let Err(abrupt) =
+                                self.hoist_nodes(&artifact, &statements, &body_scope)
+                            {
+                                break 'body abrupt;
+                            }
                             let completion = self.statement_nodes(
                                 &artifact,
                                 &statements,
@@ -3410,51 +3439,129 @@ impl Interpreter {
     /// This walk is SHALLOW -- `hoist` only ever looks at a body's own statements -- so decoding
     /// the handful it cares about costs a bounded amount and no recursion. The deep walk is
     /// `hoist_vars_nodes`, and that one is done over nodes for exactly that reason.
-    fn hoist_nodes(&mut self, artifact: &Artifact<'_>, body: &[Node<'_>], scope: &Scope) {
+    ///
+    /// A script's top level is not walked here: [`Self::instantiate_global_declarations`] makes its
+    /// declarations, in the order the standard makes them.
+    fn hoist_nodes(
+        &mut self,
+        artifact: &Artifact<'_>,
+        body: &[Node<'_>],
+        scope: &Scope,
+    ) -> Result<(), Completion> {
         for node in body {
             let node = &peel_labels(node);
-            match node.tag() {
-                Tag::StmtFunction => {
-                    let mut f = node.fields();
-                    let Ok(function) = f.child() else { continue };
-                    let mut g = function.fields();
-                    if g.span().is_err() {
-                        continue;
-                    }
-                    let Ok(name) = read_optional_str(artifact, &mut g) else { continue };
-                    let Ok(value) = self.make_closure_node(artifact, &function, scope) else {
-                        continue;
-                    };
-                    if let Some(name) = name {
-                        scope.borrow_mut().bindings.insert(
-                            name.clone(),
-                            Binding::var(value.clone()),
-                        );
-                        if self.is_global_scope(scope) {
-                            self.create_global_function_binding(&name, value);
-                        }
-                    }
-                }
-                Tag::StmtDeclaration => self.hoist_declaration_node(artifact, node, scope),
-                Tag::StmtClass => {
-                    let Ok(class) = node.fields().child() else { continue };
-                    let mut c = class.fields();
-                    let (Ok(_span), Ok(Some(name))) = (c.span(), read_optional_str(artifact, &mut c))
-                    else {
-                        continue;
-                    };
-                    scope.borrow_mut().bindings.insert(
-                        name,
-                        Binding {
-                            value: JsValue::Undefined,
-                            mutability: Mutability::Mutable,
-                            initialized: false,
-                            lexical: true,
-                        },
-                    );
-                }
-                _ => {}
+            if node.tag() == Tag::StmtFunction {
+                self.hoist_function_node(artifact, node, scope)?;
+            } else {
+                self.hoist_lexical_node(artifact, node, scope);
             }
+        }
+        Ok(())
+    }
+
+    /// A script's declarations, made before its first statement runs, in the order
+    /// GlobalDeclarationInstantiation makes them (ECMA-262 17th ed, 16.1.7): the lexical ones
+    /// first (step 15), then every function (step 16), then every `var` (step 17). The global
+    /// object lists its string keys in the order its properties were made (10.1.11.1 step 3), so
+    /// the functions come before the `var`s there.
+    ///
+    /// A name declared as a function more than once is made once, from its last declaration and
+    /// where that declaration stands: step 8 walks the declarations from the end and keeps the
+    /// first of each name it meets. A `var` of a function's name adds nothing (step 10.a.i.1),
+    /// and the `var`s come in the order the script first declares each one (step 10).
+    ///
+    /// Indirect `eval` code is run as a script is, and EvalDeclarationInstantiation makes its
+    /// functions and its `var`s in the same order (19.2.1.3 steps 17 and 18).
+    ///
+    /// A function or a `var` is also a property of the global object, whose room the heap can
+    /// refuse; the declarations then end with the program's `RangeError`, as the standard's
+    /// declaration instantiation ends with that completion (16.1.7 steps 16.c and 17.a), and the
+    /// ones made before it stay made: a `let` or a `class` the script declares stays in its
+    /// temporal dead zone, since no statement of the script will initialize it.
+    pub(super) fn instantiate_global_declarations(
+        &mut self,
+        artifact: &Artifact<'_>,
+        body: &[Node<'_>],
+        scope: &Scope,
+    ) -> Result<(), Completion> {
+        for node in body {
+            let node = &peel_labels(node);
+            if node.tag() != Tag::StmtFunction {
+                self.hoist_lexical_node(artifact, node, scope);
+            }
+        }
+        let mut functions: Vec<(usize, &str)> = Vec::new();
+        for (index, node) in body.iter().enumerate() {
+            if let Some(name) = function_declaration_name(artifact, &peel_labels(node)) {
+                functions.push((index, name));
+            }
+        }
+        for (position, (index, name)) in functions.iter().enumerate() {
+            if functions[position + 1..].iter().any(|(_, later)| later == name) {
+                continue;
+            }
+            self.hoist_function_node(artifact, &peel_labels(&body[*index]), scope)?;
+        }
+        self.hoist_vars_nodes(artifact, body, scope, true, scope)
+    }
+
+    /// A function declaration's binding and its value, both made before the body that holds it
+    /// runs.
+    ///
+    /// At a script's top level the function is also a property of the global object, whose room
+    /// is asked for before the function is made, in a way the heap can refuse; that refusal is the
+    /// program's `RangeError` (ECMA-262 17th ed, 16.1.7 step 16.c).
+    fn hoist_function_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Result<(), Completion> {
+        let mut f = node.fields();
+        let Ok(function) = f.child() else { return Ok(()) };
+        let mut g = function.fields();
+        if g.span().is_err() {
+            return Ok(());
+        }
+        let Ok(name) = read_optional_str(artifact, &mut g) else { return Ok(()) };
+        if let Some(name) = &name {
+            if self.is_global_scope(scope) {
+                self.make_room_for_global_function(name)?;
+            }
+        }
+        let Ok(value) = self.make_closure_node(artifact, &function, scope) else { return Ok(()) };
+        if let Some(name) = name {
+            if self.is_global_scope(scope) {
+                self.create_global_function_binding(&name, value.clone())?;
+            }
+            scope.borrow_mut().bindings.insert(name, Binding::var(value));
+        }
+        Ok(())
+    }
+
+    /// The binding a `let`, a `const` or a class declaration makes, before the body that holds it
+    /// runs. Anything else makes none here.
+    fn hoist_lexical_node(&mut self, artifact: &Artifact<'_>, node: &Node<'_>, scope: &Scope) {
+        match node.tag() {
+            Tag::StmtDeclaration => self.hoist_declaration_node(artifact, node, scope),
+            Tag::StmtClass => {
+                let Ok(class) = node.fields().child() else { return };
+                let mut c = class.fields();
+                let (Ok(_span), Ok(Some(name))) = (c.span(), read_optional_str(artifact, &mut c))
+                else {
+                    return;
+                };
+                scope.borrow_mut().bindings.insert(
+                    name,
+                    Binding {
+                        value: JsValue::Undefined,
+                        mutability: Mutability::Mutable,
+                        initialized: false,
+                        lexical: true,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
@@ -3463,6 +3570,10 @@ impl Interpreter {
     /// A `var` CROSSES BLOCKS AND STOPS AT FUNCTIONS -- `{ var y = 1; } y;` reads 1. Done over
     /// NODES rather than by decoding, because this walk is the deep one: decoding for it would
     /// materialise the whole tree and hand back exactly the RAM the tier exists to delete.
+    ///
+    /// At a script's top level a `var` is also a property of the global object, whose room the heap
+    /// can refuse; the walk then ends with the program's `RangeError`, as the standard's
+    /// declaration instantiation ends with that completion (ECMA-262 17th ed, 16.1.7 step 17.a).
     fn hoist_vars_nodes(
         &mut self,
         artifact: &Artifact<'_>,
@@ -3470,7 +3581,7 @@ impl Interpreter {
         scope: &Scope,
         simple: bool,
         parameters: &Scope,
-    ) {
+    ) -> Result<(), Completion> {
         let mut names = Vec::new();
         for node in body {
             collect_var_names_node(artifact, node, &mut names);
@@ -3486,11 +3597,12 @@ impl Interpreter {
                     .map(|binding| binding.value.clone())
                     .unwrap_or(JsValue::Undefined)
             };
-            scope.borrow_mut().bindings.entry(name.clone()).or_insert(Binding::var(seed));
             if self.is_global_scope(scope) {
-                self.create_global_var_binding(&name);
+                self.create_global_var_binding(&name)?;
             }
+            scope.borrow_mut().bindings.entry(name).or_insert(Binding::var(seed));
         }
+        Ok(())
     }
 }
 
@@ -3796,6 +3908,22 @@ fn collect_body<'a>(
 /// It is deliberately not recursive on anything but a label: peeling further would reach into
 /// blocks and loop bodies, which is the DEEP walk's job and would hoist a nested declaration into
 /// the wrong scope.
+/// The name a function declaration binds, read where the artifact holds it: `None` for any other
+/// statement, and for a declaration whose name cannot be read, which `hoist_function_node` skips
+/// the same way.
+fn function_declaration_name<'a>(artifact: &Artifact<'a>, node: &Node<'_>) -> Option<&'a str> {
+    if node.tag() != Tag::StmtFunction {
+        return None;
+    }
+    let function = node.fields().child().ok()?;
+    let mut g = function.fields();
+    g.span().ok()?;
+    if !g.bool().ok()? {
+        return None;
+    }
+    artifact.str_utf8(g.str_id().ok()?).ok()
+}
+
 fn peel_labels<'a>(node: &Node<'a>) -> Node<'a> {
     let mut current = node.clone();
     while current.tag() == Tag::StmtLabeled {

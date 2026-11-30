@@ -697,6 +697,7 @@ impl Binder {
                             stmt.span,
                         ));
                     }
+                    let before_conversion = self.diagnostic_count();
                     let element_conversion = match &collection.ty {
                         TypeSymbol::Array { element, .. }
                             if **element != element_type
@@ -711,6 +712,31 @@ impl Binder {
                         }
                         _ => None,
                     };
+                    // At ISO-2 and C# 3 -- ISO-1 reads every array through the enumerator above --
+                    // the expansion converts the enumerator's `Current`, an object, to the array's
+                    // element type before the iteration variable's, `(V)(T)e.Current` (ECMA-334 4th
+                    // ed 15.8.4, The foreach statement), and no conversion takes object to a
+                    // pointer type (4th ed 27.2, Pointer types): so over an array of pointers that
+                    // conversion is CS0030, once the element converts to the variable. The indexed
+                    // reading here never forms `Current`, so the refusal is made here. From C# 4
+                    // such a foreach reads each element itself (C# 4.0 spec 18.4.1, Pointer
+                    // arrays).
+                    if let TypeSymbol::Array { element, .. } = &collection.ty
+                        && single_dimension_array
+                        && matches!(**element, TypeSymbol::Pointer(_))
+                        && !self.language_version().foreach_reads_pointer_array_elements()
+                        && !self.diagnostics()[before_conversion..].iter().any(|diagnostic| {
+                            diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                        })
+                    {
+                        self.report(Diagnostic::new(
+                            DiagnosticKind::CannotCast {
+                                from: format!("{}", TypeSymbol::Special(SpecialType::Object)).into(),
+                                to: format!("{element}").into(),
+                            },
+                            stmt.span,
+                        ));
+                    }
                     self.enter_scope_at(stmt.span);
                     self.declare_local(name, element_type.clone());
                     self.enter_loop();
@@ -1302,12 +1328,30 @@ impl Binder {
         // type even though IEnumerator.Current returns object. Edition 2 casts directly to V.
         let condition = self.foreach_call(enumerator_ref(), move_next, statement_span);
         let current = self.foreach_call(enumerator_ref(), get_current, statement_span);
-        let current = if let Some(array_element) = array_element {
-            self.foreach_element_value(current, &array_element, statement_span)
-        } else {
-            current
+        let element_value = match array_element {
+            // No conversion takes `Current`, an object, to a pointer element type (ECMA-334 4th ed
+            // 27.2, Pointer types). That refusal is reported once the element converts to the
+            // iteration variable: an element that does not is the one CS0030, as over a
+            // single-dimensional array of pointers, and as csc reports it.
+            Some(array_element) if matches!(array_element, TypeSymbol::Pointer(_)) => {
+                let element = self.quietly(|binder| {
+                    binder.foreach_element_value(current.clone(), &array_element, statement_span)
+                });
+                let before_variable = self.diagnostic_count();
+                let value = self.foreach_element_value(element, element_type, statement_span);
+                if !self.diagnostics()[before_variable..].iter().any(|diagnostic| {
+                    diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                }) {
+                    let _ = self.foreach_element_value(current, &array_element, statement_span);
+                }
+                value
+            }
+            Some(array_element) => {
+                let current = self.foreach_element_value(current, &array_element, statement_span);
+                self.foreach_element_value(current, element_type, statement_span)
+            }
+            None => self.foreach_element_value(current, element_type, statement_span),
         };
-        let element_value = self.foreach_element_value(current, element_type, statement_span);
 
         self.enter_scope_at(span);
         self.declare_local(name, element_type.clone());
@@ -1745,6 +1789,9 @@ impl Binder {
         init: &Expr,
         body: &Stmt,
     ) -> BoundStmtKind {
+        // The fixed statement is admitted only in an unsafe context (ECMA-334 2nd ed 25.6, The
+        // fixed statement), reported at its keyword, as its pointer type is at the type.
+        self.require_unsafe_context(span);
         let pointer_ty = self.resolve_type_ref(ty);
         let element = match &pointer_ty {
             TypeSymbol::Pointer(inner) => (**inner).clone(),

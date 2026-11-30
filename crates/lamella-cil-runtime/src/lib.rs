@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 
 //! The Lamella virtual execution system: a CIL interpreter.
+//!
+//! The mapping between pointers and integers, which ECMA-334 2nd ed 25.4 leaves to the implementation
+//! ("Mappings between pointers and integers are implementation-defined"), is written down in
+//! [`pointer_image`].
 
 extern crate alloc;
 
@@ -34,6 +38,7 @@ pub mod module;
 pub mod mount;
 pub use lamella_net_core as net;
 pub mod object;
+pub mod pointer_image;
 pub use lamella_reactor as reactor;
 pub mod serial;
 pub mod aead;

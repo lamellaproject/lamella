@@ -171,6 +171,15 @@ pub enum Trap {
     /// where that field starts. Not catchable: like [`Unsupported`](Self::Unsupported), it names
     /// something the interpreter does not do, not an exception .NET would raise.
     FieldPointerWalk(Cow<'static, str>),
+    /// A pointer was converted to an integer, and the interpreter could give it no integer image
+    /// ([`crate::pointer_image`]): its storage is one it cannot name, or every image is in use. The
+    /// message says which. Not catchable, as [`FieldPointerWalk`](Self::FieldPointerWalk) is not.
+    PointerImage(Cow<'static, str>),
+    /// An exception a nested run raised and nothing in that run caught -- an attribute's
+    /// constructor's, while the attribute is read -- held on the `Vm` and raised again, as itself,
+    /// in the frame that started the run. Catchable: the handler search answers it with that
+    /// exception.
+    RaisedInNestedRun,
     /// Integer division or remainder by zero (`div`, `rem`, and unsigned forms).
     DivideByZero,
     /// A `call` token resolved to no method in the module.
@@ -256,7 +265,10 @@ impl fmt::Display for Trap {
                  (the field is fine; the object was allocated with a different layout)",
                 field.0
             ),
-            Trap::FieldPointerWalk(message) => f.write_str(message),
+            Trap::FieldPointerWalk(message) | Trap::PointerImage(message) => f.write_str(message),
+            Trap::RaisedInNestedRun => {
+                f.write_str("an exception raised in a nested run was not raised again in the frame that started it")
+            }
             Trap::DivideByZero => f.write_str("integer divide by zero"),
             Trap::UnresolvedCall(token) => {
                 write!(f, "call token 0x{:08X} resolved to no method", token.0)

@@ -627,8 +627,8 @@ impl Heap {
     ///
     /// A queued object survives this collection, so it is in the forwarding map -- and every weak
     /// reference to it is nevertheless CLEARED, permanently, including the ones its own finalizer can
-    /// see. That is not an implementation artefact; it is the observable behaviour, measured against
-    /// CPython 3.14.6: a `__del__` reading a weak reference to its own object reads `None`, and it
+    /// see. That is not an implementation artefact; it is the observable behaviour, as CPython gives
+    /// it: a `__del__` reading a weak reference to its own object reads `None`, and it
     /// still reads `None` afterwards even when the finalizer resurrected the object.
     ///
     /// So clearing keys off the STRONG liveness set -- what the roots alone reached -- and not off the
@@ -1681,7 +1681,7 @@ mod tests {
 
     /// **THE ONE THAT COSTS SOMETHING TO GET WRONG, AND THE REASON THIS IS NOT "CLEARED IFF ABSENT
     /// FROM THE FORWARDING MAP".** A queued object survives the collection, so it IS in that map --
-    /// and every weak reference to it must nevertheless read null. Measured against CPython 3.14.6: a
+    /// and every weak reference to it must nevertheless read null. As in CPython, a
     /// `__del__` reading a weak reference to its own object reads `None`, and still does afterwards
     /// even when the finalizer resurrected it.
     #[cfg(feature = "gc-collect")]

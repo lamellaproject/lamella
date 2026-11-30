@@ -105,6 +105,25 @@ impl LanguageVersion {
         matches!(self, Self::CSharp1)
     }
 
+    /// Whether a foreach over an array of pointers reads each element, as the for loops it expands
+    /// to from C# 4 do (C# 4.0 spec 18.4.1, Pointer arrays). Before that, an array enumerator's
+    /// object `Current` converts to the iteration type (ECMA-334 2nd ed 15.8.4, The foreach
+    /// statement), or from C# 2 to the array's element type first (4th ed 15.8.4, The foreach
+    /// statement), and no conversion reaches a pointer type from object (2nd ed 25.2, Pointer
+    /// types).
+    #[must_use]
+    pub const fn foreach_reads_pointer_array_elements(self) -> bool {
+        !matches!(self, Self::CSharp1 | Self::CSharp2 | Self::CSharp3)
+    }
+
+    /// Whether a typeof expression admits a pointer type outside an unsafe context, as it does from
+    /// C# 3 (C# 3.0 spec 18.2, Pointer types). Before that a pointer type is admitted only in an
+    /// unsafe context (ECMA-334 2nd ed 25.2, Pointer types).
+    #[must_use]
+    pub const fn typeof_admits_pointer_type_outside_unsafe(self) -> bool {
+        !matches!(self, Self::CSharp1 | Self::CSharp2)
+    }
+
     /// ECMA-334 edition 2, 15.8.4, falls back to IEnumerable for any incomplete pattern.
     /// Edition 4, 15.8.4, rejects an invalid enumerator after selecting GetEnumerator.
     #[must_use]

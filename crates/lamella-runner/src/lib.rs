@@ -2439,6 +2439,9 @@ pub struct ArtifactLoad {
     total: usize,
     /// The bytes accumulated so far.
     bytes: Vec<u8>,
+    /// The CRC-32 of `bytes`, kept running as each chunk is appended, so an acknowledgement covers
+    /// each byte once rather than the whole buffer again; 0, the CRC of nothing, while it is empty.
+    crc: u32,
     /// Whether `bytes` reached `total` -- an artifact is HELD, not merely in flight.
     complete: bool,
     /// The completed artifact once an [`ImageResidence`] has placed it where a loader can borrow it
@@ -2488,6 +2491,8 @@ impl ArtifactLoad {
             return xfer::RANGE_REJECTED;
         }
         self.bytes.extend_from_slice(data);
+        note_load_crc_covered(data.len());
+        self.crc = lamella_wire::crc32::update(self.crc, data);
         self.complete = self.bytes.len() == total;
         xfer::MATCHED
     }
@@ -2514,6 +2519,7 @@ impl ArtifactLoad {
         self.kind = 0;
         self.total = 0;
         self.bytes = Vec::new();
+        self.crc = 0;
         self.complete = false;
         #[cfg(feature = "baked-image")]
         {
@@ -2567,12 +2573,13 @@ impl ArtifactLoad {
 
     /// The CRC-32 of the RAM as assembled, which is what a [`load::XFER_RESULT`] on this side
     /// reports -- a deploy reports over the flash as read back instead.
+    ///
+    /// Kept running as the chunks arrive, so answering it reads nothing: the CRC of the whole
+    /// buffer, computed again for each chunk's acknowledgement, made a LOAD's CRC work grow with the
+    /// square of the artifact. A placed artifact holds the same bytes, moved, so the same value
+    /// covers it.
     fn crc32(&self) -> u32 {
-        #[cfg(feature = "baked-image")]
-        if let Some(placed) = self.ready {
-            return lamella_wire::crc32::of(placed);
-        }
-        lamella_wire::crc32::of(&self.bytes)
+        self.crc
     }
 
     /// The CRC a deploy chunk's acknowledgement carries under
@@ -2623,6 +2630,19 @@ fn note_prefix_crc_read(bytes: usize) {
 
 #[cfg(all(not(test), feature = "baked-image"))]
 fn note_prefix_crc_read(_bytes: usize) {}
+
+#[cfg(test)]
+std::thread_local! {
+    static LOAD_CRC_COVERED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_load_crc_covered(bytes: usize) {
+    LOAD_CRC_COVERED.with(|covered| covered.set(covered.get() + bytes));
+}
+
+#[cfg(not(test))]
+fn note_load_crc_covered(_bytes: usize) {}
 
 /// One [`load::XFER_RESULT`]: `status(u8)`, `crc32(u32 LE)`.
 fn send_xfer_result(
@@ -5663,6 +5683,85 @@ mod tests {
             "an arena per frame reads every prefix again: {prefixes} bytes for a {}-byte image",
             image.len()
         );
+    }
+
+    /// Loads `chunks` -- `(offset, bytes)`, in the order given, each declaring `total` -- into RAM as a
+    /// `LOAD_IMAGE` through one arena, as a firmware's serve loop does, and answers each
+    /// acknowledgement's status and CRC.
+    #[cfg(feature = "baked-image")]
+    fn load_chunks(arena: &mut ArtifactLoad, total: usize, chunks: &[(usize, &[u8])]) -> Vec<(u8, u32)> {
+        use lamella_wire::MemTransport;
+
+        let mut flash = Bounded(Box::leak(vec![0xFF; 4096].into_boxed_slice()));
+        let mut acks = Vec::new();
+        for (seq, &(offset, bytes)) in chunks.iter().enumerate() {
+            let mut driver = MemTransport::new();
+            let mut runner = MemTransport::new();
+            driver.send(load::LOAD_IMAGE, seq as u16, &chunk_payload(offset as u32, total as u32, bytes)).unwrap();
+            runner.feed(&driver.take_sent());
+            assert_eq!(serve_one_deploy(&mut runner, &mut flash, arena).unwrap(), Served::Handled);
+            driver.feed(&runner.take_sent());
+            let ack = driver.poll().unwrap().expect("a chunk acknowledgement");
+            assert_eq!(ack.msg_type, load::XFER_RESULT);
+            let crc = u32::from_le_bytes([ack.payload[1], ack.payload[2], ack.payload[3], ack.payload[4]]);
+            acks.push((ack.payload[0], crc));
+        }
+        acks
+    }
+
+    /// A LOAD acknowledges each chunk with the CRC of the RAM assembled so far, `[0, offset + len)`,
+    /// on the wire as the whole-buffer CRC it always was, however that CRC is kept.
+    #[cfg(feature = "baked-image")]
+    #[test]
+    fn a_load_acknowledges_each_chunk_with_the_crc_of_the_ram_assembled() {
+        let image: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let chunks: Vec<(usize, &[u8])> =
+            image.chunks(8192).enumerate().map(|(index, chunk)| (index * 8192, chunk)).collect();
+        let acks = load_chunks(&mut ArtifactLoad::new(), image.len(), &chunks);
+        assert_eq!(acks.len(), chunks.len());
+        for (index, &(status, crc)) in acks.iter().enumerate() {
+            let end = ((index + 1) * 8192).min(image.len());
+            assert_eq!(status, lamella_wire::msg::xfer::MATCHED, "chunk {index}");
+            assert_eq!(crc, lamella_wire::crc32::of(&image[..end]), "chunk {index} covers [0, {end})");
+        }
+    }
+
+    /// The same value across a refusal and a restart: a chunk that does not continue the transfer
+    /// is refused and leaves it live, so the next one continues it, and a chunk at offset 0 begins
+    /// a new artifact whose CRC starts again.
+    #[cfg(feature = "baked-image")]
+    #[test]
+    fn a_load_s_crc_holds_across_a_refused_chunk_and_starts_again_at_offset_zero() {
+        let image: Vec<u8> = (0..20_000u32).map(|i| (i % 239) as u8).collect();
+        let other: Vec<u8> = (0..9_000u32).map(|i| (i % 233) as u8).collect();
+        let mut arena = ArtifactLoad::new();
+        let acks = load_chunks(
+            &mut arena,
+            image.len(),
+            &[(0, &image[..8192]), (8192, &image[8192..16384]), (4096, &image[4096..8192]), (16384, &image[16384..])],
+        );
+        let statuses: Vec<u8> = acks.iter().map(|&(status, _)| status).collect();
+        assert_eq!(statuses, [lamella_wire::msg::xfer::MATCHED, lamella_wire::msg::xfer::MATCHED, lamella_wire::msg::xfer::RANGE_REJECTED, lamella_wire::msg::xfer::MATCHED]);
+        assert_eq!(acks[1].1, lamella_wire::crc32::of(&image[..16384]));
+        assert_eq!(acks[2].1, lamella_wire::crc32::of(&image[..16384]), "the refusal reports the RAM it left");
+        assert_eq!(acks[3].1, lamella_wire::crc32::of(&image), "the transfer continued past the refusal");
+        let again = load_chunks(&mut arena, other.len(), &[(0, &other[..4096]), (4096, &other[4096..])]);
+        assert_eq!(again[0], (lamella_wire::msg::xfer::MATCHED, lamella_wire::crc32::of(&other[..4096])));
+        assert_eq!(again[1], (lamella_wire::msg::xfer::MATCHED, lamella_wire::crc32::of(&other)));
+    }
+
+    /// **A LOAD's CRC WORK IS ITS ARTIFACT, COVERED ONCE**, when the serve keeps one arena across its
+    /// frames, as the deploy half's prefix CRC is.
+    #[cfg(feature = "baked-image")]
+    #[test]
+    fn a_load_through_one_arena_covers_each_byte_once_for_its_crcs() {
+        let image: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let chunks: Vec<(usize, &[u8])> =
+            image.chunks(8192).enumerate().map(|(index, chunk)| (index * 8192, chunk)).collect();
+        LOAD_CRC_COVERED.with(|covered| covered.set(0));
+        let acks = load_chunks(&mut ArtifactLoad::new(), image.len(), &chunks);
+        assert!(acks.iter().all(|&(status, _)| status == lamella_wire::msg::xfer::MATCHED));
+        assert_eq!(LOAD_CRC_COVERED.with(core::cell::Cell::get), image.len(), "each byte once");
     }
 
     #[cfg(feature = "baked-image")]

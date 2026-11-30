@@ -719,12 +719,15 @@ mod serve {
 
         fn poll(&mut self) -> Result<Option<Frame>, TransportError> {
             let mut received = false;
-            // SAFETY: as `HeldBytes`'.
-            let (held, len) = unsafe { &mut *HELD.0.get() };
-            if *len > 0 {
-                self.reader.push(&held[..*len]);
-                *len = 0;
-                received = true;
+            #[cfg(feature = "cyw43")]
+            {
+                // SAFETY: as `HeldBytes`'.
+                let (held, len) = unsafe { &mut *HELD.0.get() };
+                if *len > 0 {
+                    self.reader.push(&held[..*len]);
+                    *len = 0;
+                    received = true;
+                }
             }
             while read_register(UART_FR) & FR_RXFE == 0 {
                 let byte = read_register(UART_DR) as u8;
@@ -754,16 +757,21 @@ mod serve {
 
     /// The most bytes [`HELD`] keeps: more than one request's frame, a 256-byte chunk with its header
     /// and framing, and a host sends one request at a time.
+    #[cfg(feature = "cyw43")]
     const HELD_MAX: usize = 512;
 
     /// Bytes the UART received while the serve loop was kept from its carrier by a program's end --
     /// the radio's leave may take a quarter of a second -- which the carrier reads before its queue.
+    /// An image with no radio has no such wait, and no such bytes.
+    #[cfg(feature = "cyw43")]
     struct HeldBytes(core::cell::UnsafeCell<([u8; HELD_MAX], usize)>);
 
     // SAFETY: one core, and no interrupt handler reaches it; the serve loop's thread is the only one
     // that reads or writes it, and each access is a whole read of the queue or a whole take.
+    #[cfg(feature = "cyw43")]
     unsafe impl Sync for HeldBytes {}
 
+    #[cfg(feature = "cyw43")]
     static HELD: HeldBytes = HeldBytes(core::cell::UnsafeCell::new(([0; HELD_MAX], 0)));
 
     /// Moves what the UART's receive queue holds into [`HELD`] while it has room: the firmware's own
