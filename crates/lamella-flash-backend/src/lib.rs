@@ -168,6 +168,10 @@ pub struct Report {
     pub base: u32,
     /// How many bytes.
     pub bytes: usize,
+    /// Whether the part held these bytes already, so that the write erased and programmed nothing. Only a
+    /// mechanism that reads the flash before it writes can know it: see
+    /// [`held_already`](FlashBackend::held_already).
+    pub held: bool,
     /// Whether those bytes were checked, and how.
     pub verification: Verification,
 }
@@ -282,6 +286,15 @@ pub trait FlashBackend {
     /// When the read-back itself fails.
     fn read_back(&mut self, image: &Image<'_>) -> Option<Result<Vec<u8>, FlashError>>;
 
+    /// Whether [`program`](Self::program) found the part holding the image already, and so erased and
+    /// programmed nothing.
+    ///
+    /// Asked after `program`. A mechanism that does not read the flash before it writes has written the
+    /// image, and this provided answer says so.
+    fn held_already(&self) -> bool {
+        false
+    }
+
     /// Leave the part running the image.
     ///
     /// # Errors
@@ -335,6 +348,7 @@ pub fn flash(
         identity,
         base: image.base,
         bytes: image.bytes.len(),
+        held: backend.held_already(),
         verification,
     })
 }
@@ -461,6 +475,7 @@ pub fn flash_set<B: FlashBackend + WindowSteps>(
             identity,
             base: boot.base,
             bytes: boot.bytes.len(),
+            held: false,
             verification: boot_check,
         },
         window: Report {
@@ -468,6 +483,7 @@ pub fn flash_set<B: FlashBackend + WindowSteps>(
             identity: window_identity,
             base: window.base,
             bytes: window.bytes.len(),
+            held: false,
             verification: window_check,
         },
     })

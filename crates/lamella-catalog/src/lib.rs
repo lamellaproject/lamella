@@ -339,6 +339,17 @@ mod tests {
         assert!(part.flash > 0 && part.ram > 0, "with real budgets: {part:?}");
     }
 
+    /// **THE ESP32-S31-Function-CoreBoard-1 RESOLVES TO THE ESP32-S31, WITH THE BOARD's 16 MB OF
+    /// FLASH**: the chip has no flash of its own, so a program fits the board's flash region, and its
+    /// RAM is the chip's 512 KB of HP SRAM.
+    #[test]
+    fn the_s31_coreboard_resolves_to_the_esp32_s31_with_its_16_mb_of_flash() {
+        let (board, part) = resolve("espressif-esp32-s31-function-coreboard-1").expect("the S31 CoreBoard resolves");
+        assert_eq!((board.family.as_str(), part.part.as_str()), ("esp32s31", "esp32s31"));
+        assert_eq!((part.flash, part.ram), (0, 0x8_0000));
+        assert_eq!(board.xip_flash(), 0x100_0000);
+    }
+
     /// Every embedded bus table is the one bsp-gen derives from the board's facts today, and only a
     /// board whose family has a table carries one. A generated file left stale, or a catalog built
     /// before it was regenerated, fails here by board.

@@ -12,7 +12,19 @@ namespace System
         private Activator() { }
 #endif
 
-        [Lamella.Runtime.RuntimeProvided] public static object CreateInstance(Type type) { return null; }
+        /// <summary>Makes an instance of <paramref name="type"/> by running its public parameterless
+        /// constructor. An instance of a value type is its zero.</summary>
+        /// <param name="type">The type to make an instance of.</param>
+        /// <returns>The new instance.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="type"/> is null.</exception>
+        public static object CreateInstance(Type type)
+        {
+            if ((object)type == null) throw new ArgumentNullException("type");
+            return CreateInstanceCore(type);
+        }
+
+        [Lamella.Runtime.RuntimeProvided] private static object CreateInstanceCore(Type type) { return null; }
+
     }
 }
 #endif

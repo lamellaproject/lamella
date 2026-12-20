@@ -1,14 +1,15 @@
 //! Collecting the types and members declared in source (ECMA-334 1st ed,
 //! clauses 16-18).
 
-use crate::bind::{bind_type, parameter_symbol, tuple_element_names};
+use crate::bind::{bind_type, parameter_symbol};
 use crate::bound::{Binder, cast_constant, integer_literal, literal_int_value};
 use lamella_syntax::token::{IntegerSuffix, RealSuffix};
 use crate::resolve::TypeTable;
 use crate::special::SpecialType;
 use crate::symbols::{
-    Accessibility, EventSymbol, FieldSymbol, MethodSymbol, Model, PropertySymbol, TypeInfo,
-    TypeKind, TypeParameterConstraints, metadata_type_name,
+    Accessibility, ConstantKey, EventSymbol, FieldSymbol, MethodSymbol, Model,
+    ObsoleteMember, ObsoleteTarget, ObsoleteUse, PropertySymbol, TypeInfo, TypeKind,
+    TypeParameterConstraints, metadata_type_name,
 };
 use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
@@ -22,13 +23,16 @@ use lamella_syntax::ast::{
     UsingDirective, auto_property_backing_field_name, explicit_interface_member_name,
     is_auto_property,
 };
+use lamella_syntax::version::LanguageVersion;
 
-/// Builds the [`Model`] of every type and member declared in `unit`.
+/// Builds the [`Model`] of every type and member declared in `unit`, resolving constants
+/// at their declared types. Constants that need an external reference remain unresolved.
 #[must_use]
 pub fn collect_model(unit: &CompilationUnit) -> Model {
     let mut model = Model::new();
     collect_into(&mut model, unit);
     model.link_bases();
+    resolve_constants(&mut model, core::slice::from_ref(unit));
     model
 }
 
@@ -75,10 +79,13 @@ fn collect_namespace_member(
             }
         }
         NamespaceMember::Type(declaration) => {
-            let mut info = type_info(namespace, declaration, model.source_units);
+            let mut info = type_info(namespace, declaration, model.language_version, model.source_units);
             let mut parameters = enclosing_parameters.to_vec();
             parameters.extend_from_slice(&info.type_parameters);
             bind_collected_parameters(&mut info, &parameters);
+            // Only parts that specify accessibility must agree on it (ECMA-334 4th ed
+            // 17.1.1, C# 3.0 spec, 10.2.2, C# 4.0 spec, 10.2.2, ECMA-334 5th ed
+            // 15.2.2.1, 6th ed 14.2.2.1, and 7th ed 15.2.2.1).
             if info.is_partial && !writes_accessibility(&declaration.modifiers) {
                 if let Some(existing) = model.get(namespace, &info.name) {
                     info.accessibility = existing.accessibility;
@@ -98,7 +105,6 @@ fn collect_namespace_member(
             let numbering = enum_member_numbering(&declaration.members);
             for (member, (_, value)) in declaration.members.iter().zip(numbering) {
                 info.fields.push(FieldSymbol {
-                    tuple_names: Vec::new(),
                     name: member.name.clone(),
                     ty: enum_ty.clone(),
                     is_static: true,
@@ -120,6 +126,9 @@ fn collect_namespace_member(
             info.type_parameter_constraints =
                 constraints_by_parameter(&info.type_parameters, &declaration.constraints);
             info.accessibility = accessibility_of(&declaration.modifiers);
+            // Delegate types are implicitly sealed (ECMA-334 2nd ed 22.1, 4th ed 22.1,
+            // C# 3.0 spec, 15.1, C# 4.0 spec, 15.1, ECMA-334 5th ed 20.2,
+            // 6th ed 19.2, and 7th ed 20.2).
             info.is_sealed = true;
             let delegate_base = named_symbol("System", "MulticastDelegate");
             info.bases.push(delegate_base.clone());
@@ -127,7 +136,6 @@ fn collect_namespace_member(
             info.methods.push(MethodSymbol {
                 is_accessor: false,
                 is_operator: false,
-                return_tuple_names: tuple_element_names(&declaration.return_type),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
                 name: "Invoke".into(),
@@ -176,6 +184,16 @@ fn collect_nested_types(
             collect_namespace_member(nested, &enclosing_full, parameters, model);
             if let Some(name) = nested_member_name(nested) {
                 model.set_enclosing(&enclosing_full, &name, &enclosing_full);
+                if let NamespaceMember::Type(ty) = nested.as_ref()
+                    && ty.modifiers.contains(&Modifier::Partial)
+                {
+                    let key = qualified_type_name(&enclosing_full, &name);
+                    let kinds = model.nested_partial_kinds.entry(key).or_default();
+                    let kind = crate::symbols::NestedTypeKind::of(ty);
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                    }
+                }
             }
         }
     }
@@ -193,7 +211,7 @@ fn bind_collected_parameters(info: &mut TypeInfo, parameters: &[TypeParameterSym
                 }
             }
             TypeSymbol::Instantiation { arguments, .. } => {
-                for argument in arguments {
+                for argument in arguments.iter_mut() {
                     bind(argument, parameters);
                 }
             }
@@ -315,12 +333,19 @@ pub(crate) fn qualified_type_name(namespace: &str, name: &str) -> alloc::string:
     }
 }
 
-/// A `const` field's provisional value (14.15), folded without a model: its initializer, with a
-/// reference to a `prior` const field (declared earlier in the same type) resolved to that field's
-/// value. [`resolve_constants`] clears it and folds the field from its bound initializer; only a
-/// model built without that pass -- an editor's hover or completion -- reads this one.
-fn const_field_literal(expr: &Expr, prior: &BTreeMap<Box<str>, Literal>) -> Option<Literal> {
-    fold_const(expr, &|name| prior.get(name).cloned())
+/// A constant field's provisional value at its declared type (ECMA-334 2nd ed 17.3;
+/// 4th ed 17.3). The binder contains only earlier constants in the same type, stored
+/// as local constants so their types and converted values survive name lookup.
+/// Initializers needing other declarations remain unresolved until [`resolve_constants`].
+fn const_field_literal(binder: &mut Binder, expr: &Expr, target: &TypeSymbol) -> Option<Literal> {
+    let diagnostics_before = binder.diagnostics().len();
+    let value = binder.bind_expression(expr);
+    if binder.diagnostics()[diagnostics_before..].iter().any(|diagnostic| {
+        diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+    }) || !binder.assignable(&value, target) {
+        return None;
+    }
+    binder.constant_value(&binder.convert(value, target))
 }
 
 /// An enum member's underlying value (21.4): its initializer folded as a constant expression,
@@ -378,10 +403,10 @@ fn enum_member_numbering(members: &[lamella_syntax::ast::EnumMember]) -> Vec<(Bo
     numbered
 }
 
-/// Folds a constant expression (14.15) to its [`Literal`] value: a literal, a parenthesized
-/// expression, a name resolved by `lookup` (an enum member; nothing for a field), a unary or
-/// binary operation, a numeric/char cast, or a conditional whose condition folds to a `bool`.
-/// `None` for anything not a compile-time constant.
+/// Folds supported constant-expression syntax to a [`Literal`]
+/// (ECMA-334 2nd ed 14.15; 4th ed 14.16), using the caller's unqualified-name lookup.
+/// Returns `None` for unsupported syntax or arithmetic faults. Expressions requiring
+/// type information are resolved by the model-aware constant evaluator.
 fn fold_const(expr: &Expr, lookup: &dyn Fn(&str) -> Option<Literal>) -> Option<Literal> {
     match &expr.kind {
         ExprKind::Literal(literal) => Some(literal.clone()),
@@ -403,8 +428,10 @@ fn fold_const(expr: &Expr, lookup: &dyn Fn(&str) -> Option<Literal>) -> Option<L
             let operand = fold_const(operand, lookup)?;
             match bind_type(target) {
                 TypeSymbol::Special(special) => cast_constant(&operand, special),
+                // Keep a provisional enum value. A null cast to a named type needs
+                // the model to resolve the target and apply the language version.
                 TypeSymbol::Named(_) => match operand {
-                    Literal::Integer { .. } | Literal::Character(_) | Literal::Null => Some(operand),
+                    Literal::Integer { .. } | Literal::Character(_) => Some(operand),
                     _ => None,
                 },
                 _ => None,
@@ -414,11 +441,18 @@ fn fold_const(expr: &Expr, lookup: &dyn Fn(&str) -> Option<Literal>) -> Option<L
             condition,
             when_true,
             when_false,
-        } => match fold_const(condition, lookup)? {
-            Literal::Boolean(true) => fold_const(when_true, lookup),
-            Literal::Boolean(false) => fold_const(when_false, lookup),
-            _ => None,
-        },
+        } => {
+            let condition = fold_const(condition, lookup)?;
+            // Selecting one arm does not make a conditional with a nonconstant arm constant
+            // (ECMA-334 2nd ed 14.15; 4th ed 14.16).
+            let when_true = fold_const(when_true, lookup)?;
+            let when_false = fold_const(when_false, lookup)?;
+            match condition {
+                Literal::Boolean(true) => Some(when_true),
+                Literal::Boolean(false) => Some(when_false),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -482,44 +516,13 @@ pub(crate) fn default_value_literal(target: &lamella_syntax::ast::TypeRef) -> Li
     }
 }
 
-/// Collects the bare `Name` operands a constant-expression references, walking the same forms as
-/// [`fold_const`]. Used to build the const-reference graph for CS0110 circular-constant detection.
-pub(crate) fn const_expr_references(expr: &Expr, out: &mut Vec<Box<str>>) {
-    match &expr.kind {
-        ExprKind::Name { name, .. } => out.push(name.clone()),
-        ExprKind::Parenthesized(inner) => const_expr_references(inner, out),
-        ExprKind::Unary { operand, .. } => const_expr_references(operand, out),
-        ExprKind::Binary { left, right, .. } => {
-            const_expr_references(left, out);
-            const_expr_references(right, out);
-        }
-        ExprKind::Cast { operand, .. } => const_expr_references(operand, out),
-        ExprKind::Conditional {
-            condition,
-            when_true,
-            when_false,
-        } => {
-            const_expr_references(condition, out);
-            const_expr_references(when_true, out);
-            const_expr_references(when_false, out);
-        }
-        ExprKind::NullCoalescing { left, right } => {
-            const_expr_references(left, out);
-            const_expr_references(right, out);
-        }
-        _ => {}
-    }
-}
-
-/// The literal a unary minus produces for the two values 9.4.4.2 gives a SPECIAL rule -- `2^63`
-/// becoming `long.MinValue` and `2^31` becoming `int.MinValue` -- with the special type each takes.
-/// `None` for every other operand, which negates ordinarily.
+/// Returns the signed minimum for a matching magnitude and suffix. The int magnitude takes
+/// no suffix. The long magnitude also permits L or l (ECMA-334 2nd ed 9.4.4.2, Integer literals).
 ///
 ///
 ///
-/// **A PARENTHESIZED OPERAND IS NOT THIS RULE**: the clause says the literal must be *"the token
-/// immediately following a unary minus operator token"*, so `-(9223372036854775808L)` is `CS0023`,
-/// measured, and both callers get that for free by only ever passing a bare literal here.
+/// The binder checks the token's spelling and position before assigning the returned type.
+/// The declaration pass uses the value provisionally until the binder checks the initializer.
 pub(crate) fn negated_integer_min_literal(operand: &Literal) -> Option<(Literal, SpecialType)> {
     match operand {
         Literal::Integer {
@@ -550,7 +553,8 @@ pub(crate) fn negated_integer_min_literal(operand: &Literal) -> Option<(Literal,
     }
 }
 
-/// Folds a unary operator applied to an already-folded constant operand (14.6).
+/// Folds a unary operator applied to a constant operand
+/// (ECMA-334 2nd ed 14.6.1-14.6.4; 4th ed 14.6.1-14.6.4).
 pub(crate) fn fold_const_unary(operator: UnaryOperator, operand: &Literal) -> Option<Literal> {
     match operator {
         UnaryOperator::Plus => Some(operand.clone()),
@@ -559,6 +563,19 @@ pub(crate) fn fold_const_unary(operator: UnaryOperator, operand: &Literal) -> Op
         }
         UnaryOperator::Minus => match operand {
             Literal::Real { bits, suffix } => Some(real_constant(-f64::from_bits(*bits), *suffix)),
+            Literal::Decimal { lo, mid, hi, scale, negative } => Some(Literal::Decimal {
+                lo: *lo,
+                mid: *mid,
+                hi: *hi,
+                scale: *scale,
+                // Decimal negation subtracts from zero (ECMA-334 2nd ed 14.6.2;
+                // 4th ed 14.6.2). Both editions require the scale before rounding
+                // to be the larger operand scale (2nd ed 14.7.5; 4th ed 14.7.5).
+                // Signed zeros are optional in C# 2 (ECMA-334 4th ed 11.1.7).
+                // Callers must normalize zero's sign and scale to zero for C# 1
+                // (ECMA-334 2nd ed 11.1.6).
+                negative: (*lo != 0 || *mid != 0 || *hi != 0 || *scale != 0) && !negative,
+            }),
             _ => Some(integer_literal(literal_int_value(operand)?.checked_neg()?)),
         },
         UnaryOperator::Complement => Some(integer_literal(!literal_int_value(operand)?)),
@@ -629,17 +646,41 @@ pub fn single_constant(bits: u64) -> f32 {
     }
 }
 
+/// Compares the UTF-16 code units of two non-null string constants
+/// (ECMA-334 2nd ed 14.9.7, String equality operators).
+pub(crate) fn fold_string_equality(
+    operator: BinaryOperator,
+    left: &Literal,
+    right: &Literal,
+) -> Option<Literal> {
+    let (Literal::String(left), Literal::String(right)) = (left, right) else { return None };
+    match operator {
+        BinaryOperator::Equal => Some(Literal::Boolean(left == right)),
+        BinaryOperator::NotEqual => Some(Literal::Boolean(left != right)),
+        _ => None,
+    }
+}
+
 /// Folds supported binary operations on literal values without checking operand types or
-/// whether the source expression is permitted in a constant expression. Integer arithmetic
-/// uses checked `i64` operations, so overflow or division by zero declines to fold. A narrower
-/// or unsigned result is not checked or wrapped at that width here. Floating-point results
-/// use [`real_constant`].
+/// whether the source expression is permitted in a constant expression
+/// (ECMA-334 2nd ed 14.7-14.11, 14.15; 4th ed 14.7-14.11, 14.16).
+/// Integral arithmetic uses checked i64 operations and returns `None` on overflow
+/// or division by zero; a narrower or unsigned result is not checked or wrapped at that
+/// width here, so callers needing an operand's declared width use the typed integral
+/// evaluator. Floating-point results use [`real_constant`]; string `+` concatenates, and
+/// decimal operations use the decimal constant evaluator.
 pub(crate) fn fold_const_binary(
     operator: BinaryOperator,
     left: &Literal,
     right: &Literal,
 ) -> Option<Literal> {
     use BinaryOperator as Op;
+    if let Some(value) = crate::decimal_constant::binary(operator, left, right) {
+        return value.ok();
+    }
+    if let Some(value) = fold_string_equality(operator, left, right) {
+        return Some(value);
+    }
     // For C# 1-7.3, two null operands fold as equal: == to true and != to false.
     // Two null literals give that constant without overload resolution (ECMA-334
     // 4th ed 14.9; 5th ed 12.11.1; 6th ed 11.11.1; 7th ed 12.12.1). Null string
@@ -715,8 +756,8 @@ pub(crate) fn fold_const_binary(
     Some(integer_literal(value))
 }
 
-/// Gives every `const` field and enum member that `units` declare its value, folded from its
-/// bound initializer and held at the declared type (ECMA-334 2nd ed 14.15, 17.3, 21.3;
+/// Resolves the values of constant fields and enum members from their bound initializers,
+/// preserving their declared types (ECMA-334 2nd ed 14.15, 17.3, 21.3;
 /// 4th ed 14.16, 17.3, 21.3; C# 3.0 spec, 7.18, 10.4, 14.3;
 /// C# 4.0 spec, 7.19, 10.4, 14.3; ECMA-334 5th ed 12.20, 15.4, 19.4;
 /// 6th ed 11.20, 14.4, 18.4; 7th ed 12.23, 15.4, 19.4).
@@ -731,29 +772,37 @@ pub(crate) fn fold_const_binary(
 ///
 /// The values the declaration walk folded without a model are cleared first, so no constant is
 /// folded against a value this pass did not compute. Constants then fold in rounds until a round
-/// folds nothing new. A round folds every constant whose initializer names only constants already
-/// folded, so the rounds follow the dependencies whatever order the declarations are in; an
-/// implicit enum member after the first is its predecessor plus one (ECMA-334 2nd ed 21.3;
-/// 4th ed 21.3; C# 3.0 spec, 14.3; C# 4.0 spec, 14.3; ECMA-334 5th ed 19.4;
+/// records no new value or initializer failure. A round folds every constant whose initializer
+/// names only constants already folded, so the rounds follow dependencies in any declaration
+/// order. An implicit enum member after the first is its predecessor plus one (ECMA-334 2nd ed
+/// 21.3; 4th ed 21.3; C# 3.0 spec, 14.3; C# 4.0 spec, 14.3; ECMA-334 5th ed 19.4;
 /// 6th ed 18.4; 7th ed 19.4), so it follows its predecessor.
 ///
-/// A constant left without a value has an initializer that is not a constant: a cycle (CS0110), a
-/// name that does not resolve, or an expression that is not constant (CS0133). Validation reports
-/// each of those, and emission refuses a `const` without a value.
+/// Unresolved constants remain in the model without a value. Validation reports invalid
+/// initializers, including circular dependencies (CS0110), unresolved names, nonconstant
+/// expressions (CS0133), and constant overflow. Emission requires a value for every constant.
 pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
+    // The binder uses the model's dialect. Its diagnostics are discarded because
+    // declaration validation reports initializer errors separately.
+    // Only declarations in these units can suppress dependent initializer errors;
+    // an unresolved constant from a separately collected model has no diagnostic
+    // in this compilation.
+    model.unresolved_constants.clear();
+    model.failed_constants.clear();
+    model.constant_dependencies.clear();
     let mut binder = Binder::with_model(core::mem::take(model));
     for (index, unit) in units.iter().enumerate() {
         binder.set_source_unit(index);
         constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Prepare);
     }
     loop {
-        let mut folded = false;
+        let mut progress = false;
         for (index, unit) in units.iter().enumerate() {
             binder.set_source_unit(index);
-            folded |=
+            progress |=
                 constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Fold);
         }
-        if !folded {
+        if !progress {
             break;
         }
     }
@@ -769,10 +818,11 @@ pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
 enum ConstantStep {
     /// Records each enum's underlying type and clears every constant the declaration walk folded.
     Prepare,
-    /// Folds each constant that has no value yet. The walk answers whether it folded any.
+    /// Folds constants and propagates initializer failures. The walk answers whether either changed.
     Fold,
-    /// Gives every parameter that declares a DEFAULT ARGUMENT (15.6.2) the value the argument
-    /// supplies, bound in the declaration's scope. Once, after the rounds.
+    /// Stores parameter defaults after constant resolution. Each default is bound in
+    /// the declaration's scope (C# 4.0 spec, 10.6.1, ECMA-334 5th ed 15.6.2.1,
+    /// 6th ed 14.6.2.1, and 7th ed 15.6.2.1).
     Defaults,
 }
 
@@ -789,14 +839,7 @@ fn constant_namespace(
     for using in usings {
         binder.import_using_in_namespace(&using.kind, namespace);
     }
-    let mut prefix = String::new();
-    for part in namespace.split('.').filter(|part| !part.is_empty()) {
-        if !prefix.is_empty() {
-            prefix.push('.');
-        }
-        prefix.push_str(part);
-        binder.import_namespace(&prefix);
-    }
+    binder.enter_lookup_namespace(namespace);
     let mut folded = false;
     for member in members {
         folded |= match member {
@@ -809,6 +852,41 @@ fn constant_namespace(
     }
     binder.restore_import_scope(scope);
     folded
+}
+
+/// An abstract or extern event has no delegate variable for the constructor
+/// to assign (ECMA-334 2nd ed 17.7.1, Field-like events).
+fn record_struct_constructor_fields(model: &mut Model, owner: &str, declaration: &TypeDecl) {
+    for member in &declaration.members {
+        match member {
+            Member::EventField { modifiers, declarators, .. }
+                if modifiers.contains(&Modifier::Abstract) || modifiers.contains(&Modifier::Extern) =>
+            {
+                model.struct_events_without_fields.entry(owner.into()).or_default()
+                    .extend(declarators.iter().map(|d| d.name.clone()));
+            }
+            Member::Field { modifiers, declarators, .. }
+            | Member::EventField { modifiers, declarators, .. }
+                if !is_static(modifiers) && !modifiers.contains(&Modifier::Const) =>
+            {
+                for field in declarators.iter().filter(|d| d.initializer.is_some()) {
+                    model.struct_field_initializers.entry(owner.into()).or_default()
+                        .insert(field.name.clone());
+                }
+            }
+            // A property initializer assigns the hidden field directly
+            // (ECMA-334 6th ed 14.7.4, Automatically implemented properties).
+            Member::Property {
+                modifiers, getter, setter, name, explicit_interface, initializer: Some(_), ..
+            } if !is_static(modifiers)
+                && is_auto_property(modifiers, getter.as_ref(), setter.as_ref(), false) =>
+            {
+                let field = auto_property_backing_field_name(explicit_interface.as_ref(), name);
+                model.struct_field_initializers.entry(owner.into()).or_default().insert(field.into());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// One type or enum for [`resolve_constants`]. A nested type is walked under its enclosing type's
@@ -829,6 +907,14 @@ fn constant_member(
                 &declaration.type_parameters,
                 &declaration.constraints,
             );
+            if step == ConstantStep::Defaults && !declaration.attributes.is_empty() {
+                record_attribute_class_metadata(
+                    binder, &enclosing, namespace, &type_name, &declaration.attributes,
+                );
+            }
+            if step == ConstantStep::Defaults && declaration.kind == SyntaxTypeKind::Struct {
+                record_struct_constructor_fields(binder.model_mut(), &full, declaration);
+            }
             let mut folded = false;
             for member in &declaration.members {
                 match member {
@@ -864,13 +950,165 @@ fn constant_member(
             binder.exit_type_parameters(type_parameters);
             folded
         }
-        NamespaceMember::Enum(_) if step == ConstantStep::Defaults => false,
         NamespaceMember::Enum(declaration) => constant_enum(binder, namespace, declaration, step),
         NamespaceMember::Delegate(declaration) if step == ConstantStep::Defaults => {
             delegate_defaults(binder, namespace, declaration);
             false
         }
         NamespaceMember::Delegate(_) | NamespaceMember::Namespace(_) => false,
+    }
+}
+
+fn record_attribute_class_metadata(
+    binder: &mut Binder,
+    enclosing: &TypeSymbol,
+    namespace: &str,
+    name: &str,
+    sections: &[AttributeSection],
+) {
+    use crate::bound::AttributeValue;
+
+    let usage = named_symbol("System", "AttributeUsageAttribute");
+    let conditional = named_symbol("System.Diagnostics", "ConditionalAttribute");
+    for attribute in sections
+        .iter()
+        .filter(|section| matches!(section.target.as_deref(), None | Some("type")))
+        .flat_map(|section| &section.attributes)
+    {
+        let Some(bound) = binder.bind_attribute(Some(enclosing), attribute) else {
+            continue;
+        };
+        let Some(info) = binder.model_mut().get_mut(namespace, name) else {
+            continue;
+        };
+        if bound.class == usage
+            && let [AttributeValue::Constant(Literal::Integer { value, .. })] = bound.fixed.as_slice()
+        {
+            info.attribute_class.usage = Some(crate::symbols::AttributeUsage {
+                targets: *value as u32,
+                allow_multiple: bound.named.iter().any(|arg| {
+                    &*arg.name == "AllowMultiple"
+                        && matches!(arg.value, AttributeValue::Constant(Literal::Boolean(true)))
+                }),
+            });
+        } else if bound.class == conditional
+            && let [AttributeValue::Constant(Literal::String(units))] = bound.fixed.as_slice()
+            && let Ok(symbol) = String::from_utf16(units)
+        {
+            info.attribute_class.conditions.push(symbol.into_boxed_str());
+        } else if let Some(value) = obsolete_attribute_values(&bound) {
+            info.obsolete.push((ObsoleteTarget::Type, value));
+        }
+    }
+}
+
+fn obsolete_attribute_values(bound: &crate::bound::BoundAttribute) -> Option<ObsoleteUse> {
+    use crate::bound::AttributeValue::Constant;
+
+    if bound.class != named_symbol("System", "ObsoleteAttribute") {
+        return None;
+    }
+    let (message, error) = match bound.fixed.as_slice() {
+        [] => (None, false),
+        [Constant(message)] => (Some(message), false),
+        [Constant(message), Constant(Literal::Boolean(error))] => (Some(message), *error),
+        _ => return None,
+    };
+    let message = match message {
+        None | Some(Literal::Null) => None,
+        Some(Literal::String(units)) => Some(String::from_utf16_lossy(units).into_boxed_str()),
+        _ => return None,
+    };
+    Some(ObsoleteUse { message, error })
+}
+
+// The defaults pass can resolve aliases in the declaring file and read
+// constants from every file before any caller needs the attribute.
+fn obsolete_attribute(
+    binder: &mut Binder,
+    owner: &DefaultsOwner<'_>,
+    sections: &[AttributeSection],
+    target: &str,
+    default: bool,
+) -> Option<ObsoleteUse> {
+    sections.iter()
+        .filter(|section| section.target.as_deref().map_or(default, |t| t == target))
+        .flat_map(|section| &section.attributes)
+        .find_map(|attribute| {
+            let bound = binder.bind_attribute(Some(owner.enclosing), attribute)?;
+            obsolete_attribute_values(&bound)
+        })
+}
+
+fn record_obsolete_method(
+    binder: &mut Binder,
+    owner: &DefaultsOwner<'_>,
+    sections: &[AttributeSection],
+    name: &str,
+    arity: usize,
+    parameters: &[Parameter],
+) {
+    let Some(value) = obsolete_attribute(binder, owner, sections, "method", true) else {
+        return;
+    };
+    let outer = binder.replace_current_type(Some(owner.enclosing.clone()));
+    let signature: Vec<_> = parameters.iter()
+        .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
+        .collect();
+    binder.replace_current_type(outer);
+    if let Some(info) = binder.model_mut().get_mut(owner.namespace, owner.type_name)
+        && let Some(index) = info.declared_method_index(name, arity, &signature)
+    {
+        let target = if name == ".ctor" {
+            ObsoleteTarget::Constructor(index)
+        } else {
+            ObsoleteTarget::Method(index)
+        };
+        info.obsolete.push((target, value));
+    }
+}
+
+fn record_obsolete_named(
+    binder: &mut Binder,
+    owner: &DefaultsOwner<'_>,
+    sections: &[AttributeSection],
+    name: &str,
+    member: ObsoleteMember,
+) {
+    use ObsoleteMember::*;
+    let target = match member {
+        Field => "field",
+        Event => "event",
+        Property => "property",
+        Getter | Setter | Adder | Remover => "method",
+    };
+    if let Some(value) = obsolete_attribute(binder, owner, sections, target, true)
+        && let Some(info) = binder.model_mut().get_mut(owner.namespace, owner.type_name)
+    {
+        info.obsolete.push((ObsoleteTarget::Named(member, name.into()), value));
+    }
+}
+
+// On a field-like event an explicit target can select the field or both
+// methods (ECMA-334 2nd ed 24.2, Attribute specification).
+fn record_event_field_attributes(
+    binder: &mut Binder,
+    owner: &DefaultsOwner<'_>,
+    sections: &[AttributeSection],
+    declarators: &[lamella_syntax::ast::VariableDeclarator],
+) {
+    use ObsoleteMember::*;
+    let event = obsolete_attribute(binder, owner, sections, "event", true);
+    let field = obsolete_attribute(binder, owner, sections, "field", false);
+    let method = obsolete_attribute(binder, owner, sections, "method", false);
+    if let Some(info) = binder.model_mut().get_mut(owner.namespace, owner.type_name) {
+        for (kind, value) in [(Event, event), (Field, field), (Adder, method.clone()), (Remover, method)] {
+            if let Some(value) = value {
+                for item in declarators {
+                    info.obsolete.push((ObsoleteTarget::Named(kind, item.name.clone()), value.clone()));
+                }
+            }
+        }
     }
 }
 
@@ -889,9 +1127,11 @@ struct DefaultsOwner<'a> {
 ///
 /// **EVERY KIND THAT CAN DECLARE A DEFAULT, BECAUSE EVERY ONE OF THEM IS CALLED.**
 fn member_defaults(binder: &mut Binder, owner: &DefaultsOwner<'_>, member: &Member) {
+    use ObsoleteMember::*;
     match member {
         Member::Method {
             name,
+            attributes,
             type_parameters,
             constraints,
             parameters,
@@ -901,14 +1141,43 @@ fn member_defaults(binder: &mut Binder, owner: &DefaultsOwner<'_>, member: &Memb
             let name = declared_member_name(name, explicit_interface.as_ref());
             let scope = binder.enter_type_parameters(type_parameters, constraints);
             store_member_defaults(binder, owner, &name, type_parameters.len(), parameters, None);
+            record_obsolete_method(binder, owner, attributes, &name, type_parameters.len(), parameters);
             binder.exit_type_parameters(scope);
         }
         Member::Constructor {
             modifiers,
             parameters,
+            attributes,
             ..
         } if !is_static(modifiers) => {
             store_member_defaults(binder, owner, ".ctor", 0, parameters, None);
+            record_obsolete_method(binder, owner, attributes, ".ctor", 0, parameters);
+        }
+        Member::Field { declarators, attributes, .. } if !attributes.is_empty() => {
+            for item in declarators {
+                record_obsolete_named(binder, owner, attributes, &item.name, Field);
+            }
+        }
+        Member::EventField { declarators, attributes, .. } if !attributes.is_empty() => {
+            record_event_field_attributes(binder, owner, attributes, declarators);
+        }
+        Member::Property { name, getter, setter, attributes, explicit_interface: None, .. } => {
+            record_obsolete_named(binder, owner, attributes, name, Property);
+            if let Some(getter) = getter {
+                record_obsolete_named(binder, owner, &getter.attributes, name, Getter);
+            }
+            if let Some(setter) = setter {
+                record_obsolete_named(binder, owner, &setter.attributes, name, Setter);
+            }
+        }
+        Member::Event { name, adder, remover, attributes, explicit_interface: None, .. } => {
+            record_obsolete_named(binder, owner, attributes, name, Event);
+            if let Some(adder) = adder {
+                record_obsolete_named(binder, owner, &adder.attributes, name, Adder);
+            }
+            if let Some(remover) = remover {
+                record_obsolete_named(binder, owner, &remover.attributes, name, Remover);
+            }
         }
         Member::Indexer {
             ty,
@@ -1007,6 +1276,7 @@ fn delegate_defaults(
         &declaration.type_parameters,
         &declaration.constraints,
     );
+    record_attribute_class_metadata(binder, &enclosing, namespace, &type_name, &declaration.attributes);
     store_member_defaults(binder, &owner, "Invoke", 0, &declaration.parameters, None);
     binder.exit_type_parameters(scope);
 }
@@ -1042,7 +1312,8 @@ struct ConstantField<'a> {
 
 /// A `const` field for [`resolve_constants`]: [`ConstantStep::Prepare`] clears it, and
 /// [`ConstantStep::Fold`] gives it the value of its initializer converted to the field's type, as
-/// an assignment converts it (13.1), once that value is known.
+/// an assignment converts it (ECMA-334 2nd ed 17.3; 4th ed 17.3), once that value is known.
+/// A newly resolved value or initializer failure advances the resolution rounds.
 fn constant_field(
     binder: &mut Binder,
     field: &ConstantField<'_>,
@@ -1059,23 +1330,49 @@ fn constant_field(
     };
     if step == ConstantStep::Prepare {
         set_constant(binder.model_mut(), field.namespace, field.type_name, field.name, None);
+        binder.model_mut().unresolved_constants.insert((
+            field.namespace.into(),
+            field.type_name.into(),
+            field.name.into(),
+        ));
         return false;
     }
     let (Some(initializer), None) = (initializer, &declared.constant) else {
         return false;
     };
     let field_type = declared.ty.clone();
+    let reads_before = binder.unresolved_constant_reads.len();
+    let diagnostics_before = binder.diagnostics().len();
     let bound = binder.bind_initializer_value(field.enclosing, &field_type, initializer);
-    let Some(value) = binder.constant_value(&binder.convert(bound, &field_type)) else {
-        return false;
+    binder.check_assignable(&bound, &field_type, initializer.span);
+    let key = (field.namespace.into(), field.type_name.into(), field.name.into());
+    let dependencies = binder.unresolved_constant_reads.split_off(reads_before);
+    let failed = binder.diagnostics()[diagnostics_before..].iter().any(|diagnostic| {
+        diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+    });
+    let value = if failed {
+        None
+    } else {
+        binder.constant_value(&binder.convert(bound, &field_type))
     };
+    let Some(value) = value else {
+        let changed = record_constant_failure(binder, &key, &dependencies, diagnostics_before);
+        binder.model_mut().constant_dependencies.insert(key, dependencies);
+        return changed;
+    };
+    binder.model_mut().unresolved_constants.remove(&key);
+    binder.model_mut().failed_constants.remove(&key);
+    binder.model_mut().constant_dependencies.remove(&key);
     set_constant(binder.model_mut(), field.namespace, field.type_name, field.name, Some(value))
 }
 
-/// An enum for [`resolve_constants`]. [`ConstantStep::Prepare`] records the underlying type its
-/// `: T` names (21.1) and clears its members. [`ConstantStep::Fold`] gives each member whose value
-/// is known its value held at that type: an explicit member the value of its bound initializer, an
-/// implicit one its predecessor's plus one (21.3).
+/// Records the underlying type and clears provisional values before folding
+/// members. An explicit initializer must convert implicitly to the underlying
+/// type. The first implicit member is zero if it starts the enum. Each later
+/// implicit member is its predecessor plus one, provided that value fits
+/// (ECMA-334 2nd ed 21.3, 4th ed 21.3, C# 3.0 spec, 14.3, C# 4.0 spec, 14.3,
+/// ECMA-334 5th ed 19.4, 6th ed 18.4, and 7th ed 19.4). A failed member has
+/// no value for a dependent declaration to read.
 fn constant_enum(
     binder: &mut Binder,
     namespace: &str,
@@ -1089,6 +1386,15 @@ fn constant_enum(
         .get(namespace, name)
         .is_none_or(|info| info.kind != TypeKind::Enum)
     {
+        return false;
+    }
+    if step == ConstantStep::Defaults {
+        let enclosing = named_symbol(namespace, name);
+        record_attribute_class_metadata(binder, &enclosing, namespace, name, &declaration.attributes);
+        let owner = DefaultsOwner { namespace, type_name: name, enclosing: &enclosing };
+        for member in &declaration.members {
+            record_obsolete_named(binder, &owner, &member.attributes, &member.name, ObsoleteMember::Field);
+        }
         return false;
     }
     if step == ConstantStep::Prepare {
@@ -1109,6 +1415,9 @@ fn constant_enum(
         }
         for member in &declaration.members {
             set_constant(binder.model_mut(), namespace, name, &member.name, None);
+            binder.model_mut().unresolved_constants.insert((
+                namespace.into(), name.into(), member.name.to_string(),
+            ));
         }
         return false;
     }
@@ -1123,41 +1432,79 @@ fn constant_enum(
             .map(Box::from)
             .collect(),
     );
-    let member_value = |binder: &Binder, member: &str| {
-        binder
-            .model()
-            .get(namespace, name)
-            .and_then(|info| info.find_field(member))
-            .and_then(|field| field.constant.as_ref())
-            .and_then(|literal| integral_constant::value(literal, underlying))
-    };
-    let mut folded = false;
+    let mut progress = false;
     for (index, member) in declaration.members.iter().enumerate() {
-        if member_value(binder, &member.name).is_some() {
+        if enum_member_value(binder.model(), namespace, name, &member.name).is_some() {
             continue;
         }
+        let key = (namespace.into(), name.into(), member.name.to_string());
+        let reads_before = binder.unresolved_constant_reads.len();
+        let diagnostics_before = binder.diagnostics().len();
         let value = match &member.value {
             Some(initializer) => {
-                let (bound, _) = binder.bind_enum_member_value(&enum_symbol, initializer);
-                binder
-                    .constant_value(&bound)
-                    .zip(binder.integral_constant_type(&bound.ty))
-                    .and_then(|(literal, ty)| integral_constant::value(&literal, ty))
+                let (bound, failed) = binder.bind_enum_member_value(&enum_symbol, initializer);
+                if failed || !binder.assignable(&bound, &TypeSymbol::Special(underlying)) {
+                    None
+                } else {
+                    binder
+                        .constant_value(&bound)
+                        .zip(binder.integral_constant_type(&bound.ty))
+                        .and_then(|(literal, ty)| integral_constant::value(&literal, ty))
+                }
             }
             None => match index.checked_sub(1) {
                 None => Some(0),
                 Some(previous) => {
-                    member_value(binder, &declaration.members[previous].name).map(|value| value + 1)
+                    let previous = &declaration.members[previous].name;
+                    let value = enum_member_value(binder.model(), namespace, name, previous);
+                    if value.is_none() {
+                        binder.unresolved_constant_reads.push((
+                            namespace.into(), name.into(), previous.to_string(),
+                        ));
+                    }
+                    value.map(|value| value + 1)
                 }
             },
         };
-        let Some(literal) = value.and_then(|value| integral_constant::literal(value, underlying))
+        let dependencies = binder.unresolved_constant_reads.split_off(reads_before);
+        let Some(literal) = value
+            .filter(|&value| integral_constant::fits(value, underlying))
+            .and_then(|value| integral_constant::literal(value, underlying))
         else {
+            progress |= record_constant_failure(binder, &key, &dependencies, diagnostics_before);
             continue;
         };
-        folded |= set_constant(binder.model_mut(), namespace, name, &member.name, Some(literal));
+        binder.model_mut().unresolved_constants.remove(&key);
+        binder.model_mut().failed_constants.remove(&key);
+        // A computed value advances the rounds only if its declaration can store it.
+        // Otherwise a duplicate type declaration could prevent termination.
+        progress |= set_constant(binder.model_mut(), namespace, name, &member.name, Some(literal));
     }
-    folded
+    progress
+}
+
+/// Reads a resolved enum member at the width and signedness of its underlying type.
+pub(crate) fn enum_member_value(model: &Model, namespace: &str, name: &str, member: &str) -> Option<i128> {
+    let info = model.get(namespace, name)?;
+    let literal = info.find_field(member)?.constant.as_ref()?;
+    crate::integral_constant::value(literal, info.enum_underlying.unwrap_or(SpecialType::Int32))
+}
+
+/// Records a constant's failure once its initializer or a dependency is known to be invalid.
+/// A pending dependency alone is not a failure: it can resolve in another round or form a cycle
+/// that declaration validation must still diagnose.
+fn record_constant_failure(
+    binder: &mut Binder,
+    key: &ConstantKey,
+    dependencies: &[ConstantKey],
+    diagnostics_before: usize,
+) -> bool {
+    let failed = dependencies.is_empty()
+        || dependencies.iter().any(|key| binder.model().failed_constants.contains(key))
+        || binder.diagnostics()[diagnostics_before..].iter().any(|diagnostic| {
+            diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+        });
+    failed && binder.model_mut().failed_constants.insert(key.clone())
 }
 
 /// Sets the constant of the field `name` of the type keyed (`namespace`, `type_name`), answering
@@ -1315,7 +1662,7 @@ fn writes_accessibility(modifiers: &[Modifier]) -> bool {
     })
 }
 
-fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
+fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, unit: usize) -> TypeInfo {
     let mut info = TypeInfo::new(
         namespace,
         &declared_type_name(declaration),
@@ -1360,7 +1707,10 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
             accessibility_of(modifiers)
         }
     };
-    let mut prior_consts: BTreeMap<Box<str>, Literal> = BTreeMap::new();
+    // Provisional constants retain their declared types for later initializers.
+    let mut prior_consts = Binder::new();
+    prior_consts.set_language_version(version);
+    prior_consts.enter_scope();
     for member in &declaration.members {
         match member {
             Member::Field {
@@ -1370,7 +1720,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                 ..
             } => {
                 let field_ty = bind_type(ty);
-                let field_tuple_names = tuple_element_names(ty);
                 let is_const = modifiers.iter().any(|m| matches!(m, Modifier::Const));
                 let is_static = is_static(modifiers) || is_const;
                 let accessibility = access(modifiers);
@@ -1379,15 +1728,14 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                         declarator
                             .initializer
                             .as_ref()
-                            .and_then(|init| const_field_literal(init, &prior_consts))
+                            .and_then(|init| const_field_literal(&mut prior_consts, init, &field_ty))
                     } else {
                         None
                     };
                     if let Some(literal) = &constant {
-                        prior_consts.insert(declarator.name.clone(), literal.clone());
+                        prior_consts.declare_const_local(&declarator.name, Some(literal.clone()), field_ty.clone());
                     }
                     info.fields.push(FieldSymbol {
-                        tuple_names: field_tuple_names.clone(),
                         name: declarator.name.clone(),
                         ty: field_ty.clone(),
                         is_static,
@@ -1406,21 +1754,25 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                 ..
             } => {
                 let field_ty = bind_type(ty);
-                let field_tuple_names = tuple_element_names(ty);
                 let is_static = is_static(modifiers);
                 let accessibility = access(modifiers);
+                // Interface lookup uses the field entry to track hiding. In a class
+                // or struct, only a generated accessor needs a delegate field.
+                let needs_field =
+                    info.kind == TypeKind::Interface || event_has_generated_accessors(modifiers);
                 for declarator in declarators {
-                    info.fields.push(FieldSymbol {
-                        tuple_names: field_tuple_names.clone(),
-                        name: declarator.name.clone(),
-                        ty: field_ty.clone(),
-                        is_static,
-                        is_readonly: false,
-                        is_volatile: false,
-                        accessibility,
-                        constant: None,
-                        is_required: false,
-                    });
+                    if needs_field {
+                        info.fields.push(FieldSymbol {
+                            name: declarator.name.clone(),
+                            ty: field_ty.clone(),
+                            is_static,
+                            is_readonly: false,
+                            is_volatile: false,
+                            accessibility,
+                            constant: None,
+                            is_required: false,
+                        });
+                    }
                     info.events.push(EventSymbol {
                         name: declarator.name.clone(),
                         explicit_interface: None,
@@ -1468,14 +1820,13 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
             } => info.methods.push(MethodSymbol {
                 is_accessor: false,
                 is_operator: false,
-                return_tuple_names: tuple_element_names(return_type),
                 return_required_modifiers: Vec::new(),
                 name: declared_member_name(name, explicit_interface.as_ref()),
                 explicit_interface: explicit_interface.as_ref().map(bind_type),
                 return_type: bind_type(return_type),
                 parameters: parameters.iter().map(parameter_symbol).collect(),
                 parameter_info: crate::bind::parameter_infos(parameters),
-                is_static: explicit_interface.is_none() && is_static(modifiers),
+                is_static: is_static(modifiers),
                 is_params: has_params_array(parameters),
                 is_vararg: *is_vararg,
                 is_virtual: is_virtual(modifiers),
@@ -1506,7 +1857,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
             } => info.methods.push(MethodSymbol {
                 is_accessor: false,
                 is_operator: true,
-                return_tuple_names: tuple_element_names(return_type),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
                 name: operator.method_name(parameters.len()).into(),
@@ -1532,10 +1882,9 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                 target,
                 parameters,
                 ..
-            } => info.methods.push(MethodSymbol {
+            } => info.push_conversion(MethodSymbol {
                 is_accessor: false,
                 is_operator: true,
-                return_tuple_names: tuple_element_names(target),
                 return_required_modifiers: Vec::new(),
                 explicit_interface: None,
                 name: direction.method_name().into(),
@@ -1567,7 +1916,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
             } => {
                 if is_auto_property(modifiers, getter.as_ref(), setter.as_ref(), is_interface) {
                     info.fields.push(FieldSymbol {
-                        tuple_names: tuple_element_names(ty),
                         name: auto_property_backing_field_name(explicit_interface.as_ref(), name)
                             .into(),
                         ty: bind_type(ty),
@@ -1580,7 +1928,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                     });
                 }
                 info.properties.push(PropertySymbol {
-                tuple_names: tuple_element_names(ty),
                 name: name.clone(),
                 ty: bind_type(ty),
                 is_static: is_static(modifiers),
@@ -1612,7 +1959,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                 ..
             } => {
                 let element = bind_type(ty);
-                let element_tuple_names = tuple_element_names(ty);
                 let indices: Vec<TypeSymbol> = parameters.iter().map(parameter_symbol).collect();
                 let interface_symbol = explicit_interface.as_ref().map(bind_type);
                 let accessor = |prefix: &str| {
@@ -1622,15 +1968,18 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                     Some(_) => Accessibility::Private,
                     None => access(modifiers),
                 };
+                // A private accessor on a virtual indexer has no virtual slot
+                // (ECMA-334 4th ed 17.6.3, Virtual, sealed, override, and abstract
+                // accessors, and 17.8, Indexers).
                 let indexer_is_virtual = is_virtual(modifiers);
                 let indexer_is_abstract = is_abstract_member(modifiers, info.kind);
                 let indexer_is_override = is_override(modifiers);
                 let indexer_is_sealed = is_sealed_member(modifiers);
-                if getter.is_some() {
+                if let Some(getter) = getter {
+                    let getter_access = accessor_access(getter, accessibility);
                     info.methods.push(MethodSymbol {
                         is_accessor: true,
                         is_operator: false,
-                        return_tuple_names: element_tuple_names.clone(),
                         return_required_modifiers: Vec::new(),
                         explicit_interface: interface_symbol.clone(),
                         name: accessor("get_"),
@@ -1640,11 +1989,11 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                         is_static: false,
                         is_params: has_params_array(parameters),
                         is_vararg: false,
-                        is_virtual: indexer_is_virtual,
+                        is_virtual: indexer_is_virtual && getter_access != Accessibility::Private,
                         is_abstract: indexer_is_abstract,
                         is_override: indexer_is_override,
                         is_sealed: indexer_is_sealed,
-                        accessibility,
+                        accessibility: getter_access,
                         conditional: Vec::new(),
                         sets_required_members: false,
                         uninstantiated_parameters: None,
@@ -1652,7 +2001,8 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                         type_parameter_constraints: Vec::new(),
                     });
                 }
-                if setter.is_some() {
+                if let Some(setter) = setter {
+                    let setter_access = accessor_access(setter, accessibility);
                     let mut info_with_value = crate::bind::parameter_infos(parameters);
                     info_with_value.push(crate::symbols::ParameterInfo::required(
                         "value".into(),
@@ -1664,7 +2014,6 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                     info.methods.push(MethodSymbol {
                         is_accessor: true,
                         is_operator: false,
-                        return_tuple_names: Vec::new(),
                         return_required_modifiers: Vec::new(),
                         explicit_interface: interface_symbol,
                         name: accessor("set_"),
@@ -1674,11 +2023,11 @@ fn type_info(namespace: &str, declaration: &TypeDecl, unit: usize) -> TypeInfo {
                         is_static: false,
                         is_params: indexer_has_params,
                         is_vararg: false,
-                        is_virtual: indexer_is_virtual,
+                        is_virtual: indexer_is_virtual && setter_access != Accessibility::Private,
                         is_abstract: indexer_is_abstract,
                         is_override: indexer_is_override,
                         is_sealed: indexer_is_sealed,
-                        accessibility,
+                        accessibility: setter_access,
                         conditional: Vec::new(),
                         sets_required_members: false,
                         uninstantiated_parameters: None,
@@ -1728,7 +2077,6 @@ fn constructor(
     MethodSymbol {
         is_accessor: false,
         is_operator: false,
-        return_tuple_names: Vec::new(),
         return_required_modifiers: Vec::new(),
         explicit_interface: None,
         name: ".ctor".into(),
@@ -1766,7 +2114,7 @@ fn conditional_symbols_from_attributes(sections: &[AttributeSection]) -> Vec<Box
             if last != Some("Conditional") && last != Some("ConditionalAttribute") {
                 continue;
             }
-            if let Some(AttributeArgument::Positional(expr)) = attribute.arguments.first() {
+            if let Some(expr) = attribute.arguments.first().and_then(AttributeArgument::constructor_argument) {
                 if let ExprKind::Literal(Literal::String(units)) = &expr.kind {
                     if let Ok(symbol) = String::from_utf16(units) {
                         symbols.push(symbol.into_boxed_str());
@@ -1822,6 +2170,14 @@ fn map_kind(kind: SyntaxTypeKind) -> TypeKind {
     }
 }
 
+/// For a class or struct event declared without an accessor list, the
+/// compiler supplies the bodies unless the event is abstract or external
+/// (ECMA-334 2nd ed 17.7, Events).
+#[must_use]
+pub fn event_has_generated_accessors(modifiers: &[Modifier]) -> bool {
+    !modifiers.contains(&Modifier::Abstract) && !modifiers.contains(&Modifier::Extern)
+}
+
 fn is_static(modifiers: &[Modifier]) -> bool {
     modifiers.contains(&Modifier::Static)
 }
@@ -1846,12 +2202,10 @@ fn is_abstract_member(modifiers: &[Modifier], kind: TypeKind) -> bool {
     modifiers.contains(&Modifier::Abstract) || kind == TypeKind::Interface
 }
 
-/// An accessor's EFFECTIVE accessibility: its own access modifier (10.7.2) when it carries one,
-/// else the property's effective accessibility, including an interface's implicit public
-/// access (edition 4, 20.2). The binder has already checked that an accessor's own modifier is
-/// strictly more restrictive than the property's declared accessibility, so this never widens a
-/// member.
-fn accessor_access(
+/// Returns the accessor's declared accessibility. When the accessor omits a modifier, it
+/// takes the property's accessibility (ECMA-334 4th ed 17.6.2, Accessors). The caller
+/// supplies the effective accessibility for interface members.
+pub(crate) fn accessor_access(
     accessor: &lamella_syntax::ast::Accessor,
     property: Accessibility,
 ) -> Accessibility {

@@ -47,6 +47,9 @@ pub(crate) const CMSIS_DAP: &str = "cmsis-dap";
 /// The family of an ST-LINK debug probe, as the listing names it.
 pub(crate) const ST_LINK: &str = "st-link";
 
+/// The family of an Espressif chip's own USB-Serial-JTAG controller, as the listing names it.
+pub(crate) const ESP_USB_JTAG: &str = "esp-usb-jtag";
+
 /// How a program sent to a device runs there, as the MSBuild form gives each row's `Model`: under
 /// Lamella's interpreter, on a board running Lamella's firmware.
 const INTERPRETER: &str = "interpreter";
@@ -54,8 +57,27 @@ const INTERPRETER: &str = "interpreter";
 /// The `Model` of a row reached through a debug probe: the program is written as a native image.
 const NATIVE: &str = "native";
 
-/// A probe's row. A debug probe cannot say which board it is wired to, so the board is shown as unknown.
+/// A probe's row when a program is deployed through a probe of its family as a native image
+/// ([`deploys_native_through`]). A debug probe cannot say which board it is wired to, so the board is
+/// shown as unknown.
 const NATIVE_DESCRIPTION: &str = "Debug probe, Unknown board: deploy as native (AOT)";
+
+/// A probe's row when no program is deployed through a probe of its family: what is done through it is
+/// writing an image already built, with `lamella flash`.
+const WRITE_DESCRIPTION: &str = "Debug probe, Unknown board: write an image with lamella flash";
+
+/// Whether a program is deployed as a native image through a probe of `family`: whether some board of
+/// `rows` that this build writes a native image for is written and run through a probe of that family,
+/// as a run by an image's manifest goes.
+fn deploys_native_through<'a>(
+    family: &str,
+    rows: impl IntoIterator<Item = &'a lamella_flash_routes::Programming>,
+) -> bool {
+    rows.into_iter().any(|row| {
+        crate::flash::row_links_native_image(row)
+            && crate::image_run::run_probe_of(row).is_some_and(|probe| probe.family == family)
+    })
+}
 
 /// A row the interpreter runs on: the board its firmware names, or, where nothing names one, an unknown board.
 fn interpreter_description(board: Option<&str>, bridge: bool) -> String {
@@ -239,13 +261,14 @@ Details:
   serial number, so it stays the same if the operating system gives the
   port a different name. The description shows the current port name.
 
-  In `probe:<probe-serial>/<board-id>`, the board is the one selected for
-  the run. The probe has not identified the board behind it.
+  In `probe:<serial-number>/<board-id>`, the serial number is the probe's,
+  and the board is the one selected for the run. The probe has not
+  identified the board behind it.
 
-  In `bootsel:<serial>`, the serial number is the one a board waiting in
-  BOOTSEL answers with. lamella wifi takes it with the board after it, as
-  --device bootsel:<serial>/<board>, since BOOTSEL does not say which board
-  waits.
+  In `bootsel:<serial-number>`, the serial number is the one a board waiting
+  in BOOTSEL answers with. lamella wifi takes it with the board after it, as
+  --device bootsel:<serial-number>/<board>, since BOOTSEL does not say which
+  board waits.
 
   Status:
     Connected    The operating system can see it. Listing has not opened it.
@@ -344,7 +367,7 @@ pub fn devices_command(args: &[String]) -> ExitCode {
     for waiting in drives {
         let mut description = waiting.state();
         if let Some(serial) = &waiting.serial {
-            description.push_str(&format!("  serial {serial}"));
+            description.push_str(&format!("  serial number {serial}"));
         }
         attached.push(Attached {
             id: Some(waiting.volume.clone()),
@@ -695,6 +718,23 @@ fn assemble(
             },
         });
     }
+    let (controllers, passed_over): (Vec<_>, Vec<_>) = passed_over.into_iter().partition(|device| {
+        (device.vendor_id, device.product_id) == (lamella_esp_chip::ESPRESSIF_VID, lamella_esp_chip::USB_SERIAL_JTAG_PID)
+    });
+    for controller in controllers {
+        attached.push(Attached {
+            id: probe_id(controller.serial.as_deref()),
+            kind: Kind::Probe,
+            description: "Espressif USB-Serial-JTAG".to_owned(),
+            facts: Facts {
+                family: Some(ESP_USB_JTAG),
+                usb: Some((controller.vendor_id, controller.product_id)),
+                serial: controller.serial,
+                product: controller.product,
+                ..Facts::default()
+            },
+        });
+    }
     for board in boards {
         let id = match &board.serial {
             Some(serial) => format!("usb:{:04x}:{:04x}:{serial}", board.vendor_id, board.product_id),
@@ -713,14 +753,17 @@ fn assemble(
             },
         });
     }
-    let probe_serials: Vec<String> = attached
+    // An Espressif controller's serial port is the chip's own USB serial port, not a bridge to the UART of
+    // a board wired to a probe, so it is no probe's bridge: it is described in the operating system's
+    // words, as any port is that is neither a probe's bridge nor Lamella firmware's own.
+    let bridging_serials: Vec<String> = attached
         .iter()
-        .filter(|one| one.kind == Kind::Probe)
+        .filter(|one| one.kind == Kind::Probe && one.facts.family != Some(ESP_USB_JTAG))
         .filter_map(|one| one.facts.serial.clone())
         .collect();
     let carrying_probe = |port: &lamella_wire_host::SerialPortDesc| {
         let serial = port.serial_number.as_deref()?;
-        probe_serials.iter().find(|probe| probe.eq_ignore_ascii_case(serial)).cloned()
+        bridging_serials.iter().find(|probe| probe.eq_ignore_ascii_case(serial)).cloned()
     };
     for port in ports {
         let (id, note) = serial_target(port, ports);
@@ -805,7 +848,7 @@ fn serial_target(
     (
         port.port.clone(),
         Some(format!(
-            "[serial {serial} names {sharing} ports, so the port name addresses this one]"
+            "[serial number {serial} names {sharing} ports, so the port name addresses this one]"
         )),
     )
 }
@@ -962,16 +1005,24 @@ fn presented<'a>(one: &'a Attached, answer: Option<&'a Answer>) -> (&'a str, Str
 /// A device that refused says why; one with no unique ID says why it cannot be selected.
 fn described(one: &Attached, answer: Option<&Answer>) -> String {
     let unnamed = |what: &str| match one.facts.serial {
-        None => format!("{what}; no USB serial; cannot be selected uniquely"),
-        Some(_) => format!("{what}; its USB serial names another device too; cannot be selected uniquely"),
+        None => format!("{what}; no USB serial number; cannot be selected uniquely"),
+        Some(_) => format!("{what}; its USB serial number names another device too; cannot be selected uniquely"),
     };
     let firmware = names_lamella_firmware(one.facts.usb);
     let named_by_usb = board_named_by_usb(one);
     match one.kind {
         Kind::Probe => match (&one.id, &one.facts.serial) {
-            (Some(_), Some(_)) => NATIVE_DESCRIPTION.to_owned(),
+            (Some(_), Some(_))
+                if one
+                    .facts
+                    .family
+                    .is_some_and(|family| deploys_native_through(family, lamella_flash_routes::PROGRAMMING)) =>
+            {
+                NATIVE_DESCRIPTION.to_owned()
+            }
+            (Some(_), Some(_)) => WRITE_DESCRIPTION.to_owned(),
             (None, Some(_)) => unnamed("Debug probe"),
-            (_, None) => "Probe with no USB serial; cannot be selected uniquely".to_owned(),
+            (_, None) => "Probe with no USB serial number; cannot be selected uniquely".to_owned(),
         },
         Kind::Drive | Kind::Bootsel => one.description.clone(),
         Kind::Device if one.id.is_none() && firmware => {
@@ -1063,7 +1114,7 @@ fn render(attached: &[Attached], answers: &[Option<&Answer>]) -> String {
     );
     if attached.iter().any(|one| one.kind == Kind::Bootsel) {
         text.push_str(
-            "A BOOTSEL ID is what lamella wifi takes, with the board after it: --device bootsel:<serial>/<board>.\n",
+            "A BOOTSEL ID is what lamella wifi takes, with the board after it: --device bootsel:<serial-number>/<board>.\n",
         );
     }
     text
@@ -1774,6 +1825,7 @@ mod tests {
     fn devices_are_listed_as_dotnet_lists_them_and_probes_and_drives_apart() {
         let mut probe = row("probe:PROBE00001", Kind::Probe, "Debugprobe on Pico (CMSIS-DAP)");
         probe.facts.serial = Some("PROBE00001".to_owned());
+        probe.facts.family = Some(CMSIS_DAP);
         let attached = [
             row("usb:39e9:0001:SERIAL0000000001", Kind::Device, "Lamella Link device"),
             row("COM8", Kind::Device, "COM8  USB Serial Device  (2e8a:000a)"),
@@ -2049,6 +2101,135 @@ mod tests {
         assert_eq!(still_passed_over[0].vendor_id, 0x1915, "the device that is not a probe stays counted");
     }
 
+    /// **AN ESPRESSIF CHIP's OWN USB-SERIAL-JTAG CONTROLLER IS LISTED AS THE PROBE IT IS.** The CMSIS-DAP
+    /// filter passes over its vendor-class JTAG interface, and its ids bring it back: named by its id,
+    /// `probe:` and its serial number, which is the chip's MAC address; its family `esp-usb-jtag`; and
+    /// the serial port it carries beside the JTAG interface listed as its own. So a write that names
+    /// the chip by its MAC finds it among the probes, of the kind the chip's JTAG route writes through.
+    #[test]
+    fn an_espressif_controller_the_cmsis_dap_filter_passed_over_is_listed_as_a_probe() {
+        let mac = "9C:CC:01:43:DD:C8";
+        let passed_over = vec![declined(0x303a, 0x1001, mac, "USB JTAG/serial debug unit")];
+        let ports = [port("COM13", Some(mac))];
+        let (attached, still_passed_over) = assemble(Vec::new(), passed_over, Vec::new(), &ports);
+
+        let controller = attached.iter().find(|one| one.kind == Kind::Probe).expect("the controller is a probe");
+        assert_eq!(controller.id.as_deref(), Some("probe:9C:CC:01:43:DD:C8"));
+        assert_eq!(controller.description, "Espressif USB-Serial-JTAG");
+        assert_eq!(controller.facts.family, Some("esp-usb-jtag"));
+        assert_eq!(controller.facts.wire, None, "the controller speaks no CMSIS-DAP wire");
+        assert_eq!(controller.facts.usb, Some((0x303a, 0x1001)));
+        assert_eq!(controller.facts.product.as_deref(), Some("USB JTAG/serial debug unit"));
+        assert_eq!(controller.facts.ports, ["COM13"], "its own serial port");
+        assert!(still_passed_over.is_empty(), "{still_passed_over:?}");
+
+        let probes = probes_among(attached);
+        let jtag = lamella_flash_routes::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed").programmer;
+        let found = crate::image_run::named_probe(mac, "espressif-esp32-c6-devkitc-1", jtag, &probes);
+        assert!(found.is_ok_and(|probe| probe.serial.as_deref() == Some(mac)), "the JTAG route's write finds it");
+    }
+
+    /// An ESP32-C6's own USB-Serial-JTAG controller beside a CMSIS-DAP probe, as the operating system
+    /// reports them: the controller's JTAG interface, which the CMSIS-DAP filter passes over, and the
+    /// serial port it carries, under the controller's USB identity and the chip's MAC address.
+    fn a_controller_beside_a_cmsis_dap_probe(mac: &str) -> Vec<Attached> {
+        let passed_over = vec![declined(0x303a, 0x1001, mac, "USB JTAG/serial debug unit")];
+        let ports = [lamella_wire_host::SerialPortDesc {
+            port: "COM13".to_owned(),
+            vid: Some(0x303a),
+            pid: Some(0x1001),
+            serial_number: Some(mac.to_owned()),
+            product: Some("USB Serial Device (COM13)".to_owned()),
+        }];
+        assemble(vec![cmsis_dap(Some("E6610000000000B2"))], passed_over, Vec::new(), &ports).0
+    }
+
+    /// **AN ESPRESSIF CONTROLLER's ROW SAYS WHAT IS DONE THROUGH IT**, in the table, the JSON and the
+    /// MSBuild form alike: no board this build writes a native image for is run through such a
+    /// controller, so its row offers no deploy, and an image is written through it with `lamella flash`.
+    /// A CMSIS-DAP probe beside it keeps its offer.
+    #[test]
+    fn an_espressif_controller_offers_what_is_written_through_it() {
+        let mac = "9C:CC:01:43:DD:C8";
+        let attached = a_controller_beside_a_cmsis_dap_probe(mac);
+        let written = "Debug probe, Unknown board: write an image with lamella flash";
+        let controller = attached.iter().find(|one| one.facts.family == Some(ESP_USB_JTAG)).expect("the controller");
+        let probe = attached.iter().find(|one| one.facts.family == Some(CMSIS_DAP)).expect("the CMSIS-DAP probe");
+        assert_eq!(described(controller, None), written);
+        assert_eq!(described(probe, None), "Debug probe, Unknown board: deploy as native (AOT)", "it keeps its offer");
+
+        let answers = vec![None; attached.len()];
+        let table = render(&attached, &answers);
+        let line = table.lines().find(|line| line.starts_with(&format!("probe:{mac} "))).unwrap_or_default();
+        assert!(line.ends_with(&format!("  {written}")), "{table}");
+        let document: Value = serde_json::from_str(&render_json(&attached, &answers, &[])).expect("JSON");
+        let rows = document["devices"].as_array().expect("rows");
+        let row = rows.iter().find(|row| row["id"] == format!("probe:{mac}").as_str()).expect("the controller's row");
+        assert_eq!(row["description"], written, "{document}");
+        let msbuild = render_msbuild(&attached);
+        assert!(
+            msbuild.contains(&format!(
+                "<LamellaProbe Include=\"probe:{mac}\" Type=\"Device\" Status=\"Connected\" Description=\"{written}\" \
+                 Kind=\"probe\" Family=\"esp-usb-jtag\""
+            )),
+            "{msbuild}"
+        );
+    }
+
+    /// **AN ESPRESSIF CONTROLLER's SERIAL PORT IS THE CHIP's OWN, AND NO PROBE's BRIDGE**: it is
+    /// described in the operating system's words in the table and the JSON, offers no interpreter, and
+    /// is offered to no SDK. It is still listed under the ID `--device` takes, and the controller still
+    /// names it among its ports.
+    #[test]
+    fn an_espressif_controllers_serial_port_is_the_chips_own_and_no_probes_bridge() {
+        let mac = "9C:CC:01:43:DD:C8";
+        let attached = a_controller_beside_a_cmsis_dap_probe(mac);
+        let own_words = "COM13  USB Serial Device (COM13)  (303a:1001)";
+        let controller = attached.iter().find(|one| one.facts.family == Some(ESP_USB_JTAG)).expect("the controller");
+        let port = attached.iter().find(|one| one.kind == Kind::Device).expect("the controller's serial port");
+        assert_eq!(port.id.as_deref(), Some(format!("usb-serial:{mac}").as_str()));
+        assert_eq!(described(port, None), own_words);
+        assert_eq!(port.facts.bridge_of, None);
+        assert_eq!(controller.facts.ports, ["COM13"], "the controller still names its port");
+
+        let answers = vec![None; attached.len()];
+        let table = render(&attached, &answers);
+        let line = table.lines().find(|line| line.starts_with(&format!("usb-serial:{mac} "))).unwrap_or_default();
+        assert!(line.ends_with(&format!("Connected  {own_words}")), "{table}");
+        assert!(!table.contains("deploy to interpreter"), "{table}");
+        let document: Value = serde_json::from_str(&render_json(&attached, &answers, &[])).expect("JSON");
+        let rows = document["devices"].as_array().expect("rows");
+        let row = rows.iter().find(|row| row["id"] == format!("usb-serial:{mac}").as_str()).expect("the port's row");
+        assert_eq!(row["description"], own_words, "{document}");
+        let msbuild = render_msbuild(&attached);
+        assert!(!msbuild.contains("usb-serial:"), "the chip's port is offered to no SDK: {msbuild}");
+    }
+
+    /// **A PROBE OFFERS A NATIVE DEPLOY ONLY FOR A FAMILY THAT WRITES AND RUNS SOME BOARD THIS BUILD
+    /// WRITES A NATIVE IMAGE FOR**, read from the programming rows: the CMSIS-DAP and ST-LINK families
+    /// reach such boards, and an Espressif controller reaches none. A board run through the family that
+    /// has no native image does not count, nor does a board with one that is run through another family.
+    #[test]
+    fn a_probe_offers_a_native_deploy_only_where_some_board_it_runs_has_a_native_image() {
+        let table = lamella_flash_routes::PROGRAMMING;
+        assert!(deploys_native_through(CMSIS_DAP, table));
+        assert!(deploys_native_through(ST_LINK, table));
+        assert!(!deploys_native_through(ESP_USB_JTAG, table));
+
+        let row = |board: &str| table.iter().find(|row| row.board == board).expect(board);
+        let (nucleo, disco, c6) = (row("st-nucleo-l053r8"), row("st-stm32f769i-disco"), row("espressif-esp32-c6-devkitc-1"));
+        assert_eq!(crate::image_run::run_probe_of(nucleo).map(|probe| probe.family), Some(ST_LINK), "it is run through its ST-LINK");
+        assert!(!crate::flash::row_links_native_image(nucleo), "and has no native image");
+        assert!(!deploys_native_through(ST_LINK, [nucleo]), "so it offers no deploy");
+        assert!(deploys_native_through(ST_LINK, [disco]));
+        assert!(!deploys_native_through(CMSIS_DAP, [disco]), "its ST-LINK's family alone");
+        assert!(!deploys_native_through(ESP_USB_JTAG, [c6]));
+
+        let facts = Facts { serial: Some("PROBE00001".to_owned()), ..Facts::default() };
+        let unknown = Attached { id: Some("probe:PROBE00001".to_owned()), kind: Kind::Probe, description: String::new(), facts };
+        assert_eq!(described(&unknown, None), WRITE_DESCRIPTION, "a probe of no family the rows name is offered no deploy");
+    }
+
     /// A probe the CMSIS-DAP filter kept because its interface name was unknown is still told by its
     /// ids: one with an ST-Link's ids is an ST-Link, and a CMSIS-DAP probe keeps its family and wire.
     #[test]
@@ -2086,7 +2267,7 @@ mod tests {
         assert_eq!(st_link.facts.ports, ["COM7"]);
         let unnamed = attached.iter().find(|one| one.facts.family == Some("cmsis-dap")).expect("the probe");
         assert_eq!(unnamed.id, None, "a probe with no serial has no ID");
-        assert_eq!(described(unnamed, None), "Probe with no USB serial; cannot be selected uniquely");
+        assert_eq!(described(unnamed, None), "Probe with no USB serial number; cannot be selected uniquely");
         assert!(unnamed.facts.ports.is_empty(), "with no serial, no port is its");
 
         let com7 = attached.iter().find(|one| one.facts.port.as_deref() == Some("COM7")).expect("COM7");
@@ -2198,7 +2379,7 @@ mod tests {
         };
         let boards = vec![board(Some("E6610000000000B2")), board(None), board(None)];
         let (attached, _) = assemble(Vec::new(), Vec::new(), boards, &[on_a_port]);
-        let unnamed = "Unknown board running Lamella: deploy to interpreter; no USB serial; cannot be selected uniquely";
+        let unnamed = "Unknown board running Lamella: deploy to interpreter; no USB serial number; cannot be selected uniquely";
         assert_eq!(
             attached.iter().map(|one| described(one, None)).collect::<Vec<_>>(),
             ["Unknown board running Lamella: deploy to interpreter", unnamed, unnamed, "Unknown board running Lamella: deploy to interpreter"]
@@ -2499,7 +2680,7 @@ mod tests {
         assert_eq!(lines[drive + 2], "", "{text}");
         assert!(lines[drive + 3].starts_with("BOOTSEL "), "the BOOTSEL table follows the drives: {text}");
         assert!(lines[drive + 4].starts_with("bootsel:9B1F2A3C4D5E6F70  RP2350 Boot waiting in BOOTSEL"), "{text}");
-        assert!(text.contains("--device bootsel:<serial>/<board>"), "how lamella wifi takes it: {text}");
+        assert!(text.contains("--device bootsel:<serial-number>/<board>"), "how lamella wifi takes it: {text}");
         let none = render(&attached[..1], &[None]);
         assert!(!none.contains("BOOTSEL"), "said only when a board waits in BOOTSEL: {none}");
     }
@@ -2540,7 +2721,7 @@ mod tests {
     /// The help says what a BOOTSEL row is and the form `lamella wifi` takes it in.
     #[test]
     fn the_help_names_the_bootsel_id_and_the_form_lamella_wifi_takes() {
-        assert!(USAGE.contains("bootsel:<serial>"), "{USAGE}");
-        assert!(USAGE.contains("--device bootsel:<serial>/<board>"), "{USAGE}");
+        assert!(USAGE.contains("bootsel:<serial-number>"), "{USAGE}");
+        assert!(USAGE.contains("--device bootsel:<serial-number>/<board>"), "{USAGE}");
     }
 }

@@ -28,6 +28,7 @@ mod text;
 mod tiers;
 mod verdicts;
 mod wifi;
+mod wifi_license;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -121,7 +122,7 @@ Usage:
   lamella build <file> [--board <board>] [--format <format>] [--out <path>]
   lamella deploy <file> (--device <device> | --board <board>)
   lamella deploy --erase --device <device>
-  lamella flash <image> [--board <board>] [--via probe|volume]
+  lamella flash <image> [--board <board>] [--via probe|volume|serial-port]
   lamella boards
   lamella fit --board <board> --image-bytes <bytes>
   lamella reconcile --board <board> [--read <name>=<value>...]

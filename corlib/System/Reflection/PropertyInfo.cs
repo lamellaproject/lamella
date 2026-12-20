@@ -10,13 +10,14 @@ namespace System.Reflection
         private Type _propertyType;
         private Type _declaringType;
 
-        internal PropertyInfo(string name, MethodInfo getter, MethodInfo setter, Type propertyType, Type declaringType)
+        internal PropertyInfo(MethodInfo getter, MethodInfo setter)
         {
-            _name = name;
+            MethodInfo accessor = (object)getter != null ? getter : setter;
+            _name = accessor.Name.Substring(4);
             _getter = getter;
             _setter = setter;
-            _propertyType = propertyType;
-            _declaringType = declaringType;
+            _propertyType = (object)getter != null ? getter.ReturnType : setter.GetParameterType(setter.GetParameterCount() - 1);
+            _declaringType = accessor.DeclaringType;
         }
 
         public override string Name { get { return _name; } }
@@ -60,8 +61,13 @@ namespace System.Reflection
         public bool CanRead { get { return (object)_getter != null; } }
         public bool CanWrite { get { return (object)_setter != null; } }
 
-        public MethodInfo GetGetMethod() { return _getter; }
-        public MethodInfo GetSetMethod() { return _setter; }
+        public MethodInfo GetGetMethod() { return PublicOne(_getter); }
+        public MethodInfo GetSetMethod() { return PublicOne(_setter); }
+
+        internal static MethodInfo PublicOne(MethodInfo accessor)
+        {
+            return (object)accessor != null && accessor.IsPublic ? accessor : null;
+        }
 
         public object GetValue(object obj, object[] index)
         {

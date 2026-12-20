@@ -1,0 +1,30 @@
+[package]
+name = "lamella-tls-rustls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unbuffered rustls client for the device TLS backend."
+publish = false
+
+[dependencies]
+lamella-cil-runtime = { path = "../lamella-cil-runtime", default-features = false }
+lamella-tls-rustls-crypto = { path = "../lamella-tls-rustls-crypto" }
+rustls = { version = "=0.23.41", default-features = false, features = ["custom-provider", "tls12"] }
+webpki = { package = "rustls-webpki", version = "0.103.13", default-features = false, features = ["alloc"] }
+once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+lamella-tls-roots = { path = "../lamella-tls-roots" }
+
+[features]
+# Accept a client certificate with an RSA key. Leave it off unless a server accepts nothing else:
+# whoever measures how long the signatures take, the server or somebody else on the network, may be
+# able to work out the key (RUSTSEC-2023-0071). Without this feature an RSA client key is refused
+# before any handshake.
+rsa-client-keys = ["lamella-tls-rustls-crypto/rsa-client-keys"]
+
+[lints]
+workspace = true

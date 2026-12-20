@@ -1,0 +1,51 @@
+[package]
+name = "lamella-esp-usb-jtag"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The JTAG side of an Espressif chip's built-in USB-Serial-JTAG controller: its command protocol, a JTAG adapter over it, and the name of the chip behind it."
+publish = false
+
+[dependencies]
+# The chip table: each chip's identity eFuses, flash pins and watchdogs, which the serial flash route
+# reads from the same rows.
+lamella-esp-chip = { path = "../lamella-esp-chip" }
+lamella-jtag = { path = "../lamella-jtag" }
+# The Debug Module, over which the chip's identity eFuses are read.
+lamella-riscv-debug = { path = "../lamella-riscv-debug" }
+# The flash routine's instructions are encoded, never written out by hand.
+lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
+# The flash session drives any target presented as TargetAccess; the USB link's probe selection
+# ladder is here too.
+lamella-probe-core = { path = "../lamella-probe-core" }
+# The USB link: the controller's JTAG interface through the shared USB backend.
+lamella-usbbulk = { path = "../lamella-usbbulk", optional = true }
+
+[dev-dependencies]
+lamella-jtag = { path = "../lamella-jtag", features = ["sim"] }
+# The debug session example drives the RISC-V debug backend as the debug adapter does.
+lamella-debug-backend = { path = "../lamella-debug-backend" }
+lamella-debug-riscv = { path = "../lamella-debug-riscv" }
+# The unwinding example drives the debug adapter itself, without the interpreter, over the backend
+# and a program's DWARF, and speaks to it in the debug protocol's JSON.
+lamella-dap = { path = "../lamella-dap", default-features = false }
+lamella-debug-device = { path = "../lamella-debug-device" }
+# The console ring example checks the ring's header by the reader's own magics.
+lamella-probe-console = { path = "../lamella-probe-console" }
+lamella-riscv-debug = { path = "../lamella-riscv-debug", features = ["sim"] }
+serde_json = "1"
+
+[features]
+# The USB link to an attached controller. Off by default, so the protocol and the adapter build and
+# test with no USB backend.
+usbbulk = ["dep:lamella-usbbulk"]
+# The flash routines' model (`flash::model`): a hart that runs RV32I from its RAM, the IO MUX and the
+# GPIO matrix, the watchdogs, the cache controller's invalidate and an SPI flash on the pads. Off by
+# default; a firmware's tests turn it on to run their own flash routines on it. No flash route's
+# build turns it on.
+flash-model = []
+
+[lints]
+workspace = true

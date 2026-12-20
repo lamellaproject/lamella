@@ -9,6 +9,9 @@ namespace System.Net.Sockets
         private SocketType _socketType;
         private int _receiveTimeout;
         private int _armedReceiveTimeout;
+#if LAMELLA_SURFACE_THREADS
+        private readonly object _sending = new object();
+#endif
 
         private const int WouldBlock = -1;
         private const int SockError = -2;
@@ -64,6 +67,7 @@ namespace System.Net.Sockets
 
         public int SendTo(byte[] buffer, int offset, int size, SocketFlags socketFlags, EndPoint remoteEP)
         {
+            RequireRange(buffer, offset, size);
             IPEndPoint endpoint = (IPEndPoint)remoteEP;
             int sent;
             while ((sent = UdpSendTo(_handle, buffer, offset, size, endpoint.Address.Octets, endpoint.Port)) == WouldBlock) { }
@@ -73,11 +77,12 @@ namespace System.Net.Sockets
 
         public int SendTo(byte[] buffer, EndPoint remoteEP)
         {
-            return SendTo(buffer, 0, buffer.Length, SocketFlags.None, remoteEP);
+            return SendTo(buffer, 0, LengthOf(buffer), SocketFlags.None, remoteEP);
         }
 
         public int ReceiveFrom(byte[] buffer, ref EndPoint remoteEP)
         {
+            RequireRange(buffer, 0, LengthOf(buffer));
             byte[] senderAddr = new byte[16];
             int[] senderMeta = new int[2];
             ArmReceiveTimeout();
@@ -111,7 +116,7 @@ namespace System.Net.Sockets
             return new Socket(handle);
         }
 
-        public int Send(byte[] buffer) { return SendCore(buffer, 0, buffer.Length); }
+        public int Send(byte[] buffer) { return SendCore(buffer, 0, LengthOf(buffer)); }
 
         public int Send(byte[] buffer, int offset, int size, SocketFlags socketFlags)
         {
@@ -120,13 +125,34 @@ namespace System.Net.Sockets
 
         private int SendCore(byte[] buffer, int offset, int size)
         {
-            int sent;
-            while ((sent = SendPoll(_handle, buffer, offset, size)) == WouldBlock) { }
-            if (sent == SockError) throw new SocketException();
-            return sent;
+            RequireRange(buffer, offset, size);
+#if LAMELLA_SURFACE_THREADS
+            lock (_sending)
+#endif
+            {
+                int sent = 0;
+                do
+                {
+                    int part;
+                    while ((part = SendPoll(_handle, buffer, offset + sent, size - sent)) == WouldBlock) { }
+                    if (part == SockError) throw new SocketException();
+                    sent += part;
+                }
+                while (sent < size);
+                return sent;
+            }
         }
 
-        public int Receive(byte[] buffer) { return ReceiveCore(buffer, 0, buffer.Length); }
+        private static void RequireRange(byte[] buffer, int offset, int size)
+        {
+            if ((object)buffer == null) throw new ArgumentNullException("buffer");
+            if (offset < 0 || offset > buffer.Length) throw new ArgumentOutOfRangeException("offset");
+            if (size < 0 || size > buffer.Length - offset) throw new ArgumentOutOfRangeException("size");
+        }
+
+        private static int LengthOf(byte[] buffer) { return (object)buffer == null ? 0 : buffer.Length; }
+
+        public int Receive(byte[] buffer) { return ReceiveCore(buffer, 0, LengthOf(buffer)); }
 
         public int Receive(byte[] buffer, int offset, int size, SocketFlags socketFlags)
         {
@@ -135,6 +161,7 @@ namespace System.Net.Sockets
 
         private int ReceiveCore(byte[] buffer, int offset, int size)
         {
+            RequireRange(buffer, offset, size);
             ArmReceiveTimeout();
             int deadline = unchecked(Environment.TickCount + _receiveTimeout);
             int received;

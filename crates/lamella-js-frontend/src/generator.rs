@@ -1,6 +1,6 @@
 //! Generator objects, their three intrinsics, and the `next`/`return`/`throw` protocol.
 
-use crate::interpreter::{Absence, Completion, Interpreter};
+use crate::interpreter::{Completion, Interpreter};
 use crate::object::{GeneratorState, Object, Property, PropertyKey, PropertyKind};
 use crate::value::{JsValue, ObjectId};
 
@@ -25,10 +25,20 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
     interpreter.intrinsics.generator_function_prototype = generator_function_prototype;
     interpreter.define_to_string_tag(generator_function_prototype, "GeneratorFunction");
 
-    let refuse: crate::interpreter::NativeFn =
-        |interpreter, _this, _arguments| interpreter.refuse(Absence::FunctionConstructor);
-    let generator_function =
-        interpreter.native_constructor("GeneratorFunction", 1, refuse, refuse);
+    #[cfg(not(feature = "eval"))]
+    let generator_function = {
+        let refuse: crate::interpreter::NativeFn = |interpreter, _this, _arguments| {
+            interpreter.refuse(crate::interpreter::Absence::FunctionConstructor)
+        };
+        interpreter.native_constructor("GeneratorFunction", 1, refuse, refuse)
+    };
+    #[cfg(feature = "eval")]
+    let generator_function = interpreter.native_constructor(
+        "GeneratorFunction",
+        1,
+        crate::dynamic_function::call_generator_function,
+        crate::dynamic_function::construct_generator_function,
+    );
     interpreter.intrinsics.generator_function = generator_function;
 
     let function_constructor = match interpreter.global_value("Function") {

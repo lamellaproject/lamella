@@ -12,9 +12,10 @@
 //! - While a program runs, the board answers its USB at the engine's safe points, every call and
 //!   every loop iteration. A HELLO takes the board back and an `ABORT` stops the program, and either
 //!   ends the run there: no `catch` and no `finally` runs, and the board serves again with no reset.
-//! - A program's calls may use 136 KiB of native stack, past which it gets a `RangeError` it can
-//!   catch; and with less than 16 KiB of the heap free at a safe point it gets a
-//!   `RangeError: out of memory` it can catch.
+//! - A program may use most of the stack's share of RAM (`STACK_BUDGET`), its calls and every level
+//!   of its nesting alike, past which it gets a `RangeError` it can catch; and with less than
+//!   `HEAP_RESERVE` of the heap free at a safe point it gets a `RangeError: out of memory` it can
+//!   catch.
 //! - The board has a monotonic clock and no date, so `Date.now()` counts from the moment the run's
 //!   clock was installed, and `new Date()` is the first of January 1970 plus the run's age.
 
@@ -35,9 +36,9 @@ pub(crate) const FORMATS: [u16; 1] = [lamella_js_frontend::IMAGE_FORMAT];
 /// What this firmware's lines on the board's console start with.
 pub(crate) const PREFIX: &str = "[js] ";
 
-/// The native stack a program's calls may use, below the stack's share of RAM: past it a program
-/// gets a `RangeError` it can catch. The rest of the share is the reserve the firmware's own calls,
-/// a fault's entry and the error's report need.
+/// The native stack a program may use, its calls and every level of its nesting alike, below the
+/// stack's share of RAM: past it a program gets a `RangeError` it can catch. The rest of the share
+/// is the reserve the firmware's own calls, a fault's entry and the error's report need.
 const STACK_BUDGET: usize = 136 * 1024;
 
 /// The heap a program must leave free at a safe point, below which it gets a `RangeError: out of

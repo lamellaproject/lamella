@@ -18,9 +18,10 @@
 //! assert_eq!(s.submit("x * 2").unwrap(), "10\n");
 //! ```
 
+use lamella_load::monomorphize::SessionInstantiations;
 use lamella_load::{
     DeltaContext, load, load_bootstrap, load_bootstrap_lazy_corlib, load_bootstrap_with_corlib,
-    load_delta, load_delta_with_corlib, load_library,
+    load_delta, load_delta_over_corlib, load_delta_with_corlib, load_library,
 };
 use lamella_metadata::Assembly;
 use lamella_wire_host::engine::LcscCompiler;
@@ -318,7 +319,16 @@ pub struct IncrementalSession {
     root_slot: usize,
     console_watermark: usize,
     compiler: Option<lamella_assemble::Session>,
-    lazy_corlib: Option<Vec<u8>>,
+    corlib: Option<SessionCorlib>,
+}
+
+enum SessionCorlib {
+    Whole(Vec<u8>),
+    Lazy(Vec<u8>),
+}
+
+fn read_corlib(bytes: &[u8]) -> Result<Assembly<'_>, String> {
+    Assembly::read(bytes).map_err(|error| format!("cannot read corlib metadata: {error:?}"))
 }
 
 impl IncrementalSession {
@@ -336,7 +346,7 @@ impl IncrementalSession {
     pub fn open(path: &Path) -> Result<IncrementalSession, String> {
         let bytes =
             fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        Self::open_from_bytes(&bytes, None, None, None)
+        Self::open_from_bytes(&bytes, None, None)
     }
 
     /// Opens an incremental session that drives the COMPILER: it creates a
@@ -355,7 +365,7 @@ impl IncrementalSession {
         let bootstrap = compiler
             .bootstrap()
             .map_err(|error| format!("cannot emit bootstrap: {error:?}"))?;
-        Self::open_from_bytes(&bootstrap, Some(compiler), None, None)
+        Self::open_from_bytes(&bootstrap, Some(compiler), None)
     }
 
     /// Opens a compiler-driven incremental session over a RESIDENT `corlib`: the compiler
@@ -369,13 +379,12 @@ impl IncrementalSession {
     /// Returns `Err` if the compiler's bootstrap cannot be emitted, is not a valid assembly, fails
     /// to load, declares no `<repl>.__Repl..ctor`, or the constructor traps.
     pub fn open_compiler_with_corlib(corlib_bytes: &[u8]) -> Result<IncrementalSession, String> {
-        let corlib = Assembly::read(corlib_bytes)
-            .map_err(|error| format!("cannot read corlib metadata: {error:?}"))?;
+        let corlib = read_corlib(corlib_bytes)?;
         let compiler = lamella_assemble::Session::new(core::slice::from_ref(&corlib));
         let bootstrap = compiler
             .bootstrap()
             .map_err(|error| format!("cannot emit bootstrap: {error:?}"))?;
-        Self::open_from_bytes(&bootstrap, Some(compiler), Some(&corlib), None)
+        Self::open_from_bytes(&bootstrap, Some(compiler), Some(SessionCorlib::Whole(corlib_bytes.to_vec())))
     }
 
     /// Opens a compiler-driven incremental session over the corlib DISCOVERED the same way
@@ -415,32 +424,37 @@ impl IncrementalSession {
     /// Returns `Err` if the corlib or the compiler's bootstrap cannot be read/emitted, the bootstrap
     /// fails to load, declares no `<repl>.__Repl..ctor`, or the constructor traps.
     pub fn open_compiler_lazy_corlib(corlib_bytes: &[u8]) -> Result<IncrementalSession, String> {
-        let corlib = Assembly::read(corlib_bytes)
-            .map_err(|error| format!("cannot read corlib metadata: {error:?}"))?;
+        let corlib = read_corlib(corlib_bytes)?;
         let compiler = lamella_assemble::Session::new(core::slice::from_ref(&corlib));
         let bootstrap = compiler
             .bootstrap()
             .map_err(|error| format!("cannot emit bootstrap: {error:?}"))?;
-        Self::open_from_bytes(&bootstrap, Some(compiler), None, Some(corlib_bytes))
+        Self::open_from_bytes(&bootstrap, Some(compiler), Some(SessionCorlib::Lazy(corlib_bytes.to_vec())))
     }
 
     fn open_from_bytes(
         bytes: &[u8],
         compiler: Option<lamella_assemble::Session>,
-        eager_corlib: Option<&Assembly>,
-        lazy_corlib_bytes: Option<&[u8]>,
+        corlib: Option<SessionCorlib>,
     ) -> Result<IncrementalSession, String> {
         let assembly =
             Assembly::read(bytes).map_err(|error| format!("cannot read metadata: {error:?}"))?;
-        let (mut module, name_index, type_index, first_delta_asm) = if let Some(corlib) = eager_corlib {
-            let (module, name_index, type_index) = load_bootstrap_with_corlib(corlib, &assembly);
-            (module, name_index, type_index, 2)
-        } else if lazy_corlib_bytes.is_some() {
-            let (module, name_index, type_index) = load_bootstrap_lazy_corlib(&assembly);
-            (module, name_index, type_index, 2)
-        } else {
-            let (module, name_index, type_index) = load_bootstrap(&assembly);
-            (module, name_index, type_index, 1)
+        let mut made = SessionInstantiations::default();
+        let (mut module, name_index, type_index, first_delta_asm) = match &corlib {
+            Some(SessionCorlib::Whole(bytes)) => {
+                let (module, name_index, type_index, library) =
+                    load_bootstrap_with_corlib(&read_corlib(bytes)?, &assembly);
+                made = library;
+                (module, name_index, type_index, 2)
+            }
+            Some(SessionCorlib::Lazy(_)) => {
+                let (module, name_index, type_index) = load_bootstrap_lazy_corlib(&assembly);
+                (module, name_index, type_index, 2)
+            }
+            None => {
+                let (module, name_index, type_index) = load_bootstrap(&assembly);
+                (module, name_index, type_index, 1)
+            }
         };
 
         let ctor = find_method(&module, REPL_CTOR_NAME)
@@ -469,12 +483,12 @@ impl IncrementalSession {
         Ok(IncrementalSession {
             vm,
             module,
-            context: DeltaContext::new_at(type_id, name_index, type_index, first_delta_asm),
+            context: DeltaContext::new_at(type_id, name_index, type_index, first_delta_asm).with_instantiations(made),
             instance,
             root_slot,
             console_watermark: vm_output_len,
             compiler,
-            lazy_corlib: lazy_corlib_bytes.map(<[u8]>::to_vec),
+            corlib,
         })
     }
 
@@ -571,12 +585,15 @@ impl IncrementalSession {
     fn submit_delta_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, String> {
         let delta =
             Assembly::read(bytes).map_err(|error| format!("cannot read metadata: {error:?}"))?;
-        let info = if let Some(corlib_bytes) = self.lazy_corlib.as_ref() {
-            let corlib = Assembly::read(corlib_bytes)
-                .map_err(|error| format!("cannot read corlib metadata: {error:?}"))?;
-            load_delta_with_corlib(&mut self.module, &mut self.context, &delta, &corlib)
-        } else {
-            load_delta(&mut self.module, &mut self.context, &delta)
+        let (module, context) = (&mut self.module, &mut self.context);
+        let info = match &self.corlib {
+            Some(SessionCorlib::Whole(bytes)) => {
+                load_delta_over_corlib(module, context, &delta, &read_corlib(bytes)?)
+            }
+            Some(SessionCorlib::Lazy(bytes)) => {
+                load_delta_with_corlib(module, context, &delta, &read_corlib(bytes)?)
+            }
+            None => load_delta(module, context, &delta),
         }
         .map_err(|error| format!("cannot load delta {label}: {error}"))?;
 

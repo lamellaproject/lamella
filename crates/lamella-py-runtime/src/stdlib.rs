@@ -1413,6 +1413,7 @@ pub fn call_stdlib(
             let [socket] = args else { return Err(Trap::TypeError) };
             let socket = handle_arg(model, *socket)?;
             if let Some(backend) = model.net_backend() {
+                backend.deregister(socket);
                 backend.close(socket);
             }
             model.forget_socket(socket);

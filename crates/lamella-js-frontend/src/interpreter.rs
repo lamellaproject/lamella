@@ -145,13 +145,30 @@ struct Binding {
     /// Away from the global scope it is inert: a block's `let` and a block's `var` live in
     /// different scopes already, so nothing consults this outside the two rules above.
     lexical: bool,
+    /// Whether `delete` removes it, which only a binding a sloppy direct eval adds to a function's
+    /// variable environment allows: that one is made with `CreateMutableBinding(name, true)`
+    /// (ECMA-262 17th ed, 19.2.1.3 steps 17.d.ii.2 and 18.b.ii.2), every other declarative one with
+    /// `false` (9.1.1.1.7). The global object's own half answers from its property instead.
+    deletable: bool,
 }
 
 impl Binding {
     /// An ordinary initialized, mutable, NON-lexical binding: a `var`, a function, a parameter, or
     /// anything the realm installs. The common case by a wide margin.
     fn var(value: JsValue) -> Self {
-        Self { value, mutability: Mutability::Mutable, initialized: true, lexical: false }
+        Self {
+            value,
+            mutability: Mutability::Mutable,
+            initialized: true,
+            lexical: false,
+            deletable: false,
+        }
+    }
+
+    /// The same, made by a direct eval in a function, which `delete` can remove.
+    #[cfg(feature = "eval")]
+    fn deletable(value: JsValue) -> Self {
+        Self { deletable: true, ..Self::var(value) }
     }
 }
 
@@ -201,11 +218,11 @@ enum Found {
 
 /// A lexical environment: a scope, and the one that encloses it.
 ///
-/// # TWO KINDS OF ENVIRONMENT RECORD IN ONE STRUCT, AND `with_object` IS WHICH
+/// # TWO KINDS OF ENVIRONMENT RECORD IN ONE STRUCT, AND `kind` IS WHICH
 ///
 /// The standard has a DECLARATIVE record (a map of names) and an OBJECT record (a binding object
-/// whose properties are the bindings). This holds both: `bindings` is the declarative half, and
-/// `with_object` -- when it is `Some` -- makes this an object record for a `with` statement.
+/// whose properties are the bindings). This holds both: `bindings` is the declarative half, and a
+/// [`EnvironmentKind::With`] kind makes this an object record for a `with` statement.
 ///
 /// **A `with` ENVIRONMENT HAS NO DECLARATIVE BINDINGS**, so the two halves never both answer for
 /// one name: the walkers check `bindings` first and it is empty for exactly these environments. The
@@ -214,17 +231,125 @@ enum Found {
 ///
 /// **`[[IsWithEnvironment]]` IS NOT MODELLED SEPARATELY BECAUSE THE ONLY OTHER OBJECT RECORD IN
 /// THIS ENGINE IS THE GLOBAL ONE, AND IT IS NOT A `Scope`.** The global record lives in
-/// [`Interpreter::global_object_binding`], reached when the chain runs out. So `with_object.is_some()`
-/// and `[[IsWithEnvironment]]` are the same fact here, which is why `@@unscopables` and
-/// `WithBaseObject` can key off it directly. If a second kind of object record ever becomes a
-/// `Scope`, this needs a flag beside it -- an object record that is NOT a `with` must not consult
-/// `@@unscopables` and must not supply a receiver.
+/// [`Interpreter::global_object_binding`], reached when the chain runs out. So
+/// [`Environment::with_object`] answering `Some` and `[[IsWithEnvironment]]` are the same fact here,
+/// which is why `@@unscopables` and `WithBaseObject` can key off it directly. If a second kind of
+/// object record ever becomes a `Scope`, it needs a kind of its own -- an object record that is NOT a
+/// `with` must not consult `@@unscopables` and must not supply a receiver.
 #[derive(Debug, Default)]
 pub struct Environment {
     bindings: BTreeMap<String, Binding>,
     parent: Option<Rc<core::cell::RefCell<Environment>>>,
+    kind: EnvironmentKind,
+}
+
+/// What an environment is besides its map of names.
+///
+/// # A DIRECT `eval` ASKS WHICH ENVIRONMENT IS ITS CALLER's VARIABLE ENVIRONMENT
+///
+/// Every execution context has a LexicalEnvironment and a VariableEnvironment (ECMA-262 17th ed,
+/// 9.4), and a name is resolved through the first alone, which is all a walk of `parent` links
+/// knows. A direct eval's sloppy `var` goes to the second (19.2.1.1 step 16.b), so the caller's has
+/// to be findable from the caller's lexical environment: it is the nearest one that is
+/// [`EnvironmentKind::Variable`], or the global environment where none is.
+///
+/// # AND WHERE THE CALLER STANDS
+///
+/// A direct eval's code may say `new.target` only in a function, which its caller's
+/// this-environment decides (19.2.1.1 step 10): GetThisEnvironment walks the same chain to the
+/// first environment with a `this` binding (9.4.3), which is a non-arrow function's own,
+/// [`EnvironmentKind::Function`] here, or the global one.
+///
+/// One field with the `with` statement's binding object, because no environment is two of these
+/// that cannot be named together: the size an `Environment` had is kept.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum EnvironmentKind {
+    /// A block, a `catch` clause, a loop iteration, an arrow's parameters when its body declares
+    /// elsewhere, a sloppy eval's own environment.
+    #[default]
+    Declarative,
+    /// The VariableEnvironment of the code that runs in it: a function body's (10.2.11 steps 29.d
+    /// and 30.b), or a strict eval's own (19.2.1.1 step 18). The global environment is the
+    /// variable environment of the code that has none of these, and needs no kind of its own: it
+    /// ends every chain.
+    Variable,
+    /// A non-arrow function's own environment, which binds its `this`, when its body declares
+    /// elsewhere.
+    Function,
+    /// A non-arrow function's own environment that its body declares in too: one with simple
+    /// parameters.
+    FunctionVariable,
     /// `[[BindingObject]]` of a `with` statement's object environment record.
-    with_object: Option<ObjectId>,
+    With(ObjectId),
+}
+
+impl EnvironmentKind {
+    /// Whether this is the variable environment of the code that runs in it.
+    #[cfg(feature = "eval")]
+    fn is_variable(self) -> bool {
+        matches!(self, Self::Variable | Self::FunctionVariable)
+    }
+
+    /// Whether this is a non-arrow function's own environment, where GetThisEnvironment stops.
+    #[cfg(feature = "eval")]
+    fn is_function(self) -> bool {
+        matches!(self, Self::Function | Self::FunctionVariable)
+    }
+
+    /// The same environment, made the variable environment of the code that runs in it.
+    fn and_variable(self) -> Self {
+        match self {
+            Self::Function | Self::FunctionVariable => Self::FunctionVariable,
+            _ => Self::Variable,
+        }
+    }
+}
+
+const _: () = assert!(
+    core::mem::size_of::<EnvironmentKind>() == core::mem::size_of::<Option<ObjectId>>(),
+    "an environment's kind costs what its `with` object alone did",
+);
+
+/// The variable environment of the code whose lexical environment is `scope`: the nearest
+/// environment of the chain that is one, or the global environment, which ends every chain.
+#[cfg(feature = "eval")]
+fn variable_environment(scope: &Scope) -> Scope {
+    let mut current = Rc::clone(scope);
+    loop {
+        if current.borrow().kind.is_variable() {
+            return current;
+        }
+        let parent = current.borrow().parent.clone();
+        match parent {
+            Some(parent) => current = parent,
+            None => return current,
+        }
+    }
+}
+
+/// Whether the code whose lexical environment is `scope` is in a function: whether
+/// GetThisEnvironment finds a function's environment before the global one (ECMA-262 17th ed,
+/// 9.4.3), which an arrow's is not.
+#[cfg(feature = "eval")]
+fn in_function(scope: &Scope) -> bool {
+    let mut current = Some(Rc::clone(scope));
+    while let Some(environment) = current {
+        if environment.borrow().kind.is_function() {
+            return true;
+        }
+        current = environment.borrow().parent.clone();
+    }
+    false
+}
+
+impl Environment {
+    /// `[[BindingObject]]`, when this is a `with` statement's object environment record.
+    fn with_object(&self) -> Option<ObjectId> {
+        match self.kind {
+            EnvironmentKind::With(object) => Some(object),
+            _ => None,
+        }
+    }
 }
 
 /// A handle on a lexical environment.
@@ -314,11 +439,19 @@ impl Reference {
 }
 
 fn new_scope(parent: Option<Scope>) -> Scope {
-    Rc::new(core::cell::RefCell::new(Environment {
-        bindings: BTreeMap::new(),
-        parent,
-        with_object: None,
-    }))
+    new_scope_of(parent, EnvironmentKind::Declarative)
+}
+
+fn new_scope_of(parent: Option<Scope>, kind: EnvironmentKind) -> Scope {
+    Rc::new(core::cell::RefCell::new(Environment { bindings: BTreeMap::new(), parent, kind }))
+}
+
+/// The environment a call of `closure` binds its parameters in, over the one the closure was made
+/// in: a non-arrow function's own, which has a `this` binding; an arrow's, which does not.
+fn function_environment(closure: &Closure) -> Scope {
+    let kind =
+        if closure.is_arrow { EnvironmentKind::Declarative } else { EnvironmentKind::Function };
+    new_scope_of(Some(Rc::clone(&closure.scope)), kind)
 }
 
 /// `NewObjectEnvironment(obj, true, outerEnv)`: the environment a `with` statement runs its body in.
@@ -328,11 +461,7 @@ fn new_scope(parent: Option<Scope>) -> Scope {
 /// answer 99. Popping it at the end of the statement would be an environment the program can still
 /// reach and this engine no longer has.
 fn new_with_scope(object: ObjectId, parent: Scope) -> Scope {
-    Rc::new(core::cell::RefCell::new(Environment {
-        bindings: BTreeMap::new(),
-        parent: Some(parent),
-        with_object: Some(object),
-    }))
+    new_scope_of(Some(parent), EnvironmentKind::With(object))
 }
 
 /// `CreatePerIterationEnvironment`: a fresh environment holding the loop head's `let` bindings,
@@ -894,6 +1023,12 @@ pub struct Intrinsics {
     pub map_iterator_prototype: ObjectId,
     pub set_iterator_prototype: ObjectId,
     pub function_prototype: ObjectId,
+    /// `%Function%`, the constructor, held by identity as `generator_function` is.
+    pub function: ObjectId,
+    /// `%eval%`, held by identity: a call through the plain name `eval` is a direct eval only when
+    /// its value is this function (ECMA-262 17th ed, 13.3.6.1 step 6.a), whatever the global
+    /// property holds by then.
+    pub eval: ObjectId,
     pub array_prototype: ObjectId,
     pub string_prototype: ObjectId,
     pub number_prototype: ObjectId,
@@ -1256,6 +1391,11 @@ pub struct Interpreter {
     /// can run user code (an adder, a `prototype` getter, an iterator) that constructs something
     /// else, and the inner construction must not leave its answer behind for the outer one.
     pending_instance_prototype: Option<ObjectId>,
+    /// `new.target`, for the one built-in that reads its `prototype` itself and late: a function
+    /// made from source (`Function`, the generator function constructor) reads it only after its
+    /// parse (ECMA-262 17th ed, 20.2.1.1.1 step 25). `None` when `new.target` is the constructor.
+    #[cfg(feature = "eval")]
+    pending_construct_new_target: Option<ObjectId>,
     /// The function object the call about to start was reached THROUGH, for a sloppy `arguments`
     /// object's `callee`.
     ///
@@ -1309,9 +1449,11 @@ pub struct Interpreter {
     strict: bool,
     /// The strings array each tagged-template CALL SITE hands its tag, keyed by span.
     template_objects: BTreeMap<(usize, usize), ObjectId>,
-    /// How deep the call stack is, used only to know when the stack base may be re-read.
+    /// How many calls are under way: a run begun with none under way is the outermost.
     depth: u32,
-    /// The address of a local in the OUTERMOST active call, against which stack use is measured.
+    /// The address of a local where the OUTERMOST entry under way began -- a run, or a call an
+    /// embedder made with no run under way -- against which stack use is measured. `None` while
+    /// nothing runs.
     stack_base: Option<usize>,
     /// How many bytes of host stack this interpreter may use before reporting recursion.
     ///
@@ -1378,14 +1520,53 @@ pub struct Interpreter {
 /// count overflows for one program and is generous for another, and the failure returns as a crash.
 ///
 /// **What actually runs out is BYTES, so bytes are what is counted.** The budget is measured against
-/// a local's address in the outermost call, which makes it independent of how heavy the frames are
-/// and of how large the host thread's stack is. Chosen to SEPARATE: comfortably below the 1 MiB a
-/// Windows thread gets by default, and far above what any non-recursive program uses.
+/// a local's address where the outermost run or call began, which makes it independent of how heavy
+/// the frames are and of how large the host thread's stack is, and it is asked at every call and at
+/// every level of a nested expression, statement or pattern, each of which takes stack as a call
+/// does. Chosen to SEPARATE: comfortably below the 1 MiB a Windows thread gets by default, and far
+/// above what a program that neither recurses nor nests deeply uses.
 ///
 /// It is a deviation to publish rather than hide: a conforming engine permits deeper recursion
 /// than this, and where the limit falls depends on the host. Every engine has such a limit for the
 /// same reason; ours is stated instead of discovered.
 const STACK_BUDGET_BYTES: usize = 384 * 1024;
+
+/// The stack's budget and the point it is measured from, as [`Interpreter::stack_is_exhausted`]
+/// asks them, for a walk that reads the program and holds no interpreter: the walks that collect a
+/// body's names before it runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StackGuard {
+    base: Option<usize>,
+    budget: usize,
+}
+
+impl StackGuard {
+    /// The guard of a walk with no run under way, which has no budget to ask: it never says the
+    /// stack is past the budget, and it says all of the stack is left.
+    pub(crate) const UNBOUNDED: StackGuard = StackGuard { base: None, budget: 0 };
+
+    /// Whether the host stack, here, is past the budget.
+    #[inline(always)]
+    pub(crate) fn exhausted(self) -> bool {
+        let probe = 0u8;
+        let here = core::ptr::addr_of!(probe) as usize;
+        self.base.is_some_and(|base| base.abs_diff(here) > self.budget)
+    }
+
+    /// How many bytes of the budget are left here: none once the stack is past it, and all of them
+    /// when no run is under way.
+    #[inline(always)]
+    pub(crate) fn left(self) -> usize {
+        let probe = 0u8;
+        let here = core::ptr::addr_of!(probe) as usize;
+        self.base.map_or(usize::MAX, |base| self.budget.saturating_sub(base.abs_diff(here)))
+    }
+}
+
+/// A walk given up because the host stack passed its budget: its caller gives the program the
+/// `RangeError` a call past the budget gets.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StackExhausted;
 
 impl Default for Interpreter {
     fn default() -> Self {
@@ -1460,6 +1641,8 @@ impl Interpreter {
             new_target_stack: Vec::new(),
             pending_new_target: None,
             pending_instance_prototype: None,
+            #[cfg(feature = "eval")]
+            pending_construct_new_target: None,
             pending_callee: None,
             pending_params_simple: None,
             pending_generator_frame: None,
@@ -2228,6 +2411,11 @@ impl Interpreter {
         this: JsValue,
         arguments: Vec<JsValue>,
     ) -> Completion {
+        if self.take_stack_base() {
+            let completion = self.call_value(callee, this, arguments);
+            self.stack_base = None;
+            return completion;
+        }
         let JsValue::Object(id) = callee else {
             return self.type_error("not a function");
         };
@@ -2241,7 +2429,7 @@ impl Interpreter {
             return self.out_of_memory();
         }
         if self.stack_is_exhausted() {
-            return self.throw("RangeError", "maximum call stack size exceeded");
+            return self.stack_exhausted();
         }
         self.depth += 1;
         let completion = match callable {
@@ -2640,20 +2828,40 @@ impl Interpreter {
         self.terminating
     }
 
-    /// Whether this call would take the host stack past its budget.
+    /// Whether the host stack, here, is past its budget: asked at every call and at every level of
+    /// the walker, since every level of a nested expression, statement or pattern takes stack as a
+    /// call does.
     ///
-    /// The base is re-read whenever nothing is executing, because a later program may start from
-    /// a different point on the host stack -- a base captured once and kept would measure a
+    /// The budget is measured from where the outermost entry under way began, and the base is taken
+    /// again by each entry that begins with nothing under way, because a later program may start
+    /// from a different point on the host stack -- a base captured once and kept would measure a
     /// difference against an address that no longer means anything.
-    fn stack_is_exhausted(&mut self) -> bool {
-        let probe = 0u8;
-        let here = core::ptr::addr_of!(probe) as usize;
-        if self.depth == 0 {
-            self.stack_base = Some(here);
+    #[inline(always)]
+    pub(crate) fn stack_is_exhausted(&self) -> bool {
+        self.stack_guard().exhausted()
+    }
+
+    /// The budget and where it is measured from, for a walk that holds no interpreter.
+    #[inline(always)]
+    pub(crate) fn stack_guard(&self) -> StackGuard {
+        StackGuard { base: self.stack_base, budget: self.stack_budget }
+    }
+
+    /// What a program gets when its stack is past the budget.
+    pub(crate) fn stack_exhausted(&mut self) -> Completion {
+        self.throw("RangeError", "maximum call stack size exceeded")
+    }
+
+    /// Takes the stack's base here when nothing runs, so an embedder's own call is measured from
+    /// where it was made; answers whether it took it, so the entry that did gives it back.
+    #[inline(always)]
+    fn take_stack_base(&mut self) -> bool {
+        if self.stack_base.is_some() {
             return false;
         }
-        let base = *self.stack_base.get_or_insert(here);
-        base.abs_diff(here) > self.stack_budget
+        let probe = 0u8;
+        self.stack_base = Some(core::ptr::addr_of!(probe) as usize);
+        true
     }
 
     /// `[[Construct]]`: what `new f(...)` does, where the constructor and `new.target` are one
@@ -2675,6 +2883,11 @@ impl Interpreter {
         arguments: Vec<JsValue>,
         new_target: ObjectId,
     ) -> Completion {
+        if self.take_stack_base() {
+            let completion = self.construct_with_new_target(id, arguments, new_target);
+            self.stack_base = None;
+            return completion;
+        }
         let Some(callable) = self.object(id).callable else {
             return self.type_error("not a constructor");
         };
@@ -2685,13 +2898,19 @@ impl Interpreter {
             return self.out_of_memory();
         }
         if self.stack_is_exhausted() {
-            return self.throw("RangeError", "maximum call stack size exceeded");
+            return self.stack_exhausted();
         }
         self.depth += 1;
         let completion = match callable {
             Callable::Native(index) => match self.natives[index as usize].construct {
                 Some(construct) => {
-                    let requested = if new_target == id {
+                    #[cfg(feature = "eval")]
+                    let late = new_target != id
+                        && (id == self.intrinsics.function
+                            || id == self.intrinsics.generator_function);
+                    #[cfg(not(feature = "eval"))]
+                    let late = false;
+                    let requested = if new_target == id || late {
                         None
                     } else {
                         match self.get_property(new_target, &PropertyKey::from_str("prototype")) {
@@ -2704,7 +2923,16 @@ impl Interpreter {
                         }
                     };
                     let outer = core::mem::replace(&mut self.pending_instance_prototype, requested);
+                    #[cfg(feature = "eval")]
+                    let outer_target = core::mem::replace(
+                        &mut self.pending_construct_new_target,
+                        late.then_some(new_target),
+                    );
                     let produced = construct(self, JsValue::Object(id), &arguments);
+                    #[cfg(feature = "eval")]
+                    {
+                        self.pending_construct_new_target = outer_target;
+                    }
                     self.pending_instance_prototype = outer;
                     if let (Some(prototype), Completion::Normal(JsValue::Object(object))) =
                         (requested, &produced)
@@ -3840,11 +4068,11 @@ impl Interpreter {
             if let Some(lexical) = found {
                 drop(borrowed);
                 if !lexical && Rc::ptr_eq(&environment, &self.global) {
-                    return Ok(ReferenceBase::Global);
+                    break;
                 }
                 return Ok(ReferenceBase::Declarative(environment));
             }
-            let with_object = borrowed.with_object;
+            let with_object = borrowed.with_object();
             let parent = borrowed.parent.clone();
             drop(borrowed);
             if let Some(object) = with_object {
@@ -4388,8 +4616,10 @@ impl Interpreter {
     /// not a re-creation**, and only `CreateGlobalFunctionBinding` -- a different operation, below
     /// -- overwrites.
     ///
-    /// NON-CONFIGURABLE when it does create, which is what makes `delete x` false for a declared
-    /// global where it is TRUE for one an assignment created.
+    /// NON-CONFIGURABLE when a script's `var` creates it, which is what makes `delete x` false for
+    /// a declared global where it is TRUE for one an assignment created; a sloppy eval's `var` passes
+    /// `deletable` (the standard's `D`, ECMA-262 17th ed, 19.2.1.3 step 18.a.i) and makes a
+    /// configurable one.
     ///
     /// THE EXTENSIBILITY TEST IS HERE AND ALSO IN [`Self::can_declare_global_var`]. That is the
     /// standard's own duplication: the predicate decides whether to THROW, and this decides whether
@@ -4399,7 +4629,11 @@ impl Interpreter {
     /// give it is the program's `RangeError` and the global object is left as it was. The operation
     /// returns a completion (ECMA-262 17th ed, 9.1.1.4.16), and so does the declaration
     /// instantiation that calls it (16.1.7 step 17.a).
-    pub(crate) fn create_global_var_binding(&mut self, name: &str) -> Result<(), Completion> {
+    pub(crate) fn create_global_var_binding(
+        &mut self,
+        name: &str,
+        deletable: bool,
+    ) -> Result<(), Completion> {
         let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         if self.object(global).own(&key).is_some() || !self.object(global).extensible {
@@ -4411,7 +4645,7 @@ impl Interpreter {
             Property {
                 kind: PropertyKind::Data { value: JsValue::Undefined, writable: true },
                 enumerable: true,
-                configurable: false,
+                configurable: deletable,
             },
         );
         Ok(())
@@ -4435,10 +4669,14 @@ impl Interpreter {
     /// refuse, so a heap that cannot give it is the program's `RangeError` and the global object is
     /// left as it was. The operation returns a completion (ECMA-262 17th ed, 9.1.1.4.17), and so
     /// does the declaration instantiation that calls it (16.1.7 step 16.c).
+    ///
+    /// `deletable` is the standard's `D`: false for a script's function, true for a sloppy eval's
+    /// (19.2.1.3 step 17.c.i), whose property is then configurable.
     pub(crate) fn create_global_function_binding(
         &mut self,
         name: &str,
         value: JsValue,
+        deletable: bool,
     ) -> Result<(), Completion> {
         let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
         let key = PropertyKey::from_str(name);
@@ -4456,7 +4694,7 @@ impl Interpreter {
                 Property {
                     kind: PropertyKind::Data { value, writable: true },
                     enumerable: true,
-                    configurable: false,
+                    configurable: deletable,
                 },
             );
             return Ok(());
@@ -4607,7 +4845,7 @@ impl Interpreter {
     pub(crate) fn delete_binding(&mut self, scope: &Scope, name: &str) -> Result<bool, Completion> {
         let mut current = Some(Rc::clone(scope));
         while let Some(environment) = current {
-            let with_object = environment.borrow().with_object;
+            let with_object = environment.borrow().with_object();
             if let Some(object) = with_object {
                 if self.with_has_binding(object, name)? {
                     return self.delete_own_property(object, &PropertyKey::from_str(name));
@@ -4615,10 +4853,13 @@ impl Interpreter {
                 current = environment.borrow().parent.clone();
                 continue;
             }
-            let found = environment.borrow().bindings.contains_key(name);
-            if found {
+            let deletable = environment.borrow().bindings.get(name).map(|binding| binding.deletable);
+            if let Some(deletable) = deletable {
                 if !self.is_global_scope(&environment) {
-                    return Ok(false);
+                    if deletable {
+                        environment.borrow_mut().bindings.remove(name);
+                    }
+                    return Ok(deletable);
                 }
                 break;
             }
@@ -4967,7 +5208,7 @@ impl Interpreter {
             closure,
             arguments,
             this,
-            &new_scope(Some(Rc::clone(&closure.scope))),
+            &function_environment(closure),
             BodyPhase::Whole,
         );
         self.strict = caller_strict;
@@ -4990,7 +5231,7 @@ impl Interpreter {
     ) -> Completion {
         let caller_strict = self.strict;
         self.strict = closure.strict;
-        let scope = new_scope(Some(Rc::clone(&closure.scope)));
+        let scope = function_environment(closure);
         let bound = self.call_body(closure, arguments, this, &scope, BodyPhase::ParametersOnly);
         self.strict = caller_strict;
         let Completion::Normal(_) = bound else { return bound };
@@ -5325,12 +5566,20 @@ impl Interpreter {
     /// callable-but-not-constructible `f` is a TypeError at the CLASS, before any instance exists,
     /// and answering from callability alone defers it to a confusing failure later.
     pub(crate) fn is_constructor(&self, id: ObjectId) -> bool {
-        match self.object(id).callable {
-            Some(Callable::Closure(index)) => self.closures[index as usize].constructs(),
-            Some(Callable::Native(index)) => self.natives[index as usize].construct.is_some(),
-            Some(Callable::Bound(index)) => self.is_constructor(self.bounds[index as usize].target),
-            Some(Callable::Proxy) => crate::proxy::is_constructor(self, id),
-            Some(_) | None => false,
+        let mut id = id;
+        loop {
+            match self.object(id).callable {
+                Some(Callable::Closure(index)) => return self.closures[index as usize].constructs(),
+                Some(Callable::Native(index)) => {
+                    return self.natives[index as usize].construct.is_some();
+                }
+                Some(Callable::Bound(index)) => id = self.bounds[index as usize].target,
+                Some(Callable::Proxy) => match crate::proxy::constructor_target(self, id) {
+                    Some(target) => id = target,
+                    None => return false,
+                },
+                Some(_) | None => return false,
+            }
         }
     }
 
@@ -5577,6 +5826,24 @@ impl Interpreter {
         self.new_target_stack.pop();
     }
 
+    /// Pushes the frame global code runs in, which [`Self::pop_frame`] takes off: the global
+    /// object as `this`, no derived constructor's `this` to bind, no home object or class, and
+    /// `new.target` undefined -- what the frame stacks answer when no call is running.
+    ///
+    /// Indirect eval code is global code whoever called `eval`: its environments are a new
+    /// declarative one over the global environment (ECMA-262 17th ed, 19.2.1.1 step 17), and
+    /// GetThisEnvironment finds the global one through them (9.4.3), whose `this` is the global
+    /// object (9.1.1.4.9). Without this frame its run read its caller's.
+    #[cfg(feature = "eval")]
+    pub(crate) fn push_global_code_frame(&mut self) {
+        let this = self.global_value("globalThis").unwrap_or(JsValue::Undefined);
+        self.this_stack.push(this);
+        self.derived_this.push(None);
+        self.home_stack.push(None);
+        self.class_stack.push(None);
+        self.new_target_stack.push(JsValue::Undefined);
+    }
+
     /// The `new.target` of the running frame: `undefined` outside any call, which is what a script's
     /// top level sees.
     pub(crate) fn current_new_target(&self) -> JsValue {
@@ -5606,6 +5873,14 @@ impl Interpreter {
     /// afterwards -- the standard falls back to the intrinsic in that case rather than refusing.
     pub(crate) fn instance_prototype(&self, intrinsic: ObjectId) -> ObjectId {
         self.pending_instance_prototype.unwrap_or(intrinsic)
+    }
+
+    /// `new.target` for a function made from source, which reads its `prototype` after its parse:
+    /// `None` when it is the constructor itself. Taken, so nothing the constructor runs before it
+    /// reads it can see it.
+    #[cfg(feature = "eval")]
+    pub(crate) fn take_construct_new_target(&mut self) -> Option<ObjectId> {
+        self.pending_construct_new_target.take()
     }
 
     fn call_body(
@@ -6479,31 +6754,6 @@ impl Interpreter {
         Completion::Normal(JsValue::Number(result))
     }
 }
-
-/// How a call expression's callee is written, for a diagnostic that names it.
-///
-/// It reconstructs only the shapes a reader would recognise and says `an expression` for the rest.
-/// A half-rendered expression in an error message is worse than an honest placeholder, because the
-/// reader takes it for the source text and looks for something that is not there.
-fn callee_name(callee: &Expression) -> String {
-    match callee {
-        Expression::Identifier { name, .. } => name.clone(),
-        Expression::Member { object, property, .. } => {
-            let base = callee_name(object);
-            match &**property {
-                MemberProperty::Identifier { name, .. } => format!("{base}.{name}"),
-                MemberProperty::Private { name, .. } => format!("{base}.#{name}"),
-                MemberProperty::Computed { .. } => format!("{base}[...]"),
-            }
-        }
-        Expression::Parenthesized { expression, .. } => callee_name(expression),
-        Expression::Call { callee, .. } => format!("{}(...)", callee_name(callee)),
-        Expression::This { .. } => "this".to_string(),
-        _ => "an expression".to_string(),
-    }
-}
-
-
 
 /// Which of the three LOGICAL assignments this is, if it is one.
 ///

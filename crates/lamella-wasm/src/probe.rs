@@ -463,7 +463,7 @@ fn flash(session: &mut Session, family: &str, image: &[u8]) -> Result<Value, Str
                 session,
                 image,
                 lamella_cmsis_dap_rp2350::Erase::Sectors,
-                &mut lamella_cmsis_dap_rp2350::D8hAsFound::default(),
+                &mut lamella_cmsis_dap_rp2350::EarlierAttempts::default(),
                 |line| progress.push(line.to_string()),
                 crate::clock::monotonic,
             )

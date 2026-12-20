@@ -230,6 +230,32 @@ impl JsString {
     pub fn to_lossy_string(&self) -> String {
         String::from_utf16_lossy(self.0.as_slice())
     }
+
+    /// This String as source text for the parser: UTF-8 with U+FFFD in place of each lone
+    /// surrogate, and a table of those places, by the byte offset of each U+FFFD, with the unit it
+    /// stands for.
+    ///
+    /// Source text handed over as a String is that String's code points, and a lone surrogate is
+    /// one of them (ECMA-262 17th ed, 11.1.6 step 1; 11.1.5). A `str` cannot hold it, so the text
+    /// holds a U+FFFD where it stood and the table says which unit that was; a literal that holds
+    /// one takes the unit back from the table. A U+FFFD the String itself held is not in the table.
+    #[cfg(feature = "eval")]
+    #[must_use]
+    pub(crate) fn to_source_text(&self) -> (String, Vec<(usize, u16)>) {
+        let units = self.0.as_slice();
+        let mut text = String::with_capacity(units.len());
+        let mut lone_surrogates = Vec::new();
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(ch) => text.push(ch),
+                Err(lone) => {
+                    lone_surrogates.push((text.len(), lone.unpaired_surrogate()));
+                    text.push('\u{FFFD}');
+                }
+            }
+        }
+        (text, lone_surrogates)
+    }
 }
 
 impl From<&str> for JsString {

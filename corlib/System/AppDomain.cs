@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.AppDomain
 namespace System
 {
-    public sealed class AppDomain
+    public sealed class AppDomain : MarshalByRefObject
     {
         private static AppDomain _current = new AppDomain();
 

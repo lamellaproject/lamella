@@ -37,8 +37,7 @@ namespace System
         {
             get
             {
-                Exception raised = RuntimeInnerException();
-                if (raised != null) { return raised; }
+                if (RaisedByRuntime) { return RuntimeInnerException(); }
                 return _innerException;
             }
         }

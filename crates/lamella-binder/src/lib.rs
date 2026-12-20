@@ -10,6 +10,7 @@ pub mod bound;
 pub mod complete;
 pub mod conversion;
 pub mod declaration;
+mod decimal_constant;
 pub mod deconstruct;
 pub mod diagnostic;
 pub mod flow;

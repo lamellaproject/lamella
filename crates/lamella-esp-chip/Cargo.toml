@@ -1,0 +1,14 @@
+[package]
+name = "lamella-esp-chip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "One row of facts per Espressif chip, read by both of its flash routes and its debug stack: how the chip is named from its debug port and its eFuses, where its SPI flash hangs from, which watchdogs keep counting while its hart is halted, and how its ROM speaks the serial download protocol."
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 //! Networking + TLS runtime support for the AOT tier: `#[no_mangle]` C-ABI entry points
 //! over the SAME `NetBackend`/`TlsBackend` traits the interpreter binds -- one native
-//! stack (smoltcp / mbedTLS), two thin consumers, so "runs on interpreter-P => runs on
+//! stack (smoltcp, with mbedTLS or rustls), two thin consumers, so "runs on interpreter-P => runs on
 //! device-P" holds for sockets and TLS by construction.
 
 #![no_std]
@@ -10,9 +10,19 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 
+use lamella_cil_runtime::net::timeout::Timeouts;
 use lamella_cil_runtime::net::{Interest, NetBackend, NetResult};
-#[cfg(feature = "tls")]
-use lamella_cil_runtime::tls::TlsBackend;
+
+#[cfg(feature = "tls-rustls")]
+mod engine_stack;
+#[cfg(feature = "tls-rustls")]
+mod records;
+#[cfg(feature = "tls-rustls")]
+mod rustls_engine;
+#[cfg(feature = "tls-test-server")]
+mod test_server;
+#[cfg(feature = "tls-entry-points")]
+mod tls;
 
 /// The managed poll loops' sentinels (Socket.cs): retry, and hard failure.
 const WOULD_BLOCK: i32 = -1;
@@ -36,27 +46,43 @@ fn rt_base_slot() -> *mut usize {
 const TICKS_OFF: usize = 0;
 const STATE_OFF: usize = 8;
 
-/// The net/TLS heap: the part of the caller region past the backend cells, handed out through
-/// [`rt_alloc`] and taken back through [`rt_dealloc`]. A freed block returns to its size class's
-/// free list and the next request of that class reuses it, so a program that opens and closes
-/// connections or TLS sessions runs in the same memory however long it runs.
-///
-/// It refuses every request until [`lamella_net_rt_init_ram`] points it at the region. A
-/// zero-initialized static, so it sits in the archive's `.bss` run, which every image's startup
-/// clears.
-static NET_HEAP: lamella_heap::LockedHeap = lamella_heap::LockedHeap::empty();
+/// Where the region keeps the TLS engine's cells: after the network's.
+#[cfg(feature = "tls-entry-points")]
+const TLS_OFF: usize =
+    (STATE_OFF + core::mem::size_of::<NetRtState>()).next_multiple_of(core::mem::align_of::<tls::TlsCells>());
+#[cfg(feature = "tls-entry-points")]
+const CELLS_END: usize = TLS_OFF + core::mem::size_of::<tls::TlsCells>();
+#[cfg(not(feature = "tls-entry-points"))]
+const CELLS_END: usize = STATE_OFF + core::mem::size_of::<NetRtState>();
 
-/// The mutable net/TLS backend cells, placed in the caller region at `base + STATE_OFF`.
+/// Where the region keeps the bookkeeping of its heap: after the cells.
+const HEAP_OFF: usize = CELLS_END.next_multiple_of(core::mem::align_of::<lamella_heap::LockedHeap>());
+
+/// The net/TLS heap: the rest of the caller region, handed out through [`rt_alloc`] and taken back
+/// through [`rt_dealloc`]. A freed block returns to its size class's free list and the next request of
+/// that class reuses it, so a program that opens and closes connections or TLS sessions runs in the
+/// same memory however long it runs.
+///
+/// `None` until [`lamella_net_rt_init_ram`] has made it, in the region, with its bookkeeping.
+fn net_heap() -> Option<&'static lamella_heap::LockedHeap> {
+    let base = rt_base();
+    if base == 0 {
+        return None;
+    }
+    Some(unsafe { &*((base + HEAP_OFF) as *const lamella_heap::LockedHeap) })
+}
+
+/// The network's mutable cells, placed in the caller region at `base + STATE_OFF`.
 #[repr(C)]
 struct NetRtState {
     net: Option<Box<dyn NetBackend>>,
-    #[cfg(feature = "tls")]
-    tls: Option<Box<dyn TlsBackend>>,
     /// The SAME monotonic millisecond clock the net stack was constructed with -- copied here so
     /// `lamella_net_now_ms` exposes it to the AOT scheduler's reactor without a board-specific
     /// symbol (single source of truth: the reactor's `now_millis` and `NetSmoltcp`'s `now_ms`
     /// read one timer). It lives in the caller-provided region with the backend cells.
     now_ms: Option<fn() -> u64>,
+    /// How long a receive on each socket waits: the table every language runtime of a board keeps.
+    timeouts: Timeouts,
 }
 
 /// The caller region base, or 0 before [`lamella_net_rt_init_ram`].
@@ -65,9 +91,9 @@ fn rt_base() -> usize {
     unsafe { *rt_base_slot() }
 }
 
-/// The net/TLS backend cells in the caller region, or `None` before init. The reference covers
-/// ONLY the [`NetRtState`] (not the allocator's cursor/end/ticks words), so allocating or
-/// ticking the clock while it is held stays disjoint.
+/// The network's cells in the caller region, or `None` before init. The reference covers
+/// ONLY the [`NetRtState`] (not the allocator's cursor/end/ticks words, and not the TLS engine's
+/// cells), so allocating or ticking the clock while it is held stays disjoint.
 fn rt_state() -> Option<&'static mut NetRtState> {
     let base = rt_base();
     if base == 0 {
@@ -76,24 +102,51 @@ fn rt_state() -> Option<&'static mut NetRtState> {
     Some(unsafe { &mut *((base + STATE_OFF) as *mut NetRtState) })
 }
 
-/// Allocates `layout` from the net/TLS heap, or returns null before init or when the heap cannot
-/// serve it (the global allocator's out-of-memory signal). The heap's bookkeeping is [`NET_HEAP`]'s
-/// rather than the region's, so this is safe to call (e.g. from a `net.connect()` that allocates)
-/// while a [`NetRtState`] cell is borrowed.
-pub fn rt_alloc(layout: core::alloc::Layout) -> *mut u8 {
-    if rt_base() == 0 {
-        return core::ptr::null_mut();
-    }
-    unsafe { core::alloc::GlobalAlloc::alloc(&NET_HEAP, layout) }
+/// The TLS engine's cells in the caller region, or `None` before init. A pointer and no reference, because the engine's calls
+/// borrow one cell while they read another.
+#[cfg(feature = "tls-entry-points")]
+fn tls_cells() -> Option<*mut tls::TlsCells> {
+    let base = rt_base();
+    (base != 0).then_some((base + TLS_OFF) as *mut tls::TlsCells)
 }
 
-/// Takes back a block [`rt_alloc`] handed out, for the next request of its size to reuse.
+/// Allocates `layout` from the net/TLS heap, or returns null before init or when the heap cannot
+/// serve it (the global allocator's out-of-memory signal). The heap's bookkeeping lies beside the
+/// [`NetRtState`] cells and not in them, so this is safe to call (e.g. from a `net.connect()` that
+/// allocates) while one of them is borrowed.
+pub fn rt_alloc(layout: core::alloc::Layout) -> *mut u8 {
+    #[cfg(feature = "tls-test-server")]
+    if let Some(memory) = test_server::memory_at_work() {
+        return memory.allocate(layout);
+    }
+    let Some(heap) = net_heap() else { return core::ptr::null_mut() };
+    unsafe { core::alloc::GlobalAlloc::alloc(heap, layout) }
+}
+
+/// Takes back a block [`rt_alloc`] handed out, for the next request of its size to reuse, or a block of the TLS records'
+/// memory, which goes back there. In an archive with the rustls engine each block is wiped first, because a session's keys
+/// and what it decrypted lie in such blocks.
 ///
 /// # Safety
-/// `pointer` must have come from [`rt_alloc`] with this same `layout`, and must not have been
+/// `pointer` must have come from [`rt_alloc`] with this same `layout`, or be such a vector's, and must not have been
 /// taken back already.
 pub unsafe fn rt_dealloc(pointer: *mut u8, layout: core::alloc::Layout) {
-    unsafe { core::alloc::GlobalAlloc::dealloc(&NET_HEAP, pointer, layout) }
+    #[cfg(feature = "tls-rustls")]
+    {
+        unsafe { records::wipe(pointer, layout.size()) };
+        let records = tls_cells().and_then(|cells| unsafe { (*core::ptr::addr_of!((*cells).records)).as_ref() });
+        if let Some(records) = records.filter(|records| records.owns(pointer)) {
+            unsafe { records.take_back(pointer, layout) };
+            return;
+        }
+        #[cfg(feature = "tls-test-server")]
+        if let Some(memory) = test_server::memory().filter(|memory| memory.owns(pointer)) {
+            unsafe { memory.take_back(pointer, layout) };
+            return;
+        }
+    }
+    let Some(heap) = net_heap() else { return };
+    unsafe { core::alloc::GlobalAlloc::dealloc(heap, pointer, layout) }
 }
 
 /// Install the net/TLS runtime state over a caller-provided RAM region `[base, base+len)`. The
@@ -109,18 +162,70 @@ pub unsafe extern "C" fn lamella_net_rt_init_ram(base: *mut u8, len: usize) {
     unsafe {
         core::ptr::write(
             (base + STATE_OFF) as *mut NetRtState,
-            NetRtState {
-                net: None,
-                #[cfg(feature = "tls")]
-                tls: None,
-                now_ms: None,
-            },
+            NetRtState { net: None, now_ms: None, timeouts: Timeouts::new() },
         );
-        let heap_start = (base + STATE_OFF + core::mem::size_of::<NetRtState>() + 15) & !15;
+        #[cfg(feature = "tls-entry-points")]
+        core::ptr::write((base + TLS_OFF) as *mut tls::TlsCells, tls::TlsCells::empty());
         *((base + TICKS_OFF) as *mut u64) = 0;
-        NET_HEAP.init(heap_start as *mut u8, (base + len).saturating_sub(heap_start));
+        let heap = (base + HEAP_OFF) as *mut lamella_heap::LockedHeap;
+        core::ptr::write(heap, lamella_heap::LockedHeap::empty());
+        let heap_start = (base + HEAP_OFF + core::mem::size_of::<lamella_heap::LockedHeap>() + 15) & !15;
+        (*heap).init(heap_start as *mut u8, (base + len).saturating_sub(heap_start));
         *rt_base_slot() = base;
     }
+}
+
+/// The network stack as the scheduler of a compiled program calls it. [`REACTOR`] is the one there is.
+///
+/// The scheduler is in nearly every image, because it is what a thread waits and sleeps in, and most programs use no
+/// network. So an image that starts its own network reaches it through a pointer to this, which the start sets, and an image
+/// that starts none holds no part of the stack.
+pub struct Reactor {
+    /// Waits until a socket that a blocked call registered is ready, and drives the stack meanwhile. It waits no longer than
+    /// the number of milliseconds it is given, or without an end for [`u64::MAX`]. It writes the ready sockets into the slice
+    /// and answers how many. A socket that has no room in the slice is reported again by the next call.
+    pub wait: fn(u64, &mut [u32]) -> usize,
+    /// Forgets a socket whose thread has woken ([`lamella_net_deregister`]).
+    pub deregister: extern "C" fn(i32),
+    /// Reads the stack's clock ([`lamella_net_now_ms`]).
+    pub now_ms: extern "C" fn() -> u64,
+}
+
+/// This crate's stack, for the scheduler. Before the stack has its memory and its backend, no socket is ready and the clock
+/// reads 0.
+pub static REACTOR: Reactor =
+    Reactor { wait: wait_for_sockets, deregister: lamella_net_deregister, now_ms: lamella_net_now_ms };
+
+/// [`Reactor::wait`], over [`lamella_net_poll`]. With no stack installed it answers at once that no socket is ready.
+fn wait_for_sockets(timeout_ms: u64, ready: &mut [u32]) -> usize {
+    let timeout_ms = i64::try_from(timeout_ms).unwrap_or(-1);
+    let count = unsafe { lamella_net_poll(timeout_ms, ready.as_mut_ptr(), ready.len() as u32) };
+    count.max(0) as usize
+}
+
+#[cfg(feature = "own-network")]
+unsafe extern "C" {
+    /// Starts the image's network in the `length` bytes at `memory`, runs `program`, ends the network, and answers what
+    /// `program` answered. The runtime-support archive defines it. The image's startup enters the program through it when
+    /// the link kept it, and hands it the memory that the image then has for its network.
+    fn lamella_run_with_network(program: extern "C" fn() -> i32, memory: *mut u8, length: usize) -> i32;
+
+    /// [`lamella_run_with_network`], with the image's TLS engine beside its network. The image's startup enters the program
+    /// through this one when the link kept it.
+    #[cfg(feature = "tls-rustls")]
+    fn lamella_run_with_tls(program: extern "C" fn() -> i32, memory: *mut u8, length: usize) -> i32;
+}
+
+/// [`with_net`], for a call that opens the network: a connection, a listener, a datagram socket or a name lookup. A program
+/// that uses the network makes one of these before anything else, so this is where an image says that it needs its network
+/// started. The reference below keeps [`lamella_run_with_network`] in the link, and the image then has the stack and the
+/// memory for it. The image of a program that makes none of these calls has neither.
+fn with_opened_net<T>(error: T, operation: impl FnOnce(&mut dyn NetBackend) -> T) -> T {
+    #[cfg(feature = "own-network")]
+    core::hint::black_box(
+        lamella_run_with_network as unsafe extern "C" fn(extern "C" fn() -> i32, *mut u8, usize) -> i32,
+    );
+    with_net(error, operation)
 }
 
 /// Installs the networking backend the C-ABI entries drive. The board firmware calls this once
@@ -130,6 +235,14 @@ pub unsafe extern "C" fn lamella_net_rt_init_ram(base: *mut u8, len: usize) {
 pub fn install_net(backend: Box<dyn NetBackend>) {
     if let Some(state) = rt_state() {
         state.net = Some(backend);
+    }
+}
+
+/// Takes the networking backend out again, with every socket that is still open, once the program has ended. Every call that
+/// comes after it reports the error sentinel.
+pub fn remove_net() {
+    if let Some(state) = rt_state() {
+        state.net = None;
     }
 }
 
@@ -168,6 +281,7 @@ fn install_loopback_with_grace(now_ms: fn() -> u64, would_block_grace_ms: u64) {
             dns: alloc::vec::Vec::new(),
         },
     );
+    (config.tcp_rx_buffer, config.tcp_tx_buffer, config.listen_backlog) = (2048, 2048, 1);
     config.would_block_grace_ms = would_block_grace_ms;
     install_net(Box::new(lamella_net_smoltcp::SmoltcpNet::new(
         device, config, now_ms, 0x6c61_6d65_6c6c_6100,
@@ -245,6 +359,20 @@ unsafe fn out_slice<'a>(ptr: *mut u8, len: u32) -> &'a mut [u8] {
     }
 }
 
+/// The text of a managed string, which crosses as the address of its UTF-16 units and their number. A unit that is half of a
+/// character becomes U+FFFD, which no host name holds.
+///
+/// # Safety
+/// `units` must reference `len` readable units when non-null.
+unsafe fn managed_text(units: *const u16, len: u32) -> alloc::string::String {
+    let units: &[u16] = if units.is_null() || len == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(units, len as usize) }
+    };
+    char::decode_utf16(units.iter().copied()).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+}
+
 /// `Dns.ResolveHost(host, buffer, lengths)`: resolves `host` through the installed backend. Address `i`'s
 /// network-order bytes go to `buffer[i * 16 ..]` and its byte length (4 or 16) to `lengths[i]`, for as
 /// many addresses as both arrays hold. Answers the count, or -1 when the name did not resolve or no
@@ -265,21 +393,14 @@ pub unsafe extern "C" fn lamella_net_resolve_host(
     lengths: *mut i32,
     lengths_len: u32,
 ) -> i32 {
-    let units: &[u16] = if host.is_null() || host_len == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(host, host_len as usize) }
-    };
-    let name: alloc::string::String = char::decode_utf16(units.iter().copied())
-        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect();
+    let name = unsafe { managed_text(host, host_len) };
     let out = unsafe { out_slice(buffer, buffer_len) };
     let lengths: &mut [i32] = if lengths.is_null() || lengths_len == 0 {
         &mut []
     } else {
         unsafe { core::slice::from_raw_parts_mut(lengths, lengths_len as usize) }
     };
-    with_net(-1, |net| {
+    with_opened_net(-1, |net| {
         let addresses = net.resolve(&name);
         let mut count = 0usize;
         for address in &addresses {
@@ -303,7 +424,7 @@ pub unsafe extern "C" fn lamella_net_resolve_host(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lamella_net_connect_start(addr: *const u8, addr_len: u32, port: u32) -> i32 {
     let address = unsafe { in_slice(addr, addr_len) };
-    with_net(SOCK_ERROR, |net| match net.tcp_connect(address, port as u16) {
+    with_opened_net(SOCK_ERROR, |net| match net.tcp_connect(address, port as u16) {
         NetResult::Ready(handle) => handle as i32,
         NetResult::WouldBlock => WOULD_BLOCK,
         NetResult::Error => SOCK_ERROR,
@@ -335,7 +456,7 @@ pub unsafe extern "C" fn lamella_net_listen_start(
     backlog: i32,
 ) -> i32 {
     let address = unsafe { in_slice(addr, addr_len) };
-    with_net(SOCK_ERROR, |net| {
+    with_opened_net(SOCK_ERROR, |net| {
         match net.tcp_listen(address, port as u16, backlog) {
             NetResult::Ready(handle) => handle as i32,
             NetResult::WouldBlock => WOULD_BLOCK,
@@ -403,7 +524,106 @@ pub extern "C" fn lamella_net_local_port(handle: i32) -> i32 {
 /// `Socket.CloseSocket(handle)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn lamella_net_close(handle: i32) {
+    if let Some(state) = rt_state() {
+        state.timeouts.forget(handle as u32);
+    }
     with_net((), |net| net.close(handle as u32));
+}
+
+/// `Socket.SetRecvTimeout(handle, millis)`: how long a receive on this socket waits for data. 0, which is
+/// also a socket's value until this is called, waits for ever.
+#[unsafe(no_mangle)]
+pub extern "C" fn lamella_net_set_recv_timeout(handle: i32, millis: i32) {
+    if let Some(state) = rt_state() {
+        state.timeouts.set(handle as u32, Interest::Read, millis.max(0) as u32);
+    }
+}
+
+/// When a thread that begins to wait in a receive on `handle` at `now` wakes although nothing came, on the
+/// clock of [`lamella_net_now_ms`]; `None` when the socket has no timeout. The scheduler bounds the wait by it.
+/// See [`Timeouts::deadline`], for a board without a clock too.
+pub fn recv_deadline(handle: i32, now: Option<u64>) -> Option<u64> {
+    rt_state().and_then(|state| state.timeouts.deadline(handle as u32, Interest::Read, now))
+}
+
+/// `Socket.UdpBind(addr, port)`: a datagram socket's handle, or -2. Port 0 takes a free one.
+///
+/// # Safety
+/// `addr` must reference `addr_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lamella_net_udp_bind(addr: *const u8, addr_len: u32, port: u32) -> i32 {
+    let address = unsafe { in_slice(addr, addr_len) };
+    with_opened_net(SOCK_ERROR, |net| match net.udp_bind(address, port as u16) {
+        NetResult::Ready(handle) => handle as i32,
+        NetResult::WouldBlock => WOULD_BLOCK,
+        NetResult::Error => SOCK_ERROR,
+    })
+}
+
+/// `Socket.UdpSendTo(handle, buffer, offset, count, addr, port)` with the slice pre-offset by the caller: the
+/// bytes of the one datagram it sent, -1 would-block, -2 error.
+///
+/// # Safety
+/// `buf` must reference `len` readable bytes, and `addr` `addr_len` of them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lamella_net_udp_send_to(
+    handle: i32,
+    buf: *const u8,
+    len: u32,
+    addr: *const u8,
+    addr_len: u32,
+    port: u32,
+) -> i32 {
+    let (bytes, address) = unsafe { (in_slice(buf, len), in_slice(addr, addr_len)) };
+    with_net(SOCK_ERROR, |net| {
+        let result = net.udp_send_to(handle as u32, bytes, address, port as u16);
+        if matches!(result, NetResult::WouldBlock) {
+            net.register(handle as u32, Interest::Write);
+        }
+        fold(result)
+    })
+}
+
+/// `Socket.UdpReceiveFrom(handle, buffer, offset, count, senderAddr, senderMeta)` with the slice pre-offset by the
+/// caller: the bytes of one datagram, -1 would-block, -2 error. The sender's address goes into `sender`, and its
+/// length (4 or 16) and port into the two words of `meta`.
+///
+/// # Safety
+/// `buf` must reference `len` writable bytes, `sender` `sender_len` of them, and `meta` `meta_len` writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lamella_net_udp_receive_from(
+    handle: i32,
+    buf: *mut u8,
+    len: u32,
+    sender: *mut u8,
+    sender_len: u32,
+    meta: *mut i32,
+    meta_len: u32,
+) -> i32 {
+    let (bytes, address) = unsafe { (out_slice(buf, len), out_slice(sender, sender_len)) };
+    with_net(SOCK_ERROR, |net| match net.udp_recv_from(handle as u32, bytes, address) {
+        NetResult::Ready((received, address_len, port)) => {
+            if !meta.is_null() && meta_len >= 2 {
+                unsafe {
+                    meta.write(address_len as i32);
+                    meta.add(1).write(i32::from(port));
+                }
+            }
+            received as i32
+        }
+        NetResult::WouldBlock => {
+            net.register(handle as u32, Interest::Read);
+            WOULD_BLOCK
+        }
+        NetResult::Error => SOCK_ERROR,
+    })
+}
+
+/// `Socket.UdpMaxDatagram(handle)`: the most bytes one datagram of this socket can hold, and 65,536, room for
+/// every UDP payload, with no stack installed, as the interpreter answers.
+#[unsafe(no_mangle)]
+pub extern "C" fn lamella_net_udp_max_datagram(handle: i32) -> i32 {
+    with_net(65_536, |net| i32::try_from(net.udp_max_datagram(handle as u32)).unwrap_or(i32::MAX))
 }
 
 /// The scheduler block point's socket wait: block until at least one REGISTERED socket is ready
@@ -451,157 +671,21 @@ pub extern "C" fn lamella_net_now_ms() -> u64 {
     rt_state().and_then(|state| state.now_ms).map_or(0, |clock| clock())
 }
 
+#[cfg(feature = "tls-rustls")]
+pub use rustls_engine::{RustlsPlatform, install_rustls};
 #[cfg(feature = "tls")]
-mod tls {
-    use alloc::boxed::Box;
-    use lamella_cil_runtime::tls::{TlsBackend, TlsStack, VerifyMode};
-
-    use super::{in_slice, out_slice};
-
-    /// Installs the TLS engine. The board calls this at boot (after [`super::lamella_net_rt_init_ram`]
-    /// and after registering its entropy source with [`lamella_tls_mbedtls::set_entropy_source`]).
-    /// The engine cell lives in the caller-provided region (see the module's writable-data note),
-    /// alongside the net backend -- the same single-threaded contract.
-    pub fn install_tls(backend: Box<dyn TlsBackend>) {
-        if let Some(state) = super::rt_state() {
-            state.tls = Some(backend);
-        }
-    }
-
-    /// Installs the vendored mbedTLS engine (the device default).
-    pub fn install_mbedtls() {
-        install_tls(Box::new(lamella_tls_mbedtls::MbedTlsDevice::new()));
-    }
-
-    fn with_tls<T>(error: T, operation: impl FnOnce(&mut dyn TlsBackend) -> T) -> T {
-        match super::rt_state().and_then(|state| state.tls.as_deref_mut()) {
-            Some(backend) => operation(backend),
-            None => error,
-        }
-    }
-
-    /// `TlsNative.DefaultStack()`: the single compiled-in stack (mbedTLS = 1).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn lamella_tls_default_stack() -> i32 {
-        with_tls(1, |tls| tls.default_stack())
-    }
-
-    /// `TlsNative.ClientConfig(stack, verifyMode, rootsPem)` -- the PEM is unused on the
-    /// device rungs (SystemRoots is refused, AcceptAny/none carry no roots), so the ABI
-    /// takes only the two selectors. A config handle, or a negative failure.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn lamella_tls_client_config(stack: i32, verify: i32) -> i32 {
-        with_tls(-1, |tls| {
-            match tls.client_config(TlsStack::from_i32(stack), VerifyMode::from_i32(verify), None)
-            {
-                Some(config) => config as i32,
-                None => -1,
-            }
-        })
-    }
-
-    /// `TlsNative.ClientNew(config, targetHost)`: a session handle, or a negative failure.
-    /// `host` is UTF-8 (the AOT lowers the managed string's units; ASCII hostnames are
-    /// identical in both encodings, and SNI is ASCII by construction).
-    ///
-    /// # Safety
-    /// `host` must reference `host_len` readable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_client_new(config: i32, host: *const u8, host_len: u32) -> i32 {
-        let name = unsafe { in_slice(host, host_len) };
-        let name = core::str::from_utf8(name).unwrap_or("");
-        with_tls(-1, |tls| match tls.client_new(config as u32, name) {
-            Some(session) => session as i32,
-            None => -1,
-        })
-    }
-
-    /// `TlsNative.Process(tls)`: the session state (0 handshaking / 1 established /
-    /// 2 closed / 3 error).
-    #[unsafe(no_mangle)]
-    pub extern "C" fn lamella_tls_process(tls: i32) -> i32 {
-        with_tls(3, |engine| engine.process(tls as u32).as_i32())
-    }
-
-    /// `TlsNative.WantsWrite(tls)`: 1 when outgoing ciphertext is queued.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn lamella_tls_wants_write(tls: i32) -> i32 {
-        with_tls(0, |engine| i32::from(engine.wants_write(tls as u32)))
-    }
-
-    /// `TlsNative.WriteTls(tls, buffer, offset, count)` pre-offset: ciphertext drained
-    /// into the buffer.
-    ///
-    /// # Safety
-    /// `out` must reference `len` writable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_write_tls(tls: i32, out: *mut u8, len: u32) -> i32 {
-        let buffer = unsafe { out_slice(out, len) };
-        with_tls(0, |engine| engine.write_tls(tls as u32, buffer) as i32)
-    }
-
-    /// `TlsNative.ReadTls(tls, buffer, offset, count)` pre-offset: ciphertext consumed
-    /// from the buffer.
-    ///
-    /// # Safety
-    /// `input` must reference `len` readable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_read_tls(tls: i32, input: *const u8, len: u32) -> i32 {
-        let buffer = unsafe { in_slice(input, len) };
-        with_tls(0, |engine| engine.read_tls(tls as u32, buffer) as i32)
-    }
-
-    /// `TlsNative.ReadPlain(tls, buffer, offset, count)` pre-offset: plaintext read, 0 =
-    /// none available yet, -2 = the peer closed (the managed `PlainClosed`), -1 = the session
-    /// failed (the managed `PlainFailed`).
-    ///
-    /// # Safety
-    /// `out` must reference `len` writable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_read_plain(tls: i32, out: *mut u8, len: u32) -> i32 {
-        let buffer = unsafe { out_slice(out, len) };
-        with_tls(-2, |engine| match engine.read_plain(tls as u32, buffer) {
-            lamella_cil_runtime::tls::PlainRead::Data(read) => read as i32,
-            lamella_cil_runtime::tls::PlainRead::Closed => -2,
-            lamella_cil_runtime::tls::PlainRead::Failed => -1,
-        })
-    }
-
-    /// `TlsNative.WritePlain(tls, buffer, offset, count)` pre-offset: plaintext accepted
-    /// for encryption, or -1 when the session has failed.
-    ///
-    /// # Safety
-    /// `input` must reference `len` readable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_write_plain(tls: i32, input: *const u8, len: u32) -> i32 {
-        let buffer = unsafe { in_slice(input, len) };
-        with_tls(0, |engine| engine.write_plain(tls as u32, buffer).map_or(-1, |accepted| accepted as i32))
-    }
-
-    /// `TlsNative.PeerCert(tls, buffer)`: the peer certificate's full DER length (written
-    /// when it fits), 0 when none.
-    ///
-    /// # Safety
-    /// `out` must reference `len` writable bytes.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn lamella_tls_peer_cert(tls: i32, out: *mut u8, len: u32) -> i32 {
-        let buffer = unsafe { out_slice(out, len) };
-        with_tls(0, |engine| engine.peer_cert(tls as u32, buffer) as i32)
-    }
-
-    /// `TlsNative.CloseTls(tls)`.
-    #[unsafe(no_mangle)]
-    pub extern "C" fn lamella_tls_close(tls: i32) {
-        with_tls((), |engine| engine.close(tls as u32));
-    }
-}
-
-#[cfg(feature = "tls")]
-pub use tls::{install_mbedtls, install_tls};
+pub use tls::install_mbedtls;
+#[cfg(feature = "tls-entry-points")]
+pub use tls::{install_tls, remove_tls};
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+
+    /// The region is one for the process, so the tests that initialize it take turns.
+    pub(crate) static REGION_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// An 8-aligned stand-in for the RAM region the AOT host hands `lamella_net_rt_init_ram`.
     #[repr(align(8))]
@@ -613,6 +697,7 @@ mod tests {
     /// reused a block would run out in the fourth round.
     #[test]
     fn the_heap_carves_the_caller_region_and_reuses_what_is_freed() {
+        let _turn = REGION_IN_USE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut region = Region([0u8; 4096]);
         let base = region.0.as_mut_ptr();
         unsafe { lamella_net_rt_init_ram(base, 4096) };
@@ -637,5 +722,23 @@ mod tests {
 
         let huge = core::alloc::Layout::from_size_align(8192, 8).unwrap();
         assert!(rt_alloc(huge).is_null(), "an over-budget request reports OOM as null");
+    }
+
+    /// A RECEIVE's TIMEOUT IS ITS SOCKET's, AND CLOSING THE SOCKET ENDS IT. A backend hands a closed socket's
+    /// number out again, and the next socket with that number waits for ever until it has a timeout of its own.
+    #[test]
+    fn a_closed_sockets_receive_timeout_does_not_pass_to_the_next_one() {
+        let _turn = REGION_IN_USE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut region = Region([0u8; 4096]);
+        unsafe { lamella_net_rt_init_ram(region.0.as_mut_ptr(), 4096) };
+        assert_eq!(recv_deadline(3, Some(1_000)), None, "a socket waits for ever until a timeout is set");
+        lamella_net_set_recv_timeout(3, 200);
+        assert_eq!(recv_deadline(3, Some(1_000)), Some(1_200));
+        assert_eq!(recv_deadline(4, Some(1_000)), None, "the socket beside it waits for ever");
+        lamella_net_close(3);
+        assert_eq!(recv_deadline(3, Some(1_000)), None, "the number's next socket starts without one");
+        lamella_net_set_recv_timeout(3, 200);
+        lamella_net_set_recv_timeout(3, 0);
+        assert_eq!(recv_deadline(3, Some(1_000)), None, "zero takes the timeout off");
     }
 }

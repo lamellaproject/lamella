@@ -28,11 +28,11 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
         _reservedHigh = reservedHigh;
     }
 
-    protected override int PinCount { get { return PortCount * PinsPerPort; } }
+    protected internal override int PinCount { get { return PortCount * PinsPerPort; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         if (IsReserved(pinNumber)) return;
 
@@ -143,7 +143,7 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
         WriteTwoBitField(PortBase(port) + Stm32h7GpioLayout.PUPDR_OFF, IndexOf(pinNumber), pull);
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         if (IsReserved(pinNumber))
         {
@@ -161,7 +161,7 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
             mode == PinMode.Output ? Stm32h7GpioLayout.MODER_MODE_OUTPUT : Stm32h7GpioLayout.MODER_MODE_INPUT);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         int port = PortOf(pinNumber);
         uint moder = Mmio.Read32(PortBase(port) + Stm32h7GpioLayout.MODER_OFF);
@@ -174,16 +174,16 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
         return PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         int port = PortOf(pinNumber);
         uint idr = Mmio.Read32(PortBase(port) + Stm32h7GpioLayout.IDR_OFF);
         return (int)((idr >> IndexOf(pinNumber)) & 1u);
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         int port = PortOf(pinNumber);
         int index = IndexOf(pinNumber);
@@ -193,7 +193,7 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
 
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -204,7 +204,7 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("STM32H7 pin-change events are not implemented");

@@ -1,8 +1,7 @@
-# The SAMD20 parts table. The SAM D20 is the SAM D21's PREDECESSOR rather than a variant of it,
-# and this table exists separately for the reason every family table does: the resemblance is
-# real and is not a source. The two parts share a core, a PORT layout and a SERCOM count, and
-# they disagree on the two per-instance numbers a driver cannot work without -- see
-# instances.toml, where the generic-clock ids and the NVIC lines are both different.
+# The SAMD20 parts table. The SAM D20 is the SAM D21's PREDECESSOR rather than a variant of it.
+# The two parts share a core, a PORT layout and a SERCOM count, and they disagree on the two
+# per-instance numbers a driver cannot work without -- see instances.toml, where the generic-clock
+# ids and the NVIC lines are both different.
 #
 # What this part does not have, stated because a reader arriving from the SAM D21 will look for
 # it: no USB, no DMAC, no TCC, no I2S. Table 11-1 rows eight TCs and no TCC at all, and function

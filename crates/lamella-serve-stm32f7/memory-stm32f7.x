@@ -5,9 +5,9 @@
    SRAM2 (16 KB) at 0x2004 C000 - 0x2004 FFFF, with the next address reserved. So 0x2000 0000
    .. 0x2005 0000 is one unbroken 320 KB span.
 
-   FLASH is bounded to the first 512 KB even though the part has 1 MB, so an over-budget firmware
-   fails to LINK rather than being silently overwritten later: the upper half is the deployed-image
-   window below, which a deploy-capable build erases and programs.
+   FLASH is bounded to the first 768 KB even though the part has 1 MB, so an over-budget firmware
+   fails to LINK rather than being silently overwritten later: the last 256 KB is the
+   deployed-image window below, which a deploy-capable build erases and programs.
 
    The external memories are deliberately ABSENT from this file. The 8 MB SDRAM (FMC) and the
    16 MB QSPI NOR (mapped at 0x9000 0000) are not link-time regions: neither exists until its
@@ -16,16 +16,18 @@
    place .data or .bss into would produce a firmware that faults before main. */
 MEMORY
 {
-  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
+  FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 768K
   RAM  (rwx) : ORIGIN = 0x20000000, LENGTH = 320K
 }
 
-/* The deployed-image window: sectors 6 and 7, 2 x 256 KB from 0x0808 0000 to the end of the part
-   (RM0385 Rev 9 section 3.3.1, Table 3). The FLASH region above ends exactly here, so the linker
-   cannot place a firmware byte inside the window that a deploy erases, and this is the one place
-   the window's address is written: the firmware reads both symbols as addresses. */
-_simage = 0x08080000;
-_image_len = 512K;
+/* The deployed-image window: sector 7, the part's last 256 KB, from 0x080C 0000 (RM0385 Rev 9
+   section 3.3.1, Table 3). One sector is the smallest window this part allows, because an erase
+   takes a whole sector, and it leaves the firmware the 768 KB below it. The FLASH region above
+   ends exactly here, so the linker cannot place a firmware byte inside the window that a deploy
+   erases, and this is the one place the window's address is written: the firmware reads both
+   symbols as addresses. */
+_simage = 0x080C0000;
+_image_len = 256K;
 
 /* USART1, the board's virtual COM port, is interrupt position 37 (RM0385 Rev 9 Table 44: vector
    address 0x0000 00D4 = 0x40 + 4 x 37). A firmware that receives on it defines `usart1_isr`; a

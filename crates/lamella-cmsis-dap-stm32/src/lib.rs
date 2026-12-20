@@ -266,14 +266,108 @@ const F0_SR_EOP: u32 = 1 << 5;
 /// tail into flash that was never erased. Nothing reports it: the trigger is simply "the firmware
 /// grew past what the table covers".
 ///
-/// A 2 MB dual-bank F4 (the F429ZI among them) has a SECOND bank of twelve more sectors that this
-/// table does not describe. An image inside the first megabyte is unaffected; a larger one needs
-/// the bank-2 geometry added rather than this table extended.
+/// A 2 MB STM32F42x or F43x (the F429ZI among them) has a SECOND bank of twelve more sectors. This
+/// table stays one bank's, and [`STM32F42X_SECTOR_SIZES_DUAL_BANK`] is the map of both.
 pub const STM32F4_SECTOR_SIZES: [usize; 12] = [
     16 * 1024, 16 * 1024, 16 * 1024, 16 * 1024,
     64 * 1024,
     128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024,
 ];
+
+/// Where an STM32F4 maps its main flash for a probe to write it: sector 0 begins at `0x0800 0000`
+/// in RM0090 Tables 5 and 6.
+pub const STM32F4_FLASH_BASE: u32 = 0x0800_0000;
+
+/// `DBGMCU_IDCODE` on an STM32F4, which RM0090 38.6.1 places "in the external PPB memory map at
+/// address 0xE0042000". An STM32F7 and an STM32L4 answer at the same address, and the `DEV_ID` read
+/// there tells the families apart.
+pub const STM32F4_DBGMCU_IDCODE: u32 = 0xE004_2000;
+
+/// The `DEV_ID` of the STM32F42x and F43x, `0x419`, with what it names (RM0090 38.6.1).
+///
+/// RM0090 gives the F405, F407, F415 and F417 the `DEV_ID` `0x413`, and that id is not listed here.
+/// Their flash is one bank, and no board in the catalog carries one of those parts.
+pub const STM32F4_PARTS: &[(u32, &str)] = &[(
+    0x419,
+    "an STM32F42x or F43x -- the DEV_ID, which every part in that group answers, not this board",
+)];
+
+/// `FLASH_OPTCR` on an STM32F42x or F43x: the register at offset `0x14` in the flash interface,
+/// whose registers begin at `0x4002 3C00` (RM0090 3.9.10, and Table 1 for the base).
+pub const STM32F4_OPTCR: u32 = 0x4002_3C14;
+
+/// `FLASH_OPTCR.DB1M`, bit 30 (RM0090 3.9.10). When it is set, the flash of a 1 MB STM32F42x or F43x
+/// is two banks of 512 KB, and bank 2's sectors are numbered 12 to 19 (RM0090 Table 7).
+pub const STM32F4_OPTCR_DB1M: u32 = 1 << 30;
+
+/// The sector sizes of a 2 MB STM32F42x or F43x, in address order from sector 0: two banks of 1 MB,
+/// each with four sectors of 16 KB, one of 64 KB and seven of 128 KB. Bank 2 begins at `0x0810 0000`
+/// with sector 12 (RM0090 Table 6).
+///
+/// **A SECTOR's NUMBER IN THIS MAP IS NOT THE VALUE AN ERASE WRITES FOR IT.** RM0090 3.9.8 commands
+/// sector 12 with the `SNB` value `0b10000`, so an erase writes [`stm32f42x_sector_field`] of the
+/// number.
+pub const STM32F42X_SECTOR_SIZES_DUAL_BANK: [usize; 24] = [
+    16 * 1024, 16 * 1024, 16 * 1024, 16 * 1024,
+    64 * 1024,
+    128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024,
+    16 * 1024, 16 * 1024, 16 * 1024, 16 * 1024,
+    64 * 1024,
+    128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024, 128 * 1024,
+];
+
+/// The value `FLASH_CR.SNB` takes to erase sector `sector` of an STM32F42x or F43x, or `None` for a
+/// sector number that no part of theirs has.
+///
+/// Bank 1's sectors 0 to 11 are commanded by their own numbers. Bank 2's sectors 12 to 23 are
+/// commanded as `0b10000` to `0b11011`, and RM0090 3.9.8 marks the values 12 to 15 "not allowed".
+#[must_use]
+pub fn stm32f42x_sector_field(sector: u32) -> Option<u32> {
+    match sector {
+        0..=11 => Some(sector),
+        12..=23 => Some(0b1_0000 | (sector - 12)),
+        _ => None,
+    }
+}
+
+/// Which sector map an STM32F42x or F43x is using, from the `DEV_ID` it answers, the flash it
+/// reports fitted (`fitted`, in bytes) and its `FLASH_OPTCR` (`optcr`).
+///
+/// A 2 MB part answers [`STM32F42X_SECTOR_SIZES_DUAL_BANK`]. A part of 1 MB or less answers
+/// [`STM32F4_SECTOR_SIZES`], one bank, whose walk is bounded by the flash the part reports. RM0090
+/// 3.4 gives two banks only to its 1 MB and 2 MB parts, and a 1 MB part has them only while `DB1M`
+/// is set.
+///
+/// # Errors
+/// For a `DEV_ID` that is not the F42x's and F43x's, and for a 1 MB part with `DB1M` set. That part's
+/// bank 2 is numbered from 12 (RM0090 Table 7), and the note in RM0090 3.9.10 says that an erase which
+/// commands its sector 12 as sector 8 is not performed. So its map is refused rather than walked by
+/// the one-bank numbering.
+pub fn stm32f4_sector_sizes(dev_id: u32, fitted: u32, optcr: u32) -> Result<&'static [usize], &'static str> {
+    const MEGABYTE: u32 = 1024 * 1024;
+    match dev_id {
+        0x419 if fitted > MEGABYTE => Ok(&STM32F42X_SECTOR_SIZES_DUAL_BANK[..]),
+        0x419 if fitted == MEGABYTE && optcr & STM32F4_OPTCR_DB1M != 0 => Err(
+            "this STM32F42x/F43x has 1 MB of flash and DB1M set in FLASH_OPTCR, so its flash is two banks whose sectors are numbered 0 to 7 and 12 to 19 -- a map this driver does not carry, so it refuses rather than erase by the one-bank numbering",
+        ),
+        0x419 => Ok(&STM32F4_SECTOR_SIZES[..]),
+        _ => Err("this part answers no DEV_ID of an STM32F42x or F43x, so its sector map is not known"),
+    }
+}
+
+/// Reads [`STM32F4_DBGMCU_IDCODE`], the flash size and [`STM32F4_OPTCR`] from the part, and answers
+/// its sector map. See [`stm32f4_sector_sizes`] for how the answer is chosen.
+///
+/// # Errors
+/// When a register cannot be read, and for the refusals [`stm32f4_sector_sizes`] makes.
+pub fn stm32f4_read_sector_sizes<A: TargetAccess>(
+    target: &mut A,
+) -> Result<&'static [usize], ProbeError> {
+    let (dev_id, _) = stm32_dev_id(target, STM32F4_DBGMCU_IDCODE)?;
+    let fitted = stm32_flash_size_bytes(target, STM32F4_FLASH_SIZE_REG)?;
+    let optcr = target.read_word(STM32F4_OPTCR)?;
+    stm32f4_sector_sizes(dev_id, fitted, optcr).map_err(ProbeError::Device)
+}
 
 /// The sector sizes of an STM32F74x/F75x with 1 MB of flash, in order from sector 0 (RM0385).
 ///
@@ -451,6 +545,27 @@ pub fn sectors_covering(len: usize, sizes: &[usize]) -> u32 {
 pub const STM32F0_PAGE: u32 = 2048;
 /// Where main flash is mapped.
 pub const STM32F0_FLASH_BASE: u32 = 0x0800_0000;
+
+/// `DBGMCU_IDCODE` on an STM32F0, at the peripheral address RM0091 32.4.1 gives it, "Address:
+/// 0x40015800". It is not the Cortex address an F4 or F7 answers at.
+pub const STM32F0_DBGMCU_IDCODE: u32 = 0x4001_5800;
+
+/// The `DEV_ID` values of the STM32F0 groups whose flash is in 2 KB pages, with what each names:
+/// `0x448` for the F07x and `0x442` for the F09x (RM0091 32.4.1, Table 138).
+///
+/// RM0091 3.2.1 gives the F07x and F09x pages of 2 Kbytes, and the F03x, F04x and F05x pages of
+/// 1 Kbyte. [`STM32F0_PAGE`] is 2 KB, so the 1 KB groups (`0x444`, `0x445` and `0x440`) are not
+/// listed: a walk at a 2 KB stride would erase every other page of theirs.
+pub const STM32F0_PARTS: &[(u32, &str)] = &[
+    (
+        0x448,
+        "an STM32F07x -- the DEV_ID, which every part in that group answers, not this board",
+    ),
+    (
+        0x442,
+        "an STM32F09x -- the DEV_ID, which every part in that group answers, not this board",
+    ),
+];
 
 /// The programming loader, assembled from `f0-loader.s` in this directory (`arm-none-eabi-as
 /// -mcpu=cortex-m0`), kept beside it so the machine code is reproducible rather than hand-encoded.
@@ -1288,6 +1403,67 @@ mod geometry_tests {
         for (id, _) in STM32F7_PARTS {
             assert!(stm32f7_sector_sizes(*id, reset).is_ok(), "{id:#x} is listed and has no map");
         }
+    }
+
+    /// **A SECTOR OF AN STM32F42x OR F43x IS COMMANDED BY THE `SNB` VALUE RM0090 GIVES IT, AND IN BANK
+    /// 2 THAT IS NOT THE SECTOR's NUMBER.** RM0090 3.9.8 gives sector 12 the value `0b10000` and
+    /// sector 23 `0b11011`, and it marks 12 to 15 "not allowed". Writing a bank-2 sector's own number
+    /// into the field would command a value the manual forbids.
+    #[test]
+    fn an_f42x_sector_is_commanded_by_the_field_value_rm0090_gives_it() {
+        for sector in 0..12 {
+            assert_eq!(stm32f42x_sector_field(sector), Some(sector), "bank 1's sector {sector}");
+        }
+        assert_eq!(stm32f42x_sector_field(12), Some(0b1_0000), "bank 2's first sector");
+        assert_eq!(stm32f42x_sector_field(23), Some(0b1_1011), "bank 2's last sector");
+        assert_eq!(stm32f42x_sector_field(24), None, "a 2 MB part has no sector 24");
+        for sector in 0..24 {
+            let field = stm32f42x_sector_field(sector).expect("every sector of a 2 MB part has a value");
+            assert!(!(12..=15).contains(&field), "sector {sector} would take {field}, which is not allowed");
+            assert!(field <= SNB_MAX, "sector {sector} fits the five-bit field");
+        }
+    }
+
+    /// **THE PART DECIDES THE MAP: ITS DEVICE ID, THE FLASH IT REPORTS, AND `DB1M`.** RM0090 3.4 gives
+    /// a 2 MB STM32F42x or F43x two banks of 1 MB, each four sectors of 16 KB, one of 64 KB and seven
+    /// of 128 KB, with bank 2 starting at sector 12 (Table 6). A 1 MB part is one bank of twelve
+    /// sectors while `DB1M` is clear. With `DB1M` set it is two banks of 512 KB, whose sectors are
+    /// numbered 0 to 7 and 12 to 19 (Table 7). That map is refused: an erase that commands its sector
+    /// 12 as sector 8 erases nothing, and the RM0090 3.9.10 note says so.
+    #[test]
+    fn an_f42x_sector_map_is_chosen_by_the_flash_it_reports_and_db1m() {
+        const MB: u32 = 1024 * 1024;
+        let reset = 0x0FFF_AAED;
+        let db1m = reset | STM32F4_OPTCR_DB1M;
+        let two = stm32f4_sector_sizes(0x419, 2 * MB, reset).expect("a 2 MB F429");
+        assert_eq!(two.len(), 24, "two banks of twelve sectors");
+        assert_eq!(two.iter().sum::<usize>(), 2 * MB as usize);
+        assert_eq!(&two[..12], &STM32F4_SECTOR_SIZES[..], "bank 1 is the one-bank map");
+        assert_eq!(&two[12..], &STM32F4_SECTOR_SIZES[..], "and bank 2 is the same map again");
+        assert_eq!(stm32f4_sector_sizes(0x419, 2 * MB, db1m), Ok(two));
+        assert_eq!(stm32f4_sector_sizes(0x419, MB, reset), Ok(&STM32F4_SECTOR_SIZES[..]));
+        assert!(
+            stm32f4_sector_sizes(0x419, MB, db1m).is_err(),
+            "a 1 MB part in two banks is refused rather than walked by the one-bank numbering"
+        );
+        assert_eq!(stm32f4_sector_sizes(0x419, MB / 2, db1m), Ok(&STM32F4_SECTOR_SIZES[..]));
+        for foreign in [0x413, 0x451] {
+            assert!(stm32f4_sector_sizes(foreign, 2 * MB, reset).is_err(), "{foreign:#x} has no map here");
+        }
+        for (id, _) in STM32F4_PARTS {
+            assert!(stm32f4_sector_sizes(*id, 2 * MB, reset).is_ok(), "{id:#x} is listed and has no map");
+        }
+    }
+
+    /// The F4's identity and option registers, pinned to RM0090 as literals.
+    #[test]
+    fn the_f4_registers_are_where_rm0090_puts_them() {
+        assert_eq!(STM32F4_DBGMCU_IDCODE, 0xE004_2000, "RM0090 38.6.1");
+        assert_eq!(STM32F4_FLASH_BASE, 0x0800_0000, "RM0090 Table 6, sector 0");
+        assert_eq!(STM32F4_OPTCR, 0x4002_3C14, "the flash interface at 0x40023C00, FLASH_OPTCR at 0x14");
+        assert_eq!(STM32F4_OPTCR_DB1M, 1 << 30, "RM0090 3.9.10, bit 30");
+        let listed: Vec<u32> = STM32F4_PARTS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(listed, [0x419], "RM0090 38.6.1 gives the F42x and F43x 0x419");
     }
 
     /// The watchdog freeze register and its two bits, pinned to both manuals as literals.

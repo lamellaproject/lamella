@@ -26,10 +26,10 @@ internal sealed class Rp2040GpioDriver : GpioDriver
     /// <summary>Reserves the pins whose bits are set, so <c>SetPinMode</c> refuses them. A board
     /// passes the lines it must keep -- its debug transport, a fixed peripheral's control pin --
     /// because only the board knows which those are.</summary>
-    /// <remarks>The Pico W is why this exists on this family. Its wireless part sits on GP23, GP24,
-    /// GP25 and GP29, and GP25 is the pin that drives the user LED on an RP2040 product carrying no
-    /// radio. So the line that blinks a Pico asserts the radio's chip select on a Pico W, from
-    /// identical source and with nothing to see.</remarks>
+    /// <remarks>A board may wire a radio to GP23, GP24, GP25 and GP29, while a board without a radio
+    /// may drive its user LED from GP25. Then a program that blinks that LED asserts the radio's chip
+    /// select when it runs on a board with the radio, and nothing visible happens. A board that wires
+    /// a radio reserves those pins.</remarks>
     public Rp2040GpioDriver(uint reserved)
     {
         _reserved = reserved;
@@ -47,11 +47,11 @@ internal sealed class Rp2040GpioDriver : GpioDriver
         _bankResetMask = Rp2040Instances.IO_BANK0_RESET_MASK | Rp2040Instances.PADS_BANK0_RESET_MASK;
     }
 
-    protected override int PinCount { get { return 30; } }
+    protected internal override int PinCount { get { return 30; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         if (IsReserved(pinNumber)) return;
 
@@ -72,7 +72,7 @@ internal sealed class Rp2040GpioDriver : GpioDriver
         return (_reserved & (1u << pinNumber)) != 0u;
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         if (IsReserved(pinNumber))
         {
@@ -100,31 +100,31 @@ internal sealed class Rp2040GpioDriver : GpioDriver
         else Mmio.Write32(_sioOeClr, mask);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         return ((Mmio.Read32(_sioOe) >> pinNumber) & 1u) != 0u ? PinMode.Output : PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         return (int)((Mmio.Read32(_sioIn) >> pinNumber) & 1u);
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         if ((bool)value) Mmio.Write32(_sioOutSet, 1u << pinNumber);
         else Mmio.Write32(_sioOutClr, 1u << pinNumber);
     }
 
-    protected override void Toggle(int pinNumber)
+    protected internal override void Toggle(int pinNumber)
     {
         Mmio.Write32(_sioOutXor, 1u << pinNumber);
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -135,7 +135,7 @@ internal sealed class Rp2040GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("RP2040 pin-change events are not implemented");

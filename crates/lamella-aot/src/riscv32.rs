@@ -57,11 +57,11 @@ pub enum LowerError {
     /// while this build cannot name `System.String`, so the ambient descriptor word would be laid 0
     /// and every string those seams return would carry a null descriptor.
     ///
-    /// **REFUSED ON THE HOST BECAUSE THE DEVICE CANNOT REPORT IT.** The archive is built `--release`
-    /// with `panic = "abort"` and a `loop {}` panic handler, so an assertion there cannot fail: it
-    /// either compiles out or converts a fault at a garbage PC into a hang at a known one. This is a
-    /// BUILD-WIRING fact, known at link time, in a process that has stderr and an exit code -- which
-    /// is the only place a guard for it can actually fire. The ARM twin
+    /// **REFUSED ON THE HOST, BECAUSE THE DEVICE COULD ONLY STOP ON IT.** The archive is built
+    /// `--release` with `panic = "abort"`, so a debug assertion there compiles out, and any other
+    /// assertion can only stop a device that is already running the program, with one line on its
+    /// console. This is a BUILD-WIRING fact, known at link time, in a process that has stderr and an
+    /// exit code -- which is the only place a guard for it can refuse the build. The ARM twin
     /// (`crate::arm32::LowerError::StringSeamWithoutDescriptor`) refuses on the same terms.
     ///
     /// Carries the seam that forced it, so the message names a member rather than a condition.
@@ -107,6 +107,12 @@ pub enum LowerError {
         /// The immediate it asked for.
         imm: i32,
     },
+    /// The object's `.debug_frame` would have a row inside an instruction rather than on one. A row
+    /// is placed by counting whole four-byte instructions, so the row cannot be expressed, and
+    /// rounding it would describe the frame at a different instruction. Every instruction this back
+    /// end emits is four bytes, so this refuses a defect in how the frame was recorded, not a
+    /// program.
+    FrameRowMisaligned(crate::dwarf::MisalignedFrameRow),
 }
 
 impl core::fmt::Display for LowerError {
@@ -169,6 +175,7 @@ impl core::fmt::Display for LowerError {
                  -2048..2047 a RISC-V load, store or `addi` holds -- encoded, it would reach a \
                  different address than the one meant",
             ),
+            LowerError::FrameRowMisaligned(row) => core::fmt::Display::fmt(row, f),
         }
     }
 }
@@ -740,10 +747,12 @@ type DescSym = (u32, u32, u32, u32);
 /// the slot to its descriptor so `S + A - P` reduces to `entry - type_desc`.
 type DescReloc = (u32, u32, i32);
 
-/// Where an allocation's `lamella_gc_alloc(size [a0], &TypeDesc [a1]) -> block* [a0]` call resolves.
-/// The flat image calls a FIXED absolute address (the runtime bump stub baked into the image); the
-/// relocatable object calls an EXTERN symbol the linker resolves against a gc_alloc provider object.
-/// `None` means no allocator is wired, so an allocation is rejected (loud).
+/// Where an allocation's `lamella_gc_alloc(payload_size [a0], &TypeDesc [a1]) -> payload* [a0]` call
+/// resolves. The allocator writes the descriptor pointer at `payload-4` for every object, as on ARM, so
+/// the emitted code asks for the payload alone and keeps the pointer it gets back. The flat image calls
+/// a FIXED absolute address (an allocator baked into the image); the relocatable object calls an
+/// EXTERN symbol the linker resolves against the object that provides the allocator. `None` means no
+/// allocator is wired, so an allocation is rejected (loud).
 #[derive(Clone, Copy)]
 enum AllocSite {
     /// No allocator wired: an `Alloc`/`AllocArray`/`AllocArray2D` is `Unsupported`.
@@ -842,10 +851,10 @@ fn clamp_rectangular_count(enc: &mut Encoder, count: Reg, rank: usize, element_s
     enc.bind_label(fits);
 }
 
-/// Emits the `lamella_gc_alloc` call (a0 = size, a1 = &TypeDesc already set by the caller; result in
-/// a0). The flat path calls the fixed runtime address via a scratch register; the object path emits an
-/// `R_RISCV_CALL_PLT` to the interned extern (like [`emit_call`] of a `CallNative`). No allocator wired
-/// is a loud `Unsupported`.
+/// Emits the `lamella_gc_alloc` call (a0 = the payload size and a1 = &TypeDesc, both set by the
+/// caller; the object comes back in a0 with its header already written). The flat path calls the fixed
+/// runtime address via a scratch register; the object path emits an `R_RISCV_CALL_PLT` to the interned
+/// extern (like [`emit_call`] of a `CallNative`). No allocator wired is a loud `Unsupported`.
 fn emit_alloc_call(
     enc: &mut Encoder,
     alloc: AllocSite,
@@ -906,16 +915,17 @@ pub fn lower_module_profile(
 }
 
 /// As [`lower_module`], but with the garbage-collected allocator threaded: `Alloc` lowers to a
-/// `lamella_gc_alloc(payload_size [a0], &TypeDesc [a1]) -> payload* [a0]` call at `alloc_addr`, and
-/// each function's emitted TypeDescs follow its code (addressed PC-relatively via `la`).
+/// `lamella_gc_alloc(payload_size [a0], &TypeDesc [a1]) -> payload* [a0]` call at `alloc_addr`, whose
+/// allocator writes each object's header, and each function's emitted TypeDescs follow its code
+/// (addressed PC-relatively via `la`).
 pub fn lower_module_gc(funcs: &[Function], alloc_addr: u32) -> Result<Vec<u8>, LowerError> {
     lower_module_gc_with_descriptors(funcs, alloc_addr, &[])
 }
 
 
-/// As [`lower_module_gc`], but also threading the per-type descriptors so a virtual type's `Alloc`
-/// lays its vtable + a descriptor and writes the descriptor pointer at `obj-4`, and `CallVirtual`
-/// dispatches through it. A plain type (no vtable) keeps the header-free layout.
+/// As [`lower_module_gc`], but also threading the per-type descriptors, so a virtual type's descriptor
+/// lays its vtable and `CallVirtual` dispatches through the descriptor pointer the allocator wrote at
+/// `obj-4`.
 pub fn lower_module_gc_with_descriptors(
     funcs: &[Function],
     alloc_addr: u32,
@@ -976,11 +986,13 @@ type LoweredModule = (
     Vec<DescSym>,
     Vec<DescReloc>,
     Vec<DescReloc>,
+    Vec<DescReloc>,
     Vec<Option<MethodRecordInfo>>,
     LibraryStubReport,
     Vec<Vec<(u32, u32)>>,
     Option<u32>,
     u32,
+    Vec<FrameFacts>,
 );
 
 /// One function's `.lamella_stackmaps` METHOD_SLOTS record material (the shared format in
@@ -997,6 +1009,90 @@ struct MethodRecordInfo {
     /// ([`crate::regalloc::Liveness::any_ref_live_across_safepoint`]) proves such a frame holds no
     /// live reference at any PC a walk can observe, so its record only carries the hop past it.
     roots: Vec<u16>,
+}
+
+/// What one function's code does to its frame, recorded as its prologue and each of its epilogues
+/// are emitted: each change at the position of the first instruction it holds for. The function's
+/// `.debug_frame` entry is built from it.
+///
+/// The positions are taken with `position()` while emitting, so once branch relaxation has run they
+/// are carried through [`lamella_asm_riscv32::shift_position`], as the line rows are. Recording
+/// binds no label, because binding one makes the encoder forget its last stack store, which the
+/// next reload of that slot is elided against, so a label could change the code.
+#[derive(Debug, Default)]
+struct FrameFacts {
+    /// The frame the prologue built, in bytes.
+    frame: u32,
+    /// Each register the prologue saved, with its slot's distance from the caller's stack pointer.
+    saves: Vec<(u8, i32)>,
+    /// Where the caller's stack pointer is after each instruction that moved it: `(position, bytes
+    /// above the stack pointer)`.
+    transitions: Vec<(u32, u32)>,
+    /// Each save and restore, at the position it takes effect.
+    rules: Vec<(u32, crate::dwarf::RegisterChange)>,
+}
+
+impl FrameFacts {
+    /// The prologue's `frame_alloc` has just been emitted.
+    fn allocated(&mut self, enc: &Encoder, frame: usize) {
+        self.frame = frame as u32;
+        self.transitions.push((enc.position(), self.frame));
+    }
+
+    /// The prologue has just stored `register`, which still holds the caller's value, `offset` bytes
+    /// above the stack pointer.
+    fn saved(&mut self, enc: &Encoder, register: Reg, offset: i32) {
+        let (register, offset) = (register.number(), offset - self.frame as i32);
+        self.saves.push((register, offset));
+        self.rules
+            .push((enc.position(), crate::dwarf::RegisterChange::Saved { register, offset }));
+    }
+
+    /// An epilogue's `frame_free` has just been emitted, after the epilogue reloaded every saved
+    /// register: the stack pointer is the caller's again, and each register holds the caller's
+    /// value. Its slot now lies below the stack pointer, where no frame is.
+    fn freed(&mut self, enc: &Encoder) {
+        let at = enc.position();
+        self.transitions.push((at, 0));
+        self.rules.extend(
+            self.saves
+                .iter()
+                .map(|&(register, _)| (at, crate::dwarf::RegisterChange::Restored { register })),
+        );
+    }
+
+    /// A `ret` has just been emitted. The code after it belongs to another path, which still has the
+    /// frame the prologue built and every save it made.
+    fn returned(&mut self, enc: &Encoder) {
+        if self.frame == 0 {
+            return;
+        }
+        let at = enc.position();
+        self.transitions.push((at, self.frame));
+        self.rules.extend(self.saves.iter().map(|&(register, offset)| {
+            (at, crate::dwarf::RegisterChange::Saved { register, offset })
+        }));
+    }
+
+    /// Carries every position through the insertions branch relaxation made.
+    fn shift(&mut self, shifts: &[(u32, u32)]) {
+        for (at, _) in &mut self.transitions {
+            *at = lamella_asm_riscv32::shift_position(shifts, *at);
+        }
+        for (at, _) in &mut self.rules {
+            *at = lamella_asm_riscv32::shift_position(shifts, *at);
+        }
+    }
+
+    /// The function's frame description, with its positions made relative to its entry at `start`.
+    fn function_frame(&self, start: u32, code_size: u32) -> crate::dwarf::FunctionFrame {
+        crate::dwarf::FunctionFrame {
+            code_size,
+            transitions: self.transitions.iter().map(|&(at, cfa)| (at - start, cfa)).collect(),
+            saved: Vec::new(),
+            rules: self.rules.iter().map(|&(at, change)| (at - start, change)).collect(),
+        }
+    }
 }
 
 /// One emitted type descriptor for an allocated reference type. The vtable is laid BEFORE the
@@ -1064,14 +1160,17 @@ fn lower_module_to_image(
     let mut call_relocs: Vec<(u32, u32)> = Vec::new();
     let mut desc_relocs: Vec<DescReloc> = Vec::new();
     let mut abs_desc_relocs: Vec<DescReloc> = Vec::new();
+    let mut if_kept_desc_relocs: Vec<DescReloc> = Vec::new();
     let string_header: Option<u32> = string_handle.filter(|_| relocate);
     let mut type_descs: TypeDescs = Vec::new();
     let mut type_desc_labels: Vec<(TypeHandle, Label)> = Vec::new();
     let mut method_records: Vec<Option<MethodRecordInfo>> = Vec::with_capacity(funcs.len());
     let mut stub_report: LibraryStubReport = Vec::new();
     let mut method_lines: Vec<Vec<(u32, u32)>> = Vec::with_capacity(funcs.len());
+    let mut method_frames: Vec<FrameFacts> = Vec::with_capacity(funcs.len());
     for (index, func) in funcs.iter().enumerate() {
         enc.bind_label(func_labels[index]);
+        let mut frame = FrameFacts::default();
         offsets.push(enc.position());
         let source_map = debug
             .and_then(|d| d.source_maps.get(index))
@@ -1109,6 +1208,7 @@ fn lower_module_to_image(
                     relocate,
                     source_map,
                     &mut Vec::new(),
+                    &mut FrameFacts::default(),
                 )
                 .map(|_| ())
             };
@@ -1135,6 +1235,7 @@ fn lower_module_to_image(
                         relocate,
                         source_map,
                         &mut lines,
+                        &mut frame,
                     )
                     .expect("a method that lowered in the dry run lowers for real"),
                 );
@@ -1157,9 +1258,11 @@ fn lower_module_to_image(
                 relocate,
                 source_map,
                 &mut lines,
+                &mut frame,
             )?);
         }
         method_lines.push(lines);
+        method_frames.push(frame);
     }
     let mut code_end = enc.position();
     let names_want_header = !cfg!(feature = "strip-type-names")
@@ -1236,7 +1339,7 @@ fn lower_module_to_image(
     });
     if tolerant {
         for meta in descriptors {
-            let Some(words) = meta.words.as_deref().filter(|_| meta.exported) else {
+            let Some(words) = meta.words.as_deref().filter(|_| meta.exported && !meta.laid_by_owner) else {
                 continue;
             };
             let vtable = descriptor_vtable(descriptors, meta.handle, externs);
@@ -1267,6 +1370,7 @@ fn lower_module_to_image(
                 }
             }
         }
+        lay_base_chains(&mut enc, descriptors, &mut type_descs, &mut type_desc_labels, externs, relocate);
     }
     let mut arrayi = 0;
     while arrayi < type_descs.len() {
@@ -1330,6 +1434,7 @@ fn lower_module_to_image(
             relocate,
             desc_relocs: &mut desc_relocs,
             abs_desc_relocs: &mut abs_desc_relocs,
+            if_kept_desc_relocs: &mut if_kept_desc_relocs,
             type_names,
             string_header: name_header,
             type_header: relocate.then_some(type_handle).flatten(),
@@ -1368,10 +1473,16 @@ fn lower_module_to_image(
         for (at, _, _) in &mut abs_desc_relocs {
             *at = lamella_asm_riscv32::shift_position(shifts, *at);
         }
+        for (at, _, _) in &mut if_kept_desc_relocs {
+            *at = lamella_asm_riscv32::shift_position(shifts, *at);
+        }
         for lines in &mut method_lines {
             for (at, _) in lines.iter_mut() {
                 *at = lamella_asm_riscv32::shift_position(shifts, *at);
             }
+        }
+        for frame in &mut method_frames {
+            frame.shift(shifts);
         }
         if let Some(at) = &mut string_typedesc_position {
             *at = lamella_asm_riscv32::shift_position(shifts, *at);
@@ -1385,11 +1496,13 @@ fn lower_module_to_image(
         desc_syms,
         desc_relocs,
         abs_desc_relocs,
+        if_kept_desc_relocs,
         method_records,
         stub_report,
         method_lines,
         string_typedesc_position,
         code_end,
+        method_frames,
     ))
 }
 
@@ -1409,8 +1522,9 @@ fn lower_module_to_image(
 /// ACROSS the link at an inherited library virtual, and `--gc-sections` keeps/drops each descriptor by
 /// reachability. An `Alloc`/`TypeDescAddr` reaches its descriptor through a per-function REL_DESC pool
 /// word (`emit_desc_words_addr`), not a bare `la`, so the collector follows the Alloc -> descriptor edge.
-/// Thus a dispatched/cast type's `Alloc` writes its `obj-4` descriptor pointer and `CallVirtual`/
-/// `CallInterface`/`castclass` work over the link AND survive a gc re-layout. Pass `&[]` for no dispatch.
+/// Thus a dispatched/cast type's `Alloc` hands the allocator the descriptor it writes at `obj-4`, and
+/// `CallVirtual`/`CallInterface`/`castclass` work over the link AND survive a gc re-layout. Pass `&[]`
+/// for no dispatch.
 pub fn lower_object(
     funcs: &[Function],
     names: &[&str],
@@ -1678,11 +1792,13 @@ fn lower_object_relocatable(
         desc_syms,
         desc_relocs,
         abs_desc_relocs,
+        if_kept_desc_relocs,
         method_records,
         stub_report,
         method_lines,
         string_typedesc_position,
         code_end,
+        method_frames,
     ) = lower_module_to_image(
         &program,
         alloc,
@@ -1762,6 +1878,7 @@ fn lower_object_relocatable(
     let mut undef_desc_handles: Vec<u32> = desc_relocs
         .iter()
         .chain(abs_desc_relocs.iter())
+        .chain(if_kept_desc_relocs.iter())
         .filter(|&&(_, target, _)| target & DESC_SYMBOL_FLAG != 0)
         .map(|&(_, target, _)| target & !DESC_SYMBOL_FLAG)
         .filter(|handle| !desc_index.iter().any(|(h, _, _)| h == handle))
@@ -1870,6 +1987,11 @@ fn lower_object_relocatable(
             abs_desc_relocs
                 .iter()
                 .map(|r| (r, lamella_elf::riscv::R_RISCV_32)),
+        )
+        .chain(
+            if_kept_desc_relocs
+                .iter()
+                .map(|r| (r, lamella_elf::riscv::R_LAMELLA_ABS32_IF_KEPT)),
         )
     {
         let (symbol, final_addend) = if target & DESC_SYMBOL_FLAG != 0 {
@@ -2024,8 +2146,21 @@ fn lower_object_relocatable(
                 let span = Some(offsets[last] + symbols[last].size - offsets[first]);
                 let line = crate::dwarf::line_program(dbg.unit_name, &functions);
                 let (info, abbrev, loclists) =
-                    crate::dwarf::compilation_unit(dbg.unit_name, dbg.producer, span, &functions);
-                let generated = [line, info, abbrev, loclists];
+                    crate::dwarf::compilation_unit(
+                        crate::dwarf::Target::Riscv32,
+                        dbg.unit_name,
+                        dbg.producer,
+                        span,
+                        &functions,
+                    );
+                let frames: Vec<crate::dwarf::FunctionFrame> = method_frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, facts)| facts.function_frame(offsets[index], symbols[index].size))
+                    .collect();
+                let frame = crate::dwarf::frame_section(crate::dwarf::Target::Riscv32, &frames)
+                    .map_err(LowerError::FrameRowMisaligned)?;
+                let generated = [line, info, abbrev, frame, loclists];
                 let first_section_symbol = symbols.len() as u32;
                 for i in 0..generated.len() {
                     symbols.push(lamella_elf::Symbol {
@@ -2043,7 +2178,11 @@ fn lower_object_relocatable(
                         let code = section.code_relocs.iter().map(|(at, function)| {
                             lamella_elf::Relocation {
                                 offset: *at,
-                                symbol: described[*function].0 as u32,
+                                symbol: if section.name == ".debug_frame" {
+                                    *function as u32
+                                } else {
+                                    described[*function].0 as u32
+                                },
                                 kind: lamella_elf::riscv::R_RISCV_32,
                                 addend: crate::dwarf::site_addend(section, *at),
                             }
@@ -2117,6 +2256,7 @@ fn lower_function(
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
+    frame_facts: &mut FrameFacts,
 ) -> Result<Option<MethodRecordInfo>, LowerError> {
     let start = enc.position();
     let record = lower_function_body(
@@ -2136,6 +2276,7 @@ fn lower_function(
         relocate,
         source_map,
         line_table,
+        frame_facts,
     )?;
     match enc.unencodable_immediate() {
         Some((at, imm)) if at >= start => Err(LowerError::ImmediateOutOfRange { at, imm }),
@@ -2166,6 +2307,7 @@ fn lower_function_body(
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
+    frame_facts: &mut FrameFacts,
 ) -> Result<Option<MethodRecordInfo>, LowerError> {
     if let Some(call) = big_struct_result_without_sret(func) {
         return Err(LowerError::BigStructResultUnsupported { call });
@@ -2258,6 +2400,7 @@ fn lower_function_body(
             relocate,
             source_map,
             line_table,
+            frame_facts,
         );
     }
     let reg = |v: ValueId| pool[v.index()];
@@ -2271,14 +2414,17 @@ fn lower_function_body(
 
     if frame > 0 {
         frame_alloc(enc, frame);
+        frame_facts.allocated(enc, frame);
     }
     let mut offset = 0i32;
     if has_calls {
         slot_store(enc, Reg::RA, offset);
+        frame_facts.saved(enc, Reg::RA, offset);
         offset += 4;
     }
     for &r in used {
         slot_store(enc, r, offset);
+        frame_facts.saved(enc, r, offset);
         offset += 4;
     }
     let entry = &func.blocks[func.entry.index()];
@@ -2334,8 +2480,10 @@ fn lower_function_body(
                 }
                 if frame > 0 {
                     frame_free(enc, frame);
+                    frame_facts.freed(enc);
                 }
                 enc.ret();
+                frame_facts.returned(enc);
             }
             Some(Terminator::Jump { target, args }) => {
                 let params = &func
@@ -2391,8 +2539,10 @@ fn lower_function_body(
             }
             if frame > 0 {
                 frame_free(enc, frame);
+                frame_facts.freed(enc);
             }
             enc.ret();
+            frame_facts.returned(enc);
         })?;
         for ((target, addend), label) in &statics_ptr_pool {
             enc.bind_label(*label);
@@ -2803,6 +2953,7 @@ fn lower_function_spilled(
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
+    frame_facts: &mut FrameFacts,
 ) -> Result<Option<MethodRecordInfo>, LowerError> {
     let saves_scratch = matches!(profile, RiscvProfile::Rv32ec);
     let local_memory = if func.uses_local_memory() {
@@ -2914,12 +3065,15 @@ fn lower_function_spilled(
 
     if frame > 0 {
         frame_alloc(enc, frame);
+        frame_facts.allocated(enc, frame);
     }
     if has_calls {
         slot_store(enc, Reg::RA, ra_off);
+        frame_facts.saved(enc, Reg::RA, ra_off);
     }
     if saves_scratch {
         slot_store(enc, spilled_scratch(profile), scratch_off);
+        frame_facts.saved(enc, spilled_scratch(profile), scratch_off);
     }
     if local_memory.is_some() {
         slot_store(enc, Reg::ZERO, local_head);
@@ -3049,8 +3203,10 @@ fn lower_function_spilled(
                 }
                 if frame > 0 {
                     frame_free(enc, frame);
+                    frame_facts.freed(enc);
                 }
                 enc.ret();
+                frame_facts.returned(enc);
             }
             Some(Terminator::Jump { target, args }) => {
                 let params = &func
@@ -3129,42 +3285,20 @@ fn lower_function_spilled(
             }
             if frame > 0 {
                 frame_free(enc, frame);
+                frame_facts.freed(enc);
             }
             enc.ret();
+            frame_facts.returned(enc);
         })?;
     }
-    let mut ancestor = 0;
-    while ancestor < type_desc_labels.len() {
-        let handle = type_desc_labels[ancestor].0;
-        let meta = descriptors.iter().find(|d| d.handle == handle);
-        if let Some(pointee) = meta.and_then(|m| m.pointee) {
-            if crate::resolver::reference_handle_parts(pointee).is_none() {
-                descriptor_label(enc, pointee, descriptors, 0, &[], type_descs, type_desc_labels, externs);
-            }
-        } else if let Some(base) = meta.and_then(|m| m.base) {
-            if crate::resolver::reference_handle_parts(base).is_none()
-                && !type_desc_labels.iter().any(|(h, _)| *h == base)
-            {
-                let label = enc.new_label();
-                type_descs.push(DescEmit {
-                    label,
-                    vtable: Vec::new(),
-                    words: alloc::vec![0, 0, descriptor_tag(descriptors, base), 0],
-                    itable: Vec::new(),
-                    base: descriptors
-                        .iter()
-                        .find(|d| d.handle == base)
-                        .and_then(TypeMeta::descriptor_link),
-                    element: None,
-                });
-                type_desc_labels.push((base, label));
-            }
-        }
-        ancestor += 1;
-    }
+    lay_base_chains(enc, descriptors, type_descs, type_desc_labels, externs, relocate);
     for (handle, label) in &desc_ptr_pool {
         enc.bind_label(*label);
-        desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | handle.0, 0));
+        let vtable_bytes = descriptors
+            .iter()
+            .find(|meta| meta.handle == *handle && meta.laid_by_owner)
+            .map_or(0, |meta| meta.vtable.len() as i32 * 4);
+        desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | handle.0, vtable_bytes));
         enc.emit_word(0);
     }
     for (func_index, label) in &func_ptr_pool {
@@ -3611,10 +3745,6 @@ fn lower_inst_spilled(
                     l
                 }
             };
-            let has_descriptor = descriptors
-                .iter()
-                .find(|d| d.handle == *handle)
-                .is_some_and(|m| !m.vtable.is_empty() || !m.itable.is_empty());
             slot_load(enc, t0, slot(*dim0));
             slot_load(enc, t1, slot(*dim1));
             emit_soft_mul32(enc, t2, t0, t1, scratch, profile);
@@ -3625,14 +3755,9 @@ fn lower_inst_spilled(
                 enc.li(t1, *element_size as i32);
                 enc.mul(t2, t2, t1);
             }
-            enc.addi(Reg::A0, t2, if has_descriptor { 12 } else { 8 });
+            enc.addi(Reg::A0, t2, 8);
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            if has_descriptor {
-                emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-                enc.sw(t1, Reg::A0, 0);
-                enc.addi(Reg::A0, Reg::A0, 4);
-            }
             slot_load(enc, t0, slot(*dim0));
             enc.sw(t0, Reg::A0, 0);
             slot_load(enc, t0, slot(*dim1));
@@ -3754,10 +3879,6 @@ fn lower_inst_spilled(
                     l
                 }
             };
-            let has_descriptor = descriptors
-                .iter()
-                .find(|d| d.handle == *handle)
-                .is_some_and(|m| !m.vtable.is_empty() || !m.itable.is_empty());
             slot_load(enc, t0, slot(dims[0]));
             for d in &dims[1..] {
                 slot_load(enc, t1, slot(*d));
@@ -3770,14 +3891,9 @@ fn lower_inst_spilled(
                 enc.li(t1, *element_size as i32);
                 enc.mul(t0, t0, t1);
             }
-            enc.addi(Reg::A0, t0, if has_descriptor { header + 4 } else { header });
+            enc.addi(Reg::A0, t0, header);
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            if has_descriptor {
-                emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-                enc.sw(t1, Reg::A0, 0);
-                enc.addi(Reg::A0, Reg::A0, 4);
-            }
             for (k, d) in dims.iter().enumerate() {
                 slot_load(enc, t0, slot(*d));
                 enc.sw(t0, Reg::A0, 4 * k as i32);
@@ -3913,7 +4029,18 @@ fn lower_inst_spilled(
         }
         Inst::FieldLoad { base, offset } => {
             let ptr = is_pointer(value_types, *base);
-            if let Some((full_words, rem)) = value_type_copy_extent(value_types, result) {
+            if let Some((size, align)) = struct_under_a_word(value_types, result) {
+                let from = if ptr {
+                    slot_load(enc, t0, slot(*base));
+                    emit_null_test(enc, value_types, *base, t0, stubs);
+                    *offset
+                } else {
+                    slot_addr(enc, t0, slot(*base) + *offset as i32);
+                    0
+                };
+                slot_addr(enc, t2, slot(result));
+                copy_struct_by_units(enc, (t2, 0), (t0, from), (size, align), t1, profile);
+            } else if let Some((full_words, rem)) = value_type_copy_extent(value_types, result) {
                 if ptr {
                     slot_load(enc, t0, slot(*base));
                     emit_null_test(enc, value_types, *base, t0, stubs);
@@ -3953,7 +4080,18 @@ fn lower_inst_spilled(
             value,
         } => {
             let ptr = is_pointer(value_types, *base);
-            if let Some((full_words, rem)) = value_type_copy_extent(value_types, *value) {
+            if let Some((size, align)) = struct_under_a_word(value_types, *value) {
+                let to = if ptr {
+                    slot_load(enc, t0, slot(*base));
+                    emit_null_test(enc, value_types, *base, t0, stubs);
+                    *offset
+                } else {
+                    slot_addr(enc, t0, slot(*base) + *offset as i32);
+                    0
+                };
+                slot_addr(enc, t2, slot(*value));
+                copy_struct_by_units(enc, (t0, to), (t2, 0), (size, align), t1, profile);
+            } else if let Some((full_words, rem)) = value_type_copy_extent(value_types, *value) {
                 if ptr {
                     slot_load(enc, t0, slot(*base));
                     emit_null_test(enc, value_types, *base, t0, stubs);
@@ -4125,10 +4263,6 @@ fn lower_inst_spilled(
             payload_size,
             ref_offsets,
         } => {
-            let has_descriptor = descriptors
-                .iter()
-                .find(|d| d.handle == *handle)
-                .is_some_and(|m| !m.vtable.is_empty() || !m.itable.is_empty());
             let desc_label = descriptor_label(
                 enc,
                 *handle,
@@ -4139,17 +4273,9 @@ fn lower_inst_spilled(
                 type_desc_labels,
                 externs,
             );
-            enc.li(
-                Reg::A0,
-                (*payload_size + if has_descriptor { 4 } else { 0 }) as i32,
-            );
+            enc.li(Reg::A0, *payload_size as i32);
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            if has_descriptor {
-                emit_desc_words_addr(enc, t0, t1, *handle, desc_label, desc_ptr_pool, relocate);
-                enc.sw(t0, Reg::A0, 0);
-                enc.addi(Reg::A0, Reg::A0, 4);
-            }
             slot_store(enc, Reg::A0, slot(result));
         }
         Inst::AllocLike {
@@ -4158,12 +4284,8 @@ fn lower_inst_spilled(
         } => {
             slot_load(enc, t0, slot(*proto));
             enc.lw(Reg::A1, t0, -4);
-            enc.li(Reg::A0, (*payload_size + 4) as i32);
+            enc.li(Reg::A0, *payload_size as i32);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            slot_load(enc, t0, slot(*proto));
-            enc.lw(t1, t0, -4);
-            enc.sw(t1, Reg::A0, 0);
-            enc.addi(Reg::A0, Reg::A0, 4);
             slot_store(enc, Reg::A0, slot(result));
         }
         Inst::AllocDescribed {
@@ -4172,11 +4294,7 @@ fn lower_inst_spilled(
         } => {
             slot_load(enc, Reg::A1, slot(*descriptor));
             slot_load(enc, Reg::A0, slot(*payload_size));
-            enc.addi(Reg::A0, Reg::A0, 4);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            slot_load(enc, t0, slot(*descriptor));
-            enc.sw(t0, Reg::A0, 0);
-            enc.addi(Reg::A0, Reg::A0, 4);
             slot_store(enc, Reg::A0, slot(result));
         }
         Inst::AllocArray {
@@ -4213,10 +4331,6 @@ fn lower_inst_spilled(
                     l
                 }
             };
-            let has_descriptor = descriptors
-                .iter()
-                .find(|d| d.handle == *handle)
-                .is_some_and(|m| !m.vtable.is_empty() || !m.itable.is_empty());
             slot_load(enc, t0, slot(*length));
             if element_size.is_power_of_two() {
                 enc.slli(t0, t0, element_size.trailing_zeros());
@@ -4224,14 +4338,9 @@ fn lower_inst_spilled(
                 enc.li(t1, *element_size as i32);
                 enc.mul(t0, t0, t1);
             }
-            enc.addi(Reg::A0, t0, if has_descriptor { 8 } else { 4 });
+            enc.addi(Reg::A0, t0, 4);
             emit_desc_words_addr(enc, Reg::A1, t0, *handle, desc_label, desc_ptr_pool, relocate);
             emit_alloc_call(enc, alloc, func_labels, relocs, relocate, stubs, exhausted)?;
-            if has_descriptor {
-                emit_desc_words_addr(enc, t1, t0, *handle, desc_label, desc_ptr_pool, relocate);
-                enc.sw(t1, Reg::A0, 0);
-                enc.addi(Reg::A0, Reg::A0, 4);
-            }
             slot_load(enc, t0, slot(*length));
             enc.sw(t0, Reg::A0, 0);
             slot_store(enc, Reg::A0, slot(result));
@@ -5029,9 +5138,9 @@ fn descriptor_vtable(
 /// per-slot addend pins the slot to its descriptor so the linker's `S + A - P` reduces to `entry - desc`.
 ///
 /// Everything that is not the descriptor list itself rides [`DescEmitCtx`]: the metadata the words
-/// are built from, the two relocation sinks (descriptor-RELATIVE and ABSOLUTE -- a name's object
-/// header is read from `[obj - 4]` by code holding only the pointer, so it cannot be relative), and
-/// the name-word inputs.
+/// are built from, the three relocation sinks (descriptor-RELATIVE, ABSOLUTE -- a name's object
+/// header is read from `[obj - 4]` by code holding only the pointer, so it cannot be relative -- and
+/// ABSOLUTE WITHOUT KEEPING, a `Type` object's header), and the name-word inputs.
 struct DescEmitCtx<'a> {
     /// The per-type metadata the words, vtable, itable and NAME are read from.
     descriptors: &'a [TypeMeta],
@@ -5041,6 +5150,11 @@ struct DescEmitCtx<'a> {
     desc_relocs: &'a mut Vec<DescReloc>,
     /// ABSOLUTE relocations -- only a name string's object header, which has no second term to add.
     abs_desc_relocs: &'a mut Vec<DescReloc>,
+    /// ABSOLUTE relocations that do not keep their target -- only a `Type` object's header, which
+    /// names the class `Type` objects dispatch as. The code that hands a `Type` object out keeps
+    /// that class; an image that makes none keeps neither the class nor what only the class keeps,
+    /// and its headers are 0.
+    if_kept_desc_relocs: &'a mut Vec<DescReloc>,
     /// Whether names are laid at all (`strip-type-names` clears it). The WORD is laid either way.
     type_names: bool,
     /// `System.String`'s handle for a name's object header; `None` on the flat path.
@@ -5062,6 +5176,7 @@ fn emit_descriptors(
         relocate,
         desc_relocs,
         abs_desc_relocs,
+        if_kept_desc_relocs,
         type_names,
         string_header,
         type_header,
@@ -5179,12 +5294,19 @@ fn emit_descriptors(
             Some(label) => enc.emit_word_diff(desc.label, label),
             None => enc.emit_word(0),
         }
-        // The canonical Type object follows the name word. Its payload holds a
-        // relative descriptor link and the kind used by BaseType and unboxing.
-        // The flat image has no System.Type descriptor and writes a zero header.
+        // The canonical Type object follows the name word. Its header names the
+        // class Type objects dispatch as. Its payload holds a relative descriptor
+        // link and the kind used by BaseType and unboxing. The flat image has no
+        // System.Type descriptor and writes a zero header.
+        //
+        // The header word does not keep that class in the image. Only the code
+        // that hands a Type object out keeps it, so an image that makes no Type
+        // object carries neither the class nor what only the class keeps, and
+        // every header in it is 0. Nothing in such an image reads one: an unbox
+        // check reads only the kind.
         match type_header {
             Some(type_handle) => {
-                abs_desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | type_handle, 0));
+                if_kept_desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | type_handle, 0));
                 enc.emit_word(0);
             }
             None => enc.emit_word(0),
@@ -5327,6 +5449,56 @@ fn emit_desc_words_addr(
 /// `descriptors`; a cast-target-only type (never allocated) passes `payload_size = 0` and no
 /// ref_offsets. The emission loop lays each entry's vtable before and itable after.
 #[allow(clippy::too_many_arguments)]
+/// Lays a descriptor for every base that a laid descriptor's chain names and nothing laid yet, so that a
+/// `CastClassScan` can walk the whole chain. The list grows while it is walked: a new base's own base is
+/// visited in turn. A base that a reference declares is left to its owner's descriptor, across the link.
+///
+/// An ordinary base takes a stand-in with its tag alone, because no object has such a descriptor. An
+/// instantiation's is laid whole on the object path: its descriptor has one symbol in every object of a link,
+/// and each object counts the table before the words in its own copy.
+fn lay_base_chains(
+    enc: &mut Encoder,
+    descriptors: &[TypeMeta],
+    type_descs: &mut TypeDescs,
+    type_desc_labels: &mut Vec<(TypeHandle, Label)>,
+    externs: &mut Vec<alloc::string::String>,
+    relocate: bool,
+) {
+    let mut ancestor = 0;
+    while ancestor < type_desc_labels.len() {
+        let handle = type_desc_labels[ancestor].0;
+        let meta = descriptors.iter().find(|d| d.handle == handle);
+        if let Some(pointee) = meta.and_then(|m| m.pointee) {
+            if crate::resolver::reference_handle_parts(pointee).is_none() {
+                descriptor_label(enc, pointee, descriptors, 0, &[], type_descs, type_desc_labels, externs);
+            }
+        } else if let Some(base) = meta.and_then(|m| m.base) {
+            if crate::resolver::reference_handle_parts(base).is_none()
+                && !type_desc_labels.iter().any(|(h, _)| *h == base)
+            {
+                if relocate && crate::resolver::assembly_independent_handle(base) {
+                    descriptor_label(enc, base, descriptors, 0, &[], type_descs, type_desc_labels, externs);
+                } else {
+                    let label = enc.new_label();
+                    type_descs.push(DescEmit {
+                        label,
+                        vtable: Vec::new(),
+                        words: alloc::vec![0, 0, descriptor_tag(descriptors, base), 0],
+                        itable: Vec::new(),
+                        base: descriptors
+                            .iter()
+                            .find(|d| d.handle == base)
+                            .and_then(TypeMeta::descriptor_link),
+                        element: None,
+                    });
+                    type_desc_labels.push((base, label));
+                }
+            }
+        }
+        ancestor += 1;
+    }
+}
+
 fn descriptor_label(
     enc: &mut Encoder,
     handle: TypeHandle,
@@ -5348,6 +5520,9 @@ fn descriptor_label(
         return type_desc_labels[at].1;
     }
     let label = enc.new_label();
+    if descriptors.iter().any(|d| d.handle == handle && d.laid_by_owner) {
+        return label;
+    }
     let known_header = descriptors
         .iter()
         .find(|d| d.handle == handle)
@@ -5438,6 +5613,68 @@ fn value_type_copy_extent(value_types: &[MirType], value: ValueId) -> Option<(u3
         Some(MirType::ValueType { size, .. }) => Some((size / 4, size % 4)),
         _ => None,
     }
+}
+
+/// The size and the alignment of a struct value whose alignment is less than a word, or `None` for any
+/// other value. An instance of one may start at an address that is no multiple of four, so its copy to
+/// or from memory goes by [`copy_struct_by_units`] and not by words.
+fn struct_under_a_word(value_types: &[MirType], value: ValueId) -> Option<(u32, u32)> {
+    match value_types.get(value.index()) {
+        Some(MirType::ValueType { size, align, .. }) if *align < 4 => Some((*size, *align)),
+        _ => None,
+    }
+}
+
+/// The most units [`copy_struct_by_units`] copies one after the other, at eight bytes of code each. A
+/// longer copy is [`emit_copy_block`]'s loop.
+const INLINE_COPY_UNITS: u32 = 8;
+
+/// Copies a struct of `size` bytes whose alignment is less than a word from `src + src_offset` to
+/// `dst + dst_offset`: by halfwords when it is aligned to two bytes, else by bytes.
+///
+/// Such a struct may start at any multiple of its alignment, and what a RISC-V core does with a load or
+/// a store at an address its width does not divide is the execution environment's to say (RISC-V
+/// Unprivileged ISA, 2.6, Load and Store Instructions). The RP2350's cores raise an exception on every
+/// one (RP2350 datasheet, 3.8, the MCAUSE register: "Hazard3 requires natural alignment of all
+/// accesses"), so no copy here makes one.
+///
+/// `dst` and `src` hold scratch copies of the two addresses, which the copy may move; `data` is a third
+/// scratch register.
+fn copy_struct_by_units(
+    enc: &mut Encoder,
+    (dst, dst_offset): (Reg, u32),
+    (src, src_offset): (Reg, u32),
+    (size, align): (u32, u32),
+    data: Reg,
+    profile: RiscvProfile,
+) {
+    let far = spilled_scratch(profile);
+    let unit = if align >= 2 && size % 2 == 0 { 2 } else { 1 };
+    if size / unit <= INLINE_COPY_UNITS {
+        for at in (0..size).step_by(unit as usize) {
+            let (from, load) = pointer_operand(enc, src, (src_offset + at) as i32, far);
+            if unit == 2 {
+                enc.lhu(data, from, load);
+            } else {
+                enc.lbu(data, from, load);
+            }
+            let (to, store) = pointer_operand(enc, dst, (dst_offset + at) as i32, far);
+            if unit == 2 {
+                enc.sh(data, to, store);
+            } else {
+                enc.sb(data, to, store);
+            }
+        }
+        return;
+    }
+    for (base, offset) in [(src, src_offset), (dst, dst_offset)] {
+        if offset != 0 {
+            enc.li(far, offset as i32);
+            enc.add(base, base, far);
+        }
+    }
+    enc.li(data, size as i32);
+    emit_copy_block(enc, dst, src, data, profile);
 }
 
 /// The number of 4-byte words a value occupies in the argument/return registers: 2 for an int64 or a
@@ -5814,6 +6051,226 @@ mod tests {
             "element_desc must land on the element type's WORDS -- its payload size"
         );
         assert_eq!(words[element + 1], 0, "and its nrefs, the word after");
+    }
+
+    /// One instruction, encoded, as the word the hardware reads.
+    fn encoded(emit: impl FnOnce(&mut Encoder)) -> u32 {
+        let mut enc = Encoder::new();
+        emit(&mut enc);
+        let bytes = enc.finish().expect("one instruction encodes").bytes;
+        assert_eq!(bytes.len(), 4, "one 32-bit instruction");
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    /// The allocator calls in a flat GC image, which reaches the allocator through `t0`. Each is the
+    /// instruction that last wrote `a0` before the call -- the size it asks for -- and the
+    /// instructions from the call's return up to the store of the pointer it returned.
+    fn allocator_calls(code: &[u8]) -> Vec<(u32, Vec<u32>)> {
+        let words: Vec<u32> = code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let call = encoded(|e| e.jalr(Reg::RA, Reg::T0, 0));
+        let writes_a0 = |w: u32| {
+            matches!(w & 0x7f, 0x03 | 0x13 | 0x17 | 0x33 | 0x37 | 0x67 | 0x6f) && (w >> 7) & 0x1f == 10
+        };
+        let stores_the_result =
+            |w: u32| w & 0x707f == 0x2023 && (w >> 15) & 0x1f == 2 && (w >> 20) & 0x1f == 10;
+        words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w == call)
+            .map(|(at, _)| {
+                let size = words[..at]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&w| writes_a0(w))
+                    .expect("the size is set before the call");
+                let stored = words[at + 1..]
+                    .iter()
+                    .position(|&w| stores_the_result(w))
+                    .expect("the returned pointer is stored into the result's slot");
+                (size, words[at + 1..at + 1 + stored].to_vec())
+            })
+            .collect()
+    }
+
+    /// Every allocation hands `lamella_gc_alloc` the PAYLOAD size and keeps the pointer it returns,
+    /// because the allocator lays the object header: the emitted code adds no header word to the
+    /// request, stores no descriptor and does not step past one. Each form is lowered for a type whose
+    /// descriptor carries a vtable, so its object has a header either way and only who writes it is
+    /// in question.
+    #[test]
+    fn every_allocation_leaves_the_header_to_the_allocator() {
+        let class = TypeHandle(0x0200_0002);
+        let vector = lamella_ir::synthetic_array_handle(8);
+        let matrix = TypeHandle(0x1B00_0001);
+        let cube = TypeHandle(0x1B00_0002);
+        let dispatched = |handle: TypeHandle| TypeMeta {
+            handle,
+            type_tag: 0,
+            vtable: vec![VtableEntry::Func(0)],
+            itable: Vec::new(),
+            base: None,
+            words: None,
+            pointee: None,
+            reflection_kind: 0,
+            exported: true,
+            laid_by_owner: false,
+            full_name: None,
+        };
+        let descriptors = [class, vector, matrix, cube].map(dispatched);
+        let int = |value: i64| Inst::ConstInt {
+            ty: MirType::I32,
+            value,
+        };
+        let payload_12 = encoded(|e| e.addi(Reg::A0, Reg::ZERO, 12));
+        let cases: Vec<(&str, Vec<MirType>, Vec<Inst>, Option<u32>, usize)> = vec![
+            (
+                "Alloc",
+                Vec::new(),
+                vec![Inst::Alloc {
+                    handle: class,
+                    payload_size: 12,
+                    ref_offsets: Vec::new().into_boxed_slice(),
+                }],
+                Some(payload_12),
+                0,
+            ),
+            (
+                "AllocLike",
+                vec![MirType::ObjectRef],
+                vec![Inst::AllocLike {
+                    proto: ValueId(0),
+                    payload_size: 12,
+                }],
+                Some(payload_12),
+                0,
+            ),
+            (
+                "AllocDescribed",
+                vec![MirType::I32, MirType::I32],
+                vec![Inst::AllocDescribed {
+                    descriptor: ValueId(0),
+                    payload_size: ValueId(1),
+                }],
+                None,
+                0,
+            ),
+            (
+                "AllocArray",
+                Vec::new(),
+                vec![
+                    int(3),
+                    Inst::AllocArray {
+                        handle: vector,
+                        element: None,
+                        length: ValueId(0),
+                        element_size: 8,
+                        element_kind: 8,
+                        element_cast_class: 0,
+                    },
+                ],
+                Some(encoded(|e| e.addi(Reg::A0, Reg::T0, 4))),
+                1,
+            ),
+            (
+                "AllocArray2D",
+                Vec::new(),
+                vec![
+                    int(2),
+                    int(3),
+                    Inst::AllocArray2D {
+                        handle: matrix,
+                        dim0: ValueId(0),
+                        dim1: ValueId(1),
+                        element_size: 8,
+                        element_kind: 8,
+                        element: None,
+                        element_cast_class: 0,
+                    },
+                ],
+                Some(encoded(|e| e.addi(Reg::A0, Reg::T2, 8))),
+                2,
+            ),
+            (
+                "AllocArrayMD",
+                Vec::new(),
+                vec![
+                    int(2),
+                    int(3),
+                    int(4),
+                    Inst::AllocArrayMD {
+                        handle: cube,
+                        dims: vec![ValueId(0), ValueId(1), ValueId(2)].into_boxed_slice(),
+                        element_size: 8,
+                        element_kind: 8,
+                        element: None,
+                        element_cast_class: 0,
+                    },
+                ],
+                Some(encoded(|e| e.addi(Reg::A0, Reg::T0, 12))),
+                3,
+            ),
+        ];
+        let mut wrong: Vec<alloc::string::String> = Vec::new();
+        for (what, params, insts, size, stores) in cases {
+            let first = params.len() as u32;
+            let mut value_types = params.clone();
+            value_types.extend(insts.iter().map(|inst| match inst {
+                Inst::ConstInt { .. } => MirType::I32,
+                _ => MirType::ObjectRef,
+            }));
+            let result = ValueId(first + insts.len() as u32 - 1);
+            let func = Function {
+                params: params.clone(),
+                ret: Some(MirType::ObjectRef),
+                value_types,
+                entry: BlockId(0),
+                blocks: vec![BasicBlock {
+                    params: (0..first).map(ValueId).collect(),
+                    insts: insts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, inst)| (ValueId(first + i as u32), inst))
+                        .collect(),
+                    terminator: Some(Terminator::Return(Some(result))),
+                }],
+            };
+            let code = lower_module_gc_with_descriptors(&[func], 0x8000_0004, &descriptors)
+                .unwrap_or_else(|e| panic!("{what} lowers on the flat GC path: {e:?}"));
+            let calls = allocator_calls(&code);
+            assert_eq!(calls.len(), 1, "{what}: one allocator call");
+            let (asked, after) = &calls[0];
+            let asked_for_payload = match size {
+                Some(payload) => *asked == payload,
+                None => asked & 0x7f == 0x03,
+            };
+            if !asked_for_payload {
+                wrong.push(alloc::format!(
+                    "{what}: the allocator is asked for more than the payload ({asked:#010x})"
+                ));
+            }
+            if after.iter().any(|&w| {
+                (w >> 7) & 0x1f == 10
+                    && matches!(w & 0x7f, 0x03 | 0x13 | 0x17 | 0x33 | 0x37 | 0x67 | 0x6f)
+            }) {
+                wrong.push(alloc::format!(
+                    "{what}: the code moves the pointer the allocator returned before keeping it"
+                ));
+            }
+            let into_object = after
+                .iter()
+                .filter(|&&w| w & 0x7f == 0x23 && (w >> 15) & 0x1f == 10)
+                .count();
+            if into_object != stores {
+                wrong.push(alloc::format!(
+                    "{what}: the code stores {into_object} words into the new object, not its own {stores}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -6263,6 +6720,7 @@ mod tests {
                     handle: crate::stackmaps::REF_CELL_HANDLE,
                     size: 4,
                     refs: lamella_ir::RefWords::at_word(0),
+                    align: 4,
                 },
                 MirType::I32,
             ],
@@ -6891,6 +7349,7 @@ mod tests {
                 handle: lamella_ir::TypeHandle(0),
                 size,
                 refs: lamella_ir::RefWords::NONE,
+                align: 4,
             }]
         };
         assert_eq!(value_words(&types(1), ValueId(0)), 1);
@@ -7164,6 +7623,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 1,
             refs: lamella_ir::RefWords::NONE,
+            align: 1,
         };
         let func = Function {
             params: vec![MirType::ObjectRef],
@@ -7232,17 +7692,93 @@ mod tests {
             .collect()
     }
 
+    /// `let x = base.field; base.field = x;`, where the field is a struct of `size` bytes aligned to
+    /// `align` at `offset`, and `base` a pointer or a struct in its own stack slot.
+    fn struct_field_round_trip(base: MirType, size: u32, align: u32, offset: u32) -> Function {
+        let field = MirType::ValueType {
+            handle: lamella_ir::TypeHandle(0),
+            size,
+            refs: lamella_ir::RefWords::NONE,
+            align,
+        };
+        let local = matches!(base, MirType::ValueType { .. });
+        let copies = [
+            (ValueId(1), Inst::FieldLoad { base: ValueId(0), offset }),
+            (ValueId(2), Inst::FieldStore { base: ValueId(0), offset, value: ValueId(1) }),
+            (ValueId(3), Inst::ConstInt { ty: MirType::I32, value: 0 }),
+        ];
+        let zeroed = local.then_some((ValueId(0), Inst::InitStruct));
+        Function {
+            params: if local { Vec::new() } else { vec![base] },
+            ret: Some(MirType::I32),
+            value_types: vec![base, field, MirType::I32, MirType::I32],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: if local { Vec::new() } else { vec![ValueId(0)] },
+                insts: zeroed.into_iter().chain(copies).collect(),
+                terminator: Some(Terminator::Return(Some(ValueId(3)))),
+            }],
+        }
+    }
+
+    /// The structs a program declares with fields under a word, as `(size, align)`, on both sides of
+    /// the number of units that is copied without a loop.
+    const UNDER_A_WORD: [(u32, u32); 10] =
+        [(1, 1), (4, 1), (5, 1), (6, 2), (7, 1), (8, 1), (12, 1), (18, 2), (44, 2), (300, 1)];
+
+    /// Each of [`UNDER_A_WORD`] as a field reached through a pointer, near it and far from it, and as
+    /// one of a struct in its own slot, at offsets that its alignment allows and a word's would not.
+    fn struct_fields_under_a_word() -> Vec<(String, u32, Function)> {
+        let mut cases = Vec::new();
+        for (size, align) in UNDER_A_WORD {
+            for offset in [0, align, 28 + 3 * align, 1000 + align] {
+                let function = struct_field_round_trip(MirType::ManagedPtr, size, align, offset);
+                cases.push((format!("{size} bytes aligned to {align}, at {offset} of a pointer"), align, function));
+            }
+            let holder = MirType::ValueType {
+                handle: lamella_ir::TypeHandle(1),
+                size: (size + 40).next_multiple_of(4),
+                refs: lamella_ir::RefWords::NONE,
+                align: 4,
+            };
+            for offset in [0, align, 28 + 3 * align] {
+                let function = struct_field_round_trip(holder, size, align, offset);
+                cases.push((format!("{size} bytes aligned to {align}, at {offset} of a local struct"), align, function));
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn a_struct_aligned_to_less_than_a_word_is_copied_by_no_wider_unit() {
+        for (what, align, function) in struct_fields_under_a_word() {
+            assert!(lamella_ir::verify(&function).is_ok(), "{what}");
+            let code = lower(&function).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            for (at, base, offset) in memory_accesses(&code) {
+                let word = u32::from_le_bytes(code[at * 4..at * 4 + 4].try_into().expect("four bytes"));
+                let width = 1u32 << ((word >> 12) & 3);
+                if base == 2 {
+                    assert!(offset as u32 % width == 0, "{what}: {width} bytes at {offset} of the frame");
+                } else {
+                    assert!(width <= align, "{what}: {width} bytes at once through x{base}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_sub_word_tail_past_the_frame_immediate_stays_inside_the_frame() {
         let pair = MirType::ValueType {
             handle: lamella_ir::TypeHandle(0),
             size: 2,
             refs: lamella_ir::RefWords::NONE,
+            align: 1,
         };
         let cell = MirType::ValueType {
             handle: lamella_ir::TypeHandle(1),
             size: 3,
             refs: lamella_ir::RefWords::NONE,
+            align: 1,
         };
         let fillers = 600u32;
         let mut value_types = vec![MirType::ObjectRef];
@@ -7344,6 +7880,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 2052,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let func = Function {
             params: vec![big],
@@ -7378,6 +7915,7 @@ mod tests {
                 handle: lamella_ir::TypeHandle(0),
                 size: 8,
                 refs: lamella_ir::RefWords::NONE,
+                align: 4,
             },
             MirType::NativeInt,
         ];
@@ -7822,6 +8360,7 @@ mod tests {
             handle: TypeHandle(1),
             size: 12,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let make = Function {
             params: Vec::new(),
@@ -7873,6 +8412,7 @@ mod tests {
             handle: TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let n = ValueId;
         let func = Function {
@@ -7922,6 +8462,7 @@ mod tests {
             handle: TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let n = ValueId;
         let make = Function {
@@ -8364,6 +8905,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta {
@@ -8376,6 +8918,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
         ];
@@ -8416,6 +8959,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let name = alloc::format!("{}7", lamella_elf::TYPE_DESC_PREFIX);
@@ -8496,6 +9040,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         assert!(
@@ -8598,6 +9143,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta {
@@ -8610,6 +9156,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta {
@@ -8622,6 +9169,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
         ];
@@ -9044,6 +9592,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let qualifiers = DescQualifiers {
@@ -9121,6 +9670,81 @@ mod tests {
         );
     }
 
+    /// The header of the `Type` object every descriptor carries names the class `Type` objects
+    /// dispatch as through a word that does NOT KEEP it (`R_LAMELLA_ABS32_IF_KEPT`), against the copy
+    /// of the class laid in this object, so its addend is 0. Nothing else here names the class, so an
+    /// image keeps it only beside code that makes a `Type` object, which names it itself.
+    #[test]
+    fn a_type_object_header_names_its_class_without_keeping_it() {
+        let foo = TypeHandle(0x0200_0005);
+        let class = TypeHandle(0x0200_0009);
+        let meta = |handle: TypeHandle, tag: u32| TypeMeta {
+            handle,
+            type_tag: tag,
+            vtable: Vec::new(),
+            itable: Vec::new(),
+            base: None,
+            words: Some(alloc::vec![8, 0, tag, 0].into_boxed_slice()),
+            pointee: None,
+            reflection_kind: 0,
+            exported: true,
+            laid_by_owner: false,
+            full_name: None,
+        };
+        let descriptors = vec![meta(foo, 0x5151_5151), meta(class, 0x6262_6262)];
+        let qualifiers = DescQualifiers {
+            type_object_class: Some(class.0),
+            ..DescQualifiers::default()
+        };
+        let main = Function {
+            params: Vec::new(),
+            ret: Some(MirType::I32),
+            value_types: alloc::vec![MirType::I32],
+            entry: BlockId(0),
+            blocks: alloc::vec![BasicBlock {
+                params: Vec::new(),
+                insts: alloc::vec![(ValueId(0), Inst::TypeDescAddr { handle: foo })],
+                terminator: Some(Terminator::Return(Some(ValueId(0)))),
+            }],
+        };
+        let bytes = lower_object_profile_statics_references(
+            &[main],
+            &["main"],
+            &[],
+            &descriptors,
+            None,
+            &[],
+            &qualifiers,
+            RiscvProfile::Rv32im,
+        )
+        .expect("a descriptor reference lowers");
+        let obj = lamella_elf::read_object(&bytes).expect("read the object back");
+        let named = |handle: TypeHandle| alloc::format!("{}{}", lamella_elf::TYPE_DESC_PREFIX, handle.0);
+        let class_index = obj
+            .symbols
+            .iter()
+            .position(|s| s.name == named(class) && s.defined)
+            .expect("the class is laid in this object");
+        let foo_symbol = obj
+            .symbols
+            .iter()
+            .find(|s| s.name == named(foo) && s.defined)
+            .expect("foo's descriptor is laid");
+        let naming: Vec<_> = obj.relocations.iter().filter(|r| r.symbol == class_index as u32).collect();
+        assert!(
+            naming
+                .iter()
+                .any(|r| r.offset >= foo_symbol.value && r.offset < foo_symbol.value + foo_symbol.size),
+            "foo's Type object names the class in its header: {naming:?}"
+        );
+        assert!(
+            naming
+                .iter()
+                .all(|r| r.kind == lamella_elf::riscv::R_LAMELLA_ABS32_IF_KEPT && r.addend == 0),
+            "every reference to the class is a header that keeps nothing, against this copy: {naming:?}"
+        );
+    }
+
     /// A `TypeMeta` for `System.String` rich enough for the ensure-block to lay a descriptor from.
     /// `full_name: None` on purpose: a build that carries type NAMES already forces the descriptor
     /// for a different reason, so a named one would let these tests pass without the ambient word's
@@ -9136,6 +9760,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }
     }
@@ -9524,7 +10149,8 @@ mod tests {
         let emitted: Vec<&str> = with_obj.sections.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             emitted,
-            [".debug_line", ".debug_info", ".debug_abbrev", ".debug_loclists"]
+            [".debug_line", ".debug_info", ".debug_abbrev", ".debug_frame", ".debug_loclists"],
+            "the Arm object's five sections, in its order"
         );
         assert!(
             with_obj
@@ -9533,6 +10159,14 @@ mod tests {
                 .any(|s| s.name == ".debug_loclists" && s.data.is_empty()),
             "RISC-V describes no homes, so its location-list section must be empty"
         );
+        let info = with_obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".debug_info")
+            .expect("no .debug_info");
+        let blocks = |block: [u8; 2]| info.data.windows(2).filter(|w| *w == block).count();
+        assert_eq!(blocks([1, 0x52]), 2, "one DW_OP_reg2 frame base per function");
+        assert_eq!(blocks([1, 0x5d]), 0, "no frame base names a3");
 
         assert_eq!(lines.len(), 2);
         for (index, name) in names.iter().enumerate() {
@@ -9559,6 +10193,24 @@ mod tests {
                 .iter()
                 .all(|r| r.kind == lamella_elf::riscv::R_RISCV_32),
             "a carried-section relocation must be R_RISCV_32 on this target"
+        );
+        let frame_section = with_obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".debug_frame")
+            .expect("no .debug_frame");
+        let targets: Vec<(&str, u32, i32)> = frame_section
+            .relocations
+            .iter()
+            .map(|r| (with_obj.symbols[r.symbol as usize].name.as_str(), r.kind, r.addend))
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                ("first", lamella_elf::riscv::R_RISCV_32, 0),
+                ("second", lamella_elf::riscv::R_RISCV_32, 0)
+            ],
+            "one frame description per function, at its entry"
         );
     }
 
@@ -9601,5 +10253,723 @@ mod tests {
                 "a type test has an answer for an array of any rank, and does not stop the machine"
             );
         }
+    }
+
+
+    /// One function for each frame shape the two RISC-V lowerings emit:
+    /// - `frameless`: no value and no call, so no frame;
+    /// - `leaf`: two values, in s0 and s1, and no call, so a frame of those two with `ra` never stored;
+    /// - `caller`: the register path with a call and two returns, so `ra` at sp+0 with the
+    ///   s-registers above it, and the frame freed before each `ret`;
+    /// - `spilled`: an int64 sends it down the spilled path, with a call, so `ra` above the value slots;
+    /// - `large`: more than 2,047 bytes of slots, so `li t5` and `sub sp` reserve the frame and `ra`
+    ///   is stored through t5;
+    /// - `far_branch`: its first branch jumps over more than 4 KiB of code, past a conditional
+    ///   branch's reach, so the encoder relaxes it and everything after it moves.
+    ///
+    /// The calls go to `leaf`.
+    fn frame_shapes() -> Vec<Function> {
+        let i32t = MirType::I32;
+        let frameless = Function {
+            params: Vec::new(),
+            ret: None,
+            value_types: Vec::new(),
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: Vec::new(),
+                insts: Vec::new(),
+                terminator: Some(Terminator::Return(None)),
+            }],
+        };
+        let leaf = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: vec![ValueId(0)],
+                insts: vec![(
+                    ValueId(1),
+                    Inst::Binary {
+                        op: BinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(0),
+                    },
+                )],
+                terminator: Some(Terminator::Return(Some(ValueId(1)))),
+            }],
+        };
+        let caller = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t; 5],
+            entry: BlockId(0),
+            blocks: vec![
+                BasicBlock {
+                    params: vec![ValueId(0)],
+                    insts: vec![
+                        (ValueId(1), Inst::ConstInt { ty: i32t, value: 0 }),
+                        (
+                            ValueId(2),
+                            Inst::Compare {
+                                op: CmpOp::SignedLt,
+                                lhs: ValueId(0),
+                                rhs: ValueId(1),
+                            },
+                        ),
+                    ],
+                    terminator: Some(Terminator::Branch {
+                        cond: ValueId(2),
+                        if_true: BlockId(1),
+                        true_args: Vec::new(),
+                        if_false: BlockId(2),
+                        false_args: Vec::new(),
+                    }),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: vec![(
+                        ValueId(3),
+                        Inst::Call {
+                            callee: 1,
+                            args: vec![ValueId(0)],
+                        },
+                    )],
+                    terminator: Some(Terminator::Return(Some(ValueId(3)))),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: vec![(
+                        ValueId(4),
+                        Inst::Binary {
+                            op: BinOp::Add,
+                            lhs: ValueId(0),
+                            rhs: ValueId(0),
+                        },
+                    )],
+                    terminator: Some(Terminator::Return(Some(ValueId(4)))),
+                },
+            ],
+        };
+        let spilled = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t, MirType::I64, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: vec![ValueId(0)],
+                insts: vec![
+                    (
+                        ValueId(1),
+                        Inst::ConstInt {
+                            ty: MirType::I64,
+                            value: 7,
+                        },
+                    ),
+                    (
+                        ValueId(2),
+                        Inst::Call {
+                            callee: 1,
+                            args: vec![ValueId(0)],
+                        },
+                    ),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(2)))),
+            }],
+        };
+        const LARGE_VALUES: u32 = 560;
+        let mut insts: Vec<(ValueId, Inst)> = (0..LARGE_VALUES)
+            .map(|v| {
+                (
+                    ValueId(v),
+                    Inst::ConstInt {
+                        ty: i32t,
+                        value: i64::from(v),
+                    },
+                )
+            })
+            .collect();
+        insts.push((
+            ValueId(LARGE_VALUES),
+            Inst::Call {
+                callee: 1,
+                args: vec![ValueId(0)],
+            },
+        ));
+        let large = Function {
+            params: Vec::new(),
+            ret: Some(i32t),
+            value_types: vec![i32t; LARGE_VALUES as usize + 1],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: Vec::new(),
+                insts,
+                terminator: Some(Terminator::Return(Some(ValueId(LARGE_VALUES)))),
+            }],
+        };
+        const FAR_VALUES: u32 = 1100;
+        let mut far_insts: Vec<(ValueId, Inst)> = (0..FAR_VALUES)
+            .map(|v| {
+                (
+                    ValueId(3 + v),
+                    Inst::ConstInt {
+                        ty: i32t,
+                        value: i64::from(v),
+                    },
+                )
+            })
+            .collect();
+        far_insts.push((
+            ValueId(3 + FAR_VALUES),
+            Inst::Call {
+                callee: 1,
+                args: vec![ValueId(0)],
+            },
+        ));
+        let far_branch = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t; 3 + FAR_VALUES as usize + 1],
+            entry: BlockId(0),
+            blocks: vec![
+                BasicBlock {
+                    params: vec![ValueId(0)],
+                    insts: vec![
+                        (ValueId(1), Inst::ConstInt { ty: i32t, value: 0 }),
+                        (
+                            ValueId(2),
+                            Inst::Compare {
+                                op: CmpOp::SignedLt,
+                                lhs: ValueId(0),
+                                rhs: ValueId(1),
+                            },
+                        ),
+                    ],
+                    terminator: Some(Terminator::Branch {
+                        cond: ValueId(2),
+                        if_true: BlockId(2),
+                        true_args: Vec::new(),
+                        if_false: BlockId(1),
+                        false_args: Vec::new(),
+                    }),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: far_insts,
+                    terminator: Some(Terminator::Return(Some(ValueId(3 + FAR_VALUES)))),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Return(Some(ValueId(0)))),
+                },
+            ],
+        };
+        vec![frameless, leaf, caller, spilled, large, far_branch]
+    }
+
+    /// The names [`frame_shapes`]'s functions are lowered under, in order.
+    const FRAME_SHAPES: [&str; 6] = ["frameless", "leaf", "caller", "spilled", "large", "far_branch"];
+
+    /// Lowers `funcs` as one object with debug information, giving source rows to the function at
+    /// `described` alone, so that the object carries DWARF, and reads the object back.
+    fn object_with_frames(funcs: &[Function], names: &[&str], described: usize) -> lamella_elf::Object {
+        let maps: Vec<crate::cil::CilSourceMap> = funcs
+            .iter()
+            .enumerate()
+            .map(|(index, func)| crate::cil::CilSourceMap {
+                rows: if index == described {
+                    func.blocks.iter().map(|b| vec![7; b.insts.len() + 1]).collect()
+                } else {
+                    Vec::new()
+                },
+                local_changes: func.blocks.iter().map(|_| Vec::new()).collect(),
+                arg_values: Vec::new(),
+                zero_until_stored: Vec::new(),
+            })
+            .collect();
+        let points = [(7u32, 11u32, 5u32)];
+        let sources: Vec<crate::debugmap::MethodSource> = names
+            .iter()
+            .map(|&name| crate::debugmap::MethodSource {
+                name,
+                file: "t.cs",
+                points: &points,
+                locals: &[],
+                params: &[],
+            })
+            .collect();
+        let debug = crate::debugmap::ObjectDebug {
+            source_maps: &maps,
+            methods: &sources,
+            unit_name: "t.cs",
+            producer: "test",
+        };
+        let (bytes, _) = lower_object_profile_statics_debug(
+            funcs,
+            names,
+            &[],
+            &[],
+            None,
+            RiscvProfile::Rv32im,
+            &debug,
+        )
+        .expect("the functions lower with debug information");
+        lamella_elf::read_object(&bytes).expect("the object reads back")
+    }
+
+    /// The object's `.debug_frame` with its relocations applied as a link that places the object's
+    /// code at `base` applies them: each frame description's address becomes its function's.
+    fn linked_frames(obj: &lamella_elf::Object, base: u32) -> Vec<u8> {
+        let section = obj
+            .sections
+            .iter()
+            .find(|s| s.name == ".debug_frame")
+            .expect("the object carries .debug_frame");
+        let mut data = section.data.clone();
+        for reloc in &section.relocations {
+            assert_eq!(reloc.kind, lamella_elf::riscv::R_RISCV_32, "a carried-section relocation is R_RISCV_32");
+            let value = base
+                .wrapping_add(obj.symbols[reloc.symbol as usize].value)
+                .wrapping_add_signed(reloc.addend);
+            data[reloc.offset as usize..reloc.offset as usize + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+
+    /// `(offset, size)` of the function symbol `name` in `obj`.
+    fn function_symbol(obj: &lamella_elf::Object, name: &str) -> (u32, u32) {
+        let symbol = obj
+            .symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no symbol {name}"));
+        (symbol.value, symbol.size)
+    }
+
+    /// `ra`, `s0`, `s1` and `s2` to `s11` (x1, x8, x9, x18 to x27): the registers the RISC-V calling
+    /// convention has a function hand back as it found them, besides `sp`.
+    const PRESERVED: [u8; 13] = [1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+
+    /// What a straight-line reading of one function's RV32 code finds before one of its instructions.
+    ///
+    /// The frames the two lowerings build move `sp` only in the prologue and just before each
+    /// `ret`, so every instruction between holds the prologue's frame, and the code after a `ret`
+    /// belongs to another path, which starts from that frame again. So the reading follows the code
+    /// in order rather than along its branches, and models only what a frame is made of: `addi`,
+    /// `lui`, `add` and `sub` building a constant or a stack address in any register, or moving `sp`
+    /// by one; `sw` and `lw` of a preserved register at a stack address; a call; and `ret`. A far
+    /// slot is reached through an address built in a register first (t5 for a store, the destination
+    /// itself for a load), so every register's constant or stack address is followed. Any other
+    /// write to `sp` fails the reading.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct FrameReading {
+        /// Bytes from `sp` up to the caller's `sp`.
+        cfa: i64,
+        /// Each preserved register stored while it still held the caller's value, with its slot's
+        /// distance from the caller's `sp`.
+        saved: Vec<(u8, i64)>,
+        /// The preserved registers whose register no longer holds the caller's value.
+        written: Vec<u8>,
+        /// Where `ra` returns to, as an offset in the function, while it holds the return address of
+        /// the function's own last call.
+        ra_returns_to: Option<u32>,
+    }
+
+    impl FrameReading {
+        fn slot(&self, register: u8) -> Option<i64> {
+            self.saved.iter().find(|&&(saved, _)| saved == register).map(|&(_, slot)| slot)
+        }
+
+        fn write(&mut self, register: u8) {
+            if !self.written.contains(&register) {
+                self.written.push(register);
+            }
+            if register == 1 {
+                self.ra_returns_to = None;
+            }
+        }
+    }
+
+    /// Reads `code`, one function's instructions: one [`FrameReading`] per instruction, as things
+    /// stand before that instruction runs.
+    fn read_frames(code: &[u8]) -> Vec<FrameReading> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Known {
+            Constant(i64),
+            Stack(i64),
+        }
+        let mut readings = Vec::new();
+        let mut now = FrameReading::default();
+        let mut known: [Option<Known>; 32] = [None; 32];
+        let mut deepest = 0i64;
+        let mut every_save: Vec<(u8, i64)> = Vec::new();
+        for (index, bytes) in code.chunks_exact(4).enumerate() {
+            readings.push(now.clone());
+            let at = 4 * index as u32;
+            let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let opcode = word & 0x7f;
+            let rd = ((word >> 7) & 0x1f) as u8;
+            let funct3 = (word >> 12) & 7;
+            let rs1 = ((word >> 15) & 0x1f) as u8;
+            let rs2 = ((word >> 20) & 0x1f) as u8;
+            let funct7 = word >> 25;
+            let i_imm = i64::from((word as i32) >> 20);
+            let s_imm = i64::from((((word as i32) >> 25) << 5) | ((word >> 7) & 0x1f) as i32);
+            let value = |register: u8, cfa: i64| match register {
+                0 => Some(Known::Constant(0)),
+                2 => Some(Known::Stack(-cfa)),
+                other => known[usize::from(other)],
+            };
+            let slot_of = |base: u8, imm: i64, cfa: i64| match value(base, cfa) {
+                Some(Known::Stack(k)) => Some(k + imm),
+                _ => None,
+            };
+            let writes_rd = matches!(opcode, 0x03 | 0x13 | 0x17 | 0x33 | 0x37 | 0x67 | 0x6f);
+            let mut result: Option<Known> = None;
+            match (opcode, funct3) {
+                (0x13, 0) if rd == 2 => {
+                    assert_eq!(rs1, 2, "+{at:#x}: sp set from another register");
+                    now.cfa -= i_imm;
+                }
+                (0x33, 0) if rd == 2 => {
+                    let (2, Some(Known::Constant(k))) = (rs1, value(rs2, now.cfa)) else {
+                        panic!("+{at:#x}: sp moved by something other than a constant")
+                    };
+                    match funct7 {
+                        0 => now.cfa -= k,
+                        0x20 => now.cfa += k,
+                        _ => panic!("+{at:#x}: {word:#010x} writes sp"),
+                    }
+                }
+                (0x13, 0) => {
+                    result = match value(rs1, now.cfa) {
+                        Some(Known::Constant(k)) => Some(Known::Constant(k + i_imm)),
+                        Some(Known::Stack(k)) => Some(Known::Stack(k + i_imm)),
+                        None => None,
+                    };
+                }
+                (0x37, _) => result = Some(Known::Constant(i64::from((word & 0xffff_f000) as i32))),
+                (0x33, 0) if funct7 == 0 => {
+                    result = match (value(rs1, now.cfa), value(rs2, now.cfa)) {
+                        (Some(Known::Constant(a)), Some(Known::Constant(b))) => Some(Known::Constant(a + b)),
+                        (Some(Known::Constant(a)), Some(Known::Stack(b)))
+                        | (Some(Known::Stack(b)), Some(Known::Constant(a))) => Some(Known::Stack(a + b)),
+                        _ => None,
+                    };
+                }
+                (0x23, 2) => {
+                    if let Some(slot) = slot_of(rs1, s_imm, now.cfa) {
+                        if PRESERVED.contains(&rs2) && !now.written.contains(&rs2) && now.slot(rs2).is_none() {
+                            now.saved.push((rs2, slot));
+                            every_save.push((rs2, slot));
+                        }
+                    }
+                }
+                (0x03, 2) if PRESERVED.contains(&rd) => {
+                    let slot = slot_of(rs1, i_imm, now.cfa);
+                    if slot.is_some() && slot == now.slot(rd) {
+                        now.written.retain(|&r| r != rd);
+                        if rd == 1 {
+                            now.ra_returns_to = None;
+                        }
+                    } else {
+                        now.write(rd);
+                    }
+                }
+                (0x67, 0) if rd == 0 && rs1 == 1 && i_imm == 0 => {
+                    now = FrameReading {
+                        cfa: deepest,
+                        saved: every_save.clone(),
+                        written: every_save.iter().map(|&(r, _)| r).collect(),
+                        ra_returns_to: None,
+                    };
+                    known = [None; 32];
+                }
+                (0x67, 0) | (0x6f, _) if rd == 1 => {
+                    now.write(1);
+                    now.ra_returns_to = Some(at + 4);
+                }
+                _ => assert!(!(writes_rd && rd == 2), "+{at:#x}: {word:#010x} writes sp"),
+            }
+            if writes_rd && rd != 0 && rd != 2 {
+                known[usize::from(rd)] = result;
+                let reloaded = opcode == 0x03 && !now.written.contains(&rd);
+                let called = rd == 1 && now.ra_returns_to == Some(at + 4);
+                if PRESERVED.contains(&rd) && !reloaded && !called {
+                    now.write(rd);
+                }
+            }
+            deepest = deepest.max(now.cfa);
+        }
+        readings
+    }
+
+    /// Asserts that `row` says what `reading` found: the caller's `sp` where the code has left it, and
+    /// each preserved register's caller value somewhere that holds it -- in its register only while
+    /// the code has not written it, and in a slot only once the code has stored it there and while the
+    /// slot is still inside the frame.
+    fn assert_row_agrees(row: &lamella_dwarf::UnwindRow<'_>, reading: &FrameReading, at: &str) {
+        assert_eq!(
+            row.cfa,
+            lamella_dwarf::CfaRule::RegisterOffset {
+                register: 2,
+                offset: reading.cfa
+            },
+            "{at}: the caller's sp"
+        );
+        assert!(row.truncated_at.is_none(), "{at}: a row read in part");
+        assert!(row.describes_a_possible_frame(2), "{at}: an impossible row {row:?}");
+        for register in PRESERVED {
+            match row.register(u64::from(register)) {
+                lamella_dwarf::RegisterRule::Undefined | lamella_dwarf::RegisterRule::SameValue => assert!(
+                    !reading.written.contains(&register),
+                    "{at}: x{register} is read from its register, which the code has written by then"
+                ),
+                lamella_dwarf::RegisterRule::Offset(slot) => {
+                    assert_eq!(Some(slot), reading.slot(register), "{at}: x{register}'s slot");
+                    assert!(slot + reading.cfa >= 0, "{at}: x{register}'s slot is below sp");
+                }
+                other => panic!("{at}: x{register} has the rule {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_instruction_of_every_risc_v_frame_shape_is_described_by_the_frame_its_code_has_built() {
+        let funcs = frame_shapes();
+        let obj = object_with_frames(&funcs, &FRAME_SHAPES, 2);
+        let base = 0x8000_0000u32;
+        let frames = linked_frames(&obj, base);
+        let sections = lamella_dwarf::Sections {
+            debug_frame: &frames,
+            ..lamella_dwarf::Sections::default()
+        };
+        let table = lamella_dwarf::FrameTable::parse(&sections).expect("the section parses");
+        assert_eq!(table.len(), FRAME_SHAPES.len(), "a description for every function");
+        let mut shapes = Vec::new();
+        for name in FRAME_SHAPES {
+            let (start, size) = function_symbol(&obj, name);
+            let readings = read_frames(&obj.text[start as usize..(start + size) as usize]);
+            for (index, reading) in readings.iter().enumerate() {
+                let address = u64::from(base + start) + 4 * index as u64;
+                let at = alloc::format!("{name}+{:#x}", 4 * index);
+                let row = table
+                    .unwind(address)
+                    .expect("no error")
+                    .unwrap_or_else(|| panic!("{at}: no row"));
+                assert_eq!(row.function, (u64::from(base + start), u64::from(base + start + size)), "{at}");
+                assert_row_agrees(&row, reading, &at);
+            }
+            let deepest = readings.iter().map(|r| r.cfa).max().unwrap_or(0);
+            let ra = readings.last().and_then(|r| r.slot(1));
+            let words: Vec<u32> = obj.text[start as usize..(start + size) as usize]
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect();
+            let rets = words.iter().filter(|&&w| w == 0x0000_8067).count();
+            let relaxed = words
+                .windows(2)
+                .any(|pair| pair[0] & 0x7f == 0x63 && pair[0] >> 25 == 0 && (pair[0] >> 7) & 0x1f == 8 && pair[1] & 0xfff == 0x06f);
+            shapes.push((name, deepest, ra, rets, relaxed));
+        }
+        let [frameless, leaf, caller, spilled, large, far_branch] = shapes[..] else { unreachable!() };
+        assert_eq!((frameless.1, frameless.2), (0, None), "frameless: no frame");
+        assert!(leaf.1 > 0 && leaf.2.is_none(), "leaf: a frame, and ra never stored: {leaf:?}");
+        assert_eq!(caller.2, Some(-caller.1), "caller: ra at sp+0: {caller:?}");
+        assert_eq!(caller.3, 2, "caller: two returns");
+        assert!(spilled.2.is_some_and(|slot| slot > -spilled.1), "spilled: ra above the slots: {spilled:?}");
+        assert!(large.1 > 2047, "large: a frame past one addi: {large:?}");
+        assert!(large.2.is_some_and(|slot| slot + large.1 > 2047), "large: ra stored through t5: {large:?}");
+        assert!(far_branch.4 && far_branch.3 == 2, "far_branch: a relaxed branch and two returns: {far_branch:?}");
+        assert!(shapes.iter().filter(|shape| shape.0 != "far_branch").all(|shape| !shape.4), "only far_branch relaxes");
+    }
+
+    /// A three-deep call: `main` calls `outer`, which calls the leaf `inner`. `main` keeps its values
+    /// in registers, `outer` holds an int64 and so spills, and `inner` keeps two values in s0 and s1.
+    fn walk_program() -> Vec<Function> {
+        let i32t = MirType::I32;
+        let main = Function {
+            params: Vec::new(),
+            ret: Some(i32t),
+            value_types: vec![i32t, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: Vec::new(),
+                insts: vec![
+                    (ValueId(0), Inst::ConstInt { ty: i32t, value: 5 }),
+                    (
+                        ValueId(1),
+                        Inst::Call {
+                            callee: 1,
+                            args: vec![ValueId(0)],
+                        },
+                    ),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(1)))),
+            }],
+        };
+        let outer = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t, MirType::I64, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: vec![ValueId(0)],
+                insts: vec![
+                    (
+                        ValueId(1),
+                        Inst::ConstInt {
+                            ty: MirType::I64,
+                            value: 7,
+                        },
+                    ),
+                    (
+                        ValueId(2),
+                        Inst::Call {
+                            callee: 2,
+                            args: vec![ValueId(0)],
+                        },
+                    ),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(2)))),
+            }],
+        };
+        let inner = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: vec![ValueId(0)],
+                insts: vec![(
+                    ValueId(1),
+                    Inst::Binary {
+                        op: BinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(0),
+                    },
+                )],
+                terminator: Some(Terminator::Return(Some(ValueId(1)))),
+            }],
+        };
+        vec![main, outer, inner]
+    }
+
+    #[test]
+    fn the_risc_v_debugger_walks_an_aot_object_from_every_instruction_of_a_three_deep_call() {
+        use lamella_debug_backend::DebugBackend;
+        use lamella_riscv_debug::sim::{Config, Model, RAM_BASE, Triggers};
+        let names = ["main", "outer", "inner"];
+        let obj = object_with_frames(&walk_program(), &names, 0);
+        let base = RAM_BASE + 0x100;
+        let top = RAM_BASE + 0x1f00;
+        let functions: Vec<(u32, u32)> = names.iter().map(|name| function_symbol(&obj, name)).collect();
+        let program = lamella_debug_device::program::DebugProgram {
+            image: Vec::new(),
+            image_base: base,
+            lines: Vec::new(),
+            names: names
+                .iter()
+                .zip(&functions)
+                .map(|(name, &(start, size))| (start, start + size, alloc::string::String::from(*name)))
+                .collect(),
+            files: Vec::new(),
+            entry: alloc::string::String::from("main"),
+            frames: linked_frames(&obj, base),
+            locals: lamella_debug_device::program::LocalSections::default(),
+            unwind: lamella_debug_device::program::UnwindTables::default(),
+            console: None,
+        };
+        let mut model = Model::new(Config {
+            bus: Some(false),
+            triggers: Triggers::MatchOnly(4),
+            ram_len: 0x2000,
+            ..Config::new()
+        });
+        model.halted = false;
+        model.havereset = true;
+        let mut backend = lamella_debug_riscv::RiscvBackend::new(
+            lamella_riscv_debug::RiscvTarget::new(model),
+            lamella_debug_riscv::NoHook,
+            program,
+        );
+        backend.attach().expect("the session attaches");
+        let ram = backend.target().dm().dmi_mut();
+        for (index, word) in obj.text.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            assert!(ram.store(base + 4 * index as u32, word, 4), "the code fits the model's RAM");
+        }
+
+        let readings: Vec<Vec<FrameReading>> = functions
+            .iter()
+            .map(|&(start, size)| read_frames(&obj.text[start as usize..(start + size) as usize]))
+            .collect();
+        let address = |function: usize, offset: u32| base + functions[function].0 + offset;
+        let returns = |function: usize| {
+            let offset = readings[function]
+                .iter()
+                .find_map(|r| r.ra_returns_to)
+                .expect("the function calls");
+            (offset, readings[function][offset as usize / 4].clone())
+        };
+        let (main_returns, main_at_call) = returns(0);
+        let (outer_returns, outer_at_call) = returns(1);
+        let outer_sp = top - main_at_call.cfa as u32;
+        let inner_sp = outer_sp - outer_at_call.cfa as u32;
+        let stores = |entry_sp: u32, reading: &FrameReading, caller_returns: u32| -> Vec<(u32, u32)> {
+            reading
+                .saved
+                .iter()
+                .map(|&(register, slot)| {
+                    let value = if register == 1 { caller_returns } else { 0x5000_0000 | u32::from(register) };
+                    (entry_sp.wrapping_add_signed(slot as i32), value)
+                })
+                .collect()
+        };
+        let ra_at = |function: usize, reading: &FrameReading, caller_returns: u32| {
+            if !reading.written.contains(&1) {
+                caller_returns
+            } else {
+                reading.ra_returns_to.map_or(0xdead_beef, |offset| address(function, offset))
+            }
+        };
+        let main_frame = stores(top, &main_at_call, 0);
+        let outer_frame = stores(outer_sp, &outer_at_call, address(0, main_returns));
+
+        let mut walked = 0;
+        for (function, (entry_sp, caller_returns, outer_frames)) in [
+            (top, 0, Vec::new()),
+            (outer_sp, address(0, main_returns), main_frame.clone()),
+            (inner_sp, address(1, outer_returns), [main_frame.clone(), outer_frame.clone()].concat()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (index, reading) in readings[function].iter().enumerate() {
+                let pc = address(function, 4 * index as u32);
+                let ram = backend.target().dm().dmi_mut();
+                for word in (RAM_BASE + 0x1000..RAM_BASE + 0x2000).step_by(4) {
+                    assert!(ram.store(word, 0xdead_beef, 4));
+                }
+                for (at, value) in outer_frames.iter().copied().chain(stores(entry_sp, reading, caller_returns)) {
+                    assert!(ram.store(at, value, 4));
+                }
+                ram.dpc = pc;
+                ram.gprs[1] = ra_at(function, reading, caller_returns);
+                ram.gprs[2] = entry_sp - reading.cfa as u32;
+                let want: Vec<(&str, u32)> = match function {
+                    0 => vec![("main", pc)],
+                    1 => vec![("outer", pc), ("main", address(0, main_returns))],
+                    _ => vec![("inner", pc), ("outer", address(1, outer_returns)), ("main", address(0, main_returns))],
+                };
+                let got: Vec<(alloc::string::String, u32)> =
+                    backend.stack().into_iter().map(|frame| (frame.name, frame.address as u32)).collect();
+                let got: Vec<(&str, u32)> = got.iter().map(|(name, at)| (name.as_str(), *at)).collect();
+                assert_eq!(got, want, "halted at {}+{:#x}", names[function], 4 * index);
+                walked += 1;
+            }
+        }
+        assert!(walked > 20, "every instruction of the three functions, {walked}");
     }
 }

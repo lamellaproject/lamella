@@ -67,6 +67,10 @@ pub(crate) struct Segment<'a> {
     /// The segment's forwarding index, of [`forwarding_index_words_for`] words for its region, which
     /// the collection fills; anything shorter, the empty slice included, means none.
     pub(crate) index: &'a mut [u32],
+    /// Whether the segment's last object has an empty payload, so that its payload address is the bump
+    /// pointer. The collection works it out before it marks ([`last_object_is_empty`]), because only a
+    /// walk can tell, so whatever a segment is built with is overwritten.
+    pub(crate) last_is_empty: bool,
 }
 
 /// The bytes of a segment one entry of its forwarding index covers. A lookup replays at most this
@@ -82,16 +86,45 @@ pub const fn forwarding_index_words_for(region_len: usize) -> usize {
     region_len.div_ceil(INDEX_CHUNK as usize) * 2
 }
 
+/// Whether the object whose payload is at `payload` STARTS below `top`, the address one past the last
+/// allocated byte: the test every walk of a segment's objects runs on. It is not `payload < top`. An
+/// object with an empty payload, such as an instance of a class with no instance fields, is its header
+/// alone, so when it is the last object its payload address is `top` itself; a walk that stopped below
+/// `top` would never reach it, and the collection would reclaim it while references to it still stood.
+/// A walk reaches a payload at `top` only when an object starts one header below it, since every
+/// payload it visits is one header above an object start.
+fn starts_below(payload: u32, top: u32) -> bool {
+    payload - HEADER_SIZE < top
+}
+
+/// Whether `segment`'s last object has an empty payload: whether an object starts one header below the
+/// bump pointer, so that its payload address is the bump pointer itself. Only a walk from the first
+/// object can tell. The word one header below the bump pointer is a header only when an object starts
+/// there; otherwise it is the last word of the last object's payload.
+pub(crate) fn last_object_is_empty(segment: &Segment<'_>, resolver: &dyn TypeResolver) -> bool {
+    let top = segment.end();
+    let mut payload = segment.base + ALIGN + HEADER_SIZE;
+    while payload < top {
+        payload += footprint(segment, resolver, payload);
+    }
+    payload == top
+}
+
 impl Segment<'_> {
     /// The address one past the last allocated byte.
     fn end(&self) -> u32 {
         self.base + self.top
     }
 
-    /// Whether `reference` is a payload address this segment's allocator can have handed out. The
-    /// lower bound is inclusive: the smallest payload is one header above the first object start.
+    /// Whether `reference` is a payload address this segment's allocator can have handed out: one
+    /// header above an object start. The lower bound is inclusive: the smallest payload is one header
+    /// above the first object start. The upper bound is the bump pointer, which is a payload only when
+    /// the last object has an empty payload ([`Segment::last_is_empty`]). Otherwise a word equal to it
+    /// names no object, and tracing it would read the last word of the last object's payload as a
+    /// header.
     fn holds(&self, reference: u32) -> bool {
-        reference >= self.base + HEADER_SIZE && reference < self.end()
+        reference >= self.base + HEADER_SIZE
+            && (reference < self.end() || (reference == self.end() && self.last_is_empty))
     }
 
     /// The little-endian word at address `addr`, which lies in this segment.
@@ -171,7 +204,7 @@ fn owner_of(segments: &[Segment<'_>], resolver: &dyn TypeResolver, address: u32)
     })?;
     let top = segment.end();
     let mut payload = segment.base + ALIGN + HEADER_SIZE;
-    while payload < top {
+    while starts_below(payload, top) {
         let step = footprint(segment, resolver, payload);
         if address < payload + step {
             let header_word = segment.word(Ref(payload).header_addr());
@@ -213,7 +246,7 @@ fn forwarded(
     } else {
         (segment.base + ALIGN, segment.base + ALIGN + HEADER_SIZE)
     };
-    while payload < top && payload <= want {
+    while starts_below(payload, top) && payload <= want {
         let step = footprint(segment, resolver, payload);
         if bits.test(segment.base, payload) {
             if pinned_within(pinned, payload, step) {
@@ -249,7 +282,7 @@ fn build_index(
     let mut next = 0usize;
     let mut cursor = segment.base + ALIGN;
     let mut payload = segment.base + ALIGN + HEADER_SIZE;
-    while payload < top {
+    while starts_below(payload, top) {
         let start = payload - HEADER_SIZE - segment.base;
         while next < chunks && (next as u64) * u64::from(INDEX_CHUNK) <= u64::from(start) {
             index[2 * next] = start;
@@ -313,6 +346,9 @@ where
         {
             return false;
         }
+    }
+    for segment in segments.iter_mut() {
+        segment.last_is_empty = last_object_is_empty(segment, resolver);
     }
 
     // ---------------------------------------------------------------- MARK
@@ -388,7 +424,7 @@ where
             for (home, segment) in view.iter().enumerate() {
                 let top = segment.end();
                 let mut payload = segment.base + ALIGN + HEADER_SIZE;
-                while payload < top {
+                while starts_below(payload, top) {
                     let step = footprint(segment, resolver, payload);
                     if marks[home].test(segment.base, payload) {
                         let before = depth;
@@ -443,7 +479,7 @@ where
         let base = segments[home].base;
         let top = segments[home].end();
         let mut payload = base + ALIGN + HEADER_SIZE;
-        while payload < top {
+        while starts_below(payload, top) {
             let step = footprint(&segments[home], resolver, payload);
             if marks[home].test(base, payload) {
                 let header_word = segments[home].word(Ref(payload).header_addr());
@@ -498,7 +534,7 @@ where
         let mut cursor = base + ALIGN;
         let mut free = FreeChain::default();
         let mut payload = base + ALIGN + HEADER_SIZE;
-        while payload < top {
+        while starts_below(payload, top) {
             let step = footprint(segment, resolver, payload);
             if bits.test(base, payload) {
                 let start = payload - HEADER_SIZE;
@@ -562,6 +598,16 @@ mod tests {
         TypeDesc {
             payload_size: 4,
             ref_offsets: vec![0],
+            tagged_offsets: Vec::new(),
+        }
+    }
+
+    /// A type with an EMPTY payload, as a class with no instance fields has: an object of it is its
+    /// header alone, so its payload address is where the next object starts.
+    fn empty() -> TypeDesc {
+        TypeDesc {
+            payload_size: 0,
+            ref_offsets: Vec::new(),
             tagged_offsets: Vec::new(),
         }
     }
@@ -691,12 +737,14 @@ mod tests {
                         base: self.bases[0],
                         top: self.tops[0],
                         index: &mut first_index,
+                        last_is_empty: false,
                     },
                     Segment {
                         bytes: second,
                         base: self.bases[1],
                         top: self.tops[1],
                         index: &mut second_index,
+                        last_is_empty: false,
                     },
                 ];
                 let ran = mark_compact_segments(
@@ -964,6 +1012,169 @@ mod tests {
         );
     }
 
+    /// AN EMPTY OBJECT LAID LAST IN EACH SEGMENT is marked and kept where it is when nothing below it
+    /// died. It is its header alone, so its payload address is its segment's bump pointer.
+    #[test]
+    fn an_empty_object_laid_last_in_each_segment_survives_in_place() {
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref(), empty()]);
+        let below = [heap.alloc(0, LEAF), heap.alloc(1, LEAF)];
+        let last = [heap.alloc(0, 2), heap.alloc(1, 2)];
+        for (seg, empty_last) in last.iter().enumerate() {
+            assert_eq!(
+                empty_last.0,
+                heap.bases[seg] + heap.tops[seg],
+                "segment {seg}'s empty object has its payload at the bump pointer"
+            );
+        }
+        let before = heap.tops;
+        let mut roots = object_roots(&[below[0], below[1], last[0], last[1]]);
+        let answers = heap.collect(&mut roots, &[]);
+        for seg in 0..2 {
+            assert_eq!(
+                answers[seg].top, before[seg],
+                "nothing in segment {seg} died, so nothing is reclaimed"
+            );
+            assert_eq!(
+                roots[2 + seg].0, last[seg],
+                "segment {seg}'s empty object must not move"
+            );
+            assert_eq!(
+                heap.read(last[seg].0 - HEADER_SIZE),
+                2,
+                "segment {seg}'s empty object keeps its header"
+            );
+        }
+    }
+
+    /// AN EMPTY OBJECT LAID LAST SLIDES DOWN when what lies below it dies, and a reference to it from
+    /// the other segment follows it. Its header starts the second index chunk, so a lookup of it is
+    /// replayed from that chunk's entry alone, and the entry must record it.
+    #[test]
+    fn an_empty_object_laid_last_slides_down_and_a_reference_from_the_other_segment_follows() {
+        let wide = TypeDesc {
+            payload_size: INDEX_CHUNK - ALIGN - HEADER_SIZE - 8,
+            ref_offsets: Vec::new(),
+            tagged_offsets: Vec::new(),
+        };
+        let mut heap = Heap2::new(512, vec![leaf(), one_ref(), empty(), wide]);
+        let _dead = heap.alloc(0, 3);
+        let keep = heap.alloc(0, LEAF);
+        heap.write(keep.0, 0x4B45_4550);
+        let last = heap.alloc(0, 2);
+        assert_eq!(
+            last.0 - HEADER_SIZE - FIRST_BASE,
+            INDEX_CHUNK,
+            "the empty object's header starts the second index chunk"
+        );
+        let _dead_second = heap.alloc(1, LEAF);
+        let holder = heap.alloc(1, ONE_REF);
+        heap.write(holder.0, last.0);
+
+        let mut roots = object_roots(&[keep, holder]);
+        let answers = heap.collect(&mut roots, &[]);
+
+        assert_eq!(
+            answers[0].top,
+            ALIGN + 8 + HEADER_SIZE,
+            "the first segment keeps the leaf and the empty object"
+        );
+        assert_eq!(
+            roots[0].0.0,
+            FIRST_BASE + ALIGN + HEADER_SIZE,
+            "the leaf slides to the first segment's floor"
+        );
+        assert_eq!(heap.read(roots[0].0.0), 0x4B45_4550, "the leaf's payload moved with it");
+        let moved = heap.read(roots[1].0.0);
+        assert_eq!(
+            moved,
+            FIRST_BASE + ALIGN + 8 + HEADER_SIZE,
+            "the holder's field names the empty object behind the leaf"
+        );
+        assert_eq!(heap.read(moved - HEADER_SIZE), 2, "the empty object keeps its header");
+    }
+
+    /// AN EMPTY OBJECT ON THE LAST WORD OF A REGION keeps its mark bit. Its payload is one past the
+    /// region, and the bitmap is the size the region needs and no more: one word for 128 bytes.
+    #[test]
+    fn an_empty_object_on_the_last_word_of_a_region_keeps_its_mark_bit() {
+        let wide = TypeDesc {
+            payload_size: 128 - ALIGN - HEADER_SIZE - HEADER_SIZE,
+            ref_offsets: Vec::new(),
+            tagged_offsets: Vec::new(),
+        };
+        let mut heap = Heap2::new(128, vec![leaf(), one_ref(), empty(), wide]);
+        assert_eq!(MarkBits::words_for(128), 1, "one bitmap word covers the region");
+        let below = heap.alloc(0, 3);
+        let last = heap.alloc(0, 2);
+        assert_eq!(last.0, FIRST_BASE + 128, "the empty object's payload is one past the region");
+
+        let mut roots = object_roots(&[below, last]);
+        let answers = heap.collect(&mut roots, &[]);
+
+        assert_eq!(answers[0].top, 128, "nothing died, so the region stays full");
+        assert_eq!(roots[1].0, last, "the empty object must not move");
+        assert_eq!(heap.read(last.0 - HEADER_SIZE), 2, "and keeps its header");
+    }
+
+    /// AN INTERIOR ROOT AT AN EMPTY OBJECT LAID LAST resolves to that object, keeps it alive and moves
+    /// with it: the object's range, from its payload up to the next object's, starts at the bump
+    /// pointer.
+    #[test]
+    fn an_interior_root_at_an_empty_object_laid_last_keeps_it_and_moves_with_it() {
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref(), empty()]);
+        let _dead = heap.alloc(0, LEAF);
+        let last = heap.alloc(0, 2);
+        let mut roots = vec![(last, RootKind::Interior)];
+        let answers = heap.collect(&mut roots, &[]);
+        assert_eq!(answers[0].top, ALIGN + HEADER_SIZE, "the empty object survives alone");
+        assert_eq!(
+            roots[0].0.0,
+            FIRST_BASE + ALIGN + HEADER_SIZE,
+            "the interior root moves with it to the floor"
+        );
+        assert_eq!(heap.read(roots[0].0.0 - HEADER_SIZE), 2, "and it keeps its header");
+    }
+
+    /// A WEAK SLOT NAMING A DEAD EMPTY OBJECT LAID LAST is cleared, from the other segment, and the
+    /// empty object's segment ends below it.
+    #[test]
+    fn a_weak_slot_naming_a_dead_empty_object_laid_last_is_cleared() {
+        let holder = TypeDesc {
+            payload_size: 4,
+            ref_offsets: Vec::new(),
+            tagged_offsets: Vec::new(),
+        };
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref(), empty(), holder]);
+        heap.weak.insert(3, vec![0]);
+        let weak = heap.alloc(1, 3);
+        let last = heap.alloc(0, 2);
+        heap.write(weak.0, last.0);
+        let mut roots = object_roots(&[weak]);
+        let answers = heap.collect(&mut roots, &[]);
+        assert_eq!(
+            heap.read(roots[0].0.0),
+            0,
+            "the weak slot to the reclaimed empty object is cleared"
+        );
+        assert_eq!(answers[0].top, ALIGN, "the empty object did not survive");
+    }
+
+    /// THE BUMP POINTER IS A PAYLOAD ONLY BEHIND AN EMPTY OBJECT. When the last object has a payload,
+    /// a word equal to the bump pointer is not one: it is neither traced, which would read the last
+    /// object's final payload word as a header, nor rewritten.
+    #[test]
+    fn a_word_at_the_bump_pointer_past_an_object_with_a_payload_is_left_as_it_is() {
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref(), empty()]);
+        let _dead = heap.alloc(0, LEAF);
+        let last = heap.alloc(0, LEAF);
+        let at_top = Ref(FIRST_BASE + heap.tops[0]);
+        let mut roots = object_roots(&[last, at_top]);
+        let answers = heap.collect(&mut roots, &[]);
+        assert_eq!(answers[0].top, ALIGN + 8, "the leaf survives alone");
+        assert_eq!(roots[0].0.0, FIRST_BASE + ALIGN + HEADER_SIZE, "and slides to the floor");
+        assert_eq!(roots[1].0, at_top, "the word at the old bump pointer is left as it is");
+    }
+
     /// THE FORWARDING INDEX AGREES WITH THE REPLAY over many chunks: objects smaller than a chunk,
     /// objects that span several, garbage between every two survivors and a pin in the middle of each
     /// segment, with a holder that references every survivor so every one is looked up. `collect`
@@ -1033,12 +1244,14 @@ mod tests {
                     base: bases[0],
                     top: 12,
                     index: &mut [],
+                    last_is_empty: false,
                 },
                 Segment {
                     bytes: second,
                     base: bases[1],
                     top: 12,
                     index: &mut [],
+                    last_is_empty: false,
                 },
             ];
             let mut slots = [Compacted { top: 0, free: 0 }; 2];

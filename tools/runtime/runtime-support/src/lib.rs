@@ -12,9 +12,43 @@
 
 use core::panic::PanicInfo;
 
+/// Ends the program because Rust code in this archive panicked: the collector refusing a heap it
+/// cannot walk, or any other refusal the runtime's own code makes by panicking. Prints one line on the
+/// console sink, `PANIC at <file>:<line>:<column>: <message>`, then ends as [`fatal_end`] does: the
+/// console ring, where the build keeps one, records the end as aborted with code 1, and the core halts.
+///
+/// A line break inside the message prints as a space, so the reason stays on one line.
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    loop {}
+fn panic(info: &PanicInfo) -> ! {
+    write_ascii(b"PANIC");
+    if let Some(location) = info.location() {
+        write_ascii(b" at ");
+        write_ascii(location.file().as_bytes());
+        write_ascii(b":");
+        write_figure(location.line());
+        write_ascii(b":");
+        write_figure(location.column());
+    }
+    write_ascii(b": ");
+    let _ = core::fmt::write(&mut PanicLine, format_args!("{}", info.message()));
+    write_ascii(b"\n");
+    fatal_end()
+}
+
+/// The console sink as a [`core::fmt::Write`], for the message on the line a panic prints. A line
+/// break is written as a space.
+struct PanicLine;
+
+impl core::fmt::Write for PanicLine {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for &byte in text.as_bytes() {
+            console_put(match byte {
+                b'\n' | b'\r' => b' ',
+                other => other,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "none")]
@@ -59,6 +93,195 @@ mod net_alloc {
 
     #[global_allocator]
     static ALLOCATOR: NetHeap = NetHeap;
+}
+
+#[cfg(all(feature = "own-network", not(any(feature = "network-loopback", feature = "wifi"))))]
+compile_error!("`own-network` alone names no network: select `wifi`, the board's radio, or `network-loopback`");
+#[cfg(all(feature = "network-loopback", feature = "wifi"))]
+compile_error!("an image starts one network: select `wifi` or `network-loopback`, not both");
+
+#[cfg(feature = "own-network")]
+mod program_network {
+    use super::net_support;
+
+    /// What the image's startup runs the program through.
+    type Program = extern "C" fn() -> i32;
+
+    /// Starts the image's network in the `length` bytes at `memory`, runs `program`, ends the network, and answers what
+    /// `program` answered.
+    ///
+    /// The image's startup enters the program through this function when the link kept it. The link keeps it for a program
+    /// that opens a socket or looks up a name, because those calls refer to it (`lamella-runtime-support-net`). The memory is
+    /// the image's to give, and not a static of this archive, so that the image of any other program has neither this
+    /// function nor the network's memory.
+    ///
+    /// Nothing here waits for a connection. The program starts at once, and the network comes up beside it, in the passes
+    /// that the program's socket calls and its waits give the stack.
+    ///
+    /// # Safety
+    /// `memory` must be 8-aligned, and its `length` bytes must be writable and used by nothing else for as long as the image
+    /// runs.
+    #[no_mangle]
+    pub unsafe extern "C" fn lamella_run_with_network(program: Program, memory: *mut u8, length: usize) -> i32 {
+        unsafe { begin(memory, length) };
+        let code = program();
+        end();
+        code
+    }
+
+    /// [`lamella_run_with_network`], with the image's TLS engine beside the network.
+    ///
+    /// The image's startup enters the program through this function when the link kept it, which it does for a program that
+    /// can speak TLS: the calls that begin a TLS session refer to it. The memory is then larger, because the engine's state and
+    /// its stack lie there too.
+    ///
+    /// The engine starts whether or not the network has come up, and whether or not the program will use it. A start that
+    /// finds no room leaves the program without an engine, and its first TLS session throws.
+    ///
+    /// # Safety
+    /// As for [`lamella_run_with_network`].
+    #[cfg(feature = "tls-rustls")]
+    #[no_mangle]
+    pub unsafe extern "C" fn lamella_run_with_tls(program: Program, memory: *mut u8, length: usize) -> i32 {
+        let records = records();
+        unsafe {
+            begin(memory, length);
+            net_support::install_rustls(net_support::RustlsPlatform {
+                random,
+                unix_seconds: super::wall_clock::unix_seconds,
+                records,
+                #[cfg(feature = "tls-test-server")]
+                server: Some((SECOND_RAM.wrapping_add(SESSION_RECORD_BYTES), SECOND_RAM_BYTES - SESSION_RECORD_BYTES)),
+            });
+        }
+        let code = program();
+        net_support::remove_tls();
+        end();
+        code
+    }
+
+    /// Gives the network its memory and starts it.
+    ///
+    /// # Safety
+    /// As for [`lamella_run_with_network`].
+    unsafe fn begin(memory: *mut u8, length: usize) {
+        unsafe {
+            net_support::lamella_net_rt_init_ram(memory, length);
+            super::NETWORK = Some(&net_support::REACTOR);
+        }
+        start();
+    }
+
+    /// Ends the network, after the program.
+    fn end() {
+        net_support::remove_net();
+        #[cfg(feature = "wifi")]
+        lamella_board_support::network::end();
+    }
+
+    /// The stack's loopback, 127.0.0.1, on a clock that counts its own readings.
+    #[cfg(feature = "network-loopback")]
+    fn start() {
+        net_support::lamella_net_support_init_loopback();
+    }
+
+    /// The board's radio. A board that has no network to give leaves the program without one, and its first socket
+    /// throws.
+    #[cfg(feature = "wifi")]
+    fn start() {
+        if let Some(network) = lamella_board_support::network::start() {
+            net_support::install_net(network);
+            net_support::set_now_ms(lamella_board_support::network::now_ms);
+        }
+    }
+
+    /// The chip's random number generator.
+    #[cfg(all(feature = "tls-rustls", feature = "wifi"))]
+    use lamella_board_support::network::random;
+
+    /// The same numbers on every run, for a test harness that has no generator. They protect nothing.
+    #[cfg(all(feature = "tls-rustls", feature = "network-loopback"))]
+    fn random(buffer: &mut [u8]) -> bool {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static DRAWN: AtomicU32 = AtomicU32::new(0);
+        for byte in buffer {
+            let drawn = DRAWN.load(Ordering::Relaxed).wrapping_add(1);
+            DRAWN.store(drawn, Ordering::Relaxed);
+            let mut mixed = drawn.wrapping_mul(0x9E37_79B9);
+            mixed = (mixed ^ (mixed >> 16)).wrapping_mul(0x85EB_CA6B);
+            mixed = (mixed ^ (mixed >> 13)).wrapping_mul(0xC2B2_AE35);
+            *byte = (mixed ^ (mixed >> 16)) as u8;
+        }
+        true
+    }
+
+    /// How much of the PSRAM the records of the TLS sessions get: room for five sessions and the copies of their certificates.
+    #[cfg(all(feature = "tls-rustls", feature = "wifi"))]
+    const RECORD_BYTES: usize = 1024 * 1024;
+
+    /// The memory for the records of the TLS sessions, from the board's PSRAM.
+    #[cfg(all(feature = "tls-rustls", feature = "wifi"))]
+    fn records() -> Option<(*mut u8, usize)> {
+        unsafe { super::collector::keep_for_records(RECORD_BYTES) }
+    }
+
+    /// The second RAM of the machine that runs an RP2350 image without a board, QEMU's `musca-b1`.
+    #[cfg(feature = "tls-test-server")]
+    const SECOND_RAM: *mut u8 = 0x1A40_0000 as *mut u8;
+    #[cfg(feature = "tls-test-server")]
+    const SECOND_RAM_BYTES: usize = 512 * 1024;
+    /// How much of it the records get: room for two sessions. The harness's server has the rest.
+    #[cfg(feature = "tls-test-server")]
+    const SESSION_RECORD_BYTES: usize = 348 * 1024;
+
+    /// The memory for the records of the TLS sessions, where a board has its PSRAM.
+    #[cfg(feature = "tls-test-server")]
+    fn records() -> Option<(*mut u8, usize)> {
+        Some((SECOND_RAM, SESSION_RECORD_BYTES))
+    }
+
+    /// A harness without a server of its own names no second memory: its records come from the network's.
+    #[cfg(all(feature = "tls-rustls", feature = "network-loopback", not(feature = "tls-test-server")))]
+    fn records() -> Option<(*mut u8, usize)> {
+        None
+    }
+}
+
+#[cfg(all(feature = "tls", feature = "tls-rustls"))]
+compile_error!("an archive has one TLS engine: select `tls`, which is Mbed TLS, or `tls-rustls`, not both");
+#[cfg(all(feature = "tls-test-server", not(feature = "network-loopback")))]
+compile_error!("`tls-test-server` is for a test harness, whose network is `network-loopback`");
+#[cfg(all(feature = "tls-rustls", feature = "wifi", not(feature = "psram-heap")))]
+compile_error!("`tls-rustls` needs a board with a PSRAM, where the records of its sessions lie");
+
+/// The date as the TLS engine reads it, in step with the class library's clock. A module of its own, for the reason
+/// [`no_listener`] is: a program that sets its clock has this and nothing of TLS.
+#[cfg(feature = "tls-rustls")]
+mod wall_clock {
+    #[path = "../../../../../crates/lamella-serve-core/src/tls_clock.rs"]
+    mod tls_clock;
+
+    static CLOCK: tls_clock::Mirror = tls_clock::Mirror::new();
+
+    /// `Lamella.Runtime.Clock.WallClockChanged(utcTicks, isSet)`: the program's clock was set, or is unset again.
+    #[no_mangle]
+    pub extern "C" fn lamella_clock_wall_changed(utc_ticks: i64, is_set: u32) {
+        CLOCK.set((is_set != 0).then_some(utc_ticks), super::lamella_clock_now_ms());
+    }
+
+    /// The date in seconds since 1970, or 0 as long as the program has not set its clock.
+    pub fn unix_seconds() -> u64 {
+        CLOCK.unix_seconds(super::lamella_clock_now_ms())
+    }
+}
+
+/// `Lamella.Runtime.Clock.WallClockChanged` in an archive whose TLS engine, if it has one, reads no clock: nobody has to be
+/// told.
+#[cfg(not(feature = "tls-rustls"))]
+mod no_wall_clock {
+    /// See the module.
+    #[no_mangle]
+    pub extern "C" fn lamella_clock_wall_changed(_utc_ticks: i64, _is_set: u32) {}
 }
 
 #[cfg(feature = "link-host")]
@@ -420,6 +643,11 @@ compile_error!(
 compile_error!(
     "console_sink picks ONE destination: `console-none` drops the bytes, so it cannot be combined \
      with `console-semihosting` or `console-board`"
+);
+#[cfg(all(feature = "net", feature = "net-mock"))]
+compile_error!(
+    "the socket entry points have one definition each: `net` takes the net layer's, `net-mock` the \
+     canned answers of the `qemu-net-recv` example, so select at most one of them"
 );
 
 /// The board's byte sink, supplied by the IMAGE rather than this archive.
@@ -1535,59 +1763,314 @@ mod no_resolver {
 }
 
 
-/// Mock `recv_poll(handle, buf*, len)`: writes one canned byte (`40`) at `buf*` and reports 2 bytes read.
-/// `buf*` is already the element pointer at the offset (the seam folded it), so `s.Receive(buf)` then reads
-/// `buf[0] + n = 40 + 2 = 42` -- wrong unless the seam produced `arr + 4 + offset` and the `i32` return
-/// marshalled back. Ignores `handle`/`len` (a real seam bounds-checks against them).
+/// The managed `Socket`'s error sentinel (`SockError`), which an archive without the net layer
+/// answers to each socket entry point that returns a handle or a byte count: there is no stack, so
+/// each answers as `lamella-runtime-support-net` does when no stack is installed (its local port -1,
+/// and a close does nothing). The class library's `Socket` (`corlib/System/Net/Sockets/Socket.cs`)
+/// throws SocketException on the sentinel, as `Dns` does on [`no_resolver`]'s answer: the exception
+/// .NET documents for a socket error (.NET API reference, `Socket.Connect(EndPoint)`, Exceptions:
+/// "An error occurred when attempting to access the socket."). Signatures mirror that crate's: a
+/// socket buffer is `(buf*, len)` with the offset already folded into `buf*`, and an address is
+/// `(addr*, addr_len)`.
 #[cfg(not(feature = "net"))]
+const NO_NETWORK: i32 = -2;
+
+/// `Socket.ReceivePoll` without the net layer: no socket is open ([`NO_NETWORK`]).
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
-pub extern "C" fn lamella_net_recv_poll(_handle: i32, buf_ptr: *mut u8, _len: i32) -> i32 {
-    unsafe {
-        core::ptr::write_volatile(buf_ptr, 40u8);
-    }
-    2
+pub extern "C" fn lamella_net_recv_poll(_handle: i32, _buf_ptr: *mut u8, _len: i32) -> i32 {
+    NO_NETWORK
 }
 
-/// Mock `send_poll(handle, buf*, len)`: accepts everything, reporting `len` bytes sent.
-#[cfg(not(feature = "net"))]
+/// `Socket.SendPoll` without the net layer: no socket is open ([`NO_NETWORK`]).
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
-pub extern "C" fn lamella_net_send_poll(_handle: i32, _buf_ptr: *const u8, len: i32) -> i32 {
-    len
+pub extern "C" fn lamella_net_send_poll(_handle: i32, _buf_ptr: *const u8, _len: i32) -> i32 {
+    NO_NETWORK
 }
 
-/// Mock `Socket.ConnectStart`: accepts any address, returning handle 0 (a real seam opens the socket).
-#[cfg(not(feature = "net"))]
+/// `Socket.ConnectStart` without the net layer: there is no stack to open a socket on
+/// ([`NO_NETWORK`]).
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
 pub extern "C" fn lamella_net_connect_start(_addr_ptr: *const u8, _addr_len: i32, _port: i32) -> i32 {
-    0
+    NO_NETWORK
 }
 
-/// Mock `Socket.ConnectPoll`: reports connected (0 -- not WouldBlock/-1, not SockError/-2).
-#[cfg(not(feature = "net"))]
+/// `Socket.ConnectPoll` without the net layer: no socket is connecting ([`NO_NETWORK`]).
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
 pub extern "C" fn lamella_net_connect_poll(_handle: i32) -> i32 {
-    0
+    NO_NETWORK
 }
 
-/// Mock `Socket.AcceptPoll`: reports a canned connected-socket handle (1). A real seam returns the
-/// accepted socket's handle, -1 while none is pending, -2 on error.
-#[cfg(not(feature = "net"))]
+/// `Socket.AcceptPoll` without the net layer: no socket is listening ([`NO_NETWORK`]).
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
 pub extern "C" fn lamella_net_accept_poll(_handle: i32) -> i32 {
-    1
+    NO_NETWORK
 }
 
-/// Mock `Socket.LocalPort`: a fixed ephemeral port.
-#[cfg(not(feature = "net"))]
+/// `Socket.LocalPort` without the net layer: no socket is bound, so no port, as the net layer
+/// answers for one.
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
 pub extern "C" fn lamella_net_local_port(_handle: i32) -> i32 {
-    54321
+    -1
 }
 
-/// Mock `Socket.CloseSocket`: no-op (a void seam).
-#[cfg(not(feature = "net"))]
+/// `Socket.CloseSocket` without the net layer: nothing to close.
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
 #[no_mangle]
 pub extern "C" fn lamella_net_close(_handle: i32) {}
+
+/// `Socket.ListenStart` without the net layer: there is no stack to listen on, so a listener's
+/// `Start` throws SocketException ([`NO_NETWORK`]), the exception .NET documents for it (.NET API
+/// reference, `TcpListener.Start()`, Exceptions: SocketException). A module of its own, so the crate
+/// root's codegen unit, which every image links, is unchanged.
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
+mod no_listener {
+    /// See the module.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_listen_start(_addr: *const u8, _addr_len: u32, _port: u32, _backlog: i32) -> i32 {
+        super::NO_NETWORK
+    }
+}
+
+/// The entry points of a datagram socket and of a receive's timeout without the net layer. A module of
+/// its own, for the reason [`no_listener`] is.
+#[cfg(not(any(feature = "net", feature = "net-mock")))]
+mod no_datagrams {
+    /// `Socket.SetRecvTimeout`: no socket is open, so nothing waits.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_set_recv_timeout(_handle: i32, _millis: i32) {}
+
+    /// `Socket.UdpBind`: there is no stack to bind on, so `Socket.Bind` throws SocketException
+    /// ([`super::NO_NETWORK`]).
+    #[no_mangle]
+    pub extern "C" fn lamella_net_udp_bind(_addr: *const u8, _addr_len: u32, _port: u32) -> i32 {
+        super::NO_NETWORK
+    }
+
+    /// `Socket.UdpMaxDatagram`: 65,536, room for every UDP payload, the class library's own answer
+    /// where nothing answers for it (`corlib/System/Net/Sockets/Socket.cs`).
+    #[no_mangle]
+    pub extern "C" fn lamella_net_udp_max_datagram(_handle: i32) -> i32 {
+        65_536
+    }
+}
+
+/// The TLS entry points of an archive built without a TLS engine (features `tls` and `tls-rustls`), which every
+/// board's archive is: each answers as the TLS layer of `lamella-runtime-support-net` does with no
+/// engine installed, so the class library's `SslStream` (`corlib/System/Net/Security/SslStream.cs`)
+/// throws AuthenticationException. A program that names TLS without reaching it -- an `http`
+/// request, whose `HttpWebRequest` also holds the `https` path -- links, and fails as its connection
+/// does, with the WebException .NET documents (.NET API reference, `HttpWebRequest.GetResponse()`,
+/// Exceptions: "An error occurred while processing the request."). A module of its own, for the
+/// reason [`no_listener`] is.
+#[cfg(not(any(feature = "tls", feature = "tls-rustls")))]
+mod no_tls {
+    /// `TlsNative.DefaultStack`: the stack the TLS layer names when it has no engine.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_default_stack() -> i32 {
+        1
+    }
+
+    /// `TlsNative.ClientConfig`: no engine to configure.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_client_config(_stack: i32, _verify: i32, _protocols: i32) -> i32 {
+        -1
+    }
+
+    /// `TlsNative.ClientConfigIdentity`: no engine to configure.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_client_config_identity(
+        _stack: i32,
+        _verify: i32,
+        _protocols: i32,
+        _chain: *const u8,
+        _chain_len: u32,
+        _key: *const u8,
+        _key_len: u32,
+    ) -> i32 {
+        -1
+    }
+
+    /// `TlsNative.CheckIdentity`: nothing is checked.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_check_identity(
+        _chain: *const u8,
+        _chain_len: u32,
+        _key: *const u8,
+        _key_len: u32,
+    ) -> i32 {
+        0
+    }
+
+    /// `TlsNative.ClientNew`: no engine to open a session on.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_client_new(_config: i32, _host: *const u16, _host_len: u32) -> i32 {
+        -1
+    }
+
+    /// `TlsNative.ServerConfig`: no engine here serves.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_server_config(
+        _stack: i32,
+        _identity: *const u8,
+        _identity_len: u32,
+        _password: *const u16,
+        _password_len: u32,
+    ) -> i32 {
+        -2
+    }
+
+    /// `TlsNative.ServerNew`: no engine to open a session on.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_server_new(_config: i32) -> i32 {
+        -1
+    }
+
+    /// `TlsNative.Process`: the session's state is `Error` (3).
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_process(_tls: i32) -> i32 {
+        3
+    }
+
+    /// `TlsNative.WantsWrite`: nothing to write.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_wants_write(_tls: i32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.WriteTls`: no bytes produced.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_write_tls(_tls: i32, _out: *mut u8, _len: u32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.ReadTls`: no bytes taken.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_read_tls(_tls: i32, _input: *const u8, _len: u32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.ReadPlain`: the peer has closed (-2).
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_read_plain(_tls: i32, _out: *mut u8, _len: u32) -> i32 {
+        -2
+    }
+
+    /// `TlsNative.WritePlain`: no bytes taken.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_write_plain(_tls: i32, _input: *const u8, _len: u32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.PeerCert`: no certificate.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_peer_cert(_tls: i32, _out: *mut u8, _len: u32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.PeerAlert`: no peer sent one.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_peer_alert(_tls: i32) -> i32 {
+        -1
+    }
+
+    /// `TlsNative.SessionFlags`: no report on a certificate.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_session_flags(_tls: i32) -> i32 {
+        0
+    }
+
+    /// `TlsNative.CloseNotify`: nobody to tell.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_close_notify(_tls: i32) {}
+
+    /// `TlsNative.CloseTls`: nothing to close.
+    #[no_mangle]
+    pub extern "C" fn lamella_tls_close(_tls: i32) {}
+}
+
+/// Canned socket answers for the `qemu-net-recv` example (feature `net-mock`, which no board's
+/// archive selects): it checks the `(ptr, len)` marshalling, the offset fold and the extern's
+/// resolution against fixed answers, with no stack and no peer. Signatures as
+/// `lamella-runtime-support-net`'s.
+#[cfg(feature = "net-mock")]
+mod canned {
+    /// `recv_poll(handle, buf*, len)`: writes one canned byte (`40`) at `buf*` and reports 2 bytes
+    /// read. `buf*` is already the element pointer at the offset, so `s.Receive(buf)` then reads
+    /// `buf[0] + n = 40 + 2 = 42` -- wrong unless the seam produced `arr + 4 + offset` and the `i32`
+    /// return marshalled back. Ignores `handle` and `len`.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_recv_poll(_handle: i32, buf_ptr: *mut u8, _len: i32) -> i32 {
+        unsafe {
+            core::ptr::write_volatile(buf_ptr, 40u8);
+        }
+        2
+    }
+
+    /// `send_poll(handle, buf*, len)`: accepts everything, reporting `len` bytes sent.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_send_poll(_handle: i32, _buf_ptr: *const u8, len: i32) -> i32 {
+        len
+    }
+
+    /// `Socket.ConnectStart`: accepts any address, returning handle 0.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_connect_start(_addr_ptr: *const u8, _addr_len: i32, _port: i32) -> i32 {
+        0
+    }
+
+    /// `Socket.ConnectPoll`: reports connected (0).
+    #[no_mangle]
+    pub extern "C" fn lamella_net_connect_poll(_handle: i32) -> i32 {
+        0
+    }
+
+    /// `Socket.ListenStart`: accepts any address, returning handle 0, as `ConnectStart` does, so
+    /// the canned set answers every socket entry point the AOT seam table names.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_listen_start(_addr: *const u8, _addr_len: u32, _port: u32, _backlog: i32) -> i32 {
+        0
+    }
+
+    /// `Socket.AcceptPoll`: reports a canned connected-socket handle (1).
+    #[no_mangle]
+    pub extern "C" fn lamella_net_accept_poll(_handle: i32) -> i32 {
+        1
+    }
+
+    /// `Socket.LocalPort`: a fixed ephemeral port.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_local_port(_handle: i32) -> i32 {
+        54321
+    }
+
+    /// `Socket.CloseSocket`: nothing to close.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_close(_handle: i32) {}
+
+    /// `Socket.SetRecvTimeout`: no canned receive waits.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_set_recv_timeout(_handle: i32, _millis: i32) {}
+
+    /// `Socket.UdpBind`: no canned datagrams, so a bind fails.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_udp_bind(_addr: *const u8, _addr_len: u32, _port: u32) -> i32 {
+        super::NO_NETWORK
+    }
+
+    /// `Socket.UdpMaxDatagram`: room for every UDP payload.
+    #[no_mangle]
+    pub extern "C" fn lamella_net_udp_max_datagram(_handle: i32) -> i32 {
+        65_536
+    }
+}
+#[cfg(feature = "net-mock")]
+use canned::{lamella_net_accept_poll, lamella_net_connect_poll, lamella_net_recv_poll, lamella_net_send_poll};
 
 /// Never called -- it exists only to force the soft-float helpers a float method references into this
 /// archive from `compiler_builtins`, so lamella-linker can pull whichever a given program reaches:
@@ -1625,11 +2108,45 @@ pub extern "C" fn __lamella_force_softfloat(a: f64, b: f64, c: f32, i: i32, l: i
 /// A saved thread context: r4-r11 (callee-saved), then SP, then the resume address (LR). Laid out to
 /// match [`lamella_thread_switch`]'s stores: `saved[0..8]` = r4..r11 at byte offsets 0..32, `sp` at 32,
 /// `lr` at 36. A fresh thread is built with `sp` = its stack top and `lr` = its entry (Thumb bit set).
+/// Where the stacks have a limit, it is the word at 40.
 #[repr(C)]
 struct ThreadContext {
     saved: [u32; 8],
     sp: u32,
     lr: u32,
+    /// The lowest address the thread's stack may reach, which the switch gives the core as the limit of its
+    /// stack pointer (`MSPLIM`), or 0 for none. A push past it faults and writes nothing.
+    #[cfg(guarded_stacks)]
+    limit: u32,
+}
+
+impl ThreadContext {
+    /// A thread that starts at `lr` on an empty stack, from `sp` down to `limit`.
+    const fn starting(sp: u32, lr: u32, limit: u32) -> Self {
+        #[cfg(not(guarded_stacks))]
+        let _ = limit;
+        ThreadContext {
+            saved: [0; 8],
+            sp,
+            lr,
+            #[cfg(guarded_stacks)]
+            limit,
+        }
+    }
+}
+
+/// The switch's step onto the next thread's stack, with r2 = its SP and r1 = the address of its limit.
+#[cfg(guarded_stacks)]
+macro_rules! take_the_next_stack {
+    () => {
+        "movs  r4, #0\nmsr   MSPLIM, r4\nmov   sp, r2\nldr   r4, [r1]\nmsr   MSPLIM, r4"
+    };
+}
+#[cfg(not(guarded_stacks))]
+macro_rules! take_the_next_stack {
+    () => {
+        "mov   sp, r2"
+    };
 }
 
 core::arch::global_asm!(
@@ -1655,7 +2172,7 @@ core::arch::global_asm!(
     "mov   r10, r6",
     "mov   r11, r7",
     "ldmia r1!, {{r2-r3}}",
-    "mov   sp, r2",
+    take_the_next_stack!(),
     "subs  r1, #40",
     "ldmia r1!, {{r4-r7}}",
     "bx    r3",
@@ -1694,11 +2211,7 @@ pub extern "C" fn lamella_thread_pingpong_demo() -> u32 {
         core::ptr::write_volatile(PING_COUNT, 0);
         core::ptr::write(
             CTX_WORKER,
-            ThreadContext {
-                saved: [0; 8],
-                sp: WORKER_STACK_TOP & !7,
-                lr: (worker_entry as *const () as usize as u32) | 1,
-            },
+            ThreadContext::starting(WORKER_STACK_TOP & !7, (worker_entry as *const () as usize as u32) | 1, 0),
         );
         let mut sum = 0u32;
         for _ in 0..21 {
@@ -1711,6 +2224,9 @@ pub extern "C" fn lamella_thread_pingpong_demo() -> u32 {
 
 
 const MAX_THREADS: usize = 4;
+/// The largest id a thread gets: `Thread.ManagedThreadId` is one more than it, and both are C# ints.
+const MAX_THREAD_ID: u32 = i32::MAX as u32 - 1;
+
 /// Thread `id`'s stack top (grows down to the previous). Thread 0 (the initial/main context) keeps
 /// the boot stack, so only ids 1.. use these. Fixed device RAM (like the ping-pong demo), not `.bss`.
 ///
@@ -1721,11 +2237,19 @@ const MAX_THREADS: usize = 4;
 /// neighboring thread's parked frames -- so each gets 4 KiB in the SSE-200's reset-open SRAM above
 /// the scheduler state (0x2000_3800..0x2000_6800), leaving the boot stack 6 KiB of descent from
 /// 0x2000_8000.
-#[cfg(not(feature = "net"))]
+///
+/// An RP2350 image keeps the 64 KB below its statics for what this archive places at a fixed address, so each
+/// of its workers gets 16 KB there (0x2000_3800..0x2000_F800), with the network or without, and a limit at its
+/// end, where the stack of the place before it begins.
+#[cfg(guarded_stacks)]
+const fn worker_stack_top(id: usize) -> u32 {
+    0x2000_3800 + (id as u32) * 0x4000
+}
+#[cfg(all(not(feature = "net"), not(guarded_stacks)))]
 const fn worker_stack_top(id: usize) -> u32 {
     0x2000_2000 + (id as u32) * 0x400
 }
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", not(guarded_stacks)))]
 const fn worker_stack_top(id: usize) -> u32 {
     0x2000_3800 + (id as u32) * 0x1000
 }
@@ -1743,6 +2267,8 @@ enum ParkReason {
     Sleep(u64),
     /// A socket op returned WouldBlock; parked until this handle is ready.
     Io(u32),
+    /// The same, and no longer than this monotonic-millisecond deadline: a receive with a timeout.
+    IoUntil(u32, u64),
 }
 
 /// The scheduler's state: one saved context per thread, the live count, the running thread, the runnable
@@ -1775,13 +2301,56 @@ struct Scheduler {
     entries: [u32; MAX_THREADS],
     /// ... and the ThreadStart delegate it invokes (an object pointer, opaque to this side).
     entry_args: [u32; MAX_THREADS],
-    /// Bit `i` set = thread `i` has exited -- what `lamella_thread_join` waits on.
+    /// Bit `i` set = the thread in place `i` has ended, and the place is free for another
+    /// ([`sched_free_place`]).
     done: u32,
     /// Bit `i` set = thread `i` is asleep for good (`Thread.Sleep(Timeout.Infinite)`). It waits on
     /// no timer or socket, so the reactor never sees it and nothing wakes it; while any bit is set, a
     /// scheduler with nothing to run and nothing to wait for is a program still waiting, not a
     /// deadlock ([`sched_idle`]).
     asleep_forever: u32,
+    /// Each switched-out thread's in-flight exception pair -- the image's tag word and the message
+    /// word after it ([`in_flight_pair`]) -- so an exception propagates only in the thread that threw
+    /// it: a `finally` that yields while one is in flight does not lend it to the thread that runs
+    /// next ([`swap_in_flight`]). The collection roots these as it roots the image's own pair
+    /// ([`lamella_gc_walk_roots_impl`]).
+    in_flight: [[u32; 2]; MAX_THREADS],
+    /// The scheduler's roots beyond the threads' stacks and delegates, which only a program that
+    /// schedules threads can hold: [`visit_in_flight_roots`], set by [`sched_ensure_init`]. Empty
+    /// until then, so the walk of a program that never schedules a thread pays only the check.
+    roots: Option<unsafe fn(&mut Scheduler, RootVisitor, &mut u32)>,
+    /// The id of the thread that has each place, or had it last, and 0 for a place no thread has had
+    /// ([`next_thread_id`]). A place is used again once its thread has ended, so this is what tells a
+    /// `Thread` object kept from an earlier one that the place no longer speaks for it.
+    ids: [u32; MAX_THREADS],
+}
+
+extern "C" {
+    /// The image's in-flight exception word, nonzero while an exception propagates: a throw writes
+    /// it, a catch clears it, and each call site tests it. `lamella-linker` lays it at word 0 of the
+    /// entry's statics region, and the in-flight message is the word after it.
+    static mut __lamella_eh_tag: u32;
+}
+
+/// The image's in-flight exception pair: the tag word, then the message word.
+#[inline(always)]
+fn in_flight_pair() -> *mut u32 {
+    core::ptr::addr_of_mut!(__lamella_eh_tag)
+}
+
+/// The root kind the in-flight pair carries, as the entry statics record gives the image's own pair:
+/// a managed interior pointer (`STACKMAP_KIND_MANAGED_PTR`), which a stale or zero word may be.
+const IN_FLIGHT_ROOT_KIND: u32 = 1;
+
+/// Hands the in-flight exception pair over at a switch from thread `from` to thread `to`: `from`'s
+/// pair is saved in its slot and `to`'s is put back, so each thread resumes with the exception it had
+/// in flight and no other.
+#[inline(always)]
+unsafe fn swap_in_flight(s: &mut Scheduler, from: usize, to: usize) {
+    let pair = in_flight_pair();
+    s.in_flight[from] = [core::ptr::read_volatile(pair), core::ptr::read_volatile(pair.add(1))];
+    core::ptr::write_volatile(pair, s.in_flight[to][0]);
+    core::ptr::write_volatile(pair.add(1), s.in_flight[to][1]);
 }
 
 /// The one scheduler, zero-initialized so that it is `.bss`: the linker places it in the statics
@@ -1849,6 +2418,8 @@ anchor_seam_shim!("lamella_thread_connect_poll");
 anchor_seam_shim!("lamella_thread_accept_poll");
 anchor_seam_shim!("lamella_thread_send_poll");
 anchor_seam_shim!("lamella_thread_recv_poll");
+anchor_seam_shim!("lamella_thread_udp_send_to");
+anchor_seam_shim!("lamella_thread_udp_receive_from");
 anchor_seam_shim!("lamella_gc_alloc");
 anchor_seam_shim!("lamella_monitor_enter");
 anchor_seam_shim!("lamella_monitor_wait");
@@ -1884,6 +2455,7 @@ unsafe fn sched_yield() {
         return;
     }
     s.current = next as u32;
+    swap_in_flight(s, from, next);
     lamella_thread_switch(&mut s.contexts[from], &s.contexts[next]);
 }
 
@@ -1901,11 +2473,8 @@ unsafe fn sched_exit() -> ! {
         if s.runnable != 0 {
             let next = sched_next_runnable(s, cur);
             s.current = next as u32;
-            let mut dead = ThreadContext {
-                saved: [0; 8],
-                sp: 0,
-                lr: 0,
-            };
+            let mut dead = ThreadContext::starting(0, 0, 0);
+            swap_in_flight(s, cur, next);
             lamella_thread_switch(&mut dead, &s.contexts[next]);
             loop {}
         }
@@ -1913,25 +2482,69 @@ unsafe fn sched_exit() -> ! {
     }
 }
 
-/// Start a green thread running `entry` on its own fresh stack; add it to the ready set. The new
-/// slot's GC anchor is cleared here (NOT in `sched_ensure_init`, which runs INSIDE an anchor seam
-/// -- after the entry shim already wrote the calling thread's anchor): a spawned-never-run thread
-/// has no managed frames, and anchor_pc 0 is how the root walk knows to skip its stack.
-unsafe fn sched_spawn(entry: extern "C" fn() -> !) {
+/// The id of the next thread in `place`, whose last one had the id `last`: the place itself for the first,
+/// and [`MAX_THREADS`] more for each one after it. So an id gives its place by its remainder, the first
+/// three threads of a program are 1 to 3, and no two threads have one id until a place has run through
+/// all of its own, after half a billion threads.
+fn next_thread_id(last: u32, place: usize) -> u32 {
+    let next = last + MAX_THREADS as u32;
+    if last == 0 || next > MAX_THREAD_ID {
+        place as u32
+    } else {
+        next
+    }
+}
+
+/// The place a new thread gets: one that no thread has had, else one whose thread has ended. `None` when
+/// each has a living thread, or one that ended inside a lock. That lock stays held, as .NET's does, and the
+/// lock table names an owner by its place, so a thread that moved in would own it.
+///
+/// A thread that has ended runs on its stack until it switches away ([`sched_exit`]), and only a running
+/// thread starts another, so nobody is on the stack of a place this answers.
+unsafe fn sched_free_place(s: &Scheduler) -> Option<usize> {
+    let used = s.count as usize;
+    if used < MAX_THREADS {
+        return Some(used);
+    }
+    (1..MAX_THREADS).find(|&place| s.done & (1u32 << place) != 0 && !place_holds_a_lock(place as u32))
+}
+
+/// Whether the thread in `place` holds a lock, living or ended.
+unsafe fn place_holds_a_lock(place: u32) -> bool {
+    (*locks()).entries.iter().any(|e| e.recursion != 0 && e.owner == place)
+}
+
+/// Whether thread `id` has ended. Its place answers for it while the place still has that id; once the
+/// place has another, the thread `id` names ended before that one began. An id that no start returned
+/// counts as ended, since nothing can ever wait for such a thread.
+unsafe fn thread_finished(id: i32) -> bool {
+    let s = &*sched();
+    let place = id as usize % MAX_THREADS;
+    id < 1 || s.ids[place] != id as u32 || s.done & (1u32 << place) != 0
+}
+
+/// Start a green thread running `entry` in `place`, on that place's stack from its top; add it to the ready
+/// set and return its id. The place's GC anchor is cleared here (NOT in `sched_ensure_init`, which runs
+/// INSIDE an anchor seam -- after the entry shim already wrote the calling thread's anchor): a thread that
+/// has not run yet has no managed frames, and anchor_pc 0 is how the root walk knows to skip its stack.
+unsafe fn sched_spawn(place: usize, entry: extern "C" fn() -> !) -> u32 {
     let s = &mut *sched();
-    let id = s.count as usize;
     core::ptr::write(
-        &mut s.contexts[id],
-        ThreadContext {
-            saved: [0; 8],
-            sp: worker_stack_top(id) & !7,
-            lr: (entry as *const () as usize as u32) | 1,
-        },
+        &mut s.contexts[place],
+        ThreadContext::starting(
+            worker_stack_top(place) & !7,
+            (entry as *const () as usize as u32) | 1,
+            worker_stack_top(place - 1),
+        ),
     );
-    s.anchor_sp[id] = 0;
-    s.anchor_pc[id] = 0;
-    s.runnable |= 1u32 << id;
-    s.count += 1;
+    s.anchor_sp[place] = 0;
+    s.anchor_pc[place] = 0;
+    s.in_flight[place] = [0; 2];
+    s.done &= !(1u32 << place);
+    s.ids[place] = next_thread_id(s.ids[place], place);
+    s.runnable |= 1u32 << place;
+    s.count = s.count.max(place as u32 + 1);
+    s.ids[place]
 }
 
 /// A worker green thread: bump the shared counter by 2 and yield, seven times, then exit. The loop index
@@ -1961,9 +2574,9 @@ pub extern "C" fn lamella_sched_demo() -> u32 {
         s.current = 0;
         s.runnable = 1;
         core::ptr::write_volatile(sched_counter(), 0);
-        sched_spawn(sched_worker);
-        sched_spawn(sched_worker);
-        sched_spawn(sched_worker);
+        for place in 1..=3 {
+            sched_spawn(place, sched_worker);
+        }
         while (*sched()).runnable != 1 {
             sched_yield();
         }
@@ -2017,9 +2630,9 @@ fn monotonic_now_ms() -> Option<u64> {
             return Some(now);
         }
     }
-    #[cfg(feature = "net")]
+    #[cfg(all(feature = "net", not(feature = "clock-board")))]
     {
-        let now = net_support::lamella_net_now_ms();
+        let now = reactor_env::network().map_or(0, |stack| (stack.now_ms)());
         if now != 0 {
             return Some(now);
         }
@@ -2115,40 +2728,51 @@ fn reactor_net_ready() -> *mut u32 {
     core::ptr::addr_of_mut!(REACTOR_NET_READY_CELL)
 }
 
+/// The image's own network for the scheduler, once the image has started it (`program_network`).
+///
+/// It lies here and not beside the stack, because a link keeps the zeroed RAM of every object that it pulls, and the scheduler
+/// is in nearly every image.
+#[cfg(feature = "own-network")]
+static mut NETWORK: Option<&'static net_support::Reactor> = None;
+
 /// The `net` reactor environment: the real C-ABI seams over the installed network stack
 /// (lamella-runtime-support-net). One monotonic clock -- `lamella_net_now_ms` forwards to the SAME
-/// `now_ms` the firmware handed the net backend -- and the single blocking wait is `lamella_net_poll`
-/// into a caller stack buffer (`timeout_ms < 0` = block until ready; ready handles past the buffer stay
-/// registered and re-report next call, so none is lost). A `0` clock reading means none is registered
+/// `now_ms` the firmware handed the net backend -- and the single blocking wait is the stack's
+/// (`net_support::Reactor::wait`) into a caller stack buffer: ready handles past the buffer stay
+/// registered and re-report next call, so none is lost. A `0` clock reading means none is registered
 /// yet; the block point then treats a timer as already due (the canonical no-clock degradation).
 #[cfg(feature = "net")]
 mod reactor_env {
     use super::net_support;
+
+    /// The network stack, or `None` in an image that starts its own network and has started none.
+    ///
+    /// An image's own network is reached through the pointer that its start sets ([`super::NETWORK`]), so an image whose
+    /// program uses no network holds none of the stack, although its threads sleep and wait here. Any other image with the
+    /// stack in its archive is a harness's, which starts the stack itself, so it is called directly.
+    pub fn network() -> Option<&'static net_support::Reactor> {
+        #[cfg(feature = "own-network")]
+        return unsafe { super::NETWORK };
+        #[cfg(not(feature = "own-network"))]
+        Some(&net_support::REACTOR)
+    }
 
     pub fn now_millis() -> Option<u64> {
         super::monotonic_now_ms()
     }
 
     pub fn sleep_millis(millis: u64) {
-        unsafe {
-            net_support::lamella_net_poll(clamp_timeout(millis), core::ptr::null_mut(), 0);
-        }
+        net_poll_into(Some(millis), &mut []);
     }
 
     pub fn net_poll_into(timeout: Option<u64>, ready: &mut [u32]) -> usize {
-        let timeout_ms = timeout.map_or(-1, clamp_timeout);
-        let count = unsafe {
-            net_support::lamella_net_poll(timeout_ms, ready.as_mut_ptr(), ready.len() as u32)
-        };
-        if count <= 0 { 0 } else { count as usize }
+        network().map_or(0, |stack| (stack.wait)(timeout.unwrap_or(u64::MAX), ready))
     }
 
     pub fn net_deregister(handle: u32) {
-        net_support::lamella_net_deregister(handle as i32);
-    }
-
-    fn clamp_timeout(millis: u64) -> i64 {
-        millis.min(i64::MAX as u64) as i64
+        if let Some(stack) = network() {
+            (stack.deregister)(handle as i32);
+        }
     }
 }
 
@@ -2265,6 +2889,7 @@ unsafe fn sched_block_current(s: &mut Scheduler) {
                 return;
             }
             s.current = next as u32;
+            swap_in_flight(s, cur, next);
             lamella_thread_switch(&mut s.contexts[cur], &s.contexts[next]);
             return;
         }
@@ -2295,6 +2920,13 @@ unsafe fn sched_wake(id: usize) {
 /// [`MAX_THREADS`] io-waiters). Handles past it stay registered and re-report next call; none is lost.
 const READY_BATCH: usize = 8;
 
+/// Whether a thread other than `except` is parked on the socket `handle`.
+fn sched_waits_on(s: &Scheduler, handle: u32, except: usize) -> bool {
+    (0..s.count as usize).any(|i| {
+        i != except && matches!(s.parks[i], ParkReason::Io(other) | ParkReason::IoUntil(other, _) if other == handle)
+    })
+}
+
 /// The single block point: with no thread runnable, block ONCE on the nearest timer deadline and/or the
 /// socket poll, then mark the due sleepers + ready io-waiters runnable. Returns `false` when nothing is
 /// waited on (the remaining threads are lock/join-deadlocked and the caller must stop --
@@ -2310,6 +2942,10 @@ unsafe fn sched_block_point(s: &mut Scheduler) -> bool {
                 nearest_deadline = Some(nearest_deadline.map_or(deadline, |n| n.min(deadline)));
             }
             ParkReason::Io(_) => any_io = true,
+            ParkReason::IoUntil(_, deadline) => {
+                any_io = true;
+                nearest_deadline = Some(nearest_deadline.map_or(deadline, |n| n.min(deadline)));
+            }
             ParkReason::NotParked => {}
         }
     }
@@ -2338,6 +2974,14 @@ unsafe fn sched_block_point(s: &mut Scheduler) -> bool {
             ParkReason::Io(handle) => {
                 let hit = ready.contains(&handle);
                 if hit {
+                    reactor_env::net_deregister(handle);
+                }
+                hit
+            }
+            ParkReason::IoUntil(handle, deadline) => {
+                let is_ready = ready.contains(&handle);
+                let hit = is_ready || deadline <= now;
+                if is_ready || (hit && !sched_waits_on(s, handle, i)) {
                     reactor_env::net_deregister(handle);
                 }
                 hit
@@ -2393,8 +3037,8 @@ pub extern "C" fn lamella_reactor_demo() -> u32 {
         core::ptr::write_volatile(sched_counter(), 0);
         core::ptr::write_volatile(reactor_now(), 0);
         core::ptr::write_volatile(reactor_net_ready(), 7);
-        sched_spawn(reactor_worker_io);
-        sched_spawn(reactor_worker_sleep);
+        sched_spawn(1, reactor_worker_io);
+        sched_spawn(2, reactor_worker_sleep);
         loop {
             if (*sched()).runnable & !1u32 != 0 {
                 sched_yield();
@@ -2421,7 +3065,45 @@ extern "C" fn thread_entry_trampoline() -> ! {
             core::mem::transmute(((*sched()).entries[cur] | 1) as usize);
         let arg = (*sched()).entry_args[cur];
         entry(arg);
+        let tag = core::ptr::read_volatile(in_flight_pair());
+        if tag != 0 {
+            unhandled_thread_exception(tag);
+        }
         sched_exit();
+    }
+}
+
+/// Ends the program because a thread's delegate let an exception escape: .NET ends the process then,
+/// whatever its other threads are doing (.NET documentation, "Exceptions in Managed Threads": "In
+/// most cases, this means that the unhandled exception causes the application to terminate."), and
+/// so does this, as the program ends when its entry point comes back with an exception in flight.
+/// The console ring records the program aborted with an exception in flight, and a semihosting build
+/// exits with status 134, the code that record carries. No thread runs again, so none observes the
+/// exception.
+fn unhandled_thread_exception(tag: u32) -> ! {
+    #[cfg(feature = "console-memory")]
+    unsafe {
+        let _ = ConsoleRing::finish(console_ring(), 0, tag);
+    }
+    #[cfg(feature = "console-semihosting")]
+    semihost_exit(134);
+    let _ = tag;
+    loop {}
+}
+
+/// Ends a semihosting session with `status` as the program's exit status (`SYS_EXIT_EXTENDED`, 0x20,
+/// with `ADP_Stopped_ApplicationExit`), which a host such as QEMU passes on as its own.
+#[cfg(feature = "console-semihosting")]
+#[inline(always)]
+fn semihost_exit(status: u32) {
+    let block: [u32; 2] = [0x0002_0026, status];
+    unsafe {
+        core::arch::asm!(
+            "bkpt 0xAB",
+            inout("r0") 0x20u32 => _,
+            in("r1") &block,
+            options(nostack),
+        );
     }
 }
 
@@ -2440,25 +3122,43 @@ unsafe fn sched_ensure_init() {
         for i in 0..MAX_THREADS {
             s.parks[i] = ParkReason::NotParked;
         }
+        s.roots = Some(visit_in_flight_roots);
+        #[cfg(guarded_stacks)]
+        {
+            let limit: u32;
+            core::arch::asm!("mrs {0}, MSPLIM", out(reg) limit, options(nomem, nostack, preserves_flags));
+            s.contexts[0].limit = limit;
+        }
+    }
+}
+
+/// Visits each switched-out live thread's saved in-flight pair ([`Scheduler::in_flight`]) for a
+/// collection; the running thread's pair is the image's own, which its statics record roots.
+unsafe fn visit_in_flight_roots(s: &mut Scheduler, visit: RootVisitor, live: &mut u32) {
+    let count = (s.count as usize).clamp(1, MAX_THREADS);
+    for i in 0..count {
+        if i != s.current as usize && s.done & (1u32 << i) == 0 {
+            visit_root(core::ptr::addr_of_mut!(s.in_flight[i][0]), IN_FLIGHT_ROOT_KIND, visit, live);
+            visit_root(core::ptr::addr_of_mut!(s.in_flight[i][1]), IN_FLIGHT_ROOT_KIND, visit, live);
+        }
     }
 }
 
 /// C# `Thread.Start` -> spawn a green thread running the managed `entry(delegate)`. Returns the new
-/// thread's scheduler id (its slot, always >= 1), or -1 when the fixed thread table is full.
+/// thread's scheduler id (always >= 1, [`next_thread_id`]), or -1 when every place in the fixed thread
+/// table is taken ([`sched_free_place`]): three threads can live beside `Main` at one time.
 /// `is_background` is accepted but unused: Tier 1 has no daemon-abandon semantics.
 #[no_mangle]
 pub extern "C" fn lamella_thread_start(entry: u32, delegate: u32, _is_background: i32) -> i32 {
     unsafe {
         sched_ensure_init();
         let s = &mut *sched();
-        let id = s.count as usize;
-        if id >= MAX_THREADS {
+        let Some(place) = sched_free_place(s) else {
             return -1;
-        }
-        s.entries[id] = entry;
-        s.entry_args[id] = delegate;
-        sched_spawn(thread_entry_trampoline);
-        id as i32
+        };
+        s.entries[place] = entry;
+        s.entry_args[place] = delegate;
+        sched_spawn(place, thread_entry_trampoline) as i32
     }
 }
 
@@ -2473,7 +3173,8 @@ extern "C" fn lamella_thread_yield_impl() {
     }
 }
 
-/// C# `Thread.Join(id)` -> run the other threads until thread `id` exits (its `done` bit sets). The
+/// C# `Thread.Join(id)` -> run the other threads until thread `id` has ended ([`thread_finished`], asked
+/// again at each turn, since a later thread can have its place by then). The
 /// joiner stays RUNNABLE and donates its turn while anything else can run (the cooperative
 /// busy-join); with everything else PARKED it drives the reactor block point instead -- so joining a
 /// thread that is asleep or blocked on a socket waits in the ONE real wait rather than spinning a
@@ -2484,10 +3185,7 @@ extern "C" fn lamella_thread_yield_impl() {
 #[no_mangle]
 extern "C" fn lamella_thread_join_impl(id: i32) {
     unsafe {
-        if id < 1 || id as u32 >= (*sched()).count {
-            return;
-        }
-        while (*sched()).done & (1u32 << id) == 0 {
+        while !thread_finished(id) {
             let s = &mut *sched();
             let cur = s.current as usize;
             if sched_next_runnable(s, cur) != cur {
@@ -2499,8 +3197,8 @@ extern "C" fn lamella_thread_join_impl(id: i32) {
     }
 }
 
-/// C# `Thread.IsAlive`'s backing seam: has thread `id` finished? Reads the scheduler's `done`
-/// bitmask -- the SAME word [`lamella_thread_join_impl`] spins on -- so "finished" here means
+/// C# `Thread.IsAlive`'s backing seam: has thread `id` finished? It answers from [`thread_finished`], the
+/// SAME question [`lamella_thread_join_impl`] loops on, so "finished" here means
 /// exactly what a returned `Join()` means, by construction rather than by two rules kept in step.
 ///
 /// An id no spawn returned answers FINISHED, matching `lamella_thread_join_impl`'s treatment of the
@@ -2518,12 +3216,7 @@ extern "C" fn lamella_thread_join_impl(id: i32) {
 /// and `lamella_monitor_pulse` are.
 #[no_mangle]
 pub extern "C" fn lamella_thread_finished(id: i32) -> i32 {
-    unsafe {
-        if id < 1 || id as u32 >= (*sched()).count {
-            return 1;
-        }
-        i32::from((*sched()).done & (1u32 << id) != 0)
-    }
+    i32::from(unsafe { thread_finished(id) })
 }
 
 /// C# `Thread.Sleep(ms)`: a REAL timed park -- `Sleep(now + ms)` on the reactor against whatever
@@ -2587,6 +3280,40 @@ fn raw_send_poll(handle: i32, buf: *const u8, len: u32) -> i32 {
 fn raw_recv_poll(handle: i32, buf: *mut u8, len: u32) -> i32 {
     unsafe { net_support::lamella_net_recv_poll(handle, buf, len) }
 }
+#[cfg(feature = "net")]
+fn raw_udp_send_to(handle: i32, buf: *const u8, len: u32, addr: *const u8, addr_len: u32, port: u32) -> i32 {
+    unsafe { net_support::lamella_net_udp_send_to(handle, buf, len, addr, addr_len, port) }
+}
+#[cfg(feature = "net")]
+fn raw_udp_receive_from(
+    handle: i32,
+    buf: *mut u8,
+    len: u32,
+    sender: *mut u8,
+    sender_len: u32,
+    meta: *mut i32,
+    meta_len: u32,
+) -> i32 {
+    unsafe { net_support::lamella_net_udp_receive_from(handle, buf, len, sender, sender_len, meta, meta_len) }
+}
+/// Without the net layer no datagram socket is open: each bind was refused ([`NO_NETWORK`]).
+#[cfg(not(feature = "net"))]
+fn raw_udp_send_to(_: i32, _: *const u8, _: u32, _: *const u8, _: u32, _: u32) -> i32 {
+    NO_NETWORK
+}
+#[cfg(not(feature = "net"))]
+fn raw_udp_receive_from(_: i32, _: *mut u8, _: u32, _: *mut u8, _: u32, _: *mut i32, _: u32) -> i32 {
+    NO_NETWORK
+}
+#[cfg(feature = "net")]
+fn raw_recv_deadline(handle: i32, now: Option<u64>) -> Option<u64> {
+    net_support::recv_deadline(handle, now)
+}
+/// Without the net layer no receive would-block, so nothing waits and no timeout passes.
+#[cfg(not(feature = "net"))]
+fn raw_recv_deadline(_handle: i32, _now: Option<u64>) -> Option<u64> {
+    None
+}
 #[cfg(not(feature = "net"))]
 fn raw_connect_poll(handle: i32) -> i32 {
     lamella_net_connect_poll(handle)
@@ -2610,6 +3337,12 @@ fn raw_recv_poll(handle: i32, buf: *mut u8, len: u32) -> i32 {
 unsafe fn sched_park_io(handle: i32) {
     sched_ensure_init();
     sched_park(ParkReason::Io(handle as u32));
+}
+
+/// [`sched_park_io`], and no longer than `deadline` on the reactor's clock.
+unsafe fn sched_park_io_until(handle: i32, deadline: u64) {
+    sched_ensure_init();
+    sched_park(ParkReason::IoUntil(handle as u32, deadline));
 }
 
 /// C# `Socket.ConnectPoll` (parking): 0 connected, -2 failed; a would-block parks until writable.
@@ -2651,16 +3384,76 @@ extern "C" fn lamella_thread_send_poll_impl(handle: i32, buf: *const u8, len: u3
 }
 
 /// C# `Socket.ReceivePoll` (parking; the seam pre-offsets the slice): bytes read (0 = clean close),
-/// or -2; a would-block parks until the socket is readable.
+/// or -2; a would-block parks until the socket is readable, or until the socket's receive timeout
+/// has passed, when it returns -1 and `Socket.Receive` throws.
 #[no_mangle]
 extern "C" fn lamella_thread_recv_poll_impl(handle: i32, buf: *mut u8, len: u32) -> i32 {
+    receive_parking(handle, || raw_recv_poll(handle, buf, len))
+}
+
+/// C# `Socket.UdpReceiveFrom` (parking; the seam pre-offsets the slice): the bytes of one datagram, or -2; a
+/// would-block parks as [`lamella_thread_recv_poll_impl`]'s does.
+#[no_mangle]
+extern "C" fn lamella_thread_udp_receive_from_impl(
+    handle: i32,
+    buf: *mut u8,
+    len: u32,
+    sender: *mut u8,
+    sender_len: u32,
+    meta: *mut i32,
+    meta_len: u32,
+) -> i32 {
+    receive_parking(handle, || raw_udp_receive_from(handle, buf, len, sender, sender_len, meta, meta_len))
+}
+
+/// C# `Socket.UdpSendTo` (parking; the seam pre-offsets the slice): the bytes of the datagram, or -2; a
+/// would-block parks until the socket takes it.
+#[no_mangle]
+extern "C" fn lamella_thread_udp_send_to_impl(
+    handle: i32,
+    buf: *const u8,
+    len: u32,
+    addr: *const u8,
+    addr_len: u32,
+    port: u32,
+) -> i32 {
     loop {
-        let result = raw_recv_poll(handle, buf, len);
+        let result = raw_udp_send_to(handle, buf, len, addr, addr_len, port);
         if result != WOULD_BLOCK {
             return result;
         }
         unsafe { sched_park_io(handle) };
     }
+}
+
+/// Repeats `attempt`, a receive on `handle`, until it answers something other than would-block, with this thread
+/// parked in between. A socket with a receive timeout is waited for until that time has passed since the first
+/// attempt, and the would-block left then goes to the managed receive, which owns the timeout and throws.
+fn receive_parking(handle: i32, attempt: impl Fn() -> i32) -> i32 {
+    let mut result = attempt();
+    let deadline = match result {
+        WOULD_BLOCK => raw_recv_deadline(handle, reactor_env::now_millis()),
+        _ => return result,
+    };
+    while result == WOULD_BLOCK {
+        match deadline {
+            None => unsafe { sched_park_io(handle) },
+            Some(deadline) => unsafe { sched_park_io_until(handle, deadline) },
+        }
+        result = attempt();
+        if deadline.is_some_and(|deadline| reactor_env::now_millis().is_none_or(|now| deadline <= now)) {
+            if result == WOULD_BLOCK {
+                unsafe {
+                    let s = &*sched();
+                    if !sched_waits_on(s, handle as u32, s.current as usize) {
+                        reactor_env::net_deregister(handle as u32);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    result
 }
 
 
@@ -2711,12 +3504,12 @@ fn monitor_table_full_trap() -> ! {
     fatal_stop(*b"LOCKFULL")
 }
 
-/// `Monitor.Wait`/`Pulse`/`PulseAll` by a thread that does not own the lock -- the interpreter's
-/// `SynchronizationLockException` site. A native seam cannot raise a managed exception, so fail
-/// LOUD (`MONITOR` + halt) rather than silently diverge from the interp on an erroneous program.
-/// (A non-owner `Exit` does not come here: the compiled `Monitor.ExitLock` asks
-/// [`lamella_monitor_is_entered`] first and raises `SynchronizationLockException` itself, so through
-/// `Monitor.Exit` only the owner reaches [`lamella_monitor_exit`].)
+/// A `Monitor.Wait`, `Pulse` or `PulseAll` seam reached by a thread that does not own the lock. A
+/// native seam cannot raise a managed exception, so this fails LOUD (`MONITOR` + halt). It is a
+/// backstop: the compiled `ExitLock`, `WaitLock`, `PulseLock` and `PulseAllLock` ask
+/// [`lamella_monitor_is_entered`] first and raise `SynchronizationLockException` themselves, as the
+/// library text requires, so through `Monitor` only the owner reaches [`lamella_monitor_exit`],
+/// `lamella_monitor_wait`, [`lamella_monitor_pulse`] and [`lamella_monitor_pulse_all`].
 fn monitor_not_owner_trap() -> ! {
     fatal_stop(*b"MONITOR")
 }
@@ -2878,8 +3671,9 @@ pub extern "C" fn lamella_monitor_is_entered(obj: u32) -> i32 {
 /// C# `Monitor.Wait(obj)`: park in the object's condition wait-set at the CURRENT recursion depth
 /// and FULLY release the lock (hand-off if contended; the entry survives -- its wait-set is
 /// nonempty), then block until a Pulse moves us to the acquire set AND a later release hands the
-/// lock back at the saved depth. Ownership is the precondition (the interp's
-/// `SynchronizationLockException` site; this seam fails loud instead).
+/// lock back at the saved depth. Ownership is the precondition: the compiled `Monitor.WaitLock`
+/// raises `SynchronizationLockException` for anyone else before calling here, and this seam fails
+/// loud ([`monitor_not_owner_trap`]) if a caller that skipped that check arrives anyway.
 #[no_mangle]
 extern "C" fn lamella_monitor_wait_impl(obj: u32) {
     unsafe {
@@ -2907,7 +3701,8 @@ extern "C" fn lamella_monitor_wait_impl(obj: u32) {
 }
 
 /// C# `Monitor.Pulse(obj)`: move ONE `Monitor.Wait`-er (lowest id) into the acquire set; it is
-/// handed the lock -- and woken -- by a later release, not now. Owner-only (loud otherwise).
+/// handed the lock -- and woken -- by a later release, not now. Owner-only: the compiled
+/// `Monitor.PulseLock` raises `SynchronizationLockException` for anyone else first.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_pulse(obj: u32) {
     unsafe {
@@ -2917,7 +3712,8 @@ pub extern "C" fn lamella_monitor_pulse(obj: u32) {
 }
 
 /// C# `Monitor.PulseAll(obj)`: move EVERY `Monitor.Wait`-er into the acquire set; each is handed
-/// the lock by successive releases. Owner-only (loud otherwise).
+/// the lock by successive releases. Owner-only: the compiled `Monitor.PulseAllLock` raises
+/// `SynchronizationLockException` for anyone else first.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_pulse_all(obj: u32) {
     unsafe {
@@ -3070,6 +3866,9 @@ extern "C" fn lamella_gc_walk_roots_impl(visit: RootVisitor) -> u32 {
             if s.done & (1u32 << i) == 0 {
                 visit_root(core::ptr::addr_of_mut!(s.entry_args[i]), 0, visit, &mut live);
             }
+        }
+        if let Some(visit_scheduler_roots) = s.roots {
+            visit_scheduler_roots(s, visit, &mut live);
         }
         let table = &mut *locks();
         for entry in table.entries.iter_mut() {
@@ -3374,6 +4173,8 @@ mod collector {
         let Some((base, size)) = second_segment_window() else {
             return;
         };
+        #[cfg(feature = "tls-rustls")]
+        let size = size - unsafe { KEPT_FOR_RECORDS };
         let mark_bytes = lamella_gc::mark_words_for(size) * 4;
         let second_index_bytes = lamella_gc::forwarding_index_words_for(size) * 4;
         let heap_len = size.saturating_sub(mark_bytes + second_index_bytes) & !3;
@@ -3389,6 +4190,28 @@ mod collector {
             SECOND_MARK_WORDS = (base + size - marks) / 4;
             lamella_gc::lamella_gc_init_device_second_segment(base as *mut u8, heap_len);
         }
+    }
+
+    /// How many bytes at the top of the second segment's window are not the heap's ([`keep_for_records`]).
+    #[cfg(all(feature = "tls-rustls", feature = "second-segment"))]
+    static mut KEPT_FOR_RECORDS: usize = 0;
+
+    /// Keeps the top `bytes` bytes of the second segment's window from the heap, for the records of TLS sessions, and answers
+    /// their address and their number. `None`, with nothing kept, when there is no window, as when the PSRAM did not come up;
+    /// when the heap would get less than half of it; and once the heap has it.
+    ///
+    /// # Safety
+    /// Called before the program's threads run, with the startup done.
+    #[cfg(all(feature = "tls-rustls", feature = "wifi"))]
+    pub(super) unsafe fn keep_for_records(bytes: usize) -> Option<(*mut u8, usize)> {
+        let (base, size) = second_segment_window()?;
+        unsafe {
+            if HEAP_ADOPTED || bytes > size / 2 {
+                return None;
+            }
+            KEPT_FOR_RECORDS = bytes;
+        }
+        Some(((base + size - bytes) as *mut u8, bytes))
     }
 
     /// Where the second segment is: the board's PSRAM window, or the one the harness seeded.

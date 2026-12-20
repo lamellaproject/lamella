@@ -2,7 +2,7 @@
 #if LAMELLA_SURFACE_WAIT_HANDLES
 namespace System.Threading
 {
-    public abstract class WaitHandle : IDisposable
+    public abstract class WaitHandle : MarshalByRefObject, IDisposable
     {
         public const int WaitTimeout = 258;
 

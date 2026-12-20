@@ -58,6 +58,13 @@
 //!        --target thumbv8m.main-none-eabi --features serve,rp2350,usb,metro-rp2350-psram
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
 //!        --target thumbv8m.main-none-eabi --features serve,rp2350,usb,iot-redboard-rp2350
+//! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
+//!        --target thumbv8m.main-none-eabi --features serve,rp2350,usb,pico-plus-2-w,tls-rustls
+//! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
+//!        --target thumbv8m.main-none-eabihf --features serve,rp2350,usb,pico-plus-2-w,tls-rustls
+//! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
+//!        --target thumbv8m.main-none-eabihf
+//!        --features serve,rp2350,usb,pico-plus-2-w,tls-rustls-rsa-client-keys
 //! The fourth is the Pimoroni Pico Plus 2 W: the third's radio and serve, with that board's own
 //! board file and identity. The fifth is the Pimoroni Pico Plus 2: the Pico 2's firmware, with no
 //! radio, and likewise that board's own board file and identity. Each build's deploy window runs
@@ -85,8 +92,13 @@
 //! PSRAM, the Adafruit Metro RP2350, with and without PSRAM, and the SparkFun IoT RedBoard - RP2350.
 //! The LiPo 2 XL W's runs its radio, which is on the Pico 2 W's four lines. The RedBoard's has no
 //! Wi-Fi: its radio is on GP24, GP36, GP37 and GP38, which the driver does not run.
-//! The PSRAM of the two Plus 2s, the two LiPo 2s and the RedBoard joins the heap at boot. The two
-//! Adafruit boards with PSRAM run from the flash and the chip's SRAM, since no document of their
+//! The last three are the Pico Plus 2 W's with the rustls client: the soft-float build, the hard-float
+//! build, and the hard-float build that also accepts client certificates with RSA keys. No released
+//! firmware accepts those; that build is listed so that a build gate compiles the RSA signing code for
+//! the chip.
+//! The PSRAM of the two Plus 2s, the two LiPo 2s and the RedBoard joins the heap at boot.
+//! With tls-rustls its start holds the TLS engine's record buffers and certificate copies.
+//! The two Adafruit boards with PSRAM run from the flash and the chip's SRAM, since no document of their
 //! maker prints the PSRAM's part, and the bring-up is told that part's commands and timing.
 //! Flash: objcopy to .bin; program at 0x10000000 over a debug probe.
 #![cfg_attr(target_os = "none", no_std)]
@@ -113,11 +125,12 @@ mod rp2350_flash;
 mod one_loaded_image;
 
 // THE BOARD, ONE BLOCK EACH: its generated bindings (the board's console pins, clock plan and
-// memory, as its facts state them), the identity the firmware answers a host with, and, on a board
-// whose PSRAM joins the heap, the descriptor that brings the PSRAM up. A board feature picks its
-// block; with none, the board is the Pico 2, or with `cyw43` the Pico 2 W. `build.rs` picks the
-// same board from the same features to size the deploy window by its flash, and the check below
-// the blocks holds the two picks to one board.
+// memory, as its facts state them), the identity the firmware answers a host with, and the
+// descriptor that states its PSRAM, if it fits one: the PSRAM's select, and the part where the PSRAM
+// joins the heap. A board feature picks its block; with none, the board is the Pico 2, or with
+// `cyw43` the Pico 2 W, which fit no PSRAM and have no descriptor here. `build.rs` picks the same
+// board from the same features to size the deploy window by its flash, and the check below the
+// blocks holds the two picks to one board.
 
 // The Raspberry Pi Pico 2.
 #[cfg(all(target_os = "none", not(any(feature = "cyw43", feature = "named-board"))))]
@@ -182,6 +195,8 @@ use lamella_board_support::boards::pimoroni_pico_lipo_2_xl_w::BOARD as DESCRIPTO
 mod board_bindings;
 #[cfg(feature = "feather-rp2350-hstx")]
 const BOARD: u16 = lamella_wire::product_model::FEATHER_RP2350_HSTX;
+#[cfg(all(target_os = "none", feature = "feather-rp2350-hstx"))]
+use lamella_board_support::boards::adafruit_feather_rp2350_hstx::BOARD as DESCRIPTOR;
 
 // The Adafruit Feather RP2350 with HSTX and PSRAM, run from the flash and the chip's SRAM.
 #[cfg(all(target_os = "none", feature = "feather-rp2350-hstx-psram"))]
@@ -190,6 +205,8 @@ const BOARD: u16 = lamella_wire::product_model::FEATHER_RP2350_HSTX;
 mod board_bindings;
 #[cfg(feature = "feather-rp2350-hstx-psram")]
 const BOARD: u16 = lamella_wire::product_model::FEATHER_RP2350_HSTX_PSRAM;
+#[cfg(all(target_os = "none", feature = "feather-rp2350-hstx-psram"))]
+use lamella_board_support::boards::adafruit_feather_rp2350_hstx_psram::BOARD as DESCRIPTOR;
 
 // The Adafruit Metro RP2350.
 #[cfg(all(target_os = "none", feature = "metro-rp2350"))]
@@ -198,6 +215,8 @@ const BOARD: u16 = lamella_wire::product_model::FEATHER_RP2350_HSTX_PSRAM;
 mod board_bindings;
 #[cfg(feature = "metro-rp2350")]
 const BOARD: u16 = lamella_wire::product_model::METRO_RP2350;
+#[cfg(all(target_os = "none", feature = "metro-rp2350"))]
+use lamella_board_support::boards::adafruit_metro_rp2350::BOARD as DESCRIPTOR;
 
 // The Adafruit Metro RP2350 with PSRAM, run from the flash and the chip's SRAM.
 #[cfg(all(target_os = "none", feature = "metro-rp2350-psram"))]
@@ -206,6 +225,8 @@ const BOARD: u16 = lamella_wire::product_model::METRO_RP2350;
 mod board_bindings;
 #[cfg(feature = "metro-rp2350-psram")]
 const BOARD: u16 = lamella_wire::product_model::METRO_RP2350_PSRAM;
+#[cfg(all(target_os = "none", feature = "metro-rp2350-psram"))]
+use lamella_board_support::boards::adafruit_metro_rp2350_psram::BOARD as DESCRIPTOR;
 
 // The SparkFun IoT RedBoard - RP2350, with no Wi-Fi: its radio is not on the lines the driver runs.
 #[cfg(all(target_os = "none", feature = "iot-redboard-rp2350"))]
@@ -229,6 +250,14 @@ const _: () = {
         "build.rs sized the deploy window by another board's flash than this firmware's bindings state"
     );
 };
+
+/// Drives the select of the board's PSRAM high, if the board fits a PSRAM, so that the PSRAM takes
+/// none of the flash's commands for its own. The firmware's first act.
+#[cfg(all(target_os = "none", feature = "named-board"))]
+fn deselect_psram() {
+    let mut registers = unsafe { lamella_board_support::registers::Mmio::new() };
+    lamella_board_support::rp2350::deselect_psram(&DESCRIPTOR, &mut registers);
+}
 
 #[cfg(target_os = "none")]
 #[path = "../../../../csp/rp2350/rust/rp2350_instances.rs"]
@@ -264,14 +293,17 @@ mod rp2350_clocks;
 mod rp2350_usb;
 
 #[cfg(all(target_os = "none", feature = "cyw43"))]
-#[path = "../pico_wifi.rs"]
-mod pico_wifi;
-
-#[cfg(all(target_os = "none", feature = "cyw43"))]
 #[path = "../../../lamella-serve-core/src/rp2350_trng.rs"]
 mod rp2350_trng;
 
-#[cfg(all(target_os = "none", feature = "tls"))]
+#[cfg(all(feature = "tls-rustls", not(feature = "psram-heap")))]
+compile_error!("The device rustls client requires a board with a PSRAM heap");
+
+#[cfg(all(feature = "tls-rustls", any(target_os = "none", test)))]
+#[path = "../rp2350_tls_heap.rs"]
+mod tls_heap;
+
+#[cfg(all(target_os = "none", any(feature = "tls", feature = "tls-rustls")))]
 #[path = "../../../lamella-serve-core/src/tls_clock.rs"]
 mod tls_clock;
 
@@ -319,16 +351,30 @@ mod serve {
         unsafe { core::arch::asm!("msr MSPLIM, {0}", in(reg) floor, options(nomem, nostack, preserves_flags)) };
     }
 
+    #[cfg(not(feature = "tls-rustls"))]
     #[global_allocator]
     static ALLOCATOR: lamella_heap::LockedHeap = lamella_heap::LockedHeap::empty();
+
+    #[cfg(feature = "tls-rustls")]
+    #[global_allocator]
+    static ALLOCATOR: crate::tls_heap::TlsHeap = crate::tls_heap::TlsHeap::empty();
+
+    #[cfg(feature = "tls-rustls")]
+    fn tls_buffer(capacity: usize) -> Option<alloc::vec::Vec<u8>> {
+        let bytes = ALLOCATOR.allocate_buffer(capacity)?;
+        // The global allocator supplies a unique, uninitialized byte
+        // array of exactly this capacity. It identifies its owning heap
+        // by address on resize or drop, regardless of the current scope.
+        Some(unsafe { alloc::vec::Vec::from_raw_parts(bytes.as_ptr(), 0, capacity) })
+    }
 
     /// The heap's bytes beyond SRAM: the PSRAM a board adds at boot, else 0.
     static HEAP_BEYOND_SRAM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     /// The board's PSRAM, as its descriptor states it, brought up at the final clk_sys, proven and
-    /// wiped, then handed to the heap as its second region, after SRAM: a request is carved from SRAM
-    /// while it fits, and a block SRAM has no room left for comes from the PSRAM. The boot report
-    /// names both ranges, or why the PSRAM is not in use, and the heap then stays SRAM alone.
+    /// wiped, then handed to the heap, for requests that do not fit in SRAM. The rustls build
+    /// keeps its start for the TLS engine's record and certificate buffers.
+    /// The boot report names both ranges or explains why PSRAM is unavailable.
     ///
     /// It runs before the clock starts folding SysTick, because the wipe holds the core for longer
     /// than one SysTick wrap with nothing reading the clock, which would lose wraps from its time base.
@@ -506,11 +552,18 @@ mod serve {
         )
     }
 
-    /// Fills `buffer` from the TRNG: the network stack's seed, and the TLS engine's entropy source.
-    /// `false` when it could not, so a TLS configuration fails loudly rather than run on weak keys.
+    /// Fills `buffer` from the TRNG: the TLS engine's entropy source. `false` when it could not, so a TLS
+    /// configuration fails loudly rather than run on weak keys.
     #[cfg(feature = "cyw43")]
     fn trng_fill(buffer: &mut [u8]) -> bool {
         crate::rp2350_trng::fill(&mut Part, chip::TRNG_BASE as usize, buffer, &mut || clock::now_ms())
+    }
+
+    /// Starts the TRNG and fills `buffer` from it: the random numbers of the radio and of the network
+    /// stack over it. `false` when the TRNG gave none.
+    #[cfg(feature = "cyw43")]
+    fn network_random(buffer: &mut [u8]) -> bool {
+        trng_start() && trng_fill(buffer)
     }
 
     use crate::board_bindings as board;
@@ -819,7 +872,7 @@ mod serve {
     /// controller would keep its pull-up through it.
     fn system_reset() -> ! {
         #[cfg(feature = "cyw43")]
-        crate::pico_wifi::lower_power_line();
+        lamella_wifi_rp2350::lower_power_line();
         #[cfg(feature = "usb")]
         rp2350_usb::detach_and_reset();
         #[cfg(not(feature = "usb"))]
@@ -907,38 +960,21 @@ mod serve {
         vm.set_console_tap(arena_trace);
         #[cfg(feature = "cyw43")]
         {
-            use crate::pico_wifi;
             let ticks = TICKS_PER_MS.load(core::sync::atomic::Ordering::Relaxed);
-            let settings = alloc::boxed::Box::new(crate::rp2350_flash::SettingsStore::new());
-            pico_wifi::start_wifi(ticks.saturating_mul(1000), settings);
-            if !pico_wifi::fitted() {
-                return;
-            }
-            let device = pico_wifi::device();
-            let mut config = lamella_net_smoltcp::NetConfig::new(
-                pico_wifi::mac(),
-                lamella_net_smoltcp::IpSetup::Dhcp,
-            );
-            config.tcp_rx_buffer = 2048;
-            config.tcp_tx_buffer = 2048;
-            config.listen_backlog = 1;
-            config.would_block_grace_ms = 50;
-            let mut seed_bytes = [0u8; 8];
-            let seed = if trng_start() && trng_fill(&mut seed_bytes) {
-                u64::from_le_bytes(seed_bytes)
-            } else {
-                let mac = pico_wifi::chip_address().unwrap_or([0; 6]);
-                u64::from(u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]])) ^ clock::now_ms()
+            let board = lamella_wifi_rp2350::Board {
+                clk_sys_hz: ticks.saturating_mul(1000),
+                now_us: clock::now_us,
+                now_ms: clock::now_ms,
+                fill_random: network_random,
+                records: alloc::boxed::Box::new(crate::rp2350_flash::SettingsStore::new()),
             };
-            let net = lamella_net_smoltcp::SmoltcpNet::new(
-                device,
-                config,
-                clock::now_ms,
-                seed,
-            )
-            .with_wifi(pico_wifi::view);
-            vm.set_net_backend(alloc::boxed::Box::new(net));
-            #[cfg(feature = "tls")]
+            // SAFETY: this firmware runs one program at a time, on one core, and the program before
+            // this one was dropped together with the network it held.
+            unsafe { lamella_wifi_rp2350::program_start(board) };
+            // SAFETY: as above.
+            let Some(network) = (unsafe { lamella_wifi_rp2350::program_network(50) }) else { return };
+            vm.set_net_backend(network);
+            #[cfg(any(feature = "tls", feature = "tls-rustls"))]
             attach_tls(vm);
         }
         #[cfg(not(feature = "cyw43"))]
@@ -952,24 +988,26 @@ mod serve {
     fn radio_at_program_end(transport: &CarrierSet<'_, '_>) {
         #[cfg(feature = "cyw43")]
         if !transport.serves_over_network() {
-            crate::pico_wifi::program_end(&mut hold_received);
+            // SAFETY: this firmware runs one program at a time, on one core, and the program that
+            // ended was dropped together with the network it held. `hold_received` reads the UART.
+            unsafe { lamella_wifi_rp2350::program_end(&mut hold_received) };
         }
         #[cfg(not(feature = "cyw43"))]
         let _ = transport;
     }
 
     /// The TLS engine's wall clock: the managed clock's last set, mirrored.
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "tls-rustls"))]
     static TLS_CLOCK: crate::tls_clock::Mirror = crate::tls_clock::Mirror::new();
 
     /// The runtime's wall-clock sink: every set of the managed clock, recorded in [`TLS_CLOCK`].
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "tls-rustls"))]
     fn tls_clock_set(state: Option<i64>) {
         TLS_CLOCK.set(state, clock::now_ms());
     }
 
     /// The TLS engine's time source: [`TLS_CLOCK`], advanced to now.
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "tls-rustls"))]
     fn tls_clock_now() -> u64 {
         TLS_CLOCK.unix_seconds(clock::now_ms())
     }
@@ -982,7 +1020,7 @@ mod serve {
     /// sync or `SystemClock.Seed`, the engine reads the time as never set and, by the adaptive
     /// default, tolerates a certificate's validity dates and records that it did. From the first set
     /// on, every session checks them in full.
-    #[cfg(feature = "tls")]
+    #[cfg(all(feature = "tls", not(feature = "tls-rustls")))]
     fn attach_tls(vm: &mut lamella_cil_runtime::Vm) {
         lamella_tls_mbedtls::set_entropy_source(trng_fill);
         vm.set_wall_clock_sink(tls_clock_set);
@@ -992,9 +1030,31 @@ mod serve {
         vm.set_tls_backend(alloc::boxed::Box::new(lamella_tls_mbedtls::MbedTlsDevice::new()));
     }
 
+    /// The rustls client needs a proven record store. Require a set wall
+    /// clock for certificate trust and never substitute a network seed for
+    /// a failed entropy draw.
+    #[cfg(feature = "tls-rustls")]
+    fn attach_tls(vm: &mut lamella_cil_runtime::Vm) {
+        use lamella_tls_rustls::{Device, ExchangeStack, RustlsDevice};
+        static DEVICE: Device =
+            Device::new(trng_fill, ExchangeStack::Lent(crate::tls_heap::lend_exchange_stack));
+        if !ALLOCATOR.ready() {
+            narrate("[lamella] TLS unavailable because PSRAM is unavailable");
+            return;
+        }
+        vm.set_wall_clock_sink(tls_clock_set);
+        let mut client = RustlsDevice::with_allocator(
+            &DEVICE, tls_clock_now, |area| ALLOCATOR.select(area), tls_buffer,
+        );
+        client.set_system_roots(|issuer, index| lamella_tls_roots::roots_for_issuer(issuer).nth(index));
+        vm.set_tls_backend(alloc::boxed::Box::new(client));
+    }
+
     /// The post-startup entry (`startup::reset` has zeroed .bss and copied .data).
     #[unsafe(no_mangle)]
     pub extern "C" fn lamella_main() -> ! {
+        #[cfg(feature = "named-board")]
+        crate::deselect_psram();
         write_register(SCB_VTOR, 0x1000_0000);
         guard_stack();
         let (start, bytes) = heap();
@@ -1004,7 +1064,7 @@ mod serve {
         #[cfg(feature = "usb")]
         rp2350_usb::detach_at_boot();
         #[cfg(feature = "cyw43")]
-        crate::pico_wifi::lower_power_line();
+        lamella_wifi_rp2350::power_off_at_start();
         clocks_uart_init();
         crate::rp2350_pin_events::init();
 

@@ -14,11 +14,32 @@ lamella-net-smoltcp = { path = "../lamella-net-smoltcp" }
 lamella-heap = { path = "../lamella-heap" }
 smoltcp = { version = "0.14", default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp", "alloc"] }
 lamella-tls-mbedtls = { path = "../lamella-tls-mbedtls", optional = true }
+lamella-tls-rustls = { path = "../lamella-tls-rustls", optional = true }
+lamella-tls-roots = { path = "../lamella-tls-roots", optional = true }
+rustls = { version = "=0.23.41", default-features = false, features = ["custom-provider", "tls12"], optional = true }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem768"], optional = true }
+x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 
 [features]
+# The image starts and ends its network itself, around the program (`lamella_run_with_network`, which the runtime-support
+# archive defines). Every call that opens the network then refers to that function, so a link keeps it for a program that
+# uses the network and for no other.
+own-network = []
+# The TLS functions that the class library's `SslStream` calls. Not selected on its own: the two below say which engine
+# stands behind them, and an archive has one.
+tls-entry-points = []
 # TLS entry points over the vendored mbedTLS engine. Optional: its C cross-build wants an
 # ARM GCC on the path, and a plain-TCP image should not pay for it.
-tls = ["dep:lamella-tls-mbedtls"]
+tls = ["tls-entry-points", "dep:lamella-tls-mbedtls"]
+# TLS entry points over the device's rustls client, which speaks TLS 1.2 and 1.3 and offers the post-quantum hybrid first,
+# with the Mozilla roots. For an Armv8-M Mainline core, whose stack limit the client sets around its key exchange.
+tls-rustls = ["tls-entry-points", "dep:lamella-tls-rustls", "dep:lamella-tls-roots"]
+# The rustls engine's stack has 2 KB, too few for any handshake: for a test that shows what a full one does.
+engine-stack-2k = ["tls-rustls"]
+# The image also serves TLS, with an identity of the test's own: for a test harness whose client and server share one image.
+tls-test-server = ["tls-rustls", "dep:rustls", "dep:libcrux-ml-kem", "dep:x25519-dalek"]
+# The client's one root is that server's certificate, so that what the client reports is about the dates and the name alone.
+tls-test-root = ["tls-test-server"]
 
 [lints]
 workspace = true

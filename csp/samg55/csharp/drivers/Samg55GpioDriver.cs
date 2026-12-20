@@ -5,11 +5,11 @@ using Lamella.Hardware;
 
 internal sealed class Samg55GpioDriver : GpioDriver
 {
-    protected override int PinCount { get { return 48; } }
+    protected internal override int PinCount { get { return 48; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         uint c = ControllerBase(pinNumber);
         uint mask = LineMask(pinNumber);
@@ -18,7 +18,7 @@ internal sealed class Samg55GpioDriver : GpioDriver
         Mmio.Write32(c + Samg55PioLayout.PPDDR_OFF, mask);
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         uint c = ControllerBase(pinNumber);
         uint mask = LineMask(pinNumber);
@@ -50,7 +50,7 @@ internal sealed class Samg55GpioDriver : GpioDriver
         Mmio.Write32(c + Samg55PioLayout.PPDDR_OFF, mask);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         uint c = ControllerBase(pinNumber);
         uint mask = LineMask(pinNumber);
@@ -69,19 +69,19 @@ internal sealed class Samg55GpioDriver : GpioDriver
         return PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         return mode == PinMode.Output || mode == PinMode.Input
             || mode == PinMode.InputPullUp || mode == PinMode.InputPullDown;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         uint levels = Mmio.Read32(ControllerBase(pinNumber) + Samg55PioLayout.PDSR_OFF);
         return (levels & LineMask(pinNumber)) != 0u ? PinValue.High : PinValue.Low;
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         uint offset = (bool)value ? Samg55PioLayout.SODR_OFF : Samg55PioLayout.CODR_OFF;
         Mmio.Write32(ControllerBase(pinNumber) + offset, LineMask(pinNumber));
@@ -116,7 +116,7 @@ internal sealed class Samg55GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -127,7 +127,7 @@ internal sealed class Samg55GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("SAM G55 pin-change events are not implemented");

@@ -1010,6 +1010,35 @@ impl Heap {
         Some(self.alloc(copy))
     }
 
+    /// A new array of the `count` elements from `start` on of the one-dimensional array at `reference`, of the
+    /// element type that array has, each element copied as [`clone_array`](Self::clone_array) copies it.
+    /// `None` if `reference` is no such array or the elements asked for are not all in it.
+    pub fn clone_array_range(&mut self, reference: ObjectRef, start: usize, count: usize) -> Option<ObjectRef> {
+        let Object::Array { store, element_type, element_width } = self.get(reference)? else {
+            return None;
+        };
+        let end = start.checked_add(count)?;
+        let store = match store {
+            ArrayStorage::Values(elements) => ArrayStorage::Values(elements.get(start..end)?.into()),
+            ArrayStorage::Packed { bytes, kind } => {
+                let width = kind.byte_width();
+                let bytes = bytes.get(start.checked_mul(width)?..end.checked_mul(width)?)?;
+                ArrayStorage::Packed { bytes: bytes.into(), kind: *kind }
+            }
+        };
+        let copy = Object::Array { store, element_type: *element_type, element_width: *element_width };
+        Some(self.alloc(copy))
+    }
+
+    /// A new object that is a copy of the object at `reference`: of its kind and its type, its fields,
+    /// elements or boxed value the original's, each reference copied as the reference and not followed.
+    /// The copy is a new object, so its identity hash and its lock are its own. `None` if `reference`
+    /// names no object.
+    pub fn clone_object(&mut self, reference: ObjectRef) -> Option<ObjectRef> {
+        let copy = self.get(reference)?.clone();
+        Some(self.alloc(copy))
+    }
+
     /// Allocates a boxed value type tagged with the asm-folded `type_token` and returns a
     /// reference.
     pub fn alloc_boxed(&mut self, type_token: u64, value: Value) -> ObjectRef {
@@ -1316,15 +1345,17 @@ impl Heap {
     /// element's type DEFAULT (`Array.Clear`): a packed primitive array zeros its bytes; a boxed
     /// array sets each slot to the zero of its current value's shape (`0` for a number, `null` for
     /// a reference, a field-zeroed struct for a value type -- recursively). Handles reference AND
-    /// value-type element arrays uniformly, unlike a `SetValue(null)` loop. `false` if `reference`
-    /// is not a vector or the range is out of bounds (the managed wrapper bounds-checks first).
+    /// value-type element arrays uniformly, unlike a `SetValue(null)` loop. For a multi-dimensional
+    /// array `index` is the row-major flat index (matching `array_get`), so the range runs across its
+    /// rows as ECMA-335 6th ed I.8.9.1 lays the elements out. `false` if `reference` is not an array or
+    /// the range is out of bounds (the managed wrapper bounds-checks first).
     pub fn clear_range(&mut self, reference: ObjectRef, index: usize, length: usize) -> bool {
         let end = match index.checked_add(length) {
             Some(end) => end,
             None => return false,
         };
         match self.objects.get_mut(reference.0 as usize) {
-            Some(Object::Array { store, .. }) => match store {
+            Some(Object::Array { store, .. } | Object::MdArray { store, .. }) => match store {
                 ArrayStorage::Packed { bytes, kind } => {
                     let width = kind.byte_width();
                     match (index.checked_mul(width), end.checked_mul(width)) {
@@ -2463,6 +2494,28 @@ mod tests {
         assert!(heap.clear_range(structs, 0, 1));
         assert_eq!((heap.array_get(array, 0), heap.array_get(array, 1)), (Some(Value::NativeInt(0)), Some(Value::NativeInt(0))));
         assert_eq!(heap.array_get(structs, 0), Some(Value::Struct(alloc::vec![Value::NativeInt(0), Value::Int32(0)].into_boxed_slice())));
+    }
+
+    #[test]
+    fn clearing_a_rectangular_range_zeros_its_elements_in_row_major_order() {
+        let mut heap = Heap::new();
+        let packed = heap.alloc_md_array_packed(alloc::vec![2, 3], PrimKind::I4, 0);
+        let slots = heap.alloc_md_array(alloc::vec![2, 2]);
+        for index in 0..6 {
+            assert!(heap.array_set(packed, index, Value::Int32(index as i32 + 1)));
+        }
+        for index in 0..4 {
+            assert!(heap.array_set(slots, index, Value::Int64(index as i64 + 1)));
+        }
+        assert!(heap.clear_range(packed, 1, 3));
+        assert!(heap.clear_range(slots, 2, 2));
+        let read = |heap: &Heap, array, count: usize| (0..count).map(|index| heap.array_get(array, index)).collect::<Vec<_>>();
+        let int = |value: i32| Some(Value::Int32(value));
+        assert_eq!(read(&heap, packed, 6), alloc::vec![int(1), int(0), int(0), int(0), int(5), int(6)]);
+        let long = |value: i64| Some(Value::Int64(value));
+        assert_eq!(read(&heap, slots, 4), alloc::vec![long(1), long(2), long(0), long(0)]);
+        assert!(!heap.clear_range(packed, 4, 3));
+        assert_eq!(read(&heap, packed, 6)[5], int(6));
     }
 
     #[test]

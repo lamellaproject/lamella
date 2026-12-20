@@ -142,13 +142,19 @@ pub enum MirType {
     /// **THE TWO SENTINEL HANDLES ARE WHAT SAID THE IR WAS UNDER-SPECIFIED.** `REF_CELL_HANDLE` and
     /// `EXCEPTION_CELL_HANDLE` were smuggled into `handle` because a caller needed to express
     /// per-cell GC semantics the type could not carry; both are ordinary values of this field
-    /// (`RefWords::at_word(0)` and [`RefWords::NONE`]), which is what makes it the right vocabulary
+    /// (`RefWords::at_word(0)`, and the word that holds the message or [`RefWords::NONE`]), which is
+    /// what makes it the right vocabulary
     /// rather than a third special case.
     ValueType {
         /// The value type's layout handle: its identity for field offsets.
         handle: TypeHandle,
         /// The instance's size in bytes, for stack-slot allocation.
         size: u32,
+        /// The instance's alignment in bytes: an instance in memory starts at a multiple of this and,
+        /// where it is less than a word, not always at a multiple of a word. A struct of five bytes in
+        /// an array starts at byte 5, so a back end that copies one copies by units no wider than
+        /// this. A value's own stack slot is word-aligned whatever it says.
+        align: u32,
         /// Which words of the instance hold object references, for the GC stack map.
         refs: RefWords,
     },
@@ -173,8 +179,9 @@ pub enum MirType {
 pub struct RefWords(u32);
 
 impl RefWords {
-    /// No word of the instance holds an object reference -- every scalar struct, and the
-    /// frame-materialized exception cell whose words are a descriptor address and zeroed fields.
+    /// No word of the instance holds an object reference -- every scalar struct, and a
+    /// frame-materialized exception cell that stores no message: its words are a descriptor address
+    /// and zeroed fields.
     pub const NONE: RefWords = RefWords(0);
 
     /// The map whose only reference is the word at `word` (`REF_CELL_HANDLE`'s shape).
@@ -275,6 +282,7 @@ mod tests {
                 handle: TypeHandle(1),
                 size: 8,
                 refs: RefWords::at_word(0),
+                align: 4,
             }
             .is_gc_reference()
         );

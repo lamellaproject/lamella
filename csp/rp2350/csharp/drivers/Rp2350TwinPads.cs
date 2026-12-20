@@ -1,4 +1,4 @@
-// Two pads a board wires to one net, as the Pimoroni boards wire GP26 to GP28 to GP40 to GP42 through 1k: what
+// Two pads a board wires to one net, such as GP26 wired to GP40 through 1k: what
 // one may do while the other holds that net. One pad may drive while the other reads, and two may read, but two
 // may not drive, and two pulls may not oppose, so each of those is refused; a pad nothing holds is parked, high
 // impedance with no pull, so its reset pull-down does not load the net.

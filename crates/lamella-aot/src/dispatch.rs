@@ -20,7 +20,7 @@ use crate::resolver::{DescQualifiers, TypeMeta, descriptor_symbol, reference_han
 ///
 /// **A DESCRIPTOR RECORDS THE END OF ITS CHAIN ONLY WHEN ITS TYPE HAS NO BASE**, which among classes
 /// is `System.Object` alone. A descriptor's `base` is also `None` when the base cannot be named here
-/// -- a base outside the plan, or one in another assembly's token space -- and recording that as an
+/// -- a base outside the plan, or one that no attached reference declares -- and recording that as an
 /// end would tell the link the type derives from nothing, so a call declared on `object` would not
 /// keep this type's override. Such a descriptor records nothing: another copy may name its base,
 /// and if none does, the link keeps all of its slots.
@@ -131,6 +131,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: Some(full_name.into()),
         }
     }

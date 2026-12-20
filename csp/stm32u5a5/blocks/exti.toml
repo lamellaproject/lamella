@@ -34,7 +34,7 @@ sources = [
 ]
 notes = [
     "THE PENDING BITS SAY WHICH EDGE ARRIVED, WHERE THE STM32F7's ONE PR BIT DOES NOT. A handler can still report the pad's level rather than the edge, as every handler of the pin-event seam does, so one handler shape serves both controllers.",
-    "WITH TRUSTZONE OFF (TZEN = 0, how the NUCLEO-U5A5ZJ-Q arrives) every line is nonsecure and unprivileged after reset, so SECCFGR1 and PRIVCFGR1 govern nothing here and are not laid out.",
+    "WITH TRUSTZONE OFF (TZEN = 0) every line is nonsecure and unprivileged after reset, so SECCFGR1 and PRIVCFGR1 govern nothing here and are not laid out.",
     "THE RESET VALUE OF EXTICR IS ZERO, WHICH IS A SELECTION. Zero selects PA[x], so a line is bound to a port A pin until something writes otherwise.",
 ]
 

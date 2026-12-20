@@ -8,11 +8,14 @@
 //! with this firmware's runner, `rp2350_ecmascript_runner.rs`.
 //!
 //! The board carries no parser. The host parses the script and precompiles it, and the board runs the
-//! precompiled program in place, out of its deploy window in flash.
+//! precompiled program in place, out of its deploy window in flash. Built with `ecmascript-eval`, it
+//! carries the parser too, for `eval`, the `Function` constructor and the generator function
+//! constructor: a source the program compiles on the board first asks the run's heap for its room.
 //!
 //! Its heap is every byte of RAM between the statics and the stack, as the C# firmware's is, and the
-//! stack's share is the engine's: a program's calls may use 136 KiB of it before they get a
-//! `RangeError`, and the rest is the reserve below which the core's stack limit faults.
+//! stack's share is the engine's: a program may use most of it, its calls and every level of its
+//! nesting alike, before it gets a `RangeError`, and the rest is the reserve below which the core's
+//! stack limit faults.
 //!
 //! The clock tree is the C# firmware's: `clk_sys` at 150 MHz from the crystal's PLL and `clk_usb` at
 //! 48 MHz, which the USB controller needs. `Math.random` starts from the chip's TRNG.
@@ -25,7 +28,10 @@
 //!        --target thumbv8m.main-none-eabi --features ecmascript-serve,rp2350
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-ecmascript-interpreter --profile flash
 //!        --target thumbv8m.main-none-eabi --features ecmascript-serve,ecmascript-pico-2-w,rp2350
-//! The first is the Pico 2's released JavaScript firmware, the second the Pico 2 W's.
+//! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-ecmascript-interpreter --profile flash
+//!        --target thumbv8m.main-none-eabi --features ecmascript-serve,ecmascript-eval,rp2350
+//! The first is the Pico 2's released JavaScript firmware, the second the Pico 2 W's, and the third
+//! the Pico 2's with `ecmascript-eval`, which the released images leave out.
 //! Flash: objcopy to .bin and program at 0x10000000 over the debug probe, or drag a UF2 to BOOTSEL.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]

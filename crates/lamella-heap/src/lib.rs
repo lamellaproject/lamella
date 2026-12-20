@@ -1,5 +1,7 @@
 //! A reclaiming segregated-fit allocator for the constrained serve tiers: O(1) for every size
-//! class, and a short best-fit list for the blocks beyond them.
+//! class while the class's free list or the part of the region never handed out can serve it, and a
+//! short best-fit list for the blocks beyond the classes. A request of a class that neither can
+//! serve takes the smallest free block that holds it, and the rest of that block stays free.
 
 #![no_std]
 #![allow(unsafe_code)]
@@ -264,11 +266,14 @@ impl Heap {
 
     /// Allocates for a prepared `request`, or null on exhaustion. A class hit pops its free
     /// list, a miss carves the class's fixed size from the bump frontier (aligned when the
-    /// request over-aligns).
+    /// request over-aligns), and a class request that no frontier can hold either takes the
+    /// smallest free block that holds it ([`Heap::split_for`]).
     ///
     /// Takes a [`Request`] rather than a `Layout` so the class arithmetic happens before the
-    /// caller takes the lock: this body is what runs with interrupts off on ARMv6-M, and it is
-    /// a few loads and stores with no loop and no call.
+    /// caller takes the lock: this body is what runs with interrupts off on ARMv6-M. A class hit,
+    /// the common case, is a few loads and stores with no loop and no call. Only a class request
+    /// that nothing is left to carve for walks further: the class heads above its own, then the
+    /// large free list, a bounded walk in place of a refusal.
     fn alloc(&mut self, request: &Request) -> *mut u8 {
         if let Some(class) = request.class {
             let head = self.classes[class];
@@ -285,11 +290,41 @@ impl Heap {
                 return reused;
             }
         }
-        let carved = self.carve(request.carve_size, request.align);
-        if !carved.is_null() {
+        let mut block = self.carve(request.carve_size, request.align);
+        if block.is_null()
+            && let Some(class) = request.class
+        {
+            block = self.split_for(class);
+        }
+        if !block.is_null() {
             self.live += request.carve_size;
         }
-        carved
+        block
+    }
+
+    /// Serves a request of `class` that neither its free list nor any region's frontier could: the
+    /// smallest free block that holds it, a block of the first larger class that has one, or else
+    /// the smallest free large block. The request takes the block's front, and the rest is
+    /// released ([`Heap::release`]). Null when no free block holds it.
+    ///
+    /// Reached only once nothing is left to carve, so a heap that never runs out hands out and
+    /// reuses its blocks exactly as it would without it. The walk is bounded: the class heads above
+    /// `class`, then the large free list ([`Heap::take_large`]).
+    fn split_for(&mut self, class: usize) -> *mut u8 {
+        let size = class_size(class);
+        let mut larger = class + 1;
+        while larger < CLASS_COUNT {
+            let head = self.classes[larger];
+            if !head.is_null() {
+                unsafe {
+                    self.classes[larger] = (*head).next;
+                    self.release(head.cast::<u8>().add(size), class_size(larger) - size);
+                }
+                return head.cast();
+            }
+            larger += 1;
+        }
+        self.take_large(size)
     }
 
     /// Carves `size` bytes, advanced to `align`, from the first region's bump frontier, or else
@@ -349,23 +384,30 @@ impl Heap {
     }
 
     /// Makes the `size` free bytes at `ptr` reusable. Beyond every class they join the large free
-    /// list; otherwise they become a block of the largest class they hold.
+    /// list as one block. Otherwise they become a block of the largest class they hold, and the
+    /// bytes past it a block of the largest class those hold, and so on until none are left.
     ///
-    /// The bytes past that class's size are LOST for good: the block is used and freed at its
-    /// class's size from then on, and nothing tracks its tail again, because blocks never coalesce.
-    /// The loss is bounded per split, by the step between two classes -- under 4 KiB at the top
-    /// classes -- where dropping the whole remainder, as before, lost all of it.
+    /// So no byte is lost: every class size is a multiple of [`MIN_BLOCK`], and every multiple of
+    /// it up to 256 bytes is a class's size. It makes a few blocks at most, since what each one
+    /// leaves over is less than the step between its class and the next.
     ///
     /// `ptr` is aligned to, and `size` is a multiple of, [`MIN_BLOCK`].
-    fn release(&mut self, ptr: *mut u8, size: usize) {
+    fn release(&mut self, mut ptr: *mut u8, mut size: usize) {
         if size > LARGEST_CLASS {
             let node = ptr.cast::<LargeNode>();
             unsafe { node.write(LargeNode { next: self.large, size }) };
             self.large = node;
-        } else if let Some(class) = class_at_most(size) {
+            return;
+        }
+        while let Some(class) = class_at_most(size) {
             let node = ptr.cast::<FreeNode>();
-            unsafe { (*node).next = self.classes[class] };
+            let block = class_size(class);
+            unsafe {
+                (*node).next = self.classes[class];
+                ptr = ptr.add(block);
+            }
             self.classes[class] = node;
+            size -= block;
         }
     }
 
@@ -434,18 +476,18 @@ impl Heap {
         self.live
     }
 
-    /// Bytes sitting on the per-class free lists: already reclaimed and reusable, but invisible
-    /// to [`Heap::frontier_free`] because the frontier never retreats.
+    /// Bytes sitting on the free lists, each class's and the large one: already reclaimed and
+    /// reusable, but invisible to [`Heap::frontier_free`] because the frontier never retreats.
     ///
     /// The distinction is not academic once the frontier is fully carved. At that point
     /// `frontier_free` is 0 FOREVER, however much has since been freed -- so a caller that asks
     /// only the frontier concludes the heap is permanently full while the whole of a dropped
     /// REPL session sits reusable on these lists.
     ///
-    /// Reusability is per CLASS, not global: a class block serves only its own class, and a free
-    /// large block serves only a large request of its size or smaller -- blocks never coalesce.
-    /// Treat the total as an upper bound on what is actually available to any particular
-    /// allocation pattern.
+    /// A free block serves no request larger than itself, since blocks never coalesce. A class
+    /// block serves its own class first, and a smaller class's request only once that class has no
+    /// free block and nothing is left to carve. Treat the total as an upper bound on what is
+    /// actually available to any particular allocation pattern.
     ///
     /// O(free blocks) -- it walks every free list. Intended for a between-submissions probe or a
     /// diagnostic, never a hot path.
@@ -604,8 +646,8 @@ impl LockedHeap {
         self.live.load(Ordering::Relaxed)
     }
 
-    /// Bytes on the per-class free lists (takes the lock). See [`Heap::free_list_bytes`] --
-    /// including the caveat that these are reusable only within their own class.
+    /// Bytes on the free lists (takes the lock). See [`Heap::free_list_bytes`] -- including the
+    /// caveat that a free block serves no request larger than itself.
     #[must_use]
     pub fn free_list_bytes(&self) -> usize {
         self.with(|heap| heap.free_list_bytes())
@@ -1167,6 +1209,192 @@ mod tests {
         unsafe { h.init(region, 64 * 1024) };
         assert_eq!(h.live_lockfree(), 0, "the live bytes of the heap init replaced");
         assert_eq!(h.carved_lockfree(), 0);
+        free_region(region, layout);
+    }
+
+    /// Requests of `layout` until the heap refuses one: the blocks it gave, all still held.
+    fn take_all(h: &LockedHeap, layout: Layout) -> Vec<*mut u8> {
+        let mut blocks = Vec::new();
+        loop {
+            let p = unsafe { h.alloc(layout) };
+            if p.is_null() {
+                return blocks;
+            }
+            blocks.push(p);
+        }
+    }
+
+    /// A request whose size class has no free block, once the region has nothing left to carve, takes
+    /// the smallest free block that holds it, of a larger class, and the rest of that block stays free.
+    #[test]
+    fn a_request_with_no_block_of_its_class_and_nothing_left_to_carve_takes_the_smallest_free_block_that_holds_it() {
+        let (h, region, layout) = heap(64 * 1024);
+        let kib = Layout::from_size_align(1000, 8).unwrap();
+        let big = Layout::from_size_align(7000, 8).unwrap();
+        let request = Layout::from_size_align(408, 8).unwrap();
+        unsafe {
+            let small_block = h.alloc(kib);
+            let mut bigs = take_all(&h, big);
+            assert_eq!(h.frontier_free(), 0, "nothing is left to carve");
+            let big_block = bigs.pop().unwrap();
+            h.dealloc(big_block, big);
+            h.dealloc(small_block, kib);
+            assert_eq!(h.free_list_bytes(), 7168 + 1024);
+
+            let first = h.alloc(request);
+            assert_eq!(first, small_block, "the smallest free block that holds the request serves it");
+            assert_eq!(h.free_list_bytes(), 7168 + 1024 - 448, "and the rest of that block stays free");
+            let second = h.alloc(request);
+            assert_eq!(second as usize, small_block as usize + 448, "the rest, 576 bytes, is now the smallest");
+            let third = h.alloc(request);
+            assert_eq!(third, big_block, "then the 7,168-byte block");
+            assert_eq!(h.free_list_bytes(), 7168 + 1024 - 3 * 448);
+            assert_eq!(
+                h.live_lockfree() + h.free_list_bytes(),
+                64 * 1024,
+                "every byte of the region is live or on a free list"
+            );
+            for p in [first, second, third] {
+                h.dealloc(p, request);
+            }
+            for p in bigs {
+                h.dealloc(p, big);
+            }
+        }
+        assert_eq!(h.live_lockfree(), 0);
+        free_region(region, layout);
+    }
+
+    /// With no class block free and nothing left to carve, a free large block serves a request of a
+    /// size class: the request takes its front, and the rest stays on the large free list.
+    #[test]
+    fn a_free_large_block_serves_a_class_request_when_no_class_block_can() {
+        let (h, region, layout) = heap(128 * 1024);
+        let large = Layout::from_size_align(40 * 1024, 8).unwrap();
+        let fill = Layout::from_size_align(4096, 8).unwrap();
+        let request = Layout::from_size_align(408, 8).unwrap();
+        unsafe {
+            let block = h.alloc(large);
+            let filled = take_all(&h, fill);
+            assert_eq!(h.frontier_free(), 0, "nothing is left to carve");
+            h.dealloc(block, large);
+            let p = h.alloc(request);
+            assert_eq!(p, block, "the request takes the free large block's front");
+            assert_eq!(h.free_list_bytes(), 40 * 1024 - 448, "and the rest stays free");
+            let rest = Layout::from_size_align(40 * 1024 - 448, 8).unwrap();
+            let tail = h.alloc(rest);
+            assert_eq!(tail as usize, block as usize + 448, "as one large block");
+            h.dealloc(tail, rest);
+            h.dealloc(p, request);
+            for q in filled {
+                h.dealloc(q, fill);
+            }
+        }
+        assert_eq!(h.live_lockfree(), 0);
+        free_region(region, layout);
+    }
+
+    /// The rest of a large block a smaller request split is released whole: what the largest class it
+    /// holds leaves over becomes blocks of the largest classes it holds in turn, so no byte of it is lost.
+    #[test]
+    fn the_rest_of_a_split_large_block_is_released_whole() {
+        let (h, region, layout) = heap(128 * 1024);
+        let whole = Layout::from_size_align(64 * 1024, 8).unwrap();
+        let most = Layout::from_size_align(50_000, 8).unwrap();
+        unsafe {
+            let block = h.alloc(whole);
+            h.dealloc(block, whole);
+            let front = h.alloc(most);
+            assert_eq!(front, block);
+            assert_eq!(h.free_list_bytes(), 64 * 1024 - 50_000, "every byte of the rest is free");
+            let watermark = h.carved_lockfree();
+            let pieces = [(12_000, 50_000), (3_000, 62_288), (170, 65_360)];
+            let mut taken = Vec::new();
+            for (size, offset) in pieces {
+                let piece = Layout::from_size_align(size, 8).unwrap();
+                let p = h.alloc(piece);
+                assert_eq!(p as usize, block as usize + offset, "a {size}-byte request takes the rest's piece of its class");
+                taken.push((p, piece));
+            }
+            assert_eq!(h.carved_lockfree(), watermark, "without carving");
+            assert_eq!(h.free_list_bytes(), 0);
+            for (p, piece) in taken {
+                h.dealloc(p, piece);
+            }
+            h.dealloc(front, most);
+        }
+        assert_eq!(h.live_lockfree(), 0);
+        free_region(region, layout);
+    }
+
+    /// A seeded mix of requests from 16 bytes to past the classes that runs the region out again and
+    /// again: no block overlaps or overwrites another, every byte of the region is live, on a free list
+    /// or never carved after every step, and requests with no block of their class and nothing left to
+    /// carve are served from larger free blocks.
+    #[test]
+    fn a_seeded_mix_that_runs_the_region_out_loses_no_byte_and_never_overlaps_a_block() {
+        const REGION: usize = 256 * 1024;
+        let (h, region, layout) = heap(REGION);
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let pattern = |tag: u32, offset: usize| (tag as usize).wrapping_mul(37).wrapping_add(offset) as u8;
+        let checked = |size: usize| {
+            (0..size).filter(move |offset| *offset < 64 || *offset + 64 >= size || offset % 61 == 0)
+        };
+        let mut live: Vec<(*mut u8, Layout, u32)> = Vec::new();
+        let mut split = 0usize;
+        for step in 0..12_000u32 {
+            let roll = next();
+            if !live.is_empty() && (roll % 4 == 0 || live.len() > 120) {
+                let index = (next() as usize) % live.len();
+                let (ptr, block, tag) = live.swap_remove(index);
+                for offset in checked(block.size()) {
+                    let byte = unsafe { *ptr.add(offset) };
+                    assert_eq!(byte, pattern(tag, offset), "step {step}: a live block was overwritten");
+                }
+                unsafe { h.dealloc(ptr, block) };
+            } else {
+                let size = match roll % 8 {
+                    0..=4 => 16 + (roll >> 8) as usize % 1_008,
+                    5 | 6 => 1_024 + (roll >> 8) as usize % 15_360,
+                    _ => 20_481 + (roll >> 8) as usize % 20_480,
+                };
+                let block = Layout::from_size_align(size, 8).unwrap();
+                let request = Request::of(block);
+                let none_of_its_class = request.class.is_some_and(|class| h.with(|heap| heap.classes[class].is_null()));
+                let only_a_split = none_of_its_class && h.frontier_free() < request.carve_size;
+                let ptr = unsafe { h.alloc(block) };
+                if !ptr.is_null() {
+                    if only_a_split {
+                        split += 1;
+                    }
+                    let (start, end) = (ptr as usize, ptr as usize + size);
+                    for &(other, other_block, _) in &live {
+                        let (other_start, other_end) = (other as usize, other as usize + other_block.size());
+                        assert!(end <= other_start || other_end <= start, "step {step}: a new block overlaps a live one");
+                    }
+                    for offset in 0..size {
+                        unsafe { *ptr.add(offset) = pattern(step, offset) };
+                    }
+                    live.push((ptr, block, step));
+                }
+            }
+            assert_eq!(
+                h.live_lockfree() + h.free_list_bytes() + h.frontier_free(),
+                REGION,
+                "step {step}: a byte of the region is neither live, free nor still to carve"
+            );
+        }
+        assert!(split > 0, "requests that only a larger free block could serve were served");
+        for (ptr, block, _) in live.drain(..) {
+            unsafe { h.dealloc(ptr, block) };
+        }
+        assert_eq!(h.live_lockfree(), 0);
         free_region(region, layout);
     }
 

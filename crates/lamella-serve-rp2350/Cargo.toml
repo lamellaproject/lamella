@@ -18,9 +18,10 @@ lamella-runner = { path = "../lamella-runner", optional = true, default-features
 # The reclaiming O(1) segregated global allocator: deployed apps run unbounded, and the M33
 # has the atomic CAS its spin lock needs. Pulled by the `rp2350` part feature.
 lamella-heap = { path = "../lamella-heap", optional = true }
-# The board's half of an image, for the PSRAM bring-up of a board whose PSRAM joins the heap: its
-# descriptor, and the one call that brings the part up, proves it and wipes it, which the AOT
-# startup makes too. Pulled by `psram-heap`; each board feature that takes it names its board.
+# The board's half of an image: its descriptor, with the two calls for a board that fits a PSRAM,
+# which the AOT startup makes too. One drives the PSRAM's select high at the start, and the other
+# brings the part up, proves it and wipes it, where the PSRAM joins the heap. Pulled by
+# `named-board`; each board feature names its board.
 lamella-board-support = { path = "../lamella-board-support", optional = true }
 # The PSRAM's own crate, for the full walk the `psram-full-walk` flight aid runs.
 lamella-psram-qspi = { path = "../lamella-psram-qspi", features = ["rp2350-qmi"], optional = true }
@@ -34,35 +35,22 @@ critical-section = { version = "1", optional = true, features = ["restore-state-
 # pin_events.rs, which also takes the critical section). Behind `serve`, the firmware that runs
 # programs.
 lamella-pin-events = { path = "../lamella-pin-events", optional = true }
-# The on-board CYW43439 wireless (pico_wifi.rs): the driver with its RP2350 PIO engine, the station
-# that makes it one smoltcp device, smoltcp, and the NetBackend mapping for evaluations. Optional,
-# behind `cyw43`.
-smoltcp = { version = "0.14", optional = true, default-features = false, features = [
-    "medium-ethernet",
-    "proto-ipv4",
-    "socket-tcp",
-    "socket-udp",
-    "socket-dns",
-    "socket-dhcpv4",
-    "alloc",
-] }
-lamella-net-smoltcp = { path = "../lamella-net-smoltcp", optional = true }
-lamella-wifi-cyw4343x = { path = "../lamella-wifi-cyw4343x", optional = true, features = ["rp2350-pio"] }
-lamella-wifi-cyw4343x-smoltcp = { path = "../lamella-wifi-cyw4343x-smoltcp", optional = true }
-# The language-neutral network seam itself. The C# evaluations reach it through
-# `lamella_cil_runtime::net`, which re-exports it; a Python firmware names it directly.
-lamella-net-core = { path = "../lamella-net-core", optional = true }
+# The on-board CYW43439 wireless: the driver with its RP2350 PIO engine, the radio's firmware images,
+# and the TCP/IP stack over the two, which an evaluation gets as its network. Optional, behind `cyw43`.
+lamella-wifi-rp2350 = { path = "../lamella-wifi-rp2350", optional = true }
 # On-board TLS for a wireless firmware build: the vendored mbedTLS device backend, its entropy from
 # the RP2350's TRNG. Optional, behind `tls`, which needs an ARM cross C compiler (see that crate's
 # README).
 lamella-tls-mbedtls = { path = "../lamella-tls-mbedtls", optional = true }
+lamella-tls-rustls = { path = "../lamella-tls-rustls", optional = true }
 # The bundled Mozilla/curl CA store (the `system-roots` feature), about 130 KB of flash.
 lamella-tls-roots = { path = "../lamella-tls-roots", optional = true }
 # The Python bytecode interpreter (rp2350-python-interpreter). `default-features = false` so every capability this
 # image carries is named by a recipe rather than inherited -- see the `python-float` feature.
 lamella-py-runtime = { path = "../lamella-py-runtime", optional = true, default-features = false }
 # The ECMAScript engine (rp2350-ecmascript-interpreter) and its precompiled format. The board links the
-# engine's interpreter and the format's in-place reader; nothing it runs reaches the parser.
+# engine's interpreter and the format's in-place reader; nothing it runs reaches the parser, unless the
+# image is built with `ecmascript-eval`.
 lamella-js-frontend = { path = "../lamella-js-frontend", optional = true, default-features = false }
 lamella-js-bytecode = { path = "../lamella-js-bytecode", optional = true }
 
@@ -99,21 +87,13 @@ rp2350 = ["lamella-runner?/profile-full", "dep:lamella-heap"]
 # usb_transport carrier; the board's own USB port then carries the Lamella Link (no probe,
 # no jumpers). Combine with `serve,rp2350` -- e.g. `serve,rp2350,usb`.
 usb = ["dep:usb-device", "dep:critical-section"]
-# The CYW43439 wireless on the four lines the Pico 2 W gives it, GP23, GP24, GP25 and GP29
-# (pico_wifi.rs, gSPI over PIO0): the build downloads the radio's images and checks them against
-# their pins. A network joins in the background without writing setup diagnostics, and evaluations
-# get a smoltcp NetBackend over the chip's ethernet data channel that lends the radio to a
+# The CYW43439 wireless on the four lines the Pico 2 W gives it, GP23, GP24, GP25 and GP29 (the crate
+# `lamella-wifi-rp2350`, gSPI over PIO0): the build downloads the radio's images and checks them
+# against their pins. A network joins in the background without writing setup diagnostics, and
+# evaluations get a TCP/IP stack over the chip's ethernet data channel that lends the radio to a
 # program's Wi-Fi classes. With no board feature, the board is the Pico 2 W. Combine with
 # `serve,rp2350,usb`.
-cyw43 = [
-    "dep:smoltcp",
-    "dep:lamella-net-core",
-    "dep:lamella-net-smoltcp",
-    "dep:lamella-wifi-cyw4343x",
-    "dep:lamella-wifi-cyw4343x-smoltcp",
-    "dep:lamella-wifi-images",
-    "lamella-cil-runtime/wifi",
-]
+cyw43 = ["dep:lamella-wifi-rp2350", "lamella-cil-runtime/wifi"]
 # THE BOARDS. With none of these features, the firmware is the Raspberry Pi Pico 2's, or with
 # `cyw43` the Pico 2 W's. Each picks its board's file, the identity the firmware answers a host
 # with, and the flash its deploy window runs to; the build refuses two of them together. Combine
@@ -141,16 +121,19 @@ pico-lipo-2-xl-w = [
     "lamella-board-support/board-pimoroni-pico-lipo-2-xl-w",
 ]
 # The Adafruit Feather RP2350 with HSTX: an RP2350A with no radio and no PSRAM.
-feather-rp2350-hstx = ["named-board"]
+feather-rp2350-hstx = ["named-board", "lamella-board-support/board-adafruit-feather-rp2350-hstx"]
 # The Adafruit Feather RP2350 with HSTX and 8 MB PSRAM: an RP2350A with no radio. No document of
 # the board's maker prints its PSRAM's part, so the firmware brings up no PSRAM and runs from the
 # flash and the chip's SRAM, as on the board without one.
-feather-rp2350-hstx-psram = ["named-board"]
+feather-rp2350-hstx-psram = [
+    "named-board",
+    "lamella-board-support/board-adafruit-feather-rp2350-hstx-psram",
+]
 # The Adafruit Metro RP2350: an RP2350B with no radio and no PSRAM.
-metro-rp2350 = ["named-board"]
+metro-rp2350 = ["named-board", "lamella-board-support/board-adafruit-metro-rp2350"]
 # The Adafruit Metro RP2350 with PSRAM: an RP2350B with no radio. Its firmware runs from the flash
 # and the chip's SRAM, for the reason the Feather's with PSRAM does.
-metro-rp2350-psram = ["named-board"]
+metro-rp2350-psram = ["named-board", "lamella-board-support/board-adafruit-metro-rp2350-psram"]
 # The SparkFun IoT RedBoard - RP2350: an RP2350B whose 8 MB PSRAM joins the heap at boot. ITS
 # FIRMWARE HAS NO WI-FI. The board's radio, in its RM2 module, is on GP24, GP36, GP37 and GP38,
 # and the driver runs the radio on the Pico 2 W's four lines only, so the build refuses `cyw43`
@@ -162,7 +145,7 @@ iot-redboard-rp2350 = [
 ]
 # Pulled by each board feature above and named by no recipe: with it off, the board is the Pico 2
 # or, with `cyw43`, the Pico 2 W.
-named-board = []
+named-board = ["dep:lamella-board-support"]
 # The board's PSRAM, brought up at the final clk_sys, proven and wiped, then handed to the heap as
 # its second region, after SRAM. Pulled by the board features above whose board brings its PSRAM
 # up, never on its own: the bring-up reads the PSRAM from the board's descriptor.
@@ -177,6 +160,13 @@ tls = ["cyw43", "dep:lamella-tls-mbedtls"]
 # The bundled CA store, so a TLS build validates the public web's chains against system roots
 # rather than only a pinned certificate. Combine with a tls build.
 system-roots = ["tls", "dep:lamella-tls-roots"]
+# Select the hybrid-first rustls client and bundled roots on a wireless
+# board with PSRAM. Use this in place of tls,system-roots.
+tls-rustls = ["cyw43", "dep:lamella-tls-rustls", "dep:lamella-tls-roots"]
+# `tls-rustls`, and the client also accepts a client certificate with an RSA key. Leave it off unless
+# a server accepts nothing else: whoever measures how long the signatures take, the server or
+# somebody else on the network, may be able to work out the private key (RUSTSEC-2023-0071).
+tls-rustls-rsa-client-keys = ["tls-rustls", "lamella-tls-rustls/rsa-client-keys"]
 # Embed a flash-resident corlib -- `LAMELLA_CORLIB_IMAGE` names the image to embed -- so a
 # deployed artifact can be the program's PE alone instead of a baked image carrying its own copy
 # of the corlib. A 1.5 KB program bakes to hundreds of KB with the corlib in it, and every one of
@@ -211,7 +201,7 @@ python-serve = ["python", "usb", "dep:lamella-wire", "dep:lamella-runner"]
 # evaluations on this board and Python on the SAM E54's wired GMAC. Three consumers, one seam --
 # so what a socket does here cannot depend on which language asked or which medium carried it.
 # Combine with the part -- `python-net,rp2350`.
-python-net = ["python", "cyw43", "dep:lamella-net-core"]
+python-net = ["python", "cyw43"]
 # The `float` type and everything that produces one. Off unless a recipe asks for it by name: this
 # crate takes lamella-py-runtime with default-features = false, so a recipe that omits this builds
 # the no-float tier and `1 / 3` refuses in it -- a legitimate tier, never something to arrive at by
@@ -258,11 +248,15 @@ ecmascript-serve = ["ecmascript", "usb", "dep:lamella-wire", "dep:lamella-runner
 # The Pico 2 W's JavaScript image: the W's board facts and identity, and no radio, since ECMA-262
 # has no socket. Without it the image is the Pico 2's.
 ecmascript-pico-2-w = ["ecmascript"]
+# `eval`, the `Function` constructor and the generator function constructor in a JavaScript image:
+# the engine's `eval` feature, which puts its parser and encoder on the board. OFF BY DEFAULT: a
+# released image refuses the three by name and carries no parser. Add it to an image's features to
+# turn them on. A source the program compiles first asks the run's heap for the room compiling it
+# needs, so a source too large for what is free is the program's `RangeError`, and each compiled
+# program stays in the run's heap until the run ends.
+ecmascript-eval = ["ecmascript", "lamella-js-frontend/eval"]
 
 [build-dependencies]
-# The radio's images for a `cyw43` build: downloaded at a pinned commit and checked against pinned
-# hashes before the firmware carries them.
-lamella-wifi-images = { path = "../lamella-wifi-images", optional = true }
 # The board's facts, read by the one parser that generates its bindings, so the flash the build
 # sizes its deploy window by is the flash those facts state, in whichever shape they state it.
 lamella-bsp-gen = { path = "../lamella-bsp-gen" }

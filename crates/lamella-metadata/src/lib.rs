@@ -28,7 +28,7 @@ pub use heaps::{
     read_compressed_u32,
 };
 pub use image::{MetadataError, MetadataImage};
-pub use layout::{LayoutError, TargetLayout, TypeLayout, layout_value_type};
+pub use layout::{DeclaredLayout, LayoutError, TargetLayout, TypeLayout, layout_declared_value_type, layout_value_type};
 pub use pdb::{LocalVariable, PortablePdb, SequencePoint};
 pub use pe::{PeError, PeImage};
 pub use reader::{

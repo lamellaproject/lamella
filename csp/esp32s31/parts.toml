@@ -1,0 +1,21 @@
+# PARTS table for the esp32s31 family. PARTIAL.
+#
+# part id: the family-generic chip name, deliberately -- a board carries the chip inside a module
+# (e.g. ESP32-S31-WROOM-3) whose exact order code is deferred to the module CSP, to be transcribed
+# from that module's datasheet.
+# flash = 0: the chip has no flash of its own. Code runs in place from the module's external flash
+# through the cache window, so the flash is a board/module fact, not chip truth (the same class as
+# esp32c6). ram: the 512 KB of HP SRAM, mapped 0x2F000000..0x2F080000. The PSRAM in some packages is
+# not counted here.
+
+[table]
+kind = "parts"
+family = "esp32s31"
+
+[[parts]]
+part = "esp32s31"
+package = "module-carried (order code lands with the module CSP)"
+flash = 0
+ram = 0x80000
+pins = []
+source = "ESP32-S31 Technical Reference Manual, pre-release v0.2, Table 5.3-1 Address Mapping: 512 KB of HP SRAM from 0x2F00_0000 to 0x2F07_FFFF. ESP32-S31 Series Datasheet, pre-release v0.6, section 4.1.3.1 Internal Memory: 512 KB of SRAM for data and instructions, and no flash; section 4.1.3.2 External Memory: the flash is connected outside the chip, over SPI, Dual SPI, Quad SPI or QPI. The pin list names only the pins a binding uses, and no binding uses one."

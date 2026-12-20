@@ -73,6 +73,122 @@ pub fn tag_is_exact(catch_tag: u32, thrown_chain: &[u32]) -> bool {
     thrown_chain.first() == Some(&catch_tag)
 }
 
+pub(crate) const DIVIDE_BY_ZERO: &[&str] = &[
+    "System.DivideByZeroException",
+    "System.ArithmeticException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const OVERFLOW: &[&str] = &[
+    "System.OverflowException",
+    "System.ArithmeticException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const NULL_REF: &[&str] = &[
+    "System.NullReferenceException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const OUT_OF_MEMORY: &[&str] = &[
+    "System.OutOfMemoryException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const INDEX_OOB: &[&str] = &[
+    "System.IndexOutOfRangeException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const ARG_OOR: &[&str] = &[
+    "System.ArgumentOutOfRangeException",
+    "System.ArgumentException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const INVALID_CAST: &[&str] = &[
+    "System.InvalidCastException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const ARRAY_MISMATCH: &[&str] = &[
+    "System.ArrayTypeMismatchException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const ARGUMENT: &[&str] = &[
+    "System.ArgumentException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const SYNC_LOCK: &[&str] = &[
+    "System.Threading.SynchronizationLockException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const MISSING_METHOD: &[&str] = &[
+    "System.MissingMethodException",
+    "System.MissingMemberException",
+    "System.MemberAccessException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const MISSING_FIELD: &[&str] = &[
+    "System.MissingFieldException",
+    "System.MissingMemberException",
+    "System.MemberAccessException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+pub(crate) const ENCODER_FALLBACK: &[&str] = &[
+    "System.Text.EncoderFallbackException",
+    "System.ArgumentException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+/// The base chain of the wrapper a failed type initializer raises.
+pub(crate) const TYPE_INIT: &[&str] = &[
+    "System.TypeInitializationException",
+    "System.SystemException",
+    "System.Exception",
+    "System.Object",
+];
+
+/// The base chain, leaf first up to `System.Object`, of every exception type the runtime raises by itself: the types a
+/// fault surfaces as, and the wrapper of a failed type initializer.
+///
+/// No code of a program has to name one of these types for an instance of it to exist. So a loader that brings in only
+/// what a program names, and a trim that keeps only that, read this list, or `GetType()` on a caught fault would have no
+/// type to answer.
+pub const RAISED_EXCEPTIONS: [&[&str]; 14] = [
+    DIVIDE_BY_ZERO,
+    OVERFLOW,
+    NULL_REF,
+    OUT_OF_MEMORY,
+    INDEX_OOB,
+    ARG_OOR,
+    INVALID_CAST,
+    ARRAY_MISMATCH,
+    ARGUMENT,
+    SYNC_LOCK,
+    MISSING_METHOD,
+    MISSING_FIELD,
+    ENCODER_FALLBACK,
+    TYPE_INIT,
+];
 #[cfg(test)]
 mod tests {
     use super::*;

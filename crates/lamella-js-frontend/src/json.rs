@@ -1,7 +1,7 @@
 //! `JSON.parse` and `JSON.stringify`.
 
 use crate::builtins::{arg, array_length};
-use crate::interpreter::{Completion, Interpreter};
+use crate::interpreter::{Completion, Interpreter, StackGuard};
 use crate::object::{Object, PropertyKey};
 use crate::string_value::JsString;
 use crate::value::{JsValue, ObjectId};
@@ -42,10 +42,17 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let units: Vec<u16> = text.units().to_vec();
-        let mut parser = Reader { units: &units, pos: 0, depth: 0 };
+        let mut parser = Reader {
+            units: &units,
+            pos: 0,
+            depth: 0,
+            guard: interpreter.stack_guard(),
+            out_of_stack: false,
+        };
         parser.skip_whitespace();
         let value = match parser.value(interpreter) {
             Ok(value) => value,
+            Err(_) if parser.out_of_stack => return interpreter.stack_exhausted(),
             Err(message) => return interpreter.throw("SyntaxError", &message),
         };
         parser.skip_whitespace();
@@ -162,18 +169,23 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
 /// is loud and bounded rather than silent. `JSON.parse` is the one entry point most likely to be
 /// handed bytes nobody wrote: a config blob, a telemetry frame, an OTA payload.
 ///
-/// The interpreter's own recursion is bounded by `stack_budget`, which is measured against a
-/// real stack address. This parser recurses in RUST, below that mechanism, so it needs its own.
-///
-/// 256 is far beyond any document a person writes -- JSON nested past about twenty levels is
-/// already pathological -- and shallow enough that the frames cost little even on a small part.
-/// The bound is a REFUSAL with a SyntaxError, which a program can catch.
+/// The text's nesting is bounded by this count, a refusal with a SyntaxError which a program can
+/// catch: far beyond any document a person writes -- JSON nested past about twenty levels is already
+/// pathological. The count is not the stack, though: a parse begun deep in a run has less of it
+/// than one begun at the top, so the reader also asks the interpreter's stack budget at every
+/// container, as the walker does at every level, and past it the parse is the `RangeError` a call
+/// gets.
 const MAX_DEPTH: usize = 256;
 
 struct Reader<'a> {
     units: &'a [u16],
     pos: usize,
     depth: usize,
+    /// The interpreter's stack budget and where it is measured from.
+    guard: StackGuard,
+    /// Whether [`Reader::enter`] refused because the stack was past the budget, so that the
+    /// refusal is the `RangeError` a call gets and not a SyntaxError.
+    out_of_stack: bool,
 }
 
 impl Reader<'_> {
@@ -188,6 +200,10 @@ impl Reader<'_> {
     fn enter(&mut self) -> Result<(), String> {
         if self.depth >= MAX_DEPTH {
             return Err(format!("JSON nested deeper than {MAX_DEPTH} levels"));
+        }
+        if self.guard.exhausted() {
+            self.out_of_stack = true;
+            return Err(String::new());
         }
         self.depth += 1;
         Ok(())
@@ -441,12 +457,19 @@ fn store_revived(
 }
 
 /// `InternalizeJSONProperty`: the reviver walk, depth first, children before their parent.
+///
+/// A level of the data is a level of this walk, and the reviver can graft data deeper than the text
+/// onto a holder not reached yet, so each level asks the stack budget on the way down, as the walker
+/// does: the reviver's own calls ask it only on the way back up.
 fn internalize(
     interpreter: &mut Interpreter,
     holder: ObjectId,
     key: &PropertyKey,
     reviver: &JsValue,
 ) -> Result<JsValue, Completion> {
+    if interpreter.stack_is_exhausted() {
+        return Err(interpreter.stack_exhausted());
+    }
     let value = match interpreter.get_property(holder, key) {
         Completion::Normal(value) => value,
         abrupt => return Err(abrupt),
@@ -561,6 +584,9 @@ impl Writer {
                 }
                 if self.stack.contains(&id) {
                     return Err(interpreter.type_error("a cyclic structure cannot be serialized"));
+                }
+                if interpreter.stack_is_exhausted() {
+                    return Err(interpreter.stack_exhausted());
                 }
                 self.stack.push(id);
                 let array = match interpreter.is_array(id) {

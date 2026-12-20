@@ -1138,8 +1138,6 @@ where
     R: FnMut(&mut dyn FnMut(&mut Ref)),
 {
     let top = base + top;
-
-    let is_heap = |reference: Ref| reference.0 >= base + HEADER_SIZE && reference.0 < top;
     use alloc::collections::{BTreeMap, BTreeSet};
 
     let idx = |addr: u32| -> usize { (addr - base) as usize };
@@ -1151,7 +1149,9 @@ where
     let read_field = |bytes: &[u8], reference: Ref, ref_offset: u32| -> Ref {
         Ref(read_word(bytes, reference.0 + ref_offset))
     };
-    let read_head = |bytes: &[u8], reference: Ref| -> u32 { read_word(bytes, reference.0) };
+    let read_head = |bytes: &[u8], reference: Ref| -> u32 {
+        if reference.0 < top { read_word(bytes, reference.0) } else { 0 }
+    };
 
     let read_leading =
         |bytes: &[u8], reference: Ref, want: u32, buf: &mut [u32; MAX_LEADING]| -> usize {
@@ -1163,10 +1163,35 @@ where
             n
         };
 
+    let last_is_empty = |bytes: &[u8]| -> bool {
+        let mut payload = base + ALIGN + HEADER_SIZE;
+        while payload < top {
+            let header_word = read_word(bytes, payload - HEADER_SIZE);
+            payload += match free_block_length(header_word) {
+                Some(length) => length,
+                None => {
+                    let mut leading = [0u32; MAX_LEADING];
+                    let n = read_leading(bytes, Ref(payload), resolver.leading_words(header_word), &mut leading);
+                    HEADER_SIZE + align_up(resolver.payload_size(header_word, &leading[..n]))
+                }
+            };
+        }
+        payload == top
+    };
+    let top_is_payload: core::cell::OnceCell<bool> = core::cell::OnceCell::new();
+    let decide = |bytes: &[u8]| -> bool { *top_is_payload.get_or_init(|| last_is_empty(bytes)) };
+    let is_heap = |bytes: &[u8], reference: Ref| -> bool {
+        reference.0 >= base + HEADER_SIZE && (reference.0 < top || (reference.0 == top && decide(bytes)))
+    };
+    let was_heap = |reference: Ref| -> bool {
+        reference.0 >= base + HEADER_SIZE
+            && (reference.0 < top || (reference.0 == top && top_is_payload.get() == Some(&true)))
+    };
+
     let mut live: BTreeSet<u32> = BTreeSet::new();
     let mut work: Vec<Ref> = Vec::new();
-    let mark = |reference: &mut Ref, live: &mut BTreeSet<u32>, work: &mut Vec<Ref>| {
-        if !reference.is_null() && is_heap(*reference) && live.insert(reference.0) {
+    let mark = |bytes: &[u8], reference: &mut Ref, live: &mut BTreeSet<u32>, work: &mut Vec<Ref>| {
+        if !reference.is_null() && is_heap(bytes, *reference) && live.insert(reference.0) {
             work.push(*reference);
         }
     };
@@ -1176,21 +1201,29 @@ where
             let payload_head = read_head(bytes, object);
             let mut leading = [0u32; MAX_LEADING];
             let n = read_leading(bytes, object, resolver.leading_words(header_word), &mut leading);
-            interior(header_word, payload_head, &mut |slot| mark(slot, live, work));
+            interior(header_word, payload_head, &mut |slot| mark(bytes, slot, live, work));
             resolver.for_each_ref_offset(header_word, &leading[..n], &mut |ref_offset| {
                 let mut child = read_field(bytes, object, ref_offset);
-                mark(&mut child, live, work);
+                mark(bytes, &mut child, live, work);
             });
             resolver.for_each_tagged_offset(header_word, &mut |tagged_offset| {
                 let word = read_word(bytes, object.0 + tagged_offset);
                 if word != 0 && word & 0b11 == 0 {
                     let mut child = Ref(word);
-                    mark(&mut child, live, work);
+                    mark(bytes, &mut child, live, work);
+                }
+            });
+            resolver.for_each_weak_offset(header_word, &mut |weak_offset| {
+                if read_word(bytes, object.0 + weak_offset) == top {
+                    decide(bytes);
                 }
             });
         }
     };
-    enumerate_roots(&mut |slot| mark(slot, &mut live, &mut work));
+    {
+        let view: &[u8] = bytes;
+        enumerate_roots(&mut |slot| mark(view, slot, &mut live, &mut work));
+    }
     drain(bytes, &mut live, &mut work);
 
     let mut strongly_live: Option<BTreeSet<u32>> = None;
@@ -1198,7 +1231,7 @@ where
     if let Some((registry, queue)) = finalization.as_mut() {
         let mut still_reachable = Vec::with_capacity(registry.len());
         for &entry in registry.iter() {
-            if !entry.is_null() && is_heap(entry) && !live.contains(&entry.0) {
+            if !entry.is_null() && is_heap(bytes, entry) && !live.contains(&entry.0) {
                 queue.push(entry);
             } else {
                 still_reachable.push(entry);
@@ -1209,7 +1242,7 @@ where
             strongly_live = Some(live.clone());
             for &candidate in queue.iter() {
                 let mut reference = candidate;
-                mark(&mut reference, &mut live, &mut work);
+                mark(bytes, &mut reference, &mut live, &mut work);
             }
             drain(bytes, &mut live, &mut work);
         }
@@ -1245,7 +1278,7 @@ where
     }
 
     let relocate = |reference: &mut Ref| {
-        if !reference.is_null() && is_heap(*reference) {
+        if !reference.is_null() && was_heap(*reference) {
             *reference = Ref(forward[&reference.0]);
         }
     };
@@ -1254,7 +1287,7 @@ where
         None => forward.contains_key(&address),
     };
     let relocate_weak = |reference: &mut Ref| {
-        if !reference.is_null() && is_heap(*reference) {
+        if !reference.is_null() && was_heap(*reference) {
             *reference = if survived_strongly(reference.0) {
                 Ref(forward[&reference.0])
             } else {
@@ -1356,13 +1389,18 @@ impl<'a> MarkBits<'a> {
         self.words.len()
     }
 
-    /// The bit index for a heap address, relative to the region base.
+    /// The bit for the object whose payload is at `addr`: the word index of the object's START, one
+    /// header below `addr`, from the region base. It is keyed by the start because every start lies
+    /// inside the region, while a payload can lie one past it: an object with an empty payload whose
+    /// header is the region's last word has its payload there, and a bit for that address would fall
+    /// past a bitmap that [`Self::words_for`] sized for the region.
     const fn bit(base: u32, addr: u32) -> usize {
-        ((addr - base) / ALIGN) as usize
+        ((addr - HEADER_SIZE - base) / ALIGN) as usize
     }
 
-    /// Whether `addr` is marked. An address past the bitmap answers `false` rather than panicking;
-    /// the capacity check runs once, before the collection starts, so this cannot be reached.
+    /// Whether the object whose payload is at `addr` is marked. An address past the bitmap answers
+    /// `false` rather than panicking; the capacity check runs once, before the collection starts, so
+    /// this cannot be reached.
     pub(crate) fn test(&self, base: u32, addr: u32) -> bool {
         let bit = Self::bit(base, addr);
         self.words
@@ -1370,8 +1408,8 @@ impl<'a> MarkBits<'a> {
             .is_some_and(|word| word & (1u32 << (bit % 32)) != 0)
     }
 
-    /// Marks `addr`, answering whether THIS call is what marked it -- the dedupe that stops a cycle
-    /// from tracing forever.
+    /// Marks the object whose payload is at `addr`, answering whether THIS call is what marked it --
+    /// the dedupe that stops a cycle from tracing forever.
     pub(crate) fn set(&mut self, base: u32, addr: u32) -> bool {
         let bit = Self::bit(base, addr);
         let Some(word) = self.words.get_mut(bit / 32) else {
@@ -1476,6 +1514,17 @@ mod tests {
         TypeDesc {
             payload_size: 4,
             ref_offsets: vec![0],
+            tagged_offsets: Vec::new(),
+        }
+    }
+
+    /// A type with an EMPTY payload, as a class with no instance fields has: an object of it is its
+    /// header alone, so its payload address is where the next object starts.
+    #[cfg_attr(not(feature = "gc-collect"), allow(dead_code))]
+    fn empty() -> TypeDesc {
+        TypeDesc {
+            payload_size: 0,
+            ref_offsets: Vec::new(),
             tagged_offsets: Vec::new(),
         }
     }
@@ -2577,7 +2626,7 @@ mod tests {
         assert_eq!(
             get_ref(&stack, 8),
             at_top,
-            "an address AT the bump pointer is not a payload the allocator handed out"
+            "an address AT the bump pointer, past a last object with a payload, is not a payload the allocator handed out"
         );
         assert!(heap.top() < top_before, "unrooted garbage was still reclaimed");
     }
@@ -2682,9 +2731,12 @@ mod tests {
         }
     }
 
+    /// An object with an empty payload whose header is the LAST WORD of a full region has its payload
+    /// one past the region. A root naming it keeps it, and nothing reads a payload word for it: it has
+    /// none, and the word at its payload address is outside the heap.
     #[test]
     #[cfg(feature = "gc-collect")]
-    fn a_zero_payload_object_at_the_top_of_the_region_is_never_asked_about() {
+    fn a_zero_payload_object_on_the_last_word_of_a_full_region_survives_and_nothing_reads_past_it() {
         let descs = vec![TypeDesc { payload_size: 0, ref_offsets: Vec::new(), tagged_offsets: Vec::new() }];
         let top = ALIGN + HEADER_SIZE;
         let mut bytes = vec![0u8; top as usize];
@@ -2699,7 +2751,8 @@ mod tests {
             &mut no_interior_refs,
             &[],
         );
-        assert_eq!(new_top, ALIGN);
+        assert_eq!(new_top, top, "the rooted object survives, so the region stays full");
+        assert_eq!(root, Ref(top), "and it does not move, having nothing below it");
     }
 
     /// The LOWEST address the allocator can ever hand out must be inside `is_heap`'s range, and this
@@ -2721,6 +2774,79 @@ mod tests {
 
         assert_eq!(root, Ref(ALIGN + HEADER_SIZE), "the lowest object must survive and not move");
         assert_eq!(heap.top(), ALIGN + HEADER_SIZE + ALIGN, "it is the only survivor");
+    }
+
+    /// The HIGHEST payload is inside the heap range too. An object with an empty payload is its header
+    /// alone, so when it is the last object its payload address IS the bump pointer. It must be
+    /// marked, keep its header and keep the bump pointer above it: otherwise the next allocation is
+    /// laid at its address, and every reference to it names that object instead.
+    #[cfg(feature = "gc-collect")]
+    #[test]
+    fn an_empty_object_laid_last_is_inside_the_heap_range_and_survives() {
+        let mut heap = Heap::new(4096, vec![one_ref(), leaf(), empty()]);
+        let below = heap.alloc(1).unwrap();
+        let last = heap.alloc(2).unwrap();
+        assert_eq!(last.0, heap.top(), "an empty object laid last has its payload at the bump pointer");
+
+        let (mut kept_below, mut kept_last) = (below, last);
+        heap.collect(|visit| {
+            visit(&mut kept_below);
+            visit(&mut kept_last);
+        });
+
+        assert_eq!(kept_last, last, "nothing below it died, so it must not move");
+        assert_eq!(heap.type_id_of(kept_last), 2, "its header must survive the collection");
+        assert_eq!(heap.top(), last.0, "the bump pointer must stay at its payload, above its header");
+        let next = heap.alloc(1).unwrap();
+        assert_ne!(next, kept_last, "the next allocation was laid at the live empty object's address");
+    }
+
+    /// An empty object laid last that is reached through a FIELD slides down with the survivors when
+    /// what lies below it dies, and the field follows it.
+    #[cfg(feature = "gc-collect")]
+    #[test]
+    fn an_empty_object_laid_last_slides_down_and_the_field_naming_it_follows() {
+        let mut heap = Heap::new(4096, vec![one_ref(), leaf(), empty()]);
+        let _dead = heap.alloc(1).unwrap();
+        let holder = heap.alloc(0).unwrap();
+        let last = heap.alloc(2).unwrap();
+        heap.write_ref_field(holder, 0, last);
+
+        let mut root = holder;
+        heap.collect(|visit| visit(&mut root));
+
+        assert_eq!(root, Ref(ALIGN + HEADER_SIZE), "the holder slides to the base");
+        let moved = heap.read_ref_field(root, 0);
+        assert_eq!(
+            moved,
+            Ref(ALIGN + HEADER_SIZE + 4 + HEADER_SIZE),
+            "the holder's field must name the empty object at its new place, behind the holder"
+        );
+        assert_eq!(heap.type_id_of(moved), 2, "the empty object keeps its header");
+        assert_eq!(heap.top(), moved.0, "the bump pointer stays at its payload, above its header");
+    }
+
+    /// A WEAK slot naming an empty object laid last, which nothing else reaches, is cleared: that object
+    /// did not survive, and its address belongs to the next allocation.
+    #[cfg(feature = "gc-collect")]
+    #[test]
+    fn a_weak_slot_naming_a_dead_empty_object_laid_last_is_cleared() {
+        let weak_holder = TypeDesc {
+            payload_size: 4,
+            ref_offsets: Vec::new(),
+            tagged_offsets: Vec::new(),
+        };
+        let mut heap = Heap::new(4096, vec![one_ref(), leaf(), empty(), weak_holder]);
+        heap.set_weak_offsets(3, vec![0]);
+        let holder = heap.alloc(3).unwrap();
+        let last = heap.alloc(2).unwrap();
+        heap.write_ref_field(holder, 0, last);
+
+        let mut root = holder;
+        heap.collect(|visit| visit(&mut root));
+
+        assert_eq!(heap.read_ref_field(root, 0), Ref::NULL, "the weak slot to the reclaimed object must be cleared");
+        assert_eq!(heap.top(), ALIGN + HEADER_SIZE + 4, "only the holder survives");
     }
 
     /// Null is never a heap reference, and it is excluded by `HEADER_SIZE` rather than by the base --
@@ -2901,6 +3027,7 @@ mod tests {
                 base: Heap::BASE,
                 top: heap.top,
                 index: &mut index,
+                last_is_empty: false,
             }];
             let ran = mark_compact_segments(
                 &mut segments,
@@ -2997,6 +3124,23 @@ mod tests {
             let before = heap.top;
             let top = agree(&heap, &[a], &[]);
             assert_eq!(top, before, "both objects are reachable through the cycle");
+        }
+
+        /// An EMPTY OBJECT LAID LAST, its payload at the bump pointer, survives in both engines and
+        /// slides down behind the survivor below it, and both engines lay it out identically.
+        #[test]
+        fn an_empty_object_laid_last_survives_and_both_engines_agree() {
+            let mut heap = Heap::new(4096, vec![one_ref(), leaf(), empty()]);
+            let _dead = heap.alloc(1).unwrap();
+            let keep = heap.alloc(1).unwrap();
+            let last = heap.alloc(2).unwrap();
+            assert_eq!(last.0, heap.top, "an empty object laid last has its payload at the bump pointer");
+            let top = agree(&heap, &[keep, last], &[]);
+            let (_, bytes, moved) = no_alloc(&heap, &[keep, last], &[]);
+            assert_eq!(top, ALIGN + 8 + HEADER_SIZE, "the leaf and the empty object survive, packed from the base");
+            assert_eq!(moved[1], Ref(top), "the empty object is the last survivor, its payload at the new top");
+            let header = u32::from_le_bytes(bytes[(top - HEADER_SIZE) as usize..top as usize].try_into().unwrap());
+            assert_eq!(header, 2, "and it keeps its header");
         }
 
         /// A PINNED survivor keeps its address, and the two engines step the cursor over it the same
@@ -3260,6 +3404,7 @@ mod tests {
                 base: Heap::BASE,
                 top: heap.top,
                 index: &mut [],
+                last_is_empty: false,
             }];
             let ran = crate::segments::mark_compact_segments(
                 &mut segments,

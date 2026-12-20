@@ -77,6 +77,51 @@ impl SerialLine for lamella_serial_port::Port {
     }
 }
 
+/// The two modem control lines a host sets on a serial port.
+///
+/// The operating system's port is one; a test supplies its own to see every state the lines pass
+/// through, since a board that resets on them answers to those states, not to the last one alone.
+#[cfg(feature = "serial")]
+pub trait ControlLines {
+    /// Asserts or clears DTR.
+    ///
+    /// # Errors
+    /// The port's own error when the line cannot be changed.
+    fn set_dtr(&mut self, on: bool) -> Result<(), lamella_serial_port::Error>;
+
+    /// Asserts or clears RTS.
+    ///
+    /// # Errors
+    /// The port's own error when the line cannot be changed.
+    fn set_rts(&mut self, on: bool) -> Result<(), lamella_serial_port::Error>;
+}
+
+#[cfg(feature = "serial")]
+impl ControlLines for lamella_serial_port::Port {
+    fn set_dtr(&mut self, on: bool) -> Result<(), lamella_serial_port::Error> {
+        lamella_serial_port::Port::set_dtr(self, on)
+    }
+
+    fn set_rts(&mut self, on: bool) -> Result<(), lamella_serial_port::Error> {
+        lamella_serial_port::Port::set_rts(self, on)
+    }
+}
+
+/// Clears DTR and RTS on a port just opened, for a board that resets on them: RTS first.
+///
+/// **THE ORDER IS THE POINT.** An Espressif chip's own USB-Serial-JTAG controller resets the chip
+/// while RTS is asserted and DTR is clear, and takes both asserted as no action (ESP32-C6 Technical
+/// Reference Manual, Table 32.3-2). Linux and macOS assert both lines as a port opens, before a
+/// program can clear them. From there, clearing DTR first would reset the chip, and a program
+/// running on it would be lost. Clearing RTS first passes through DTR asserted alone, which only sets
+/// the chip's download flag, and both clear then clears it again, so the chip is never reset. On
+/// Windows a port opens with both lines clear, and the clears change nothing.
+#[cfg(feature = "serial")]
+pub fn clear_control_lines(port: &mut dyn ControlLines) {
+    port.set_rts(false).ok();
+    port.set_dtr(false).ok();
+}
+
 /// Show everything that arrives on the carrier when `LAMELLA_WIRE_TRACE` is set.
 ///
 /// # Why this is worth a function
@@ -204,7 +249,9 @@ impl SerialTransport {
     /// A board that resets on DTR or RTS -- an Espressif USB-Serial-JTAG, an Arduino Due's
     /// programming port -- has both lines held clear, which on Windows means opening it does not
     /// reset it. On Linux and macOS the operating system asserts both lines as the port opens,
-    /// before they can be cleared, so there the open can reset such a board.
+    /// before they can be cleared, so there the open can reset a board that resets on that edge, as
+    /// the Due's programming port does. The clearing itself never resets an Espressif chip
+    /// ([`clear_control_lines`]).
     ///
     /// # Errors
     /// [`TransportError::Carrier`] if the port cannot be opened, if a `usb-serial:` target names no
@@ -226,8 +273,7 @@ impl SerialTransport {
         let mut port = lamella_serial_port::Port::open(path, &lamella_serial_port::Settings::new(baud))
             .map_err(|_| TransportError::Carrier)?;
         if resets_on_dtr {
-            port.set_dtr(false).ok();
-            port.set_rts(false).ok();
+            clear_control_lines(&mut port);
         } else {
             port.set_dtr(true).map_err(|_| TransportError::Carrier)?;
             port.set_rts(true).ok();
@@ -520,8 +566,8 @@ pub(crate) fn cannot_debug() -> OpenFailure {
 /// Parse an example's `usb` target argument into (vid, pid, serial-substring):
 /// - `usb` -- the Lamella Link VID/PID, first attached board;
 /// - `usb:<vid>:<pid>` -- hex id pair (each exactly 4 hex digits), e.g. `usb:39e9:0001`;
-/// - `usb:<vid>:<pid>:<serial>` -- id pair plus a serial-substring pick;
-/// - `usb:<serial>` -- the Lamella Link VID/PID, board picked by a case-insensitive serial
+/// - `usb:<vid>:<pid>:<serial-number>` -- id pair plus a serial-substring pick;
+/// - `usb:<serial-number>` -- the Lamella Link VID/PID, board picked by a case-insensitive serial
 /// substring (chip-id serials are hex, so a single token is ALWAYS a serial -- overriding
 /// the ids requires the full pair form).
 ///
@@ -919,7 +965,7 @@ impl Transport for AnyTransport {
 pub enum TargetKind {
     /// `tcp:<host>[:<port>]`, or a bare `host:port`.
     Tcp,
-    /// `usb`, `usb:<serial>`, or `usb:<vid>:<pid>[:<serial>]`.
+    /// `usb`, `usb:<serial-number>`, or `usb:<vid>:<pid>[:<serial-number>]`.
     Usb,
     /// A port name, or `usb-serial:<usb-serial-substring>`.
     Serial,
@@ -1686,6 +1732,56 @@ fn deploy_image_reporting(
         report(DeployProgress::Acknowledged(offset));
     }
     Ok(TransferAck::Accepted)
+}
+
+/// Load `artifact` into the target's RAM as `kind`, [`load::LOAD_IMAGE`] or [`load::LOAD_BUNDLE`], in
+/// chunks of at most `chunk_len` bytes, each acknowledged before the next is sent, telling `progress`
+/// how many bytes the target has acknowledged after each.
+///
+/// **A LOAD STARTS NOTHING AND KEEPS NOTHING.** The artifact stays in the target's RAM until its next
+/// reset, and an [`exec::EXEC`] from [`exec::exec_source::LOADED`] starts it. A bundle's chunks start on
+/// a word, as its loader asks; an image's start anywhere, since RAM has no page to align to.
+///
+/// # Errors
+/// [`TransportError::Refused`] at once when the target answers `ERROR`, and [`TransportError::Closed`]
+/// if a chunk goes unacknowledged past `timeout`; otherwise a carrier [`TransportError`].
+#[cfg(any(feature = "serial", feature = "usb", feature = "tcp"))]
+pub(crate) fn load_reporting(
+    transport: &mut impl Transport,
+    seq: u16,
+    kind: u8,
+    artifact: &[u8],
+    chunk_len: usize,
+    timeout: Duration,
+    progress: &mut dyn FnMut(usize),
+) -> Result<TransferAck, TransportError> {
+    let chunk_len = if kind == load::LOAD_BUNDLE {
+        let len = chunk_len.clamp(4, BUNDLE_CHUNK_DATA_CAP);
+        len - len % 4
+    } else {
+        chunk_len.clamp(1, CHUNK_DATA_CAP)
+    };
+    let total = artifact.len() as u32;
+    let mut offset = 0usize;
+    let mut chunk = 0usize;
+    loop {
+        let end = (offset + chunk_len).min(artifact.len());
+        let mut payload = Vec::with_capacity(8 + (end - offset));
+        payload.extend_from_slice(&(offset as u32).to_le_bytes());
+        payload.extend_from_slice(&total.to_le_bytes());
+        payload.extend_from_slice(&artifact[offset..end]);
+        transport.send(kind, seq, &payload)?;
+        let outcome = await_transfer_ack(transport, seq, chunk, None, timeout)?;
+        if outcome != TransferAck::Accepted {
+            return Ok(outcome);
+        }
+        offset = end;
+        chunk += 1;
+        progress(offset);
+        if offset >= artifact.len() {
+            return Ok(TransferAck::Accepted);
+        }
+    }
 }
 
 /// How many image bytes one deploy chunk carries to a target reached over `carrier`, on the session
@@ -2607,6 +2703,54 @@ mod tests {
     use super::*;
     #[cfg(any(feature = "serial", feature = "usb", feature = "tcp"))]
     use lamella_wire::MemTransport;
+
+    /// A port's two control lines, which keep every state they are left in.
+    #[cfg(feature = "serial")]
+    struct LineStates {
+        rts: bool,
+        dtr: bool,
+        /// Each state after a change, as `(rts, dtr)`, in order.
+        left_in: Vec<(bool, bool)>,
+    }
+
+    #[cfg(feature = "serial")]
+    impl ControlLines for LineStates {
+        fn set_dtr(&mut self, on: bool) -> Result<(), lamella_serial_port::Error> {
+            self.dtr = on;
+            self.left_in.push((self.rts, self.dtr));
+            Ok(())
+        }
+
+        fn set_rts(&mut self, on: bool) -> Result<(), lamella_serial_port::Error> {
+            self.rts = on;
+            self.left_in.push((self.rts, self.dtr));
+            Ok(())
+        }
+    }
+
+    /// **CLEARING THE LINES NEVER LEAVES RTS ASSERTED WITH DTR CLEAR, THE STATE IN WHICH AN ESPRESSIF
+    /// CHIP's OWN USB-SERIAL-JTAG CONTROLLER RESETS THE CHIP** (ESP32-C6 Technical Reference Manual,
+    /// Table 32.3-2: RTS 1 with DTR 0 resets the chip, both asserted is no action).
+    ///
+    /// Linux and macOS assert both lines as a port opens, before a program can clear them, and Windows
+    /// opens a port with both clear. From both asserted, clearing DTR first passes through the reset;
+    /// clearing RTS first passes through RTS clear with DTR asserted, which only sets the download
+    /// flag, and both clear then clears it again without a reset.
+    #[cfg(feature = "serial")]
+    #[test]
+    fn clearing_the_lines_never_passes_through_the_state_that_resets_an_espressif_chip() {
+        for (rts, dtr) in [(true, true), (false, false)] {
+            let mut lines = LineStates { rts, dtr, left_in: Vec::new() };
+            clear_control_lines(&mut lines);
+            assert!(
+                !lines.left_in.contains(&(true, false)),
+                "from RTS {rts} and DTR {dtr}, the lines were left with RTS asserted and DTR clear, which \
+                 resets the chip: {:?}",
+                lines.left_in
+            );
+            assert_eq!((lines.rts, lines.dtr), (false, false), "from RTS {rts} and DTR {dtr}, both lines end clear");
+        }
+    }
 
     /// **A RESIDENT RUNTIME IS NAMED BY THE LANGUAGE IT RUNS AND THE IMAGE FORMAT IT LOADS**, and only
     /// the C# runtime's line gives a library, which no other runtime carries.

@@ -310,7 +310,7 @@ pub(crate) fn deploy(path: &Path, target: &str, after: AfterDeploy) -> ExitCode 
     } else {
         println!("built {} B from {}", bundle.len(), path.display());
     }
-    crate::deploy::deliver_bundle(&mut transport, &session, target, &bundle, format_of(language), after)
+    crate::deploy::deliver_bundle(&mut transport, &session, target, path, &bundle, format_of(language), after)
 }
 
 #[cfg(test)]

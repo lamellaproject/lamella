@@ -2,6 +2,7 @@
 
 use crate::ast::{Expression, Function, MemberProperty, Pattern, Statement, SwitchCase};
 use crate::diagnostic::{DiagnosticKind, Diagnostics, Phase};
+use crate::interpreter::{StackExhausted, StackGuard};
 use crate::source::Span;
 use crate::{Box, ToString, Vec};
 
@@ -617,9 +618,17 @@ fn statement_position(statement: &Statement) -> &'static str {
 /// and this engine's most expensive recurring defect is a rule with several implementations that
 /// gains a new case in only one of them. Here a shape is supported exactly when this code rewrites
 /// it, so the published absence cannot drift from the behaviour.
-pub(crate) fn rewrite(function: &mut Function, diagnostics: &mut Diagnostics) {
+///
+/// `guard` is the stack budget of the run that compiles the function, if a run compiles it.
+/// [`StackExhausted`] when the lowering or the spill passed it: the body is left as it was written,
+/// and the compile is to end with the RangeError a call past the budget gets.
+pub(crate) fn rewrite(
+    function: &mut Function,
+    diagnostics: &mut Diagnostics,
+    guard: StackGuard,
+) -> Result<(), StackExhausted> {
     if !function.is_generator {
-        return;
+        return Ok(());
     }
     let mut refused = false;
     for parameter in &function.params {
@@ -636,17 +645,21 @@ pub(crate) fn rewrite(function: &mut Function, diagnostics: &mut Diagnostics) {
         }
     }
     if !function.body.iter().any(statement_contains_yield) {
-        return;
+        return Ok(());
     }
     for statement in &function.body {
         refuse_lexical_declarations(statement, diagnostics, &mut refused);
     }
-    let mut machine = Machine::new(function.span);
+    let mut machine = Machine::new(function.span, guard);
     machine.lower_block(function.body.clone(), diagnostics, &mut refused);
+    if machine.out_of_stack {
+        return Err(StackExhausted);
+    }
     if refused {
-        return;
+        return Ok(());
     }
     function.body = machine.finish();
+    Ok(())
 }
 
 /// The body, flattened into numbered blocks that jump to one another.
@@ -723,6 +736,10 @@ struct Machine {
     /// number comes from. Not the depth, for the reason `finalizer_count` gives.
     catch_count: usize,
     span: Span,
+    /// The stack budget of the run that compiles this function, if a run compiles it.
+    guard: StackGuard,
+    /// The lowering or the spill found the stack past that budget.
+    out_of_stack: bool,
 }
 
 /// One `try`'s `finally`: where its statements begin, and which pair of frame slots it owns.
@@ -769,7 +786,7 @@ enum Resumption {
 }
 
 impl Machine {
-    fn new(span: Span) -> Self {
+    fn new(span: Span, guard: StackGuard) -> Self {
         Machine {
             blocks: crate::vec![Vec::new()],
             current: 0,
@@ -783,7 +800,23 @@ impl Machine {
             temporary_count: 0,
             catch_count: 0,
             span,
+            guard,
+            out_of_stack: false,
         }
+    }
+
+    /// Whether the stack is past the budget of the run whose compile this is, asked at each level of
+    /// the lowering and the spill: each takes far more stack a level than the parse of the same
+    /// level, so the parse's own checks do not cover them. Once past, the rewrite is refused and its
+    /// caller stops the parse.
+    fn past_the_budget(&mut self, refused: &mut bool) -> bool {
+        if !self.out_of_stack && self.guard.exhausted() {
+            self.out_of_stack = true;
+        }
+        if self.out_of_stack {
+            *refused = true;
+        }
+        self.out_of_stack
     }
 
     /// Reserves a block and answers its number. It is empty until something opens it.
@@ -1327,6 +1360,9 @@ impl Machine {
         refused: &mut bool,
         span: Span,
     ) -> Expression {
+        if self.past_the_budget(refused) {
+            return expression;
+        }
         if !expression_contains_yield(&expression) {
             return expression;
         }
@@ -2105,6 +2141,9 @@ impl Machine {
     /// implementations that gains a new case in only one of them. Here a shape is supported exactly
     /// when this code rewrites it, so the published absence cannot drift from the behaviour.
     fn lower(&mut self, statement: Statement, diagnostics: &mut Diagnostics, refused: &mut bool) {
+        if self.past_the_budget(refused) {
+            return;
+        }
         if !statement_contains_yield(&statement) {
             let escapes = !self.loops.is_empty() && escapes_to_flattened_loop(&statement);
             let returns = self.a_return_here_has_work_to_do() && contains_return(&statement);

@@ -42,6 +42,14 @@ impl Reg {
     pub const T1: Reg = Reg(6);
     /// Temporary `x7` (`t2`).
     pub const T2: Reg = Reg(7);
+    /// Temporary `x28` (`t3`).
+    pub const T3: Reg = Reg(28);
+    /// Temporary `x29` (`t4`).
+    pub const T4: Reg = Reg(29);
+    /// Temporary `x30` (`t5`).
+    pub const T5: Reg = Reg(30);
+    /// Temporary `x31` (`t6`).
+    pub const T6: Reg = Reg(31);
     /// Argument / return value `x10` (`a0`).
     pub const A0: Reg = Reg(10);
     /// Argument `x11` (`a1`).
@@ -120,10 +128,11 @@ pub enum AssembleError {
         limit: i64,
     },
     /// An I-type or S-type immediate -- a load or store offset, or the operand of `addi`, `andi`,
-    /// `xori`, `sltiu` or `jalr` -- outside the 12 signed bits (-2048..=2047) the field holds, WITH
-    /// THE SITE AND THE VALUE ASKED FOR. The field can only keep the low 12 bits, so the
-    /// instruction would address a different byte, or compute a different value, than the one
-    /// asked for, and nothing would trap.
+    /// `xori`, `sltiu` or `jalr` -- outside the 12 signed bits (-2048..=2047) the field holds, or a
+    /// CSR number past the 12 unsigned bits (0..=0xFFF) the same field holds as a CSR address,
+    /// WITH THE SITE AND THE VALUE ASKED FOR. The field can only keep the low 12 bits, so the
+    /// instruction would address a different byte, compute a different value, or name a different
+    /// CSR than the one asked for, and nothing would trap.
     ImmediateOutOfRange {
         /// The byte offset of the first instruction that asked for one.
         at: u32,
@@ -167,11 +176,11 @@ pub struct Encoder {
     fixups: Vec<(u32, Fixup, u32)>,
     /// `emit_word_diff` sites: `(word offset, base label, target label)` patched to `target - base`.
     diffs: Vec<(u32, u32, u32)>,
-    /// The first I-type or S-type immediate asked for outside -2048..=2047, as (the instruction's
-    /// byte offset, the immediate). The instruction is still emitted, holding the low 12 bits as
-    /// the field must, so every later position stays where it would be; [`Encoder::finish`]
-    /// refuses the image, and a caller lowering one function at a time reads it per function
-    /// through [`Encoder::unencodable_immediate`].
+    /// The first I-type or S-type immediate asked for outside -2048..=2047, or CSR number past
+    /// 0xFFF, as (the instruction's byte offset, the value). The instruction is still emitted,
+    /// holding the low 12 bits as the field must, so every later position stays where it would be;
+    /// [`Encoder::finish`] refuses the image, and a caller lowering one function at a time reads it
+    /// per function through [`Encoder::unencodable_immediate`].
     unencodable: Option<(u32, i32)>,
     /// Every insertion branch relaxation made, as `(position, bytes grown)`, in the order made.
     ///
@@ -267,6 +276,28 @@ impl Encoder {
         if !(-2048..=2047).contains(&imm) && self.unencodable.is_none() {
             self.unencodable = Some((self.position(), imm));
         }
+    }
+
+    /// Records `csr` as unencodable when it is past the 12 UNSIGNED bits a CSR number is: the CSR
+    /// address space is 0x000-0xFFF (RISC-V privileged spec, "CSR Address Mapping Conventions").
+    /// Only the first unencodable value is kept, as for an immediate.
+    fn check_csr(&mut self, csr: u16) {
+        if csr > 0xfff && self.unencodable.is_none() {
+            self.unencodable = Some((self.position(), i32::from(csr)));
+        }
+    }
+
+    /// A Zicsr register form: the I-type layout with the SYSTEM opcode, the CSR number in the
+    /// immediate field read as an unsigned address rather than a signed value.
+    fn csr_type(&mut self, csr: u16, rs1: Reg, funct3: u32, rd: Reg) {
+        self.check_csr(csr);
+        self.emit_word(
+            (u32::from(csr & 0xfff) << 20)
+                | (u32::from(rs1.number()) << 15)
+                | (funct3 << 12)
+                | (u32::from(rd.number()) << 7)
+                | 0x73,
+        );
     }
 
     fn i_type(&mut self, imm: i32, rs1: Reg, funct3: u32, rd: Reg, opcode: u32) {
@@ -452,8 +483,9 @@ impl Encoder {
         }
     }
 
-    /// The first I-type or S-type immediate asked for outside -2048..=2047, as (the instruction's
-    /// byte offset, the immediate), or `None`. [`Encoder::finish`] refuses an image that has one.
+    /// The first I-type or S-type immediate asked for outside -2048..=2047, or CSR number past
+    /// 0xFFF, as (the instruction's byte offset, the value), or `None`. [`Encoder::finish`] refuses
+    /// an image that has one.
     #[must_use]
     pub fn unencodable_immediate(&self) -> Option<(u32, i32)> {
         self.unencodable
@@ -527,13 +559,31 @@ impl Encoder {
     /// With `rd = x0` the read is suppressed, which is the `csrw` pseudo-instruction
     /// ([`Encoder::csrw`]).
     pub fn csrrw(&mut self, rd: Reg, csr: u16, rs1: Reg) {
-        self.i_type(i32::from(csr), rs1, 1, rd, 0x73);
+        self.csr_type(csr, rs1, 1, rd);
     }
 
     /// `csrrs rd, csr, rs1` -- read `csr` into `rd` and SET the bits `rs1` names. With `rs1 = x0`
     /// nothing is written, which is the `csrr` pseudo-instruction ([`Encoder::csrr`]).
     pub fn csrrs(&mut self, rd: Reg, csr: u16, rs1: Reg) {
-        self.i_type(i32::from(csr), rs1, 2, rd, 0x73);
+        self.csr_type(csr, rs1, 2, rd);
+    }
+
+    /// `csrrc rd, csr, rs1` -- read `csr` into `rd` and CLEAR the bits `rs1` names. With `rd = x0` the
+    /// old value is not kept, which is the `csrc` pseudo-instruction ([`Encoder::csrc`]).
+    pub fn csrrc(&mut self, rd: Reg, csr: u16, rs1: Reg) {
+        self.csr_type(csr, rs1, 3, rd);
+    }
+
+    /// `csrc csr, rs` -- clear the bits `rs` names in a CSR, discarding its old value
+    /// (`csrrc x0, csr, rs`). Clearing bit 3 of `mstatus` (MIE) turns machine-mode interrupts off.
+    pub fn csrc(&mut self, csr: u16, rs: Reg) {
+        self.csrrc(Reg::ZERO, csr, rs);
+    }
+
+    /// `fence` -- orders every memory and I/O access before it ahead of every one after it
+    /// (`fence iorw, iorw`, the base ISA's memory-ordering instruction).
+    pub fn fence(&mut self) {
+        self.emit_word(0x0FF0_000F);
     }
 
     /// `csrw csr, rs` -- write a CSR, discarding its old value (`csrrw x0, csr, rs`).
@@ -613,8 +663,8 @@ impl Encoder {
     }
 
     /// Resolves every label reference and returns the finished image, or an error if a label is
-    /// unbound, a target is out of range, or an instruction asked for an immediate its 12-bit field
-    /// cannot hold.
+    /// unbound, a target is out of range, or an instruction asked for an immediate or a CSR number
+    /// its 12-bit field cannot hold.
     pub fn finish(mut self) -> Result<Assembled, AssembleError> {
         if let Some((at, imm)) = self.unencodable {
             return Err(AssembleError::ImmediateOutOfRange { at, imm });
@@ -769,6 +819,30 @@ mod tests {
     }
 
     #[test]
+    fn a_csr_number_is_twelve_unsigned_bits() {
+        let mut enc = Encoder::new();
+        enc.csrr(Reg::A0, 0xf14);
+        enc.csrr(Reg::A0, 0x800);
+        enc.csrw(0xb00, Reg::T0);
+        enc.csrw(csr::MTVEC, Reg::T0);
+        enc.csrrs(Reg::A0, 0xfff, Reg::ZERO);
+        assert_eq!(enc.unencodable_immediate(), None, "every CSR number up to 0xFFF is encodable");
+        let image = enc.finish().expect("an image of CSR instructions finishes");
+        let words: Vec<u32> = image
+            .bytes
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect();
+        assert_eq!(words, [0xF140_2573, 0x8000_2573, 0xB002_9073, 0x3052_9073, 0xFFF0_2573]);
+        let mut enc = Encoder::new();
+        enc.csrr(Reg::A0, 0x300);
+        enc.csrr(Reg::A0, 0x1000);
+        enc.csrw(0x2000, Reg::T0);
+        assert_eq!(enc.unencodable_immediate(), Some((4, 0x1000)));
+        assert!(matches!(enc.finish(), Err(AssembleError::ImmediateOutOfRange { at: 4, imm: 0x1000 })));
+    }
+
+    #[test]
     fn li_and_the_shifts_never_ask_for_an_unencodable_immediate() {
         let mut enc = Encoder::new();
         for v in [
@@ -919,6 +993,24 @@ mod tests {
         assert_eq!(&bytes[0..4], &0x3052_9073u32.to_le_bytes());
         assert_eq!(&bytes[4..8], &0x3420_2573u32.to_le_bytes());
         assert_eq!(&bytes[8..12], &0x3410_2573u32.to_le_bytes());
+    }
+
+    #[test]
+    fn clearing_a_csr_and_a_fence_match_the_reference_assembler() {
+        let mut enc = Encoder::new();
+        enc.csrc(csr::MSTATUS, Reg::T0);
+        enc.csrrc(Reg::A0, csr::MSTATUS, Reg::T0);
+        enc.fence();
+        let bytes = enc.finish().unwrap().bytes;
+        assert_eq!(&bytes[0..4], &0x3002_B073u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &0x3002_B573u32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &0x0FF0_000Fu32.to_le_bytes());
+    }
+
+    #[test]
+    fn the_temporaries_are_the_calling_conventions_registers() {
+        let numbers = [Reg::T0, Reg::T1, Reg::T2, Reg::T3, Reg::T4, Reg::T5, Reg::T6].map(Reg::number);
+        assert_eq!(numbers, [5, 6, 7, 28, 29, 30, 31]);
     }
 
     #[test]

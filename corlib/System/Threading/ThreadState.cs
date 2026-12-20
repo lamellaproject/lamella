@@ -2,6 +2,7 @@
 #if LAMELLA_SURFACE_THREADS
 namespace System.Threading
 {
+    [Flags]
     public enum ThreadState
     {
         Running = 0,

@@ -28,5 +28,22 @@ namespace System.Runtime.CompilerServices
         public static void EnsureSufficientExecutionStack()
         {
         }
+
+#if LAMELLA_SURFACE_NETCORE_3_0
+        /// <summary>The elements of <paramref name="array"/> that <paramref name="range"/> names, in an array of their own.
+        /// The compiler calls it for <c>array[a..b]</c>.</summary>
+        /// <exception cref="ArgumentNullException"><paramref name="array"/> is null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="range"/> is not inside
+        /// <paramref name="array"/>.</exception>
+        public static T[] GetSubArray<T>(T[] array, Range range) { return (T[])GetSubArray((Array)array, range); }
+
+        internal static Array GetSubArray(Array array, Range range)
+        {
+            if (array == null) throw new ArgumentNullException("array");
+            int start, count;
+            range.Measure(array.Length, out start, out count);
+            return Array.CloneRange(array, start, count);
+        }
+#endif
     }
 }

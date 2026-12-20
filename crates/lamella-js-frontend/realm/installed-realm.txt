@@ -477,6 +477,12 @@ Intrinsics {
     function_prototype: ObjectId(
         1,
     ),
+    function: ObjectId(
+        8,
+    ),
+    eval: ObjectId(
+        457,
+    ),
     array_prototype: ObjectId(
         66,
     ),

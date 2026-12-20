@@ -5,7 +5,7 @@ use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, LoadedAttribu
 #[cfg(feature = "reflection")]
 use crate::module::param_attr_key;
 use crate::net::{Interest, NetResult};
-use crate::tls::{ClientIdentity, IdentityError, TlsStack, VerifyMode};
+use crate::tls::{ClientIdentity, IdentityError, TlsStack, TlsVersionRange, VerifyMode};
 use crate::object::{Object, ObjectRef, decode_string};
 use crate::trap::{RefusedWith, Trap};
 use crate::value::{Location, Value};
@@ -2813,6 +2813,42 @@ pub fn object_reference_equals(
     Ok(Some(Value::Int32(i32::from(same))))
 }
 
+/// `System.Object.MemberwiseClone()`: a new object of the receiver's exact runtime type whose instance
+/// fields hold the receiver's values, a reference field's value being the reference and not a copy of
+/// what it names (ECMA-335 6th ed IV.5.3, the BCL's `System.Object`). A struct reaches it boxed, and
+/// its clone is a second box of the same value. State the virtual machine keeps beside an exception
+/// rather than in its fields, its message and its inner exception, is the clone's too, as the fields
+/// holding it are on .NET; the clone's identity hash and lock are its own, and a type with a finalizer
+/// registers the clone for finalization, as any new object of that type is.
+///
+/// # Errors
+/// [`Trap::NullReference`] for a null receiver, [`Trap::TypeMismatch`] for a receiver that is not an
+/// object, and [`Trap::OutOfMemory`] at the object budget.
+pub fn object_memberwise_clone(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let this = match args.first() {
+        Some(&Value::Object(this)) => this,
+        Some(Value::Null) | None => return Err(Trap::NullReference),
+        Some(_) => return Err(Trap::TypeMismatch(Opcode::Call)),
+    };
+    crate::interp::check_alloc_budget(vm)?;
+    let clone = vm.heap_mut().clone_object(this).ok_or(Trap::NullReference)?;
+    if let Some(message) = vm.exception_message(this) {
+        vm.set_exception_message(clone, message);
+    }
+    #[cfg(feature = "exceptions")]
+    if let Some(inner) = vm.exception_inner(this) {
+        vm.set_exception_inner(clone, inner);
+    }
+    #[cfg(feature = "finalizers")]
+    if let Some(type_id) = vm.heap().type_of(clone)
+        && module.finalizer_of(type_id).is_some()
+    {
+        vm.heap_mut().register_finalizer(clone);
+    }
+    let _ = module;
+    Ok(Some(Value::Object(clone)))
+}
+
 /// `System.ValueType.Equals(object)`: the VALUE equality every struct and enum inherits
 /// (ECMA-335 Partition IV; .NET's `ValueType.Equals`). True when `obj` is a boxed instance of
 /// the SAME value type carrying an equal value.
@@ -3534,8 +3570,12 @@ fn boxed_text(module: &Module, type_token: u64, value: &Value) -> String {
         };
     }
     if let Some(integer) = enum_underlying(value) {
+        let integer = module.enum_value_declared(type_token, integer);
         if let Some(text) = module.enum_name_or_flags(type_token, integer, false) {
             return text;
+        }
+        if module.is_enum_by_handle(type_token) {
+            return module.enum_value_text(type_token, integer);
         }
     }
     if matches!(value, Value::Struct(_)) {
@@ -3926,11 +3966,11 @@ pub fn weak_write_cell(
 }
 
 /// `System.Threading.Thread.StartThread(ThreadStart)`: reads the delegate's bound `(target,
-/// method)`, reserves a green-thread id, and asks the scheduler to spawn a thread running it (a
+/// method)` pairs, reserves a green-thread id, and asks the scheduler to spawn a thread running them in turn (a
 /// thread IS a reified `Session`); returns the id, which the managed `Thread` stores for `Join`.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if the argument is not a single-cast delegate.
+/// [`Trap::TypeMismatch`] if the argument is not a delegate over at least one method.
 pub fn thread_start(
     vm: &mut Vm,
     _module: &Module,
@@ -3945,11 +3985,11 @@ pub fn thread_start(
         .delegate_invocations(delegate)
         .ok_or(Trap::TypeMismatch(Opcode::Call))?
         .to_vec();
-    let bound = invocations.first().ok_or(Trap::TypeMismatch(Opcode::Call))?;
-    let target = bound.0.clone();
-    let method = bound.1;
+    if invocations.is_empty() {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    }
     let id = vm.alloc_thread_id();
-    vm.request_spawn(id, method, target, background);
+    vm.request_spawn(id, invocations, background);
     Ok(Some(Value::Int32(id as i32)))
 }
 
@@ -5582,12 +5622,16 @@ const TLS_ERROR: i32 = -1;
 const TLS_CLOSED: i32 = -2;
 /// Returned by `tls_client_config_identity` when the engine cannot present a client certificate.
 const TLS_IDENTITY_UNSUPPORTED: i32 = -2;
+/// Returned by `tls_server_config` when the backend supports clients only.
+const TLS_SERVER_UNSUPPORTED: i32 = -2;
 /// Returned by the two identity intrinsics when the certificate chain could not be read.
 const TLS_IDENTITY_CERTIFICATE: i32 = -3;
 /// Returned by the two identity intrinsics when the private key could not be read.
 const TLS_IDENTITY_KEY: i32 = -4;
 /// Returned by the two identity intrinsics when the private key is not the leaf certificate's.
 const TLS_IDENTITY_MISMATCH: i32 = -5;
+/// Returned by the two identity intrinsics when the engine does not sign with an RSA client key.
+const TLS_IDENTITY_RSA_KEY_REFUSED: i32 = -6;
 
 /// The managed code for an identity a backend could not use. [`IdentityError::Configuration`] is
 /// the plain [`TLS_ERROR`]: the identity was fine, and the configuration failed as `ClientConfig`
@@ -5598,6 +5642,7 @@ fn identity_error_code(error: IdentityError) -> i32 {
         IdentityError::Certificate => TLS_IDENTITY_CERTIFICATE,
         IdentityError::Key => TLS_IDENTITY_KEY,
         IdentityError::Mismatch => TLS_IDENTITY_MISMATCH,
+        IdentityError::RsaKeyRefused => TLS_IDENTITY_RSA_KEY_REFUSED,
         IdentityError::Configuration => TLS_ERROR,
     }
 }
@@ -5646,7 +5691,21 @@ fn write_byte_segment(vm: &mut Vm, array: ObjectRef, offset: usize, bytes: &[u8]
     }
 }
 
-/// `TlsNative.ClientConfig(int stack, int verifyMode, byte[] rootsPem)`: builds a client config
+/// The protocol versions a client configuration's arguments ask for, and the index of its
+/// `rootsPem` argument. A list `old_len` long has no protocol mask: its roots follow the verify
+/// mode, and the client takes the default range. In the full list the mask is the third argument,
+/// and `None` means that mask enables no version this runtime supports.
+fn client_options(args: &[Value], old_len: usize) -> Result<Option<(TlsVersionRange, usize)>, Trap> {
+    if args.len() == old_len {
+        return Ok(Some((TlsVersionRange::default(), 2)));
+    }
+    let Some(&Value::Int32(protocols)) = args.get(2) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    Ok(TlsVersionRange::from_ssl_protocols(protocols).map(|range| (range, 3)))
+}
+
+/// `TlsNative.ClientConfig(int stack, int verifyMode, int protocols, byte[] rootsPem)`: builds a client config
 /// (engine + trust policy; `rootsPem` may be null). Returns the config handle (>= 0) or `TLS_ERROR`.
 pub fn tls_client_config(
     vm: &mut Vm,
@@ -5659,27 +5718,32 @@ pub fn tls_client_config(
     let Some(&Value::Int32(verify)) = args.get(1) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    let roots = match args.get(2) {
+    let Some((versions, root_index)) = client_options(args, 3)? else {
+        return Ok(Some(Value::Int32(TLS_ERROR)));
+    };
+    let roots = match args.get(root_index) {
         Some(&Value::Object(array)) => Some(read_whole_array(vm, array)),
         _ => None,
     };
     let result = match vm.tls_backend() {
-        Some(backend) => backend.client_config(
+        Some(backend) => backend.client_config_with_versions(
             TlsStack::from_i32(stack),
             VerifyMode::from_i32(verify),
             roots.as_deref(),
+            None,
+            versions,
         ),
         None => return Ok(Some(Value::Int32(TLS_ERROR))),
     };
     Ok(Some(Value::Int32(result.map_or(TLS_ERROR, |h| h as i32))))
 }
 
-/// `TlsNative.ClientConfigIdentity(int stack, int verifyMode, byte[] rootsPem, byte[] chain,
+/// `TlsNative.ClientConfigIdentity(int stack, int verifyMode, int protocols, byte[] rootsPem, byte[] chain,
 /// byte[] key)`: a client config, as `ClientConfig` builds one, that also presents `chain` and its
 /// leaf's `key` when the server asks for a certificate. Returns the config handle (>= 0), or why
 /// not: `TLS_ERROR` (the configuration failed, or no backend), `-2` (the engine cannot present a
 /// client certificate), `-3` (the chain could not be read), `-4` (the key could not be read), `-5`
-/// (the key is not the leaf's).
+/// (the key is not the leaf's), `-6` (the engine does not sign with an RSA client key).
 pub fn tls_client_config_identity(
     vm: &mut Vm,
     _module: &Module,
@@ -5691,24 +5755,28 @@ pub fn tls_client_config_identity(
     let Some(&Value::Int32(verify)) = args.get(1) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    let roots = match args.get(2) {
+    let Some((versions, root_index)) = client_options(args, 5)? else {
+        return Ok(Some(Value::Int32(TLS_ERROR)));
+    };
+    let roots = match args.get(root_index) {
         Some(&Value::Object(array)) => Some(read_whole_array(vm, array)),
         _ => None,
     };
-    let Some(&Value::Object(chain_array)) = args.get(3) else {
+    let Some(&Value::Object(chain_array)) = args.get(root_index + 1) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    let Some(&Value::Object(key_array)) = args.get(4) else {
+    let Some(&Value::Object(key_array)) = args.get(root_index + 2) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
     let chain = read_whole_array(vm, chain_array);
     let mut key = read_whole_array(vm, key_array);
     let result = match vm.tls_backend() {
-        Some(backend) => backend.client_config_identity(
+        Some(backend) => backend.client_config_with_versions(
             TlsStack::from_i32(stack),
             VerifyMode::from_i32(verify),
             roots.as_deref(),
-            ClientIdentity { chain: &chain, key: &key },
+            Some(ClientIdentity { chain: &chain, key: &key }),
+            versions,
         ),
         None => Err(IdentityError::Configuration),
     };
@@ -5721,7 +5789,7 @@ pub fn tls_client_config_identity(
 
 /// `TlsNative.CheckIdentity(byte[] chain, byte[] key)`: whether the engine could present `chain`
 /// with `key` -- both read, and the key is the leaf's. Nothing is stored. Returns `1` (checked and
-/// usable), `0` (not checked: no backend, or one that cannot say), or `-3`, `-4`, `-5` as
+/// usable), `0` (not checked: no backend, or one that cannot say), or `-3` to `-6` as
 /// `ClientConfigIdentity` names them.
 pub fn tls_check_identity(
     vm: &mut Vm,
@@ -5761,7 +5829,7 @@ pub fn tls_peer_alert(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<O
 }
 
 /// `TlsNative.ServerConfig(int stack, byte[] pfx, string password)`: builds a server config from a
-/// PKCS#12 identity. Returns the config handle (>= 0) or `TLS_ERROR`.
+/// PKCS#12 identity. Returns a handle, `TLS_SERVER_UNSUPPORTED` or `TLS_ERROR`.
 pub fn tls_server_config(
     vm: &mut Vm,
     _module: &Module,
@@ -5776,6 +5844,7 @@ pub fn tls_server_config(
     let password = string_value(vm, args.get(2)).unwrap_or_default();
     let pfx = read_whole_array(vm, pfx_array);
     let result = match vm.tls_backend() {
+        Some(backend) if backend.client_only() => return Ok(Some(Value::Int32(TLS_SERVER_UNSUPPORTED))),
         Some(backend) => backend.server_config(TlsStack::from_i32(stack), &pfx, &password),
         None => return Ok(Some(Value::Int32(TLS_ERROR))),
     };
@@ -5977,8 +6046,8 @@ pub fn tls_close(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option
     Ok(None)
 }
 
-/// `TlsNative.DefaultStack()`: the TLS stack the managed `SslStream` selects when a program does not
-/// request one (`0` = rustls, `1` = mbedTLS) -- the host's runtime choice. `0` with no backend.
+/// `TlsNative.DefaultStack()` returns `0` for host rustls, `1` for Mbed TLS
+/// or `2` for device rustls. Without a backend it returns `0`.
 pub fn tls_default_stack(
     vm: &mut Vm,
     _module: &Module,
@@ -6496,6 +6565,7 @@ pub fn object_get_type(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<O
         Some(Value::Null) => return Err(Trap::NullReference),
         Some(&Value::NativeInt(handle)) => {
             let class = crate::interp::runtime_type_class_handle(module, handle as u64)
+                .or_else(|| crate::interp::assembly_class_handle(module, handle as u64))
                 .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
             return Ok(Some(type_reference(vm, module, class)));
         }
@@ -6559,6 +6629,35 @@ pub fn enum_parse(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option
     Ok(Some(Value::Object(boxed)))
 }
 
+/// `System.Enum.ToObjectCore(Type, long)`, the boxing behind `Enum.ToObject`: a value of the
+/// enum type the handle names whose underlying value is `value`, keeping only the bits that fit
+/// the enum's underlying type, as a cast keeps them.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the value is not an `int64` or the handle names no enum. The managed
+/// `ToObject` refuses a null type and a type that is not an enum before it calls this.
+pub fn enum_to_object_core(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let token = type_handle_token(args.first());
+    let Some(&Value::Int64(value)) = args.get(1) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let boxed_value = match module.enum_underlying_prim_by_handle(token) {
+        Some(CastPrim::I1) => Value::Int32(i32::from(value as i8)),
+        Some(CastPrim::U1) => Value::Int32(i32::from(value as u8)),
+        Some(CastPrim::I2) => Value::Int32(i32::from(value as i16)),
+        Some(CastPrim::U2) => Value::Int32(i32::from(value as u16)),
+        Some(CastPrim::I8 | CastPrim::U8) => Value::Int64(value),
+        Some(_) => Value::Int32(value as i32),
+        None => return Err(Trap::TypeMismatch(Opcode::Call)),
+    };
+    let boxed = vm.heap_mut().alloc_boxed(token, boxed_value);
+    Ok(Some(Value::Object(boxed)))
+}
+
 /// `System.Enum.IsDefined(Type, object)`: whether `object` (a constant name, or an
 /// underlying value) is defined in the enum.
 ///
@@ -6579,12 +6678,14 @@ pub fn enum_is_defined(
                     false,
                 )
                 .is_some(),
-            Some(Object::Boxed { value, .. }) => enum_underlying(value)
-                .is_some_and(|n| module.enum_value_name_resolved(token, n).is_some()),
+            Some(Object::Boxed { value, .. }) => enum_underlying(value).is_some_and(|n| {
+                module.enum_value_name_resolved(token, module.enum_value_declared(token, n)).is_some()
+            }),
             _ => false,
         },
-        Some(other) => enum_underlying(other)
-            .is_some_and(|n| module.enum_value_name_resolved(token, n).is_some()),
+        Some(other) => enum_underlying(other).is_some_and(|n| {
+            module.enum_value_name_resolved(token, module.enum_value_declared(token, n)).is_some()
+        }),
         None => false,
     };
     Ok(Some(Value::Int32(i32::from(defined))))
@@ -6611,7 +6712,7 @@ fn enum_arg_value(vm: &Vm, arg: Option<&Value>) -> Option<i64> {
 pub fn enum_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
     let token = type_handle_token(args.first());
     let name = enum_arg_value(vm, args.get(1))
-        .and_then(|value| module.enum_value_name_resolved(token, value));
+        .and_then(|value| module.enum_value_name_resolved(token, module.enum_value_declared(token, value)));
     match name {
         Some(name) => {
             Ok(Some(Value::Object(vm.heap_mut().alloc_text(name))))
@@ -6620,8 +6721,8 @@ pub fn enum_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
     }
 }
 
-/// `System.Enum.GetNames(Type)`: a `string[]` of the member names, ascending by underlying
-/// value (the order .NET reports).
+/// `System.Enum.GetNames(Type)`: a `string[]` of the member names, in the order .NET reports: by
+/// each member's binary value read as unsigned, so a negative member comes last.
 ///
 /// # Errors
 /// Never errors (an unknown type yields an empty array).
@@ -6636,10 +6737,11 @@ pub fn enum_get_names(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Op
     Ok(Some(Value::Object(array)))
 }
 
-/// `System.Enum.GetValues(Type)`: an array of the enum's underlying values, ascending by value
-/// (the order .NET reports). Each element is a boxed enum value tagged with the enum's type, so
-/// an `Enum.GetValues(t)` element unboxes to its declared enum type (and casts to its underlying
-/// integer) -- matching the `Array` of the enum type .NET returns.
+/// `System.Enum.GetValues(Type)`: an array of the enum's underlying values, in the order .NET
+/// reports: by each binary value read as unsigned, so a negative value comes last. Each element is
+/// a boxed enum value tagged with the enum's type, so an `Enum.GetValues(t)` element unboxes to its
+/// declared enum type (and casts to its underlying integer) -- matching the `Array` of the enum
+/// type .NET returns.
 ///
 /// # Errors
 /// Never errors (an unknown type yields an empty array).
@@ -6675,7 +6777,7 @@ pub fn enum_get_values(
 /// Never errors (an unrecognized format renders as "G"; an unknown value falls back to the number).
 pub fn enum_format(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
     let token = type_handle_token(args.first());
-    let value = enum_arg_value(vm, args.get(1)).unwrap_or(0);
+    let value = module.enum_value_declared(token, enum_arg_value(vm, args.get(1)).unwrap_or(0));
     let format = string_value(vm, args.get(2)).unwrap_or_default();
     let text = format_enum(module, token, value, &format);
     Ok(Some(Value::Object(vm.heap_mut().alloc_text(&text))))
@@ -6707,11 +6809,11 @@ pub fn enum_to_string_format(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let value = enum_arg_value(vm, args.first()).unwrap_or(0);
     let token = match args.first() {
         Some(Value::Object(reference)) => vm.heap().boxed_type_token(*reference).unwrap_or(0),
         _ => 0,
     };
+    let value = module.enum_value_declared(token, enum_arg_value(vm, args.first()).unwrap_or(0));
     let format = string_value(vm, args.get(1)).unwrap_or_default();
     let text = format_enum(module, token, value, &format);
     Ok(Some(Value::Object(vm.heap_mut().alloc_text(&text))))
@@ -6723,14 +6825,14 @@ pub fn enum_to_string_format(
 fn format_enum(module: &Module, token: u64, value: i64, format: &str) -> String {
     let kind = format.chars().next().unwrap_or('G').to_ascii_uppercase();
     match kind {
-        'D' => value.to_string(),
+        'D' => module.enum_value_text(token, value),
         'X' => format_enum_hex(module.enum_width_by_handle(token), value),
         'F' => module
             .enum_name_or_flags(token, value, true)
-            .unwrap_or_else(|| value.to_string()),
+            .unwrap_or_else(|| module.enum_value_text(token, value)),
         _ => module
             .enum_name_or_flags(token, value, false)
-            .unwrap_or_else(|| value.to_string()),
+            .unwrap_or_else(|| module.enum_value_text(token, value)),
     }
 }
 
@@ -6989,10 +7091,10 @@ fn copy_element(
     let token = lamella_token::Token(destination as u32);
     Ok(match plan {
         CopyPlan::Widen(from, to) => widen_value(from, to, &value).ok_or_else(cannot_cast)?,
-        CopyPlan::Box => match value {
-            reference @ (Value::Object(_) | Value::Null) => reference,
-            value => box_array_element(vm, module, source_array, value),
-        },
+        CopyPlan::Box => {
+            let element_type = vm.heap().array_element_type(source_array).unwrap_or(0);
+            box_as_declared(vm, module, element_type, value)
+        }
         CopyPlan::Unbox => {
             if let Some(underlying) = crate::interp::nullable_underlying_of(module, asm, token) {
                 crate::interp::nullable_from_boxed(module, vm, asm, token, underlying, &value)
@@ -7245,9 +7347,9 @@ pub fn arg_iterator_get(
         .ok_or(Trap::TypeMismatch(Opcode::Call))
 }
 
-/// `System.Type.get_Name` (the `Name` property): the type's simple (unqualified) name --
-/// "Int32", "String", "Program". The receiver `this` is the `Type`, modeled as the type's
-/// asm-folded token; the loader recorded each `typeof`'d type's name under that key.
+/// `System.Reflection.MemberInfo.get_Name` (the `Name` property): a type's simple (unqualified) name --
+/// "Int32", "String", "Program" -- or a member's. The receiver `this` is the `Type` or the member,
+/// modeled as its asm-folded token; the loader recorded the name under that key.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
@@ -7255,10 +7357,14 @@ pub fn type_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let name = module
-        .type_name_by_handle(handle as u64)
-        .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+    let name = member_name(module, handle as u64).ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
     Ok(Some(alloc_str(vm, name)))
+}
+
+/// The name of a type or a member: as the loader recorded it for the token or, for a field, which a
+/// trimmed module names in the index of its type's fields alone, from there.
+fn member_name(module: &Module, handle: u64) -> Option<&str> {
+    module.type_name_by_handle(handle).or_else(|| module.member_row_owner(handle).map(|(_, name)| name))
 }
 
 /// The reflection metadata the loader recorded for the receiver `Type` (the first argument, a
@@ -7501,7 +7607,7 @@ pub fn type_get_element_type(
 /// The handle of the type a recorded element shape names: a named type's own handle, or the class
 /// library's definition of a primitive, `void`, `string` or `object`. `None` for a constructed shape
 /// (a pointer, an array), which no handle names.
-fn element_handle(module: &Module, element: &CastElem) -> Option<u64> {
+pub(crate) fn element_handle(module: &Module, element: &CastElem) -> Option<u64> {
     let name = match element {
         CastElem::Named(handle) => return Some(*handle),
         CastElem::Void => "System.Void",
@@ -7658,11 +7764,186 @@ pub fn module_get_assembly(_vm: &mut Vm, _module: &Module, args: &[Value]) -> Re
     Ok(Some(Value::NativeInt((((handle as u64) & ASSEMBLY_ID) | ASSEMBLY_ROW) as i64)))
 }
 
-/// `System.Type.GetFields(BindingFlags)` (and the parameterless overload): the type's fields that
-/// match the binding flags, as a `FieldInfo[]` whose elements are the field handles. Only DECLARED
-/// fields are modeled (the loader records each type's own fields), so a caller wanting .NET parity
-/// on a derived type passes `BindingFlags.DeclaredOnly` (a class extending only `Object` needs
-/// nothing, having no inherited fields).
+/// The `System.Reflection.BindingFlags` a member lookup reads, at the values .NET gives them.
+#[cfg(feature = "reflection")]
+mod binding {
+    /// Compare names without regard to case.
+    pub const IGNORE_CASE: i32 = 0x01;
+    /// The type's own members alone, none that it inherits.
+    pub const DECLARED_ONLY: i32 = 0x02;
+    pub const INSTANCE: i32 = 0x04;
+    pub const STATIC: i32 = 0x08;
+    pub const PUBLIC: i32 = 0x10;
+    pub const NON_PUBLIC: i32 = 0x20;
+    /// The static members of the base classes as well.
+    pub const FLATTEN_HIERARCHY: i32 = 0x40;
+    /// What a lookup that takes no flags looks for.
+    pub const DEFAULT: i32 = INSTANCE | STATIC | PUBLIC;
+}
+
+/// The `BindingFlags` argument of a member lookup: an int-backed enum, passed by value, and the
+/// default lookup where the caller passes none.
+#[cfg(feature = "reflection")]
+fn binding_flags(argument: Option<&Value>) -> i32 {
+    match argument {
+        Some(&Value::Int32(flags)) => flags,
+        _ => binding::DEFAULT,
+    }
+}
+
+/// Whether `flags` select a member with the given static and public bits. An inherited static member
+/// takes `FlattenHierarchy` as well.
+#[cfg(feature = "reflection")]
+fn binding_flags_match(flags: i32, is_static: bool, is_public: bool, inherited: bool) -> bool {
+    let scope = match (is_static, inherited) {
+        (false, _) => binding::INSTANCE,
+        (true, false) => binding::STATIC,
+        (true, true) => binding::STATIC | binding::FLATTEN_HIERARCHY,
+    };
+    let wanted = scope | if is_public { binding::PUBLIC } else { binding::NON_PUBLIC };
+    flags & wanted == wanted
+}
+
+/// Whether a lookup for `wanted` under `flags` finds a member of the name `name`; every member,
+/// where the lookup names none.
+#[cfg(feature = "reflection")]
+fn name_matches(wanted: Option<&str>, flags: i32, name: &str) -> bool {
+    wanted.is_none_or(|wanted| {
+        wanted == name || (flags & binding::IGNORE_CASE != 0 && wanted.eq_ignore_ascii_case(name))
+    })
+}
+
+/// The types whose members a lookup on the type `handle` reads under `flags`: the type and, unless
+/// `DeclaredOnly` ends the walk there, each of its base classes, nearest first. An interface has no
+/// base class, so a lookup on one finds its own members alone, as on .NET.
+#[cfg(feature = "reflection")]
+fn declaring_types(module: &Module, handle: u64, flags: i32) -> Vec<u64> {
+    let mut types = alloc::vec![handle];
+    if flags & binding::DECLARED_ONLY != 0 {
+        return types;
+    }
+    let mut walk = module.type_id_by_handle(handle).and_then(|type_id| module.type_base(type_id));
+    while let Some(base) = walk {
+        types.extend(module.type_handle_of(base));
+        walk = module.type_base(base);
+    }
+    types
+}
+
+/// The fields that a lookup on the type `handle` under `flags` finds, of the name `wanted` where it
+/// names one: the type's own, in its list's order, then each base class's. A field a base class
+/// declares private is not there, and one that a nearer class hides is there beside the one that
+/// hides it.
+#[cfg(feature = "reflection")]
+fn selected_fields(module: &Module, handle: u64, flags: i32, wanted: Option<&str>) -> Vec<u64> {
+    let mut selected = Vec::new();
+    for (depth, declaring) in declaring_types(module, handle, flags).into_iter().enumerate() {
+        for field in module.type_fields(declaring) {
+            let inherited = depth > 0;
+            if !(inherited && field.is_private)
+                && binding_flags_match(flags, field.is_static, field.is_public, inherited)
+                && (wanted.is_none() || member_name(module, field.handle).is_some_and(|name| name_matches(wanted, flags, name)))
+            {
+                selected.push(field.handle);
+            }
+        }
+    }
+    selected
+}
+
+/// The methods that a lookup on the type `handle` under `flags` finds, of those whose name `wanted`
+/// accepts: the type's own, as declared, then each base class's. Constructors are not among them.
+///
+/// A method a base class declares private is not there, unless it is virtual, as an explicit
+/// implementation of an interface's member is. A virtual one is there once, as its nearest override
+/// ([`Overrides`]), and one that a nearer class hides is there beside the method that hides it.
+#[cfg(feature = "reflection")]
+fn selected_methods(module: &Module, handle: u64, flags: i32, wanted: &dyn Fn(&str) -> bool) -> Vec<u64> {
+    let mut selected = Vec::new();
+    let mut overrides = Overrides { of: module.type_id_by_handle(handle), abstract_ones: Vec::new() };
+    for (depth, declaring) in declaring_types(module, handle, flags).into_iter().enumerate() {
+        let inherited = depth > 0;
+        for method in module.type_methods(declaring) {
+            if !member_name(module, method.handle).is_some_and(wanted) {
+                continue;
+            }
+            let attributes = module.method_attrs(method.handle).unwrap_or(0);
+            let is_virtual = attributes & METHOD_VIRTUAL != 0;
+            if is_virtual && overrides.replace(module, method.handle, attributes, inherited) {
+                continue;
+            }
+            let is_private = attributes & METHOD_ACCESS == METHOD_PRIVATE;
+            if !(inherited && is_private && !is_virtual)
+                && binding_flags_match(flags, method.is_static, method.is_public, inherited)
+            {
+                selected.push(method.handle);
+            }
+        }
+    }
+    selected
+}
+
+/// `MethodAttributes.MemberAccessMask` (ECMA-335 6th ed II.23.1.10).
+#[cfg(feature = "reflection")]
+const METHOD_ACCESS: u32 = 0x0007;
+
+/// `MethodAttributes.Private` (ECMA-335 6th ed II.23.1.10), under [`METHOD_ACCESS`].
+#[cfg(feature = "reflection")]
+const METHOD_PRIVATE: u32 = 0x0001;
+
+/// `MethodAttributes.Public` (ECMA-335 6th ed II.23.1.10), under [`METHOD_ACCESS`].
+#[cfg(feature = "reflection")]
+const METHOD_PUBLIC: u32 = 0x0006;
+
+/// `MethodAttributes.Virtual` (ECMA-335 6th ed II.23.1.10).
+#[cfg(feature = "reflection")]
+const METHOD_VIRTUAL: u32 = 0x0040;
+
+/// Which virtual methods of its base classes the type a lookup reads overrides. A method is
+/// overridden when a virtual call of it on an object of that type runs another one, which the rule a
+/// `callvirt` dispatches by answers. An override that is itself abstract has no body for a call to
+/// run, so the walk keeps the signatures of those it has passed.
+#[cfg(feature = "reflection")]
+struct Overrides {
+    of: Option<TypeId>,
+    abstract_ones: Vec<u32>,
+}
+
+#[cfg(feature = "reflection")]
+impl Overrides {
+    /// Whether a class nearer to the type overrides the virtual method `handle`, whose attributes are
+    /// `attributes`. The methods are asked for in the order the walk meets them, the type's own first.
+    fn replace(&mut self, module: &Module, handle: u64, attributes: u32, inherited: bool) -> bool {
+        let token = lamella_token::Token(handle as u32);
+        let method = module.resolve_by_handle(handle);
+        let signature = module
+            .call_target((handle >> 32) as u8, token)
+            .map(|(signature, _)| signature)
+            .or_else(|| module.abstract_method_sig(handle));
+        let runs = |signature: Option<u32>, method, on: TypeId| {
+            crate::interp::resolve_callvirt(module, method, signature, Some(on), None)
+        };
+        let by_abstract = self.abstract_ones.iter().position(|&nearer| match method {
+            Some(method) => module.method_type(method).is_some_and(|on| runs(Some(nearer), None, on) == Some(method)),
+            None => signature == Some(nearer),
+        });
+        let starts_its_slot = attributes & METHOD_NEW_SLOT != 0;
+        match by_abstract {
+            Some(position) if starts_its_slot => {
+                self.abstract_ones.remove(position);
+            }
+            None if method.is_none() && !starts_its_slot => self.abstract_ones.extend(signature),
+            _ => {}
+        }
+        by_abstract.is_some()
+            || (inherited
+                && self.of.and_then(|on| runs(signature, method, on)).is_some_and(|run| Some(run) != method))
+    }
+}
+
+/// `System.RuntimeType.GetFields(BindingFlags)`, and behind `GetField` the same with a name: the
+/// fields of the type that the flags select ([`selected_fields`]), as a `FieldInfo[]` whose elements are
+/// the fields' handles.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
@@ -7675,46 +7956,14 @@ pub fn type_get_fields(
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let flags = match args.get(1) {
-        Some(&Value::Int32(value)) => value,
-        _ => 0x04 | 0x08 | 0x10,
-    };
-    let elements: Vec<Value> = module
-        .type_fields(handle as u64)
-        .iter()
-        .filter(|field| binding_flags_match(flags, field.is_static, field.is_public))
-        .map(|field| Value::NativeInt(field.handle as i64))
-        .collect();
-    let array = vm.heap_mut().alloc_array(elements);
-    Ok(Some(Value::Object(array)))
+    let wanted = string_value(vm, args.get(2));
+    let fields = selected_fields(module, handle as u64, binding_flags(args.get(1)), wanted.as_deref());
+    Ok(Some(handle_array(vm, module, "System.Reflection.FieldInfo", fields.into_iter().map(Some))))
 }
 
-/// Whether a member with the given static / visibility bits matches the `BindingFlags` value
-/// (an int-backed enum). Shared by `GetFields` / `GetMethods`. The parameterless overloads default
-/// to `Public | Instance | Static`.
-#[cfg(feature = "reflection")]
-fn binding_flags_match(flags: i32, is_static: bool, is_public: bool) -> bool {
-    const INSTANCE: i32 = 0x04;
-    const STATIC: i32 = 0x08;
-    const PUBLIC: i32 = 0x10;
-    const NON_PUBLIC: i32 = 0x20;
-    let scope = if is_static {
-        flags & STATIC != 0
-    } else {
-        flags & INSTANCE != 0
-    };
-    let visibility = if is_public {
-        flags & PUBLIC != 0
-    } else {
-        flags & NON_PUBLIC != 0
-    };
-    scope && visibility
-}
-
-/// `System.Type.GetMethods(BindingFlags)` (and the parameterless overload): the type's methods
-/// (constructors excluded, matching .NET) that match the binding flags, as a `MethodInfo[]` of
-/// method handles. Only DECLARED methods are modeled, so a caller wanting .NET parity on a derived
-/// type passes `BindingFlags.DeclaredOnly`.
+/// `System.RuntimeType.GetMethods(BindingFlags)`, and behind `GetMethod` the same with a name: the
+/// methods of the type that the flags select ([`selected_methods`]), as a `MethodInfo[]` whose elements
+/// are the methods' handles.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
@@ -7727,18 +7976,119 @@ pub fn type_get_methods(
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let flags = match args.get(1) {
-        Some(&Value::Int32(value)) => value,
-        _ => 0x04 | 0x08 | 0x10,
+    let flags = binding_flags(args.get(1));
+    let wanted = string_value(vm, args.get(2));
+    let methods =
+        selected_methods(module, handle as u64, flags, &|name| name_matches(wanted.as_deref(), flags, name));
+    Ok(Some(handle_array(vm, module, "System.Reflection.MethodInfo", methods.into_iter().map(Some))))
+}
+
+/// An array of the class library's class `class`, a `FieldInfo[]` for one, that holds the members or types
+/// whose handles are given, null for a `None`. A module that holds no such class records no element type.
+#[cfg(feature = "reflection")]
+fn handle_array(vm: &mut Vm, module: &Module, class: &str, handles: impl Iterator<Item = Option<u64>>) -> Value {
+    let elements = handles.map(|handle| handle.map_or(Value::Null, |handle| Value::NativeInt(handle as i64))).collect();
+    let element_type = module.type_handle_by_name(class).unwrap_or(0);
+    Value::Object(vm.heap_mut().alloc_typed_array(elements, element_type))
+}
+
+/// `System.Type.GetAccessorPairs(bool, string)` (corlib-internal): the accessors of the type's public
+/// properties, or of its public events, which `GetProperty`, `GetProperties`, `GetEvent` and
+/// `GetEvents` build their answers from. Each member is two elements of the array: the getter and the
+/// setter of a property, the methods that add and remove an event's handler, null for one the type does
+/// not have. With a name, the members of that name alone.
+///
+/// As on .NET: both accessors are of the type that declares the member; one that a base class declares
+/// private is not there, nor is a static member of a base class; a member is public when one of its
+/// accessors is; and a member that a nearer class hides is left out -- a property where the nearer one
+/// has its name, its type and its index parameters, an event where it has its name.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a type handle.
+#[cfg(feature = "reflection")]
+pub fn type_get_accessors(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    struct Member<'m> {
+        declaring: u64,
+        name: &'m str,
+        /// The types of a property's index parameters, then its own.
+        signature: Vec<u64>,
+        accessors: [Option<u64>; 2],
+    }
+    let Some(&Value::NativeInt(handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let elements: Vec<Value> = module
-        .type_methods(handle as u64)
-        .iter()
-        .filter(|method| binding_flags_match(flags, method.is_static, method.is_public))
-        .map(|method| Value::NativeInt(method.handle as i64))
-        .collect();
-    let array = vm.heap_mut().alloc_array(elements);
-    Ok(Some(Value::Object(array)))
+    let events = matches!(args.get(1), Some(&Value::Int32(value)) if value != 0);
+    let wanted = string_value(vm, args.get(2));
+    let prefixes: [&str; 2] = if events { ["add_", "remove_"] } else { ["get_", "set_"] };
+    fn accessor_of<'n>(prefixes: &[&str; 2], name: &'n str) -> Option<(usize, &'n str)> {
+        prefixes.iter().enumerate().find_map(|(which, prefix)| Some((which, name.strip_prefix(prefix)?)))
+    }
+    let methods = selected_methods(module, handle as u64, binding::DEFAULT | binding::NON_PUBLIC, &|name| {
+        accessor_of(&prefixes, name).is_some_and(|(_, member)| name_matches(wanted.as_deref(), 0, member))
+    });
+    let same = |left: &[u64], right: &[u64]| {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(&left, &right)| reflect_handles_equal(module, left as i64, right as i64))
+    };
+    let mut members: Vec<Member<'_>> = Vec::new();
+    for method in methods {
+        let Some((which, name)) = member_name(module, method).and_then(|name| accessor_of(&prefixes, name)) else {
+            continue;
+        };
+        let Some(declaring) = member_owner(module, method) else {
+            continue;
+        };
+        let mut signature: Vec<u64> = Vec::new();
+        if !events {
+            signature.extend(module.method_params(method).iter().map(|parameter| parameter.type_handle));
+            if which == 0 {
+                signature.push(module.member_type(method).unwrap_or(0));
+            }
+        }
+        let same_member = |member: &&mut Member<'_>| {
+            member.declaring == declaring && member.name == name && same(&member.signature, &signature)
+        };
+        if let Some(member) = members.iter_mut().find(same_member) {
+            member.accessors[which] = Some(method);
+            continue;
+        }
+        let mut accessors = [None; 2];
+        accessors[which] = Some(method);
+        members.push(Member { declaring, name, signature, accessors });
+    }
+    members.retain(|member| {
+        let row = if events {
+            module.type_event_handle(member.declaring, member.name)
+        } else {
+            module.type_property_handle(member.declaring, member.name)
+        };
+        row.is_some()
+    });
+    let mut pairs: Vec<Option<u64>> = Vec::new();
+    for (position, member) in members.iter().enumerate() {
+        let hidden = members[..position]
+            .iter()
+            .any(|nearer| nearer.name == member.name && (events || same(&nearer.signature, &member.signature)));
+        if !hidden && member.accessors.iter().flatten().any(|&method| is_public_method(module, method)) {
+            pairs.extend(member.accessors);
+        }
+    }
+    Ok(Some(handle_array(vm, module, "System.Reflection.MethodInfo", pairs.into_iter())))
+}
+
+/// The handle of the type that declares the method, constructor or field `member`.
+#[cfg(feature = "reflection")]
+fn member_owner(module: &Module, member: u64) -> Option<u64> {
+    module
+        .resolve_by_handle(member)
+        .and_then(|method| module.method_type(method))
+        .or_else(|| module.field_type((member >> 32) as u8, lamella_token::Token(member as u32)))
+        .and_then(|type_id| module.type_handle_of(type_id))
+        .or_else(|| module.member_list_owner(member))
 }
 
 /// `System.Reflection.MemberInfo.get_DeclaringType`: the type that declares the handle-backed member
@@ -7758,11 +8108,7 @@ pub fn member_declaring_type(
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let declaring = module
-        .resolve_by_handle(handle as u64)
-        .and_then(|method| module.method_type(method))
-        .and_then(|type_id| module.type_handle_of(type_id));
-    Ok(Some(match declaring {
+    Ok(Some(match member_owner(module, handle as u64) {
         Some(type_handle) => type_reference(vm, module, type_handle),
         None => Value::Null,
     }))
@@ -7877,9 +8223,11 @@ pub fn method_is_abstract(
 }
 
 /// `System.Reflection.Assembly.GetType(string)`: the type named `name` (a full `namespace.name`)
-/// as a `Type` handle, or null if no such type is recorded. The assembly receiver is not scoped --
-/// the name resolves across the loaded assemblies (corlib first) -- which suffices for the single
-/// program + corlib model.
+/// that the receiver's own assembly declares, as a `Type` handle, or null if it declares none by
+/// that name, as the 1st edition declares it ("the System.Type object with the specified name
+/// defined in the current assembly") and .NET answers. The receiver `this` handle carries the
+/// assembly id in its high 32 bits, as `Assembly.GetTypes()` reads it, and a type's handle carries
+/// the id of the assembly that declares it in the same bits ([`crate::asm_key`]).
 ///
 /// # Errors
 /// Never errors (a missing type or non-string argument yields null).
@@ -7889,10 +8237,20 @@ pub fn assembly_get_type(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
+    let asm = (reflect_handle(args.first()) as u64 >> 32) as u8;
     let Some(name) = string_value(vm, args.get(1)) else {
         return Ok(Some(Value::Null));
     };
-    Ok(Some(match module.type_handle_by_name(&name) {
+    let found = module
+        .type_handle_by_name(&name)
+        .filter(|&handle| (handle >> 32) as u8 == asm)
+        .or_else(|| {
+            module
+                .assembly_types(asm)
+                .into_iter()
+                .find(|&handle| module.reflect_type(handle).is_some_and(|info| info.full_name == name))
+        });
+    Ok(Some(match found {
         Some(handle) => type_reference(vm, module, handle),
         None => Value::Null,
     }))
@@ -7982,13 +8340,8 @@ pub fn app_domain_assemblies(
     module: &Module,
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let elements: Vec<Value> = module
-        .assembly_ids()
-        .into_iter()
-        .map(|asm| Value::NativeInt(((u64::from(asm) << 32) | ASSEMBLY_ROW) as i64))
-        .collect();
-    let array = vm.heap_mut().alloc_array(elements);
-    Ok(Some(Value::Object(array)))
+    let assemblies = module.assembly_ids().into_iter().map(|asm| Some((u64::from(asm) << 32) | ASSEMBLY_ROW));
+    Ok(Some(handle_array(vm, module, "System.Reflection.Assembly", assemblies)))
 }
 
 /// `Assembly.GetTypes()`: the assembly's declared types as a `Type[]` of their handles (the loader
@@ -8003,13 +8356,8 @@ pub fn assembly_get_types(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let asm = (reflect_handle(args.first()) as u64 >> 32) as u8;
-    let elements: Vec<Value> = module
-        .assembly_types(asm)
-        .iter()
-        .map(|&handle| type_reference(vm, module, handle))
-        .collect();
-    let array = vm.heap_mut().alloc_array(elements);
-    Ok(Some(Value::Object(array)))
+    let types = module.assembly_types(asm).into_iter().map(|handle| Some(module.canonical_type_handle(handle).unwrap_or(handle)));
+    Ok(Some(handle_array(vm, module, "System.Type", types)))
 }
 
 /// A raw native pointer argument (the managed `Marshal` methods pass `IntPtr.ToInt64()`, a `long`).
@@ -8401,8 +8749,8 @@ pub fn method_parameter_count(
     Ok(Some(Value::Int32(count)))
 }
 
-/// `MethodBase.GetParameterType(int)`: the `index`-th parameter's type, as a `Type` handle (null if
-/// out of range). Backs `ParameterInfo.ParameterType`.
+/// `MethodBase.GetParameterType(int)`: the `index`-th parameter's type, as a `Type` handle; null if
+/// out of range, or where the loader recorded no type for it. Backs `ParameterInfo.ParameterType`.
 ///
 /// # Errors
 /// Never errors.
@@ -8418,8 +8766,8 @@ pub fn method_parameter_type(
         _ => return Ok(Some(Value::Null)),
     };
     Ok(Some(match module.method_params(handle as u64).get(index) {
-        Some(param) => type_reference(vm, module, param.type_handle),
-        None => Value::Null,
+        Some(parameter) if parameter.type_handle != 0 => type_reference(vm, module, parameter.type_handle),
+        _ => Value::Null,
     }))
 }
 
@@ -8554,11 +8902,9 @@ pub fn reflect_handle_not_equals(
     Ok(Some(Value::Int32(i32::from(!equal))))
 }
 
-/// `System.Reflection.FieldInfo.GetValue(object obj)`: the value of this field on `obj` (or the
-/// static slot, ignoring `obj`), boxed to `object`. A reference-typed field returns its reference
-/// directly; a primitive value type is boxed by its runtime type token. (Boxing a `bool`/`char`/
-/// enum field by its DECLARED type needs recorded field types -- a follow-up; the runtime-value
-/// boxing here is exact for `int`/`long`/`nint`/`float`/reference fields.)
+/// `System.Reflection.FieldInfo.GetValue(object obj)`: the value of this field on `obj`, a box of a struct
+/// among them, or the static's, or the constant's, ignoring `obj`, as an `object`: a reference as it is, and a
+/// value-type field's value boxed as the field's declared type.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a field handle; [`Trap::NullReference`] for a
@@ -8574,33 +8920,54 @@ pub fn field_get_value(
     };
     let handle = handle as u64;
     let value = if let Some(slot) = module.field_slot_by_handle(handle) {
-        let target = match args.get(1) {
-            Some(Value::Object(reference)) => *reference,
-            _ => return Err(Trap::NullReference),
+        let Some(&Value::Object(target)) = args.get(1) else {
+            return Err(Trap::NullReference);
         };
         vm.heap()
             .instance_field(target, slot)
+            .or_else(|| boxed_field(vm, target, slot))
             .ok_or(Trap::InvalidArgument)?
     } else if let Some(slot) = module.static_field_slot_by_handle(handle) {
+        initialize_static(vm, module, slot)?;
         vm.static_field(slot)
             .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?
     } else {
-        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+        constant_value(vm, module, handle)?
     };
-    let boxed = match module.primitive_type_token(&value) {
-        Some(token) => Value::Object(vm.heap_mut().alloc_boxed(token, value)),
-        None => value,
+    Ok(Some(box_as_declared(vm, module, module.member_type(handle).unwrap_or(0), value)))
+}
+
+/// Runs the static constructor of the type that owns the static storage slot `slot`, where it has not run
+/// yet, as `ldsfld` and `stsfld` do before they reach the field.
+#[cfg(feature = "reflection")]
+fn initialize_static(vm: &mut Vm, module: &Module, slot: usize) -> Result<(), Trap> {
+    let Some(type_id) = module.type_of_static_slot(slot) else {
+        return Ok(());
     };
-    Ok(Some(boxed))
+    match vm.take_pending_cctor(module, type_id).map_err(Trap::TypeInitializationFailed)? {
+        Some(constructor) => run_nested(vm, module, constructor, Vec::new()).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// The field in the instance slot `slot` of the value that the box `target` holds. An enum's one field is
+/// the value itself.
+#[cfg(feature = "reflection")]
+fn boxed_field(vm: &Vm, target: ObjectRef, slot: u32) -> Option<Value> {
+    match vm.heap().boxed_value(target)? {
+        Value::Struct(fields) => fields.get(slot as usize).cloned(),
+        value => (slot == 0).then_some(value),
+    }
 }
 
 /// `System.Reflection.FieldInfo.SetValue(object obj, object value)`: stores `value` into this field
-/// on `obj` (or the static slot). A boxed primitive is unboxed to its underlying value; a reference
-/// (or null) is stored as-is. Returns void.
+/// on `obj`, a box of a struct among them, or into the static's slot, as the field's declared type takes it
+/// ([`bind_declared`]). Returns void.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if the receiver is not a field handle; [`Trap::NullReference`] for a
-/// null target on an instance field.
+/// [`Trap::TypeMismatch`] if the receiver is not a field handle, or a constant's; [`Trap::NullReference`]
+/// for a null target on an instance field; [`Trap::Refused`] with `ArgumentException` and .NET's message for
+/// a value the field's type does not take.
 #[cfg(feature = "reflection")]
 pub fn field_set_value(
     vm: &mut Vm,
@@ -8611,23 +8978,31 @@ pub fn field_set_value(
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
     let handle = handle as u64;
-    let incoming = match args.get(2) {
-        Some(&Value::Object(reference)) => vm
-            .heap()
-            .boxed_value(reference)
-            .unwrap_or(Value::Object(reference)),
-        Some(value) => value.clone(),
-        None => Value::Null,
+    let given = args.get(2).cloned().unwrap_or(Value::Null);
+    let declared = module.member_type(handle).unwrap_or(0);
+    let Some(incoming) = bind_declared(vm, module, declared, given.clone()) else {
+        return Err(Trap::Refused(RefusedWith::Argument, Cow::Owned(cannot_convert(vm, module, &given, declared))));
     };
     if let Some(slot) = module.field_slot_by_handle(handle) {
-        let target = match args.get(1) {
-            Some(Value::Object(reference)) => *reference,
-            _ => return Err(Trap::NullReference),
+        let Some(&Value::Object(target)) = args.get(1) else {
+            return Err(Trap::NullReference);
         };
-        if !vm.heap_mut().set_instance_field(target, slot, incoming) {
+        let stored = match vm.heap().boxed_value(target) {
+            Some(Value::Struct(mut fields)) => {
+                let Some(field) = fields.get_mut(slot as usize) else {
+                    return Err(Trap::InvalidArgument);
+                };
+                *field = incoming;
+                vm.heap_mut().set_boxed_value(target, Value::Struct(fields))
+            }
+            Some(_) if slot == 0 => vm.heap_mut().set_boxed_value(target, incoming),
+            _ => vm.heap_mut().set_instance_field(target, slot, incoming),
+        };
+        if !stored {
             return Err(Trap::InvalidArgument);
         }
     } else if let Some(slot) = module.static_field_slot_by_handle(handle) {
+        initialize_static(vm, module, slot)?;
         vm.set_static_field(slot, incoming);
     } else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
@@ -8690,12 +9065,18 @@ pub fn field_get_raw_constant(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    use crate::module::FieldConstant;
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
+    constant_value(vm, module, handle as u64).map(Some)
+}
+
+/// The value of the constant `field`, as [`field_get_raw_constant`] answers it.
+#[cfg(feature = "reflection")]
+fn constant_value(vm: &mut Vm, module: &Module, field: u64) -> Result<Value, Trap> {
+    use crate::module::FieldConstant;
     let constant = module
-        .field_constant(handle as u64)
+        .field_constant(field)
         .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?
         .clone();
     let named_box = |vm: &mut Vm, name: &str, value: Value| {
@@ -8742,27 +9123,87 @@ pub fn field_get_raw_constant(
         FieldConstant::Str(units) => Value::Object(vm.heap_mut().alloc_string(&units)?),
         FieldConstant::Null => Value::Null,
     };
-    Ok(Some(raw))
+    Ok(raw)
 }
 
-/// Unboxes a reflection argument or result: a boxed value type yields its underlying value; a real
-/// reference (or null) passes through unchanged.
+/// `value`, an `object` that reflection hands to a field or a parameter, as a place of the type `declared`
+/// holds it: a box is taken out at a value type and kept at `object` or an interface, a primitive widened as
+/// .NET's default binder widens it, and null is a value type's zero. `None` where the type does not take the
+/// value; with no type recorded (`0`), whatever the box holds.
 #[cfg(feature = "reflection")]
-fn unbox_reflect_arg(vm: &Vm, value: Value) -> Value {
-    match value {
+fn bind_declared(vm: &mut Vm, module: &Module, declared: u64, value: Value) -> Option<Value> {
+    if declared == 0 {
+        return Some(match value {
+            Value::Object(reference) => vm.heap().boxed_value(reference).unwrap_or(Value::Object(reference)),
+            other => other,
+        });
+    }
+    let zero = crate::interp::zero_of_type(module, module.type_id_by_handle(declared), declared);
+    store_value(vm, module, declared, &zero, value).ok()
+}
+
+/// .NET's message for a `value` that the type `declared` does not take.
+#[cfg(feature = "reflection")]
+fn cannot_convert(vm: &Vm, module: &Module, value: &Value, declared: u64) -> String {
+    let given = match value {
         Value::Object(reference) => vm
             .heap()
-            .boxed_value(reference)
-            .unwrap_or(Value::Object(reference)),
-        other => other,
-    }
+            .boxed_type_token(*reference)
+            .and_then(|token| module.type_id_by_handle(token))
+            .or_else(|| crate::interp::receiver_type_id(module, vm, *reference)),
+        Value::NativeInt(handle) => crate::interp::reflection_class_of(module, *handle as u64),
+        _ => None,
+    };
+    let name = |type_id: Option<TypeId>| type_id.and_then(|type_id| module.type_full_name(type_id)).unwrap_or("<unknown>");
+    alloc::format!(
+        "Object of type '{}' cannot be converted to type '{}'.",
+        name(given),
+        name(module.type_id_by_handle(declared)),
+    )
 }
+
+/// The arguments of a reflective call: each element of the `object[]` `argument` (null for none), as the
+/// parameter at its position of the method or constructor `member` takes it ([`bind_declared`]). `Err` gives
+/// the position of the first one its parameter does not take.
+#[cfg(feature = "reflection")]
+fn bound_arguments(vm: &mut Vm, module: &Module, member: u64, argument: Option<&Value>) -> Result<Vec<Value>, usize> {
+    let Some(&Value::Object(array)) = argument else {
+        return Ok(Vec::new());
+    };
+    let parameters = module.method_params(member);
+    (0..vm.heap().array_len(array).unwrap_or(0))
+        .map(|index| {
+            let element = vm.heap().array_get(array, index).unwrap_or(Value::Null);
+            let declared = parameters.get(index).map_or(0, |parameter| parameter.type_handle);
+            bind_declared(vm, module, declared, element).ok_or(index)
+        })
+        .collect()
+}
+
+/// `System.Reflection.MethodBase.FirstMisfit(object[])` (corlib-internal): the position of the first
+/// argument that its parameter does not take, or -1, which `Invoke` refuses before the call begins.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a method handle.
+#[cfg(feature = "reflection")]
+pub fn method_first_misfit(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+    };
+    let misfit = bound_arguments(vm, module, handle as u64, args.get(1)).err();
+    Ok(Some(Value::Int32(misfit.map_or(-1, |position| position as i32))))
+}
+
 
 /// `System.Reflection.MethodBase.Invoke(object obj, object[] parameters)`: invokes the method on
 /// `obj` (null for a static method) with the boxed `parameters`, returning the result boxed to
 /// `object` (null for a void method). Instance vs static is inferred from the method's arg count
-/// (an instance method's count includes `this`). A primitive value type is unboxed on the way in
-/// and boxed by its runtime type on the way out; references pass through.
+/// (an instance method's count includes `this`). Each argument is bound to its parameter's declared type
+/// ([`bind_declared`]), and the result boxed as the method's ([`box_as_declared`]).
 ///
 /// A virtual method dispatches on `obj`'s runtime type, as a `callvirt` naming it would: the
 /// `MethodInfo` of a base method runs a derived override, and that of an interface or abstract
@@ -8777,35 +9218,58 @@ pub fn method_invoke(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
     let target = args.get(1).cloned().unwrap_or(Value::Null);
-    let method_id = reflected_dispatch(vm, module, handle as u64, &target)
-        .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+    let Some(method_id) = reflected_dispatch(vm, module, handle as u64, &target) else {
+        return invoke_delegate(vm, module, handle as u64, &target, args.get(2));
+    };
     let arg_count = module
         .method_arg_count(method_id)
         .map(|count| count as usize)
         .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
-    let mut params: Vec<Value> = Vec::new();
-    if let Some(&Value::Object(array)) = args.get(2) {
-        let len = vm.heap().array_len(array).unwrap_or(0);
-        for index in 0..len {
-            let element = vm.heap().array_get(array, index).unwrap_or(Value::Null);
-            params.push(unbox_reflect_arg(vm, element));
-        }
-    }
+    let params = bound_arguments(vm, module, handle as u64, args.get(2)).map_err(|_| Trap::InvalidArgument)?;
     let mut full_args = Vec::with_capacity(arg_count);
     if arg_count == params.len() + 1 {
         full_args.push(target);
     }
     full_args.extend(params);
     crate::interp::value_type_receiver(module, vm, method_id, &mut full_args);
-    let result = Session::new(module, method_id, full_args)?.run(module, vm)?;
-    let boxed = match result {
-        Some(value) => match module.primitive_type_token(&value) {
-            Some(token) => Value::Object(vm.heap_mut().alloc_boxed(token, value)),
-            None => value,
-        },
-        None => Value::Null,
+    let result = run_nested(vm, module, method_id, full_args)?;
+    let returned = module.member_type(handle as u64).unwrap_or(0);
+    Ok(Some(result.map_or(Value::Null, |value| box_as_declared(vm, module, returned, value))))
+}
+
+/// `MethodInfo.Invoke` of a delegate type's own `Invoke`, whose handle is `handle`, on the delegate `target`: the
+/// runtime supplies that method (ECMA-335 6th ed II.14.6), so it has no body. Each method the delegate holds is called
+/// in turn with the arguments in the `object[]` `arguments`, and what the last returns is the answer (I.8.9.3).
+#[cfg(feature = "reflection")]
+fn invoke_delegate(
+    vm: &mut Vm,
+    module: &Module,
+    handle: u64,
+    target: &Value,
+    arguments: Option<&Value>,
+) -> Result<Option<Value>, Trap> {
+    let held = match *target {
+        Value::Object(delegate) if module.type_name_by_handle(handle) == Some("Invoke") => {
+            vm.heap().delegate_invocations(delegate).map(<[(Value, u32)]>::to_vec)
+        }
+        _ => None,
     };
-    Ok(Some(boxed))
+    let held = held.filter(|held| !held.is_empty()).ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+    let params = bound_arguments(vm, module, handle, arguments).map_err(|_| Trap::InvalidArgument)?;
+    #[cfg(feature = "gc")]
+    vm.suspend_collection();
+    let mut outcome = Ok(None);
+    for (receiver, method) in &held {
+        let args = crate::interp::delegate_receiver_args(module, vm, *method, receiver, &params);
+        outcome = run_nested(vm, module, *method, args);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    #[cfg(feature = "gc")]
+    vm.resume_collection();
+    let returned = module.member_type(handle).unwrap_or(0);
+    Ok(Some(outcome?.map_or(Value::Null, |value| box_as_declared(vm, module, returned, value))))
 }
 
 /// The method `MethodInfo.Invoke` runs for the method whose handle is `handle` on `target`: for a
@@ -8882,16 +9346,15 @@ pub fn activator_create_instance(
     #[cfg(feature = "gc")]
     vm.suspend_collection();
     let instance = vm.heap_mut().alloc_instance(type_id, defaults);
-    let outcome = Session::new(module, ctor, alloc::vec![Value::Object(instance)])
-        .and_then(|mut session| session.run(module, vm));
+    let outcome = run_nested(vm, module, ctor, alloc::vec![Value::Object(instance)]);
     #[cfg(feature = "gc")]
     vm.resume_collection();
     outcome.map(|_| Some(Value::Object(instance)))
 }
 
 /// Why `Activator.CreateInstance` cannot construct the class `type_id`, as .NET says it: an
-/// interface, an abstract class, a class whose parameterless constructor is not public, or one with
-/// none at all.
+/// interface, an abstract class, `System.String` (a string cannot be made without its characters),
+/// a class whose parameterless constructor is not public, or one with none at all.
 ///
 #[cfg(feature = "reflection")]
 fn activator_refusal(module: &Module, type_id: TypeId, handle: u64) -> Trap {
@@ -8901,6 +9364,8 @@ fn activator_refusal(module: &Module, type_id: TypeId, handle: u64) -> Trap {
         "Cannot create an instance of an interface."
     } else if kind.as_ref().is_some_and(|kind| kind.is_abstract) {
         "Cannot create an abstract class."
+    } else if name == "System.String" {
+        "Uninitialized Strings cannot be created."
     } else if module.type_ctors_list(handle).iter().any(|&(_, arity)| arity == 0) {
         return Trap::Refused(
             RefusedWith::MissingMethod,
@@ -8917,10 +9382,8 @@ fn activator_refusal(module: &Module, type_id: TypeId, handle: u64) -> Trap {
     )
 }
 
-/// `System.Type.GetConstructor(Type[])`: the instance constructor whose parameter count matches the
-/// length of the `Type[]`, as a `ConstructorInfo` handle, or null. Matched by ARITY (a type rarely
-/// has two constructors of the same arity; exact per-parameter type matching is deferred -- it would
-/// need cross-assembly type identity).
+/// `System.Type.GetConstructor(Type[])`: the public instance constructor whose parameters are of exactly
+/// the types in the `Type[]` ([`parameters_are`]), as a `ConstructorInfo` handle, or null.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
@@ -8933,24 +9396,70 @@ pub fn type_get_constructor(
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let arity = match args.get(1) {
-        Some(&Value::Object(array)) => vm.heap().array_len(array).unwrap_or(0),
-        _ => 0,
-    };
+    let types = type_array(vm, args.get(1));
     let ctor = module
         .type_ctors_list(handle as u64)
-        .iter()
-        .find(|(_, count)| *count == arity)
-        .map(|(ctor_handle, _)| *ctor_handle);
-    Ok(Some(match ctor {
-        Some(ctor_handle) => Value::NativeInt(ctor_handle as i64),
-        None => Value::Null,
-    }))
+        .into_iter()
+        .map(|(ctor, _)| ctor)
+        .find(|&ctor| is_public_method(module, ctor) && parameters_are(module, ctor, &types));
+    Ok(Some(ctor.map_or(Value::Null, |ctor| Value::NativeInt(ctor as i64))))
+}
+
+/// The type handles a `Type[]` argument holds, none for a null array, `0` for a null element.
+#[cfg(feature = "reflection")]
+fn type_array(vm: &Vm, argument: Option<&Value>) -> Vec<u64> {
+    let Some(&Value::Object(array)) = argument else {
+        return Vec::new();
+    };
+    let length = vm.heap().array_len(array).unwrap_or(0);
+    (0..length)
+        .map(|index| match vm.heap().array_get(array, index) {
+            Some(Value::NativeInt(handle)) => handle as u64,
+            _ => 0,
+        })
+        .collect()
+}
+
+/// Whether the parameters of the method or constructor `member` are of exactly the types `types`.
+#[cfg(feature = "reflection")]
+fn parameters_are(module: &Module, member: u64, types: &[u64]) -> bool {
+    let parameters = module.method_params(member);
+    parameters.len() == types.len()
+        && parameters.iter().zip(types).all(|(parameter, &wanted)| match parameter.type_handle {
+            0 => module.type_id_by_handle(wanted).is_none(),
+            handle => reflect_handles_equal(module, handle as i64, wanted as i64),
+        })
+}
+
+/// `System.Reflection.MethodBase.ParametersAre(Type[])` (corlib-internal): [`parameters_are`] of the
+/// receiver, behind `Type.GetMethod(string, Type[])`.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a method handle.
+#[cfg(feature = "reflection")]
+pub fn method_parameters_are(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+    };
+    let types = type_array(vm, args.get(1));
+    Ok(Some(Value::Int32(i32::from(parameters_are(module, handle as u64, &types)))))
+}
+
+/// Whether the method or constructor `member` is public.
+#[cfg(feature = "reflection")]
+fn is_public_method(module: &Module, member: u64) -> bool {
+    module.method_attrs(member).is_some_and(|attributes| attributes & METHOD_ACCESS == METHOD_PUBLIC)
 }
 
 /// `System.Reflection.ConstructorInfo.Invoke(object[])`: allocates a new instance of the
 /// constructor's declaring type and runs the constructor with the (unboxed) parameters, returning
 /// the new object. Like `Activator.CreateInstance` but for a specific constructor with arguments.
+/// A value type's answer is the box of the value that its constructor, given a managed pointer into
+/// the box, has built there (ECMA-335 6th ed III.4.21, newobj, calls a value type's so).
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a constructor handle with a recorded layout;
@@ -8970,29 +9479,31 @@ pub fn constructor_invoke(
     let type_id = module
         .method_type(method_id)
         .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
-    let defaults = module
-        .type_field_defaults(type_id)
-        .unwrap_or_default();
-    let mut params: Vec<Value> = Vec::new();
-    if let Some(&Value::Object(array)) = args.get(1) {
-        let len = vm.heap().array_len(array).unwrap_or(0);
-        for index in 0..len {
-            let element = vm.heap().array_get(array, index).unwrap_or(Value::Null);
-            params.push(unbox_reflect_arg(vm, element));
-        }
+    let params = bound_arguments(vm, module, handle as u64, args.get(1)).map_err(|_| Trap::InvalidArgument)?;
+    #[cfg(feature = "bcl")]
+    if let Some(made) = crate::interp::string_constructed(vm, module, method_id, &params) {
+        return made.map(|made| Some(Value::Object(made)));
     }
     #[cfg(feature = "gc")]
     vm.suspend_collection();
-    let instance = vm.heap_mut().alloc_instance(type_id, defaults);
+    let instance = match module.type_handle_of(type_id).filter(|_| module.type_is_value_type(type_id)) {
+        Some(handle) => {
+            let zero = crate::interp::zero_of_type(module, Some(type_id), handle);
+            vm.heap_mut().alloc_boxed(handle, zero)
+        }
+        None => {
+            let defaults = module.type_field_defaults(type_id).unwrap_or_default();
+            vm.heap_mut().alloc_instance(type_id, defaults)
+        }
+    };
     let mut ctor_args = Vec::with_capacity(params.len() + 1);
     ctor_args.push(Value::Object(instance));
     ctor_args.extend(params);
-    let outcome = Session::new(module, method_id, ctor_args)
-        .and_then(|mut session| session.run(module, vm))
-        .map(|_| ());
+    crate::interp::value_type_receiver(module, vm, method_id, &mut ctor_args);
+    let outcome = run_nested(vm, module, method_id, ctor_args);
     #[cfg(feature = "gc")]
     vm.resume_collection();
-    outcome.map(|()| Some(Value::Object(instance)))
+    outcome.map(|_| Some(Value::Object(instance)))
 }
 
 /// Materializes a decoded custom-attribute argument ([`AttrValue`]) into a runtime [`Value`]:
@@ -9074,7 +9585,7 @@ fn instantiate_attribute(
     for argument in &attribute.positional {
         ctor_args.push(materialize_attr_value(vm, module, argument)?);
     }
-    run_attribute_code(vm, module, attribute.ctor, ctor_args)?;
+    run_nested(vm, module, attribute.ctor, ctor_args)?;
     for (member, value) in &attribute.named {
         let materialized = materialize_attr_value(vm, module, value)?;
         match *member {
@@ -9082,25 +9593,28 @@ fn instantiate_attribute(
                 vm.heap_mut().set_instance_field(instance, slot, materialized);
             }
             NamedMember::Property(setter) => {
-                Session::new(module, setter, alloc::vec![Value::Object(instance), materialized])?
-                    .run(module, vm)?;
+                run_nested(vm, module, setter, alloc::vec![Value::Object(instance), materialized])?;
             }
         }
     }
     Ok(instance)
 }
 
-/// Runs an attribute's constructor to completion on a session of its own. An exception the
-/// constructor raises and does not catch reaches the reader's caller as itself, as .NET raises
-/// it (ECMA-334 2nd ed 24.3.2: the steps that retrieve an attribute instance "either result in an
-/// exception, or produce an instance"): it is held on the `Vm` and returned as
-/// [`Trap::RaisedInNestedRun`], which the handler search answers with that exception.
-fn run_attribute_code(vm: &mut Vm, module: &Module, method: crate::module::MethodId, args: Vec<Value>) -> Result<(), Trap> {
-    match Session::new(module, method, args)?.run(module, vm) {
-        Ok(_) => Ok(()),
+/// Runs `method` to completion on a session of its own, for an intrinsic that calls a method, and
+/// answers what it returned. The static constructor of the method's type runs first where it has not run yet,
+/// as before any other first call. An exception that the method raises and does not catch reaches the
+/// intrinsic's caller as itself: it is held on the `Vm` and returned as [`Trap::RaisedInNestedRun`], which the
+/// handler search answers with that exception.
+fn run_nested(
+    vm: &mut Vm,
+    module: &Module,
+    method: crate::module::MethodId,
+    args: Vec<Value>,
+) -> Result<Option<Value>, Trap> {
+    match Session::of_call(module, vm, method, args).and_then(|mut session| session.run(module, vm)) {
         #[cfg(feature = "exceptions")]
         Err(Trap::UnhandledException(_)) if vm.hold_raised_in_nested_run() => Err(Trap::RaisedInNestedRun),
-        Err(trap) => Err(trap),
+        outcome => outcome,
     }
 }
 
@@ -9328,25 +9842,13 @@ fn attribute_ancestors(module: &Module, handle: u64) -> Vec<u64> {
             .map(|parent| crate::module::param_attr_key(parent, sequence))
             .collect();
     }
-    let token = lamella_token::Token(handle as u32);
-    match token.table() {
-        0x01 | 0x02 | 0x1B => {
-            let mut walk = module.type_id_by_handle(handle).and_then(|type_id| module.type_base(type_id));
-            while let Some(base) = walk {
-                if module.type_full_name(base) == Some("System.Object") {
-                    break;
-                }
-                if let Some(base_handle) = module.type_handle_of(base) {
-                    ancestors.push(base_handle);
-                }
-                walk = module.type_base(base);
-            }
-        }
+    let table = crate::module::member_table(lamella_token::Token(handle as u32));
+    match table {
         0x06 => {
             ancestors.extend(method_ancestors(module, handle).into_iter().map(|(parent, _)| parent));
         }
         0x17 | 0x14 => {
-            let property = token.table() == 0x17;
+            let property = table == 0x17;
             let Some((owner, name)) = module.member_row_owner(handle) else {
                 return ancestors;
             };
@@ -9370,7 +9872,18 @@ fn attribute_ancestors(module: &Module, handle: u64) -> Vec<u64> {
                 }
             }
         }
-        _ => {}
+        _ => {
+            let mut walk = module.type_id_by_handle(handle).and_then(|type_id| module.type_base(type_id));
+            while let Some(base) = walk {
+                if module.type_full_name(base) == Some("System.Object") {
+                    break;
+                }
+                if let Some(base_handle) = module.type_handle_of(base) {
+                    ancestors.push(base_handle);
+                }
+                walk = module.type_base(base);
+            }
+        }
     }
     ancestors
 }
@@ -9542,21 +10055,28 @@ pub fn method_get_parameter_row(_vm: &mut Vm, _module: &Module, args: &[Value]) 
     Ok(Some(Value::NativeInt(param_attr_key(method_handle as u64, sequence) as i64)))
 }
 
-/// `System.Type.GetField(string)`: the `FieldInfo` for the named field of the type the receiver
-/// handle identifies, modeled (like `Type`) as the field's asm-folded `Field` token in a native
-/// int -- the handle its `GetCustomAttributes` then reads. The loader recorded each declared
-/// field's name under its declaring type's handle. `null` if the type has no such field.
+/// `System.Type.GetField(string)` and `GetField(string, BindingFlags)` for a program loaded without a
+/// class library, whose own `GetField` is managed: the field of that name that the flags ask for, a
+/// public one where the call has none, modeled (like `Type`) as the field's asm-folded `Field` token in
+/// a native int, or `null` if the type has none.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
 pub fn type_get_field(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    #[cfg(feature = "reflection")]
+    let flags = binding_flags(args.get(2));
     member_lookup(vm, args, |module, handle, name| {
+        #[cfg(feature = "reflection")]
+        return selected_fields(module, handle, flags, Some(name)).first().copied();
+        #[cfg(not(feature = "reflection"))]
         module.type_field_handle(handle, name)
     })(module)
 }
 
-/// `System.Type.GetMethod(string)`: the `MethodInfo` for the named method, modeled as the
-/// method's asm-folded `MethodDef` token in a native int. `null` if the type has no such method.
+/// `System.Type.GetMethod(string)` and `GetMethod(string, BindingFlags)` for a program loaded without a
+/// class library, whose own `GetMethod` is managed: the method of that name that the flags ask for, a
+/// public one where the call has none, the nearest of several, modeled as the method's asm-folded
+/// `MethodDef` token in a native int, or `null` if the type has none.
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle.
@@ -9565,7 +10085,12 @@ pub fn type_get_method(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
+    #[cfg(feature = "reflection")]
+    let flags = binding_flags(args.get(2));
     member_lookup(vm, args, |module, handle, name| {
+        #[cfg(feature = "reflection")]
+        return selected_methods(module, handle, flags, &|found| name_matches(Some(name), flags, found)).first().copied();
+        #[cfg(not(feature = "reflection"))]
         module.type_method_handle(handle, name)
     })(module)
 }
@@ -9725,11 +10250,11 @@ pub fn md_array_set(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opti
     let value = args.get(split).cloned().unwrap_or(Value::Null);
     vm.heap().md_array_flat_index(array, &indices)
         .ok_or_else(|| Trap::IndexOutOfRange(indices.first().copied().unwrap_or(0)))?;
-    if let (Value::Object(reference), Some((_, array_type))) =
+    if let (Value::Object(_) | Value::NativeInt(_), Some((_, array_type))) =
         (&value, vm.heap().md_array_type(array))
     {
         if let Some(CastElem::MdArray { element, .. }) = module.cast_elem(array_type) {
-            if !crate::interp::reference_matches_element(module, vm, *reference, &element) {
+            if !crate::interp::reference_matches_element(module, vm, &value, &element) {
                 return Err(Trap::ArrayTypeMismatch);
             }
         }
@@ -9859,25 +10384,30 @@ pub fn array_get_value(
         .ok()
         .and_then(|index| vm.heap().array_get(array, index))
         .ok_or(Trap::IndexOutOfRange(index))?;
-    let boxed = match element {
-        reference @ (Value::Object(_) | Value::Null) => reference,
-        value => box_array_element(vm, module, array, value),
-    };
-    Ok(Some(boxed))
+    let element_type = vm.heap().array_element_type(array).unwrap_or(0);
+    Ok(Some(box_as_declared(vm, module, element_type, element)))
 }
 
-/// Boxes a value-type `value` read out of `array` as the array's element type: tagged with that
-/// type's canonical handle, so the box has the element type's identity. A `Nullable<T>` element
-/// boxes as its `T`, or is null when it has no value (III.4.1).
+/// `value`, which a place of the type `declared` holds, as an `object`: a reference, null and a reflection
+/// value are one already, and a value-type value is boxed as `declared`, tagged with that type's canonical
+/// handle, so the box has its identity. A `Nullable<T>` boxes as its `T`, or is null when it has no value
+/// (ECMA-335 6th ed III.4.1). `declared` is an asm-folded handle, `0` where nothing recorded the place's type.
 ///
-fn box_array_element(vm: &mut Vm, module: &Module, array: ObjectRef, value: Value) -> Value {
-    let element_type = vm.heap().array_element_type(array).unwrap_or(0);
-    if let Some(type_id) = (element_type != 0)
-        .then(|| module.type_id_by_handle(element_type))
-        .flatten()
-    {
-        let asm = (element_type >> 32) as u8;
-        let token = lamella_token::Token(element_type as u32);
+fn box_as_declared(vm: &mut Vm, module: &Module, declared: u64, value: Value) -> Value {
+    let type_id = (declared != 0).then(|| module.type_id_by_handle(declared)).flatten();
+    match value {
+        Value::Object(_) | Value::Null => return value,
+        Value::NativeInt(handle)
+            if crate::interp::holds_references(module, declared)
+                || type_id.is_none() && crate::interp::reflection_class_of(module, handle as u64).is_some() =>
+        {
+            return value;
+        }
+        _ => {}
+    }
+    if let Some(type_id) = type_id {
+        let asm = (declared >> 32) as u8;
+        let token = lamella_token::Token(declared as u32);
         if let Some(underlying) = crate::interp::nullable_underlying_of(module, asm, token) {
             let underlying = module.canonical_type_handle(underlying).unwrap_or(underlying);
             return match value {
@@ -9889,7 +10419,7 @@ fn box_array_element(vm: &mut Vm, module: &Module, array: ObjectRef, value: Valu
                 other => Value::Object(vm.heap_mut().alloc_boxed(underlying, other)),
             };
         }
-        let tag = module.type_handle_of(type_id).unwrap_or(element_type);
+        let tag = module.type_handle_of(type_id).unwrap_or(declared);
         return Value::Object(vm.heap_mut().alloc_boxed(tag, value));
     }
     let token = module.primitive_type_token(&value).unwrap_or(0);
@@ -9958,7 +10488,7 @@ fn store_value(
     let cannot_cast = || Trap::Refused(RefusedWith::InvalidCast, Cow::Borrowed(STORE_CANNOT_CAST));
     let asm = (element >> 32) as u8;
     let token = lamella_token::Token(element as u32);
-    if matches!(current, Value::Object(_) | Value::Null) {
+    if matches!(current, Value::Object(_) | Value::Null) || crate::interp::holds_references(module, element) {
         return match value {
             Value::Null => Ok(Value::Null),
             value
@@ -10026,6 +10556,24 @@ pub fn array_clone(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Opti
     };
     let clone = vm.heap_mut().clone_array(array).ok_or(Trap::NullReference)?;
     Ok(Some(Value::Object(clone)))
+}
+
+/// `System.Array.CloneRange(Array, int, int)`, the core of `RuntimeHelpers.GetSubArray`: a new array of the
+/// given number of elements from an index on, of the element type the given array has, each element copied
+/// as [`array_clone`] copies it. The managed caller has checked that the elements are all in the array.
+///
+/// # Errors
+/// [`Trap::NullReference`] if the first argument is null, not a one-dimensional array, or the elements asked
+/// for are not all in it.
+pub fn array_clone_range(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let [Value::Object(array), Value::Int32(start), Value::Int32(count), ..] = args else {
+        return Err(Trap::NullReference);
+    };
+    let (Ok(start), Ok(count)) = (usize::try_from(*start), usize::try_from(*count)) else {
+        return Err(Trap::NullReference);
+    };
+    let part = vm.heap_mut().clone_array_range(*array, start, count).ok_or(Trap::NullReference)?;
+    Ok(Some(Value::Object(part)))
 }
 
 /// `System.Array.CreateInstance(Type, int)`'s runtime core: a new zero-initialized array of

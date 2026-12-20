@@ -278,6 +278,7 @@ fn write_int_mir() -> Function {
         handle: lamella_ir::TypeHandle(0),
         size: WRITE_INT_BUF as u32,
         refs: lamella_ir::RefWords::NONE,
+        align: 4,
     };
     Function {
         params: vec![i32t],

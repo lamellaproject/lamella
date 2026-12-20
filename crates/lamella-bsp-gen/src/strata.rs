@@ -10485,9 +10485,9 @@ fn resolve_board_emissions(set: &FamilySet, resolved: &ResolvedBoard) -> Result<
 /// A line collision is a property of the vendor's encoding. Here a line is the PIN INDEX and the
 /// port is a separate choice, so PA13 and PC13 raise the same line and only whichever one SYSCFG
 /// was programmed for last is live. The chip reports nothing -- the other pad simply never fires,
-/// which reads on a bench exactly like a broken solder joint. Downstream it is worse than dead: the
-/// generated handler body would carry an `if` per binding, both testing the same bit, and the second
-/// could never be reached.
+/// which looks exactly like a broken solder joint when the board is tested. Downstream it is worse
+/// than dead: the generated handler body would carry an `if` per binding, both testing the same bit,
+/// and the second could never be reached.
 ///
 /// A token collision is a property of ours. The token is opaque to the runtime and is what a driver
 /// maps back to a pin, so two pads minted with one token are two pads the managed side cannot tell
@@ -15119,8 +15119,8 @@ pub fn load_extension(
 /// Every extension directory under `ext/`, sorted.
 ///
 /// A directory qualifies by holding an `extension.toml`, not by being a directory. `ext/` also
-/// holds `standards/`, the connector vocabularies the boards join through, and it will hold
-/// whatever the next non-board thing under this tree turns out to be. A walk keyed on "is a
+/// holds `standards/`, the connector vocabularies the boards join through, and it may hold other
+/// folders that are not extensions later. A walk keyed on "is a
 /// directory" adopts each of those as an extension and fails on the file it then cannot open --
 /// so the marker file is the test, and a directory that is not an extension is skipped because it
 /// does not claim to be one rather than because this list was updated.
@@ -17658,9 +17658,9 @@ resolution_bits = "16..20, depending only on the oversampling setting"
         }
     }
 
-    /// Two pads raising one line, and two pads minted one token. Both are refused, and the reason
-    /// both need a refusal rather than a warning is that neither fails visibly: the board builds,
-    /// flashes and runs, and one of the two pads is simply never heard from.
+    /// Two pads raising one line, and two pads minted one token. Both are refused rather than warned
+    /// about, because neither fails visibly: the board builds, flashes and runs, and one of the two
+    /// pads is simply never heard from.
     #[test]
     fn colliding_interrupt_bindings_are_refused() {
         let irq = |role: &str, line: i64, token: i64| StInterruptEmission {

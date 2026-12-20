@@ -2,6 +2,7 @@
 
 use crate::special::SpecialType;
 use crate::types::TypeSymbol;
+use alloc::boxed::Box;
 use lamella_syntax::ast::{Parameter, ParameterModifier, TypeRef, TypeRefKind};
 
 /// The most elements one `System.ValueTuple` holds before the rest nest inside it.
@@ -25,7 +26,7 @@ pub fn value_tuple_exact(arguments: &[TypeSymbol]) -> TypeSymbol {
             alloc::boxed::Box::from("ValueTuple")
         ]
         .into_boxed_slice(),
-        arguments: arguments.to_vec().into_boxed_slice(),
+        arguments: arguments.to_vec().into(),
     }
 }
 
@@ -46,12 +47,12 @@ pub fn value_tuple(elements: &[TypeSymbol]) -> TypeSymbol {
         arguments.push(value_tuple(&elements[TUPLE_CHUNK..]));
         return TypeSymbol::Instantiation {
             definition,
-            arguments: arguments.into_boxed_slice(),
+            arguments: arguments.into(),
         };
     }
     TypeSymbol::Instantiation {
         definition,
-        arguments: elements.to_vec().into_boxed_slice(),
+        arguments: elements.to_vec().into(),
     }
 }
 
@@ -124,13 +125,27 @@ pub fn bind_type_with(
     type_ref: &TypeRef,
     on_nullable: &mut dyn FnMut(&TypeRef, TypeSymbol) -> TypeSymbol,
 ) -> TypeSymbol {
-    match &type_ref.kind {
+    bind_type_nodes(type_ref, &mut |node, symbol| {
+        if matches!(node.kind, TypeRefKind::Nullable(_)) {
+            on_nullable(node, symbol)
+        } else {
+            symbol
+        }
+    })
+}
+
+/// Binds each type node after its children, retaining the written name and its source span.
+pub(crate) fn bind_type_nodes(
+    type_ref: &TypeRef,
+    bind_node: &mut dyn FnMut(&TypeRef, TypeSymbol) -> TypeSymbol,
+) -> TypeSymbol {
+    let symbol = match &type_ref.kind {
         TypeRefKind::Tuple(elements) => {
             let bound: alloc::vec::Vec<TypeSymbol> = elements
                 .iter()
-                .map(|element| bind_type_with(&element.ty, on_nullable))
+                .map(|element| bind_type_nodes(&element.ty, bind_node))
                 .collect();
-            value_tuple(&bound)
+            value_tuple(&bound).with_tuple_element_names(tuple_element_names(type_ref))
         }
         TypeRefKind::Predefined(predefined) => {
             TypeSymbol::Special(SpecialType::from_predefined(*predefined))
@@ -139,44 +154,57 @@ pub fn bind_type_with(
             TypeSymbol::Named(parts.iter().cloned().collect()).fold_builtin()
         }
         TypeRefKind::Generic { parts } => TypeSymbol::Instantiation {
-            definition: parts
-                .iter()
-                .enumerate()
-                .map(|(index, part)| {
-                    if index + 1 == parts.len() {
-                        part.name.clone()
-                    } else {
-                        crate::symbols::metadata_type_name(&part.name, part.arguments.len()).into()
-                    }
-                })
-                .collect(),
+            definition: generic_definition_parts(
+                parts.iter().map(|part| (part.name.as_ref(), part.arguments.len())),
+            ),
             arguments: parts
                 .iter()
                 .flat_map(|part| part.arguments.iter())
-                .map(|argument| bind_type_with(argument, on_nullable))
+                .map(|argument| bind_type_nodes(argument, bind_node))
                 .collect(),
         },
-        TypeRefKind::Unbound { parts, arity } => TypeSymbol::Instantiation {
-            definition: parts.iter().cloned().collect(),
-            arguments: (0..*arity)
-                .map(|_| TypeSymbol::Special(SpecialType::Object))
-                .collect(),
-        },
-        TypeRefKind::Nullable(underlying) => {
-            let underlying = bind_type_with(underlying, on_nullable);
-            on_nullable(type_ref, underlying)
+        TypeRefKind::Unbound { parts } => {
+            let total_arity = parts.iter().map(|(_, arity)| arity).sum();
+            TypeSymbol::Instantiation {
+                definition: generic_definition_parts(
+                    parts.iter().map(|(name, arity)| (name.as_ref(), *arity)),
+                ),
+                arguments: alloc::vec![TypeSymbol::Special(SpecialType::Object); total_arity]
+                    .into(),
+            }
         }
+        TypeRefKind::Nullable(underlying) => bind_type_nodes(underlying, bind_node),
         TypeRefKind::Array { element, rank } => {
-            bind_type_with(element, on_nullable).into_array(*rank)
+            bind_type_nodes(element, bind_node).into_array(*rank)
         }
         TypeRefKind::Pointer(element) => {
-            TypeSymbol::Pointer(alloc::boxed::Box::new(bind_type_with(element, on_nullable)))
+            TypeSymbol::Pointer(alloc::boxed::Box::new(bind_type_nodes(element, bind_node)))
         }
         TypeRefKind::ByRef { referent, .. } => {
-            TypeSymbol::ByRef(alloc::boxed::Box::new(bind_type_with(referent, on_nullable)))
+            TypeSymbol::ByRef(alloc::boxed::Box::new(bind_type_nodes(referent, bind_node)))
         }
         TypeRefKind::Error => TypeSymbol::Error,
-    }
+    };
+    bind_node(type_ref, symbol)
+}
+
+/// Builds the lookup key for a constructed or unbound type. The enclosing
+/// names carry their arities. The resolver uses the total argument count to
+/// recover the final name's arity.
+fn generic_definition_parts<'a>(
+    parts: impl ExactSizeIterator<Item = (&'a str, usize)>,
+) -> Box<[Box<str>]> {
+    let count = parts.len();
+    parts
+        .enumerate()
+        .map(|(index, (name, arity))| {
+            if index + 1 == count {
+                name.into()
+            } else {
+                crate::symbols::metadata_type_name(name, arity).into()
+            }
+        })
+        .collect()
 }
 
 /// Binds a formal parameter to the type its SIGNATURE carries: a `ref`/`out` parameter
@@ -209,6 +237,7 @@ pub fn parameter_infos(parameters: &[Parameter]) -> alloc::vec::Vec<crate::symbo
     parameters
         .iter()
         .map(|parameter| ParameterInfo {
+            expansion: None,
             name: parameter.name.clone(),
             mode: match parameter.modifier {
                 Some(ParameterModifier::Ref) => ParameterMode::Ref,

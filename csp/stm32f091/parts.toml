@@ -20,12 +20,12 @@ family = "stm32f091"
 [[parts]]
 part = "stm32f091rc"
 package = "64-pin (order-code package suffix deferred to the datasheet)"
-flash = 0
+flash = 0x40000
 ram = 0x8000
 dp_idcode = 0x0BB11477
-identity_source = "Read from the NUCLEO-F091RC over an ST-Link. 0x0bb11477 is Arm's generic Cortex-M0 SW-DP, which an nRF51 answers as readily, so it names no part. The reading that names an ST die is DBGMCU_IDCODE, at a peripheral address on this line rather than at the Cortex address an F4 or F7 uses."
+identity_source = "0x0bb11477 is Arm's generic Cortex-M0 SW-DP, which an nRF51 answers as readily, so it names no part. The reading that names an ST die is DBGMCU_IDCODE, at a peripheral address on this line rather than at the Cortex address an F4 or F7 uses."
 pins = ["PA2-PA3"]
-source = "RM0091 (32 Kbytes SRAM; flash 'up to 256 Kbyte' -- exact F091RC size DEFERRED to the DS) -- the pin list is PARTIAL rather than the package's full set"
+source = "RM0091 for the 32 Kbytes of SRAM. Flash 0x40000 is the 256 Kbytes that the C of the order code STM32F091RCT6 gives, by the codification UM1724 Rev 17 Table 2 explains, and RM0091 3.2.1 gives the F09x up to 128 pages of 2 Kbytes, which is the same 256 Kbytes. The pin list is PARTIAL rather than the package's full set."
 
 [[parts]]
 part = "stm32f072vb"
@@ -39,4 +39,4 @@ pins = [
     "PE2-PE3",
     "PF9-PF10",
 ]
-source = "UM1714 Rev 1 (STM32072B-EVAL), which names the fitted part STM32F072VBT6 and states its memory directly: 'internal 16KB SRAM and 128KB Flash'. That is a BOARD manual rather than the part's own datasheet, and it is said here rather than left implicit -- the sizes are ST's statement about this exact order code, but a reader wanting the line's full range still has to open the STM32F072 datasheet. The order code agrees with the sizes independently: in ST's F0 scheme V = 100 pins and B = 128 Kbytes of flash, so LQFP100 and 0x20000 are two readings of the same string. The pin list is PARTIAL rather than the package's 100: PD8-PD11 are the four user LEDs, PC13 the tamper key, and PA0/PE2/PE3/PF9/PF10 the joystick's select and its four directions, all from UM1714 Rev 1 Table 34 'STM32072B-EVAL IO assignment'."
+source = "UM1714 Rev 1, which names the fitted part STM32F072VBT6 and states its memory directly: 'internal 16KB SRAM and 128KB Flash'. That is a BOARD manual rather than the part's own datasheet, and it is said here rather than left implicit -- the sizes are ST's statement about this exact order code, but a reader wanting the line's full range still has to open the STM32F072 datasheet. The order code agrees with the sizes independently: in ST's F0 scheme V = 100 pins and B = 128 Kbytes of flash, so LQFP100 and 0x20000 are two readings of the same string. The pin list is PARTIAL rather than the package's 100, and every pin in it is named in UM1714 Rev 1 Table 34."

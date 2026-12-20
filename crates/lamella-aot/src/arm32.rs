@@ -59,11 +59,11 @@ pub enum LowerError {
     /// ambient descriptor word would be 0 and every string those seams return would carry a null
     /// type descriptor.
     ///
-    /// **REFUSED ON THE HOST BECAUSE THE DEVICE CANNOT REPORT IT.** The archive is built `--release`
-    /// with `panic = "abort"` and a `loop {}` panic handler, so an assertion there cannot fail: it
-    /// either compiles out or converts a lockup at a garbage PC into a lockup at a known one. This
-    /// is a BUILD-WIRING fact, known at link time, in a process that has stderr and an exit code --
-    /// which is the only place a guard for it can actually fire.
+    /// **REFUSED ON THE HOST, BECAUSE THE DEVICE COULD ONLY STOP ON IT.** The archive is built
+    /// `--release` with `panic = "abort"`, so a debug assertion there compiles out, and any other
+    /// assertion can only stop a device that is already running the program, with one line on its
+    /// console. This is a BUILD-WIRING fact, known at link time, in a process that has stderr and an
+    /// exit code -- which is the only place a guard for it can refuse the build.
     ///
     /// Carries the seam that forced it, so the message names a member rather than a condition.
     StringSeamWithoutDescriptor {
@@ -97,6 +97,11 @@ pub enum LowerError {
         /// Its index in the literal, in UTF-16 code units.
         index: u32,
     },
+    /// The object's `.debug_frame` would have a row inside an instruction rather than on one. A row
+    /// is placed by counting whole halfwords, so the row cannot be expressed, and rounding it would
+    /// describe the frame at a different instruction. Every Thumb instruction is a whole number of
+    /// halfwords, so this refuses a defect in how the frame was recorded, not a program.
+    FrameRowMisaligned(crate::dwarf::MisalignedFrameRow),
 }
 
 /// Why a function could not be lowered, as a sentence a caller can act on rather than as a variant
@@ -173,6 +178,7 @@ impl core::fmt::Display for LowerError {
                  which this build's string storage cannot represent -- a lone surrogate has no \
                  form under `string-utf8`",
             ),
+            LowerError::FrameRowMisaligned(row) => core::fmt::Display::fmt(row, f),
         }
     }
 }
@@ -722,6 +728,94 @@ fn narrow_store_at(
         }
         _ => Err(LowerError::CallUnsupported),
     }
+}
+
+/// The most units [`copy_struct_by_units`] copies one after the other, at four bytes of code each. A
+/// longer copy is a loop of five instructions.
+const INLINE_COPY_UNITS: u32 = 8;
+
+/// Copies a `size`-byte struct whose alignment, `align`, is less than a word from `src + src_offset`
+/// to `dst + dst_offset`: by halfwords when it is aligned to two bytes, else by bytes.
+///
+/// An instance of such a struct may start at any multiple of its alignment -- the second of two
+/// five-byte elements of an array starts at byte 5, and a struct of bytes that follows a `byte` field
+/// at byte 1 -- and an ARMv6-M core faults on a word or a halfword at an address its width does not
+/// divide (ARMv6-M Architecture Reference Manual, A3.2.1, Alignment behavior). An ARMv7-M or ARMv8-M
+/// core carries the access out.
+///
+/// `src` and `dst` are low registers holding scratch copies of the two addresses, which the copy may
+/// move. It uses r0 for the units and, past [`INLINE_COPY_UNITS`] of them, r3 for the count.
+fn copy_struct_by_units(
+    enc: &mut Encoder,
+    (dst, dst_offset): (Reg, u32),
+    (src, src_offset): (Reg, u32),
+    size: u32,
+    align: u32,
+) -> Result<(), LowerError> {
+    let e = |_| LowerError::TooManyValues;
+    let unit: u8 = if align >= 2 && size % 2 == 0 { 2 } else { 1 };
+    let count = size / u32::from(unit);
+    if count <= INLINE_COPY_UNITS {
+        let last = size - u32::from(unit).min(size);
+        let reach = if unit == 2 { HALFWORD_REACH } else { BYTE_REACH };
+        let from = u32::from(advance_to_reach(enc, src, src_offset, reach - last)?);
+        let to = u32::from(advance_to_reach(enc, dst, dst_offset, reach - last)?);
+        for at in (0..size).step_by(usize::from(unit)) {
+            narrow_load_at(enc, Reg::R0, src, from + at, unit, false)?;
+            narrow_store_at(enc, Reg::R0, dst, to + at, unit)?;
+        }
+        return Ok(());
+    }
+    advance_to_reach(enc, src, src_offset, 0)?;
+    advance_to_reach(enc, dst, dst_offset, 0)?;
+    load_byte_count(enc, Reg::R3, size)?;
+    let body = enc.new_label();
+    enc.bind_label(body);
+    enc.subs_imm8(Reg::R3, unit).map_err(e)?;
+    if unit == 2 {
+        enc.ldrh_reg(Reg::R0, src, Reg::R3).map_err(e)?;
+        enc.strh_reg(Reg::R0, dst, Reg::R3).map_err(e)?;
+    } else {
+        enc.ldrb_reg(Reg::R0, src, Reg::R3).map_err(e)?;
+        enc.strb_reg(Reg::R0, dst, Reg::R3).map_err(e)?;
+    }
+    enc.b_cond(Cond::Ne, body);
+    Ok(())
+}
+
+/// Puts the byte count `size` into `rd`, a low register, without a literal.
+fn load_byte_count(enc: &mut Encoder, rd: Reg, size: u32) -> Result<(), LowerError> {
+    let e = |_| LowerError::TooManyValues;
+    let size = u16::try_from(size).map_err(|_| LowerError::TooManyValues)?;
+    if let Ok(size) = u8::try_from(size) {
+        return enc.movs_imm(rd, size).map_err(e);
+    }
+    enc.movs_imm(rd, (size >> 8) as u8).map_err(e)?;
+    enc.lsls_imm(rd, rd, 8).map_err(e)?;
+    enc.adds_imm8(rd, (size & 0xff) as u8).map_err(e)
+}
+
+/// Where the field at `offset` of `base` lies, for a copy through `addr`: the address goes into that
+/// register, but for the part this returns, which is left for the accesses to encode. `base` is a
+/// pointer, tested for null here, or a struct in its own stack slot, where a field may start at a
+/// byte that no SP-relative form reaches.
+fn struct_field_operand(
+    enc: &mut Encoder,
+    value_types: &[MirType],
+    slot: &impl Fn(ValueId) -> u16,
+    stubs: &mut CheckStubs<Label>,
+    addr: Reg,
+    base: ValueId,
+    offset: u32,
+) -> Result<u32, LowerError> {
+    if is_pointer_base(value_types, base) {
+        slot_load(enc, addr, slot(base))?;
+        emit_null_test(enc, value_types, base, addr, stubs)?;
+        return Ok(offset);
+    }
+    let word = u16::try_from(offset & !3).map_err(|_| LowerError::TooManyValues)?;
+    slot_addr(enc, addr, slot(base) + word)?;
+    Ok(offset & 3)
 }
 
 fn load_const_word(
@@ -1748,7 +1842,9 @@ fn lower_spilled_inst(
                 emit_null_test(enc, value_types, *base, Reg::R0, stubs)?;
                 advance_to_reach(enc, Reg::R0, *offset, 0)?;
             } else {
-                slot_addr(enc, Reg::R0, slot(*base) + *offset as u16)?;
+                let word = u16::try_from(*offset & !3).map_err(|_| LowerError::TooManyValues)?;
+                slot_addr(enc, Reg::R0, slot(*base) + word)?;
+                advance_to_reach(enc, Reg::R0, *offset & 3, 0)?;
             }
         }
         Inst::InitStruct | Inst::CopyStruct { .. } => {}
@@ -3469,7 +3565,15 @@ fn lower_spilled_into(
                 value,
             } = inst
             {
-                if let Some(MirType::ValueType { size, .. }) = func.value_type(*value) {
+                if let Some(MirType::ValueType { size, align, .. }) = func.value_type(*value) {
+                    if align < 4 {
+                        let to = struct_field_operand(
+                            enc, &func.value_types, &slot, &mut stubs, Reg::R1, *base, *offset,
+                        )?;
+                        slot_addr(enc, Reg::R2, slot(*value))?;
+                        copy_struct_by_units(enc, (Reg::R1, to), (Reg::R2, 0), size, align)?;
+                        continue;
+                    }
                     let full_words = (size / 4) as u16;
                     let rem = (size % 4) as u16;
                     let ptr = is_pointer_base(&func.value_types, *base);
@@ -3505,7 +3609,15 @@ fn lower_spilled_into(
                 }
             }
             if let Inst::FieldLoad { base, offset } = inst {
-                if let Some(MirType::ValueType { size, .. }) = func.value_type(*result) {
+                if let Some(MirType::ValueType { size, align, .. }) = func.value_type(*result) {
+                    if align < 4 {
+                        let from = struct_field_operand(
+                            enc, &func.value_types, &slot, &mut stubs, Reg::R1, *base, *offset,
+                        )?;
+                        slot_addr(enc, Reg::R2, slot(*result))?;
+                        copy_struct_by_units(enc, (Reg::R2, 0), (Reg::R1, from), size, align)?;
+                        continue;
+                    }
                     let full_words = (size / 4) as u16;
                     let rem = (size % 4) as u16;
                     let ptr = is_pointer_base(&func.value_types, *base);
@@ -6614,11 +6726,12 @@ fn descriptor_emit_set(
     };
     let mut emit: Vec<DescLayout> = chosen
         .iter()
+        .filter(|(h, ..)| !laid_by_owner(descriptors, *h))
         .map(|(h, w, v, e)| (*h, w.to_vec(), v.to_vec(), itable_of(*h), *e))
         .collect();
     if !emit_entry {
         for meta in descriptors {
-            let Some(words) = meta.words.as_deref().filter(|_| meta.exported) else {
+            let Some(words) = meta.words.as_deref().filter(|_| meta.exported && !meta.laid_by_owner) else {
                 continue;
             };
             if emit.iter().any(|(h, ..)| *h == meta.handle.0) {
@@ -6679,16 +6792,33 @@ fn descriptor_emit_set(
             if crate::resolver::reference_handle_parts(base).is_none()
                 && !emit.iter().any(|(h, ..)| *h == base.0)
             {
-                let tag = descriptors
-                    .iter()
-                    .find(|m| m.handle == base)
-                    .map_or(0, |m| m.type_tag);
-                emit.push((base.0, alloc::vec![0, 0, tag, 0], Vec::new(), Vec::new(), None));
+                let meta = descriptors.iter().find(|m| m.handle == base);
+                match meta
+                    .filter(|_| crate::resolver::assembly_independent_handle(base))
+                    .and_then(|m| m.words.as_deref().map(|words| (m, words)))
+                {
+                    Some((meta, words)) => emit.push((
+                        base.0,
+                        words.to_vec(),
+                        meta.vtable.iter().map(|entry| encoded_impl(entry, externs)).collect(),
+                        itable_of(base.0),
+                        None,
+                    )),
+                    None => {
+                        let tag = meta.map_or(0, |m| m.type_tag);
+                        emit.push((base.0, alloc::vec![0, 0, tag, 0], Vec::new(), Vec::new(), None));
+                    }
+                }
             }
         }
         i += 1;
     }
     emit
+}
+
+/// Whether the type `handle` is one whose only descriptor its owner lays ([`TypeMeta::laid_by_owner`]).
+fn laid_by_owner(descriptors: &[TypeMeta], handle: u32) -> bool {
+    descriptors.iter().any(|meta| meta.handle.0 == handle && meta.laid_by_owner)
 }
 
 
@@ -6933,12 +7063,18 @@ fn emit_object_pass(
                 None => enc.emit_word(0),
             }
             itable_words += 1;
-            // The canonical Type object follows the name word. Its header identifies
-            // System.Type. Its payload holds a relative link to the descriptor and
-            // the kind used by BaseType and primitive unboxing.
+            // The canonical Type object follows the name word. Its header names the
+            // class Type objects dispatch as. Its payload holds a relative link to the
+            // descriptor and the kind used by BaseType and primitive unboxing.
+            //
+            // The header word does not keep that class in the image. Only the code
+            // that hands a Type object out keeps it, so an image that makes no Type
+            // object carries neither the class nor what only the class keeps, and
+            // every header in it is 0. Nothing in such an image reads one: an unbox
+            // check reads only the kind.
             match type_header {
                 Some((type_handle, vtable_bytes)) => {
-                    enc.data_word_symbol_addend(DESC_SYMBOL_FLAG | type_handle, vtable_bytes);
+                    enc.data_word_symbol_addend_if_kept(DESC_SYMBOL_FLAG | type_handle, vtable_bytes);
                 }
                 None => enc.emit_word(0),
             }
@@ -7357,6 +7493,9 @@ fn emit_object_pass(
             lamella_asm_arm32::RelocKind::RelDesc32 => {
                 (lamella_elf::arm::R_LAMELLA_REL_DESC, r.addend)
             }
+            lamella_asm_arm32::RelocKind::Abs32IfKept => {
+                (lamella_elf::arm::R_LAMELLA_ABS32_IF_KEPT, r.addend)
+            }
             _ => return Err(LowerError::CallUnsupported),
         };
         let (symbol, final_addend) = if r.symbol >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24 {
@@ -7376,6 +7515,13 @@ fn emit_object_pass(
             let handle = r.symbol & !DESC_SYMBOL_FLAG;
             match desc_index.get(&handle) {
                 Some(&(index, vtable_bytes)) => (index, vtable_bytes + addend),
+                None if r.at < code_end => {
+                    let vtable_bytes = descriptors
+                        .iter()
+                        .find(|meta| meta.handle.0 == handle && meta.laid_by_owner)
+                        .map_or(0, |meta| meta.vtable.len() as i32 * 4);
+                    (undef_desc_index[&handle], vtable_bytes + addend)
+                }
                 None => (undef_desc_index[&handle], addend),
             }
         } else if r.symbol & STRING_SYMBOL_FLAG != 0 {
@@ -7504,7 +7650,13 @@ fn emit_object_pass(
                 let span = Some(offsets[last] + symbols[last].size - offsets[first]);
                 let line = crate::dwarf::line_program(dbg.unit_name, &functions);
                 let (info, abbrev, loclists) =
-                    crate::dwarf::compilation_unit(dbg.unit_name, dbg.producer, span, &functions);
+                    crate::dwarf::compilation_unit(
+                        crate::dwarf::Target::ArmThumb,
+                        dbg.unit_name,
+                        dbg.producer,
+                        span,
+                        &functions,
+                    );
                 let frames: Vec<crate::dwarf::FunctionFrame> = described
                     .iter()
                     .map(|(index, _)| {
@@ -7513,10 +7665,12 @@ fn emit_object_pass(
                             code_size: symbols[*index].size,
                             transitions: method_transitions[*index].clone(),
                             saved: frame.saved.clone(),
+                            rules: Vec::new(),
                         }
                     })
                     .collect();
-                let frame = crate::dwarf::frame_section(&frames);
+                let frame = crate::dwarf::frame_section(crate::dwarf::Target::ArmThumb, &frames)
+                    .map_err(LowerError::FrameRowMisaligned)?;
                 let generated = [line, info, abbrev, frame, loclists];
                 let first_section_symbol = symbols.len() as u32;
                 for i in 0..generated.len() {
@@ -7773,6 +7927,7 @@ mod tests {
                 handle: lamella_ir::TypeHandle(0),
                 size: 8,
                 refs: lamella_ir::RefWords::NONE,
+                align: 4,
             },
         ];
         assert!(is_pointer_base(&types, ValueId(0)));
@@ -8171,6 +8326,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let func = Function {
             params: Vec::new(),
@@ -8218,6 +8374,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let func = Function {
             params: Vec::new(),
@@ -8259,12 +8416,119 @@ mod tests {
         assert!(lower(&func).is_ok());
     }
 
+    /// `let x = base.field; base.field = x;`, where the field is a struct of `size` bytes aligned to
+    /// `align` at `offset`, and `base` a pointer or a struct in its own stack slot.
+    fn struct_field_round_trip(base: MirType, size: u32, align: u32, offset: u32) -> Function {
+        let field = MirType::ValueType {
+            handle: lamella_ir::TypeHandle(0),
+            size,
+            refs: lamella_ir::RefWords::NONE,
+            align,
+        };
+        let local = matches!(base, MirType::ValueType { .. });
+        let copies = [
+            (ValueId(1), Inst::FieldLoad { base: ValueId(0), offset }),
+            (ValueId(2), Inst::FieldStore { base: ValueId(0), offset, value: ValueId(1) }),
+            (ValueId(3), Inst::ConstInt { ty: MirType::I32, value: 0 }),
+        ];
+        let zeroed = local.then_some((ValueId(0), Inst::InitStruct));
+        Function {
+            params: if local { Vec::new() } else { vec![base] },
+            ret: Some(MirType::I32),
+            value_types: vec![base, field, MirType::I32, MirType::I32],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: if local { Vec::new() } else { vec![ValueId(0)] },
+                insts: zeroed.into_iter().chain(copies).collect(),
+                terminator: Some(Terminator::Return(Some(ValueId(3)))),
+            }],
+        }
+    }
+
+    /// The structs a program declares with fields under a word, as `(size, align)`, on both sides of
+    /// the number of units that is copied without a loop.
+    const UNDER_A_WORD: [(u32, u32); 10] =
+        [(1, 1), (4, 1), (5, 1), (6, 2), (7, 1), (8, 1), (12, 1), (18, 2), (44, 2), (300, 1)];
+
+    /// Each of [`UNDER_A_WORD`] as a field reached through a pointer, near it and far from it, and as
+    /// one of a struct in its own slot, at offsets that its alignment allows and a word's would not.
+    fn struct_fields_under_a_word() -> Vec<(String, u32, Function)> {
+        let mut cases = Vec::new();
+        for (size, align) in UNDER_A_WORD {
+            for offset in [0, align, 28 + 3 * align, 1000 + align] {
+                let function = struct_field_round_trip(MirType::ManagedPtr, size, align, offset);
+                cases.push((format!("{size} bytes aligned to {align}, at {offset} of a pointer"), align, function));
+            }
+            let holder = MirType::ValueType {
+                handle: lamella_ir::TypeHandle(1),
+                size: (size + 40).next_multiple_of(4),
+                refs: lamella_ir::RefWords::NONE,
+                align: 4,
+            };
+            for offset in [0, align, 28 + 3 * align] {
+                let function = struct_field_round_trip(holder, size, align, offset);
+                cases.push((format!("{size} bytes aligned to {align}, at {offset} of a local struct"), align, function));
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn a_struct_aligned_to_less_than_a_word_is_copied_by_no_wider_unit() {
+        for (what, align, function) in struct_fields_under_a_word() {
+            assert!(lamella_ir::verify(&function).is_ok(), "{what}");
+            let code = lower(&function).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            for half in code.chunks_exact(2).map(|h| u16::from_le_bytes([h[0], h[1]])) {
+                let word = half >> 12 == 0x6 || matches!(half >> 9, 0b010_1000 | 0b010_1100);
+                assert!(!word, "{what}: a word access through a register, {half:#06x}");
+                let halfword = half >> 12 == 0x8 || matches!(half >> 9, 0b010_1001 | 0b010_1101);
+                assert!(align == 2 || !halfword, "{what}: a halfword access, {half:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_struct_of_bytes_is_copied_by_a_loop() {
+        let long = lower(&struct_field_round_trip(MirType::ObjectRef, 300, 1, 1)).expect("300 bytes lower");
+        let short = lower(&struct_field_round_trip(MirType::ObjectRef, 8, 1, 1)).expect("8 bytes lower");
+        assert!(long.len() < short.len() + 64, "{} bytes of code for 300, {} for 8", long.len(), short.len());
+    }
+
+    #[test]
+    fn the_address_of_a_field_at_any_byte_of_a_local_struct_is_formed() {
+        let holder = MirType::ValueType {
+            handle: lamella_ir::TypeHandle(0),
+            size: 12,
+            refs: lamella_ir::RefWords::NONE,
+            align: 1,
+        };
+        for offset in 0..12 {
+            let function = Function {
+                params: vec![holder],
+                ret: Some(MirType::I32),
+                value_types: vec![holder, MirType::ManagedPtr, MirType::I32],
+                entry: BlockId(0),
+                blocks: vec![BasicBlock {
+                    params: vec![ValueId(0)],
+                    insts: vec![
+                        (ValueId(1), Inst::FieldAddr { base: ValueId(0), offset }),
+                        (ValueId(2), Inst::FieldLoadNarrow { base: ValueId(1), offset: 0, size: 1, signed: false }),
+                    ],
+                    terminator: Some(Terminator::Return(Some(ValueId(2)))),
+                }],
+            };
+            assert!(lamella_ir::verify(&function).is_ok());
+            lower(&function).unwrap_or_else(|e| panic!("the address of byte {offset}: {e:?}"));
+        }
+    }
+
     #[test]
     fn a_sub_word_struct_field_copies_width_exact() {
         let flag = MirType::ValueType {
             handle: lamella_ir::TypeHandle(0),
             size: 1,
             refs: lamella_ir::RefWords::NONE,
+            align: 1,
         };
         let func = Function {
             params: vec![MirType::ObjectRef],
@@ -8312,6 +8576,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let func = Function {
             params: vec![point],
@@ -8340,6 +8605,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let main = Function {
             params: Vec::new(),
@@ -8387,6 +8653,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let make = Function {
             params: Vec::new(),
@@ -10242,6 +10509,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             }],
         )
@@ -11436,6 +11704,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let (words, vtable) = literal(&descriptors);
@@ -11480,6 +11749,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: false,
+            laid_by_owner: false,
             full_name: None,
         }];
         let (words, vtable) =
@@ -11584,6 +11854,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes =
@@ -11675,6 +11946,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes = lower_object_vtables(
@@ -11736,6 +12008,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes = lower_object_vtables(&[func], &["f0"], &[], &descriptors).unwrap();
@@ -11789,18 +12062,21 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta { handle: mid, type_tag: 0xD2, vtable: Vec::new(), itable: Vec::new(), base: Some(base), words: None,
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta { handle: base, type_tag: 0xD3, vtable: Vec::new(), itable: Vec::new(), base: None, words: None,
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
         ];
@@ -11846,6 +12122,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: Some(alloc::boxed::Box::from("Ns.Square")),
         }];
         let func = Function {
@@ -11940,6 +12217,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes =
@@ -11998,6 +12276,7 @@ mod tests {
             pointee: None,
             reflection_kind,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         };
         let descriptors = alloc::vec![meta(foo, 0xAB, 8), meta(system_type, 0xCD, 0)];
@@ -12035,7 +12314,11 @@ mod tests {
             .iter()
             .find(|r| r.offset == foo_symbol.value + 24)
             .expect("the Type object's header is relocated");
-        assert_eq!(header.kind, lamella_elf::arm::R_ARM_ABS32, "a header is an absolute address");
+        assert_eq!(
+            header.kind,
+            lamella_elf::arm::R_LAMELLA_ABS32_IF_KEPT,
+            "a header is an absolute address, and one that does not keep the class it names"
+        );
         assert_eq!(header.symbol as usize, type_index, "the header names System.Type's descriptor");
         assert_eq!(header.addend, 0, "laid in this object: the reference resolves to its words");
         assert_eq!(
@@ -12070,6 +12353,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: false,
+            laid_by_owner: false,
             full_name: None,
         };
         let descriptors = alloc::vec![meta(foo, 0xAB, 0), meta(system_type, 0xCD, 3)];
@@ -12099,6 +12383,7 @@ mod tests {
         let target = &obj.symbols[header.symbol as usize];
         assert_eq!(target.name, named(system_type), "the header names System.Type's descriptor");
         assert!(!target.defined, "System.Type is laid by another object here");
+        assert_eq!(header.kind, lamella_elf::arm::R_LAMELLA_ABS32_IF_KEPT, "and does not keep it");
         assert_eq!(header.addend, 12, "three vtable slots: the header lands on the words after them");
     }
 
@@ -12987,6 +13272,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let func = Function {
             params: Vec::new(),
@@ -13115,6 +13401,7 @@ mod tests {
                     handle: crate::stackmaps::REF_CELL_HANDLE,
                     size: 4,
                     refs: lamella_ir::RefWords::at_word(0),
+                    align: 4,
                 },
                 MirType::I32,
             ],
@@ -13181,6 +13468,7 @@ mod tests {
                     handle: lamella_ir::TypeHandle(0),
                     size: 16,
                     refs,
+                    align: 4,
                 },
                 MirType::I32,
             ],
@@ -13991,6 +14279,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0x0200_0001),
             size: 136,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let reached = reached_by(
             Origin::This,
@@ -14024,6 +14313,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0x0200_0001),
             size: 136,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let reached = reached_by(
             Origin::Statics,

@@ -4,7 +4,7 @@ using System.IO;
 
 namespace System.Net
 {
-    public abstract class WebResponse : IDisposable
+    public abstract class WebResponse : MarshalByRefObject, IDisposable
     {
         private const string MethodNotImplemented = "This method is not implemented by this class.";
         private const string PropertyNotImplemented = "This property is not implemented by this class.";

@@ -2,7 +2,7 @@
 
 use super::{AttributeClass, Binder, named_symbol_from_dotted};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::symbols::{MethodSymbol, ParameterMode, TypeInfo, TypeKind};
+use crate::symbols::{MethodSymbol, ParameterMode, TypeInfo};
 use crate::types::TypeSymbol;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -23,9 +23,7 @@ pub(super) struct SourceMethod {
 
 /// The symbol a Conditional attribute names: its first positional argument, a string literal.
 fn conditional_symbol(attribute: &Attribute) -> Option<Box<str>> {
-    let Some(AttributeArgument::Positional(expr)) = attribute.arguments.first() else {
-        return None;
-    };
+    let expr = attribute.arguments.first().and_then(AttributeArgument::constructor_argument)?;
     let ExprKind::Literal(Literal::String(units)) = &expr.kind else {
         return None;
     };
@@ -280,18 +278,10 @@ impl Binder {
             }
             site.name
         } else {
-            let Some(base) = declaration.bases.iter().find(|base| {
-                let written = self.quietly(|b| b.resolve_type_ref(base));
-                &written == interface
-                    || (self
-                        .model
-                        .get_by_symbol(&written)
-                        .is_some_and(|i| i.kind == TypeKind::Interface)
-                        && self.transitive_interfaces(&written).contains(interface))
-            }) else {
+            let Some(span) = self.interface_base_span(ty, declaration, interface) else {
                 return;
             };
-            base.span
+            span
         };
         self.report(Diagnostic::new(
             DiagnosticKind::ConditionalInterfaceImplementation {
@@ -303,7 +293,11 @@ impl Binder {
         ));
     }
 
-    fn conditional_method_display(&self, owner: &TypeSymbol, method: &MethodSymbol) -> Box<str> {
+    pub(super) fn conditional_method_display(
+        &self,
+        owner: &TypeSymbol,
+        method: &MethodSymbol,
+    ) -> Box<str> {
         let mut text = String::from(&*self.short_type_display(owner));
         let _ = write!(text, ".{}", method.name);
         if !method.type_parameters.is_empty() {

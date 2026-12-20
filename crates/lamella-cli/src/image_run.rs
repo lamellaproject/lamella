@@ -5,7 +5,7 @@
 //! `lamella run --help`, and its arguments may change with the SDK that passes them. The manifest is
 //! the record a toolchain writes beside an image it linked, `<image>.manifest.json`, and the image is
 //! the file it is named for. It says which board the image was built for and what its bytes hash
-//! to, so a run needs nothing more from its caller than the probe: `--probe <serial>`, or
+//! to, so a run needs nothing more from its caller than the probe: `--probe <serial-number>`, or
 //! `LAMELLA_PROBE_SERIAL`, or the only probe attached.
 //!
 //! **THE PROGRAM IS FOLLOWED IN THE BOARD'S MEMORY AND NEVER HALTED.** The image keeps a console
@@ -66,8 +66,8 @@ pub(crate) const MANIFEST: &str = "--manifest";
 /// The file name a manifest ends with, after its image's own.
 const MANIFEST_SUFFIX: &str = ".manifest.json";
 
-/// `lamella run --manifest <path> [--probe <serial>] [--timeout <seconds>]`, from the words before
-/// any `--` (`options`) and the words after it (`after`).
+/// `lamella run --manifest <path> [--probe <serial-number>] [--timeout <seconds>]`, from the words
+/// before any `--` (`options`) and the words after it (`after`).
 pub(crate) fn run_manifest(options: &[String], after: &[String]) -> Ended {
     let spec = args::Spec {
         verb: "run",
@@ -220,8 +220,13 @@ pub(crate) struct RunProbe {
 /// The probe a run by an image's manifest writes `board` through, by the route [`plan`] takes:
 /// `None` for a board this build cannot run that way.
 pub(crate) fn run_probe(board: &str) -> Option<RunProbe> {
-    let route = programmer_for(board).ok().and_then(|row| probe_route(row).ok())?;
-    let reach = Reach::of(route, board).ok()?;
+    programmer_for(board).ok().and_then(run_probe_of)
+}
+
+/// [`run_probe`], read from the board's programming row `row`.
+pub(crate) fn run_probe_of(row: &Programming) -> Option<RunProbe> {
+    let route = probe_route(row).ok()?;
+    let reach = Reach::of(route, row.board).ok()?;
     Some(RunProbe { family: reach.family(), usb: route.usb_identity() })
 }
 
@@ -437,7 +442,7 @@ pub(crate) struct Chosen {
 /// The probe a run was told to use, or the only one it could mean.
 ///
 /// `named` is `--probe`'s value and `environment` is `LAMELLA_PROBE_SERIAL`'s, in that order, each a
-/// probe's USB serial number or its id as a device list shows it, `probe:<serial>`. A
+/// probe's USB serial number or its id as a device list shows it, `probe:<serial-number>`. A
 /// named serial must be one of `attached`, since a caller such as `dotnet run --device` passes on
 /// whatever it was given without checking it. With none named, the one probe attached is taken --
 /// on a route through a debugger soldered to the board, the one of that kind -- and with several,
@@ -481,7 +486,7 @@ fn choose_probe(
             },
             several => Err(format!(
                 "{} probes that can write {board} are attached and none was named:\n{}\n\nName one \
-                 with --probe <serial>, or set LAMELLA_PROBE_SERIAL. A write to the wrong board \
+                 with --probe <serial-number>, or set LAMELLA_PROBE_SERIAL. A write to the wrong board \
                  succeeds\nand reports nothing, so it is never guessed at.",
                 several.len(),
                 listing(several)
@@ -1159,6 +1164,22 @@ mod tests {
         assert!(refusal.contains("raspberrypi-pico") && refusal.contains("nothing was written"), "{refusal}");
     }
 
+    /// **A RUN WRITES EVERY BOARD BY THE ROUTE `lamella flash --probe <serial-number>` TAKES**, so the
+    /// image a run writes is the image that command would write: for every board, the run's own
+    /// choice of its route over a probe and the route a named probe chooses are the same route, or
+    /// both are refused.
+    #[test]
+    fn a_runs_route_over_a_probe_is_the_one_a_named_probe_chooses_on_every_board() {
+        for row in lamella_flash_routes::PROGRAMMING {
+            let named = lamella_flash_routes::route_for_request(row, None, Some("E6640000000000A1"), None, None);
+            match (probe_route(row), named) {
+                (Ok(run), Ok(named)) => assert_eq!(run, named, "{}", row.board),
+                (Err(_), Err(_)) => {}
+                (run, named) => panic!("{}: the run chose {run:?} and a named probe {named:?}", row.board),
+            }
+        }
+    }
+
     /// A micro:bit's run goes through the DAPLink soldered to it, so a device list offers the board
     /// a CMSIS-DAP probe, and only one with that DAPLink's USB identity: a probe that could be wired
     /// to any board is not the board's own.
@@ -1293,7 +1314,7 @@ mod tests {
         fail(&mut err, &refusal);
         let shown = String::from_utf8(err).unwrap();
         assert!(shown.contains("E6610000000000B2") && shown.contains("E6610000000000C3"), "{shown}");
-        assert!(shown.contains("\n\nName one with --probe <serial>, or set LAMELLA_PROBE_SERIAL."), "{shown}");
+        assert!(shown.contains("\n\nName one with --probe <serial-number>, or set LAMELLA_PROBE_SERIAL."), "{shown}");
     }
 
     /// The environment names a probe when the command line does not, and the command line wins.

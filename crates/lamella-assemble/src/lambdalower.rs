@@ -111,8 +111,6 @@ impl DisplayClass {
 /// What a local function's declaration adds to the method it becomes.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalFunctionShape {
-    /// How each declared parameter is passed.
-    pub(crate) parameter_modes: Vec<ParameterMode>,
     /// Each declared parameter's default, for its `Param` row's `Constant`.
     pub(crate) defaults: Vec<Option<Literal>>,
     /// Whether the last declared parameter is a `params` array.
@@ -140,6 +138,9 @@ pub(crate) struct LoweredLambda {
     pub(crate) delegate_type: TypeSymbol,
     /// The declared parameters, named as the source wrote them and typed as the body reads them.
     pub(crate) parameters: Vec<(Box<str>, TypeSymbol)>,
+    /// How each declared parameter is passed: a lambda's explicitly typed `ref` or `out`
+    /// parameter and a local function's `ref` or `out` parameter are passed by reference.
+    pub(crate) parameter_modes: Vec<ParameterMode>,
     /// Its return type.
     pub(crate) return_type: TypeSymbol,
     /// Its body, already wrapped into the block an expression body means and rewritten.
@@ -150,6 +151,9 @@ pub(crate) struct LoweredLambda {
     pub(crate) ordinal: usize,
     /// For a local function, what its declaration adds; `None` for a lambda.
     pub(crate) local: Option<LocalFunctionShape>,
+    /// Whether the function is `async`: the method's body is then the stub that starts a state
+    /// machine, and `body` is what the machine runs.
+    pub(crate) is_async: bool,
 }
 
 impl LoweredLambda {
@@ -159,12 +163,10 @@ impl LoweredLambda {
     pub(crate) fn signature_parameters(&self) -> Vec<TypeSymbol> {
         let mut types: Vec<TypeSymbol> = Vec::new();
         for (index, (_, ty)) in self.parameters.iter().enumerate() {
-            let by_ref = self.local.as_ref().is_some_and(|local| {
-                local
-                    .parameter_modes
-                    .get(index)
-                    .is_some_and(|mode| *mode != ParameterMode::Value)
-            });
+            let by_ref = self
+                .parameter_modes
+                .get(index)
+                .is_some_and(|mode| *mode != ParameterMode::Value);
             types.push(if by_ref {
                 TypeSymbol::ByRef(Box::new(ty.clone()))
             } else {
@@ -261,6 +263,10 @@ pub(crate) trait ScopeTree {
 
     /// The method body's own scope: its parameters'.
     fn root(&self) -> Option<ScopeId>;
+
+    fn arm_storage(&self, _scope: ScopeId, _name: &str) -> Option<Box<str>> {
+        None
+    }
 }
 
 impl ScopeTree for lamella_binder::Binder {
@@ -286,6 +292,10 @@ impl ScopeTree for lamella_binder::Binder {
 
     fn root(&self) -> Option<ScopeId> {
         self.method_root_scope()
+    }
+
+    fn arm_storage(&self, scope: ScopeId, name: &str) -> Option<Box<str>> {
+        self.arm_storage(scope, name)
     }
 }
 
@@ -345,6 +355,8 @@ struct Function {
     variables: Vec<Variable>,
     captured_functions: Vec<LocalFunctionId>,
     is_lambda: bool,
+    is_async: bool,
+    is_iterator: bool,
     /// A local function made a delegate of somewhere in the method.
     converted: bool,
     /// A local function's declared parameters, how each is passed, and its return type -- what a
@@ -363,10 +375,11 @@ struct Function {
 }
 
 impl Function {
-    /// Whether it can take an environment by reference: a local function nothing makes a
-    /// delegate of (an async or iterator one is refused before here).
+    /// Pass a stack environment by reference only for a direct call that
+    /// finishes using the environment before it returns. The closure pass
+    /// gives delegates and state machines longer-lived storage.
     fn takes_references(&self) -> bool {
-        !self.is_lambda && !self.converted
+        !self.is_lambda && !self.converted && !self.is_async && !self.is_iterator
     }
 }
 
@@ -392,7 +405,8 @@ fn variables_of(
     let mut variables: Vec<Variable> = captures
         .iter()
         .map(|capture| Variable::Named {
-            name: capture.name.clone(),
+            name: tree.arm_storage(capture.scope, &capture.name)
+                .unwrap_or_else(|| capture.name.clone()),
             scope: tree.canonical(capture.scope),
             ty: capture.ty.clone(),
         })
@@ -722,6 +736,32 @@ fn capture_field(display: &DisplayClass, name: &str, ty: &TypeSymbol) -> FieldRe
     }
 }
 
+/// A declaration pattern supplies a value only if the test succeeds
+/// (ECMA-334 7th ed 11.2.2, Declaration pattern). On failure the slot
+/// can hold an old value, so leave the closure or state machine field
+/// alone. A delegate can still read that field after a failed test.
+pub(crate) fn store_pattern_on_match(test: BoundExpr, store: BoundExpr) -> BoundExpr {
+    const BOOL: TypeSymbol = TypeSymbol::Special(SpecialType::Boolean);
+    let boolean = |value| BoundExpr {
+        kind: BoundExprKind::Literal(Literal::Boolean(value)),
+        ty: BOOL,
+    };
+    BoundExpr {
+        ty: BOOL,
+        kind: BoundExprKind::Conditional {
+            condition: Box::new(test),
+            when_true: Box::new(BoundExpr {
+                ty: BOOL,
+                kind: BoundExprKind::Sequence {
+                    spilled: alloc::vec![store],
+                    value: Box::new(boolean(true)),
+                },
+            }),
+            when_false: Box::new(boolean(false)),
+        },
+    }
+}
+
 /// `<receiver>.<name>` for a hoisted capture.
 #[must_use]
 fn capture_access(display: &DisplayClass, name: &str, ty: &TypeSymbol, receiver: BoundExpr) -> BoundExpr {
@@ -753,13 +793,20 @@ fn assign(target: BoundExpr, value: BoundExpr, span: Span) -> BoundStmt {
 }
 
 /// A lambda's body as the block it means: `return e;` for a value, the expression alone for a
-/// `void` delegate, and a written block unchanged.
+/// lambda that returns none, and a written block unchanged. An async lambda returns none when its
+/// delegate returns `Task`: the task records only that the body ended.
 ///
 /// The same two-way choice `parse_expression_body` makes for `=> e;`, and for the same reason --
 /// getting it backwards is CS0127 or CS0161.
-fn lambda_block(invoke: &MethodReference, body: &BoundLambdaBody, span: Span) -> BoundStmt {
+fn lambda_block(invoke: &MethodReference, body: &BoundLambdaBody, is_async: bool, span: Span) -> BoundStmt {
+    use crate::awaitlower::AsyncReturn;
+    let returns_no_value = match AsyncReturn::of(&invoke.return_type) {
+        AsyncReturn::Void => true,
+        AsyncReturn::Task => is_async,
+        AsyncReturn::TaskOf(_) => false,
+    };
     match body {
-        BoundLambdaBody::Expression(value) if invoke.return_type.is_void() => BoundStmt {
+        BoundLambdaBody::Expression(value) if returns_no_value => BoundStmt {
             kind: BoundStmtKind::Expression(value.clone()),
             span,
         },
@@ -1068,6 +1115,7 @@ impl Lowering<'_> {
                 ty: class.symbol.clone(),
                 declarators: alloc::vec![lamella_binder::BoundDeclarator {
                     name: class.local(),
+                    name_span: span,
                     initializer,
                 }],
             },
@@ -1197,6 +1245,7 @@ impl Lowering<'_> {
             delegate_type,
             invoke,
             parameters,
+            parameter_modes,
             body,
             captures,
             captures_this,
@@ -1204,13 +1253,14 @@ impl Lowering<'_> {
             captured_functions,
             body_scope,
             this_position,
+            is_async,
         } = &expr.kind
         else {
             return expr.clone();
         };
         let walk_index = self.lambda_index;
         self.lambda_index += 1;
-        let block = lambda_block(invoke, body, self.span);
+        let block = lambda_block(invoke, body, *is_async, self.span);
         if self.pass == Pass::Survey {
             self.functions.push(Function {
                 key: FunctionKey::Lambda(walk_index),
@@ -1220,9 +1270,11 @@ impl Lowering<'_> {
                 variables: variables_of(captures, *captures_this, *this_position, self.tree),
                 captured_functions: captured_functions.clone(),
                 is_lambda: true,
+                is_async: *is_async,
+                is_iterator: false,
                 converted: true,
                 parameters: parameters.clone(),
-                parameter_modes: Vec::new(),
+                parameter_modes: parameter_modes.clone(),
                 return_type: invoke.return_type.clone(),
                 scope: ScopeId(0),
                 envs: Vec::new(),
@@ -1250,6 +1302,7 @@ impl Lowering<'_> {
             cache_name: cache_name.clone(),
             delegate_type: delegate_type.clone(),
             parameters: parameters.clone(),
+            parameter_modes: parameter_modes.clone(),
             return_type: invoke.return_type.clone(),
             body: BoundStmt {
                 kind: BoundStmtKind::Error,
@@ -1257,7 +1310,9 @@ impl Lowering<'_> {
             },
             ordinal: self.ordinal,
             local: None,
+            is_async: *is_async,
         });
+        let signature_parameters = self.sites[slot].signature_parameters();
         let rewritten = self.function_body(index, &block, parameters);
         self.sites[slot].body = rewritten;
         let declaring = match home {
@@ -1271,7 +1326,7 @@ impl Lowering<'_> {
         let target = MethodReference {
             declaring_type: declaring,
             name: method_name,
-            parameters: parameters.iter().map(|(_, ty)| ty.clone()).collect(),
+            parameters: signature_parameters,
             return_type: invoke.return_type.clone(),
             is_static: false,
             is_vararg: false,
@@ -1336,6 +1391,8 @@ impl Lowering<'_> {
                 ),
                 captured_functions: function.captured_functions.clone(),
                 is_lambda: false,
+                is_async: function.is_async,
+                is_iterator: function.is_iterator,
                 converted: false,
                 parameters: function.parameters.clone(),
                 parameter_modes: function.parameter_modes.clone(),
@@ -1366,6 +1423,7 @@ impl Lowering<'_> {
             cache_name: None,
             delegate_type: TypeSymbol::Error,
             parameters: function.parameters.clone(),
+            parameter_modes: function.parameter_modes.clone(),
             return_type: function.return_type.clone(),
             body: BoundStmt {
                 kind: BoundStmtKind::Error,
@@ -1373,11 +1431,11 @@ impl Lowering<'_> {
             },
             ordinal: self.ordinal,
             local: Some(LocalFunctionShape {
-                parameter_modes: function.parameter_modes.clone(),
                 defaults: function.defaults.clone(),
                 is_params: function.is_params,
                 environments,
             }),
+            is_async: function.is_async,
         });
         let rewritten = self.function_body(index, &function.body, &function.parameters);
         self.sites[slot].body = rewritten;
@@ -1441,7 +1499,65 @@ impl Lowering<'_> {
     /// does not recurse into a value the callback returned, so a lambda's body is reached only
     /// through [`Self::lambda`], and a call's arguments are rewritten here before the call is.
     fn expression(&mut self, expr: &BoundExpr) -> BoundExpr {
-        crate::awaitlower::map_expr(expr, &mut |inner| self.replace(inner))
+        if self.pass == Pass::Survey {
+            return crate::awaitlower::map_expr(expr, &mut |inner| self.replace(inner));
+        }
+        let scope = self.current_function().and_then(|function| function.declared_in);
+        self.scoped_expression(expr, scope)
+    }
+
+    /// Select the same field at the declaration, in the guard and result,
+    /// and inside a delegate that survives the switch. An uncaptured
+    /// declaration keeps its ordinary local slot.
+    fn scoped_expression(&mut self, expr: &BoundExpr, scope: Option<ScopeId>) -> BoundExpr {
+        crate::awaitlower::map_expr(expr, &mut |inner| {
+            if let BoundExprKind::SwitchExpression { governing, subject, arms, fallback } = &inner.kind {
+                let governing = Box::new(self.scoped_expression(governing, scope));
+                let arms = arms.iter().map(|arm| {
+                    let id = arm.arm_scope().map(|arm| arm.id).or(scope);
+                    lamella_binder::BoundSwitchArm {
+                        test: arm.test.as_ref().map(|t| self.scoped_expression(t, id)),
+                        guard: arm.guard.as_ref().map(|g| self.scoped_expression(g, id)),
+                        value: self.scoped_expression(&arm.value, id),
+                    }
+                }).collect();
+                let fallback = fallback.as_ref().map(|f| Box::new(self.scoped_expression(f, scope)));
+                return Some(BoundExpr {
+                    ty: inner.ty.clone(),
+                    kind: BoundExprKind::SwitchExpression {
+                        governing, subject: subject.clone(), arms, fallback,
+                    },
+                });
+            }
+            if let Some(scope) = scope
+                && let Some(renamed) = self.arm_reference(inner, scope)
+            {
+                return self.replace(&renamed);
+            }
+            self.replace(inner)
+        })
+    }
+
+    fn arm_reference(&self, expr: &BoundExpr, scope: ScopeId) -> Option<BoundExpr> {
+        let field = |name: &str| {
+            let field = self.tree.arm_storage(scope, name)?;
+            self.environment_of(&field).map(|_| field)
+        };
+        let kind = match &expr.kind {
+            BoundExprKind::Local(name) => BoundExprKind::Local(field(name)?),
+            BoundExprKind::TypeTest { operation, operand, target, declares: Some(name) } => {
+                BoundExprKind::TypeTest {
+                    declares: Some(field(name)?),
+                    operation: *operation,
+                    operand: Box::new(crate::awaitlower::map_expr(operand, &mut |part| {
+                        self.arm_reference(part, scope)
+                    })),
+                    target: target.clone(),
+                }
+            }
+            _ => return None,
+        };
+        Some(BoundExpr { kind, ty: expr.ty.clone() })
     }
 
     /// The replacement [`Self::expression`] makes at `expr`, or `None` to keep walking.
@@ -1505,6 +1621,15 @@ impl Lowering<'_> {
                     _ => None,
                 }
             }
+            BoundExprKind::Base => {
+                let in_display_class = self
+                    .current_function()
+                    .is_some_and(|function| matches!(function.home, LambdaHome::DisplayClass) && function.containing.is_some());
+                in_display_class.then(|| BoundExpr {
+                    ty: expr.ty.clone(),
+                    kind: BoundExprKind::BaseOf(Box::new(self.enclosing_instance())),
+                })
+            }
             BoundExprKind::Local(name) => {
                 let env = self.environment_of(name)?;
                 let class = self.envs[env].class.clone();
@@ -1545,16 +1670,7 @@ impl Lowering<'_> {
                         checked: false,
                     },
                 };
-                Some(BoundExpr {
-                    ty: expr.ty.clone(),
-                    kind: BoundExprKind::Sequence {
-                        spilled: alloc::vec![test, store],
-                        value: Box::new(BoundExpr {
-                            ty: expr.ty.clone(),
-                            kind: BoundExprKind::Temp(0),
-                        }),
-                    },
-                })
+                Some(store_pattern_on_match(test, store))
             }
             _ => None,
         }
@@ -1607,6 +1723,7 @@ impl Lowering<'_> {
                     .iter()
                     .map(|declarator| lamella_binder::BoundDeclarator {
                         name: declarator.name.clone(),
+                        name_span: declarator.name_span,
                         initializer: self.optional(&declarator.initializer),
                     })
                     .collect(),
@@ -1620,6 +1737,7 @@ impl Lowering<'_> {
                         ty: ty.clone(),
                         declarators: alloc::vec![lamella_binder::BoundDeclarator {
                             name: declarator.name.clone(),
+                            name_span: declarator.name_span,
                             initializer: self.optional(&declarator.initializer),
                         }],
                     },
@@ -1802,6 +1920,7 @@ impl Lowering<'_> {
                 body: self.boxed(body),
             },
             BoundStmtKind::Return(value) => BoundStmtKind::Return(self.optional(value)),
+            BoundStmtKind::Yield(value, operand) => BoundStmtKind::Yield(self.optional(value), *operand),
             BoundStmtKind::DoWhile { body, condition } => BoundStmtKind::DoWhile {
                 body: self.boxed(body),
                 condition: self.expression(condition),
@@ -1814,7 +1933,7 @@ impl Lowering<'_> {
             } => BoundStmtKind::For {
                 initializer: initializer.iter().map(|s| self.statement(s)).collect(),
                 condition: self.optional(condition),
-                iterators: iterators.iter().map(|e| self.expression(e)).collect(),
+                iterators: iterators.iter().map(|s| self.statement(s)).collect(),
                 body: self.boxed(body),
             },
             BoundStmtKind::ForEach {
@@ -1877,6 +1996,8 @@ impl Lowering<'_> {
                 sections: sections
                     .iter()
                     .map(|section| lamella_binder::BoundSwitchSection {
+                        label_variables: section.label_variables.clone(),
+                        has_incoming_jump: section.has_incoming_jump,
                         labels: section
                             .labels
                             .iter()
@@ -1938,9 +2059,7 @@ impl Lowering<'_> {
                 body: self.boxed(body),
             },
             BoundStmtKind::Goto(label) => BoundStmtKind::Goto(label.clone()),
-            BoundStmtKind::GotoCase(value) => BoundStmtKind::GotoCase(*value),
-            BoundStmtKind::GotoCaseString(value) => BoundStmtKind::GotoCaseString(value.clone()),
-            BoundStmtKind::GotoDefault => BoundStmtKind::GotoDefault,
+            BoundStmtKind::GotoSwitch(jump) => BoundStmtKind::GotoSwitch(*jump),
             BoundStmtKind::Error => BoundStmtKind::Error,
         };
         BoundStmt {
@@ -2025,6 +2144,8 @@ mod tests {
             variables,
             captured_functions: Vec::new(),
             is_lambda: matches!(key, FunctionKey::Lambda(_)),
+            is_async: false,
+            is_iterator: false,
             converted: matches!(key, FunctionKey::Lambda(_)),
             parameters: Vec::new(),
             parameter_modes: Vec::new(),

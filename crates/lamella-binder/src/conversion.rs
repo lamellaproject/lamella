@@ -88,11 +88,12 @@ pub(crate) fn converts_at_version(
             || matches!(to, TypeSymbol::Pointer(_))
             || nullable_underlying(to).is_some();
     }
-    if let Some(to_underlying) = nullable_underlying(to) {
-        if nullable_underlying(from).is_some() {
-            return from == to;
-        }
-        return from == to_underlying || has_implicit_conversion(from, to_underlying);
+    // A predefined implicit conversion from S to T also converts S and S? to T?.
+    // Unwrapping S? to a non-nullable T requires an explicit conversion
+    // (ECMA-334 4th ed 13.7.2, Nullable conversions).
+    if let Some(target) = nullable_underlying(to) {
+        let source = nullable_underlying(from).unwrap_or(from);
+        return has_implicit_conversion(source, target);
     }
     has_implicit_conversion(from, to)
         || reference_conversion(ReferenceConversions::new(model, version), from, to, &mut Vec::new())
@@ -271,7 +272,7 @@ impl<'a> ReferenceConversions<'a> {
 
 /// Two constructions of one delegate type can share a reference even when neither
 /// converts implicitly to the other. An invariant argument must match exactly.
-fn explicit_delegate_variance(
+pub(crate) fn explicit_delegate_variance(
     scope: ReferenceConversions<'_>,
     from: &TypeSymbol,
     to: &TypeSymbol,
@@ -340,18 +341,14 @@ fn is_enum(model: &Model, ty: &TypeSymbol) -> bool {
         .is_some_and(|info| info.kind == TypeKind::Enum)
 }
 
-/// The explicit reference conversions that involve an interface (13.2.3). None of these can be
-/// decided at compile time, because the run-time type may implement more than the static type
-/// says: an UNSEALED class casts to any interface (a derived class could implement it), an
-/// interface casts to any unsealed class, and an interface casts to any other interface (one
-/// object may implement both). The conversion is checked at run time -- `castclass` -- which is
-/// the point of allowing it.
-///
-/// A SEALED type is the exception and stays `CS0030`: a `sealed` class, a struct or an enum has
-/// no derived type left to supply the implementation, so if it does not already implement the
-/// interface the cast can never succeed. `converts` has already accepted the cases where it DOES
-/// implement it, so reaching here means it does not.
+/// Tests explicit reference conversions between interfaces, between an interface and an unsealed
+/// class, and from an interface implemented by System.Array to an array type (ECMA-334 2nd ed
+/// 13.2.3, Explicit reference conversions). The implicit conversion check handles an interface
+/// implemented by a sealed class.
 fn interface_cast(model: &Model, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+    if matches!(to, TypeSymbol::Array { .. }) {
+        return array_implements_interface(model, from);
+    }
     let from_interface = is_interface(model, from);
     let to_interface = is_interface(model, to);
     if from_interface && to_interface {
@@ -384,17 +381,25 @@ fn is_numeric_type(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Special(special) if special.is_numeric())
 }
 
-/// Named interface targets used by the C# 1 array conversion.
-fn csharp1_array_interface(to: &TypeSymbol) -> bool {
-    let TypeSymbol::Named(parts) = to else {
+/// Tests the interface's identity against System.Array's recorded bases. The assembly owner
+/// distinguishes the recorded interface from a same-named source declaration.
+fn array_implements_interface(model: &Model, interface: &TypeSymbol) -> bool {
+    let Some(target) = model.get_by_symbol(interface) else {
         return false;
     };
-    let joined: Vec<&str> = parts.iter().map(|part| &**part).collect();
-    matches!(
-        joined.as_slice(),
-        ["System", "ICloneable"]
-            | ["System", "Collections", "IList" | "ICollection" | "IEnumerable"]
-    )
+    if target.kind != TypeKind::Interface {
+        return false;
+    }
+    if model.array_base_types.is_empty()
+        && model.get("System", "Object").is_some_and(|object| !object.is_external)
+        && model.get("System", "Array").is_some_and(|array| !array.is_external)
+    {
+        let array = TypeSymbol::Named(["System".into(), "Array".into()].into());
+        return is_base_type_of(model, interface, &array);
+    }
+    model.array_base_types.iter().any(|(base, owner)| {
+        base == interface && owner.is_some() && target.assembly == *owner
+    })
 }
 
 fn is_object(ty: &TypeSymbol) -> bool {
@@ -501,7 +506,9 @@ fn reference_conversion_inner(
         }
         let named_array = is_system_type(to, "Array");
         if scope.version == LanguageVersion::CSharp1 && !named_array {
-            return csharp1_array_interface(to);
+            // The only direct interface target is System.ICloneable (ECMA-334 2nd ed 13.1.4,
+            // Implicit reference conversions).
+            return is_system_type(to, "ICloneable") && array_implements_interface(scope.model, to);
         }
         // Arrays inherit the interfaces of System.Array (ECMA-334 4th ed 13.1.4,
         // C# 3.0 spec, 12.1.1 and 8.8.4, C# 4.0 spec, 6.1.6, ECMA-334 5th ed 11.2.7,
@@ -529,6 +536,17 @@ fn reference_conversion_inner(
                 && matches!(&arguments[..], [target]
                     if identity_or_reference_conversion(scope, from_element, target, path));
         }
+        return false;
+    }
+
+    // In C# 1 an enum can box to object, System.ValueType or an implemented
+    // interface (ECMA-334 2nd ed 13.1.5, Boxing conversions). The base type
+    // search also finds System.Enum, which becomes a boxing target in C# 2
+    // (ECMA-334 4th ed 13.1.5, Boxing conversions).
+    if scope.version == LanguageVersion::CSharp1
+        && is_system_type(to, "Enum")
+        && is_enum(scope.model, from)
+    {
         return false;
     }
 
@@ -671,6 +689,10 @@ pub fn has_implicit_conversion(from: &TypeSymbol, to: &TypeSymbol) -> bool {
     if from == to {
         return true;
     }
+    // Every pointer type converts implicitly to void* (ECMA-334 2nd ed 25.4, Pointer conversions).
+    if is_pointer(from) && matches!(to, TypeSymbol::Pointer(element) if element.is_void()) {
+        return true;
+    }
     // A pointer type is neither: it does not inherit from object, and it does not box (ECMA-334
     // 2nd ed 25.2, Pointer types), so it does not convert to object.
     if matches!(to, TypeSymbol::Special(SpecialType::Object)) {
@@ -745,6 +767,31 @@ mod tests {
             assert!(!ReferenceConversions::new(&model, LanguageVersion::CSharp1)
                 .implicit(&source, &interface));
         }
+    }
+
+    #[test]
+    fn early_array_casts_use_the_interfaces_declared_by_a_source_core_library() {
+        use crate::symbols::TypeInfo;
+
+        let mut model = Model::new();
+        model.language_version = LanguageVersion::CSharp1;
+        model.insert(TypeInfo::new("System", "Object", TypeKind::Class));
+        model.insert(TypeInfo::new("System", "ICloneable", TypeKind::Interface));
+        model.insert(TypeInfo::new("", "IBase", TypeKind::Interface));
+        model.insert(TypeInfo::new("", "IOther", TypeKind::Interface));
+        let cloneable = TypeSymbol::Named(["System".into(), "ICloneable".into()].into());
+        let base = TypeSymbol::Named(["IBase".into()].into());
+        let other = TypeSymbol::Named(["IOther".into()].into());
+        let mut array = TypeInfo::new("System", "Array", TypeKind::Class);
+        array.bases.extend([cloneable.clone(), base.clone()]);
+        model.insert(array);
+
+        let vector = t(SpecialType::Int32).into_array(1);
+        let scope = ReferenceConversions::new(&model, LanguageVersion::CSharp1);
+        assert!(scope.implicit(&vector, &cloneable));
+        assert!(!scope.implicit(&vector, &base));
+        assert!(scope.explicit(&base, &vector));
+        assert!(!scope.explicit(&other, &vector));
     }
 
     #[test]
@@ -875,6 +922,24 @@ mod tests {
                 !can_cast(&model, &t(rejected), &ptr),
                 "{rejected:?} -> ptr is CS0030"
             );
+        }
+    }
+
+    // ECMA-334 2nd ed 25.4, Pointer conversions.
+    #[test]
+    fn every_pointer_converts_implicitly_to_void_pointer() {
+        let pointer = |ty| TypeSymbol::Pointer(alloc::boxed::Box::new(ty));
+        let raw = pointer(t(SpecialType::Void));
+        let typed = pointer(t(SpecialType::Int32));
+        let indirect = pointer(typed.clone());
+        let model = Model::new();
+        for version in [LanguageVersion::CSharp1, LanguageVersion::CSharp2] {
+            for source in [&typed, &indirect, &raw] {
+                assert!(converts_at_version(&model, source, &raw, version));
+            }
+            for (source, target) in [(&raw, &typed), (&typed, &indirect), (&indirect, &pointer(raw.clone()))] {
+                assert!(!converts_at_version(&model, source, target, version));
+            }
         }
     }
 

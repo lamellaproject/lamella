@@ -4,7 +4,7 @@ using System.IO;
 
 namespace System.Net
 {
-    public abstract class WebRequest
+    public abstract class WebRequest : MarshalByRefObject
     {
         public static WebRequest Create(string requestUriString)
         {

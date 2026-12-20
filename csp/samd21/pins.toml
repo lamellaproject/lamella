@@ -22,7 +22,7 @@ pin = "PA12"                # the SAME pin's other SERCOM: column C is SERCOM, c
 function = "D"              # SERCOM-ALT, and PA12 carries a pad0 of each -- so this
 instance = "sercom4"        # row is the SERCOM-ALT alternative to the sercom2 row above.
 signal = "pad0"
-source = "DS40001882D Table 7-1 as printed on page 29. The column HEADERS carry the distinction that matters -- column C is SERCOM and column D is SERCOM-ALT -- and they are what separates this row from the sercom2 one above it, so the two rows can only be told apart by reading the headers alongside the cells. Corroborated by Adafruit ArduinoCore-samd variants/feather_m0/variant.cpp ('MISO: SERCOM4/PAD[0]', PIO_SERCOM_ALT = function D)."
+source = "DS40001882D Table 7-1 as printed on page 29. The column HEADERS carry the distinction that matters -- column C is SERCOM and column D is SERCOM-ALT -- and they are what separates this row from the sercom2 one above it, so the two rows can only be told apart by reading the headers alongside the cells."
 
 [[pins]]
 pin = "PA13"
@@ -124,8 +124,8 @@ source = "DS40001882D Table 7-1 as printed on page 28: column D (SERCOM-ALT) rea
 
 # --- ADC: the COMPLETE pad-to-AIN map for this die ---------------------------------------------
 #
-# Every pad the converter can sample is here, for the reason the EIC section below gives for its
-# lines: which AIN a pad carries is a property of the silicon, not of a board, and the set is bounded
+# Every pad the converter can sample is here, as every EIC line is in the section below: which
+# AIN a pad carries is a property of the silicon, not of a board, and the set is bounded
 # -- twenty inputs, one pad each -- so completeness costs one transcription. A board still offers
 # only the pads it wires, by naming them in its adc binding.
 #

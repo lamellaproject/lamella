@@ -33,62 +33,90 @@ namespace System
 
         public abstract string AssemblyQualifiedName { get; }
 
-        [Lamella.Runtime.RuntimeProvided] public System.Reflection.FieldInfo GetField(string name) { return null; }
+        private const System.Reflection.BindingFlags DefaultLookup =
+            System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.Static;
 
-        [Lamella.Runtime.RuntimeProvided] public System.Reflection.MethodInfo GetMethod(string name) { return null; }
+        public System.Reflection.FieldInfo GetField(string name) { return GetField(name, DefaultLookup); }
+
+        public System.Reflection.MethodInfo GetMethod(string name) { return GetMethod(name, DefaultLookup); }
 
         public abstract System.Reflection.FieldInfo[] GetFields(System.Reflection.BindingFlags bindingAttr);
 
         public abstract System.Reflection.MethodInfo[] GetMethods(System.Reflection.BindingFlags bindingAttr);
 
-        [Lamella.Runtime.RuntimeProvided] public System.Reflection.ConstructorInfo GetConstructor(Type[] types) { return null; }
-
-        public System.Reflection.FieldInfo[] GetFields()
+        public System.Reflection.ConstructorInfo GetConstructor(Type[] types)
         {
-            return GetFields(
-                System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Static);
+            RequireTypes(types);
+            return GetConstructorCore(types);
         }
 
-        public System.Reflection.MethodInfo[] GetMethods()
+        [Lamella.Runtime.RuntimeProvided] private System.Reflection.ConstructorInfo GetConstructorCore(Type[] types) { return null; }
+
+        private static void RequireTypes(Type[] types)
         {
-            return GetMethods(
-                System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Static);
+            if (types == null) throw new ArgumentNullException("types");
+            for (int i = 0; i < types.Length; i++)
+            {
+                if ((object)types[i] == null) throw new ArgumentNullException("types");
+            }
         }
+
+        public System.Reflection.FieldInfo[] GetFields() { return GetFields(DefaultLookup); }
+
+        public System.Reflection.MethodInfo[] GetMethods() { return GetMethods(DefaultLookup); }
 
         public abstract System.Reflection.FieldInfo GetField(string name, System.Reflection.BindingFlags bindingAttr);
 
         public System.Reflection.MethodInfo GetMethod(string name, System.Reflection.BindingFlags bindingAttr)
         {
+            if (name == null) throw new ArgumentNullException("name");
+            System.Reflection.MethodInfo[] found = MethodsNamed(bindingAttr, name);
+            for (int i = 1; i < found.Length; i++)
+            {
+                if (found[i].DeclaringType == found[0].DeclaringType || !SameParameters(found[0], found[i]))
+                    throw new System.Reflection.AmbiguousMatchException();
+            }
+            return found.Length == 0 ? null : found[0];
+        }
+
+        private static bool SameParameters(System.Reflection.MethodInfo left, System.Reflection.MethodInfo right)
+        {
+            int count = left.GetParameterCount();
+            if (right.GetParameterCount() != count) return false;
+            for (int i = 0; i < count; i++)
+            {
+                if (left.GetParameterType(i) != right.GetParameterType(i)) return false;
+            }
+            return true;
+        }
+
+        internal virtual System.Reflection.MethodInfo[] MethodsNamed(System.Reflection.BindingFlags bindingAttr, string name)
+        {
             System.Reflection.MethodInfo[] methods = GetMethods(bindingAttr);
+            bool ignoreCase = (bindingAttr & System.Reflection.BindingFlags.IgnoreCase) != 0;
+            if (ignoreCase) name = name.ToLower();
+            System.Reflection.MethodInfo[] named = new System.Reflection.MethodInfo[methods.Length];
+            int count = 0;
             for (int i = 0; i < methods.Length; i++)
             {
-                if (methods[i].Name == name) return methods[i];
+                string method = methods[i].Name;
+                if ((ignoreCase ? method.ToLower() : method) == name) named[count++] = methods[i];
             }
-            return null;
+            System.Reflection.MethodInfo[] found = new System.Reflection.MethodInfo[count];
+            for (int i = 0; i < count; i++) found[i] = named[i];
+            return found;
         }
 
         public System.Reflection.MethodInfo GetMethod(string name, Type[] types)
         {
-            if (types == null) return null;
-            System.Reflection.MethodInfo[] methods = GetMethods(
-                System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Static);
+            if (name == null) throw new ArgumentNullException("name");
+            RequireTypes(types);
+            System.Reflection.MethodInfo[] methods = MethodsNamed(DefaultLookup, name);
             for (int i = 0; i < methods.Length; i++)
             {
-                if (methods[i].Name != name) continue;
-                System.Reflection.ParameterInfo[] parameters = methods[i].GetParameters();
-                if (parameters.Length != types.Length) continue;
-                bool matched = true;
-                for (int j = 0; j < parameters.Length; j++)
-                {
-                    if (parameters[j].ParameterType != types[j]) { matched = false; break; }
-                }
-                if (matched) return methods[i];
+                if (methods[i].ParametersAre(types)) return methods[i];
             }
             return null;
         }
@@ -96,71 +124,40 @@ namespace System
         [Lamella.Runtime.RuntimeProvided] internal System.Reflection.MemberInfo GetPropertyRow(string name) { return null; }
         [Lamella.Runtime.RuntimeProvided] internal System.Reflection.MemberInfo GetEventRow(string name) { return null; }
 
+        [Lamella.Runtime.RuntimeProvided] private System.Reflection.MethodInfo[] GetAccessorPairs(bool events, string name) { return null; }
+
         public System.Reflection.PropertyInfo GetProperty(string name)
         {
-            System.Reflection.MethodInfo getter = GetMethod("get_" + name);
-            System.Reflection.MethodInfo setter = GetMethod("set_" + name);
-            if ((object)getter == null && (object)setter == null) return null;
-            Type propertyType = (object)getter != null ? getter.ReturnType : null;
-            return new System.Reflection.PropertyInfo(name, getter, setter, propertyType, this);
+            if (name == null) throw new ArgumentNullException("name");
+            System.Reflection.PropertyInfo[] found = PropertiesOf(GetAccessorPairs(false, name));
+            if (found.Length > 1) throw new System.Reflection.AmbiguousMatchException();
+            return found.Length == 0 ? null : found[0];
         }
 
-        public System.Reflection.PropertyInfo[] GetProperties()
+        public System.Reflection.PropertyInfo[] GetProperties() { return PropertiesOf(GetAccessorPairs(false, null)); }
+
+        private static System.Reflection.PropertyInfo[] PropertiesOf(System.Reflection.MethodInfo[] accessors)
         {
-            System.Reflection.MethodInfo[] methods = GetMethods(
-                System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Static);
-            string[] names = new string[methods.Length];
-            int count = 0;
-            for (int i = 0; i < methods.Length; i++)
-            {
-                string methodName = methods[i].Name;
-                string propertyName = null;
-                if (methodName.Length > 4 && (methodName.StartsWith("get_") || methodName.StartsWith("set_")))
-                {
-                    propertyName = methodName.Substring(4);
-                }
-                if (propertyName == null) continue;
-                bool seen = false;
-                for (int j = 0; j < count; j++) { if (names[j] == propertyName) { seen = true; break; } }
-                if (!seen) { names[count] = propertyName; count = count + 1; }
-            }
-            System.Reflection.PropertyInfo[] result = new System.Reflection.PropertyInfo[count];
-            for (int i = 0; i < count; i++) result[i] = GetProperty(names[i]);
+            System.Reflection.PropertyInfo[] result = new System.Reflection.PropertyInfo[accessors.Length / 2];
+            for (int i = 0; i < result.Length; i++)
+                result[i] = new System.Reflection.PropertyInfo(accessors[2 * i], accessors[2 * i + 1]);
             return result;
         }
 
         public System.Reflection.EventInfo GetEvent(string name)
         {
-            System.Reflection.MethodInfo add = GetMethod("add_" + name);
-            System.Reflection.MethodInfo remove = GetMethod("remove_" + name);
-            if ((object)add == null && (object)remove == null) return null;
-            Type declaringType = (object)add != null ? add.DeclaringType : remove.DeclaringType;
-            return new System.Reflection.EventInfo(name, add, remove, declaringType);
+            if (name == null) throw new ArgumentNullException("name");
+            System.Reflection.EventInfo[] found = EventsOf(GetAccessorPairs(true, name));
+            return found.Length == 0 ? null : found[0];
         }
 
-        public virtual System.Reflection.EventInfo[] GetEvents()
+        public virtual System.Reflection.EventInfo[] GetEvents() { return EventsOf(GetAccessorPairs(true, null)); }
+
+        private static System.Reflection.EventInfo[] EventsOf(System.Reflection.MethodInfo[] accessors)
         {
-            System.Reflection.MethodInfo[] methods = GetMethods(
-                System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Static);
-            string[] names = new string[methods.Length];
-            int count = 0;
-            for (int i = 0; i < methods.Length; i++)
-            {
-                string methodName = methods[i].Name;
-                string eventName = null;
-                if (methodName.Length > 4 && methodName.StartsWith("add_")) eventName = methodName.Substring(4);
-                else if (methodName.Length > 7 && methodName.StartsWith("remove_")) eventName = methodName.Substring(7);
-                if (eventName == null) continue;
-                bool seen = false;
-                for (int j = 0; j < count; j++) { if (names[j] == eventName) { seen = true; break; } }
-                if (!seen) { names[count] = eventName; count = count + 1; }
-            }
-            System.Reflection.EventInfo[] result = new System.Reflection.EventInfo[count];
-            for (int i = 0; i < count; i++) result[i] = GetEvent(names[i]);
+            System.Reflection.EventInfo[] result = new System.Reflection.EventInfo[accessors.Length / 2];
+            for (int i = 0; i < result.Length; i++)
+                result[i] = new System.Reflection.EventInfo(accessors[2 * i], accessors[2 * i + 1]);
             return result;
         }
 

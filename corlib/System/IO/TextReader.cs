@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.IO.TextReader
 namespace System.IO
 {
-    public abstract class TextReader : IDisposable
+    public abstract class TextReader : MarshalByRefObject, IDisposable
     {
         public virtual int Peek() { return -1; }
 

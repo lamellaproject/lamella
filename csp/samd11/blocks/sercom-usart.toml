@@ -5,7 +5,7 @@
 # The register summary documents two USARTs, not one. Table 25-4 lists CTRLB, INTENCLR, INTENSET
 # and INTFLAG TWICE at the same offsets, once per clocking variant: the internal-clock USART has
 # SFDE and RXS where the external-clock one leaves those bits reserved. The fields below are the
-# INTERNAL-CLOCK set, which is the mode CTRLA.MODE = 1 selects and the only one this tree drives.
+# INTERNAL-CLOCK set, which is the mode CTRLA.MODE = 1 selects.
 # A reader who finds a bit here that its part appears to ignore should check which variant they are
 # in before concluding the transcription is wrong.
 

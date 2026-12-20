@@ -130,7 +130,7 @@ fn place(
     route: Programmer,
     choice: BootloaderChoice,
 ) -> Result<Placement, String> {
-    let start = route.flash_base();
+    let start = route.flash_base()?;
     let Some(stated) = stated else {
         return match choice {
             BootloaderChoice::Keep => Ok(Placement::Start { base: start }),
@@ -245,7 +245,7 @@ mod tests {
         let placement = placement_for(row, row.programmer, BootloaderChoice::Replace)
             .expect("the Zero states its bootloader");
         assert!(matches!(&placement, Placement::Over(b) if b.name == "Arduino Zero Bootloader"));
-        assert_eq!(placement.base(), row.programmer.flash_base());
+        assert_eq!(Ok(placement.base()), row.programmer.flash_base());
         assert_eq!(placement.kept(), None);
         assert_eq!(placement.kept_bytes(), 0);
     }
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(
             placement_for(row, row.programmer, BootloaderChoice::Keep),
             Ok(Placement::Start {
-                base: row.programmer.flash_base()
+                base: row.programmer.flash_base().unwrap()
             })
         );
         let why = placement_for(row, row.programmer, BootloaderChoice::Replace)
@@ -278,7 +278,7 @@ mod tests {
             for route in [Some(row.programmer), row.alternate].into_iter().flatten() {
                 let placement = placement_for(row, route, BootloaderChoice::Keep)
                     .unwrap_or_else(|why| panic!("{}: {why}", row.board));
-                if placement.base() != route.flash_base() {
+                if Ok(placement.base()) != route.flash_base() {
                     moved.push(row.board);
                 }
             }
@@ -351,5 +351,15 @@ mod tests {
                 "{base:#x} {size:#x}: {why}"
             );
         }
+    }
+
+    /// **A ROUTE WHOSE CHIP's ROW DOES NOT SAY WHERE ITS ROM BOOTS AN IMAGE FROM HAS NO PLACEMENT**,
+    /// refused in a reader's words, with nothing opened.
+    #[test]
+    fn a_route_whose_chip_does_not_say_where_its_rom_boots_has_no_placement() {
+        const NO_BOOT: lamella_esp_chip::EspChip = lamella_esp_chip::EspChip { boot: None, ..lamella_esp_chip::ESP32_S31 };
+        let row = crate::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        let route = crate::Programmer::EspUsbJtag { chip: &NO_BOOT, flash: row.programmer.esp_flash().expect("the C6's flash") };
+        assert_eq!(placement_for(row, route, BootloaderChoice::Keep), Err(String::from("the chip table does not say where the ESP32-S31's ROM boots an image from, so lamella cannot place an image for it")));
     }
 }

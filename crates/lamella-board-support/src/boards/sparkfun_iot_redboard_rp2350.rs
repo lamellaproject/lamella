@@ -34,5 +34,7 @@ pub const BOARD: rp2350::Board = rp2350::Board {
         bindings::MEMORY_PSRAM_BASE,
         bindings::MEMORY_PSRAM_SIZE,
     )),
+    psram_select: Some(bindings::PSRAM_CS_PIN as u8),
+    radio_power: Some(bindings::RM2_WL_ON_PIN as u8),
 }
 .checked();

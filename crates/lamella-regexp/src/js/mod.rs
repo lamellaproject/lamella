@@ -3,8 +3,8 @@
 mod parser;
 
 pub use parser::{
-    is_line_terminator, is_white_space, parse, Absent, Error, ErrorKind, Pattern, LINE_TERMINATOR,
-    WHITE_SPACE,
+    is_line_terminator, is_white_space, parse, parse_within, Absent, Error, ErrorKind, Pattern,
+    LINE_TERMINATOR, WHITE_SPACE,
 };
 
 use crate::compile::Options;
@@ -101,12 +101,26 @@ pub struct Compiled {
 
 /// Parses and compiles a pattern.
 pub fn compile_pattern(source: &str, flags: Flags) -> Result<Compiled, Error> {
-    let pattern = parse(source, flags)?;
-    let program = crate::compile::compile(
+    compile_pattern_within(source, flags, &|| false)
+}
+
+/// [`compile_pattern`], asking `out_of_stack` at every level of the pattern's nesting, in the parse
+/// and in the lowering, which both recurse once a level: [`ErrorKind::OutOfStack`] when it answers
+/// true. A host whose stack is small passes a check of what is left of it.
+pub fn compile_pattern_within(
+    source: &str,
+    flags: Flags,
+    out_of_stack: &dyn Fn() -> bool,
+) -> Result<Compiled, Error> {
+    let pattern = parse_within(source, flags, out_of_stack)?;
+    let Some(program) = crate::compile::compile_within(
         &pattern.node,
         pattern.groups,
         Options { multiline: flags.multiline, fold: pattern_fold(flags) },
-    );
+        out_of_stack,
+    ) else {
+        return Err(Error { kind: ErrorKind::OutOfStack, at: 0 });
+    };
     Ok(Compiled { program, flags, groups: pattern.groups, names: pattern.names })
 }
 

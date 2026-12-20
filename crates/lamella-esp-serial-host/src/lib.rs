@@ -1,9 +1,9 @@
 //! The native driver for [`lamella_esp_serial`]: a real serial port, and the loop that performs what
 //! the protocol asks for.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use lamella_esp_serial::{Action, Session, Step};
+use lamella_esp_serial::{Action, Command, Session, Step};
 use lamella_serial_port::{Buffer, Settings};
 
 /// The operating system's serial port, which every host reaches a real port through.
@@ -107,6 +107,13 @@ pub enum Outcome {
         /// Which encoding it arrived in.
         encoding: lamella_esp_serial::session::DigestEncoding,
     },
+    /// An identification read the chip's identity, and left it in download mode.
+    Identified {
+        /// The MAC address, most significant byte first.
+        mac: [u8; 6],
+        /// The chip revision vM.X, as (M, X).
+        revision: (u8, u8),
+    },
     /// The protocol session stopped, with its reason.
     Refused(lamella_esp_serial::Error),
     /// The port itself failed.
@@ -130,12 +137,34 @@ pub type Trace<'a> = &'a mut dyn FnMut(&str);
 /// because a flash that was refused by the target and a flash whose cable fell out are both results
 /// a caller reports rather than exceptions it propagates.
 pub fn drive(session: &mut Session, port: &mut dyn Port, trace: Trace<'_>) -> Outcome {
+    drive_timed(session, port, trace, &mut |_, _| {})
+}
+
+/// Drives `session` to completion against `port`, as [`drive`] does, and gives `answered` each answer
+/// the session accepts, once and in order: the command it answered, and the time from the request's
+/// last byte written to the answer's arrival.
+///
+/// A request the session wrote again after a silence (a sync while the part still boots) is timed
+/// from the write its answer followed.
+///
+/// # Errors
+/// Never, as [`drive`].
+pub fn drive_timed(
+    session: &mut Session,
+    port: &mut dyn Port,
+    trace: Trace<'_>,
+    answered: &mut dyn FnMut(Command, Duration),
+) -> Outcome {
     let mut buffer = [0u8; READ_CHUNK];
+    let mut asked: Option<(Command, usize, Instant)> = None;
     loop {
         match session.poll() {
             Step::Do(action) => {
                 if let Err(problem) = perform(&action, port, trace) {
                     return Outcome::Transport(problem);
+                }
+                if matches!(action, Action::Write(_)) {
+                    asked = session.outstanding().map(|command| (command, session.answers_accepted(), Instant::now()));
                 }
             }
             Step::Await { timeout_ms } => match port.read(&mut buffer, timeout_ms) {
@@ -146,12 +175,19 @@ pub fn drive(session: &mut Session, port: &mut dyn Port, trace: Trace<'_>) -> Ou
                 Ok(got) => {
                     trace(&format!("  <- {got} bytes"));
                     session.feed(&buffer[..got]);
+                    if let Some((command, before, at)) = asked
+                        && session.answers_accepted() > before
+                    {
+                        answered(command, at.elapsed());
+                        asked = None;
+                    }
                 }
                 Err(problem) => return Outcome::Transport(problem),
             },
             Step::Done { device_digest, encoding } => {
                 return Outcome::Verified { device_digest, encoding }
             }
+            Step::Identified { mac, revision } => return Outcome::Identified { mac, revision },
             Step::Failed(why) => return Outcome::Refused(why),
         }
     }
@@ -269,6 +305,27 @@ mod tests {
             0x10_0000,
             image.to_vec(),
         )
+    }
+
+    /// **THE TIMED LOOP REPORTS EACH ANSWER ONCE, IN THE ORDER OF THE REQUESTS, WITH THE TIME IT TOOK**:
+    /// the sync, the attach, the geometry, the declaration, each block and the digest, and the write
+    /// still reaches its verified finish.
+    #[test]
+    fn the_timed_loop_reports_each_answer_once_in_order() {
+        let image = vec![0x5D; 9000];
+        let mut port = Obliging { digest: lamella_esp_serial::md5_hex(&image), ..Obliging::default() };
+        let mut session = session_for(&image);
+        let mut answered = Vec::new();
+        let outcome = drive_timed(&mut session, &mut port, &mut |_| {}, &mut |command, took| {
+            answered.push((command as u8, took));
+        });
+        assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+        let blocks = image.len().div_ceil(4096);
+        let mut wanted = vec![Command::Sync as u8, Command::SpiAttach as u8, Command::SpiSetParams as u8, Command::FlashBegin as u8];
+        wanted.extend(std::iter::repeat_n(Command::FlashData as u8, blocks));
+        wanted.push(Command::SpiFlashMd5 as u8);
+        let commands: Vec<u8> = answered.iter().map(|(command, _)| *command).collect();
+        assert_eq!(commands, wanted);
     }
 
     /// The loop drives a session to a verified finish, and the digest comparison happens for real.

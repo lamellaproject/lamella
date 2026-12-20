@@ -16,7 +16,7 @@ sources = [
 ]
 notes = [
     "SERCOM4 IS NOT AVAILABLE TO A BOARD. The part carries six SERCOM instances and the configuration summary counts them '5+1', with its own note 1 reading 'SERCOM4 is internally connected to the AT86RF233'. Its pads are the radio's SPI and reach no package pin: MOSI PB30, SEL PB31, SCLK PC18, MISO PC19, all in section 5.2's internal-signal table rather than in Table 5-1.",
-    "PA10, PA11, PB16 and PB17 CANNOT BE CONFIGURED AS OUTPUTS -- section 5.2 states it in words, and the reason is that they are permanently connected to the RFCTRL inputs. They are not in the pad list below and a pin-map row naming one must be refused rather than accommodated.",
+    "PA10, PA11, PB16 and PB17 CANNOT BE CONFIGURED AS OUTPUTS -- section 5.2 states it in words: they are permanently connected to the RFCTRL inputs. They are not in the pad list below and a pin-map row naming one must be refused rather than accommodated.",
 ]
 
 [[parts]]

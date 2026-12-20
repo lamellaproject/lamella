@@ -5,7 +5,7 @@
 use crate::OpenFailure;
 use crate::{
     SerialTransport, TransferAck, abort_blocking, baked_image_checksum, deploy_image_blocking,
-    deployed_status_blocking, hello_blocking, start_execution,
+    deployed_status_blocking, hello_blocking, load_reporting, start_execution,
 };
 #[cfg(feature = "usb")]
 use crate::{UsbTransport, parse_usb_target};
@@ -476,23 +476,40 @@ impl WireHostBackend {
         Self::from_session(transport, hello.map_err(crate::failed_after_the_open)?, image, timeout)
     }
 
-    /// Open by a TARGET STRING: `usb` / `usb:<serial>` / `usb:<vid>:<pid>[:<serial>]` selects the native-USB
-    /// carrier (when the `usb` feature is on); anything else is a serial port name.
+    /// Open by a TARGET STRING: `usb` / `usb:<serial-number>` / `usb:<vid>:<pid>[:<serial-number>]` selects the native-USB
+    /// carrier (when the `usb` feature is on); a network address is refused before anything is opened
+    /// ([`Self::refusal`]); anything else is a serial port name.
     ///
     /// # Errors
-    /// As [`Self::open`].
+    /// As [`Self::open`], and [`Self::refusal`]'s refusal for a network address.
     pub fn open_target(
         target: &str,
         baud: u32,
         image: Vec<u8>,
         timeout: Duration,
     ) -> Result<Self, OpenFailure> {
+        if let Some(refused) = Self::refusal(target) {
+            return Err(refused);
+        }
         #[cfg(feature = "usb")]
         if target == "usb" || target.starts_with("usb:") {
             let (vid, pid, serial) = parse_usb_target(target);
             return Self::open_usb(vid, pid, serial.as_deref(), image, timeout);
         }
         Self::open(target, baud, image, timeout)
+    }
+
+    /// Why a debug host cannot take `target`, decided before anything is opened, read or built:
+    /// `target` is a network address, `tcp:` and an address or a bare `host:port`, as
+    /// [`crate::classify_target`] reads one. This backend reaches a board through a serial port or
+    /// through the board's own USB, and through no network, so the words say what it takes. `None`
+    /// for every other target.
+    #[must_use]
+    pub fn refusal(target: &str) -> Option<OpenFailure> {
+        (crate::classify_target(target) == crate::TargetKind::Tcp).then(|| OpenFailure {
+            error: TransportError::Carrier,
+            why: Some("the debugger takes a COM port or a usb target, not a network address".to_owned()),
+        })
     }
 
     /// HELLO `transport`, require the debug caps, and build the backend around it.
@@ -860,14 +877,46 @@ impl WireHostBackend {
         matches!(held, Ok(Some(checksum)) if checksum == want)
     }
 
-    /// Starts the deployed image HALTED at its entry, reads the entry stop, and arms the breakpoints the
-    /// client set before there was a session -- the whole of a launch after the image is in place.
+    /// Starts the deployed image HALTED at its entry, as [`Self::start_halted_from`] starts it.
     fn start_deployed(&mut self) -> Result<(), String> {
+        self.start_halted_from(exec::exec_source::DEPLOYED)
+    }
+
+    /// Loads the image into the memory of a board that keeps no program sent to it, and starts it from
+    /// there HALTED, as [`Self::start_halted_from`] starts it. The board's next reset clears it.
+    fn load_and_start(&mut self) -> Result<(), String> {
+        let seq = self.next_seq();
+        let loaded = load_reporting(
+            &mut *self.transport.borrow_mut(),
+            seq,
+            crate::load::LOAD_IMAGE,
+            &self.image,
+            8 * 1024,
+            self.timeout,
+            &mut |_| {},
+        );
+        match loaded {
+            Ok(TransferAck::Accepted) => {}
+            Ok(_) => return Err("the target could not take the image into its memory".to_string()),
+            Err(TransportError::Closed) => {
+                return Err("the target did not acknowledge the image as it was loaded".to_string());
+            }
+            Err(error) => {
+                return Err(format!("the image could not be loaded: {}", crate::link_failure(error)));
+            }
+        }
+        self.start_halted_from(exec::exec_source::LOADED)
+    }
+
+    /// Starts the image `source` names HALTED at its entry, reads the entry stop, and arms the
+    /// breakpoints the client set before there was a session -- the whole of a launch after the image is
+    /// in place.
+    fn start_halted_from(&mut self, source: u8) -> Result<(), String> {
         let seq = self.next_seq();
         start_execution(
             &mut *self.transport.borrow_mut(),
             seq,
-            exec::exec_source::DEPLOYED,
+            source,
             exec::exec_flags::START_HALTED,
             self.timeout,
         )
@@ -1411,6 +1460,11 @@ impl DebugBackend for WireHostBackend {
         match deployed {
             Ok(TransferAck::Accepted) => {}
             Ok(not_accepted) => return Err(not_accepted.describe(self.board())),
+            Err(TransportError::Refused { reason: lamella_wire::error::UNKNOWN_MESSAGE_TYPE, msg_type, .. })
+                if msg_type == lamella_runner::deploy::DEPLOY_IMAGE =>
+            {
+                return self.load_and_start();
+            }
             Err(TransportError::Closed) => {
                 return Err("the target did not acknowledge the image as it was sent".to_string());
             }
@@ -2097,6 +2151,65 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_on_a_board_that_keeps_no_program_loads_the_image_and_starts_it_there_halted() {
+        use lamella_runner::deploy::{DEPLOY_IMAGE, DEPLOY_STATUS, XFER_RESULT, xfer};
+        let (mut backend, shared) = live_session(0);
+        backend.session_live = false;
+        backend.timeout = Duration::from_secs(2);
+        backend.image = an_image(HELD);
+        let status = lamella_wire::error::unknown_message_type(DEPLOY_STATUS);
+        let image = lamella_wire::error::unknown_message_type(DEPLOY_IMAGE);
+        let matched: &[u8] = &[xfer::MATCHED];
+        let started: &[u8] = &[exec::ack::STARTED];
+        let entry: &[u8] = &[reason::ENTRY, 0, 0, 0, 0, 0, 0, 0, 0];
+        let no_frames: &[u8] = &[0, 0];
+        let error = lamella_wire::msg::ERROR;
+        queue_board_answers(
+            &shared,
+            &[
+                ANSWERED_IDLE,
+                (error, 2, &status),
+                (error, 3, &status),
+                (error, 3, &image),
+                (XFER_RESULT, 4, matched),
+                (exec::EXEC_ACK, 5, started),
+                (debug::EVT_STOPPED, 5, entry),
+                (debug::DBG_FRAMES, 6, no_frames),
+            ],
+        );
+        assert_eq!(backend.launch(), Ok(()));
+        let sent = sent_frames(&shared);
+        let types: Vec<u8> = sent.iter().map(|(msg_type, _)| *msg_type).collect();
+        assert_eq!(
+            types,
+            vec![debug::ABORT, DEPLOY_STATUS, DEPLOY_STATUS, DEPLOY_IMAGE, crate::load::LOAD_IMAGE, exec::EXEC, debug::DBG_STACK]
+        );
+        let loaded: Vec<u8> = sent
+            .iter()
+            .filter(|(msg_type, _)| *msg_type == crate::load::LOAD_IMAGE)
+            .flat_map(|(_, payload)| payload[8..].to_vec())
+            .collect();
+        assert_eq!(loaded, backend.image, "the whole image went to the board's memory");
+        let start = sent.iter().find(|(msg_type, _)| *msg_type == exec::EXEC).map(|(_, payload)| payload.clone());
+        assert_eq!(start, Some(vec![exec::exec_source::LOADED, exec::exec_flags::START_HALTED]), "from its memory, halted");
+    }
+
+    #[test]
+    fn a_launch_whose_deploy_is_refused_for_another_reason_loads_nothing() {
+        use lamella_runner::deploy::{DEPLOY_IMAGE, DEPLOY_STATUS};
+        let (mut backend, shared) = live_session(0);
+        backend.session_live = false;
+        backend.timeout = Duration::from_millis(200);
+        backend.image = an_image(HELD);
+        let status = lamella_wire::error::unknown_message_type(DEPLOY_STATUS);
+        let error = lamella_wire::msg::ERROR;
+        queue_board_answers(&shared, &[ANSWERED_IDLE, (error, 2, &status), (error, 3, &status), (error, 3, &status)]);
+        assert!(backend.launch().is_err());
+        let types = sent_types(&shared);
+        assert_eq!(types, vec![debug::ABORT, DEPLOY_STATUS, DEPLOY_STATUS, DEPLOY_IMAGE], "nothing loaded or started");
+    }
+
+    #[test]
     fn a_board_that_answers_no_abort_fails_the_launch_before_anything_is_sent() {
         let (mut backend, shared) = live_session(0);
         backend.session_live = false;
@@ -2641,6 +2754,30 @@ mod tests {
         for cut in 0..kids.len() - 1 {
             let _ = decode_children(&kids[..cut]);
         }
+    }
+
+    /// **A NETWORK ADDRESS IS REFUSED BEFORE ANYTHING IS OPENED**, in words that say what the debugger
+    /// takes, so a reader is sent to the target and not to a cable. Both spellings `classify_target`
+    /// reads as an address are refused, and nothing connects to the listener at that address.
+    #[test]
+    fn a_network_address_is_refused_before_anything_is_opened() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener on the loopback address");
+        listener.set_nonblocking(true).expect("a listener that does not wait");
+        let address = listener.local_addr().expect("the listener's address");
+        for target in [format!("tcp:{address}"), address.to_string()] {
+            let refused = WireHostBackend::open_target(&target, 115_200, Vec::new(), Duration::from_secs(1))
+                .err()
+                .unwrap_or_else(|| panic!("{target} was opened"));
+            assert_eq!(
+                crate::open_failure(refused),
+                "the debugger takes a COM port or a usb target, not a network address",
+                "{target}"
+            );
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "something connected to {address}"
+        );
     }
 }
 

@@ -42,13 +42,15 @@ namespace System.Collections
             used = 0;
         }
 
-        public int Count { get { return count; } }
+        public virtual int Count { get { return count; } }
 
-        public bool IsFixedSize { get { return false; } }
-        public bool IsReadOnly { get { return false; } }
+        internal int EntryCount { get { return count; } }
 
-        public bool IsSynchronized { get { return false; } }
-        public object SyncRoot { get { return this; } }
+        public virtual bool IsFixedSize { get { return false; } }
+        public virtual bool IsReadOnly { get { return false; } }
+
+        public virtual bool IsSynchronized { get { return false; } }
+        public virtual object SyncRoot { get { return this; } }
 
         private static void CheckKey(object key)
         {
@@ -151,10 +153,11 @@ namespace System.Collections
             used = used + 1;
         }
 
-        public bool Contains(object key) { CheckKey(key); return FindSlot(key) >= 0; }
-        public bool ContainsKey(object key) { CheckKey(key); return FindSlot(key) >= 0; }
+        // Contains asks ContainsKey, so a derived class that overrides ContainsKey answers both.
+        public virtual bool Contains(object key) { return ContainsKey(key); }
+        public virtual bool ContainsKey(object key) { CheckKey(key); return FindSlot(key) >= 0; }
 
-        public bool ContainsValue(object value)
+        public virtual bool ContainsValue(object value)
         {
             for (int i = 0; i < hashes.Length; i++)
             {
@@ -166,7 +169,7 @@ namespace System.Collections
             return false;
         }
 
-        public object this[object key]
+        public virtual object this[object key]
         {
             get
             {
@@ -181,13 +184,13 @@ namespace System.Collections
             }
         }
 
-        public void Add(object key, object value)
+        public virtual void Add(object key, object value)
         {
             CheckKey(key);
             Insert(key, value, true);
         }
 
-        public object Clone()
+        public virtual object Clone()
         {
             Hashtable copy = new Hashtable(count);
             for (int i = 0; i < hashes.Length; i++)
@@ -197,7 +200,7 @@ namespace System.Collections
             return copy;
         }
 
-        public void Remove(object key)
+        public virtual void Remove(object key)
         {
             CheckKey(key);
             int i = FindSlot(key);
@@ -209,7 +212,7 @@ namespace System.Collections
             version = version + 1;
         }
 
-        public void Clear()
+        public virtual void Clear()
         {
             if (count > 0) version = version + 1;
             for (int i = 0; i < hashes.Length; i++)
@@ -222,7 +225,7 @@ namespace System.Collections
             used = 0;
         }
 
-        public ICollection Keys
+        public virtual ICollection Keys
         {
             get
             {
@@ -231,7 +234,7 @@ namespace System.Collections
             }
         }
 
-        public ICollection Values
+        public virtual ICollection Values
         {
             get
             {
@@ -240,14 +243,16 @@ namespace System.Collections
             }
         }
 
-        public IDictionaryEnumerator GetEnumerator()
+        public virtual IDictionaryEnumerator GetEnumerator()
         {
             return new HashtableEnumerator(this, HashtableEnumerator.Entries);
         }
 
+        // The non-generic enumerator walks the entries itself, without a derived class's
+        // GetEnumerator, as .NET's does.
         IEnumerator IEnumerable.GetEnumerator()
         {
-            return GetEnumerator();
+            return new HashtableEnumerator(this, HashtableEnumerator.Entries);
         }
 
         internal int NextEntry(int slot)
@@ -262,17 +267,31 @@ namespace System.Collections
         internal object KeyAt(int slot) { return keys[slot]; }
         internal object ValueAt(int slot) { return values[slot]; }
 
-        public void CopyTo(System.Array array, int index)
+        // The room the array must have is the table's Count, read after the other checks, so a
+        // derived class's Count decides it, as on .NET.
+        public virtual void CopyTo(System.Array array, int index)
         {
-            CopyTo(array, index, HashtableEnumerator.Entries);
+            CheckCopyTarget(array, index);
+            if (index > array.Length - Count) throw new ArgumentException();
+            CopyEntries(array, index, HashtableEnumerator.Entries);
         }
 
         internal void CopyTo(System.Array array, int index, int kind)
         {
+            CheckCopyTarget(array, index);
+            if (index > array.Length - count) throw new ArgumentException();
+            CopyEntries(array, index, kind);
+        }
+
+        private static void CheckCopyTarget(System.Array array, int index)
+        {
             if ((object)array == null) throw new ArgumentNullException("array");
             if (array.Rank != 1) throw new ArgumentException("array");
             if (index < 0) throw new ArgumentOutOfRangeException("arrayIndex");
-            if (index > array.Length - count) throw new ArgumentException();
+        }
+
+        private void CopyEntries(System.Array array, int index, int kind)
+        {
             int n = 0;
             for (int i = 0; i < hashes.Length; i++)
             {

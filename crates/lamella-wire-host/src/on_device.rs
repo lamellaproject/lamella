@@ -129,7 +129,48 @@ pub enum Stored {
     /// The image was written: the board acknowledged every chunk of it, or, asked again after an
     /// acknowledgement did not arrive, it holds the image, verified.
     Written,
+    /// The board's firmware does not store programs, so for a run the program was loaded into the
+    /// board's RAM instead, to be started from there. The board's next reset clears it.
+    Loaded,
 }
+
+/// Why a store left the program on the board in no form, for a front end that says more than the
+/// sentence does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStored {
+    /// The board's firmware keeps no program sent to it: it refused the deploy as a request it does
+    /// not implement. The sentence says so and names no command; a run sends the program to the
+    /// board's memory instead.
+    KeepsNone(String),
+    /// Any other refusal or failure, in its own sentence.
+    Failed(String),
+}
+
+impl From<NotStored> for String {
+    fn from(not_stored: NotStored) -> Self {
+        match not_stored {
+            NotStored::KeepsNone(sentence) | NotStored::Failed(sentence) => sentence,
+        }
+    }
+}
+
+/// What a store is for, which decides what a board that keeps no program sent to it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    /// The program is to stay on the board and start at every reset, so a board that keeps none is
+    /// refused, and nothing is sent to its memory in its place.
+    Keep,
+    /// The program is to run now, so a board that keeps none is sent it to its memory.
+    Run,
+}
+
+/// What a run says once its program is loaded into the memory of a board that keeps no program sent to
+/// it, for a caller whose words are brief.
+pub const LOADED: &str = "Loaded the program into the board's RAM. The board's next reset clears it.";
+
+/// The sequence number a run's load goes out under when the board keeps no program sent to it: none of
+/// the store's other steps uses it, so a late answer to the refused deploy cannot be read as the load's.
+const LOAD_SEQ: u16 = 11;
 
 /// The sequence numbers [`store_image`]'s steps go out under. Each step waits for the answer to its
 /// own, so no two steps of one session may share one -- and none of these is a start's, which
@@ -149,7 +190,9 @@ const ASKED_AGAIN_SEQ: u16 = 10;
 /// 2. A board that already stores exactly this image, verified, is sent nothing.
 /// 3. Anything else is written in chunks sized for the carrier ([`deploy_chunk_len`]), and each
 ///    acknowledgement's CRC over the flash read back is compared with the CRC of what was sent,
-///    where the board offers that. A line is written each time another quarter of the image is in.
+///    where the board offers that. The deploy is said once the board has taken the first chunk, so
+///    a deploy the board refuses is never said, and a line is written each time another quarter of
+///    the image is in.
 ///    A board that reports its deploy window clears it before it answers the first chunk, so
 ///    where that clear is expected to take long enough to notice, over about 10 s, a line says so
 ///    before the wait, and how long the wait may last.
@@ -198,7 +241,8 @@ pub fn store_bundle_worded(
     out: &mut dyn Write,
     wording: Wording,
 ) -> Result<Stored, String> {
-    store_with_clock(transport, session, target, Artifact::Bundle(bundle), out, TIMEOUT, wording, Instant::now)
+    store_with_clock(transport, session, target, Artifact::Bundle(bundle), out, TIMEOUT, wording, Instant::now, Purpose::Keep)
+        .map_err(String::from)
 }
 
 /// The runtime a bundle is for, and the one format it is: what the board's HELLO must state for that
@@ -241,7 +285,79 @@ pub fn store_tagged_bundle_worded(
     out: &mut dyn Write,
     wording: Wording,
 ) -> Result<Stored, String> {
-    store_with_clock(transport, session, target, Artifact::Tagged(bundle, format), out, TIMEOUT, wording, Instant::now)
+    store_with_clock(transport, session, target, Artifact::Tagged(bundle, format), out, TIMEOUT, wording, Instant::now, Purpose::Keep)
+        .map_err(String::from)
+}
+
+/// [`store_image`], with a refusal that tells a board keeping no program sent to it apart from every
+/// other ([`NotStored::KeepsNone`]), for a front end that names its own way to run a program there.
+///
+/// # Errors
+/// As [`store_image`], each in its [`NotStored`].
+pub fn keep_image(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    image: &[u8],
+    out: &mut dyn Write,
+) -> Result<Stored, NotStored> {
+    store_with_clock(transport, session, target, Artifact::Image(image), out, TIMEOUT, Wording::Full, Instant::now, Purpose::Keep)
+}
+
+/// [`store_tagged_bundle`], its refusal told apart as [`keep_image`]'s is.
+///
+/// # Errors
+/// As [`store_image`], each in its [`NotStored`].
+pub fn keep_tagged_bundle(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    bundle: &[u8],
+    format: BundleFormat,
+    out: &mut dyn Write,
+) -> Result<Stored, NotStored> {
+    let artifact = Artifact::Tagged(bundle, format);
+    store_with_clock(transport, session, target, artifact, out, TIMEOUT, Wording::Full, Instant::now, Purpose::Keep)
+}
+
+/// Put `image` where the board at the other end of `transport` runs it from, for a run: stored, as
+/// [`store_image`] stores it, or, on a board that keeps no program sent to it, loaded into its memory
+/// ([`Stored::Loaded`]), which the board's next reset clears.
+///
+/// **ONLY A DEPLOY REFUSED AS A REQUEST THE BOARD DOES NOT IMPLEMENT IS LOADED INSTEAD**, and the
+/// refusal must name the deploy's own message: it costs one refused frame. Any other refusal of the
+/// deploy is said as [`store_image`] says it, and nothing is loaded.
+///
+/// # Errors
+/// As [`store_image`], and a load the board did not take.
+pub fn place_image_for_run(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    image: &[u8],
+    out: &mut dyn Write,
+    wording: Wording,
+) -> Result<Stored, String> {
+    store_with_clock(transport, session, target, Artifact::Image(image), out, TIMEOUT, wording, Instant::now, Purpose::Run)
+        .map_err(String::from)
+}
+
+/// [`place_image_for_run`] for a bundle of the runtime and format `format` names.
+///
+/// # Errors
+/// As [`place_image_for_run`].
+pub fn place_tagged_bundle_for_run(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    bundle: &[u8],
+    format: BundleFormat,
+    out: &mut dyn Write,
+    wording: Wording,
+) -> Result<Stored, String> {
+    let artifact = Artifact::Tagged(bundle, format);
+    store_with_clock(transport, session, target, artifact, out, TIMEOUT, wording, Instant::now, Purpose::Run)
+        .map_err(String::from)
 }
 
 /// What a store puts on a board: a baked C# image, or a Python bundle. The steps are the same, and
@@ -259,6 +375,30 @@ impl Artifact<'_> {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Image(bytes) | Self::Bundle(bytes) | Self::Tagged(bytes, _) => bytes,
+        }
+    }
+
+    /// The message whose chunks deploy this artifact: the one a board that keeps no program refuses.
+    fn deploy_message(&self) -> u8 {
+        match self {
+            Self::Image(_) => crate::deploy::DEPLOY_IMAGE,
+            Self::Bundle(_) | Self::Tagged(..) => crate::deploy::DEPLOY_BUNDLE,
+        }
+    }
+
+    /// The message whose chunks load this artifact into a board's memory for a run.
+    fn load_message(&self) -> u8 {
+        match self {
+            Self::Image(_) => crate::load::LOAD_IMAGE,
+            Self::Bundle(_) | Self::Tagged(..) => crate::load::LOAD_BUNDLE,
+        }
+    }
+
+    /// What the sentences call this artifact.
+    fn what(&self) -> &'static str {
+        match self {
+            Self::Image(_) => "image",
+            Self::Bundle(_) | Self::Tagged(..) => "program",
         }
     }
 
@@ -357,9 +497,18 @@ fn store_image_with_clock(
     wording: Wording,
     now: impl FnMut() -> Instant,
 ) -> Result<Stored, String> {
-    store_with_clock(transport, session, target, Artifact::Image(image), out, timeout, wording, now)
+    store_with_clock(transport, session, target, Artifact::Image(image), out, timeout, wording, now, Purpose::Keep)
+        .map_err(String::from)
 }
 
+/// How far [`store_said`] got: the program in place, or a board that keeps no program sent to it.
+enum Stage {
+    Done(Stored),
+    KeepsNone,
+}
+
+/// Put `artifact` on the board, for `purpose`, saying on `out` how it goes: [`store_said`], and for a
+/// board that keeps no program sent to it, the refusal a deploy gets or the load a run gets.
 #[allow(clippy::too_many_arguments)]
 fn store_with_clock(
     transport: &mut impl Transport,
@@ -370,7 +519,86 @@ fn store_with_clock(
     timeout: Duration,
     wording: Wording,
     mut now: impl FnMut() -> Instant,
-) -> Result<Stored, String> {
+    purpose: Purpose,
+) -> Result<Stored, NotStored> {
+    match store_said(transport, session, target, artifact, out, timeout, wording, &mut now) {
+        Ok(Stage::Done(stored)) => Ok(stored),
+        Err(sentence) => Err(NotStored::Failed(sentence)),
+        Ok(Stage::KeepsNone) => {
+            let board = the_board(board_name(session.identity.product_model));
+            match purpose {
+                Purpose::Keep => Err(NotStored::KeepsNone(format!(
+                    "The firmware on {board} does not support storing programs, so nothing was stored."
+                ))),
+                Purpose::Run => {
+                    let chunk_len = deploy_chunk_len(session, classify_target(target));
+                    load_for_run(transport, target, artifact, &board, chunk_len, out, timeout, wording, &mut now)
+                }
+            }
+        }
+    }
+}
+
+/// Load `artifact` into the memory of a board that keeps no program sent to it, for a run, saying on `out`
+/// how it goes; [`Stored::Loaded`] once the board has taken all of it.
+#[allow(clippy::too_many_arguments)]
+fn load_for_run(
+    transport: &mut impl Transport,
+    target: &str,
+    artifact: Artifact<'_>,
+    board: &str,
+    chunk_len: usize,
+    out: &mut dyn Write,
+    timeout: Duration,
+    wording: Wording,
+    mut now: impl FnMut() -> Instant,
+) -> Result<Stored, NotStored> {
+    let bytes = artifact.bytes();
+    let what = artifact.what();
+    if wording == Wording::Full {
+        let _ = writeln!(
+            out,
+            "The firmware on {board} does not support storing programs, so this run loads the {what} into the \
+             board's RAM. The board's next reset clears it."
+        );
+        let _ = out.flush();
+    }
+    let started = now();
+    let loaded =
+        crate::load_reporting(transport, LOAD_SEQ, artifact.load_message(), bytes, chunk_len, timeout, &mut |_| {});
+    match loaded {
+        Ok(TransferAck::Accepted) => {
+            if wording == Wording::Full {
+                let _ = writeln!(
+                    out,
+                    "Loaded {} B to {target} in {:.1} s",
+                    bytes.len(),
+                    now().duration_since(started).as_secs_f64()
+                );
+            } else {
+                let _ = writeln!(out, "{LOADED}");
+            }
+            Ok(Stored::Loaded)
+        }
+        Ok(_) => Err(NotStored::Failed(format!("{} could not take the {what} into its RAM.", capitalized(board)))),
+        Err(TransportError::Refused { reason, .. }) => {
+            Err(NotStored::Failed(format!("{target} refused the load into its RAM: {}", describe_refusal(reason))))
+        }
+        Err(error) => Err(NotStored::Failed(format!("the load to {target} failed: {}.", crate::link_failure(error)))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_said(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    artifact: Artifact<'_>,
+    out: &mut dyn Write,
+    timeout: Duration,
+    wording: Wording,
+    mut now: impl FnMut() -> Instant,
+) -> Result<Stage, String> {
     let image = artifact.bytes();
     if let Some(refusal) = artifact.format_refusal(session) {
         return Err(refusal.to_owned());
@@ -405,12 +633,10 @@ fn store_with_clock(
         if wording == Wording::Full {
             let _ = writeln!(out, "{} already stores this program, so nothing was sent.", capitalized(&board));
         }
-        return Ok(Stored::AlreadyThere);
+        return Ok(Stage::Done(Stored::AlreadyThere));
     }
     let chunk_len = deploy_chunk_len(session, classify_target(target));
-    if wording == Wording::Full {
-        let _ = writeln!(out, "Deploying {} B to {target}, {chunk_len} B per chunk", image.len());
-    } else if held.is_some() {
+    if wording == Wording::Brief && held.is_some() {
         let _ = writeln!(out, "{}", progress::ERASING);
     }
     let _ = out.flush();
@@ -438,6 +664,10 @@ fn store_with_clock(
                 }
             }
             DeployProgress::Acknowledged(written) => {
+                if acknowledged == 0 && wording == Wording::Full {
+                    let _ = writeln!(out, "Deploying {} B to {target}, {chunk_len} B per chunk", image.len());
+                    let _ = out.flush();
+                }
                 acknowledged = written;
                 if wording == Wording::Brief {
                     if let Some(line) = chunk_lines.completed(written, image.len(), now()) {
@@ -463,9 +693,14 @@ fn store_with_clock(
             } else {
                 let _ = writeln!(out, "{}", progress::COMPLETE);
             }
-            Ok(Stored::Written)
+            Ok(Stage::Done(Stored::Written))
         }
         Ok(not_accepted) => Err(format!("{}.", artifact.refused(not_accepted, name))),
+        Err(TransportError::Refused { reason: lamella_wire::error::UNKNOWN_MESSAGE_TYPE, msg_type, .. })
+            if msg_type == artifact.deploy_message() =>
+        {
+            Ok(Stage::KeepsNone)
+        }
         Err(TransportError::Refused { reason, .. }) => {
             Err(format!("{target} refused the deploy: {}", describe_refusal(reason)))
         }
@@ -493,7 +728,7 @@ fn store_with_clock(
                         }
                         let _ = writeln!(out, "{}", progress::COMPLETE);
                     }
-                    Ok(Stored::Written)
+                    Ok(Stage::Done(Stored::Written))
                 }
                 Ok(false) if wording == Wording::Brief => Err(format!("{} did not store the program.", capitalized(&board))),
                 Ok(false) => Err(format!(
@@ -715,8 +950,9 @@ impl RunEnd {
 ///
 /// **NO RESET, AND THAT IS WHAT KEEPS THE FIRST LINE.** A start by reset takes a board's own USB off
 /// the bus, and whatever the program printed before a host found the board again was lost. Started
-/// this way the board answers on the carrier this route is already reading. The session must have
-/// [`Capabilities::EXEC_NO_RESET`] ([`run_caps`] offers it).
+/// this way the board answers on the carrier this route is already reading. A stored program needs a
+/// session with [`Capabilities::EXEC_NO_RESET`] ([`run_caps`] offers it); a board that keeps no program
+/// sent to it is sent the image to its memory instead ([`place_image_for_run`]), and starts it from there.
 ///
 /// What the store and the start say goes to `say`; the program's standard output goes to `out`,
 /// and its standard error and debug channel to `err`.
@@ -735,8 +971,8 @@ pub fn run_scheduled(
     err: &mut dyn Write,
     watch: Watch<'_>,
 ) -> Result<RunEnd, String> {
-    store_image(transport, session, target, image, say)?;
-    start_scheduled(transport, target, say, out, err, watch)
+    let placed = place_image_for_run(transport, session, target, image, say, Wording::Full)?;
+    start_placed_worded(transport, session, target, placed, say, out, err, watch, Wording::Full, None)
 }
 
 /// The second half of [`run_scheduled`], for a program [`store_image`] has stored on the board at
@@ -772,18 +1008,71 @@ pub fn start_scheduled_worded(
     wording: Wording,
     introduction: Option<&str>,
 ) -> Result<RunEnd, String> {
+    start_and_follow(transport, target, Stored::Written, say, out, err, watch, wording, introduction)
+}
+
+/// Start and follow the program [`place_image_for_run`] or [`place_tagged_bundle_for_run`] put on the
+/// board at the other end of `transport`, whose HELLO `session` is: from the board's memory where it
+/// was loaded ([`Stored::Loaded`]), and otherwise the stored program, under the board's scheduler
+/// without a reset. `introduction` is said after the blank line before the program's output.
+///
+/// # Errors
+/// A stored program on a board that cannot start one without a reset, which then starts it at its next
+/// reset, and the start refusals of [`start_scheduled`]: each a sentence that names no command.
+#[allow(clippy::too_many_arguments)]
+pub fn start_placed_worded(
+    transport: &mut impl Transport,
+    session: &Negotiated,
+    target: &str,
+    placed: Stored,
+    say: &mut dyn Write,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    watch: Watch<'_>,
+    wording: Wording,
+    introduction: Option<&str>,
+) -> Result<RunEnd, String> {
+    if placed != Stored::Loaded && !session.caps.has(Capabilities::EXEC_NO_RESET) {
+        if wording == Wording::Brief {
+            return Err(format!("The program could not start on {target}: the board cannot start a stored program without a reset."));
+        }
+        return Err(format!(
+            "the program is stored on {target}, and the board cannot start a stored program without a \
+             reset. It starts at the board's next reset."
+        ));
+    }
+    start_and_follow(transport, target, placed, say, out, err, watch, wording, introduction)
+}
+
+/// Start what `placed` says is on the board, and follow it as [`start_placed_worded`] says.
+#[allow(clippy::too_many_arguments)]
+fn start_and_follow(
+    transport: &mut impl Transport,
+    target: &str,
+    placed: Stored,
+    say: &mut dyn Write,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    watch: Watch<'_>,
+    wording: Wording,
+    introduction: Option<&str>,
+) -> Result<RunEnd, String> {
     if watch.stop.is_some_and(|stop| stop()) {
         return Ok(RunEnd::Interrupted);
     }
-    if let Err(failure) = start_execution(
-        transport,
-        RUN_SEQ,
-        exec::exec_source::DEPLOYED,
-        exec::exec_flags::NO_RESET,
-        START_PATIENCE,
-    ) {
+    let (source, flags) = if placed == Stored::Loaded {
+        (exec::exec_source::LOADED, 0)
+    } else {
+        (exec::exec_source::DEPLOYED, exec::exec_flags::NO_RESET)
+    };
+    if let Err(failure) = start_execution(transport, RUN_SEQ, source, flags, START_PATIENCE) {
         if wording == Wording::Brief {
             return Err(format!("The program could not start on {target}: {failure}."));
+        }
+        if placed == Stored::Loaded {
+            return Err(format!(
+                "the program is loaded on {target}, and {failure}. The board's next reset clears it."
+            ));
         }
         return Err(format!(
             "the program is stored on {target}, and {failure}. It starts at the board's next reset."
@@ -926,6 +1215,10 @@ fn ended(run: &RunCollector) -> RunEnd {
 mod tests {
     use super::*;
 
+    /// A refusal a test board answers a deploy with, built from the deploy's sequence number, and the
+    /// words the placement is expected to start with.
+    type Refusal = (fn(u8) -> [u8; 2], &'static str);
+
     /// A target that answers the first frame it is sent with the frames `answer` builds.
     struct Answering {
         wire: lamella_wire::MemTransport,
@@ -1041,6 +1334,21 @@ mod tests {
         holds_bundle: bool,
         /// It answers every chunk that it could not write it.
         refusing: bool,
+        /// Its firmware does not store programs, like the firmware of a board that has RAM but no
+        /// flash. It refuses every deploy request as a request it does not implement, and it loads a
+        /// program into its RAM by `LOAD_IMAGE` or `LOAD_BUNDLE`. `loaded` holds what it loaded.
+        keeps_none: bool,
+        loaded: Vec<u8>,
+        /// The `ERROR` payload a board that keeps no program answers each deploy request with.
+        deploy_refusal: fn(u8) -> [u8; 2],
+        /// How many deploy chunks it refused, the `DEPLOY_STATUS` questions apart.
+        refused: usize,
+        /// The message each load chunk came by.
+        load_kinds: Vec<u8>,
+        /// Each `EXEC`'s payload. A board that keeps no program answers one with a start and then the
+        /// program's end, returning `exit`.
+        starts: Vec<Vec<u8>>,
+        exit: i32,
     }
 
     impl Storing {
@@ -1060,6 +1368,13 @@ mod tests {
                 heard: None,
                 holds_bundle: false,
                 refusing: false,
+                keeps_none: false,
+                loaded: Vec::new(),
+                deploy_refusal: lamella_wire::error::unknown_message_type,
+                refused: 0,
+                load_kinds: Vec::new(),
+                starts: Vec::new(),
+                exit: 0,
             }
         }
 
@@ -1101,6 +1416,32 @@ mod tests {
             }
             match msg_type {
                 crate::debug::ABORT => self.reply(exec::EXEC_ACK, seq, &[exec::ack::IDLE]),
+                crate::deploy::DEPLOY_STATUS | crate::deploy::DEPLOY_IMAGE | crate::deploy::DEPLOY_BUNDLE
+                    if self.keeps_none =>
+                {
+                    if msg_type != crate::deploy::DEPLOY_STATUS {
+                        self.refused += 1;
+                    }
+                    let refusal = (self.deploy_refusal)(msg_type);
+                    self.reply(lamella_wire::msg::ERROR, seq, &refusal);
+                }
+                crate::load::LOAD_IMAGE | crate::load::LOAD_BUNDLE if self.keeps_none => {
+                    self.load_kinds.push(msg_type);
+                    if payload[..4] == [0; 4] {
+                        self.loaded.clear();
+                    }
+                    self.loaded.extend_from_slice(&payload[8..]);
+                    self.reply(crate::load::XFER_RESULT, seq, &[crate::deploy::xfer::MATCHED]);
+                }
+                exec::EXEC if self.keeps_none => {
+                    self.starts.push(payload.to_vec());
+                    self.reply(exec::EXEC_ACK, seq, &[exec::ack::STARTED]);
+                    let mut stopped = vec![crate::debug::reason::DONE];
+                    stopped.extend_from_slice(&[0; 8]);
+                    stopped.extend_from_slice(&self.exit.to_le_bytes());
+                    stopped.push(0);
+                    self.reply(crate::debug::EVT_STOPPED, seq, &stopped);
+                }
                 crate::deploy::DEPLOY_STATUS => {
                     let mut answer = vec![0u8; 10];
                     if self.total > 0 && self.image.len() == self.total {
@@ -1349,7 +1690,8 @@ mod tests {
     /// [`store_bundle`], waiting `wait` for each answer.
     fn store_bundle_waiting(board: &mut Storing, bundle: &[u8], out: &mut Vec<u8>, wait: Duration) -> Result<Stored, String> {
         let session = storing_python_session();
-        store_with_clock(board, &session, "usb", Artifact::Bundle(bundle), out, wait, Wording::Full, Instant::now)
+        store_with_clock(board, &session, "usb", Artifact::Bundle(bundle), out, wait, Wording::Full, Instant::now, Purpose::Keep)
+            .map_err(String::from)
     }
 
     /// `len` bytes for a bundle: a bundle's magic and [`TEST_FORMAT`], then bytes whose content the
@@ -1374,7 +1716,7 @@ mod tests {
             let mut out = Vec::new();
             let bundle = bundle_of(1_000);
             let stored = store_with_clock(&mut board, &session, "usb", Artifact::Bundle(&bundle), &mut out,
-                Duration::from_secs(5), Wording::Full, Instant::now);
+                Duration::from_secs(5), Wording::Full, Instant::now, Purpose::Keep).map_err(String::from);
             assert_eq!(stored, Err(said.to_owned()), "a board stating {board_format:?}");
             assert_eq!(board.chunks, 0, "nothing was written");
             assert!(board.replies.take_sent().is_empty() && out.is_empty(), "and nothing was said or asked");
@@ -1416,7 +1758,7 @@ mod tests {
             let mut board = Storing::losing(usize::MAX, false);
             let mut out = Vec::new();
             let stored = store_with_clock(&mut board, &session, "usb", Artifact::Image(&bytes), &mut out,
-                Duration::from_secs(5), Wording::Full, Instant::now);
+                Duration::from_secs(5), Wording::Full, Instant::now, Purpose::Keep).map_err(String::from);
             assert_eq!(stored, Err(REBUILD_IMAGE.to_owned()), "{name}");
             assert_eq!(board.chunks, 0, "{name}: nothing was written");
             assert!(board.replies.take_sent().is_empty() && out.is_empty(), "{name}: nothing was said or asked");
@@ -1459,7 +1801,7 @@ mod tests {
             let mut out = Vec::new();
             let image = headed(0x1122_3344_5566_7788, 10_000);
             let stored = store_with_clock(&mut board, &session, "usb", Artifact::Image(&image), &mut out,
-                Duration::from_secs(5), Wording::Full, Instant::now);
+                Duration::from_secs(5), Wording::Full, Instant::now, Purpose::Keep).map_err(String::from);
             assert_eq!(stored, Err(said.to_owned()), "a board stating {board_format:?}");
             assert_eq!(board.chunks, 0, "nothing was written");
             assert!(board.replies.take_sent().is_empty() && out.is_empty(), "and nothing was said or asked");
@@ -1665,6 +2007,164 @@ mod tests {
         assert_eq!(stored, Ok(Stored::Written), "{out}");
         let said = "did not acknowledge a chunk of the deploy within 1 s; asked again";
         assert!(out.contains(said), "{out}");
+    }
+
+    /// The session for a board whose firmware does not store programs, such as a board that has RAM
+    /// but no flash. The board takes baked images, and it does not say that it can start a stored
+    /// program without a reset, because it stores none.
+    fn keeping_none_session() -> Negotiated {
+        storing_session()
+    }
+
+    /// **A RUN ON A BOARD THAT KEEPS NO PROGRAM SENT TO IT LOADS THE IMAGE INTO ITS MEMORY AND STARTS IT
+    /// FROM THERE**, with one refused deploy frame: the route the MCP server's run takes
+    /// ([`run_scheduled`]), and the CLI's through [`place_image_for_run`] and [`start_placed_worded`].
+    #[test]
+    fn a_run_on_a_board_that_keeps_no_program_loads_it_and_starts_it_from_its_memory() {
+        let image = headed(42, 10_000);
+        let mut board = Storing { keeps_none: true, exit: 7, ..Storing::losing(usize::MAX, false) };
+        let session = keeping_none_session();
+        assert!(!session.caps.has(Capabilities::EXEC_NO_RESET));
+        let (mut said, mut out, mut err) = (Vec::new(), Vec::new(), Vec::new());
+        let end = run_scheduled(&mut board, &session, "usb", &image, &mut said, &mut out, &mut err, Watch::to_the_end());
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(end, Ok(RunEnd::Done(7)), "{said}");
+        assert_eq!(board.refused, 1, "one refused deploy frame");
+        assert_eq!(board.chunks, 0, "nothing was written to its flash");
+        assert_eq!(board.loaded, image, "the whole image went to its memory");
+        assert_eq!(board.load_kinds.iter().filter(|&&kind| kind != crate::load::LOAD_IMAGE).count(), 0);
+        assert_eq!(board.starts, vec![vec![exec::exec_source::LOADED, 0]], "started from its memory");
+        assert!(
+            said.contains(
+                "The firmware on the board does not support storing programs, so this run loads the image into \
+                 the board's RAM. The board's next reset clears it."
+            ),
+            "{said}"
+        );
+        assert!(said.contains("Loaded 10000 B to usb in "), "{said}");
+    }
+
+    /// **"DEPLOYING" IS SAID ONLY ONCE THE BOARD HAS TAKEN THE FIRST CHUNK**, since a line that names an
+    /// action must be true when it is said. A board that keeps no program sent to it refuses the deploy,
+    /// so a run says the load's lines and a deploy the refusal, and neither says "Deploying"; nor does a
+    /// store whose first chunk the board answers that it could not write. A board that takes the first
+    /// chunk is told of the deploy after that chunk's answer, once, and before the first quarter.
+    #[test]
+    fn deploying_is_said_only_once_the_board_has_taken_the_first_chunk() {
+        let image = headed(42, 10_000);
+        let mut board = Storing { keeps_none: true, ..Storing::losing(usize::MAX, false) };
+        let mut out = Vec::new();
+        let placed = place_image_for_run(&mut board, &keeping_none_session(), "usb", &image, &mut out, Wording::Full);
+        let said = String::from_utf8(out).unwrap();
+        assert_eq!(placed, Ok(Stored::Loaded), "{said}");
+        assert!(!said.contains("Deploying"), "a run that loaded the image: {said}");
+
+        let refusing = [
+            Storing { keeps_none: true, ..Storing::losing(usize::MAX, false) },
+            Storing { refusing: true, ..Storing::losing(usize::MAX, false) },
+        ];
+        for mut board in refusing {
+            let mut out = Vec::new();
+            let stored = store_image(&mut board, &storing_session(), "usb", &image, &mut out);
+            let said = String::from_utf8(out).unwrap();
+            assert!(stored.is_err(), "{said}");
+            assert!(!said.contains("Deploying"), "a deploy the board refused: {said}");
+        }
+
+        let out = Shared::default();
+        let mut board = Storing { watching: Some(out.clone()), ..Storing::slow_to_answer(0, Duration::from_millis(50)) };
+        let mut written = out.clone();
+        let stored = store_image_within(&mut board, &storing_session(), "usb", &image, &mut written,
+            Duration::from_secs(5), Wording::Full);
+        let said = out.text();
+        assert_eq!(stored, Ok(Stored::Written), "{said}");
+        let heard = board.heard.expect("the board answered the first chunk late");
+        assert!(!heard.contains("Deploying"), "said before the first chunk's answer: {heard}");
+        let line = "Deploying 10000 B to usb, 8192 B per chunk\n";
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        let after = said.find(line).map(|at| &said[at + line.len()..]);
+        assert!(after.is_some_and(|rest| rest.starts_with("   75%  8192 B")), "said just before the first quarter: {said}");
+    }
+
+    /// **A BUNDLE IS LOADED BY ITS OWN MESSAGE**: `LOAD_BUNDLE`, after its `DEPLOY_BUNDLE` is refused, and
+    /// a brief run says the one line [`LOADED`].
+    #[test]
+    fn a_bundle_run_on_a_board_that_keeps_no_program_is_loaded_by_load_bundle() {
+        let bundle = bundle_of(1_000);
+        let mut board = Storing { keeps_none: true, ..Storing::losing(usize::MAX, false) };
+        let format = BundleFormat {
+            tier: lamella_wire::msg::tier::PYTHON,
+            format: lamella_py_bytecode::BUNDLE_FORMAT_VERSION,
+        };
+        let mut out = Vec::new();
+        let placed = place_tagged_bundle_for_run(&mut board, &storing_python_session(), "usb", &bundle, format, &mut out, Wording::Brief);
+        assert_eq!(placed, Ok(Stored::Loaded), "{}", String::from_utf8_lossy(&out));
+        assert_eq!(board.loaded, bundle);
+        assert!(!board.load_kinds.is_empty() && board.load_kinds.iter().all(|&kind| kind == crate::load::LOAD_BUNDLE));
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{LOADED}\n"));
+    }
+
+    /// **ONLY A DEPLOY REFUSED AS UNIMPLEMENTED, BY ITS OWN MESSAGE, IS LOADED INSTEAD**: a board whose
+    /// debug session another connection holds, and one whose refusal names another message, are said as
+    /// a deploy says them, and nothing is loaded.
+    #[test]
+    fn only_a_deploy_refused_as_unimplemented_by_its_own_message_is_loaded_instead() {
+        let other_reasons: [Refusal; 2] = [
+            (|_| lamella_wire::error::session_held(2), "usb refused the deploy: another connection already holds"),
+            (
+                |_| lamella_wire::error::unknown_message_type(crate::deploy::DEPLOY_STATUS),
+                "usb refused the deploy: the board's firmware does not support this request",
+            ),
+        ];
+        for (refusal, said) in other_reasons {
+            let image = headed(42, 10_000);
+            let mut board = Storing { keeps_none: true, deploy_refusal: refusal, ..Storing::losing(usize::MAX, false) };
+            let mut out = Vec::new();
+            let placed = place_image_for_run(&mut board, &keeping_none_session(), "usb", &image, &mut out, Wording::Full);
+            assert!(matches!(&placed, Err(why) if why.starts_with(said)), "{placed:?}");
+            assert!(board.loaded.is_empty() && board.load_kinds.is_empty(), "nothing was loaded");
+        }
+    }
+
+    /// **A STORED PROGRAM NEEDS A START WITHOUT A RESET; A LOADED ONE DOES NOT.** On a board that states no
+    /// such start, a stored program is left to start at the board's next reset and nothing is sent, while a
+    /// loaded one is started from the board's memory.
+    #[test]
+    fn a_stored_program_needs_a_start_without_a_reset_and_a_loaded_one_does_not() {
+        let session = keeping_none_session();
+        let mut board = Storing { keeps_none: true, ..Storing::losing(usize::MAX, false) };
+        let (mut said, mut out, mut err) = (Vec::new(), Vec::new(), Vec::new());
+        let stored = start_placed_worded(&mut board, &session, "usb", Stored::Written, &mut said, &mut out, &mut err,
+            Watch::to_the_end(), Wording::Full, None);
+        assert_eq!(
+            stored,
+            Err("the program is stored on usb, and the board cannot start a stored program without a reset. It \
+                 starts at the board's next reset."
+                .to_owned())
+        );
+        assert!(board.starts.is_empty(), "nothing was started");
+        let loaded = start_placed_worded(&mut board, &session, "usb", Stored::Loaded, &mut said, &mut out, &mut err,
+            Watch::to_the_end(), Wording::Full, None);
+        assert_eq!(loaded, Ok(RunEnd::Done(0)));
+        assert_eq!(board.starts, vec![vec![exec::exec_source::LOADED, 0]]);
+    }
+
+    /// **A DEPLOY TO A BOARD THAT KEEPS NO PROGRAM SENT TO IT SAYS SO, AND SENDS NOTHING TO ITS MEMORY**:
+    /// the board refuses the deploy as a request it does not implement, and a program meant to stay on
+    /// the board is not run from its memory in its place.
+    #[test]
+    fn a_deploy_to_a_board_that_keeps_no_program_says_so_and_loads_nothing() {
+        let image = headed(42, 10_000);
+        let mut board = Storing { keeps_none: true, ..Storing::losing(usize::MAX, false) };
+        let mut out = Vec::new();
+        let stored = store_image(&mut board, &storing_session(), "usb", &image, &mut out);
+        assert_eq!(
+            stored,
+            Err("The firmware on the board does not support storing programs, so nothing was stored.".to_owned()),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(board.loaded.is_empty(), "nothing went to the board's memory");
     }
 
     /// A carrier carrying the frames a board sent, which records what the host sends and answers
@@ -1922,6 +2422,26 @@ mod tests {
         assert_eq!(store_image_worded(&mut board, &session, "usb", &image, &mut again, Wording::Brief), Ok(Stored::AlreadyThere));
         assert!(again.is_empty(), "a stored image needs no erase");
         assert_eq!(board.chunks, 2, "nothing was sent on the unchanged run");
+    }
+
+    /// **THE ERASE LINE IS THE BRIEF WORDING'S**: a full store over a board that holds another program,
+    /// verified, says nothing before the board answers the first chunk, then the deploy, and no erase
+    /// line, since its own lines already say what the board takes.
+    #[test]
+    fn a_full_store_over_another_program_says_the_deploy_and_no_erase_line() {
+        let image = headed(0x1122_3344_5566_7788, 10_000);
+        let out = Shared::default();
+        let mut board = Storing {
+            image: headed(7, 256), total: 256,
+            watching: Some(out.clone()),
+            ..Storing::slow_to_answer(0, Duration::from_millis(30))
+        };
+        let session = storing_session();
+        assert_eq!(store_image_worded(&mut board, &session, "usb", &image, &mut out.clone(), Wording::Full), Ok(Stored::Written));
+        let said = out.text();
+        assert_eq!(board.heard.as_deref(), Some(""), "nothing is said before the first chunk's answer: {said}");
+        assert!(said.starts_with("Deploying 10000 B to usb, 8192 B per chunk\n"), "{said}");
+        assert!(!said.contains("Erasing"), "{said}");
     }
 
     /// Without a verified prior program, status cannot establish that any sector needs an erase.

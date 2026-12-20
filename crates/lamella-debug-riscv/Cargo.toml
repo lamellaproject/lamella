@@ -1,0 +1,33 @@
+[package]
+name = "lamella-debug-riscv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "An on-device DebugBackend for RISC-V: drives a hart through the RISC-V Debug Module, so the lamella-dap adapter (and VS Code) can debug code running on a RISC-V chip."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lamella-debug-backend = { path = "../lamella-debug-backend" }
+# The program's source map and names, composed from its ELF by the same reader the Cortex-M backend
+# uses, so the two backends map addresses to source alike.
+lamella-debug-device = { path = "../lamella-debug-device" }
+# The program's `.debug_frame`, read the same way the Cortex-M backend reads it.
+lamella-dwarf = { path = "../lamella-dwarf" }
+# The program's console ring, followed while the hart runs, by the one reader every follower uses;
+# and the words for the code a board gives a program it stopped.
+lamella-probe-console = { path = "../lamella-probe-console" }
+lamella-exit-codes = { path = "../lamella-exit-codes" }
+lamella-probe-core = { path = "../lamella-probe-core" }
+lamella-riscv-debug = { path = "../lamella-riscv-debug" }
+
+# NO CHIP AND NO PROBE. What a chip needs around a halt, such as stopping its watchdogs, comes in
+# through `HaltHook`; the probe that reaches the Debug Module is whatever `DebugTransport` link the
+# caller opened.
+
+[dev-dependencies]
+lamella-riscv-debug = { path = "../lamella-riscv-debug", features = ["sim"] }

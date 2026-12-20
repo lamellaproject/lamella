@@ -7,6 +7,7 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
+use lamella_net_core::local_ports::LocalPorts;
 use lamella_net_core::{Interest, NetBackend, NetResult, SocketHandle};
 
 use crate::WincControl;
@@ -22,9 +23,6 @@ const PUMP_BATCH: usize = 8;
 /// on-air receives all posted finite windows, while an "infinite" 0xFFFFFFFF is untested
 /// against this firmware -- and a timeout status is benign anyway (the next receive re-posts).
 const RECV_TIMEOUT_MS: u32 = 60_000;
-/// The first pseudo-ephemeral local port for port-0 binds (the module reports no ephemeral
-/// choice back, so the host picks explicitly; the IANA dynamic range).
-const EPHEMERAL_FIRST: u16 = 49152;
 
 /// Construction-time knobs.
 #[derive(Clone, Debug)]
@@ -177,7 +175,10 @@ pub struct WincNet<B: ModuleBus, C: WincControl> {
     /// The IRQN pacing counter: polls between IRQ assertions are skipped, with every 64th
     /// forced as a liveness net.
     idle: u32,
-    next_ephemeral: u16,
+    /// The ports of sockets bound to port 0. The module does not report a port that it chooses, so
+    /// this backend chooses one and names it in the bind command. An outgoing connection's local port
+    /// is the module's own choice.
+    local_ports: LocalPorts,
 }
 
 impl<B: ModuleBus, C: WincControl> core::fmt::Debug for WincNet<B, C> {
@@ -190,7 +191,11 @@ impl<B: ModuleBus, C: WincControl> WincNet<B, C> {
     /// Wraps an already-running module link (SPI protocol initialized, firmware booted, Wi-Fi
     /// joined). `now_ms` is the embedder's monotonic millisecond clock -- deadlines only, never
     /// slept on directly (waits pace through [`WincControl::delay_ms`]).
-    pub fn new(bus: B, ctrl: C, now_ms: fn() -> u64, config: WincNetConfig) -> Self {
+    ///
+    /// `random_seed` chooses the port of the first socket that is bound to port 0. Give every backend
+    /// a different seed, also after a reset of the board. With the same seed as before, that socket
+    /// gets the same port as the one before it, and so it can receive what was sent to that one.
+    pub fn new(bus: B, ctrl: C, now_ms: fn() -> u64, config: WincNetConfig, random_seed: u64) -> Self {
         Self {
             bus,
             ctrl,
@@ -207,7 +212,7 @@ impl<B: ModuleBus, C: WincControl> WincNet<B, C> {
             defer_close: Vec::new(),
             just_acked: false,
             idle: 0,
-            next_ephemeral: EPHEMERAL_FIRST,
+            local_ports: LocalPorts::new(random_seed),
         }
     }
 
@@ -647,14 +652,20 @@ impl<B: ModuleBus, C: WincControl> WincNet<B, C> {
         result
     }
 
-    fn alloc_ephemeral(&mut self) -> u16 {
-        let port = self.next_ephemeral;
-        self.next_ephemeral = if self.next_ephemeral == u16::MAX {
-            EPHEMERAL_FIRST
-        } else {
-            self.next_ephemeral + 1
-        };
-        port
+    /// The port that a socket is bound to: the one the program names, or, when it names 0, the next
+    /// one that no listener and no datagram socket has. `None` when every port is in use.
+    fn bound_port(&mut self, port: u16) -> Option<u16> {
+        if port != 0 {
+            return Some(port);
+        }
+        let open = &self.open;
+        self.local_ports.take(|port| {
+            open.values().any(|socket| match &socket.kind {
+                Kind::Listener(listener) => listener.port == port,
+                Kind::Udp(udp) => udp.port == port,
+                Kind::Tcp(_) => false,
+            })
+        })
     }
 
     fn close_all(&mut self) {
@@ -680,7 +691,6 @@ impl<B: ModuleBus, C: WincControl> WincNet<B, C> {
         self.by_sock[index] = None;
         self.generation[index] = self.generation[index].wrapping_add(1);
         self.table.release(open.sock);
-        self.watch.retain(|(watched, _)| *watched != handle);
     }
 
     fn addr4(addr: &[u8]) -> Option<[u8; 4]> {
@@ -768,11 +778,13 @@ impl<B: ModuleBus, C: WincControl> NetBackend for WincNet<B, C> {
             return NetResult::Error;
         };
         self.pump_now();
+        let Some(port) = self.bound_port(port) else {
+            return NetResult::Error;
+        };
         let Some(sock) = self.table.claim_tcp() else {
             return NetResult::Error;
         };
         let session = self.table.next_session();
-        let port = if port == 0 { self.alloc_ephemeral() } else { port };
         let cmd = socket::bind_cmd(sock, &SockAddr { port, ip }, session);
         if self.post(socket::CMD_BIND, &cmd, None).is_err() {
             self.table.release(sock);
@@ -914,11 +926,13 @@ impl<B: ModuleBus, C: WincControl> NetBackend for WincNet<B, C> {
             return NetResult::Error;
         };
         self.pump_now();
+        let Some(port) = self.bound_port(port) else {
+            return NetResult::Error;
+        };
         let Some(sock) = self.table.claim_udp() else {
             return NetResult::Error;
         };
         let session = self.table.next_session();
-        let port = if port == 0 { self.alloc_ephemeral() } else { port };
         let cmd = socket::bind_cmd(sock, &SockAddr { port, ip }, session);
         if self.post(socket::CMD_BIND, &cmd, None).is_err() {
             self.table.release(sock);
@@ -1280,9 +1294,24 @@ mod tests {
     }
 
     fn net_with(grace: u64) -> (WincNet<FakeBus, FakeCtrl>, Rc<RefCell<FakeState>>) {
+        seeded_net(grace, 0x1234_5678_9abc_def0)
+    }
+
+    /// The backend that a board makes for one run of a program, with the random number it draws for
+    /// it.
+    fn seeded_net(
+        grace: u64,
+        random_seed: u64,
+    ) -> (WincNet<FakeBus, FakeCtrl>, Rc<RefCell<FakeState>>) {
         let state = Rc::new(RefCell::new(FakeState::new()));
         let config = WincNetConfig { would_block_grace_ms: grace, ..WincNetConfig::default() };
-        let net = WincNet::new(FakeBus(state.clone()), FakeCtrl(state.clone()), fake_now, config);
+        let net = WincNet::new(
+            FakeBus(state.clone()),
+            FakeCtrl(state.clone()),
+            fake_now,
+            config,
+            random_seed,
+        );
         (net, state)
     }
 
@@ -1564,12 +1593,13 @@ mod tests {
     fn udp_binds_sends_and_receives_datagrams() {
         let (mut net, state) = net_with(0);
         let udp = ready(net.udp_bind(&[0, 0, 0, 0], 0));
-        assert_eq!(net.local_port(udp), Some(49152));
+        let port = net.local_port(udp).expect("the port this backend chose");
+        assert!(port >= 49152, "{port} is not in the dynamic range");
         {
             let s = state.borrow();
             assert_eq!(s.sent[0].opcode, socket::CMD_BIND);
             assert_eq!(s.sent[0].body[8], 7);
-            assert_eq!([s.sent[0].body[2], s.sent[0].body[3]], 49152u16.to_be_bytes());
+            assert_eq!([s.sent[0].body[2], s.sent[0].body[3]], port.to_be_bytes());
         }
         state.borrow_mut().stage_ip(socket::CMD_BIND, &[7, 0, 1, 0]);
 
@@ -1597,6 +1627,36 @@ mod tests {
         assert_eq!(&sender[..4], &[10, 0, 0, 2]);
     }
 
+    /// The port of the first UDP socket that a program binds to port 0, in a run with `random_seed`.
+    fn first_udp_port(random_seed: u64) -> u16 {
+        let (mut net, _state) = seeded_net(0, random_seed);
+        let udp = ready(net.udp_bind(&[0, 0, 0, 0], 0));
+        net.local_port(udp).expect("the port this backend chose")
+    }
+
+    #[test]
+    fn the_next_run_of_a_program_binds_another_port() {
+        assert_ne!(first_udp_port(0x0123_4567_89ab_cdef), first_udp_port(0xfedc_ba98_7654_3210));
+    }
+
+    /// A port that a program bound a socket to itself, or listens on, is not handed out to another
+    /// socket.
+    #[test]
+    fn a_port_the_program_chose_itself_is_not_handed_out() {
+        const SEED: u64 = 0x5eed;
+        let port = first_udp_port(SEED);
+
+        let (mut net, _state) = seeded_net(0, SEED);
+        let _own = ready(net.udp_bind(&[0, 0, 0, 0], port));
+        let udp = ready(net.udp_bind(&[0, 0, 0, 0], 0));
+        assert_ne!(net.local_port(udp), Some(port));
+
+        let (mut net, _state) = seeded_net(0, SEED);
+        let _server = ready(net.tcp_listen(&[0, 0, 0, 0], port, 1));
+        let other = ready(net.tcp_listen(&[0, 0, 0, 0], 0, 1));
+        assert_ne!(net.local_port(other), Some(port));
+    }
+
     #[test]
     fn poll_reports_registered_readiness_only() {
         let (mut net, state) = net_with(0);
@@ -1612,6 +1672,23 @@ mod tests {
 
         net.deregister(handle);
         assert!(net.poll(Some(0)).is_empty(), "an unwatched socket never reports");
+    }
+
+    /// A socket that the program closes while a thread waits on it is reported, and what the thread then tries again
+    /// fails, as on the other backends.
+    #[test]
+    fn a_socket_closed_under_a_waiting_thread_is_reported() {
+        let (mut net, state) = net_with(0);
+        let handle = connected(&mut net, &state);
+        let mut buf = [0u8; 8];
+        assert_would_block(net.recv(handle, &mut buf));
+        net.register(handle, Interest::Read);
+        assert!(net.poll(Some(0)).is_empty());
+        net.close(handle);
+        assert_eq!(net.poll(Some(0)), alloc::vec![handle]);
+        net.deregister(handle);
+        assert!(net.poll(Some(0)).is_empty());
+        assert_error(net.recv(handle, &mut buf));
     }
 
     #[test]

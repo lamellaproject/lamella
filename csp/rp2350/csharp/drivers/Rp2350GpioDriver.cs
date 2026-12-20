@@ -36,10 +36,10 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// <summary>Reserves the bank-0 pins whose bits are set, so <c>SetPinMode</c> refuses them. A board
     /// passes the lines it must keep -- its debug transport, a fixed peripheral's control pin --
     /// because only the board knows which those are.</summary>
-    /// <remarks>The Pico 2 W is why this exists on this family. Its wireless part sits on GP23,
-    /// GP24, GP25 and GP29, and GP25 is the pin that drives the user LED on a Pico 2. So the line
-    /// that blinks a Pico 2 asserts the radio's chip select on a Pico 2 W, from identical source and
-    /// with nothing to see.</remarks>
+    /// <remarks>A board may wire a radio to GP23, GP24, GP25 and GP29, while a board without a radio
+    /// may drive its user LED from GP25. Then a program that blinks that LED asserts the radio's chip
+    /// select when it runs on a board with the radio, and nothing visible happens. A board that wires
+    /// a radio reserves those pins.</remarks>
     public Rp2350GpioDriver(uint reserved) : this(reserved, new int[0], new int[0]) { }
 
     /// <summary>Reserves the pins whose bits are set, as <see cref="Rp2350GpioDriver(uint)"/> does,
@@ -49,10 +49,9 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// neither drives the line nor loads it. Where the other holds the net, it is left as it is, so
     /// one pad can read what the other drives; a second driver on the net, or a pull against the other's
     /// pull, is refused.</summary>
-    /// <remarks>The Pimoroni Pico Plus 2 boards are why. Their header positions 26 to 28 reach
-    /// GPIO26 to GPIO28 and, through 1k, the converter's pads GPIO40 to GPIO42. A pad keeps its
-    /// reset pull-down until something configures it, so without this a pulled-up input on one of
-    /// those positions sits well below the rail.</remarks>
+    /// <remarks>A board may wire one header position to two pads, such as GPIO26 directly and GPIO40
+    /// through 1k. A pad keeps its reset pull-down until something configures it, so without this a
+    /// pulled-up input on such a position sits well below the rail.</remarks>
     /// <exception cref="System.ArgumentException">The two arrays differ in length.</exception>
     public Rp2350GpioDriver(uint reserved, int[] pairedPins, int[] partnerPads)
         : this(reserved, 0u, pairedPins, partnerPads) { }
@@ -60,7 +59,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// <summary>Reserves pins of both banks and pairs pads, as
     /// <see cref="Rp2350GpioDriver(uint, int[], int[])"/> does: <paramref name="reservedBank1"/> holds GP32
     /// in bit 0 and GP47 in bit 15.</summary>
-    /// <remarks>The Pimoroni boards wire their PSRAM's chip select to GP47, in bank 1, and a program that
+    /// <remarks>A board may wire a PSRAM's chip select to a bank 1 pin such as GP47, and a program that
     /// took that line would stop the memory the PSRAM serves.</remarks>
     /// <exception cref="System.ArgumentException">The two arrays differ in length.</exception>
     public Rp2350GpioDriver(uint reserved, uint reservedBank1, int[] pairedPins, int[] partnerPads)
@@ -89,7 +88,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
         _inte0 = Rp2350Instances.IO_BANK0_BASE + Rp2350IoBank0Layout.PROC0_INTE0_OFF;
     }
 
-    protected override int PinCount
+    protected internal override int PinCount
     {
         get
         {
@@ -104,12 +103,12 @@ internal sealed class Rp2350GpioDriver : GpioDriver
 
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> is not a GPIO of
     /// this chip's package.</exception>
-    protected override void OpenPin(int pinNumber)
+    protected internal override void OpenPin(int pinNumber)
     {
         CheckPin(pinNumber);
     }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         if (pinNumber < 0 || pinNumber >= PinCount) return;
         if (IsReserved(pinNumber)) return;
@@ -165,7 +164,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// <exception cref="System.InvalidOperationException">The board wires the pin and a second pad to one net,
     /// and the mode would drive that net while the second pad drives it, or would pull it against the second
     /// pad's pull. The message names both pads, and nothing is written.</exception>
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         CheckPin(pinNumber);
         if (IsReserved(pinNumber))
@@ -197,27 +196,27 @@ internal sealed class Rp2350GpioDriver : GpioDriver
         return -1;
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         CheckBank1(pinNumber);
         return (Mmio.Read32(BankOf(_sioOe, pinNumber)) & MaskOf(pinNumber)) != 0u ? PinMode.Output : PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode) { return true; }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         CheckBank1(pinNumber);
         return (int)((Mmio.Read32(BankOf(_sioIn, pinNumber)) >> (pinNumber & 31)) & 1u);
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         CheckBank1(pinNumber);
         Mmio.Write32(BankOf((bool)value ? _sioOutSet : _sioOutClr, pinNumber), MaskOf(pinNumber));
     }
 
-    protected override void Toggle(int pinNumber)
+    protected internal override void Toggle(int pinNumber)
     {
         CheckBank1(pinNumber);
         Mmio.Write32(BankOf(_sioOutXor, pinNumber), MaskOf(pinNumber));
@@ -235,7 +234,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// this chip's package.</exception>
     /// <exception cref="System.ArgumentException"><paramref name="pinNumber"/> is reserved by the board, or
     /// <paramref name="eventTypes"/> names neither a rising nor a falling edge.</exception>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
         CheckPin(pinNumber);
@@ -263,7 +262,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// and disables the pin's edge interrupt once no callback remains on it.</summary>
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> is not a GPIO of
     /// this chip's package.</exception>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
         CheckPin(pinNumber);
         PinEvents.Unregister(pinNumber, callback);

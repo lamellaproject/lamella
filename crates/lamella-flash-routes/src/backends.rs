@@ -13,7 +13,8 @@ use lamella_cmsis_dap_sam::{
 };
 use lamella_cmsis_dap_stm32::{
     STM32C0_DBGMCU_IDCODE, STM32C0_DOUBLE_WORD, STM32C0_ERASED_VALUE, STM32C0_FLASH_BASE,
-    STM32C0_FLASH_SIZE_REG, STM32C0_PAGE, STM32C0_PARTS, STM32F7_DBG_IWDG_STOP,
+    STM32C0_FLASH_SIZE_REG, STM32C0_PAGE, STM32C0_PARTS, STM32F0_DBGMCU_IDCODE, STM32F0_FLASH_BASE,
+    STM32F0_FLASH_SIZE_REG, STM32F0_PAGE, STM32F0_PARTS, STM32F7_DBG_IWDG_STOP,
     STM32F7_DBG_WWDG_STOP, STM32F7_DBGMCU_APB1_FZ, STM32F7_DBGMCU_CR,
     STM32F7_DBGMCU_CR_LOW_POWER_DEBUG, STM32F7_DBGMCU_IDCODE, STM32F7_FLASH_BASE,
     STM32F7_FLASH_SIZE_REG, STM32F7_PARTS, STM32H7_BANK2_BASE, STM32H7_DBGMCU_IDC,
@@ -22,8 +23,12 @@ use lamella_cmsis_dap_stm32::{
     STM32L0_PAGE, STM32L0_PARTS, STM32L4_DBGMCU_IDCODE, STM32L4_DOUBLE_WORD, STM32L4_ERASED_WORD,
     STM32L4_FLASH_BASE, STM32L4_FLASH_SIZE_REG, STM32L4_PAGE, STM32L4_PARTS, STM32U5_DBGMCU_IDCODE,
     STM32U5_FLASH_BASE, STM32U5_FLASH_SIZE_REG, STM32U5_PAGE, STM32U5_PARTS, STM32U5_QUAD_WORD,
-    Stm32C0Flash, Stm32F4Flash, Stm32H7Flash, Stm32L0Flash, Stm32L4Flash, Stm32U5Flash,
+    Stm32C0Flash, Stm32F0Flash, Stm32F4Flash, Stm32H7Flash, Stm32L0Flash, Stm32L4Flash, Stm32U5Flash,
     stm32_dev_id, stm32_flash_size_bytes, stm32f7_read_sector_sizes,
+};
+use lamella_cmsis_dap_stm32::{
+    STM32F4_DBGMCU_IDCODE, STM32F4_FLASH_BASE, STM32F4_FLASH_SIZE_REG, STM32F4_PARTS,
+    stm32f4_read_sector_sizes, stm32f42x_sector_field,
 };
 use lamella_flash_backend::{FlashBackend, FlashError, Image, PartIdentity, Report};
 use lamella_probe_core::{ProbeError, TargetAccess, TargetAccessExt};
@@ -176,12 +181,16 @@ fn bytes_of(words: &[u32], length: usize) -> Vec<u8> {
 /// A volume write cannot be read back at all; this reads every byte through the XIP window and
 /// compares it.
 ///
-/// **THIS BACKEND IS COARSER THAN THE MICRO:BIT ONE, because the part crate's `flash_image` is an
-/// orchestrator.** It performs reset-halt, secure setup, erase, program, its own verify and a reset
-/// in a single call and does not expose those steps separately, so [`erase`](FlashBackend::erase)
+/// **THIS BACKEND IS COARSER THAN THE MICRO:BIT ONE, because the part crate's write is an
+/// orchestrator.** It performs reset-halt, secure setup, erase, program and its own verify in a
+/// single call and does not expose those steps separately, so [`erase`](FlashBackend::erase)
 /// here is empty and the erase happens inside [`program`](FlashBackend::program). The contract's
 /// ORDER still holds: [`identify`](FlashBackend::identify) runs before `program` is ever called,
 /// which is the guarantee that matters.
+///
+/// The write leaves core 0 halted, and [`finish`](FlashBackend::finish) starts the program with the
+/// only reset that follows it. A second reset would stop a program that uses the chip's other core
+/// ([`flash_spans_halted`](lamella_cmsis_dap_rp2350::flash_spans_halted) says why).
 pub struct Rp2350Probe<A: TargetAccess, S = fn(&str)> {
     target: A,
     expect: PartIdentity,
@@ -194,9 +203,10 @@ pub struct Rp2350Probe<A: TargetAccess, S = fn(&str)> {
     /// How the part routine erases the image's span: a sector at a time unless
     /// [`erasing`](Rp2350Probe::erasing) says the board's flash takes the block erase.
     erase: lamella_cmsis_dap_rp2350::Erase,
-    /// Boot RAM's D8h bit as the write's first attempt found it: see
-    /// [`remembering`](Rp2350Probe::remembering).
-    d8h: lamella_cmsis_dap_rp2350::D8hAsFound,
+    /// What the write's earlier attempts left: see [`remembering`](Rp2350Probe::remembering).
+    earlier: lamella_cmsis_dap_rp2350::EarlierAttempts,
+    /// Whether [`program`](FlashBackend::program) found that the part held the image before the write.
+    held: bool,
 }
 
 impl<A: TargetAccess> Rp2350Probe<A> {
@@ -217,7 +227,8 @@ impl<A: TargetAccess> Rp2350Probe<A> {
             say: |_| {},
             read: None,
             erase: lamella_cmsis_dap_rp2350::Erase::Sectors,
-            d8h: lamella_cmsis_dap_rp2350::D8hAsFound::default(),
+            earlier: lamella_cmsis_dap_rp2350::EarlierAttempts::default(),
+            held: false,
         }
     }
 }
@@ -231,7 +242,8 @@ impl<A: TargetAccess, S> Rp2350Probe<A, S> {
             say,
             read: self.read,
             erase: self.erase,
-            d8h: self.d8h,
+            earlier: self.earlier,
+            held: self.held,
         }
     }
 
@@ -244,19 +256,19 @@ impl<A: TargetAccess, S> Rp2350Probe<A, S> {
         Rp2350Probe { erase, ..self }
     }
 
-    /// The same backend, for a later attempt of a write whose earlier attempt left `d8h`: boot
-    /// RAM's D8h bit as that write first found it, which [`remembered`](Rp2350Probe::remembered)
-    /// handed back. With it, a bit the earlier attempt set and could not clear is cleared here.
+    /// The same backend, for a later attempt of a write whose earlier attempts left `earlier`, which
+    /// [`remembered`](Rp2350Probe::remembered) handed back. With it, a D8h bit that an earlier attempt
+    /// set and could not clear is cleared here, and the report says what the whole write did.
     #[must_use]
-    pub fn remembering(self, d8h: lamella_cmsis_dap_rp2350::D8hAsFound) -> Self {
-        Rp2350Probe { d8h, ..self }
+    pub fn remembering(self, earlier: lamella_cmsis_dap_rp2350::EarlierAttempts) -> Self {
+        Rp2350Probe { earlier, ..self }
     }
 
-    /// Boot RAM's D8h bit as the write first found it, once [`program`](FlashBackend::program) has
-    /// looked: for the write's next attempt, through [`remembering`](Rp2350Probe::remembering).
+    /// What the write's attempts up to this one have done, this one included: for the write's next
+    /// attempt, through [`remembering`](Rp2350Probe::remembering).
     #[must_use]
-    pub fn remembered(&self) -> lamella_cmsis_dap_rp2350::D8hAsFound {
-        self.d8h
+    pub fn remembered(&self) -> lamella_cmsis_dap_rp2350::EarlierAttempts {
+        self.earlier.clone()
     }
 }
 
@@ -306,18 +318,25 @@ impl<A: TargetAccess, S: FnMut(&str)> FlashBackend for Rp2350Probe<A, S> {
 
     fn program(&mut self, image: &Image<'_>) -> Result<(), FlashError> {
         let say = &mut self.say;
-        let (target, erase, d8h) = (&mut self.target, self.erase, &mut self.d8h);
-        let read =
-            lamella_cmsis_dap_rp2350::flash_image_with(target, image.bytes, erase, d8h, |line| {
+        let (target, erase, earlier) = (&mut self.target, self.erase, &mut self.earlier);
+        let whole = [lamella_cmsis_dap_rp2350::Span { offset: 0, bytes: image.bytes, header: 0 }];
+        let written =
+            lamella_cmsis_dap_rp2350::flash_spans_halted(target, &whole, &[], erase, earlier, |line| {
                 say(&format!("  {line}"));
             })?;
-        self.read = Some(read);
+        self.held = written.iter().all(lamella_cmsis_dap_rp2350::SpanWrite::held);
+        self.read = written.into_iter().next().map(|span| span.read);
         Ok(())
+    }
+
+    /// As the part routine's comparison of the whole image with the flash found it.
+    fn held_already(&self) -> bool {
+        self.held
     }
 
     /// Every byte, as the part routine's verify read it back through the XIP window.
     ///
-    /// **ONE READ, AND THE CONTRACT STILL COMPARES IT.** `flash_image` reads the whole image back
+    /// **ONE READ, AND THE CONTRACT STILL COMPARES IT.** The part routine reads the whole image back
     /// after programming it, fails on the first word that differs, and hands back what it read; the
     /// contract compares those bytes against the caller's image, as it does on every route. A
     /// second read would be the same window read the same way, and would cost a second whole read
@@ -326,8 +345,8 @@ impl<A: TargetAccess, S: FnMut(&str)> FlashBackend for Rp2350Probe<A, S> {
     /// image into words. A route whose part routine reads nothing back reads here instead.
     ///
     /// Read here only if [`program`](FlashBackend::program) has not run, with the core halted first:
-    /// `flash_image` resets the chip to run the new image, and reading flash out from under a running
-    /// program is a race the reader would lose silently. [`finish`](Self::finish) starts it again.
+    /// reading flash out from under a running program is a race the reader would lose silently.
+    /// [`finish`](Self::finish) starts it again.
     fn read_back(&mut self, image: &Image<'_>) -> Option<Result<Vec<u8>, FlashError>> {
         Some(match self.read.take() {
             Some(words) => Ok(bytes_of(&words, image.bytes.len())),
@@ -377,8 +396,8 @@ impl<A: TargetAccess, S: FnMut(&str)> Rp2350Probe<A, S> {
             return Err(FlashError::NotAllowed { found: identity });
         }
         let say = &mut self.say;
-        let (target, erase, d8h) = (&mut self.target, self.erase, &mut self.d8h);
-        let written = lamella_cmsis_dap_rp2350::flash_spans_with(target, spans, keep, erase, d8h, |line| {
+        let (target, erase, earlier) = (&mut self.target, self.erase, &mut self.earlier);
+        let written = lamella_cmsis_dap_rp2350::flash_spans_halted(target, spans, keep, erase, earlier, |line| {
             say(&format!("  {line}"));
         })?;
         for (span, write) in spans.iter().zip(&written) {
@@ -444,13 +463,13 @@ pub(crate) fn rp2350_failure(error: FlashError, clock_hz: u32) -> Rp2350Failure 
 /// RESUMED**, so the second is the route's write at the clock the other CMSIS-DAP routes run at,
 /// and checks every byte as the first would have. Its failure is the answer: there is no third.
 ///
-/// Each attempt is handed the same record of boot RAM's D8h bit as the write first found it
-/// ([`Rp2350Probe::remembering`]), so a second attempt clears a bit the first set for a block erase
-/// and could not clear.
+/// Each attempt is handed the record of what the attempts before it left ([`Rp2350Probe::remembering`]),
+/// so a second attempt clears a D8h bit that the first set for a block erase and could not clear, and
+/// reports what both did: an image that the first programmed was written, though the second finds it there.
 pub(crate) fn write_rp2350(
     attempt: impl FnMut(
         u32,
-        &mut lamella_cmsis_dap_rp2350::D8hAsFound,
+        &mut lamella_cmsis_dap_rp2350::EarlierAttempts,
         &mut dyn FnMut(&str),
     ) -> Result<Report, Rp2350Failure>,
     say: &mut dyn FnMut(&str),
@@ -463,15 +482,15 @@ pub(crate) fn write_rp2350(
 pub(crate) fn write_rp2350_for<R>(
     mut attempt: impl FnMut(
         u32,
-        &mut lamella_cmsis_dap_rp2350::D8hAsFound,
+        &mut lamella_cmsis_dap_rp2350::EarlierAttempts,
         &mut dyn FnMut(&str),
     ) -> Result<R, Rp2350Failure>,
     say: &mut dyn FnMut(&str),
 ) -> Result<R, String> {
     use lamella_cmsis_dap_rp2350::{FALLBACK_SWD_CLOCK_HZ, SWD_CLOCK_HZ};
 
-    let mut d8h = lamella_cmsis_dap_rp2350::D8hAsFound::default();
-    match attempt(SWD_CLOCK_HZ, &mut d8h, say) {
+    let mut earlier = lamella_cmsis_dap_rp2350::EarlierAttempts::default();
+    match attempt(SWD_CLOCK_HZ, &mut earlier, say) {
         Ok(report) => Ok(report),
         Err(Rp2350Failure::Other(why)) => Err(why),
         Err(Rp2350Failure::Unopened(why)) => Err(crate::nothing_written(why)),
@@ -481,7 +500,7 @@ pub(crate) fn write_rp2350_for<R>(
                 megahertz(SWD_CLOCK_HZ),
                 megahertz(FALLBACK_SWD_CLOCK_HZ)
             ));
-            attempt(FALLBACK_SWD_CLOCK_HZ, &mut d8h, say).map_err(|failure| match failure {
+            attempt(FALLBACK_SWD_CLOCK_HZ, &mut earlier, say).map_err(|failure| match failure {
                 Rp2350Failure::AtSpeed(why) | Rp2350Failure::Other(why) | Rp2350Failure::Unopened(why) => why,
             })
         }
@@ -842,7 +861,8 @@ pub enum EraseMap {
     Stride(u32),
     /// Sectors of unequal size, numbered in address order from the base of the array, whose sizes the
     /// part itself decides. The walk reads the map from the part when it erases, and commands each
-    /// sector by its number.
+    /// sector by its number, or by the value the part's manual gives that number where the two differ,
+    /// as they do in an STM32F42x's bank 2.
     PartSectors,
 }
 
@@ -1079,6 +1099,54 @@ const F7_PLAN: StPlan = StPlan {
     manual: "RM0385/RM0410",
 };
 
+/// The STM32F0's F07x and F09x: 2 KB pages behind one lock, programmed a 16-bit half-word at a time
+/// through the F0 primitives, which run a loader in the part's RAM (RM0091).
+///
+/// **ONLY THE TWO GROUPS WITH 2 KB PAGES ARE ACCEPTED.** RM0091 3.2.1 gives the F03x, F04x and F05x
+/// pages of 1 KB, and a walk at this stride would leave every other page of theirs unerased, so
+/// [`STM32F0_PARTS`] names the F07x and the F09x alone and anything else is refused at its identity.
+const F0_PLAN: StPlan = StPlan {
+    family: crate::StFamily::F0,
+    flash_base: STM32F0_FLASH_BASE,
+    size_register: STM32F0_FLASH_SIZE_REG,
+    id_register: STM32F0_DBGMCU_IDCODE,
+    parts: STM32F0_PARTS,
+    erase: EraseMap::Stride(STM32F0_PAGE),
+    erased_word: 0xffff_ffff,
+    program_align: 2,
+    banks: &[STM32F0_FLASH_BASE],
+    attach_under_reset: false,
+    low_power_debug: None,
+    watchdog_freeze: None,
+    unit: "half-words",
+    manual: "RM0091 32.4.1",
+};
+
+/// The STM32F42x and F43x: sectors of 16, 64 and 128 KB behind one lock, on a 2 MB part across two
+/// banks, programmed a 32-bit word at a time through the F4 primitives (RM0090).
+///
+/// **THE MAP IS READ FROM THE PART, AND BANK 2's SECTORS ARE COMMANDED BY THE VALUES RM0090 GIVES
+/// THEM.** A 2 MB part's map is its two banks of twelve sectors, and 3.9.8 commands sector 12 as
+/// `SNB` `0b10000`. A 1 MB part is one bank, and one whose `DB1M` option makes it two banks is refused
+/// before anything is halted. **ONE LOCK COVERS BOTH BANKS:** RM0090 gives the F42x one `FLASH_CR`,
+/// and its `SNB` field reaches bank 2's sectors.
+const F4_PLAN: StPlan = StPlan {
+    family: crate::StFamily::F4,
+    flash_base: STM32F4_FLASH_BASE,
+    size_register: STM32F4_FLASH_SIZE_REG,
+    id_register: STM32F4_DBGMCU_IDCODE,
+    parts: STM32F4_PARTS,
+    erase: EraseMap::PartSectors,
+    erased_word: 0xffff_ffff,
+    program_align: 4,
+    banks: &[STM32F4_FLASH_BASE],
+    attach_under_reset: false,
+    low_power_debug: None,
+    watchdog_freeze: None,
+    unit: "words",
+    manual: "RM0090 38.6.1",
+};
+
 impl crate::StFamily {
     /// The numbers this family's flash write needs.
     ///
@@ -1093,6 +1161,8 @@ impl crate::StFamily {
             crate::StFamily::H7 => &H7_PLAN,
             crate::StFamily::U5 => &U5_PLAN,
             crate::StFamily::F7 => &F7_PLAN,
+            crate::StFamily::F0 => &F0_PLAN,
+            crate::StFamily::F4 => &F4_PLAN,
         }
     }
 }
@@ -1193,6 +1263,8 @@ impl<A: TargetAccess, S> StProbe<A, S> {
             crate::StFamily::H7 => self.target.h7_unlock_flash(at)?,
             crate::StFamily::U5 => self.target.u5_unlock_flash()?,
             crate::StFamily::F7 => Stm32F4Flash::unlock_flash(&mut self.target)?,
+            crate::StFamily::F0 => self.target.f0_unlock_flash()?,
+            crate::StFamily::F4 => Stm32F4Flash::unlock_flash(&mut self.target)?,
         }
         Ok(())
     }
@@ -1206,6 +1278,8 @@ impl<A: TargetAccess, S> StProbe<A, S> {
             crate::StFamily::H7 => self.target.h7_lock_flash(at)?,
             crate::StFamily::U5 => self.target.u5_lock_flash()?,
             crate::StFamily::F7 => Stm32F4Flash::lock_flash(&mut self.target)?,
+            crate::StFamily::F0 => self.target.f0_lock_flash()?,
+            crate::StFamily::F4 => Stm32F4Flash::lock_flash(&mut self.target)?,
         }
         Ok(())
     }
@@ -1220,6 +1294,16 @@ impl<A: TargetAccess, S> StProbe<A, S> {
             crate::StFamily::H7 => self.target.h7_erase_sector(at)?,
             crate::StFamily::U5 => self.target.u5_erase_page(at)?,
             crate::StFamily::F7 => Stm32F4Flash::erase_sector(&mut self.target, granule.index)?,
+            crate::StFamily::F0 => self.target.f0_erase_page(at)?,
+            crate::StFamily::F4 => {
+                let field = stm32f42x_sector_field(granule.index).ok_or_else(|| {
+                    FlashError::Refused(format!(
+                        "sector {} is past the 24 sectors an STM32F42x or F43x has",
+                        granule.index
+                    ))
+                })?;
+                Stm32F4Flash::erase_sector(&mut self.target, field)?
+            }
         }
         Ok(())
     }
@@ -1232,6 +1316,7 @@ impl<A: TargetAccess, S> StProbe<A, S> {
             crate::StFamily::L4 => self.target.l4_program(at, data)?,
             crate::StFamily::H7 => self.target.h7_program(at, data)?,
             crate::StFamily::U5 => self.target.u5_program(at, data)?,
+            crate::StFamily::F0 => self.target.f0_program(at, data)?,
             crate::StFamily::F7 => {
                 if data.len() % 4 != 0 {
                     return Err(FlashError::Refused(format!(
@@ -1245,6 +1330,7 @@ impl<A: TargetAccess, S> StProbe<A, S> {
                     .collect();
                 Stm32F4Flash::program_words(&mut self.target, at, &words)?
             }
+            crate::StFamily::F4 => Stm32F4Flash::program_words(&mut self.target, at, &f4_words(data)?)?,
         }
         Ok(())
     }
@@ -1304,11 +1390,13 @@ impl<A: TargetAccess, S> StProbe<A, S> {
     fn sector_sizes(&mut self) -> Result<&'static [usize], FlashError> {
         match self.plan.family {
             crate::StFamily::F7 => Ok(stm32f7_read_sector_sizes(&mut self.target)?),
+            crate::StFamily::F4 => Ok(stm32f4_read_sector_sizes(&mut self.target)?),
             crate::StFamily::L0
             | crate::StFamily::C0
             | crate::StFamily::L4
             | crate::StFamily::H7
-            | crate::StFamily::U5 => Err(FlashError::Refused(format!(
+            | crate::StFamily::U5
+            | crate::StFamily::F0 => Err(FlashError::Refused(format!(
                 "{} erases by a stride and has no sector map to read",
                 self.plan.family.name()
             ))),
@@ -1629,6 +1717,23 @@ fn window_failure(error: lamella_cmsis_dap_stm32::qspi::QspiError) -> FlashError
             FlashError::Refused(format!("the external flash write stopped: {loader}"))
         }
     }
+}
+
+/// `data` as the 32-bit little-endian words an STM32F42x's flash controller programs.
+///
+/// # Errors
+/// When `data` is not a whole number of words.
+fn f4_words(data: &[u8]) -> Result<Vec<u32>, FlashError> {
+    if !data.len().is_multiple_of(4) {
+        return Err(FlashError::Refused(format!(
+            "{} bytes is not a whole number of the 32-bit words this controller programs",
+            data.len()
+        )));
+    }
+    Ok(data
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .collect())
 }
 
 /// The erase units a stride of `size` bytes gives an image at `base` of `len` bytes, in address order,

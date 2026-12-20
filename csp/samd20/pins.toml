@@ -13,26 +13,20 @@ notes = [
     "COLUMNS E AND F ARE BOTH TC ON THIS PART. The SAM D21 spends F on TCC and has no TCC here to spend it on, so a function letter carried across from that family selects a different peripheral class rather than a missing one.",
 ]
 
-# ---- the SAM D20 Xplained Pro's EDBG virtual COM port -------------------------------------------
+# ---- SERCOM3 PAD[2] and PAD[3], on PA24 and PA25 ------------------------------------------------
 #
-# The kit guide and the part datasheet agree here. Atmel-42102D Table 4-8 gives the virtual COM
-# port as SERCOM3 PAD[2] on PA24 and SERCOM3 PAD[3] on PA25; Table 6-1 gives both pads in column
-# C against SERCOM3. One instance owns both pads and the two documents name the same one.
-#
-# A kit guide does not always agree with its datasheet: the SAM R21 Xplained Pro's guide puts a
-# UART's two pads on two different SERCOM instances, and csp/samr21/pins.toml carries the
-# correction.
+# Table 6-1 gives both pads in column C against SERCOM3, so one instance owns both.
 
 [[pins]]
 pin = "PA24"
 function = "C"
 instance = "sercom3"
 signal = "pad2"
-source = "DS60001504K Table 6-1: the PA24 row (SAM D20J pin 45) carries SERCOM3/PAD[2] in column C and SERCOM5/PAD[2] in column D. Corroborated by SAM D20 Xplained Pro user guide Atmel-42102D Table 4-8, which names the same instance and pad for the EDBG's TX line."
+source = "DS60001504K Table 6-1: the PA24 row (SAM D20J pin 45) carries SERCOM3/PAD[2] in column C and SERCOM5/PAD[2] in column D."
 
 [[pins]]
 pin = "PA25"
 function = "C"
 instance = "sercom3"
 signal = "pad3"
-source = "DS60001504K Table 6-1: the PA25 row (SAM D20J pin 46) carries SERCOM3/PAD[3] in column C and SERCOM5/PAD[3] in column D. Corroborated by Atmel-42102D Table 4-8 for the EDBG's RX line."
+source = "DS60001504K Table 6-1: the PA25 row (SAM D20J pin 46) carries SERCOM3/PAD[3] in column C and SERCOM5/PAD[3] in column D."

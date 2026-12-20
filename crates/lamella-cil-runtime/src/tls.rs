@@ -15,21 +15,20 @@ pub type TlsHandle = u32;
 /// [`server_new`](TlsBackend::server_new).
 pub type TlsConfigHandle = u32;
 
-/// Which TLS engine a configuration selects. On the HOST both stacks are linked and chosen per
-/// configuration ("both behind the scenes on the desktop"); on a DEVICE only one is compiled in and
-/// this is ignored.
+/// The host selects an available engine per configuration. Device firmware
+/// uses the engine selected at build time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TlsStack {
-    /// rustls -- pure-Rust, the default host stack.
+    /// The host or device rustls engine.
     Rustls,
-    /// mbedTLS -- the embedded-standard stack: the device stack, and a host option that exercises
-    /// the exact library shipped on device.
+    /// The Mbed TLS engine, also available as a host option.
     MbedTls,
 }
 
 impl TlsStack {
-    /// Decodes the managed stack selector (`0` = rustls, `1` = mbedTLS); anything else falls back to
-    /// the default (rustls).
+    /// The managed selector uses `0` for host rustls, `1` for Mbed TLS and
+    /// `2` for device rustls. Both rustls selectors and unknown values
+    /// decode to [`TlsStack::Rustls`].
     #[must_use]
     pub fn from_i32(value: i32) -> TlsStack {
         match value {
@@ -144,7 +143,7 @@ impl TlsVersion {
 /// The allowed TLS protocol-version window -- the `surface.net.tls.version` capability knob. The
 /// firmware/host sets it to HARDEN which versions the backend will negotiate; a backend clamps it to
 /// what it actually supports (and fails a configuration loudly when the pin demands a version it
-/// cannot provide -- e.g. a TLS 1.3-only pin on the TLS-1.2-only device engine). The default admits
+/// cannot provide, such as TLS 1.3 on the Mbed TLS device engine). The default admits
 /// the whole modern range (TLS 1.2 through 1.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TlsVersionRange {
@@ -161,6 +160,29 @@ impl Default for TlsVersionRange {
 }
 
 impl TlsVersionRange {
+    /// This decoder selects the default range for a zero mask. For any
+    /// other mask it enables only versions whose complete flag is present.
+    /// It rejects a nonzero mask that enables no supported version.
+    #[must_use]
+    pub fn from_ssl_protocols(mask: i32) -> Option<Self> {
+        const TLS12: i32 = 3072;
+        const TLS13: i32 = 12288;
+        match (mask & TLS12 == TLS12, mask & TLS13 == TLS13) {
+            (true, true) => Some(Self::default()),
+            (true, false) => Some(Self::only(TlsVersion::Tls12)),
+            (false, true) => Some(Self::only(TlsVersion::Tls13)),
+            (false, false) if mask == 0 => Some(Self::default()),
+            _ => None,
+        }
+    }
+
+    /// Restrict a request to the versions also permitted by the embedder.
+    #[must_use]
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let range = Self { min: self.min.max(other.min), max: self.max.min(other.max) };
+        range.is_valid().then_some(range)
+    }
+
     /// A range admitting exactly one version.
     #[must_use]
     pub fn only(version: TlsVersion) -> TlsVersionRange {
@@ -243,6 +265,10 @@ pub enum IdentityError {
     Key,
     /// The private key is not the one whose public half the leaf certificate carries.
     Mismatch,
+    /// The pair is good, but its key is an RSA key, and this engine does not sign with one because
+    /// its RSA signing is open to a timing attack that can reveal the key (RUSTSEC-2023-0071). The
+    /// device's rustls engine answers this unless it is built to accept RSA client keys.
+    RsaKeyRefused,
     /// The identity was usable, and the rest of the configuration failed, for a reason
     /// [`TlsBackend::client_config`] refuses too (no entropy source, an unusable root, a version
     /// pin the engine cannot meet).
@@ -257,7 +283,8 @@ pub enum TlsState {
     Handshaking,
     /// The handshake completed -- application data can flow.
     Established,
-    /// The peer sent close-notify (or the session was closed) -- no more plaintext.
+    /// The handshake completed and there is no more plaintext to read.
+    /// A close before authentication must never report this state.
     Closed,
     /// The session failed (a handshake/alert/protocol error) -- the managed side throws.
     Error,
@@ -278,27 +305,83 @@ impl TlsState {
 
 /// What a read of decrypted application data found ([`TlsBackend::read_plain`]).
 ///
-/// **A close and a failure are different answers**, and a reader must be able to tell them apart:
-/// the first ends the data, the second means the data so far may be incomplete or forged.
+/// A transport EOF at a record boundary ends the data. Without a close
+/// alert it cannot prove that the peer sent no more records
+/// (RFC 8446 section 6.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlainRead {
     /// This many plaintext bytes were read. `0` means none are available yet: pump, and feed more
     /// ciphertext.
     Data(usize),
-    /// The peer ended the session with close-notify, so no more plaintext will come.
+    /// No more plaintext follows a close alert or a record-boundary EOF.
     Closed,
     /// The session failed -- a fatal alert, a record that did not authenticate, a protocol error.
     /// Nothing more can be read.
     Failed,
 }
 
+/// Track framing when a buffered TLS library consumes incomplete records.
+/// Only the library validates records. The header length field tells us
+/// whether EOF cut a record short (RFC 8446 section 5.1, RFC 5246 section 6.2.1).
+#[derive(Default)]
+pub struct TlsRecordInput {
+    header: [u8; 5],
+    filled: usize,
+    remaining: usize,
+    eof: bool,
+}
+
+impl TlsRecordInput {
+    /// Account for accepted ciphertext. An empty slice signals transport EOF.
+    pub fn received(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
+            self.eof = true;
+        }
+        while !bytes.is_empty() {
+            if self.remaining == 0 {
+                let take = (self.header.len() - self.filled).min(bytes.len());
+                self.header[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+                self.filled += take;
+                bytes = &bytes[take..];
+                if self.filled == self.header.len() {
+                    self.remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                    self.filled = 0;
+                }
+            } else {
+                let take = self.remaining.min(bytes.len());
+                self.remaining -= take;
+                bytes = &bytes[take..];
+            }
+        }
+    }
+
+    /// Whether the transport has ended, even if plaintext is still buffered.
+    #[must_use]
+    pub fn eof(&self) -> bool {
+        self.eof
+    }
+
+    /// The read result once the library has drained all authenticated data
+    /// and needs more input. An unfinished handshake always requires input.
+    #[must_use]
+    pub fn needs_input(&self, handshaking: bool) -> PlainRead {
+        if !self.eof {
+            PlainRead::Data(0)
+        } else if handshaking || self.filled != 0 || self.remaining != 0 {
+            PlainRead::Failed
+        } else {
+            PlainRead::Closed
+        }
+    }
+}
+
 /// The TLS crypto seam. `Debug` is a supertrait so the [`crate::interp::Vm`] -- which holds an
 /// `Option<Box<dyn TlsBackend>>` -- still derives `Debug`. Every method is a pure buffer transform;
 /// none touches a socket or blocks.
 pub trait TlsBackend: core::fmt::Debug {
-    /// The default stack the managed `SslStream` should select when a program does not request one
-    /// (`0` = rustls, `1` = mbedTLS). The host returns its runtime choice ("both behind the scenes on
-    /// the desktop"); a device returns the single compiled-in stack. Defaults to rustls.
+    /// The stack for `SslStream` is `0` for host rustls, `1` for Mbed TLS
+    /// or `2` for device rustls. The host returns its runtime choice.
+    /// A device returns its compiled-in stack.
     fn default_stack(&self) -> i32 {
         0
     }
@@ -312,6 +395,31 @@ pub trait TlsBackend: core::fmt::Debug {
         verify: VerifyMode,
         roots_pem: Option<&[u8]>,
     ) -> Option<TlsConfigHandle>;
+
+    /// Build one client configuration within the requested versions and
+    /// the engine's policy. Backends without version selection must refuse
+    /// a narrower request. It must never change the policy of another call.
+    fn client_config_with_versions(
+        &mut self,
+        stack: TlsStack,
+        verify: VerifyMode,
+        roots_pem: Option<&[u8]>,
+        identity: Option<ClientIdentity<'_>>,
+        versions: TlsVersionRange,
+    ) -> Result<TlsConfigHandle, IdentityError> {
+        if versions != TlsVersionRange::default() {
+            return Err(IdentityError::Configuration);
+        }
+        match identity {
+            Some(id) => self.client_config_identity(stack, verify, roots_pem, id),
+            None => self.client_config(stack, verify, roots_pem).ok_or(IdentityError::Configuration),
+        }
+    }
+
+    /// Whether this backend refuses server mode regardless of the identity.
+    fn client_only(&self) -> bool {
+        false
+    }
 
     /// Builds a SERVER configuration from an identity (a PKCS#12 / PFX blob carrying the certificate
     /// chain + private key, with `password`). Returns a config handle, or `None` if the identity
@@ -343,6 +451,9 @@ pub trait TlsBackend: core::fmt::Debug {
 
     /// Feeds ciphertext received from the socket, returning how many bytes were consumed (the engine
     /// may buffer less than offered; the managed side re-offers the remainder).
+    /// An empty input signals transport EOF. Deliver remaining authenticated
+    /// plaintext, then report a closed read at a record boundary or a failure
+    /// if a record or the handshake is incomplete.
     fn read_tls(&mut self, tls: TlsHandle, input: &[u8]) -> usize;
 
     /// Reads decrypted application data into `out`: see [`PlainRead`]. A session that has failed
@@ -389,9 +500,11 @@ pub trait TlsBackend: core::fmt::Debug {
         Err(IdentityError::Unsupported)
     }
 
-    /// Whether `identity` could be presented: the chain and the key both read, and the key is the
-    /// leaf's. Nothing is stored. This answers `X509Certificate2.CreateFromPem`, which refuses a
-    /// mismatched pair when the certificate is made, as .NET does.
+    /// Whether `identity` could be presented: the chain and the key both read, the key is the
+    /// leaf's, and the engine signs with its kind of key. Nothing is stored. This answers
+    /// `X509Certificate2.CreateFromPem`, which refuses a mismatched pair when the certificate is
+    /// made, as .NET does. [`IdentityError::RsaKeyRefused`] is no fault in the pair, so the
+    /// certificate is made, and the refusal comes when a client authenticates with it.
     ///
     /// The default is [`IdentityError::Unsupported`], which the managed caller reads as "not
     /// checked here" rather than as a verdict on the pair.

@@ -14,10 +14,10 @@ notes = [
     "NEITHER MAY SERCOM4 GAIN ONE. Its four pads are inside the package on the transceiver's SPI; no row here can name a package pin for them because Table 5-1 does not carry them at all.",
 ]
 
-# ---- the SAM R21 Xplained Pro's EDBG virtual COM port -------------------------------------------
+# ---- SERCOM0 PAD[0] and PAD[1], on PA04 and PA05 ------------------------------------------------
 #
-# Warning: the kit's own user guide is wrong about one of these two pins and the part datasheet
-# is right. Table 4-12 of the SAM R21 Xplained Pro user guide (Atmel-42243D) prints:
+# Warning: a kit user guide for this part is wrong about one of these two pins and the part
+# datasheet is right. Table 4-12 of that guide (Atmel-42243D) prints:
 #
 #     PA04     SERCOM0 PAD[0] UART TXD (SAM R21 TX line)
 #     PA05     SERCOM1 PAD[1] UART RXD (SAM R21 RX line)
@@ -35,7 +35,7 @@ pin = "PA04"
 function = "D"
 instance = "sercom0"
 signal = "pad0"
-source = "Atmel-42223G Table 5-1: the PA04 row (SAM R21G pin 9) is empty in column C and carries SERCOM0/PAD[0] in column D, SERCOM-ALT. Corroborated by SAM R21 Xplained Pro user guide Atmel-42243D Table 4-12, which names the same instance and pad for the EDBG's TX line."
+source = "Atmel-42223G Table 5-1: the PA04 row (SAM R21G pin 9) is empty in column C and carries SERCOM0/PAD[0] in column D, SERCOM-ALT."
 
 [[pins]]
 pin = "PA05"

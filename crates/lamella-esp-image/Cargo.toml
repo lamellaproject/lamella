@@ -1,0 +1,23 @@
+[package]
+name = "lamella-esp-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A linked program for an Espressif RISC-V chip, laid out as the image its ROM boots from flash: a direct-boot image the ROM runs in place, or an image whose segments the ROM loads into RAM, with the header, checksum and digest the chip's image format defines. Both flash routes write what it builds."
+publish = false
+
+[dependencies]
+# Each chip's boot facts: its image chip ID, the window the cache maps the flash through, its RAM,
+# and where direct boot enters.
+lamella-esp-chip = { path = "../lamella-esp-chip" }
+# The program's segments and its entry, read from its linked ELF.
+lamella-elf = { path = "../lamella-elf" }
+# The image's appended SHA-256: the tree's one hash.
+lamella-pe = { path = "../lamella-pe" }
+# Assembles our first stage's instructions, on a chip whose ROM has no direct boot.
+lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
+
+[lints]
+workspace = true

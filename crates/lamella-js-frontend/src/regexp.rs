@@ -1,6 +1,6 @@
 //! `RegExp`, its prototype, and the `lastIndex` protocol.
 
-use lamella_regexp::js::{compile_pattern, Compiled, Flags, Search};
+use lamella_regexp::js::{compile_pattern_within, Compiled, ErrorKind, Flags, Search};
 use lamella_regexp::Fuel;
 
 use crate::interpreter::{Completion, Interpreter};
@@ -257,9 +257,13 @@ pub(crate) fn create(
         Err(error) => return Err(interpreter.throw("SyntaxError", &error.kind.message())),
     };
 
-    let source_string = source.to_lossy_string();
-    let compiled = match compile_pattern(&source_string, flags) {
+    let source_string = pattern_text(source.units(), flags.code_point_mode());
+    let guard = interpreter.stack_guard();
+    let compiled = match compile_pattern_within(&source_string, flags, &|| guard.exhausted()) {
         Ok(compiled) => compiled,
+        Err(error) if matches!(error.kind, ErrorKind::OutOfStack) => {
+            return Err(interpreter.stack_exhausted())
+        }
         Err(error) => return Err(interpreter.throw("SyntaxError", &error.kind.message())),
     };
 
@@ -281,6 +285,50 @@ pub(crate) fn create(
     );
 
     Ok(id)
+}
+
+/// A pattern's code units as the text the pattern compiler reads, which is UTF-8.
+///
+/// A lone surrogate cannot be UTF-8, so each is written as an escape that means the same (ECMA-262
+/// 17th ed, 22.2.1, RegExpUnicodeEscapeSequence): `\uXXXX` without the `u` or `v` flag, where the
+/// pattern is read unit by unit, and `\u{XXXX}` with one, where a lead escape and a trail escape
+/// written as `\uXXXX\uXXXX` are ONE code point and a lone lead before a written trail escape must
+/// stay two. After a backslash a lone surrogate is an identity escape of itself without the flags,
+/// and the pair becomes the same `\uXXXX`; with them that escape is a SyntaxError (IdentityEscape),
+/// and the text keeps the backslash before a U+FFFD, which is one too. `code_point_mode` is whether
+/// the flags hold `u` or `v`.
+pub(crate) fn pattern_text(units: &[u16], code_point_mode: bool) -> String {
+    use core::fmt::Write;
+    let mut text = String::with_capacity(units.len());
+    let mut escaping = false;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok(ch) => {
+                if escaping {
+                    text.push('\\');
+                    text.push(ch);
+                    escaping = false;
+                } else if ch == '\\' {
+                    escaping = true;
+                } else {
+                    text.push(ch);
+                }
+            }
+            Err(lone) => {
+                let unit = lone.unpaired_surrogate();
+                let _ = match (escaping, code_point_mode) {
+                    (true, true) => write!(text, "\\\u{FFFD}"),
+                    (_, false) => write!(text, "\\u{unit:04X}"),
+                    (false, true) => write!(text, "\\u{{{unit:04X}}}"),
+                };
+                escaping = false;
+            }
+        }
+    }
+    if escaping {
+        text.push('\\');
+    }
+    text
 }
 
 /// What `source` reports, which is not the text that was compiled.

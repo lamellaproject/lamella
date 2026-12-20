@@ -22,6 +22,15 @@ impl PatternDeclaration {
     fn is_class_member(&self) -> bool {
         !self.interface && !is_system_object(&self.declaring)
     }
+
+    fn is_readable_current(&self, binder: &Binder) -> bool {
+        matches!(&self.member, PatternMember::Property(property)
+            if property.accessibility == Accessibility::Public
+                && !property.is_static
+                && property.has_getter
+                && property.getter_accessibility
+                    .is_some_and(|access| binder.is_accessible(&self.declaring, access)))
+    }
 }
 
 impl Binder {
@@ -31,37 +40,6 @@ impl Binder {
         count == 0
             || (self.language_version >= LanguageVersion::CSharp2
                 && self.language_version < LanguageVersion::CSharp8)
-    }
-
-    /// Combines a parameter's effective base class with its effective interface set. Interfaces
-    /// reached only through a class constraint are not in that set (edition 4, 25.7). An ordinary
-    /// interface supplies one root, followed by the same inherited-member lookup.
-    fn foreach_parameter_roots(&self, ty: &TypeSymbol) -> Vec<TypeSymbol> {
-        let mut roots = alloc::vec![self.lookup_type_of(ty)];
-        let mut pending = alloc::vec![ty.clone()];
-        let mut visited = Vec::new();
-        while let Some(parameter) = pending.pop() {
-            if visited.contains(&parameter) {
-                continue;
-            }
-            let Some(constraints) = self.constraints_of_type_parameter(&parameter) else {
-                continue;
-            };
-            visited.push(parameter);
-            for constraint in &constraints.types {
-                let constraint = self.resolve_type(constraint);
-                if self.is_bare_type_parameter(&constraint) {
-                    pending.push(constraint);
-                } else if self
-                    .type_info_of(&constraint)
-                    .is_some_and(|info| info.kind == TypeKind::Interface)
-                    && !roots.contains(&constraint)
-                {
-                    roots.push(constraint);
-                }
-            }
-        }
-        roots
     }
 
     fn foreach_member_base(&self, derived: &TypeSymbol, base: &TypeSymbol) -> bool {
@@ -77,7 +55,7 @@ impl Binder {
     fn foreach_parameter_lookup(&self, ty: &TypeSymbol, name: &str) -> Vec<PatternDeclaration> {
         let mut declarations = Vec::new();
         let mut visited = Vec::new();
-        for root in self.foreach_parameter_roots(ty) {
+        for root in core::iter::once(self.lookup_type_of(ty)).chain(self.effective_interface_set(ty)) {
             for (declaring, info) in self.member_lookup_walk(&root, true) {
                 if visited.contains(&declaring) {
                     continue;
@@ -181,6 +159,24 @@ impl Binder {
         (declaration.declaring.clone(), method.clone())
     }
 
+    /// C# 1 chooses the pattern expansion when the enumerator has both required
+    /// members. Binding the expansion can then reveal an ambiguous call or
+    /// property access (ECMA-334 2nd ed 15.8.4, The foreach statement).
+    pub(super) fn foreach_has_enumerator_pattern(&mut self, ty: &TypeSymbol, span: Span) -> bool {
+        if !self.type_info_of(ty).is_some_and(|info| info.kind == TypeKind::Interface) {
+            return self.foreach_enumerator_members(ty, span).is_some();
+        }
+        self.foreach_parameter_lookup(ty, "Current")
+            .iter()
+            .any(|member| member.is_readable_current(self))
+            && self.foreach_parameter_lookup(ty, "MoveNext").iter().any(|declaration| {
+                matches!(&declaration.member, PatternMember::Method(method)
+                    if method.accessibility == Accessibility::Public && !method.is_static
+                        && method.type_parameters.is_empty() && method.parameters.is_empty()
+                        && method.return_type == TypeSymbol::Special(SpecialType::Boolean))
+            })
+    }
+
     /// The Current and MoveNext of an enumerator that is a type parameter or, at every version,
     /// an interface, found by the combined lookup, including split constraints and inherited
     /// members. The foreach disposal rule explicitly includes type parameters, despite the older
@@ -194,24 +190,50 @@ impl Binder {
         let [current] = &properties[..] else {
             return None;
         };
-        let PatternMember::Property(property) = &current.member else {
-            return None;
-        };
-        if property.accessibility != Accessibility::Public
-            || property.is_static
-            || !property.has_getter
-            || !property
-                .getter_accessibility
-                .is_some_and(|accessibility| self.is_accessible(&current.declaring, accessibility))
-        {
+        if !current.is_readable_current(self) {
             return None;
         }
         let get_current = self.resolve_property_getter(&current.declaring, "Current", span)?;
-        let members = self.foreach_parameter_lookup(ty, "MoveNext");
+        let (declaring, chosen) = self.foreach_best_method(ty, "MoveNext")?;
+        if chosen.is_static
+            || chosen.accessibility != Accessibility::Public
+            || chosen.return_type != TypeSymbol::Special(SpecialType::Boolean)
+            || (!self.language_version.foreach_incomplete_pattern_uses_interface()
+                && !self.foreach_pattern_accepts_parameter_count(chosen.parameters.len()))
+        {
+            return None;
+        }
+        Some((self.foreach_method_reference(declaring, &chosen), get_current))
+    }
+
+    /// The public instance method `name` that a foreach pattern calls with an empty argument list on
+    /// an interface or a type parameter. A member that hides another takes its place, and two
+    /// unrelated interfaces that each declare the method leave none (ECMA-334 4th ed 14.3, Member
+    /// lookup, and 15.8.4, The foreach statement).
+    pub(super) fn foreach_interface_method(
+        &mut self,
+        ty: &TypeSymbol,
+        name: &str,
+    ) -> Option<MethodReference> {
+        let (declaring, chosen) = self.foreach_best_method(ty, name)?;
+        let usable = !chosen.is_static
+            && chosen.accessibility == Accessibility::Public
+            && self.foreach_pattern_accepts_parameter_count(chosen.parameters.len());
+        usable.then(|| self.foreach_method_reference(declaring, &chosen))
+    }
+
+    /// The best method `name` for an empty argument list among those the combined lookup finds, with
+    /// the type that declares it.
+    fn foreach_best_method(
+        &mut self,
+        ty: &TypeSymbol,
+        name: &str,
+    ) -> Option<(TypeSymbol, MethodSymbol)> {
+        let members = self.foreach_parameter_lookup(ty, name);
         if members.iter().any(|member| !member.is_method()) {
             return None;
         }
-        let applicable: Vec<_> = members
+        let mut applicable: Vec<_> = members
             .iter()
             .filter_map(|declaration| match &declaration.member {
                 // An empty argument list cannot infer any method type argument.
@@ -224,35 +246,44 @@ impl Binder {
                 is_applicable_at(self, method, &[], &[], self.language_version)
             })
             .collect();
-        // Foreach ranks the whole member-lookup group. The most-derived applicable tier
-        // reduction belongs to invocation expressions, not this pattern selection.
+        if self.language_version.foreach_incomplete_pattern_uses_interface() && applicable.len() > 1 {
+            // An applicable method removes candidates on its base interfaces.
+            // In the C# 1 expansion, the remaining candidates must all belong to
+            // one type (ECMA-334 2nd ed 14.5.5.1, Method invocations).
+            let (owner, _) = applicable.iter().find(|(owner, _)| {
+                applicable.iter().all(|(other, _)| {
+                    owner == other || self.foreach_member_base(owner, other)
+                })
+            })?;
+            let owner = owner.clone();
+            applicable.retain(|(declaring, _)| *declaring == owner);
+        }
+        // C# 2 ranks the whole group with an empty argument list
+        // (ECMA-334 4th ed 15.8.4, The foreach statement).
         let methods: Vec<_> = applicable.iter().map(|(_, method)| method).collect();
         let chosen = best_candidate(self, &methods, &[], &[], self.language_version)?;
-        if chosen.is_static
-            || chosen.accessibility != Accessibility::Public
-            || chosen.return_type != TypeSymbol::Special(SpecialType::Boolean)
-            || !self.foreach_pattern_accepts_parameter_count(chosen.parameters.len())
-        {
-            return None;
-        }
-        let (declaring, _) = applicable
-            .iter()
-            .find(|(_, method)| core::ptr::eq(method, chosen))?;
-        let move_next = MethodReference {
-            declaring_type: declaring.clone(),
+        applicable.iter().find(|(_, method)| core::ptr::eq(method, chosen)).cloned()
+    }
+
+    fn foreach_method_reference(
+        &self,
+        declaring_type: TypeSymbol,
+        method: &MethodSymbol,
+    ) -> MethodReference {
+        MethodReference {
             declaring_instantiation: self.declaring_instantiation_of(
-                declaring,
-                &chosen.name,
-                &chosen.parameters,
+                &declaring_type,
+                &method.name,
+                &method.parameters,
             ),
-            name: chosen.name.clone(),
-            parameters: chosen.parameters.clone(),
-            return_type: chosen.return_type.clone(),
-            is_static: chosen.is_static,
-            is_vararg: chosen.is_vararg,
+            declaring_type,
+            name: method.name.clone(),
+            parameters: method.parameters.clone(),
+            return_type: method.return_type.clone(),
+            is_static: method.is_static,
+            is_vararg: method.is_vararg,
             instantiation: None,
-        };
-        Some((move_next, get_current))
+        }
     }
 
     /// Interface calls on a generic enumerator must address its original storage (25.7.3).

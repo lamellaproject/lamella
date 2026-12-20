@@ -5,16 +5,30 @@ use crate::ast::*;
 use crate::diagnostic::{DiagnosticKind, Diagnostics, Phase};
 use crate::source::Span;
 
-/// Checks a parsed program and reports what it finds.
-pub fn check(program: &Program, diagnostics: &mut Diagnostics) {
+/// What the code around a program allows it at its top level, which a script's surroundings
+/// never do: a direct `eval`'s code is allowed what its caller's position allows (ECMA-262 17th ed,
+/// 19.2.1.1 step 11.e-g).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Allowances {
+    /// `new.target`.
+    pub new_target: bool,
+    /// `super.x`.
+    pub super_property: bool,
+    /// `super(...)`.
+    pub super_call: bool,
+}
+
+/// Checks a parsed program, whose top level is allowed what `allowed` says, and reports what it
+/// finds.
+pub(crate) fn check_allowing(program: &Program, diagnostics: &mut Diagnostics, allowed: Allowances) {
     let mut checker = Checker {
         diagnostics,
         labels: Vec::new(),
         iteration_depth: 0,
         switch_depth: 0,
-        super_property_allowed: false,
-        super_call_allowed: false,
-        new_target_allowed: false,
+        super_property_allowed: allowed.super_property,
+        super_call_allowed: allowed.super_call,
+        new_target_allowed: allowed.new_target,
     };
     checker.check_block_scope(&program.body, ScopeKind::TopLevel);
     for statement in &program.body {

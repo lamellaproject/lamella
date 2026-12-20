@@ -13,20 +13,32 @@ namespace System.Reflection
 
         public object GetValue(object obj)
         {
-            if (!IsStatic && (object)obj == null)
-            {
-                throw new TargetException("Non-static field requires a target.");
-            }
-            return GetValueCore(obj);
+            RequireTarget(obj);
+            try { return GetValueCore(obj); }
+            catch (TypeInitializationException thrown) { throw new TargetInvocationException(thrown); }
         }
 
         public void SetValue(object obj, object value)
         {
-            if (!IsStatic && (object)obj == null)
+            RequireTarget(obj);
+            try { SetValueCore(obj, value); }
+            catch (TypeInitializationException thrown) { throw new TargetInvocationException(thrown); }
+        }
+
+        private void RequireTarget(object obj)
+        {
+            if (IsStatic) return;
+            if ((object)obj == null)
             {
                 throw new TargetException("Non-static field requires a target.");
             }
-            SetValueCore(obj, value);
+            Type declaring = DeclaringType;
+            if ((object)declaring != null && !declaring.IsInstanceOfType(obj))
+            {
+                throw new ArgumentException(
+                    "Field '" + Name + "' defined on type '" + declaring.ToString()
+                    + "' is not a field on the target object which is of type '" + obj.GetType().ToString() + "'.");
+            }
         }
 
         [Lamella.Runtime.RuntimeProvided] private object GetValueCore(object obj) { return null; }

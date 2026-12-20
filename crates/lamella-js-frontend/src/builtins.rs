@@ -464,10 +464,21 @@ fn install_function_prototype(interpreter: &mut Interpreter) {
         Completion::Normal(JsValue::string(&format!("function {name}() {{ [native code] }}")))
     });
 
-    let refuse: crate::interpreter::NativeFn = |interpreter, _this, _arguments| {
-        interpreter.refuse(Absence::FunctionConstructor)
+    #[cfg(not(feature = "eval"))]
+    let constructor = {
+        let refuse: crate::interpreter::NativeFn = |interpreter, _this, _arguments| {
+            interpreter.refuse(Absence::FunctionConstructor)
+        };
+        interpreter.native_constructor("Function", 1, refuse, refuse)
     };
-    let constructor = interpreter.native_constructor("Function", 1, refuse, refuse);
+    #[cfg(feature = "eval")]
+    let constructor = interpreter.native_constructor(
+        "Function",
+        1,
+        crate::dynamic_function::call_function,
+        crate::dynamic_function::construct_function,
+    );
+    interpreter.intrinsics.function = constructor;
     interpreter.define_constant(constructor, "prototype", JsValue::Object(prototype));
     interpreter.define_builtin(prototype, "constructor", JsValue::Object(constructor));
     interpreter.define_global("Function", JsValue::Object(constructor));
@@ -4901,6 +4912,7 @@ fn install_global_functions(interpreter: &mut Interpreter) {
     });
     #[cfg(feature = "eval")]
     let eval_fn = interpreter.native_function("eval", 1, crate::eval::indirect_eval);
+    interpreter.intrinsics.eval = eval_fn;
     interpreter.define_global("eval", JsValue::Object(eval_fn));
 
     let parse_float =

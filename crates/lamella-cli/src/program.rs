@@ -1195,6 +1195,9 @@ fn build_flashable(
     }
     println!("Tier: {}", tier.summary());
     println!("Build: {}", crate::flash::build_kind_summary(kind));
+    if let Some(license) = crate::wifi_license::line(board_id, &image, folders) {
+        println!("{license}");
+    }
     println!("Next: lamella flash {} --board {board_id}", command_path(&out));
     ExitCode::SUCCESS
 }
@@ -1264,6 +1267,9 @@ fn build_debug_elf(
     }
     println!("Tier: {}", tier.summary());
     println!("Build: {}", crate::flash::build_kind_summary(kind));
+    if let Some(license) = crate::wifi_license::line(board_id, &loaded.bytes, folders) {
+        println!("{license}");
+    }
     println!("Next: lamella flash {} --board {board_id}", command_path(&out));
     ExitCode::SUCCESS
 }
@@ -2555,6 +2561,18 @@ mod tests {
         assert_eq!(javascript("ok", "print(6 * 7);\n"), Ended::Program(0));
         assert_eq!(javascript("throws", "throw new Error('boom');\n"), Ended::Uncaught);
         assert_eq!(javascript("broken", "let = ;\n"), Ended::Failed);
+    }
+
+    /// **A JAVASCRIPT PROGRAM MAY COMPILE SOURCE WHILE IT RUNS** on this machine: `eval`, direct
+    /// and indirect, and the `Function` constructor, which a board's image leaves out unless it is
+    /// built with them.
+    #[test]
+    fn a_javascript_program_may_compile_source_while_it_runs() {
+        let source = "function f() { var x = 6; return eval('x * 7'); }\n\
+                      if (f() !== 42) throw new Error('direct eval');\n\
+                      if ((0, eval)('typeof x') !== 'undefined') throw new Error('indirect eval');\n\
+                      if (new Function('a', 'return a * 2')(21) !== 42) throw new Error('Function');\n";
+        assert_eq!(javascript("compiles", source), Ended::Program(0));
     }
 
     /// **THE RUN AN SDK ASKS FOR IS CHOSEN BY `--manifest` ALONE, AND THE VERB A PERSON TYPES IS

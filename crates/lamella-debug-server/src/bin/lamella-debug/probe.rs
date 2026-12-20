@@ -1,5 +1,6 @@
 //! The native tier: a program compiled ahead of time and written to a Cortex-M board through its
-//! debug probe, then debugged there over SWD by a `DeviceBackend`.
+//! debug probe, then debugged there over SWD by a `DeviceBackend`. An Espressif chip with a
+//! USB-Serial-JTAG controller is written and debugged through that controller instead ([`esp`]).
 
 use lamella_aot::build;
 use lamella_cmsis_dap_nrf::Nrf51Flash;
@@ -7,6 +8,9 @@ use lamella_dap::DebugBackend;
 use lamella_debug_device::DeviceBackend;
 use lamella_metadata::{Assembly, PortablePdb};
 use lamella_probe_core::{ArmDap, ProbeError, TargetAccess, TargetAccessExt};
+
+#[cfg(feature = "esp")]
+mod esp;
 
 /// build_debug's line-table offsets are image-relative (the code sits at image offset 8, after the
 /// [SP][reset] vector table, and the image flashes at address 0), so a raw PC indexes the tables
@@ -19,6 +23,9 @@ enum ProbeKind {
     CmsisDap,
     #[cfg(feature = "st")]
     StLink,
+    /// An Espressif chip's own USB-Serial-JTAG controller, which reaches that chip alone.
+    #[cfg(feature = "esp")]
+    EspUsbJtag,
 }
 
 /// Which part is being driven: it selects the part-specific handling this binary has, which is a
@@ -47,6 +54,13 @@ enum Part {
     /// Written, like an F7 or an H7, through the route `lamella flash` takes for its family.
     #[cfg(feature = "st")]
     Stm32U5,
+    /// Written and debugged through the chip's own USB-Serial-JTAG controller: see [`esp`].
+    #[cfg(feature = "esp")]
+    Esp32C6,
+    /// Written and debugged through the chip's own USB-Serial-JTAG controller, as an ESP32-C6 is: see
+    /// [`esp`].
+    #[cfg(feature = "esp")]
+    Esp32S31,
 }
 
 impl Part {
@@ -59,6 +73,8 @@ impl Part {
             #[cfg(feature = "sam")]
             Part::Samd21 => 0,
             Part::Rp2350 => lamella_cmsis_dap_rp2350::XIP_BASE,
+            #[cfg(feature = "esp")]
+            Part::Esp32C6 | Part::Esp32S31 => esp::flash_window(self),
             #[cfg(feature = "st")]
             _ => 0x0800_0000,
         }
@@ -88,6 +104,8 @@ impl Part {
     #[cfg(feature = "st")]
     fn route_family(self) -> Option<lamella_flash_routes::StFamily> {
         match self {
+            Part::Stm32F0 => Some(lamella_flash_routes::StFamily::F0),
+            Part::Stm32F4 => Some(lamella_flash_routes::StFamily::F4),
             Part::Stm32F7 => Some(lamella_flash_routes::StFamily::F7),
             Part::Stm32H7 => Some(lamella_flash_routes::StFamily::H7),
             Part::Stm32U5 => Some(lamella_flash_routes::StFamily::U5),
@@ -119,12 +137,15 @@ pub struct AttachedProbe {
     pub serial: Option<String>,
     /// Whether it is an ST-LINK rather than a CMSIS-DAP probe.
     pub st_link: bool,
+    /// Whether it is an Espressif chip's own USB-Serial-JTAG controller, whose serial number is the
+    /// chip's MAC address.
+    pub usb_serial_jtag: bool,
     /// Its USB product id, which names an ST-LINK's model.
     pub product_id: u16,
 }
 
-/// Every probe attached to this computer: the CMSIS-DAP probes, and the ST-LINKs the CMSIS-DAP
-/// enumeration passes over, as `lamella devices` lists them.
+/// Every probe attached to this computer: the CMSIS-DAP probes, and the ST-LINKs and Espressif
+/// USB-Serial-JTAG controllers the CMSIS-DAP enumeration passes over.
 pub fn attached_probes() -> Vec<AttachedProbe> {
     let mut passed_over = Vec::new();
     let cmsis_dap: Vec<AttachedProbe> = lamella_probe::list_reporting(&mut passed_over)
@@ -132,14 +153,20 @@ pub fn attached_probes() -> Vec<AttachedProbe> {
         .map(|probe| AttachedProbe {
             serial: probe.serial,
             st_link: false,
+            usb_serial_jtag: false,
             product_id: probe.product_id,
         })
         .collect();
     probes_among(cmsis_dap, passed_over)
 }
 
-/// The probes a launch is matched against: `cmsis_dap`, the CMSIS-DAP probes, and the ST-LINKs among
-/// `passed_over`, the devices the CMSIS-DAP enumeration passed over.
+/// The USB vendor and product ids of an Espressif chip's USB-Serial-JTAG controller: the same on
+/// every chip that has one, so they name no chip.
+const USB_SERIAL_JTAG: (u16, u16) = (0x303A, 0x1001);
+
+/// The probes a launch is matched against: `cmsis_dap`, the CMSIS-DAP probes, and the ST-LINKs and
+/// Espressif USB-Serial-JTAG controllers among `passed_over`, the devices the CMSIS-DAP enumeration
+/// passed over.
 fn probes_among(
     cmsis_dap: Vec<AttachedProbe>,
     passed_over: Vec<lamella_probe::PassedOver>,
@@ -147,11 +174,23 @@ fn probes_among(
     let mut attached = cmsis_dap;
     attached.extend(
         passed_over
-            .into_iter()
+            .iter()
             .filter(|device| lamella_stlink::is_st_link(device.vendor_id, device.product_id))
             .map(|device| AttachedProbe {
-                serial: device.serial,
+                serial: device.serial.clone(),
                 st_link: true,
+                usb_serial_jtag: false,
+                product_id: device.product_id,
+            }),
+    );
+    attached.extend(
+        passed_over
+            .into_iter()
+            .filter(|device| (device.vendor_id, device.product_id) == USB_SERIAL_JTAG)
+            .map(|device| AttachedProbe {
+                serial: device.serial,
+                st_link: false,
+                usb_serial_jtag: true,
                 product_id: device.product_id,
             }),
     );
@@ -257,6 +296,15 @@ fn probe_named(serial: &str, attached: &[AttachedProbe]) -> Result<(ProbeKind, u
         #[cfg(not(feature = "st"))]
         return Err(missing_feature("a probe that is an ST-LINK", "st"));
     }
+    if found.usb_serial_jtag {
+        #[cfg(feature = "esp")]
+        return Ok((ProbeKind::EspUsbJtag, found.product_id));
+        #[cfg(not(feature = "esp"))]
+        return Err(missing_feature(
+            "a probe that is an Espressif chip's own USB-Serial-JTAG",
+            "esp",
+        ));
+    }
     Ok((ProbeKind::CmsisDap, found.product_id))
 }
 
@@ -304,6 +352,14 @@ fn part_of_family(family: &str) -> Result<Option<Part>, String> {
         "stm32f091" | "stm32f42x" | "stm32f7" | "stm32f769" | "stm32h7" | "stm32u5a5" => {
             Err(missing_feature("a board with an STM32", "st"))
         }
+        #[cfg(feature = "esp")]
+        "esp32c6" => Ok(Some(Part::Esp32C6)),
+        #[cfg(feature = "esp")]
+        "esp32s31" => Ok(Some(Part::Esp32S31)),
+        #[cfg(not(feature = "esp"))]
+        "esp32c6" => Err(missing_feature("a board with an ESP32-C6", "esp")),
+        #[cfg(not(feature = "esp"))]
+        "esp32s31" => Err(missing_feature("a board with an ESP32-S31", "esp")),
         _ => Ok(None),
     }
 }
@@ -335,7 +391,7 @@ fn check_board(found: u32, board: Option<&NamedBoard>) -> Result<(), String> {
 
 /// The refusal for an argument this build was compiled without support for: the feature it needs, and
 /// the command that installs a server with every feature on.
-#[cfg(any(not(feature = "st"), not(feature = "sam")))]
+#[cfg(any(not(feature = "st"), not(feature = "sam"), not(feature = "esp")))]
 fn missing_feature(argument: &str, feature: &str) -> String {
     format!(
         "{argument} needs a lamella-debug built with the \"{feature}\" feature, and this one was \
@@ -355,6 +411,8 @@ fn missing_feature(argument: &str, feature: &str) -> String {
 pub fn backend(plan: &ProbePlan) -> Result<Box<dyn DebugBackend>, String> {
     let (debug, image_entry, window) = load_program(plan)?;
     let (probe, product_id) = probe_named(&plan.serial, &attached_probes())?;
+    #[cfg(feature = "esp")]
+    esp::check_the_pairing(plan, probe == ProbeKind::EspUsbJtag)?;
     if plan.part == Part::Rp2350 && !plan.attach {
         write_as_lamella_flash_does(plan, &debug.image)?;
     }
@@ -402,10 +460,15 @@ pub fn backend(plan: &ProbePlan) -> Result<Box<dyn DebugBackend>, String> {
                 window.as_ref(),
             )
         }
+        #[cfg(feature = "esp")]
+        ProbeKind::EspUsbJtag => {
+            let _ = (product_id, image_entry, window);
+            esp::backend(plan, debug)
+        }
     }
 }
 
-/// Writes the program to the board as `lamella flash <program> --board <board> --probe <serial>`
+/// Writes the program to the board as `lamella flash <program> --board <board> --probe <serial-number>`
 /// writes it: through the route the board's row names for a probe, from the image that command reads
 /// out of the file, with every byte read back. The route opens the probe itself and closes it again.
 ///
@@ -422,13 +485,7 @@ fn write_as_lamella_flash_does(plan: &ProbePlan, image: &[u8]) -> Result<(), Str
         ));
     };
     let row = lamella_flash_routes::programmer_for(&board.id)?;
-    let route = lamella_flash_routes::route_for_request(
-        row,
-        Some("probe"),
-        Some(&plan.serial),
-        None,
-        None,
-    )?;
+    let route = lamella_flash_routes::route_for_request(row, None, Some(&plan.serial), None, None)?;
     let placement = placement_for(row, route, BootloaderChoice::Keep)?;
     let prepared = lamella_flash_routes::prepare_image(
         std::path::Path::new(&plan.program),
@@ -676,6 +733,8 @@ fn refuse_the_write(plan: &ProbePlan, program: &str, producer: Producer) -> Resu
         ));
     }
     match producer {
+        #[cfg(feature = "esp")]
+        Producer::Elf { .. } if matches!(plan.part, Part::Esp32C6 | Part::Esp32S31) => Ok(()),
         Producer::Elf { image_base } if image_base != plan.part.flash_base() => Err(format!(
             "{program} is linked to load at {image_base:#010x}, and the board's part has its flash at \
              {:#010x}: the image was built for another board",
@@ -831,10 +890,10 @@ fn attach_to_part<A: TargetAccess>(
 ///
 /// Every algorithm reached here is a blanket impl over [`TargetAccess`], so this is genuinely one
 /// function over two probe families and every part it writes -- the seam doing its job rather than a
-/// coincidence. An STM32F7, H7 or U5 is written through the write `lamella flash` takes for its family,
-/// with `window`, the image's half for the board's external flash, where it has one. So is a micro:bit
-/// v2's nRF52833, which is then held by a reset of its own ([`hold_nrf52833`]). For the other parts
-/// only the erase geometry and the base address are per-part.
+/// coincidence. An STM32F0, F4, F7, H7 or U5 is written through the write `lamella flash` takes for
+/// its family, with `window`, the image's half for the board's external flash, where it has one. So
+/// is a micro:bit v2's nRF52833, which is then held by a reset of its own ([`hold_nrf52833`]). For the
+/// other parts only the erase geometry and the base address are per-part.
 ///
 /// # Errors
 /// Why the image is not on the part, for the user.
@@ -910,66 +969,18 @@ fn flash<A: TargetAccess>(
             read_back(&mut target, base, image)?;
         }
         #[cfg(feature = "st")]
-        Part::Stm32F0 => {
-            use lamella_cmsis_dap_stm32::{STM32F0_PAGE, Stm32F0Flash};
-            target
-                .f0_unlock_flash()
-                .map_err(deploy_step("unlock the flash"))?;
-            for page in 0..(image.len() as u32).div_ceil(STM32F0_PAGE) {
-                target
-                    .f0_erase_page(base + page * STM32F0_PAGE)
-                    .map_err(deploy_step("erase a page"))?;
-            }
-            target
-                .f0_program(base, image)
-                .map_err(deploy_step("program the flash"))?;
-            target
-                .f0_lock_flash()
-                .map_err(deploy_step("lock the flash"))?;
-            read_back(&mut target, base, image)?;
-        }
-        #[cfg(feature = "st")]
-        Part::Stm32F4 => {
-            use lamella_cmsis_dap_stm32::{
-                STM32F4_FLASH_SIZE_REG, STM32F4_SECTOR_SIZES, Stm32F4Flash, sectors_covering,
-                stm32_flash_size_bytes,
-            };
-            let table: usize = STM32F4_SECTOR_SIZES.iter().sum();
-            let fitted = stm32_flash_size_bytes(&mut target, STM32F4_FLASH_SIZE_REG)
-                .map_err(deploy_step("read the part's flash size"))?
-                as usize;
-            if image.len() > table.min(fitted) {
-                let on = board.map_or("this board", |board| board.id.as_str());
-                return Err(format!(
-                    "this debugger cannot write a program of {} bytes to {on}: it writes at most {} \
-                     bytes of its flash",
-                    image.len(),
-                    table.min(fitted)
-                ));
-            }
-            target
-                .unlock_flash()
-                .map_err(deploy_step("unlock the flash"))?;
-            for sector in 0..sectors_covering(image.len(), &STM32F4_SECTOR_SIZES) {
-                target
-                    .erase_sector(sector)
-                    .map_err(deploy_step("erase a sector"))?;
-            }
-            target
-                .program_words(base, &words)
-                .map_err(deploy_step("program the flash"))?;
-            target.lock_flash().map_err(deploy_step("lock the flash"))?;
-            read_back(&mut target, base, image)?;
-        }
-        #[cfg(feature = "st")]
-        Part::Stm32F7 | Part::Stm32H7 | Part::Stm32U5 => {
-            unreachable!("an STM32F7, H7 or U5 is written through its route before the halt")
+        Part::Stm32F0 | Part::Stm32F4 | Part::Stm32F7 | Part::Stm32H7 | Part::Stm32U5 => {
+            unreachable!("an STM32F0, F4, F7, H7 or U5 is written through its route before the halt")
         }
         Part::Nrf52833 => {
             unreachable!("an nRF52833 is written through its route before the halt")
         }
         Part::Rp2350 => {
             unreachable!("an RP2350 is written before the session opens its probe, then held")
+        }
+        #[cfg(feature = "esp")]
+        Part::Esp32C6 | Part::Esp32S31 => {
+            unreachable!("an Espressif chip is written through its own controller, by its arm")
         }
     }
     leave_held(target)
@@ -1621,11 +1632,13 @@ mod tests {
             AttachedProbe {
                 serial: Some("E660C0D1A2B3C4D5".to_owned()),
                 st_link: false,
+                usb_serial_jtag: false,
                 product_id: 0x000c,
             },
             AttachedProbe {
                 serial: Some("066DFF485451707867".to_owned()),
                 st_link: true,
+                usb_serial_jtag: false,
                 product_id: 0x374b,
             },
         ]
@@ -1667,6 +1680,180 @@ mod tests {
         assert_eq!(plan.part.route_family(), Some(lamella_flash_routes::StFamily::U5));
         assert_eq!(plan.part.flash_base(), 0x0800_0000);
         assert!(plan.part.low_power_debug().is_none(), "the U5's route attaches plainly");
+    }
+
+    /// **A BOARD WHOSE ONE ROUTE IS A PROBE IS WRITTEN THROUGH IT**, as `lamella flash --probe <serial-number>`
+    /// writes it: the route is chosen with no `--via`, because such a board refuses `--via probe` as a
+    /// choice between routes it does not have. Nothing is opened: the program file is missing, so the
+    /// write stops at reading it, past the route.
+    #[test]
+    fn a_board_whose_one_route_is_a_probe_is_written_through_it() {
+        let missing = std::env::temp_dir().join("lamella-debug-no-such-program.elf");
+        let program = missing.to_str().expect("a temporary path is text");
+        let mut one_route = Vec::new();
+        for row in lamella_flash_routes::PROGRAMMING {
+            let Ok(plan) = ProbePlan::new(DEBUG_PROBE, Some(row.board), program, false) else { continue };
+            let error = write_as_lamella_flash_does(&plan, &[]).expect_err("the program file is missing");
+            assert!(!error.contains("cannot be honored") && !error.contains("ALREADY a probe"), "{}: {error}", row.board);
+            assert!(error.contains("lamella-debug-no-such-program.elf"), "{}: past the route, the file: {error}", row.board);
+            if row.alternate.is_none() {
+                one_route.push(row.board);
+            }
+        }
+        assert!(one_route.contains(&"bbc-micro-bit-v2"), "boards with one route that were written: {one_route:?}");
+    }
+
+    /// **THE WRITE PATH THIS DEBUGGER TAKES, FOR EVERY BOARD THE CATALOG KNOWS.** A board that moves to
+    /// another path, or a board that arrives on a part this debugger writes, changes this table on
+    /// purpose. Each path's own behavior is a test of its own; this one says which board takes which.
+    ///
+    /// An STM32 board is written through its family's `lamella flash` plan. An STM32H7 board is written
+    /// that way whether or not the board's row grants it, so the Arduino Opta WiFi, which has no
+    /// `lamella flash` route, is still written here.
+    #[test]
+    fn the_write_path_for_every_catalog_board_is_the_table_below() {
+        const OWN: &str = "this debugger's own erase and program, every byte read back";
+        const V2: &str = "lamella flash's micro:bit v2 route, then held by a reset of its own";
+        const AS_FLASH: &str = "the route lamella flash --probe takes, then held at its entry";
+        const NONE: &str = "no write: this debugger cannot write it, and serves an attach";
+        fn path(part: Part) -> String {
+            #[cfg(feature = "st")]
+            if let Some(family) = part.route_family() {
+                return format!("lamella flash's {family:?} plan, then held");
+            }
+            match part {
+                Part::Rp2350 => AS_FLASH.to_owned(),
+                Part::Nrf52833 => V2.to_owned(),
+                #[cfg(feature = "sam")]
+                Part::Samd21 => NONE.to_owned(),
+                #[cfg(feature = "esp")]
+                Part::Esp32C6 | Part::Esp32S31 => "the chip's own JTAG, through the flash session".to_owned(),
+                Part::Nrf51 => OWN.to_owned(),
+                #[cfg(feature = "st")]
+                Part::Stm32F0 | Part::Stm32F4 | Part::Stm32F7 | Part::Stm32H7 | Part::Stm32U5 => {
+                    unreachable!("its route family decides")
+                }
+            }
+        }
+        let mut expected: Vec<(&str, String)> = vec![
+            ("bbc-micro-bit-v1", OWN.to_owned()),
+            ("bbc-micro-bit-v2", V2.to_owned()),
+        ];
+        for board in [
+            "adafruit-feather-rp2350-hstx",
+            "adafruit-feather-rp2350-hstx-psram",
+            "adafruit-metro-rp2350",
+            "adafruit-metro-rp2350-psram",
+            "pimoroni-pico-lipo-2",
+            "pimoroni-pico-lipo-2-xl-w",
+            "pimoroni-pico-plus-2",
+            "pimoroni-pico-plus-2-w",
+            "raspberrypi-pico-2",
+            "raspberrypi-pico-2-w",
+            "sparkfun-iot-redboard-rp2350",
+        ] {
+            expected.push((board, AS_FLASH.to_owned()));
+        }
+        let by_feature: [(&str, &[(&str, &str)]); 3] = [
+            (
+                "sam",
+                &[
+                    ("adafruit-feather-m0-adalogger", NONE),
+                    ("adafruit-feather-m0-express", NONE),
+                    ("adafruit-feather-m0-wifi", NONE),
+                    ("arduino-zero", NONE),
+                    ("automationdirect-p1am-100", NONE),
+                    ("microchip-sam-d21-curiosity-nano", NONE),
+                    ("microchip-sam-d21-xplained-pro", NONE),
+                ],
+            ),
+            (
+                "st",
+                &[
+                    ("st-nucleo-f091rc", "lamella flash's F0 plan, then held"),
+                    ("st-stm32072b-eval", "lamella flash's F0 plan, then held"),
+                    ("st-nucleo-f429zi", "lamella flash's F4 plan, then held"),
+                    ("st-nucleo-f439zi", "lamella flash's F4 plan, then held"),
+                    ("st-stm32f429i-disco", "lamella flash's F4 plan, then held"),
+                    ("st-stm32f746g-disco", "lamella flash's F7 plan, then held"),
+                    ("st-stm32f769i-disco", "lamella flash's F7 plan, then held"),
+                    ("arduino-giga-r1-wifi", "lamella flash's H7 plan, then held"),
+                    ("arduino-opta-wifi", "lamella flash's H7 plan, then held"),
+                    ("arduino-portenta-h7", "lamella flash's H7 plan, then held"),
+                    ("st-nucleo-h755zi-q", "lamella flash's H7 plan, then held"),
+                    ("st-nucleo-u5a5zj-q", "lamella flash's U5 plan, then held"),
+                ],
+            ),
+            (
+                "esp",
+                &[
+                    ("espressif-esp32-c6-devkitc-1", "the chip's own JTAG, through the flash session"),
+                    ("espressif-esp32-s31-function-coreboard-1", "the chip's own JTAG, through the flash session"),
+                ],
+            ),
+        ];
+        for (feature, boards) in by_feature {
+            let built = match feature {
+                "sam" => cfg!(feature = "sam"),
+                "st" => cfg!(feature = "st"),
+                _ => cfg!(feature = "esp"),
+            };
+            for (board, written) in boards {
+                let want = if built {
+                    (*written).to_owned()
+                } else {
+                    format!("refused: needs the \"{feature}\" feature")
+                };
+                expected.push((board, want));
+            }
+        }
+
+        let mut seen = Vec::new();
+        for (board, _) in lamella_catalog::BOARDS {
+            let board: &str = board;
+            let found = match ProbePlan::new(DEBUG_PROBE, Some(board), "program.elf", false) {
+                Ok(plan) => path(plan.part),
+                Err(reason) if reason == format!("this debugger cannot write {board}") => String::from("-"),
+                Err(reason) => match ["sam", "st", "esp"]
+                    .into_iter()
+                    .find(|feature| reason.contains(&format!("built with the \"{feature}\" feature")))
+                {
+                    Some(feature) => format!("refused: needs the \"{feature}\" feature"),
+                    None => panic!("{board}: an unexpected refusal: {reason}"),
+                },
+            };
+            match expected.iter().find(|(named, _)| *named == board) {
+                Some((_, want)) => assert_eq!(&found, want, "{board}"),
+                None => assert_eq!(found, "-", "{board} is written by this debugger, and the table has no row for it"),
+            }
+            seen.push(board);
+        }
+        for (board, _) in &expected {
+            assert!(seen.contains(board), "the table names {board}, which the catalog does not");
+        }
+    }
+
+    /// **THE DEBUGGER's READER ASKS FOR THE ROUTE `lamella flash --probe <serial-number>` TAKES**, on every board
+    /// whose image carries a half for an external flash: a board whose one route is already a probe
+    /// refuses `--via probe` as a choice between routes it does not have. Nothing is opened: the program
+    /// file is missing, so the read stops at reading it, past the route.
+    #[test]
+    fn the_reader_of_an_external_flash_half_takes_the_route_a_named_probe_takes_on_every_board() {
+        let missing = std::env::temp_dir().join("lamella-debug-no-such-program.elf");
+        let program = missing.to_str().expect("a temporary path is text");
+        let mut read = Vec::new();
+        for row in lamella_flash_routes::PROGRAMMING {
+            if lamella_flash_routes::external::for_board(row.board).is_none() {
+                continue;
+            }
+            let Ok(plan) = ProbePlan::new(DEBUG_PROBE, Some(row.board), program, false) else { continue };
+            let Err(error) = read_the_set(&plan) else { panic!("{}: the program file is missing", row.board) };
+            assert!(!error.contains("cannot be honored") && !error.contains("ALREADY a probe"), "{}: {error}", row.board);
+            assert!(error.contains("lamella-debug-no-such-program.elf"), "{}: past the route, the file: {error}", row.board);
+            read.push(row.board);
+        }
+        #[cfg(feature = "st")]
+        assert!(read.contains(&"st-stm32f769i-disco"), "boards whose external half was read: {read:?}");
     }
 
     /// The micro:bit v2's family chooses the nRF52833 part, a part this debugger writes, where the board
@@ -2397,6 +2584,8 @@ mod tests {
         mapped.push("samd21");
         #[cfg(feature = "st")]
         mapped.extend(["stm32f091", "stm32f42x", "stm32f7", "stm32f769", "stm32h7", "stm32u5a5"]);
+        #[cfg(feature = "esp")]
+        mapped.extend(["esp32c6", "esp32s31"]);
         for family in mapped {
             assert!(
                 families.contains(family),
@@ -2543,6 +2732,57 @@ mod tests {
             assert!(
                 reason.contains("\"st\" feature") && reason.contains("lamella-debug-server"),
                 "the refusal names the feature that drives one: {reason}"
+            );
+        }
+    }
+
+    /// **AN ESPRESSIF CHIP's OWN CONTROLLER IS LISTED AS ONE IN EVERY BUILD**, as an ST-LINK is: a
+    /// build with `esp` opens it, and a build without refuses it naming the feature, which it can do
+    /// only for a probe it listed. Its serial number is the chip's MAC address. Another device of
+    /// Espressif's is no probe, and is not listed.
+    #[test]
+    fn an_attached_usb_serial_jtag_is_listed_as_one_whatever_this_build_drives() {
+        let attached = probes_among(
+            Vec::new(),
+            vec![
+                passed_over(0x303A, 0x1001, "00:00:5E:00:53:C6"),
+                passed_over(0x303A, 0x0002, "NOT-A-PROBE"),
+                passed_over(0x0483, 0x374b, "066DFF485451707867"),
+            ],
+        );
+        assert_eq!(attached.len(), 2, "the controller and the ST-LINK, and nothing else");
+        assert!(attached.iter().any(|probe| probe.usb_serial_jtag && !probe.st_link));
+        let found = probe_named("00:00:5E:00:53:C6", &attached);
+        #[cfg(feature = "esp")]
+        assert!(matches!(found, Ok((ProbeKind::EspUsbJtag, 0x1001))), "{:?}", found.err());
+        #[cfg(not(feature = "esp"))]
+        {
+            let reason = found.map(|_| ()).expect_err("a controller needs `esp`");
+            assert!(
+                reason.contains("\"esp\" feature") && reason.contains("lamella-debug-server"),
+                "the refusal names the feature that drives one: {reason}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "esp"))]
+    #[test]
+    fn an_espressif_controller_or_an_espressif_board_on_a_build_without_esp_names_the_feature() {
+        let controller = probes_among(Vec::new(), vec![passed_over(0x303A, 0x1001, "00:00:5E:00:53:C6")]);
+        for reason in [
+            probe_named("00:00:5E:00:53:C6", &controller).expect_err("a controller needs `esp`"),
+            part_of_family("esp32c6").expect_err("an ESP32-C6 needs `esp`"),
+            plan("00:00:5E:00:53:C6", Some("espressif-esp32-c6-devkitc-1"), true)
+                .map(|_| ())
+                .expect_err("so does an attach to its board"),
+            part_of_family("esp32s31").expect_err("an ESP32-S31 needs `esp`"),
+            plan("00:00:5E:00:53:31", Some("espressif-esp32-s31-function-coreboard-1"), true)
+                .map(|_| ())
+                .expect_err("so does an attach to its board"),
+        ] {
+            assert!(
+                reason.contains("\"esp\" feature") && reason.contains("lamella-debug-server"),
+                "{reason}"
             );
         }
     }
@@ -3547,6 +3787,9 @@ mod tests {
         flash: Vec<u8>,
         /// The sector sizes the part's manual gives it, in order from sector 0.
         sectors: &'static [usize],
+        /// Which of `sectors` an erase erases, from the value written into `FLASH_CR.SNB`, or `None`
+        /// for a value the part's manual does not allow.
+        sector_of: fn(u32) -> Option<usize>,
         /// `DBGMCU_IDCODE`.
         idcode: u32,
         /// `FLASH_OPTCR`.
@@ -3591,10 +3834,15 @@ mod tests {
             Self::holding_old_firmware(&SINGLE_BANK, 0x1000_0451, 1 << 29, 0x1FF0_F440, 2048)
         }
 
-        /// An STM32F4 with `fitted_kb` of flash, whose first megabyte is four sectors of 16 KB, one of
-        /// 64 KB and seven of 128 KB.
+        /// An STM32F429 with `fitted_kb` of flash: each megabyte is a bank of four sectors of 16 KB, one
+        /// of 64 KB and seven of 128 KB (RM0090 Table 6), and a 1 MB part has one bank, as it does
+        /// with `DB1M` clear. It answers the `DBGMCU_IDCODE` the F429I-DISC1's part answered,
+        /// `0x20036419` (`DEV_ID` 0x419), and `FLASH_OPTCR`'s reset value (RM0090 3.9.10).
+        ///
+        /// RM0090 3.9.8 commands a bank-2 sector by its own `SNB` value: sector 12 is `0b10000` and
+        /// sector 23 is `0b11011`, and the values 12 to 15 are not allowed.
         fn f4(fitted_kb: u32) -> Self {
-            const FIRST_MEGABYTE: [usize; 12] = [
+            const BANK: [usize; 12] = [
                 16 * KB,
                 16 * KB,
                 16 * KB,
@@ -3608,7 +3856,24 @@ mod tests {
                 128 * KB,
                 128 * KB,
             ];
-            Self::holding_old_firmware(&FIRST_MEGABYTE, 0x1000_0413, 0, 0x1FFF_7A20, fitted_kb)
+            const TWO_BANKS: [usize; 24] = {
+                let mut both = [0; 24];
+                let mut index = 0;
+                while index < 24 {
+                    both[index] = BANK[index % 12];
+                    index += 1;
+                }
+                both
+            };
+            let sectors: &'static [usize] = if fitted_kb > 1024 { &TWO_BANKS } else { &BANK };
+            let mut part =
+                Self::holding_old_firmware(sectors, 0x2003_6419, 0x0FFF_AAED, 0x1FFF_7A20, fitted_kb);
+            part.sector_of = |field| match field {
+                0..=11 => usize::try_from(field).ok(),
+                0b1_0000..=0b1_1011 => usize::try_from(12 + field - 0b1_0000).ok(),
+                _ => None,
+            };
+            part
         }
 
         /// A part whose every flash cell holds zero, and whose flash-size register -- the upper half
@@ -3623,6 +3888,7 @@ mod tests {
             FlashPart {
                 flash: vec![0; fitted_kb as usize * KB],
                 sectors,
+                sector_of: |field| usize::try_from(field).ok(),
                 idcode,
                 optcr,
                 size_word: (size_at, fitted_kb << 16),
@@ -3642,12 +3908,15 @@ mod tests {
             (offset + len <= self.flash.len()).then_some(offset)
         }
 
-        fn erase_sector(&mut self, sector: u32) {
+        /// Erases the sector `FLASH_CR.SNB`'s `field` commands.
+        fn erase_sector(&mut self, field: u32) {
             self.erases.set(self.erases.get() + 1);
-            if self.erase_does_not_take == Some(sector) {
+            if self.erase_does_not_take == Some(field) {
                 return;
             }
-            let index = sector as usize;
+            let Some(index) = (self.sector_of)(field) else {
+                panic!("a deploy commanded SNB {field:#x}, which the part's manual does not allow");
+            };
             if index >= self.sectors.len() {
                 return;
             }
@@ -3861,14 +4130,55 @@ mod tests {
         );
     }
 
+    /// **A 2 MB F429 TAKES AN IMAGE PAST ITS FIRST MEGABYTE**, through the F4 plan's two banks. The
+    /// debugger's own write stopped at bank 1's twelve sectors and refused anything longer.
     #[cfg(feature = "st")]
     #[test]
-    fn an_f4_deploy_past_what_its_sector_table_reaches_is_refused_before_any_erase() {
+    fn an_f4_deploy_past_the_first_megabyte_puts_the_whole_image_on_a_two_megabyte_part() {
         let image = image_of(1536 * KB);
-        let part = FlashPart::f4(2048);
+        let part = flash(FlashPart::f4(2048), Part::Stm32F4, None, &image, None, None)
+            .unwrap_or_else(|reason| panic!("a 1.5 MB image fits a 2 MB F429: {reason}"));
+        assert_eq!(
+            first_difference(&part.flash, &image),
+            None,
+            "every byte of the image is on the part, the ones in bank 2 included"
+        );
+        assert_eq!(
+            part.ending,
+            Some(Ending::HeldAtEntry),
+            "the part is left held at its entry, so the session can arm breakpoints before it runs"
+        );
+    }
+
+    #[cfg(feature = "st")]
+    #[test]
+    fn an_f4_deploy_to_a_part_answering_another_device_id_is_refused_before_any_erase() {
+        let image = image_of(64 * KB);
+        let mut part = FlashPart::f4(2048);
+        part.idcode = 0x1000_0413;
         let erases = Rc::clone(&part.erases);
         let Err(reason) = flash(part, Part::Stm32F4, None, &image, None, None) else {
-            panic!("an image past the sectors this deploy erases by would be programmed unerased");
+            panic!("a part answering DEV_ID 0x413 is not an F429, and writing it is not a deploy");
+        };
+        assert!(
+            reason.contains("0x413"),
+            "the id the part answered is named: {reason}"
+        );
+        assert_eq!(
+            erases.get(),
+            0,
+            "nothing is erased on a part that is not the one named"
+        );
+    }
+
+    #[cfg(feature = "st")]
+    #[test]
+    fn an_f4_deploy_past_the_flash_its_part_reports_is_refused_before_any_erase() {
+        let image = image_of(1536 * KB);
+        let part = FlashPart::f4(1024);
+        let erases = Rc::clone(&part.erases);
+        let Err(reason) = flash(part, Part::Stm32F4, None, &image, None, None) else {
+            panic!("an image past the part's flash would have its tail programmed nowhere");
         };
         assert_eq!(
             erases.get(),

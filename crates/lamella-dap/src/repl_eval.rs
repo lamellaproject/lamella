@@ -58,7 +58,8 @@ impl ReplLink for InProcLink {
 
 /// Load and run a compiled program on a fresh VM, returning its exit code + console output. A
 /// read/load failure is reported as exit -1 with the reason as output; an exception the program did
-/// not catch is exit 134, and a trap of the interpreter's own is exit 1.
+/// not catch is exit 134, and a trap of the interpreter's own is exit 1. A run that ends either way
+/// reports why after its output, on a line of its own, as the runner reports a run that traps.
 fn run_in_proc(program_bytes: &[u8]) -> RunResult {
     let program_bytes = resident_bytes(program_bytes);
     let Ok(assembly) = Assembly::read(program_bytes) else {
@@ -71,12 +72,26 @@ fn run_in_proc(program_bytes: &[u8]) -> RunResult {
     let mut vm = Vm::new();
     let args = lamella_cil_runtime::entry_args(&program.module, &mut vm, program.entry);
     let outcome = run(&program.module, &mut vm, program.entry, args);
+    let mut stdout = vm.output_string();
     let exit = match outcome {
         Ok(Some(Value::Int32(code))) => code,
         Ok(_) => 0,
-        Err(trap) => trap.exit_code(),
+        Err(trap) => {
+            push_line(&mut stdout, &format!("TRAP: {trap}"));
+            trap.exit_code()
+        }
     };
-    RunResult { exit, stdout: vm.output_string() }
+    RunResult { exit, stdout }
+}
+
+/// Appends `line` to `output` as a line of its own: after a newline when the output so far stops
+/// mid-line, and ending in one.
+fn push_line(output: &mut String, line: &str) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(line);
+    output.push('\n');
 }
 
 #[cfg(test)]

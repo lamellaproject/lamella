@@ -113,26 +113,6 @@ fn main() {
     if std::env::var("CARGO_FEATURE_PYTHON").is_ok() {
         embed_python_bundle();
     }
-    #[cfg(feature = "cyw43")]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
-        provide_wifi_images();
-    }
-}
-
-/// The Wi-Fi radio's images for a `cyw43` build for the board, in `OUT_DIR/wifi-images`: downloaded
-/// from the project that publishes them at a pinned commit and checked against pinned hashes, or
-/// taken from the folder `LAMELLA_WIFI_IMAGES_DIR` names for a build with no network, checked the
-/// same way. The firmware carries them with `include_bytes!`, and the version the firmware must
-/// answer rides in `LAMELLA_WIFI_VERSION`. A build that cannot provide them stops here and says why.
-#[cfg(feature = "cyw43")]
-fn provide_wifi_images() {
-    println!("cargo:rerun-if-env-changed={}", lamella_wifi_images::IMAGES_DIR_ENV);
-    let dest = std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("wifi-images");
-    let prefetched = std::env::var_os(lamella_wifi_images::IMAGES_DIR_ENV).map(std::path::PathBuf::from);
-    if let Err(error) = lamella_wifi_images::provide(&dest, prefetched.as_deref()) {
-        panic!("the Wi-Fi radio's images could not be provided: {error}");
-    }
-    println!("cargo:rustc-env=LAMELLA_WIFI_VERSION={}", lamella_wifi_images::VERSION);
 }
 
 /// Places the Python bundle the `rp2350-python-interpreter` firmware runs where that firmware can
@@ -182,9 +162,11 @@ fn embed_python_heap_size() {
 /// The stack's share of RAM, at its top. The C# firmware's heap takes what the statics leave below
 /// it, and the core's stack-limit register guards the line between the two.
 ///
-/// A JavaScript build keeps the engine's 160 KiB, of which a program's calls may use 136 KiB before
-/// they get a `RangeError`. A `resident-corlib` build, which loads a deployed program's PE on the
-/// board, keeps 96 KiB. Every other build runs baked images and keeps 64 KiB.
+/// A JavaScript build keeps the largest share, the engine's: a program may use the runner's
+/// `STACK_BUDGET` of it, its calls and every level of its nesting alike, before it gets a
+/// `RangeError`, and the rest is the firmware's own reserve. A `resident-corlib` build, which loads a
+/// deployed program's PE on the board, keeps less; every other build runs baked images and keeps the
+/// least.
 fn stack_bytes() -> usize {
     if std::env::var_os("CARGO_FEATURE_ECMASCRIPT").is_some() {
         160 * 1024

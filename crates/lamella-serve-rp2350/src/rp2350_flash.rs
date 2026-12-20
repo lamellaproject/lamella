@@ -324,7 +324,7 @@ impl SettingsStore {
 }
 
 #[cfg(all(feature = "cyw43", feature = "serve"))]
-impl lamella_wifi_cyw4343x_smoltcp::record::RecordStore for SettingsStore {
+impl lamella_wifi_rp2350::record::RecordStore for SettingsStore {
     fn read(&self, slot: usize) -> &[u8] {
         settings_sector(slot)
     }
@@ -333,7 +333,7 @@ impl lamella_wifi_cyw4343x_smoltcp::record::RecordStore for SettingsStore {
         self.flash.settings_erase(slot)
     }
 
-    fn program(&mut self, slot: usize, offset: usize, page: &[u8; lamella_wifi_cyw4343x_smoltcp::record::PAGE]) -> bool {
+    fn program(&mut self, slot: usize, offset: usize, page: &[u8; lamella_wifi_rp2350::record::PAGE]) -> bool {
         self.flash.settings_program(slot, offset, page)
     }
 }

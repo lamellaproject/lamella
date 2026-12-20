@@ -63,6 +63,15 @@ pub enum BuildError {
     /// it is refused here, by name, rather than linked for a driver to misread.
     #[cfg(feature = "linked")]
     BoardBusTable(lamella_board_buses::Fault),
+    /// The program uses the network that its board's archive brings, and the part has too little RAM left
+    /// for it: the network's memory lies between the program's statics and its heap.
+    #[cfg(feature = "linked")]
+    NetworkMemory {
+        /// The bytes the network needs.
+        needed: u32,
+        /// The bytes left above the program's statics, the program's heap included.
+        room: u32,
+    },
     /// A function could not be lowered to the WASM target.
     #[cfg(feature = "wasm")]
     LowerWasm(wasm::LowerError),
@@ -333,6 +342,12 @@ impl core::fmt::Display for BuildError {
             BuildError::BoardBusTable(fault) => {
                 write!(f, "the board's bus table cannot be linked into the image: {fault}")
             }
+            #[cfg(feature = "linked")]
+            BuildError::NetworkMemory { needed, room } => write!(
+                f,
+                "the program uses the network, which needs {needed} bytes of RAM, and the program's statics \
+                 leave {room}",
+            ),
             #[cfg(feature = "wasm")]
             BuildError::LowerWasm(error) => {
                 write!(f, "the WASM backend could not lower a function: {error}")
@@ -895,6 +910,14 @@ fn emit_fault_handler(
     enc.str_imm(Reg::R0, Reg::R1, 4).unwrap();
     enc.ldr_literal(Reg::R0, magic_word).unwrap();
     enc.str_imm(Reg::R0, Reg::R1, 8).unwrap();
+    emit_fault_ending(enc, ring_end);
+}
+
+/// What every fault handler does once its record is written: it ends the console ring, where the image has one, as
+/// aborted by a fault, and parks. Plain stores and no push, as [`emit_fault_handler`] says.
+#[cfg(feature = "arm32")]
+fn emit_fault_ending(enc: &mut lamella_asm_arm32::Encoder, ring_end: Option<&FaultRingEnd>) {
+    use lamella_asm_arm32::Reg;
     if let Some(end) = ring_end {
         enc.ldr_literal(Reg::R1, end.ring_word).unwrap();
         enc.movs_imm(Reg::R0, lamella_console_ring::abort::FAULT as u8).unwrap();
@@ -906,6 +929,41 @@ fn emit_fault_handler(
     let park = enc.new_label();
     enc.bind_label(park);
     enc.b(park);
+}
+
+/// The fault handler of a linked RP2350 image: the record of [`emit_fault_handler`], and the core's fault status
+/// (`CFSR`) in the word after the magic, whose bit 20 (`STKOF`) says that a stack ran over its limit.
+///
+/// The image gives each stack a limit, and the core writes nothing below one, the frame of the fault itself
+/// included. Where that frame had no room, the core leaves the stack pointer on the limit and there is no PC to
+/// read, so the record keeps the zeros the startup wrote there (Armv8-M Architecture Reference Manual,
+/// `PushStack`). The handler pushes nothing, so it runs on the stack that is full.
+#[cfg(feature = "linked")]
+fn emit_rp2350_fault_handler(
+    enc: &mut lamella_asm_arm32::Encoder,
+    record_word: lamella_asm_arm32::Label,
+    magic_word: lamella_asm_arm32::Label,
+    status_word: lamella_asm_arm32::Label,
+    ring_end: Option<&FaultRingEnd>,
+) {
+    use lamella_asm_arm32::{Cond, Reg};
+    let no_frame = enc.new_label();
+    enc.ldr_literal(Reg::R1, record_word).unwrap();
+    enc.emit_thumb32(0xF3EF, 0x820A);
+    enc.mov_reg(Reg::R3, Reg::SP);
+    enc.cmp_reg(Reg::R3, Reg::R2).unwrap();
+    enc.b_cond(Cond::Eq, no_frame);
+    enc.ldr_sp(Reg::R0, 24).unwrap();
+    enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
+    enc.ldr_sp(Reg::R0, 20).unwrap();
+    enc.str_imm(Reg::R0, Reg::R1, 4).unwrap();
+    enc.bind_label(no_frame);
+    enc.ldr_literal(Reg::R2, status_word).unwrap();
+    enc.ldr_imm(Reg::R0, Reg::R2, 0).unwrap();
+    enc.str_imm(Reg::R0, Reg::R1, 12).unwrap();
+    enc.ldr_literal(Reg::R0, magic_word).unwrap();
+    enc.str_imm(Reg::R0, Reg::R1, 8).unwrap();
+    emit_fault_ending(enc, ring_end);
 }
 
 /// The two literals a fault handler loads to end the console ring ([`emit_fault_handler`]): the
@@ -1057,6 +1115,25 @@ const CONSOLE_ARM_SYMBOL: &str = "lamella_console_arm";
 /// one, and the ring then says whether the program returned or was ended by an exception.
 #[cfg(feature = "linked")]
 const CONSOLE_FINISH_SYMBOL: &str = "lamella_console_finish";
+/// The function that starts the image's network, runs the program it is given, ends the network, and
+/// answers what the program answered. A runtime archive that has a network of its own defines it
+/// (`own-network`). The link keeps it for a program that uses the network, and [`install_network_run`]
+/// then enters the program through it.
+#[cfg(feature = "linked")]
+const NETWORK_RUN_SYMBOL: &str = "lamella_run_with_network";
+/// The RAM an image gives its network ([`network_run`]): the stack, the buffers of its sockets, and
+/// everything else that the network allocates.
+#[cfg(feature = "linked")]
+const NETWORK_MEMORY_BYTES: u32 = 64 * 1024;
+/// The same function of an archive that has a TLS engine besides (`tls-rustls`): it starts the engine after
+/// the network. The link keeps it for a program that can speak TLS, and the image then enters through it.
+#[cfg(feature = "linked")]
+const TLS_RUN_SYMBOL: &str = "lamella_run_with_tls";
+/// The RAM that a program which can speak TLS gets beyond [`NETWORK_MEMORY_BYTES`]: the engine's state, its
+/// keys among it, and its 64 KB stack. Only a board with a PSRAM has the engine, and its program's heap lies
+/// there.
+#[cfg(feature = "linked")]
+const TLS_MEMORY_BYTES: u32 = 128 * 1024;
 /// The bump allocator's cursor word: the fixed address the runtime-support archive reads, with its
 /// limit in the word directly above it.
 #[cfg(feature = "linked")]
@@ -1591,7 +1668,11 @@ fn link_linked_image(
     let mut linked = link_part_image(part, &trimmed, &[support], LINKED_ENTRY_SYMBOL)
         .map_err(BuildError::Link)?;
     install_heap_failure_reporter(&mut linked, part.text_base());
-    let statics_end = linked_statics_end(&linked, part.text_base());
+    let mut statics_end = linked_statics_end(&linked, part.text_base());
+    if let Some(run) = network_run(part, &linked)? {
+        install_network_run(&mut linked, part.text_base(), run);
+        statics_end = Some(run.memory + run.bytes);
+    }
     let board_init = linked_board_init(&linked, part.text_base());
     let console = linked_console(&linked, part.text_base());
     let image = match part {
@@ -1643,6 +1724,90 @@ fn install_heap_failure_reporter(image: &mut lamella_linker::LinkedImage, text_b
     let offset = image.text.len().next_multiple_of(4);
     image.text.resize(offset, 0);
     image.text.extend_from_slice(&enc.finish().expect("heap failure reporter assembles").bytes);
+    image.entry_offset = offset as u32;
+}
+
+/// How an image enters a program that uses the network ([`network_run`]).
+#[cfg(feature = "linked")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetworkRun {
+    /// The address of the archive's function that starts the network, runs the program and ends the network.
+    function: u32,
+    /// Where the network's memory starts.
+    memory: u32,
+    /// How many bytes it has.
+    bytes: u32,
+}
+
+/// The function that the image enters its program through, and the memory of its network
+/// ([`NETWORK_MEMORY_BYTES`], and [`TLS_MEMORY_BYTES`] with a TLS engine), or `None` for an image without a
+/// network of its own. The memory lies above everything that the link laid in RAM, on 16 bytes.
+///
+/// **THE LINK DECIDES WHICH PROGRAMS GET A NETWORK**, and it says so by what it kept. The function that
+/// starts the network ([`NETWORK_RUN_SYMBOL`]) is no root of the link. Only the archive's calls that
+/// open a socket or look up a name refer to it, so the link of a program that makes none of them does
+/// not keep it, and that program's heap has all the RAM it would have without a network in the archive.
+/// The one that starts a TLS engine too ([`TLS_RUN_SYMBOL`]) is kept the same way, by the calls that begin a
+/// TLS session. `HttpWebRequest` makes them for an `https` address, so a program that uses that class keeps
+/// the engine whatever address it asks for.
+///
+/// **THE MEMORY IS THE IMAGE's AND NOT A STATIC OF THE ARCHIVE**, because a link keeps the zeroed RAM of
+/// every object it pulls, whole, and the object that held the static would be one of them in every image.
+///
+/// A part whose RAM has no room for it between the statics and the heap's end is refused
+/// ([`BuildError::NetworkMemory`]).
+#[cfg(feature = "linked")]
+fn network_run(part: LinkedPart, linked: &lamella_linker::LinkedImage) -> Result<Option<NetworkRun>, BuildError> {
+    let text_base = part.text_base();
+    let (function, bytes) = match (
+        linked_function(linked, text_base, TLS_RUN_SYMBOL),
+        linked_function(linked, text_base, NETWORK_RUN_SYMBOL),
+    ) {
+        (Some(function), _) => (function, NETWORK_MEMORY_BYTES + TLS_MEMORY_BYTES),
+        (None, Some(function)) => (function, NETWORK_MEMORY_BYTES),
+        (None, None) => return Ok(None),
+    };
+    let (window, capacity) = part.statics_window();
+    let laid_end = linked_statics_end(linked, text_base)
+        .into_iter()
+        .chain(linked_data_run(linked, text_base).map(|run| run.end))
+        .fold(window, u32::max);
+    let memory = laid_end.next_multiple_of(16);
+    let room = (window + capacity).saturating_sub(memory);
+    if room < bytes {
+        return Err(BuildError::NetworkMemory { needed: bytes, room });
+    }
+    Ok(Some(NetworkRun { function, memory, bytes }))
+}
+
+/// Enters the program through the function that runs it with the image's network ([`network_run`]): the
+/// entry becomes a jump to that function, laid after the text, with three arguments: the program's entry,
+/// and the address and the length of the network's memory. The jump leaves the return address as the
+/// startup set it, so the function returns to the startup with the program's result.
+#[cfg(feature = "linked")]
+fn install_network_run(image: &mut lamella_linker::LinkedImage, text_base: u32, run: NetworkRun) {
+    use lamella_asm_arm32::{Encoder, Reg};
+    let mut enc = Encoder::new();
+    let words = [
+        (Reg::R0, (text_base + image.entry_offset) | 1),
+        (Reg::R1, run.memory),
+        (Reg::R2, run.bytes),
+        (Reg::R3, run.function),
+    ];
+    let labels = words.map(|(register, _)| {
+        let label = enc.new_label();
+        enc.ldr_literal(register, label).unwrap();
+        label
+    });
+    enc.bx(Reg::R3);
+    enc.align_to_word();
+    for (label, (_, word)) in labels.into_iter().zip(words) {
+        enc.bind_label(label);
+        enc.emit_word(word);
+    }
+    let offset = image.text.len().next_multiple_of(4);
+    image.text.resize(offset, 0);
+    image.text.extend_from_slice(&enc.finish().expect("the network's entry assembles").bytes);
     image.entry_offset = offset as u32;
 }
 
@@ -1907,15 +2072,19 @@ fn reachable_objects(
 /// seams, naming the first such caller and seam and counting them: the program reaches a
 /// placeholder that answers a constant through the library's own code, which no single assembly's
 /// build can see, because a library is built before the program that decides what it reaches.
-/// `reached` is [`lamella_linker::reachable_without_table_slots`] of the same objects and entry
+/// `reached` is `lamella_linker::reachable_without_table_slots` of the same objects and entry
 /// as the dead-strip.
 ///
 /// Neither a seam nor a caller reached only through a vtable or itable slot is refused here: the
 /// walk follows no table entry. The dead-strip drops one no kept function dispatches through, so a
 /// slot a program never calls neither keeps nor refuses anything; a slot it does call can still
 /// reach a seam this does not count.
-#[cfg(feature = "linked")]
-fn refuse_reached_silent_seam_edges(
+///
+/// Public, so that a build which links the objects itself asks the same question of the edges
+/// [`build_library_object_with_seam_edges`] or [`build_library_object_riscv_with_seam_edges`]
+/// returns, with `reached` walked over its own objects from its own entry.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub fn refuse_reached_silent_seam_edges(
     reached: &alloc::collections::BTreeSet<alloc::string::String>,
     edges: &[LibrarySeamEdge],
 ) -> Result<(), BuildError> {
@@ -2605,6 +2774,10 @@ pub fn build_debug(
 /// whatever the mask ROM left behind.
 #[cfg(feature = "arm32")]
 const SCB_VTOR: u32 = 0xE000_ED08;
+/// The configurable fault status register, whose bit 20 (`UFSR.STKOF`) an ARMv8-M core sets when a stack runs over
+/// its limit (Armv8-M Architecture Reference Manual, "CFSR" and "UFSR").
+#[cfg(feature = "linked")]
+const SCB_CFSR: u32 = 0xE000_ED28;
 
 /// The RP2040 mask ROM reads exactly this many bytes from flash offset 0 (datasheet 2.8.1): 252
 /// bytes of stage 2 followed by its 4-byte checksum.
@@ -2641,7 +2814,7 @@ const RP2350_HEAP_BASE: u32 = 0x2001_0000;
 const RP2350_HEAP_BYTES: u32 = 0x1_0000;
 /// Where a LINKED RP2350 image's statics window begins: above every band of RAM the runtime-support
 /// archive keeps at a fixed address -- its heap cursor words from `0x2000_0100`, and the stacks of
-/// its green threads, which a networking build lays between `0x2000_3800` and `0x2000_6800`.
+/// its green threads, three of 16 KB from `0x2000_3800` to `0x2000_F800`.
 ///
 /// **THE WINDOW HAS NO FIXED SIZE.** The link lays the managed statics and every zero-initialized
 /// static of the archive here, as much as the image needs, and refuses only past
@@ -2656,10 +2829,10 @@ const RP2350_STATICS_BASE: u32 = 0x2001_0000;
 /// recursion, so the stack holds the program's own frames and the native code they call -- a TLS
 /// handshake among them.
 ///
-/// **NOTHING STOPS A STACK THAT OUTGROWS IT.** It descends into the heap's top, where the collector
-/// keeps its mark bitmap. The core's stack-limit register cannot guard it as the interpreter
-/// firmware's does: the archive's green threads run on stacks below this one, which a limit set
-/// for the main stack would fault on their first push.
+/// **THE CORE STOPS A STACK THAT OUTGROWS IT.** The startup makes this stack's floor the limit of the stack
+/// pointer (`MSPLIM`), so a push past it faults before it writes into the heap's top, where the collector
+/// keeps its mark bitmap. The archive's green threads run on stacks below this one, and its switch gives the
+/// core the limit of the stack that it switches to.
 #[cfg(feature = "linked")]
 const RP2350_STACK_BYTES: u32 = 0x1_0000;
 /// Where a linked RP2350 image's main stack begins: the verdict mailbox's base, so the stack
@@ -2820,7 +2993,10 @@ pub fn rp2350_boot_image(entry_offset: u32, code: &[u8]) -> Vec<u8> {
 ///   the stack reaches the mailbox. The startup zeroes everything from the heap cursor to the heap's
 ///   end, so no static and no heap byte is read before it has been cleared.
 /// * **A fault leaves a record**, as a Nordic image's does: the stacked PC and LR at `0x2000_0000`,
-///   then a magic, all readable over SWD without halting the core.
+///   then a magic, and after it the core's fault status, all readable over SWD without halting the core.
+/// * **A stack that runs over its limit is such a fault.** The startup gives the main stack its limit and
+///   enables the usage fault, so that the core takes an overflow as one and does not escalate it
+///   ([`emit_rp2350_fault_handler`]). The handler is laid after the text.
 /// * **The mailbox's result word is cleared at boot**, so a reading can never show the previous
 ///   image's answer beside this image's boot magic.
 /// * **A board build's startup hook runs before the entry** ([`emit_board_init_call`]), after the
@@ -2854,12 +3030,10 @@ fn rp2350_linked_image(
     let heap_base = ram_end.next_multiple_of(8).max(RP2350_STATICS_BASE);
     let after_text = RP2350_CODE_BASE + (text.len() as u32).next_multiple_of(4);
     let copy_routine = data.map(|run| (after_text, rp2350_data_copy_routine(run)));
-    let console_tail = console.as_ref().map(|console| {
-        let at = copy_routine
-            .as_ref()
-            .map_or(after_text, |(at, routine)| (at + routine.len() as u32).next_multiple_of(4));
-        (at, rp2350_console_tail(console))
-    });
+    let tail_at = copy_routine
+        .as_ref()
+        .map_or(after_text, |(at, routine)| (at + routine.len() as u32).next_multiple_of(4));
+    let (tail, fault_entry) = console.as_ref().map_or_else(rp2350_fault_tail, rp2350_console_tail);
     let heap_limit = RP2350_STACK_FLOOR;
     assert!(heap_base <= heap_limit, "the RP2350 statics must end below the stack's floor");
     assert!(heap_limit <= RP2350_RESULT_ADDR, "the RP2350 heap must end below the verdict mailbox");
@@ -2879,6 +3053,9 @@ fn rp2350_linked_image(
     enc.ldr_literal(Reg::R0, region_word).unwrap();
     enc.ldr_literal(Reg::R1, vtor_word).unwrap();
     enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
+    enc.movs_imm(Reg::R0, 1).unwrap();
+    enc.lsls_imm(Reg::R0, Reg::R0, 18).unwrap();
+    enc.str_imm(Reg::R0, Reg::R1, 0x1C).unwrap();
     emit_fault_record_clear(&mut enc, record_word);
     emit_zero_band(&mut enc, zero_start_word, zero_end_word);
     let copy_word = copy_routine.as_ref().map(|_| {
@@ -2892,6 +3069,7 @@ fn rp2350_linked_image(
     enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
     enc.ldr_literal(Reg::R0, heap_limit_word).unwrap();
     enc.str_imm(Reg::R0, Reg::R1, 4).unwrap();
+    enc.emit_thumb32(0xF380, 0x880A);
     enc.ldr_literal(Reg::R0, boot_magic_word).unwrap();
     enc.ldr_literal(Reg::R1, result_word).unwrap();
     enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
@@ -2903,46 +3081,35 @@ fn rp2350_linked_image(
     enc.blx(Reg::R0);
     let mut mailbox = None;
     let mut jumps = Vec::new();
-    let fault_offset = match &console_tail {
-        Some((at, (_, fault_entry))) => {
-            let tail_word = enc.new_label();
-            enc.ldr_literal(Reg::R1, tail_word).unwrap();
-            enc.bx(Reg::R1);
-            let fault_offset = enc.position();
-            let fault_word = enc.new_label();
-            enc.ldr_literal(Reg::R0, fault_word).unwrap();
-            enc.bx(Reg::R0);
-            jumps.push((tail_word, at | 1));
-            jumps.push((fault_word, (at + fault_entry) | 1));
-            fault_offset
-        }
-        None => {
-            let fault_magic_word = enc.new_label();
-            let done_magic_word = enc.new_label();
-            let result_hi_word = enc.new_label();
-            enc.ldr_literal(Reg::R1, result_hi_word).unwrap();
-            enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
-            enc.ldr_literal(Reg::R0, done_magic_word).unwrap();
-            enc.ldr_literal(Reg::R1, result_word).unwrap();
-            enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
-            let park = enc.new_label();
-            enc.bind_label(park);
-            enc.b(park);
-            let fault_offset = enc.position();
-            emit_fault_handler(&mut enc, record_word, fault_magic_word, None);
-            mailbox = Some((fault_magic_word, done_magic_word, result_hi_word));
-            fault_offset
-        }
-    };
+    if console.is_some() {
+        let tail_word = enc.new_label();
+        enc.ldr_literal(Reg::R1, tail_word).unwrap();
+        enc.bx(Reg::R1);
+        jumps.push((tail_word, tail_at | 1));
+    } else {
+        let done_magic_word = enc.new_label();
+        let result_hi_word = enc.new_label();
+        enc.ldr_literal(Reg::R1, result_hi_word).unwrap();
+        enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
+        enc.ldr_literal(Reg::R0, done_magic_word).unwrap();
+        enc.ldr_literal(Reg::R1, result_word).unwrap();
+        enc.str_imm(Reg::R0, Reg::R1, 0).unwrap();
+        let park = enc.new_label();
+        enc.bind_label(park);
+        enc.b(park);
+        mailbox = Some((done_magic_word, result_hi_word));
+    }
+    let fault_offset = enc.position();
+    let fault_word = enc.new_label();
+    enc.ldr_literal(Reg::R0, fault_word).unwrap();
+    enc.bx(Reg::R0);
+    jumps.push((fault_word, (tail_at + fault_entry) | 1));
     enc.align_to_word();
     let mut pool = alloc::vec![
         (vtor_word, SCB_VTOR),
         (region_word, RP2350_CODE_REGION),
         (record_word, NORDIC_FAULT_RECORD),
     ];
-    if let Some((fault_magic_word, _, _)) = mailbox {
-        pool.push((fault_magic_word, NORDIC_FAULT_MAGIC));
-    }
     pool.extend([
         (zero_start_word, RP2350_HEAP_PTR),
         (zero_end_word, heap_limit),
@@ -2951,11 +3118,11 @@ fn rp2350_linked_image(
         (heap_limit_word, heap_limit),
         (boot_magic_word, RP2350_BOOT_MAGIC),
     ]);
-    if let Some((_, done_magic_word, _)) = mailbox {
+    if let Some((done_magic_word, _)) = mailbox {
         pool.push((done_magic_word, RP2350_DONE_MAGIC));
     }
     pool.push((result_word, RP2350_RESULT_ADDR));
-    if let Some((_, _, result_hi_word)) = mailbox {
+    if let Some((_, result_hi_word)) = mailbox {
         pool.push((result_hi_word, RP2350_RESULT_ADDR + 4));
     }
     pool.push((entry_word, (RP2350_CODE_BASE + entry_offset) | 1));
@@ -2972,7 +3139,7 @@ fn rp2350_linked_image(
     let stub = enc.finish().expect("the RP2350 startup assembles").bytes;
     assert!(
         STUB_OFF as usize + stub.len() <= (RP2350_CODE_BASE - RP2350_CODE_REGION) as usize,
-        "the RP2350 startup and fault handler must fit between the IMAGE_DEF block and the text"
+        "the RP2350 startup must fit between the IMAGE_DEF block and the text"
     );
 
     let mut head = Encoder::new();
@@ -2994,11 +3161,28 @@ fn rp2350_linked_image(
         image.resize((at - RP2350_CODE_REGION) as usize, 0);
         image.extend_from_slice(&routine);
     }
-    if let Some((at, (routine, _))) = console_tail {
-        image.resize((at - RP2350_CODE_REGION) as usize, 0);
-        image.extend_from_slice(&routine);
-    }
+    image.resize((tail_at - RP2350_CODE_REGION) as usize, 0);
+    image.extend_from_slice(&tail);
     image
+}
+
+/// The fault handler of an RP2350 image with no console ring, laid on a word after the text: the routine, and the
+/// handler's offset in it, as [`rp2350_console_tail`] returns them.
+#[cfg(feature = "linked")]
+fn rp2350_fault_tail() -> (Vec<u8>, u32) {
+    let mut enc = lamella_asm_arm32::Encoder::new();
+    let (record_word, magic_word, status_word) = (enc.new_label(), enc.new_label(), enc.new_label());
+    emit_rp2350_fault_handler(&mut enc, record_word, magic_word, status_word, None);
+    enc.align_to_word();
+    for (label, word) in [
+        (record_word, NORDIC_FAULT_RECORD),
+        (magic_word, NORDIC_FAULT_MAGIC),
+        (status_word, SCB_CFSR),
+    ] {
+        enc.bind_label(label);
+        enc.emit_word(word);
+    }
+    (enc.finish().expect("the RP2350 fault handler assembles").bytes, 0)
 }
 
 /// The routine an RP2350 startup with a console ring jumps to once the entry point has returned, and
@@ -3010,8 +3194,8 @@ fn rp2350_linked_image(
 /// the ring recorded at [`RP2350_RESULT_ADDR`]` + 4`, then [`RP2350_DONE_MAGIC`] -- and parks. So with
 /// a ring the mailbox reads 134 for an exception nothing caught and 0 for a `void` entry, where
 /// without one it reads the entry's return register. The fault handler
-/// records the fault as every linked image's does and ends the ring as aborted
-/// ([`emit_fault_handler`]). The routine keeps its addresses in a literal pool of its own, so it runs
+/// records the fault, with the core's fault status, and ends the ring as aborted
+/// ([`emit_rp2350_fault_handler`]). The routine keeps its addresses in a literal pool of its own, so it runs
 /// wherever it is laid on a word.
 #[cfg(feature = "linked")]
 fn rp2350_console_tail(console: &ConsoleHooks) -> (Vec<u8>, u32) {
@@ -3036,9 +3220,11 @@ fn rp2350_console_tail(console: &ConsoleHooks) -> (Vec<u8>, u32) {
     enc.bind_label(park);
     enc.b(park);
     let fault_entry = enc.position();
-    emit_fault_handler(&mut enc, record_word, fault_magic_word, Some(&ring_end));
+    let fault_status_word = enc.new_label();
+    emit_rp2350_fault_handler(&mut enc, record_word, fault_magic_word, fault_status_word, Some(&ring_end));
     enc.align_to_word();
     pool.extend([
+        (fault_status_word, SCB_CFSR),
         (result_word, RP2350_RESULT_ADDR),
         (result_hi_word, RP2350_RESULT_ADDR + 4),
         (done_magic_word, RP2350_DONE_MAGIC),
@@ -4090,6 +4276,7 @@ fn append_reference_descriptors(
                             pointee: None,
                             reflection_kind: crate::resolver::ARRAY_TYPE_KIND,
                             exported: false,
+                            laid_by_owner: false,
                             full_name: None,
                         });
                     }
@@ -5562,7 +5749,8 @@ fn lower_reachable<'a>(
         worklist.push(*callee);
     }
     let own = resolver.type_descriptors();
-    for meta in own.iter().chain(&instantiated) {
+    let element_only = resolver.element_only_instantiations();
+    for meta in own.iter().chain(instantiated.iter().filter(|meta| !element_only.contains(&meta.handle))) {
         for slot in &meta.vtable {
             if let crate::resolver::VtableEntry::Func(index) = slot {
                 worklist.push(*index);
@@ -5615,6 +5803,21 @@ fn lower_reachable<'a>(
                 if let Inst::FuncAddr { func } = inst {
                     if lowered.get(*func as usize) == Some(&false) {
                         worklist.push(*func);
+                    }
+                }
+                if let Inst::AllocArray { element: Some(element), .. }
+                | Inst::AllocArray2D { element: Some(element), .. }
+                | Inst::AllocArrayMD { element: Some(element), .. } = inst
+                    && element_only.contains(element)
+                    && let Some(meta) = instantiated.iter().find(|meta| meta.handle == *element)
+                {
+                    let tables = meta.vtable.iter().chain(meta.itable.iter().map(|(_, entry)| entry));
+                    for entry in tables {
+                        if let crate::resolver::VtableEntry::Func(index) = entry
+                            && lowered.get(*index as usize) == Some(&false)
+                        {
+                            worklist.push(*index);
+                        }
                     }
                 }
             }
@@ -5748,7 +5951,7 @@ fn lower_one_reachable(
 /// library where every method lowers.
 #[cfg(feature = "riscv32")]
 pub fn build_library_object_riscv(cil: &[u8]) -> Result<Vec<u8>, BuildError> {
-    build_library_object_riscv_inner(cil, &[]).map(|(bytes, _)| bytes)
+    build_library_object_riscv_inner(cil, &[]).map(|(bytes, _, _)| bytes)
 }
 
 /// As [`build_library_object_riscv`], but with the library's OWN references (its corlib, a
@@ -5761,14 +5964,26 @@ pub fn build_library_object_riscv_with_references(
     cil: &[u8],
     references: &[&[u8]],
 ) -> Result<Vec<u8>, BuildError> {
-    build_library_object_riscv_inner(cil, references).map(|(bytes, _)| bytes)
+    build_library_object_riscv_inner(cil, references).map(|(bytes, _, _)| bytes)
+}
+
+/// As [`build_library_object_riscv_with_references`], and also the library's own calls into its
+/// silent seams, each keyed by the symbol the object defines its caller under: what a program's
+/// build asks of them once it knows what the program reaches
+/// ([`refuse_reached_silent_seam_edges`]). The object is the same, byte for byte.
+#[cfg(feature = "riscv32")]
+pub fn build_library_object_riscv_with_seam_edges(
+    cil: &[u8],
+    references: &[&[u8]],
+) -> Result<(Vec<u8>, Vec<LibrarySeamEdge>), BuildError> {
+    build_library_object_riscv_inner(cil, references).map(|(bytes, _, edges)| (bytes, edges))
 }
 
 #[cfg(feature = "riscv32")]
 fn build_library_object_riscv_inner(
     cil: &[u8],
     reference_cils: &[&[u8]],
-) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
+) -> Result<(Vec<u8>, LibraryBuildReport, Vec<LibrarySeamEdge>), BuildError> {
     let assembly = read_assembly(cil)?;
     let reference_assemblies: Vec<Assembly> = reference_cils
         .iter()
@@ -5784,6 +5999,7 @@ fn build_library_object_riscv_inner(
         .with_monomorphized(plan);
     let mut descriptors = resolver.image_descriptors();
     let mut names = library_symbol_names(&assembly, &references, funcs.len(), &prefix);
+    name_instantiated_bodies(resolver.monomorphized(), &prefix, &mut names);
     name_type_init_thunks(&assembly, &thunks, &mut names);
     names.extend(append_enum_to_string(
         &assembly,
@@ -5860,7 +6076,8 @@ fn build_library_object_riscv_inner(
         silent_seam_edges: silent_seam_call_edges(&assembly, &funcs, &seams, &display_names),
     };
     refuse_demoted_library_methods(&assembly, &report)?;
-    Ok((bytes, report))
+    let seam_edges = library_seam_edges(&report, &names);
+    Ok((bytes, report, seam_edges))
 }
 
 /// As [`build_library_object_riscv`], but ALSO returning the [`LibraryBuildReport`] -- the RISC-V
@@ -5870,7 +6087,7 @@ fn build_library_object_riscv_inner(
 pub fn build_library_object_riscv_report(
     cil: &[u8],
 ) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
-    build_library_object_riscv_inner(cil, &[])
+    build_library_object_riscv_inner(cil, &[]).map(|(bytes, report, _)| (bytes, report))
 }
 
 /// As [`build_library_object_riscv_report`], with the library's OWN references attached.
@@ -5879,7 +6096,7 @@ pub fn build_library_object_riscv_report_with_references(
     cil: &[u8],
     references: &[&[u8]],
 ) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
-    build_library_object_riscv_inner(cil, references)
+    build_library_object_riscv_inner(cil, references).map(|(bytes, report, _)| (bytes, report))
 }
 
 /// AOT-lowers a whole assembly as a LINKABLE LIBRARY object (a corlib, a helper library): every public
@@ -5931,6 +6148,19 @@ pub fn build_library_object_with_references(
     build_library_object_inner(cil, references, wide).map(|(bytes, _)| bytes)
 }
 
+/// As [`build_library_object_with_references`], and also the library's own calls into its silent
+/// seams, each keyed by the symbol the object defines its caller under: what a program's build asks
+/// of them once it knows what the program reaches ([`refuse_reached_silent_seam_edges`]). The object
+/// is the same, byte for byte.
+#[cfg(feature = "arm32")]
+pub fn build_library_object_with_seam_edges(
+    cil: &[u8],
+    references: &[&[u8]],
+    wide: bool,
+) -> Result<(Vec<u8>, Vec<LibrarySeamEdge>), BuildError> {
+    build_library_object_core(cil, references, wide, false).map(|(bytes, _, _, edges)| (bytes, edges))
+}
+
 /// One entry of a [`LibraryBuildReport`]: the METHOD_DEF rid, the method's readable name
 /// (`Namespace.Type::Method`), and the error text that demoted it.
 pub type LibraryReportEntry = (u32, alloc::string::String, alloc::string::String);
@@ -5945,18 +6175,24 @@ pub enum SeamDisposition {
     /// validation errors" because 0 is also its "clean" encoding).
     Placeholder,
     /// A TRAP body: reaching it faults. Not silent, so it needs no build-time refusal -- the fault
-    /// IS the enforcement -- except for a seam trapped because its placeholder misleads through a
-    /// slot, whose DIRECT calls are refused as a placeholder's are ([`refuses_a_direct_call`]).
-    /// `System.Array`'s untyped element primitives take this until they are synthesized.
+    /// IS the enforcement -- except for two kinds of trapped seam whose DIRECT calls are refused as a
+    /// placeholder's are ([`refuses_a_direct_call`]): a seam trapped because its placeholder misleads
+    /// through a slot, and a private core a managed member hands its work to
+    /// ([`split_core_placeholder_lies`]). Such a core's only direct call is the class library's own,
+    /// so the linked build refuses a program that reaches that call, and only a build that makes no
+    /// reach walk meets the trap. `System.Array`'s untyped element primitives take this until they
+    /// are synthesized.
     Trap,
 }
 
 /// A CALL EDGE from emitted code into a `[RuntimeProvided]` seam this build left as a SILENT
 /// placeholder (no synthesis, no `[IntendedDefault]`, no trap) -- the caller will be told a constant
 /// and cannot tell -- or trapped because its placeholder misleads through a slot, which a direct call
-/// names as plainly ([`refuses_a_direct_call`]). This is the edge a strict build refuses over
-/// ([`BuildError::SilentSeamCallEdge`]); an edge into a marked seam, or one trapped for any other
-/// reason, is not one.
+/// names as plainly, or a private core a managed member hands its work to, trapped because its
+/// placeholder would answer null for an object the program asked for ([`refuses_a_direct_call`]).
+/// This is the edge a strict build refuses over ([`BuildError::SilentSeamCallEdge`]), and, when a
+/// library's own code makes it, the edge the linked build refuses a program for reaching; an edge
+/// into a marked seam, or one trapped for any other reason, is not one.
 #[derive(Debug, Clone)]
 pub struct SeamCallEdge {
     /// The METHOD_DEF rid of the calling method.
@@ -6163,6 +6399,7 @@ fn build_library_object_core(
     };
     let prefix = library_prefix(cil);
     let mut names = library_symbol_names(&assembly, &reference_list, funcs.len(), &prefix);
+    name_instantiated_bodies(&plan, &prefix, &mut names);
     name_type_init_thunks(&assembly, &thunks, &mut names);
     let qualifiers = arm32::DescQualifiers {
         string: MetadataResolver::new(&assembly)
@@ -6247,25 +6484,26 @@ fn build_library_object_core(
         return Ok((bytes, report, deferred, seam_edges));
     }
     refuse_demoted_library_methods(&assembly, &report)?;
-    Ok((bytes, report, Vec::new(), Vec::new()))
+    let seam_edges = library_seam_edges(&report, &names);
+    Ok((bytes, report, Vec::new(), seam_edges))
 }
 
 /// A library method's own call into one of the library's silent seams, keyed by the SYMBOL its
-/// object defines the caller under -- what a program's link asks, once the dead-strip has decided
-/// what the program reaches.
-#[cfg(feature = "arm32")]
-#[cfg_attr(not(feature = "linked"), allow(dead_code))]
-struct LibrarySeamEdge {
+/// object defines the caller under -- what a program's build asks, once it knows what the program
+/// reaches ([`refuse_reached_silent_seam_edges`]).
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+#[derive(Debug, Clone)]
+pub struct LibrarySeamEdge {
     /// The calling method's symbol in the library's object.
-    symbol: alloc::string::String,
+    pub symbol: alloc::string::String,
     /// The calling method's readable name (`Namespace.Type::Method`).
-    caller: alloc::string::String,
+    pub caller: alloc::string::String,
     /// The seam's readable name.
-    seam: alloc::string::String,
+    pub seam: alloc::string::String,
 }
 
 /// `report`'s silent seam edges, each keyed by the symbol `names` gives its caller's function index.
-#[cfg(feature = "arm32")]
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
 fn library_seam_edges(
     report: &LibraryBuildReport,
     names: &[alloc::string::String],
@@ -6385,8 +6623,9 @@ fn vtable_slot_rids(resolver: &MetadataResolver<'_>) -> Vec<u32> {
 }
 
 /// Every direct CALL EDGE from `funcs` into a seam of `seams` that [`refuses_a_direct_call`] -- an
-/// unmarked placeholder, or a seam trapped because its placeholder misleads through a slot, the
-/// question [`imported_silent_seams`] asks of a reference's. Both edge kinds a rid names directly are counted: a `call`
+/// unmarked placeholder, a seam trapped because its placeholder misleads through a slot, or a
+/// private core a managed member hands its work to, the question [`imported_silent_seams`] asks of
+/// a reference's. Both edge kinds a rid names directly are counted: a `call`
 /// ([`Inst::Call`]) and taking the method's ADDRESS ([`Inst::FuncAddr`], a `ldftn` behind a delegate
 /// -- deferring the call does not make the answer less wrong).
 ///
@@ -6850,6 +7089,23 @@ fn object_symbol_names(assembly: &Assembly, count: usize) -> Vec<alloc::string::
     names
 }
 
+/// Gives a library's monomorphized bodies the names that another build finds them by
+/// ([`instantiated_body_symbol`](crate::resolver::instantiated_body_symbol)), in place of `L<hash>.f<index>`,
+/// which says nothing outside this build. A program's class below the library's `class Ints : Case<int>` has
+/// the library's bodies of `Case<int>` in its tables.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn name_instantiated_bodies(
+    plan: &crate::generics::MonoPlan,
+    prefix: &str,
+    names: &mut [alloc::string::String],
+) {
+    for body in plan.bodies().iter().filter(|body| !body.declaration_only) {
+        if let Some(name) = names.get_mut(body.index as usize) {
+            *name = crate::resolver::instantiated_body_symbol(prefix, &body.instantiation, &body.name, body.rid);
+        }
+    }
+}
+
 /// Renames a LIBRARY's initialization thunks from the internal `L<hash>.f<index>` the symbol tables
 /// default to, to the exported `L<hash>.init<type_row>` a linking program's trigger sites call.
 ///
@@ -7069,6 +7325,7 @@ fn mir_type<'x>(
                     &TargetLayout::ilp32(),
                 );
                 let size = layout.as_ref().map_or(0, |layout| layout.size);
+                let align = layout.as_ref().map_or(1, |layout| layout.alignment);
                 let refs = match layout.as_ref() {
                     Some(layout) => crate::resolver::ref_words_of(&layout.reference_offsets)
                         .ok_or_else(|| BuildError::ValueTypeTraceMap {
@@ -7086,6 +7343,7 @@ fn mir_type<'x>(
                     ),
                     size,
                     refs,
+                    align,
                 }
             }
         }
@@ -7822,22 +8080,13 @@ fn synthesize_type_seam(
         return None;
     }
     match (method_name, param_count) {
-        (Some("GetTypeFromHandle"), 1) => Some(Function {
-            params: vec![MirType::I32],
-            ret: Some(MirType::ObjectRef),
-            value_types: vec![MirType::I32, MirType::ObjectRef],
-            entry: BlockId(0),
-            blocks: vec![BasicBlock {
-                params: vec![ValueId(0)],
-                insts: vec![(
-                    ValueId(1),
-                    Inst::TypeObject {
-                        descriptor: ValueId(0),
-                    },
-                )],
-                terminator: Some(Terminator::Return(Some(ValueId(1)))),
-            }],
-        }),
+        (Some("GetTypeFromHandle"), 1) => {
+            let (mut mb, params) = MirBuilder::new(&[MirType::I32]);
+            keep_type_object_class(&mut mb, type_object_class_handle(assembly));
+            let object = mb.emit(MirType::ObjectRef, Inst::TypeObject { descriptor: params[0] });
+            mb.ret(object);
+            Some(mb.finish(Some(MirType::ObjectRef)))
+        }
         (Some("get_FullName"), 0) => Some(synthesize_type_full_name()),
         (Some(name @ ("get_BaseType" | "get_IsPointer" | "GetElementType")), 0) => {
             let handle = type_object_class_handle(assembly)?;
@@ -7908,6 +8157,28 @@ fn type_object_class_handle(assembly: &Assembly<'_>) -> Option<TypeHandle> {
         .map(|type_def| TypeHandle(type_def.token().0))
 }
 
+/// Names the descriptor of `class`, the class `Type` objects dispatch as, in a body that HANDS A
+/// `Type` OBJECT OUT, so the link keeps that class wherever it keeps the body.
+///
+/// Every descriptor carries its type's `Type` object, and that object's header names `class`
+/// through a word that does not keep it (the linker's `R_LAMELLA_ABS32_IF_KEPT`): the word resolves
+/// to the class's descriptor when the link keeps that descriptor for another reason, and to 0 when
+/// nothing does. A body that hands a `Type` object out is such a reason, since every call made on the
+/// object it answers dispatches through that header; an image with no such body carries neither the
+/// class nor what only the class keeps. The bodies that make one are `Type.GetTypeFromHandle`'s,
+/// `Object.GetType`'s, and the type queries' that answer a linked type (`BaseType`,
+/// `GetElementType`), whose receiver check names `class` already. A body that builds a `Type` object
+/// only to read its kind word, as the check of an unboxed primitive does, hands none out and keeps
+/// nothing.
+///
+/// The value is never read: the reference is what this is for. `None`, for a class library that
+/// declares no class of `Type` objects, lays no header and names nothing.
+fn keep_type_object_class(mb: &mut MirBuilder, class: Option<TypeHandle>) {
+    if let Some(handle) = class {
+        mb.emit(MirType::I32, Inst::TypeDescAddr { handle });
+    }
+}
+
 /// What the synthesis table answers for `MemberInfo.get_Name`: [`synthesize_member_name`]'s body, or a
 /// trap where that body cannot be right.
 ///
@@ -7939,6 +8210,10 @@ enum TypeQuery {
 }
 
 /// Returns the type object reached by a relative descriptor link.
+///
+/// It hands a `Type` object out, so its body must keep the class those objects dispatch as
+/// ([`keep_type_object_class`]). The one body it is part of, [`synthesize_type_query`]'s, names that
+/// class already: it checks its receiver against the class's descriptor before anything is read.
 fn return_linked_type(mb: &mut MirBuilder, descriptor: ValueId, offset: i64, missing: usize) {
     let word = MirType::I32;
     let constant = mb.emit(word, Inst::ConstInt { ty: word, value: offset });
@@ -7986,6 +8261,10 @@ fn synthesize_type_query(type_object_class: TypeHandle, query: TypeQuery) -> Fun
             let none = mb.block();
             let link = mb.block();
             if matches!(query, TypeQuery::Base) {
+                let nullable = has_kind(&mut mb, crate::resolver::NULLABLE_TYPE_KIND);
+                let linkable = mb.block();
+                mb.branch(nullable, trap, linkable);
+                mb.at(linkable);
                 mb.branch(pointer, none, link);
                 mb.at(link);
                 let missing = mb.block();
@@ -8371,7 +8650,10 @@ fn synthesize_member_name(type_object_class: TypeHandle) -> Function {
 /// the corlib's `string`, when the build declaring `Object` declares it. A null receiver's 0 answers
 /// null; the `callvirt` reaching this has already refused one (ECMA-335 4th ed, III.4.2: a null `obj`
 /// raises NullReferenceException).
-fn synthesize_object_get_type(string: Option<TypeHandle>) -> Function {
+///
+/// It hands a `Type` object out, so it keeps `type_object_class`, the class those objects dispatch as
+/// ([`keep_type_object_class`]).
+fn synthesize_object_get_type(string: Option<TypeHandle>, type_object_class: Option<TypeHandle>) -> Function {
     let objt = MirType::ObjectRef;
     let i32t = MirType::I32;
     let (mut mb, params) = MirBuilder::new(&[objt]);
@@ -8450,6 +8732,7 @@ fn synthesize_object_get_type(string: Option<TypeHandle>) -> Function {
     mb.unreachable();
 
     mb.at(answer);
+    keep_type_object_class(&mut mb, type_object_class);
     let object = mb.emit(objt, Inst::TypeObject { descriptor });
     mb.ret(object);
     mb.finish(Some(objt))
@@ -8524,9 +8807,10 @@ fn float_seam_call(import: &str, arity: u32) -> Function {
     }
 }
 
-/// `Lamella.Runtime.Clock`'s `[RuntimeProvided]` monotonic read, as a call to the board's counter.
+/// `Lamella.Runtime.Clock`'s two `[RuntimeProvided]` seams: the monotonic read, as a call to the board's
+/// counter, and the report that the wall clock was set ([`wall_clock_changed_body`]).
 ///
-/// This is the ONE seam the managed clock leaves. `SetTicks`, `IsSet` and `NowTicks` are ordinary
+/// They are all that the managed clock leaves. `SetTicks`, `IsSet` and `NowTicks` are ordinary
 /// managed members over private statics, so the AOT compiles them like any other corlib code and
 /// needs no entry here -- the anchoring arithmetic lives in one place and this tier inherits it.
 /// What it cannot inherit is a reading of real time.
@@ -8548,6 +8832,9 @@ fn float_seam_call(import: &str, arity: u32) -> Function {
 /// roughly 292 million years. The interpreter's intrinsic saturates instead, which is the same
 /// answer by a different route.
 fn clock_seam_body(name: Option<&str>, params: &[SigType]) -> Option<Function> {
+    if name? == "WallClockChanged" && matches!(params, [SigType::I8, SigType::Boolean]) {
+        return Some(wall_clock_changed_body());
+    }
     if name? != "MonotonicMilliseconds" || !params.is_empty() {
         return None;
     }
@@ -8569,6 +8856,19 @@ fn clock_seam_body(name: Option<&str>, params: &[SigType]) -> Option<Function> {
             terminator: Some(Terminator::Return(Some(result))),
         }],
     })
+}
+
+/// `Lamella.Runtime.Clock.WallClockChanged(long utcTicks, bool isSet)`: tells the runtime-support archive
+/// what the managed clock was just set to, or that it is unset again.
+///
+/// A TLS engine checks the dates of a certificate against a clock of its own, which the archive keeps in step
+/// with the managed one by this call, because the engine cannot call managed code. An archive without an engine
+/// has nobody to tell and does nothing.
+fn wall_clock_changed_body() -> Function {
+    let (mut b, params) = MirBuilder::new(&[MirType::I64, MirType::I32]);
+    b.side(Inst::PInvoke { import: "lamella_clock_wall_changed".into(), args: params });
+    b.ret_void();
+    b.finish(None)
 }
 
 /// `System.Environment.TickCount`'s `[RuntimeProvided]` getter, as the low 32 bits of the counter
@@ -8808,6 +9108,7 @@ fn bit_reinterpret_body(from: MirType, to: MirType) -> Function {
         handle: TypeHandle(0),
         refs: lamella_ir::RefWords::NONE,
         size: to.stack_slot_bytes(),
+        align: 4,
     };
     Function {
         params: alloc::vec![from],
@@ -8839,6 +9140,61 @@ fn bit_reinterpret_body(from: MirType, to: MirType) -> Function {
     }
 }
 
+/// `IntPtr.FromRawValue(long)` and `UIntPtr.FromRawValue(ulong)`: the native int is the 64-bit
+/// value's low word. Every target this tier builds for lays a pointer out in 32 bits (the
+/// resolver's `TargetLayout::ilp32()`), so the low word is the whole native int.
+fn native_int_from_raw_body() -> Function {
+    Function {
+        params: alloc::vec![MirType::I64],
+        ret: Some(MirType::NativeInt),
+        value_types: alloc::vec![MirType::I64, MirType::I32, MirType::NativeInt],
+        entry: BlockId(0),
+        blocks: alloc::vec![BasicBlock {
+            params: alloc::vec![ValueId(0)],
+            insts: alloc::vec![
+                (ValueId(1), Inst::Truncate { value: ValueId(0) }),
+                (
+                    ValueId(2),
+                    Inst::Convert {
+                        value: ValueId(1),
+                        kind: ConvKind::ToNativeInt,
+                    },
+                ),
+            ],
+            terminator: Some(Terminator::Return(Some(ValueId(2)))),
+        }],
+    }
+}
+
+/// `IntPtr.ToRawValue` and `UIntPtr.ToRawValue`: the native int widened to 64 bits, sign-extended
+/// for `IntPtr` (`signed`), whose value is `nint`, and zero-extended for `UIntPtr`, whose value
+/// reads as unsigned (`nuint`).
+fn native_int_to_raw_body(signed: bool) -> Function {
+    Function {
+        params: alloc::vec![MirType::NativeInt],
+        ret: Some(MirType::I64),
+        value_types: alloc::vec![MirType::NativeInt, MirType::I64],
+        entry: BlockId(0),
+        blocks: alloc::vec![BasicBlock {
+            params: alloc::vec![ValueId(0)],
+            insts: alloc::vec![(
+                ValueId(1),
+                Inst::Widen {
+                    value: ValueId(0),
+                    signed,
+                },
+            )],
+            terminator: Some(Terminator::Return(Some(ValueId(1)))),
+        }],
+    }
+}
+
+/// `IntPtr.Size` and `UIntPtr.Size`: the pointer width of the target layout this tier builds every
+/// value type against, the width `sizeof(IntPtr)` answers too.
+fn native_int_size_body() -> Function {
+    constant_i32_body(&[], i64::from(TargetLayout::ilp32().pointer_size))
+}
+
 /// The runtime-support symbol behind one `System.Decimal` seam, or `None` for a marked method of
 /// that type which is not one of the eight.
 ///
@@ -8867,6 +9223,7 @@ const INT_OUT_CELL: MirType = MirType::ValueType {
     handle: TypeHandle(0),
     refs: lamella_ir::RefWords::NONE,
     size: 4,
+    align: 4,
 };
 
 /// A synthesized MIR body for one `System.Decimal` seam: marshal the managed signature onto the
@@ -9677,7 +10034,7 @@ fn synthesized_seam_body<'a>(
                     .is_some_and(|n| n.namespace == "System" && n.name == "String")
             })
             .map(|type_def| TypeHandle(type_def.token().0));
-        return SeamEmission::Synthesized(synthesize_object_get_type(string));
+        return SeamEmission::Synthesized(synthesize_object_get_type(string, type_object_class_handle(assembly)));
     }
     if (type_name.namespace, type_name.name) == ("System", "Object")
         && method.name() == Some("ReferenceEquals")
@@ -9687,6 +10044,19 @@ fn synthesized_seam_body<'a>(
         )
     {
         return SeamEmission::Synthesized(reference_equals_body());
+    }
+    if (type_name.namespace, type_name.name) == ("System", "Object")
+        && method.name() == Some("MemberwiseClone")
+        && signature.as_ref().is_some_and(|sig| {
+            sig.has_this
+                && !sig.explicit_this
+                && !sig.is_vararg
+                && sig.generic_param_count == 0
+                && sig.parameters.is_empty()
+                && matches!(sig.return_type, SigType::Object)
+        })
+    {
+        return SeamEmission::Synthesized(object_memberwise_clone_body());
     }
     if (type_name.namespace, type_name.name) == ("System", "Console") {
         let params = signature
@@ -9768,6 +10138,23 @@ fn synthesized_seam_body<'a>(
         };
         if let Some(body) = body {
             return SeamEmission::Synthesized(body);
+        }
+    }
+    if matches!((type_name.namespace, type_name.name), ("System", "IntPtr" | "UIntPtr")) {
+        let raw = |ty: &SigType| matches!(ty, SigType::I8 | SigType::U8);
+        match (method.name(), params) {
+            (Some("FromRawValue"), 1) if signature.as_ref().is_some_and(|sig| raw(&sig.parameters[0])) => {
+                return SeamEmission::Synthesized(native_int_from_raw_body());
+            }
+            (Some("ToRawValue"), 1) if signature.as_ref().is_some_and(|sig| raw(&sig.return_type)) => {
+                return SeamEmission::Synthesized(native_int_to_raw_body(type_name.name == "IntPtr"));
+            }
+            (Some("get_Size"), 0)
+                if signature.as_ref().is_some_and(|sig| !sig.has_this && sig.return_type == SigType::I4) =>
+            {
+                return SeamEmission::Synthesized(native_int_size_body());
+            }
+            _ => {}
         }
     }
     if (type_name.namespace, type_name.name) == ("System", "BitConverter") {
@@ -9875,15 +10262,6 @@ fn synthesized_seam_body<'a>(
             ));
         }
     }
-    if net_seam_deferred(type_name.namespace, type_name.name, method.name()) {
-        if let Some(sig) = &signature {
-            let Some(param_types) = seam_param_types(&sig.parameters, assembly, references)
-            else {
-                return SeamEmission::Trap(deferred_trap_body());
-            };
-            return SeamEmission::Synthesized(constant_i32_body(&param_types, -2));
-        }
-    }
     if (type_name.namespace, type_name.name) == ("System.Threading", "Thread")
         && method.name() == Some("StartThread")
     {
@@ -9923,8 +10301,8 @@ fn synthesized_seam_body<'a>(
             else {
                 return SeamEmission::Trap(deferred_trap_body());
             };
-            if method.name() == Some("ExitLock") {
-                return SeamEmission::Synthesized(monitor_exit_body(&param_types, import));
+            if matches!(method.name(), Some("ExitLock" | "WaitLock" | "PulseLock" | "PulseAllLock")) {
+                return SeamEmission::Synthesized(monitor_owner_only_body(&param_types, import));
             }
             return SeamEmission::Synthesized(runtime_seam_body(
                 &param_types,
@@ -9941,10 +10319,37 @@ fn synthesized_seam_body<'a>(
     if timed_seam_placeholder_lies(type_name.namespace, type_name.name, method.name()) {
         return SeamEmission::Trap(deferred_trap_body());
     }
+    if split_core_placeholder_lies(type_name.namespace, type_name.name, method.name()) {
+        return SeamEmission::Trap(deferred_trap_body());
+    }
     if slot_seam_placeholder_misleads(type_name.namespace, type_name.name, method.name(), params) {
         return SeamEmission::Trap(deferred_trap_body());
     }
     SeamEmission::Placeholder
+}
+
+/// The private cores a managed member hands its work to, which this tier does not back:
+/// `Activator.CreateInstance(Type)`'s `CreateInstanceCore`, which makes the object, the
+/// `Enum.ToObject` overloads' `ToObjectCore`, which boxes the value as the enum, and those of the
+/// reflection lookups and of a constructor's `Invoke`. Left as its placeholder, the core would answer
+/// null for an object the program asked for, so it traps where it is reached.
+///
+/// A program reaches each core only through its managed member, and no program can name a private
+/// core, so a program's own build sees no call into it. The class library's own call into the core
+/// is an edge [`refuses_a_direct_call`] counts, so the linked build refuses a program whose
+/// dead-strip keeps that call, naming the member and the core, as it refuses one that reaches a
+/// placeholder. A build that makes no reach walk, as the differential harness's runners make none,
+/// meets the trap.
+fn split_core_placeholder_lies(namespace: &str, type_name: &str, method: Option<&str>) -> bool {
+    matches!(
+        (namespace, type_name, method),
+        ("System", "Activator", Some("CreateInstanceCore"))
+            | ("System", "Enum", Some("ToObjectCore"))
+            | ("System", "Type", Some("GetAccessorPairs" | "GetConstructorCore"))
+            | ("System", "RuntimeType", Some("FieldsNamed"))
+            | ("System.Reflection", "MethodBase", Some("FirstMisfit" | "ParametersAre"))
+            | ("System.Reflection", "ConstructorInfo", Some("ConstructCore"))
+    )
 }
 
 /// Whether a DIRECT call to the `[RuntimeProvided]` seam `method` of `type_name` -- a `call` naming
@@ -9955,7 +10360,11 @@ fn synthesized_seam_body<'a>(
 ///
 /// * a seam left as its PLACEHOLDER answers a constant no caller can tell from a real answer;
 /// * a virtual seam whose placeholder would mislead a caller traps on dispatch. A direct call
-///   identifies that seam at build time and can be refused there.
+///   identifies that seam at build time and can be refused there;
+/// * a private core a managed member hands its work to traps where it is reached
+///   ([`split_core_placeholder_lies`]). No program can name it, so the only direct call into it is
+///   the class library's own, and counting that call is what lets the linked build refuse a program
+///   that reaches it, at build, rather than build the program to stop at the trap.
 fn refuses_a_direct_call(
     placeholder: bool,
     type_name: &lamella_metadata::TypeName<'_>,
@@ -9964,6 +10373,7 @@ fn refuses_a_direct_call(
     let params = method.signature().as_ref().map_or(0, |sig| sig.parameters.len());
     placeholder
         || slot_seam_placeholder_misleads(type_name.namespace, type_name.name, method.name(), params)
+        || split_core_placeholder_lies(type_name.namespace, type_name.name, method.name())
 }
 
 /// Reflection slots whose placeholder would hide a type's attributes or its declaring type, or
@@ -9998,6 +10408,7 @@ fn slot_seam_placeholder_misleads(
                 0
             )
             | ("System", "RuntimeType", Some("IsAssignableFrom" | "GetFields" | "GetMethods"), 1)
+            | ("System", "RuntimeType", Some("MethodsNamed"), 2)
     )
 }
 
@@ -11427,7 +11838,7 @@ pub(crate) fn lower_array_store_type_tests(program: &mut Vec<Function>) -> bool 
 #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
 fn array_store_type_test() -> Function {
     use crate::resolver::{ARRAY_CAST_CLASS_OFFSET, ARRAY_DESC_MARK, ARRAY_DESC_MARK_MASK,
-        ELEMENT_KIND_OPAQUE, ELEMENT_KIND_REFERENCE};
+        ELEMENT_KIND_NULLABLE, ELEMENT_KIND_OPAQUE, ELEMENT_KIND_REFERENCE};
 
     let i32t = MirType::I32;
     let (mut mb, args) = MirBuilder::new(&[i32t, i32t]);
@@ -11498,8 +11909,13 @@ fn array_store_type_test() -> Function {
 
     mb.at(values);
     let opaque = constant(&mut mb, ELEMENT_KIND_OPAQUE);
-    let target_struct = cmp(&mut mb, CmpOp::Eq, target_kind, opaque);
-    let source_struct = cmp(&mut mb, CmpOp::Eq, source_kind, opaque);
+    let nullable = constant(&mut mb, ELEMENT_KIND_NULLABLE);
+    let target_opaque = cmp(&mut mb, CmpOp::Eq, target_kind, opaque);
+    let target_nullable = cmp(&mut mb, CmpOp::Eq, target_kind, nullable);
+    let target_struct = bin(&mut mb, BinOp::Or, target_opaque, target_nullable);
+    let source_opaque = cmp(&mut mb, CmpOp::Eq, source_kind, opaque);
+    let source_nullable = cmp(&mut mb, CmpOp::Eq, source_kind, nullable);
+    let source_struct = bin(&mut mb, BinOp::Or, source_opaque, source_nullable);
     let structs = bin(&mut mb, BinOp::And, target_struct, source_struct);
     let identity = mb.block();
     mb.branch(structs, identity, reject);
@@ -11672,6 +12088,7 @@ pub fn array_copy_core_body() -> Function {
 
     let decline = mb.block();
     let accept = mb.block();
+    let paired = mb.block();
 
     mb.at(0);
     let dst_base = mb.emit(
@@ -11691,7 +12108,33 @@ pub fn array_copy_core_body() -> Function {
             rhs: dst_desc,
         },
     );
-    mb.branch(same_type, accept, decline);
+    mb.branch(same_type, accept, paired);
+
+    mb.at(paired);
+    let kind_at = |mb: &mut MirBuilder, desc: ValueId| {
+        let four = mb.emit(i32t, c(4));
+        let slot = mb.emit(i32t, Inst::Binary { op: BinOp::Add, lhs: desc, rhs: four });
+        mb.emit(i32t, Inst::Load { address: slot, width: 4, signed: false })
+    };
+    let src_kind = kind_at(&mut mb, src_desc);
+    let dst_kind = kind_at(&mut mb, dst_desc);
+    let nullable = mb.emit(i32t, c(i64::from(crate::resolver::ELEMENT_KIND_NULLABLE)));
+    let reference = mb.emit(i32t, c(i64::from(crate::resolver::ELEMENT_KIND_REFERENCE)));
+    let compare = |mb: &mut MirBuilder, op: CmpOp, lhs: ValueId, rhs: ValueId| {
+        mb.emit(i32t, Inst::Compare { op, lhs, rhs })
+    };
+    let src_nullable = compare(&mut mb, CmpOp::Eq, src_kind, nullable);
+    let dst_nullable = compare(&mut mb, CmpOp::Eq, dst_kind, nullable);
+    let src_values = compare(&mut mb, CmpOp::Ne, src_kind, reference);
+    let dst_values = compare(&mut mb, CmpOp::Ne, dst_kind, reference);
+    let from_nullable = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: src_nullable, rhs: dst_values });
+    let into_nullable = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: dst_nullable, rhs: src_values });
+    let refused = mb.emit(i32t, Inst::Binary { op: BinOp::Or, lhs: from_nullable, rhs: into_nullable });
+    let refuse = mb.block();
+    mb.branch(refused, refuse, decline);
+
+    mb.at(refuse);
+    raise_from_array_accessor(&mut mb, "ArrayTypeMismatchException", ARRAY_PAIR_REFUSAL, Some(i32t));
 
     mb.at(decline);
     let zero = mb.emit(i32t, c(0));
@@ -12298,6 +12741,108 @@ fn check_flat_array_index(
     mb.at(valid);
 }
 
+/// The message of the `NotSupportedException` an untyped array accessor raises for a `Nullable<T>`
+/// element whose descriptor names no `T` to box its value as.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+const NULLABLE_ELEMENT_REFUSAL: &str =
+    "Reading or writing an element of a Nullable<T> array as an object is not supported.";
+
+/// The message of the `InvalidCastException` `Array.SetValue` raises for a box its element cannot hold, in
+/// .NET's words.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+const ARRAY_STORE_REFUSAL: &str = "Object cannot be stored in an array of this type.";
+
+/// The message of the `ArrayTypeMismatchException` `Array.Copy` raises for a pair of arrays whose
+/// elements cannot be copied from one to the other, in .NET's words.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+const ARRAY_PAIR_REFUSAL: &str = "Source array type cannot be assigned to destination array type.";
+
+/// Raises `System.<name>` with `message` and returns from the accessor (`null` when it returns
+/// `result`), the way the runtime raises an exception inside a method body: its tag and message are
+/// stored where a throw leaves them, and every call site tests them once its callee returns. A caller
+/// can catch it.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn raise_from_array_accessor(mb: &mut MirBuilder, name: &str, message: &str, result: Option<MirType>) {
+    let i32t = MirType::I32;
+    let message = mb.emit(
+        MirType::ObjectRef,
+        Inst::StringLiteral { utf16: message.encode_utf16().collect() },
+    );
+    mb.store_own_static(cil::G_EXCEPTION_MESSAGE_OFFSET, message);
+    let tag = lamella_metadata::exception_tag_for_name("System", name);
+    let tag = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: i64::from(tag) });
+    mb.store_own_static(cil::G_EXCEPTION_TAG_OFFSET, tag);
+    match result {
+        Some(ty) => {
+            let none = mb.emit(ty, cil::zero_inst(ty));
+            mb.ret(none);
+        }
+        None => mb.ret_void(),
+    }
+}
+
+/// Branches on the array's element `kind`, read from its descriptor, and answers two blocks, where the
+/// builder is not yet placed: the first for a `Nullable<T>` element, the second for every other.
+///
+/// A `Nullable<T>` element boxes as its value, a `T`, or as a null reference when it has none
+/// (ECMA-335 6th ed III.4.1), not as the element itself, so these accessors cannot box or unbox it as
+/// the type its `element_desc@16` names.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn branch_on_nullable_element(mb: &mut MirBuilder, kind: ValueId) -> (usize, usize) {
+    let i32t = MirType::I32;
+    let nullable = mb.emit(
+        i32t,
+        Inst::ConstInt { ty: i32t, value: i64::from(crate::resolver::ELEMENT_KIND_NULLABLE) },
+    );
+    let is_nullable = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: kind, rhs: nullable });
+    let nullable_block = mb.block();
+    let element = mb.block();
+    mb.branch(is_nullable, nullable_block, element);
+    (nullable_block, element)
+}
+
+/// The descriptor a box of a `Nullable<T>` element's value carries, `T`'s, which the element's
+/// descriptor names in its link word, base_ptr@12 (`TypeMeta::pointee`), read as a REL_DESC as
+/// `element_desc@16` is. Where the array names no element, or the element names no `T`, it raises
+/// `System.NotSupportedException` and returns (`null` when the accessor returns `result`), so an element
+/// whose value cannot be boxed is refused with an exception a caller can catch.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn nullable_value_descriptor(mb: &mut MirBuilder, desc: ValueId, result: Option<MirType>) -> ValueId {
+    let i32t = MirType::I32;
+    let refuse = mb.block();
+    let element_desc = array_element_descriptor(mb, desc, refuse);
+    let twelve = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: 12 });
+    let link_slot = mb.emit(i32t, Inst::Binary { op: BinOp::Add, lhs: element_desc, rhs: twelve });
+    let link = mb.emit(i32t, Inst::Load { address: link_slot, width: 4, signed: false });
+    let named = mb.block();
+    mb.branch(link, named, refuse);
+
+    mb.at(refuse);
+    raise_from_array_accessor(mb, "NotSupportedException", NULLABLE_ELEMENT_REFUSAL, result);
+
+    mb.at(named);
+    mb.emit(i32t, Inst::Binary { op: BinOp::Add, lhs: element_desc, rhs: link })
+}
+
+/// The payload size of `value_desc`, a `Nullable<T>` element's `T`, branching to `trap` unless it is
+/// less than the element's `width`: the flag leads the element and the value ends it, so the value
+/// sits at `width` less this size, after the flag.
+///
+/// The build names a `T` only for an element laid that way (`MetadataResolver::nullable_value_box`), so
+/// the test cannot fail on a descriptor the build laid. A body that trusted the layout would read or
+/// write outside the element if the two ever parted, so it checks rather than trusts, as the value
+/// path checks its box's payload against the element's width.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn nullable_value_size(mb: &mut MirBuilder, value_desc: ValueId, width: ValueId, trap: usize) -> ValueId {
+    let i32t = MirType::I32;
+    let size = mb.emit(i32t, Inst::Load { address: value_desc, width: 4, signed: false });
+    let fits = mb.emit(i32t, Inst::Compare { op: CmpOp::UnsignedLt, lhs: size, rhs: width });
+    let sized = mb.block();
+    mb.branch(fits, sized, trap);
+    mb.at(sized);
+    size
+}
+
 /// Reads a vector element for a public runtime-provided single-index getter.
 #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
 #[must_use]
@@ -12371,6 +12916,49 @@ fn array_value_read(shape: ArrayShape) -> Function {
     mb.ret(element);
 
     mb.at(box_block);
+    let (nullable_block, element_block) = branch_on_nullable_element(&mut mb, kind);
+
+    mb.at(nullable_block);
+    let value_desc = nullable_value_descriptor(&mut mb, desc, Some(objt));
+    let value_size = nullable_value_size(&mut mb, value_desc, width, trap);
+    let flag_at = array_element_address_by_width(&mut mb, base, index, width, header);
+    let flag = mb.emit(i32t, Inst::Load { address: flag_at, width: 1, signed: false });
+    let present = mb.block();
+    let absent = mb.block();
+    mb.branch(flag, present, absent);
+
+    mb.at(absent);
+    let no_value = mb.emit(objt, cil::zero_inst(objt));
+    mb.ret(no_value);
+
+    mb.at(present);
+    let boxed_value = mb.emit(
+        objt,
+        Inst::AllocDescribed {
+            descriptor: value_desc,
+            payload_size: value_size,
+        },
+    );
+    let moved_array = mb.emit(i32t, Inst::Convert { value: array, kind: ConvKind::RefToInt });
+    let moved_element = array_element_address_by_width(&mut mb, moved_array, index, width, header);
+    let value_offset = mb.emit(i32t, Inst::Binary { op: BinOp::Sub, lhs: width, rhs: value_size });
+    let value_at = mb.emit(
+        i32t,
+        Inst::Binary {
+            op: BinOp::Add,
+            lhs: moved_element,
+            rhs: value_offset,
+        },
+    );
+    let boxed_at = mb.emit(i32t, Inst::Convert { value: boxed_value, kind: ConvKind::RefToInt });
+    mb.side(Inst::CopyBlock {
+        dst: boxed_at,
+        src: value_at,
+        size: value_size,
+    });
+    mb.ret(boxed_value);
+
+    mb.at(element_block);
     let element_desc = array_element_descriptor(&mut mb, desc, trap);
     let payload = mb.emit(
         i32t,
@@ -12542,8 +13130,63 @@ fn array_value_write(shape: ArrayShape) -> Function {
     });
     mb.ret_void();
 
-    // Reject a missing box before reading its descriptor.
     mb.at(value_block);
+    let (nullable_block, element_block) = branch_on_nullable_element(&mut mb, kind);
+
+    mb.at(nullable_block);
+    let element_at = array_element_address_by_width(&mut mb, base, index, width, header);
+    let given = mb.emit(i32t, Inst::Convert { value, kind: ConvKind::RefToInt });
+    let clear = mb.emit(i32t, c(0));
+    let has_box = mb.emit(i32t, Inst::Compare { op: CmpOp::Ne, lhs: given, rhs: clear });
+    let given_block = mb.block();
+    let cleared_block = mb.block();
+    mb.branch(has_box, given_block, cleared_block);
+
+    mb.at(cleared_block);
+    mb.side(Inst::FillBlock {
+        dst: element_at,
+        value: clear,
+        size: width,
+    });
+    mb.ret_void();
+
+    mb.at(given_block);
+    let value_desc = nullable_value_descriptor(&mut mb, desc, None);
+    let given_desc = mb.emit(i32t, Inst::LoadTypeDesc { object: value });
+    let exact = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: given_desc, rhs: value_desc });
+    let take = mb.block();
+    let refuse = mb.block();
+    mb.branch(exact, take, refuse);
+
+    mb.at(refuse);
+    raise_from_array_accessor(&mut mb, "InvalidCastException", ARRAY_STORE_REFUSAL, None);
+
+    mb.at(take);
+    let value_size = nullable_value_size(&mut mb, value_desc, width, trap);
+    let has_value = mb.emit(i32t, c(1));
+    mb.side(Inst::Store {
+        address: element_at,
+        value: has_value,
+        width: 1,
+    });
+    let value_offset = mb.emit(i32t, Inst::Binary { op: BinOp::Sub, lhs: width, rhs: value_size });
+    let value_at = mb.emit(
+        i32t,
+        Inst::Binary {
+            op: BinOp::Add,
+            lhs: element_at,
+            rhs: value_offset,
+        },
+    );
+    mb.side(Inst::CopyBlock {
+        dst: value_at,
+        src: given,
+        size: value_size,
+    });
+    mb.ret_void();
+
+    // Reject a missing box before reading its descriptor.
+    mb.at(element_block);
     let box_bits = mb.emit(
         i32t,
         Inst::Convert {
@@ -12687,6 +13330,121 @@ pub fn array_clone_body() -> Function {
     mb.finish(Some(objt))
 }
 
+/// A synthesized MIR body for `[RuntimeProvided] System.Object.MemberwiseClone()`: a new object of the
+/// receiver's exact runtime type whose instance fields hold the receiver's values, a reference field's
+/// value being the reference (ECMA-335 6th ed, IV.5.3, `System.Object`). A struct reaches it boxed, and
+/// its copy is a second box of the same value.
+///
+/// The copy carries the receiver's own descriptor, so it answers `GetType`, casts and dispatch as the
+/// receiver does. Its size is that descriptor's payload word, read at run time, so a derived object
+/// copied through a base class's method copies every field its own type lays. The payload is copied byte
+/// for byte after the allocation, from the receiver's reference as it stands there, since the allocation
+/// can move the receiver.
+///
+/// A null receiver raises NullReferenceException, as .NET does. An array-form receiver, an array or a
+/// string, traps: its size is not its descriptor's word 0. The class library calls this member on
+/// neither, and C#'s protected access lets a program call it only on objects of its own classes.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+#[must_use]
+pub fn object_memberwise_clone_body() -> Function {
+    let i32t = MirType::I32;
+    let objt = MirType::ObjectRef;
+    let (mut mb, params) = MirBuilder::new(&[objt]);
+    let this = params[0];
+    let check = mb.block();
+    let copy = mb.block();
+    let trap = mb.block();
+
+    mb.at(0);
+    mb.side(Inst::NullCheck { object: this });
+    let descriptor = mb.emit(i32t, Inst::LoadTypeDesc { object: this });
+    let zero = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: 0 });
+    let is_null = mb.emit(
+        i32t,
+        Inst::Compare {
+            op: CmpOp::Eq,
+            lhs: descriptor,
+            rhs: zero,
+        },
+    );
+    mb.branch(is_null, trap, check);
+
+    mb.at(check);
+    let payload = mb.emit(
+        i32t,
+        Inst::Load {
+            address: descriptor,
+            width: 4,
+            signed: false,
+        },
+    );
+    let shift = mb.emit(
+        i32t,
+        Inst::ConstInt {
+            ty: i32t,
+            value: 24,
+        },
+    );
+    let high = mb.emit(
+        i32t,
+        Inst::Binary {
+            op: BinOp::ShrUnsigned,
+            lhs: payload,
+            rhs: shift,
+        },
+    );
+    let mark = mb.emit(
+        i32t,
+        Inst::ConstInt {
+            ty: i32t,
+            value: i64::from(crate::resolver::ARRAY_DESC_MARK >> 24),
+        },
+    );
+    let is_array = mb.emit(
+        i32t,
+        Inst::Compare {
+            op: CmpOp::Eq,
+            lhs: high,
+            rhs: mark,
+        },
+    );
+    mb.branch(is_array, trap, copy);
+
+    mb.at(copy);
+    let clone = mb.emit(
+        objt,
+        Inst::AllocDescribed {
+            descriptor,
+            payload_size: payload,
+        },
+    );
+    let source = mb.emit(
+        i32t,
+        Inst::Convert {
+            value: this,
+            kind: ConvKind::RefToInt,
+        },
+    );
+    let destination = mb.emit(
+        i32t,
+        Inst::Convert {
+            value: clone,
+            kind: ConvKind::RefToInt,
+        },
+    );
+    mb.side(Inst::CopyBlock {
+        dst: destination,
+        src: source,
+        size: payload,
+    });
+    mb.ret(clone);
+
+    mb.at(trap);
+    mb.unreachable();
+
+    mb.finish(Some(objt))
+}
+
 /// A synthesized MIR body for `[RuntimeProvided] System.Array.ClearCore(array, index, length)` -- zeroing
 /// an element range to its element default, which for every kind this descriptor scheme can name is a
 /// zeroed byte range (`0` / `0.0` / `false` / `null` are all all-zero bits).
@@ -12750,9 +13508,18 @@ fn net_seam_import(namespace: &str, type_name: &str, method: Option<&str>) -> Op
         ("System.Net.Sockets", "Socket", "SendPoll") => "lamella_thread_send_poll",
         ("System.Net.Sockets", "Socket", "ReceivePoll") => "lamella_thread_recv_poll",
         ("System.Net.Sockets", "Socket", "LocalPort") => "lamella_net_local_port",
+        ("System.Net.Sockets", "Socket", "SetRecvTimeout") => "lamella_net_set_recv_timeout",
+        ("System.Net.Sockets", "Socket", "UdpMaxDatagram") => "lamella_net_udp_max_datagram",
+        ("System.Net.Sockets", "Socket", "UdpBind") => "lamella_net_udp_bind",
+        ("System.Net.Sockets", "Socket", "UdpSendTo") => "lamella_thread_udp_send_to",
+        ("System.Net.Sockets", "Socket", "UdpReceiveFrom") => "lamella_thread_udp_receive_from",
         ("System.Net.Sockets", "Socket", "CloseSocket") => "lamella_net_close",
         ("System.Net.Security", "TlsNative", "ClientConfig") => "lamella_tls_client_config",
+        ("System.Net.Security", "TlsNative", "ClientConfigIdentity") => "lamella_tls_client_config_identity",
+        ("System.Net.Security", "TlsNative", "CheckIdentity") => "lamella_tls_check_identity",
         ("System.Net.Security", "TlsNative", "ClientNew") => "lamella_tls_client_new",
+        ("System.Net.Security", "TlsNative", "ServerConfig") => "lamella_tls_server_config",
+        ("System.Net.Security", "TlsNative", "ServerNew") => "lamella_tls_server_new",
         ("System.Net.Security", "TlsNative", "Process") => "lamella_tls_process",
         ("System.Net.Security", "TlsNative", "WantsWrite") => "lamella_tls_wants_write",
         ("System.Net.Security", "TlsNative", "WriteTls") => "lamella_tls_write_tls",
@@ -12760,6 +13527,9 @@ fn net_seam_import(namespace: &str, type_name: &str, method: Option<&str>) -> Op
         ("System.Net.Security", "TlsNative", "ReadPlain") => "lamella_tls_read_plain",
         ("System.Net.Security", "TlsNative", "WritePlain") => "lamella_tls_write_plain",
         ("System.Net.Security", "TlsNative", "PeerCert") => "lamella_tls_peer_cert",
+        ("System.Net.Security", "TlsNative", "PeerAlert") => "lamella_tls_peer_alert",
+        ("System.Net.Security", "TlsNative", "SessionFlags") => "lamella_tls_session_flags",
+        ("System.Net.Security", "TlsNative", "CloseNotify") => "lamella_tls_close_notify",
         ("System.Net.Security", "TlsNative", "CloseTls") => "lamella_tls_close",
         ("System.Net.Security", "TlsNative", "DefaultStack") => "lamella_tls_default_stack",
         _ => return None,
@@ -12774,20 +13544,9 @@ fn net_seam_import(namespace: &str, type_name: &str, method: Option<&str>) -> Op
 fn net_seam_folds_buffer(method: Option<&str>) -> bool {
     matches!(
         method,
-        Some("SendPoll" | "ReceivePoll" | "WriteTls" | "ReadTls" | "ReadPlain" | "WritePlain")
-    )
-}
-
-/// A net/TLS seam (UDP + server-side TLS) with no native extern: the net staticlib exports none for it.
-/// It cannot be a link error: `Socket.Bind` STATICALLY references `UdpBind` (its `Dgram` branch, never taken
-/// for a TCP program), so a TCP program would otherwise fail to link over an unreachable path. Instead the
-/// AOT synthesizes it to return the `SockError` (-2) sentinel -- the corlib LINKS, and a program that
-/// actually uses UDP / server TLS throws `SocketException` at runtime (loud), not a wrong value.
-fn net_seam_deferred(namespace: &str, type_name: &str, method: Option<&str>) -> bool {
-    matches!(
-        (namespace, type_name, method),
-        ("System.Net.Sockets", "Socket", Some("UdpBind" | "UdpSendTo" | "UdpReceiveFrom"))
-            | ("System.Net.Security", "TlsNative", Some("ServerConfig" | "ServerNew"))
+        Some(
+            "SendPoll" | "ReceivePoll" | "UdpSendTo" | "UdpReceiveFrom" | "WriteTls" | "ReadTls" | "ReadPlain" | "WritePlain"
+        )
     )
 }
 
@@ -12835,18 +13594,21 @@ fn monitor_seam_import(
     })
 }
 
-/// The synthesized body of `System.Threading.Monitor.ExitLock(object)`: the release, after the
-/// ownership check the library sets for `Monitor.Exit` (ECMA-335 6th ed, Partition IV,
-/// `System.Threading.Monitor.Exit`: `SynchronizationLockException` when the current thread does not
-/// own the lock). The owner releases one level through `release`; any other thread -- for a lock
-/// never entered, one already released, or one another thread holds -- releases nothing and gets
-/// the exception. The native table cannot raise a managed exception, so the check is made here,
-/// where a raise is the in-flight tag every call site tests once its callee returns.
+/// The synthesized body of each `System.Threading.Monitor` seam only the lock's owner may call --
+/// `ExitLock`, `WaitLock`, `PulseLock` and `PulseAllLock` -- the native call, after the ownership
+/// check the library sets for each (ECMA-335 6th ed, Partition IV, `System.Threading.Monitor`'s
+/// `Exit`, `Wait`, `Pulse` and `PulseAll`: `SynchronizationLockException` when the calling thread
+/// does not own the lock for the specified object). The owner's side calls `import`: Exit releases
+/// one level, Wait parks in the wait-set, and Pulse and PulseAll move waiters to the acquire set.
+/// Any other thread -- for a lock never entered, one already released, or one another thread holds
+/// -- reaches no native code and gets the exception. The native table cannot raise a managed
+/// exception, so the check is made here, where a raise is the in-flight tag every call site tests
+/// once its callee returns.
 ///
 /// The raise clears the message word and stores the type's tag, derived from its name as a `catch`
 /// clause's is, as a runtime exception raised in a method body is: a handler reads no earlier
 /// exception's text.
-fn monitor_exit_body(param_types: &[MirType], release: &str) -> Function {
+fn monitor_owner_only_body(param_types: &[MirType], import: &str) -> Function {
     let i32t = MirType::I32;
     let (mut b, params) = MirBuilder::new(param_types);
     let owned = b.block();
@@ -12858,7 +13620,7 @@ fn monitor_exit_body(param_types: &[MirType], release: &str) -> Function {
     );
     b.branch(held, owned, not_owned);
     b.at(owned);
-    b.side(Inst::PInvoke { import: release.into(), args: vec![object] });
+    b.side(Inst::PInvoke { import: import.into(), args: vec![object] });
     b.ret_void();
     b.at(not_owned);
     let no_message = b.emit(MirType::ObjectRef, cil::zero_inst(MirType::ObjectRef));
@@ -12983,9 +13745,9 @@ fn constant_i32_body(param_types: &[MirType], value: i64) -> Function {
 ///   the native `send_poll(h, buf*, len)` sends exactly the `[offset, offset+count)` slice.
 /// * a WHOLE `byte[]` / `string` (an address, a cert buffer, a hostname) crosses as `(ptr = arr + 4, len =
 ///   arr.Length)` -- past the 4-byte header, the element/unit count at `arr + 0`.
-/// * a scalar (`int`) passes straight through. (An extra managed arg the native side ignores -- e.g.
-///   `ClientConfig`'s `rootsPem`, absent from `client_config(stack, verify)` -- is harmless: it lands in a
-///   register the callee never reads.)
+/// * A scalar (`int`) passes straight through.
+/// * The ROOTS of a TLS client's configuration, the first array of `ClientConfig` and `ClientConfigIdentity`,
+///   do not cross at all: the class library passes null there, and the native side trusts its own roots.
 /// Only the FIRST array of a `fold_buffer` seam is a slice; every seam has at most one such buffer.
 ///
 /// `import` is the extern the object path resolves through the linker: ARM `lower_runtime_calls` and
@@ -13007,10 +13769,20 @@ pub fn runtime_seam_body(
     let (mut b, params) = MirBuilder::new(param_types);
     let mut native_args: Vec<ValueId> = Vec::new();
     let mut folded = false;
+    let mut roots = matches!(import, "lamella_tls_client_config" | "lamella_tls_client_config_identity");
     let mut index = 0;
     while index < parameters.len() {
         let arg = params[index];
         match &parameters[index] {
+            // A configuration's roots array, which may be null, is never read or passed: the native
+            // side uses its built-in roots. A list whose roots are its third argument has no
+            // protocol mask, so the default mask, zero, is passed in its place.
+            SigType::SzArray(_) if roots => {
+                roots = false;
+                if index == 2 {
+                    native_args.push(b.emit(i32t, Inst::ConstInt { ty: i32t, value: 0 }));
+                }
+            }
             SigType::SzArray(_) if fold_buffer && !folded => {
                 let offset = params[index + 1];
                 let count = params[index + 2];
@@ -13453,7 +14225,7 @@ mod tests {
             .collect();
         assert_eq!(
             value_bits.len(),
-            2,
+            3,
             "each half takes the value's bits exactly once"
         );
         for bits in value_bits {
@@ -13622,6 +14394,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn memberwise_clone_copies_the_receivers_type_and_size_after_the_safepoint() {
+        let body = object_memberwise_clone_body();
+        lamella_ir::verify(&body).expect("MemberwiseClone verifies");
+        #[cfg(feature = "arm32")]
+        crate::arm32::lower_object(
+            core::slice::from_ref(&body),
+            &["Object_MemberwiseClone"],
+            &[],
+        )
+        .expect("arm lowers MemberwiseClone");
+        #[cfg(feature = "riscv32")]
+        crate::riscv32::lower_object(
+            core::slice::from_ref(&body),
+            &["Object_MemberwiseClone"],
+            &[],
+            &[],
+        )
+        .expect("riscv lowers MemberwiseClone");
+        #[cfg(feature = "wasm")]
+        crate::wasm::lower(&body).expect("wasm lowers MemberwiseClone");
+        let receiver = ValueId(0);
+        let insts: Vec<_> = body.blocks.iter().flat_map(|b| &b.insts).collect();
+
+        assert!(
+            matches!(insts.first(), Some((_, Inst::NullCheck { object })) if *object == receiver),
+            "the receiver's null test must come first"
+        );
+        assert!(
+            body.blocks
+                .iter()
+                .any(|b| matches!(b.terminator, Some(Terminator::Unreachable))),
+            "MemberwiseClone must trap on a receiver it cannot size"
+        );
+
+        let (descriptor, payload) = insts
+            .iter()
+            .find_map(|(_, i)| match i {
+                Inst::AllocDescribed {
+                    descriptor,
+                    payload_size,
+                } => Some((*descriptor, *payload_size)),
+                _ => None,
+            })
+            .expect("MemberwiseClone allocates with AllocDescribed");
+        assert!(
+            insts.iter().any(|(v, i)| *v == descriptor
+                && matches!(i, Inst::LoadTypeDesc { object } if *object == receiver)),
+            "the copy must be allocated against the receiver's own descriptor"
+        );
+        assert!(
+            insts.iter().any(|(v, i)| *v == payload
+                && matches!(i, Inst::Load { address, width: 4, .. } if *address == descriptor)),
+            "the copy's size must be the descriptor's payload word, read at run time"
+        );
+        let (copy_dst, copy_src) = insts
+            .iter()
+            .find_map(|(_, i)| match i {
+                Inst::CopyBlock { dst, src, size } if *size == payload => Some((*dst, *src)),
+                _ => None,
+            })
+            .expect("the copy must be the size the clone was allocated with");
+
+        let alloc_block = body
+            .blocks
+            .iter()
+            .find(|b| {
+                b.insts
+                    .iter()
+                    .any(|(_, i)| matches!(i, Inst::AllocDescribed { .. }))
+            })
+            .expect("the allocation is in some block");
+        let position = |value: ValueId| alloc_block.insts.iter().position(|(v, _)| *v == value);
+        let alloc_at = alloc_block
+            .insts
+            .iter()
+            .position(|(_, i)| matches!(i, Inst::AllocDescribed { .. }))
+            .expect("the allocation has a position");
+        let src_at = position(copy_src).expect(
+            "the copy's SOURCE must be taken in the allocating block -- an address taken before the \
+             allocation reads the receiver's OLD location after a collection",
+        );
+        assert!(
+            src_at > alloc_at,
+            "the source address must be taken AFTER the allocation"
+        );
+        assert!(
+            matches!(
+                alloc_block.insts[src_at].1,
+                Inst::Convert { value, kind: ConvKind::RefToInt } if value == receiver
+            ),
+            "the copy must read from the receiver"
+        );
+        let dst_at =
+            position(copy_dst).expect("the copy's destination is taken in the allocating block");
+        assert!(dst_at > alloc_at, "the destination is the new object");
+    }
+
     #[cfg(feature = "arm32")]
     #[test]
     fn every_console_overload_is_synthesized_in_write_writeline_pairs() {
@@ -13674,6 +14544,7 @@ mod tests {
         handle: TypeHandle(0),
         refs: lamella_ir::RefWords::NONE,
         size: 16,
+        align: 4,
     };
 
     /// The eight seams as their managed signatures type: `(import, parameters, return)`.
@@ -13751,6 +14622,7 @@ mod tests {
                     handle: TypeHandle(0),
                     refs: lamella_ir::RefWords::NONE,
                     size: to.stack_slot_bytes(),
+                    align: 4,
                 },
                 "{from:?}->{to:?}: the cell is the operands' shared width"
             );
@@ -14128,18 +15000,22 @@ mod tests {
     /// Where a synthesized `Object.GetType` body sends one receiver: `true` when it returns the
     /// `TypeObject` it built, `false` when it reaches the trap. The receiver is modeled by its
     /// descriptor's address, which `LoadTypeDesc` answers, and the descriptor's word 0, which a
-    /// `Load` of that address answers; `TypeDescAddr` of `string` answers `string_descriptor`. Only
-    /// the instructions the body uses are interpreted and any other panics, so a body that grows a
-    /// step cannot be judged by a model that skips it.
+    /// `Load` of that address answers; `TypeDescAddr` of `string` answers `string_descriptor`, and of
+    /// `class` (the class `Type` objects dispatch as) is recorded as the body keeping that class. A
+    /// body that answers must have named `class` before it builds the object. Only the instructions
+    /// the body uses are interpreted and any other panics, so a body that grows a step cannot be
+    /// judged by a model that skips it.
     fn get_type_answers(
         f: &Function,
         string: Option<TypeHandle>,
+        class: Option<TypeHandle>,
         descriptor: u32,
         word0: u32,
         string_descriptor: u32,
     ) -> bool {
         let mut values: alloc::collections::BTreeMap<u32, u32> = alloc::collections::BTreeMap::new();
         let mut answer = None;
+        let mut kept_class = false;
         let mut block = f.entry;
         loop {
             let at = &f.blocks[block.0 as usize];
@@ -14154,11 +15030,18 @@ mod tests {
                         word0
                     }
                     Inst::Binary { op: BinOp::ShrUnsigned, lhs, rhs } => read(lhs) >> read(rhs),
+                    Inst::TypeDescAddr { handle } if Some(*handle) == string => string_descriptor,
                     Inst::TypeDescAddr { handle } => {
-                        assert_eq!(Some(*handle), string, "only string's descriptor is named");
-                        string_descriptor
+                        assert_eq!(Some(*handle), class, "only string's and the Type class's descriptors are named");
+                        kept_class = true;
+                        0
                     }
                     Inst::TypeObject { .. } => {
+                        assert_eq!(
+                            kept_class,
+                            class.is_some(),
+                            "the body keeps the class of the Type object it hands out, before it builds it"
+                        );
                         answer = Some(value.0);
                         descriptor
                     }
@@ -14184,25 +15067,27 @@ mod tests {
     #[test]
     fn get_type_traps_on_an_array_receiver_but_answers_a_string() {
         let string = TypeHandle(0x0200_0003);
-        let f = synthesize_object_get_type(Some(string));
+        let runtime_type = TypeHandle(0x0200_0009);
+        let f = synthesize_object_get_type(Some(string), Some(runtime_type));
         lamella_ir::verify(&f).unwrap_or_else(|e| panic!("Object.GetType verify: {e:?}"));
         let mark = crate::resolver::ARRAY_DESC_MARK;
         let (string_at, class_at, array_at) = (0x8000_1000, 0x8000_2000, 0x8000_3000);
         let class = (class_at, 12);
         let int_array = (array_at, mark | 1);
         let string_receiver = (string_at, mark | 1);
-        let answers = |f: &Function, string: Option<TypeHandle>, (at, word0): (u32, u32)| {
-            get_type_answers(f, string, at, word0, string_at)
+        let answers = |f: &Function, string: Option<TypeHandle>, kept: Option<TypeHandle>, (at, word0): (u32, u32)| {
+            get_type_answers(f, string, kept, at, word0, string_at)
         };
-        assert!(answers(&f, Some(string), (0, 0)), "a null descriptor answers, as null");
-        assert!(answers(&f, Some(string), class), "a class answers its Type");
-        assert!(answers(&f, Some(string), string_receiver), "a string answers its Type");
-        assert!(!answers(&f, Some(string), int_array), "an int[] traps");
-        let bare = synthesize_object_get_type(None);
+        let kept = Some(runtime_type);
+        assert!(answers(&f, Some(string), kept, (0, 0)), "a null descriptor answers, as null");
+        assert!(answers(&f, Some(string), kept, class), "a class answers its Type");
+        assert!(answers(&f, Some(string), kept, string_receiver), "a string answers its Type");
+        assert!(!answers(&f, Some(string), kept, int_array), "an int[] traps");
+        let bare = synthesize_object_get_type(None, None);
         lamella_ir::verify(&bare).unwrap_or_else(|e| panic!("bare Object.GetType verify: {e:?}"));
-        assert!(answers(&bare, None, class), "a class answers its Type with no string to match");
-        assert!(!answers(&bare, None, string_receiver), "a string traps with no string to match");
-        assert!(!answers(&bare, None, int_array), "an int[] traps with no string to match");
+        assert!(answers(&bare, None, None, class), "a class answers its Type with no string to match");
+        assert!(!answers(&bare, None, None, string_receiver), "a string traps with no string to match");
+        assert!(!answers(&bare, None, None, int_array), "an int[] traps with no string to match");
         #[cfg(feature = "arm32")]
         crate::arm32::lower_object(&[f.clone()], &["m"], &[])
             .unwrap_or_else(|e| panic!("Object.GetType lower (ARM): {e:?}"));
@@ -14273,6 +15158,54 @@ mod tests {
             math_seam_body(Some("Sign"), &[SigType::R8]).is_none(),
             "Sign needs a NaN throw the IR cannot express"
         );
+    }
+
+    #[cfg(any(feature = "arm32", feature = "riscv32"))]
+    #[test]
+    fn synthesized_native_int_bridges_verify_and_lower() {
+        let bodies = [
+            ("FromRawValue", native_int_from_raw_body(), MirType::I64, MirType::NativeInt),
+            ("ToRawValue (IntPtr)", native_int_to_raw_body(true), MirType::NativeInt, MirType::I64),
+            ("ToRawValue (UIntPtr)", native_int_to_raw_body(false), MirType::NativeInt, MirType::I64),
+        ];
+        for (name, f, param, ret) in bodies {
+            lamella_ir::verify(&f).unwrap_or_else(|e| panic!("{name} verify: {e:?}"));
+            assert_eq!(f.params, alloc::vec![param], "{name} takes one {param:?}");
+            assert_eq!(f.ret, Some(ret), "{name} returns {ret:?}");
+            #[cfg(feature = "arm32")]
+            crate::arm32::lower_object(core::slice::from_ref(&f), &["n"], &[])
+                .unwrap_or_else(|e| panic!("{name} lowers on ARM32: {e:?}"));
+            #[cfg(feature = "riscv32")]
+            crate::riscv32::lower_object(core::slice::from_ref(&f), &["n"], &[], &[])
+                .unwrap_or_else(|e| panic!("{name} lowers on RV32: {e:?}"));
+        }
+        let widened = |f: &Function| match f.blocks[0].insts[0].1 {
+            Inst::Widen { signed, .. } => signed,
+            ref other => panic!("ToRawValue widens, and found {other:?}"),
+        };
+        assert!(widened(&native_int_to_raw_body(true)), "IntPtr's raw value is sign-extended");
+        assert!(!widened(&native_int_to_raw_body(false)), "UIntPtr's raw value is zero-extended");
+
+        let size = native_int_size_body();
+        lamella_ir::verify(&size).unwrap_or_else(|e| panic!("Size verify: {e:?}"));
+        assert!(size.params.is_empty(), "Size takes no parameter");
+        assert_eq!(size.ret, Some(MirType::I32), "Size returns an int");
+        let answers: Vec<i64> = size
+            .blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .filter_map(|(_, inst)| match inst {
+                Inst::ConstInt { value, .. } => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, alloc::vec![4], "Size answers 4 on a target whose pointers are 32 bits wide");
+        #[cfg(feature = "arm32")]
+        crate::arm32::lower_object(core::slice::from_ref(&size), &["n"], &[])
+            .unwrap_or_else(|e| panic!("Size lowers on ARM32: {e:?}"));
+        #[cfg(feature = "riscv32")]
+        crate::riscv32::lower_object(core::slice::from_ref(&size), &["n"], &[], &[])
+            .unwrap_or_else(|e| panic!("Size lowers on RV32: {e:?}"));
     }
 
     #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
@@ -14415,6 +15348,125 @@ mod tests {
     }
 
     #[test]
+    fn net_seam_passes_the_client_protocol_mask_without_reading_null_roots() {
+        let i = MirType::I32;
+        let roots = SigType::SzArray(alloc::boxed::Box::new(SigType::U1));
+        let import = "lamella_tls_client_config";
+        for explicit in [true, false] {
+            let mut types = vec![i, i];
+            let mut signature = vec![SigType::I4, SigType::I4];
+            if explicit {
+                types.push(i);
+                signature.push(SigType::I4);
+            }
+            types.push(MirType::ObjectRef);
+            signature.push(roots.clone());
+            let body = runtime_seam_body(&types, &signature, true, false, import);
+            lamella_ir::verify(&body).unwrap();
+            let entry = &body.blocks[body.entry.index()];
+            let mut expected = entry.params[..types.len() - 1].to_vec();
+            if !explicit {
+                let (id, Inst::ConstInt { value: 0, .. }) = entry.insts[0] else {
+                    panic!("a list without the protocol mask must pass the default mask");
+                };
+                expected.push(id);
+            }
+            assert!(!entry.insts.iter().any(|(_, op)| matches!(op, Inst::Load { .. })));
+            let (_, Inst::PInvoke { args, .. }) = entry.insts.last().unwrap() else {
+                panic!("missing configuration call");
+            };
+            assert_eq!(args, &expected);
+            crate::arm32::lower_object(&[body], &["client_config"], &[]).unwrap();
+        }
+    }
+
+    /// The call that a runtime seam's body makes: the function it names and the arguments it passes, each as the parameter
+    /// it comes from, with what is loaded from it or added to it.
+    fn seam_call(body: &Function) -> (String, Vec<String>) {
+        let entry = &body.blocks[body.entry.index()];
+        let told = |value: ValueId| -> String {
+            fn tell(entry: &BasicBlock, value: ValueId) -> String {
+                if let Some(index) = entry.params.iter().position(|param| *param == value) {
+                    return alloc::format!("p{index}");
+                }
+                match entry.insts.iter().find(|(id, _)| *id == value).map(|(_, inst)| inst) {
+                    Some(Inst::Convert { value, .. }) => tell(entry, *value),
+                    Some(Inst::ConstInt { value, .. }) => alloc::format!("{value}"),
+                    Some(Inst::Load { address, .. }) => alloc::format!("[{}]", tell(entry, *address)),
+                    Some(Inst::Binary { op: BinOp::Add, lhs, rhs }) => {
+                        alloc::format!("{}+{}", tell(entry, *lhs), tell(entry, *rhs))
+                    }
+                    other => panic!("a seam's argument comes from {other:?}"),
+                }
+            }
+            tell(entry, value)
+        };
+        let mut calls = entry.insts.iter().filter_map(|(_, inst)| match inst {
+            Inst::PInvoke { import, args } => Some((String::from(&**import), args.iter().map(|arg| told(*arg)).collect())),
+            _ => None,
+        });
+        let call = calls.next().expect("the seam calls its native function");
+        assert!(calls.next().is_none(), "one call");
+        call
+    }
+
+    /// **A TLS CLIENT's FUNCTIONS ALL REACH THE NATIVE TLS LAYER.** Left out of the table, each answers its placeholder: no
+    /// report on the certificate, so the class library takes every chain for unchecked; no word of the peer's refusal; no
+    /// orderly close; no client certificate.
+    #[test]
+    fn a_tls_clients_functions_all_reach_the_native_layer() {
+        let tls = |m| net_seam_import("System.Net.Security", "TlsNative", Some(m));
+        assert_eq!(tls("SessionFlags"), Some("lamella_tls_session_flags"));
+        assert_eq!(tls("PeerAlert"), Some("lamella_tls_peer_alert"));
+        assert_eq!(tls("CloseNotify"), Some("lamella_tls_close_notify"));
+        assert_eq!(tls("ClientConfigIdentity"), Some("lamella_tls_client_config_identity"));
+        assert_eq!(tls("CheckIdentity"), Some("lamella_tls_check_identity"));
+        assert_eq!(tls("ServerConfig"), Some("lamella_tls_server_config"));
+        assert_eq!(tls("ServerNew"), Some("lamella_tls_server_new"));
+    }
+
+    /// The client's certificate chain and its key cross as an address and a length each. The roots before them do not
+    /// cross: the class library passes null there, and a length read through null is whatever lies at address 0.
+    #[test]
+    fn the_client_identity_crosses_whole_and_its_null_roots_do_not() {
+        let i32t = MirType::I32;
+        let objt = MirType::ObjectRef;
+        let bytes = || SigType::SzArray(alloc::boxed::Box::new(SigType::U1));
+        let body = runtime_seam_body(
+            &[i32t, i32t, i32t, objt, objt, objt],
+            &[SigType::I4, SigType::I4, SigType::I4, bytes(), bytes(), bytes()],
+            true,
+            false,
+            "lamella_tls_client_config_identity",
+        );
+        lamella_ir::verify(&body).expect("the body is well-formed MIR");
+        assert_eq!(
+            seam_call(&body),
+            (
+                String::from("lamella_tls_client_config_identity"),
+                ["p0", "p1", "p2", "p4+4", "[p4]", "p5+4", "[p5]"].map(String::from).to_vec()
+            )
+        );
+        crate::arm32::lower_object(&[body], &["identity"], &[]).expect("arm lowers it");
+    }
+
+    /// **A COMPILED PROGRAM's CLOCK TELLS THE RUNTIME WHAT IT WAS SET TO**, as the interpreter's does: the ticks and
+    /// whether the clock is set. A TLS engine checks a certificate's dates by that, and it cannot read the managed clock.
+    #[test]
+    fn the_managed_clock_tells_the_runtime_when_it_is_set() {
+        let body = clock_seam_body(Some("WallClockChanged"), &[SigType::I8, SigType::Boolean])
+            .expect("the clock's report has a native half");
+        lamella_ir::verify(&body).expect("the body is well-formed MIR");
+        assert_eq!(body.ret, None);
+        assert_eq!(
+            seam_call(&body),
+            (String::from("lamella_clock_wall_changed"), ["p0", "p1"].map(String::from).to_vec())
+        );
+        crate::arm32::lower_object(&[body], &["wall_clock_changed"], &[]).expect("arm lowers it");
+        assert!(clock_seam_body(Some("WallClockChanged"), &[SigType::I8]).is_none(), "matched on its whole signature");
+    }
+
+    #[test]
     fn net_seam_maps_the_poll_drivers_to_the_parking_wrappers() {
         let socket = |m| net_seam_import("System.Net.Sockets", "Socket", Some(m));
         assert_eq!(socket("ConnectPoll"), Some("lamella_thread_connect_poll"));
@@ -14424,6 +15476,8 @@ mod tests {
         assert_eq!(socket("ConnectStart"), Some("lamella_net_connect_start"));
         assert_eq!(socket("ListenStart"), Some("lamella_net_listen_start"));
         assert_eq!(socket("LocalPort"), Some("lamella_net_local_port"));
+        assert_eq!(socket("SetRecvTimeout"), Some("lamella_net_set_recv_timeout"));
+        assert_eq!(socket("UdpMaxDatagram"), Some("lamella_net_udp_max_datagram"));
         assert_eq!(socket("CloseSocket"), Some("lamella_net_close"));
     }
 
@@ -14593,9 +15647,7 @@ mod tests {
 
     #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
     #[test]
-    fn monitor_exit_body_releases_for_the_owner_and_raises_for_anyone_else() {
-        let f = monitor_exit_body(&[MirType::ObjectRef], "lamella_monitor_exit");
-        lamella_ir::verify(&f).unwrap_or_else(|e| panic!("verify: {e:?}"));
+    fn monitor_owner_only_bodies_call_for_the_owner_and_raise_for_anyone_else() {
         let imports = |block: &BasicBlock| -> Vec<String> {
             block
                 .insts
@@ -14624,43 +15676,51 @@ mod tests {
                 })
                 .collect()
         };
-        let entry = &f.blocks[f.entry.index()];
-        let Some(Terminator::Branch { cond, if_true, if_false, .. }) = &entry.terminator else {
-            panic!("the body branches on the ownership test: {:?}", entry.terminator)
-        };
-        let asked: Vec<(ValueId, String)> = entry
-            .insts
-            .iter()
-            .filter_map(|(id, inst)| match inst {
-                Inst::PInvoke { import, .. } => Some((*id, import.to_string())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(asked, [(*cond, String::from("lamella_monitor_is_entered"))], "the branch reads the table's answer");
-        let owner = &f.blocks[if_true.index()];
-        assert_eq!(imports(owner), ["lamella_monitor_exit"], "the owner releases one level");
-        assert!(stores(owner).is_empty(), "the owner's Exit raises nothing: {:?}", stores(owner));
-        assert!(matches!(owner.terminator, Some(Terminator::Return(None))));
-        let other = &f.blocks[if_false.index()];
-        assert!(imports(other).is_empty(), "anyone else's Exit releases nothing: {:?}", imports(other));
         let tag = i64::from(lamella_metadata::exception_tag_for_name(
             "System.Threading",
             "SynchronizationLockException",
         ));
-        assert_eq!(
-            stores(other),
-            [(cil::G_EXCEPTION_MESSAGE_OFFSET, Some(0)), (cil::G_EXCEPTION_TAG_OFFSET, Some(tag))],
-            "anyone else's Exit raises SynchronizationLockException with no earlier message"
-        );
-        assert!(matches!(other.terminator, Some(Terminator::Return(None))));
-        #[cfg(feature = "arm32")]
-        crate::arm32::lower_object(&[f.clone()], &["monitor_exit"], &[])
-            .unwrap_or_else(|e| panic!("arm lower: {e:?}"));
-        #[cfg(feature = "riscv32")]
-        crate::riscv32::lower_object(&[f.clone()], &["monitor_exit"], &[], &[])
-            .unwrap_or_else(|e| panic!("riscv lower: {e:?}"));
-        #[cfg(feature = "wasm")]
-        crate::wasm::lower(&f).unwrap_or_else(|e| panic!("wasm lower: {e:?}"));
+        for import in ["lamella_monitor_exit", "lamella_monitor_wait", "lamella_monitor_pulse", "lamella_monitor_pulse_all"] {
+            let f = monitor_owner_only_body(&[MirType::ObjectRef], import);
+            lamella_ir::verify(&f).unwrap_or_else(|e| panic!("{import} verify: {e:?}"));
+            let entry = &f.blocks[f.entry.index()];
+            let Some(Terminator::Branch { cond, if_true, if_false, .. }) = &entry.terminator else {
+                panic!("{import}: the body branches on the ownership test: {:?}", entry.terminator)
+            };
+            let asked: Vec<(ValueId, String)> = entry
+                .insts
+                .iter()
+                .filter_map(|(id, inst)| match inst {
+                    Inst::PInvoke { import, .. } => Some((*id, import.to_string())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                asked,
+                [(*cond, String::from("lamella_monitor_is_entered"))],
+                "{import}: the branch reads the table's answer"
+            );
+            let owner = &f.blocks[if_true.index()];
+            assert_eq!(imports(owner), [import], "{import}: the owner's side makes the native call");
+            assert!(stores(owner).is_empty(), "{import}: the owner's call raises nothing: {:?}", stores(owner));
+            assert!(matches!(owner.terminator, Some(Terminator::Return(None))));
+            let other = &f.blocks[if_false.index()];
+            assert!(imports(other).is_empty(), "{import}: anyone else's call reaches no native code: {:?}", imports(other));
+            assert_eq!(
+                stores(other),
+                [(cil::G_EXCEPTION_MESSAGE_OFFSET, Some(0)), (cil::G_EXCEPTION_TAG_OFFSET, Some(tag))],
+                "{import}: anyone else gets SynchronizationLockException with no earlier message"
+            );
+            assert!(matches!(other.terminator, Some(Terminator::Return(None))));
+            #[cfg(feature = "arm32")]
+            crate::arm32::lower_object(&[f.clone()], &[import], &[])
+                .unwrap_or_else(|e| panic!("{import} arm lower: {e:?}"));
+            #[cfg(feature = "riscv32")]
+            crate::riscv32::lower_object(&[f.clone()], &[import], &[], &[])
+                .unwrap_or_else(|e| panic!("{import} riscv lower: {e:?}"));
+            #[cfg(feature = "wasm")]
+            crate::wasm::lower(&f).unwrap_or_else(|e| panic!("{import} wasm lower: {e:?}"));
+        }
     }
 
     #[cfg(feature = "arm32")]
@@ -14926,10 +15986,10 @@ mod tests {
     /// The host guard that `debug_assert!` could not be: an IMAGE reaching a string-allocating seam
     /// without a nameable `System.String` is refused at build time, naming the seam.
     ///
-    /// **THIS IS THE ONLY PLACE THE GUARD CAN FIRE, WHICH IS WHY IT IS TESTED HERE.** The archive is
-    /// built `--release` with `panic = "abort"` and a `loop {}` panic handler, so an assertion inside
-    /// it either compiles out or turns a lockup at a garbage PC into a lockup at a known one -- the
-    /// same silent expiry as the comment it replaces. On the host there is an exit code.
+    /// **THIS IS THE ONLY PLACE THE GUARD CAN REFUSE THE BUILD, WHICH IS WHY IT IS TESTED HERE.** The
+    /// archive is built `--release` with `panic = "abort"`, so a debug assertion inside it compiles
+    /// out, and any other assertion can only stop a device that is already running the program. On
+    /// the host there is an exit code.
     ///
     /// The two arms are the whole point: WITH a descriptor table this is an image and the build is
     /// refused; WITHOUT one it is a bare object lowering that has no type world, nothing can dispatch
@@ -14954,6 +16014,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: false,
+            laid_by_owner: false,
             full_name: None,
         }];
         let refused = crate::arm32::lower_object_vtables(&[body], &["c"], &[], &described);
@@ -15084,7 +16145,11 @@ mod tests {
         for (i, expected) in [0xffff_ded3u32, 0x1021_0142, 0x0000_01ff, 0x0000_0000, 0xab12_3579].iter().enumerate() {
             assert_eq!(word(&image, 64 + 4 * i), *expected, "IMAGE_DEF word {i}");
         }
-        assert_eq!(&image[0x100..], &text, "the text begins at 0x1000_0100");
+        assert_eq!(&image[0x100..0x100 + text.len()], &text, "the text begins at 0x1000_0100");
+        assert!(
+            image[0x54..0x100].windows(4).any(|op| op == [0x80, 0xF3, 0x0A, 0x88]),
+            "the startup gives the core the main stack's limit: msr MSPLIM, r0"
+        );
         let pool = literals(&image);
         assert!(
             pool.contains(&0x2001_0000),
@@ -15114,8 +16179,14 @@ mod tests {
         let (base, capacity) = LinkedPart::Rp2350.statics_window();
         assert_eq!(
             base, 0x2001_0000,
-            "above the archive's thread stacks, which end by 0x2000_6800"
+            "above the archive's thread stacks, which end by 0x2000_F800"
         );
+        let archive = include_str!("../../../tools/runtime/runtime-support/src/lib.rs");
+        assert!(
+            archive.contains("0x2000_3800 + (id as u32) * 0x4000") && archive.contains("const MAX_THREADS: usize = 4;"),
+            "the archive's RP2350 stacks moved: their end has to stay below the statics"
+        );
+        assert!(0x2000_3800 + 3 * 0x4000 <= base);
         assert_eq!(
             base + capacity,
             RP2350_STACK_FLOOR,
@@ -15457,19 +16528,27 @@ mod tests {
         assert!(fault_tail > tail, "the fault handler is in the tail");
         let handler = decode_startup(&image, at(fault_tail & !1));
         assert_eq!(
-            handler[..7],
+            handler[..15],
             [
-                StartupOp::Other(0x9806),
                 StartupOp::Load { rt: 1, value: NORDIC_FAULT_RECORD },
+                StartupOp::Other(0xF3EF),
+                StartupOp::Other(0x820A),
+                StartupOp::Other(0x466B),
+                StartupOp::Other(0x4293),
+                StartupOp::Other(0xD003),
+                StartupOp::Other(0x9806),
                 StartupOp::Store { rt: 0, rn: 1, offset: 0 },
                 StartupOp::Other(0x9805),
                 StartupOp::Store { rt: 0, rn: 1, offset: 4 },
+                StartupOp::Load { rt: 2, value: SCB_CFSR },
+                StartupOp::LoadWord { rt: 0, rn: 2, offset: 0 },
+                StartupOp::Store { rt: 0, rn: 1, offset: 12 },
                 StartupOp::Load { rt: 0, value: NORDIC_FAULT_MAGIC },
                 StartupOp::Store { rt: 0, rn: 1, offset: 8 },
             ],
-            "the handler records the stacked PC and LR, then the magic, as every linked image's does"
+            "the handler records the stacked PC and LR where there is a frame, the fault status, then the magic"
         );
-        assert_eq!(handler[7..], fault_ring_end(console.ring), "and then ends the ring");
+        assert_eq!(handler[15..], fault_ring_end(console.ring), "and then ends the ring");
     }
 
     /// A LINK THAT KEPT NO CONSOLE RING GETS THE STARTUP IT ALWAYS GOT, BYTE FOR BYTE, on every linked
@@ -15493,12 +16572,12 @@ mod tests {
             (
                 "rp2350, no board",
                 rp2350_linked_image(4, &text8, 0x2000_2468, None, None, None),
-                (264, 0xbe8b_e43e_2a56_6d8f),
+                (308, 0x4743_0728_5fd1_d470),
             ),
             (
                 "rp2350, a board's hook and a data run",
                 rp2350_linked_image(4, &text10, 0x2001_2340, Some(0x1000_0201), Some(run), None),
-                (308, 0x0610_5b97_c3b9_763a),
+                (352, 0x2ce4_a8fe_abf2_3392),
             ),
             (
                 "nordic, no board",
@@ -15553,6 +16632,108 @@ mod tests {
         assert_eq!(linked_console(&no_word, text_base).map(|hooks| hooks.exception_word), Some(None));
         let no_ring = link(&[(CONSOLE_ARM_SYMBOL, 0x40), (CONSOLE_FINISH_SYMBOL, 0x80)]);
         assert_eq!(linked_console(&no_ring, text_base), None, "no ring, no console");
+    }
+
+    /// A program whose link kept the network's run function is entered through it: the entry becomes a
+    /// jump to the function, on a word after the text, with the program's own entry in R0 and the
+    /// network's memory in R1 and R2. The jump keeps the return address, so the function returns to the
+    /// startup. A link without the function has no such entry.
+    ///
+    /// **A program that can speak TLS is entered through the function that starts the TLS engine too**, with
+    /// the memory that the engine's state and its stack need besides. Its link kept both functions, because
+    /// the one that a session refers to calls into the network's, so the TLS one has to win.
+    #[cfg(feature = "linked")]
+    #[test]
+    fn the_entry_goes_through_the_run_function_that_the_link_kept() {
+        let text = [0xAAu8; 14];
+        let link = |symbols: &[(&str, u32)]| lamella_linker::LinkedImage {
+            text: text.to_vec(),
+            entry_offset: 4,
+            symbols: symbols.iter().map(|&(name, offset)| (String::from(name), offset)).collect(),
+            debug_sections: Vec::new(),
+        };
+        let part = LinkedPart::Rp2350;
+        let entry = (LINKED_ENTRY_SYMBOL, 4);
+        assert_eq!(network_run(part, &link(&[entry])).expect("builds"), None);
+
+        let network = ("lamella_run_with_network", 8);
+        let tls = ("lamella_run_with_tls", 12);
+        for (symbols, run, bytes) in [
+            (vec![entry, network], 8, 64 * 1024),
+            (vec![entry, network, tls], 12, 192 * 1024),
+            (vec![entry, tls, network], 12, 192 * 1024),
+        ] {
+            let mut linked = link(&symbols);
+            let found = network_run(part, &linked).expect("builds").expect("the program uses the network");
+            let function = (RP2350_CODE_BASE + run) | 1;
+            assert_eq!(found, NetworkRun { function, memory: RP2350_STATICS_BASE, bytes }, "{symbols:?}");
+            install_network_run(&mut linked, RP2350_CODE_BASE, found);
+            assert_eq!(linked.entry_offset, 16, "on the first word after the text");
+            assert_eq!(linked.text[..14], text);
+            assert_eq!(
+                decode_startup(&linked.text, 16),
+                [
+                    StartupOp::Load { rt: 0, value: (RP2350_CODE_BASE + 4) | 1 },
+                    StartupOp::Load { rt: 1, value: RP2350_STATICS_BASE },
+                    StartupOp::Load { rt: 2, value: bytes },
+                    StartupOp::Load { rt: 3, value: function },
+                    StartupOp::Jump { target: function },
+                ]
+            );
+        }
+    }
+
+    /// The network's memory lies above everything the link laid in RAM, on 16 bytes, and the heap above it. A link
+    /// without the network's run function has none, so its heap starts where it always did. A part that has no room
+    /// for it is refused before an image is built.
+    #[cfg(feature = "linked")]
+    #[test]
+    fn the_networks_memory_lies_between_the_statics_and_the_heap_and_only_where_there_is_room() {
+        let memory_of = |part: LinkedPart, symbols: &[(&str, u32)]| {
+            let linked = lamella_linker::LinkedImage {
+                text: vec![0; 16],
+                entry_offset: 0,
+                symbols: symbols
+                    .iter()
+                    .map(|&(name, at)| (String::from(name), at.wrapping_sub(part.text_base())))
+                    .collect(),
+                debug_sections: Vec::new(),
+            };
+            network_run(part, &linked).map(|run| run.map(|run| run.memory)).map_err(|error| match error {
+                BuildError::NetworkMemory { needed, room } => (needed, room),
+                other => panic!("{other}"),
+            })
+        };
+        let part = LinkedPart::Rp2350;
+        let run = (NETWORK_RUN_SYMBOL, RP2350_CODE_BASE + 8);
+        let statics_end = (lamella_elf::STATICS_END_SYMBOL, RP2350_STATICS_BASE + 0x104);
+        assert_eq!(memory_of(part, &[statics_end]), Ok(None), "no network");
+        assert_eq!(memory_of(part, &[run, statics_end]), Ok(Some(RP2350_STATICS_BASE + 0x110)), "above the statics");
+        assert_eq!(memory_of(part, &[run]), Ok(Some(RP2350_STATICS_BASE)), "no statics at all");
+        let data = [
+            (lamella_elf::DATA_LOAD_SYMBOL, RP2350_CODE_BASE + 0x40),
+            (lamella_elf::DATA_START_SYMBOL, RP2350_STATICS_BASE + 0x104),
+            (lamella_elf::DATA_END_SYMBOL, RP2350_STATICS_BASE + 0x1F4),
+        ];
+        let with_data: Vec<(&str, u32)> = [run, statics_end].into_iter().chain(data).collect();
+        assert_eq!(
+            memory_of(part, &with_data),
+            Ok(Some(RP2350_STATICS_BASE + 0x200)),
+            "above the initialized data, which lies above the statics"
+        );
+
+        let last = RP2350_STACK_FLOOR - NETWORK_MEMORY_BYTES;
+        let full = |end: u32| memory_of(part, &[run, (lamella_elf::STATICS_END_SYMBOL, end)]);
+        assert_eq!(full(last), Ok(Some(last)), "the last place that has room");
+        assert_eq!(full(last + 4), Err((NETWORK_MEMORY_BYTES, NETWORK_MEMORY_BYTES - 16)), "one word further");
+        for &(target, ram) in NORDIC_LINKED_PARTS {
+            let room = ram.heap_end - ram.statics_base;
+            let want = match room < NETWORK_MEMORY_BYTES {
+                true => Err((NETWORK_MEMORY_BYTES, room)),
+                false => Ok(Some(ram.statics_base)),
+            };
+            assert_eq!(memory_of(LinkedPart::Nordic(ram), &[(NETWORK_RUN_SYMBOL, 0x200)]), want, "{target}");
+        }
     }
 
     /// The linked tier names its parts once: `rp2350` builds wide Thumb-2 at `0x1000_0100`, a Nordic
@@ -16469,7 +17650,9 @@ mod tests {
         );
         assert!(clear < calls[0].0, "the copy follows the clear");
         let laid = (routine - RP2350_CODE_REGION) as usize;
-        assert_eq!(&image[laid..], rp2350_data_copy_routine(run).as_slice());
+        let copy = rp2350_data_copy_routine(run);
+        assert_eq!(&image[laid..laid + copy.len()], copy.as_slice());
+        assert_eq!(&image[laid + copy.len()..], rp2350_fault_tail().0.as_slice(), "then the fault handler");
         assert!(
             image[0x100 + 10..laid].iter().all(|&b| b == 0),
             "padded to the word"
@@ -16485,7 +17668,7 @@ mod tests {
         let plain = rp2350_linked_image(4, &text, 0x2001_2340, Some(0x1000_0201), None, None);
         let (calls, _) = calls_and_clear(&plain);
         assert_eq!(calls.len(), 2);
-        assert_eq!(plain.len(), 0x100 + text.len());
+        assert_eq!(plain.len(), 0x100 + text.len().next_multiple_of(4) + rp2350_fault_tail().0.len());
     }
 
     /// THE COPY ROUTINE, RUN: the RP2350 is no machine QEMU models, so its Thumb instructions are

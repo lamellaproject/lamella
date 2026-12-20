@@ -60,10 +60,10 @@ notes = "Peripheral Clock Enable 1, for ids 32..63 -- bit n is id 32+n. NO PERIP
 offset = 0x104
 width = 32
 fields = { PCDR1 = [0, 32] }
-notes = "Peripheral Clock Disable 1. Unused on this part, for the reason PCER1's note gives."
+notes = "Peripheral Clock Disable 1. Unused on this part; PCER1's note says why."
 
 [registers.PCSR1]
 offset = 0x108
 width = 32
 fields = { PCSR1 = [0, 32] }
-notes = "Peripheral Clock Status 1. Unused on this part, for the reason PCER1's note gives."
+notes = "Peripheral Clock Status 1. Unused on this part; PCER1's note says why."

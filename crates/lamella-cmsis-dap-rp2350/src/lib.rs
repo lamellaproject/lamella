@@ -97,6 +97,8 @@ const STAGE_BASE: u32 = 0x2001_0000;
 const STAGE_MAX: usize = 320 * 1024;
 const CALL_SP: u32 = 0x2008_0000;
 const CALL_TRAP: u32 = 0x2000_0000;
+const PT_WORKAREA: u32 = 0x2000_1000;
+const PT_WORKAREA_BYTES: u32 = 8 * 1024;
 
 /// The most bytes one `flash_op` erase call covers: sixteen sectors, one 64 KiB block.
 ///
@@ -136,6 +138,12 @@ const AIRCR: u32 = 0xe000_ed0c;
 const AIRCR_SYSRESETREQ: u32 = 0x05fa_0004;
 const DHCSR: u32 = 0xe000_edf0;
 const DHCSR_DEBUGEN: u32 = 0xa05f_0001;
+
+/// `PSM_FRCE_OFF` (datasheet 7.4.4): the power-on state machine holds a block in reset while the
+/// block's bit here is set, and starts it again when the bit is cleared.
+const PSM_FRCE_OFF: u32 = 0x4001_8004;
+/// `PSM_FRCE_OFF.PROC1`: core 1.
+const PSM_PROC1: u32 = 1 << 24;
 
 /// The SWD clock a write through this part's flash route runs its transfers at, once [`connect`]
 /// has woken the part at [`FALLBACK_SWD_CLOCK_HZ`] and read its `DPIDR` there.
@@ -200,10 +208,14 @@ pub fn connect<T: Transport>(target: &mut ArmDap<Dap<T>>) -> Result<u32, ProbeEr
     Ok(idcode)
 }
 
-/// Reset the chip and halt core 0 at its (secure) reset vector: `DEMCR.VC_CORERESET` catches the
-/// reset, so the bootrom flash functions later run in the clean Secure boot context (`MSPLIM` at
-/// its reset 0, secure stack valid). `SYSRESETREQ` resets core + system but not the debug
-/// domain, so the DP/AP selection persists.
+/// Reset core 0 and halt it at its (secure) reset vector: `DEMCR.VC_CORERESET` catches the reset, so
+/// the bootrom flash functions later run in the clean Secure boot context (`MSPLIM` at its reset 0,
+/// secure stack valid).
+///
+/// Only core 0 is reset. `AIRCR.SYSRESETREQ` resets the core that it is asked through and nothing
+/// else on the chip (datasheet 3.7.5), so the probe's connection stays as it is, and so does core 1:
+/// if the board's program uses core 1, that core goes on running it. [`flash_image`] and
+/// [`FlashSession`] hold core 1 in reset for as long as they work.
 pub fn reset_halt<A: TargetAccess>(target: &mut A) -> Result<(), ProbeError> {
     target.write_word(DHCSR, DHCSR_DEBUGEN)?;
     target.write_word(DEMCR, DEMCR_TRCENA | DEMCR_VC_CORERESET)?;
@@ -217,6 +229,49 @@ pub fn reset_halt<A: TargetAccess>(target: &mut A) -> Result<(), ProbeError> {
     }
     let _ = target.write_word(DEMCR, DEMCR_TRCENA);
     if halted { Ok(()) } else { Err(ProbeError::Timeout("reset-halt: core did not halt")) }
+}
+
+/// Puts core 1 into reset and keeps it there (`held`), or lets it out again. When it comes out, it
+/// waits in the boot ROM for a program on core 0 to start it, as after a power-on (datasheet 5.3).
+///
+/// The write goes through the register's set and clear aliases, so no other block's bit is touched.
+/// The register is read back, because nothing else says whether core 1 really stopped.
+fn hold_core1<A: TargetAccess>(target: &mut A, held: bool) -> Result<(), ProbeError> {
+    let alias = if held { ATOMIC_SET } else { ATOMIC_CLEAR };
+    target.write_word(PSM_FRCE_OFF + alias, PSM_PROC1)?;
+    match (held, target.read_word(PSM_FRCE_OFF)? & PSM_PROC1 != 0) {
+        (true, false) => Err(ProbeError::Device("core 1 did not go into reset")),
+        (false, true) => Err(ProbeError::Device("core 1 did not come out of its reset")),
+        _ => Ok(()),
+    }
+}
+
+/// Core 1 held in reset while a write works. [`let_go`](Self::let_go) lets it out and says whether
+/// that worked. A write that unwinds before then lets it out on its way.
+struct HeldCore1<'a, A: TargetAccess> {
+    target: &'a mut A,
+    held: bool,
+}
+
+impl<'a, A: TargetAccess> HeldCore1<'a, A> {
+    fn hold(target: &'a mut A) -> Result<Self, ProbeError> {
+        let core1 = HeldCore1 { target, held: true };
+        hold_core1(&mut *core1.target, true)?;
+        Ok(core1)
+    }
+
+    fn let_go(mut self) -> Result<(), ProbeError> {
+        self.held = false;
+        hold_core1(self.target, false)
+    }
+}
+
+impl<A: TargetAccess> Drop for HeldCore1<'_, A> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = hold_core1(self.target, false);
+        }
+    }
 }
 
 /// Prepare the Secure context the bootrom flash functions need, by running two stubs ON THE
@@ -339,18 +394,25 @@ impl BlockErase {
     }
 }
 
-/// Boot RAM's D8h bit as one write first found it, before setting it: carried by the caller from
-/// one attempt of that write to the next.
+/// What the earlier attempts of one write left for the next, carried by the caller from each attempt to
+/// the one after it. A write made once passes a fresh record, `EarlierAttempts::default()`.
 ///
-/// A write clears the bit it set on its way out, whatever stops it. A clear that fails leaves the
-/// bit set, and the reset-halt that begins the write's next attempt stops the core before the
-/// bootrom sets `FLASH_DEVINFO` up afresh, so that attempt finds the bit set. Handed this record,
-/// it takes that bit for the one the earlier attempt set: it erases by block and then clears it.
-/// Without the record it would take the bit for the chip's own setting and leave it set.
+/// **BOOT RAM's D8h BIT, AS THE WRITE FIRST FOUND IT**, before setting it. A write clears the bit it set
+/// on its way out, whatever stops it. A clear that fails leaves the bit set, and the reset-halt that
+/// begins the write's next attempt stops the core before the bootrom sets `FLASH_DEVINFO` up afresh, so
+/// that attempt finds the bit set. Handed this record, it takes that bit for the one the earlier attempt
+/// set: it erases by block and then clears it. Without the record it would take the bit for the chip's
+/// own setting and leave it set.
 ///
-/// A write made once passes a fresh record, `D8hAsFound::default()`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct D8hAsFound(Option<bool>);
+/// **WHAT EACH SPAN HAS HAD ERASED AND PROGRAMMED.** An attempt that fails after it programmed a span
+/// leaves the flash holding it, and the next attempt finds nothing to write there. With this record
+/// [`SpanWrite`] still says what the whole write did to the span.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EarlierAttempts {
+    d8h: Option<bool>,
+    /// The sectors erased and the bytes programmed in each span so far, in the order the spans are given.
+    spans: Vec<(usize, usize)>,
+}
 
 /// Boot RAM's D8h bit while a write holds it set for its erase. [`release`](Self::release) clears
 /// it and says whether that worked; a write that unwinds before then clears it as it goes.
@@ -398,11 +460,11 @@ impl<A: TargetAccess> std::ops::DerefMut for HeldD8h<'_, A> {
 /// is cleared whatever fails after that. The erase goes a sector at a time, as before, when the
 /// pointer does not lead into boot RAM or the bit would not set. A bit the write's first attempt
 /// found set (the chip's OTP says the device takes D8h) is left as it is, and the bootrom erases
-/// by block anyway. A bit found set by a later attempt, where `as_found` says the first found it
+/// by block anyway. A bit found set by a later attempt, where `earlier` says the first found it
 /// clear, is the one an earlier attempt set and could not clear, so `held` takes it.
 fn allow_block_erase<A: TargetAccess>(
     held: &mut HeldD8h<'_, A>,
-    as_found: &mut D8hAsFound,
+    earlier: &mut EarlierAttempts,
     log: &mut dyn FnMut(&str),
 ) -> Result<bool, ProbeError> {
     let literal = rom_data(&mut **held, b'F', b'D')?;
@@ -416,7 +478,7 @@ fn allow_block_erase<A: TargetAccess>(
     };
     let before = held.read_word(word)?;
     let set_now = before & mask != 0;
-    let set_at_first = *as_found.0.get_or_insert(set_now);
+    let set_at_first = *earlier.d8h.get_or_insert(set_now);
     if set_now {
         if set_at_first {
             log("FLASH_DEVINFO already allows the 64 KiB block erase");
@@ -461,12 +523,12 @@ pub fn flash_image<A: TargetAccess>(
     image: &[u8],
     log: impl FnMut(&str),
 ) -> Result<Vec<u32>, ProbeError> {
-    flash_image_with(target, image, Erase::Sectors, &mut D8hAsFound::default(), log)
+    flash_image_with(target, image, Erase::Sectors, &mut EarlierAttempts::default(), log)
 }
 
 /// [`flash_image`], with the erase made the way `erase` says.
 ///
-/// `as_found` is the D8h bit as this write's first attempt found it (see [`D8hAsFound`]): a fresh
+/// `earlier` is what this write's earlier attempts left (see [`EarlierAttempts`]): a fresh
 /// record for a first attempt, and the one an earlier attempt filled for each attempt after it. A
 /// bit this write set is cleared before anything is programmed, whatever stops the erase; a
 /// failed clear fails the write, and when the write already failed, a line says so.
@@ -477,10 +539,10 @@ pub fn flash_image_with<A: TargetAccess>(
     target: &mut A,
     image: &[u8],
     erase: Erase,
-    as_found: &mut D8hAsFound,
+    earlier: &mut EarlierAttempts,
     log: impl FnMut(&str),
 ) -> Result<Vec<u32>, ProbeError> {
-    flash_image_with_clock(target, image, erase, as_found, log, std::time::Instant::now)
+    flash_image_with_clock(target, image, erase, earlier, log, std::time::Instant::now)
 }
 
 /// [`flash_image_with`], pacing its chunk lines and timing its compare by the monotonic clock
@@ -490,12 +552,12 @@ pub fn flash_image_with_clock<A: TargetAccess, T: Moment>(
     target: &mut A,
     image: &[u8],
     erase: Erase,
-    as_found: &mut D8hAsFound,
+    earlier: &mut EarlierAttempts,
     log: impl FnMut(&str),
     now: impl FnMut() -> T,
 ) -> Result<Vec<u32>, ProbeError> {
     let whole = Span { offset: 0, bytes: image, header: 0 };
-    let mut written = flash_spans_with_clock(target, &[whole], &[], erase, as_found, log, now)?;
+    let mut written = flash_spans_with_clock(target, &[whole], &[], erase, earlier, log, now)?;
     Ok(written.pop().map(|span| span.read).unwrap_or_default())
 }
 
@@ -520,7 +582,7 @@ pub struct Span<'a> {
     pub header: u32,
 }
 
-/// What a write does with one [`Span`].
+/// What a write does with one [`Span`], over every attempt that its [`EarlierAttempts`] record holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanWrite {
     /// The 4 KiB sectors erased: none when the flash already held the span.
@@ -532,20 +594,35 @@ pub struct SpanWrite {
     pub read: Vec<u32>,
 }
 
+impl SpanWrite {
+    /// Whether the flash held the span before the write, so that none of it was erased or programmed.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.sectors_erased == 0 && self.bytes_programmed == 0
+    }
+}
+
 /// Writes `spans` in one session on the halted core, in the order given, and resets the chip to
 /// run.
 ///
 /// The flash is compared with every span first. Then each span that differs has the sectors that
 /// differ erased and programmed, and is read back whole, before the next span is touched. A span
 /// the flash already holds is erased and programmed nowhere. Nothing outside the spans' sectors is
-/// erased or programmed.
+/// erased or programmed. Before the first of them, the boot ROM loads its partition table, which a
+/// chip caught a moment after a reset may not have loaded yet, and without which the boot ROM
+/// permits no flash operation.
+///
+/// Core 1 is held in reset for the whole write. If the board's program uses core 1, that core would
+/// otherwise go on reading its code out of the flash while the flash is erased, and go on storing
+/// into the SRAM that the write uses. Core 1 comes out of its reset before the chip starts again,
+/// and also when the write fails.
 ///
 /// `keep` names flash that no span may reach, in bytes from the flash's start. A span that reaches
 /// it, two spans that share a sector, a span that does not start on a sector or passes the end of
 /// the flash's 16 MiB, and a directory that is not whole sectors inside its span are each refused
 /// before anything is reset.
 ///
-/// `erase` and `as_found` are [`flash_image_with`]'s. Returns what was done with each span, in the
+/// `erase` and `earlier` are [`flash_image_with`]'s. Returns what was done with each span, in the
 /// order given.
 ///
 /// Like [`flash_image`], it is not in a WebAssembly build for a web page.
@@ -555,10 +632,10 @@ pub fn flash_spans_with<A: TargetAccess>(
     spans: &[Span<'_>],
     keep: &[core::ops::Range<u32>],
     erase: Erase,
-    as_found: &mut D8hAsFound,
+    earlier: &mut EarlierAttempts,
     log: impl FnMut(&str),
 ) -> Result<Vec<SpanWrite>, ProbeError> {
-    flash_spans_with_clock(target, spans, keep, erase, as_found, log, std::time::Instant::now)
+    flash_spans_with_clock(target, spans, keep, erase, earlier, log, std::time::Instant::now)
 }
 
 /// [`flash_spans_with`], pacing its chunk lines and timing its comparisons by the monotonic clock
@@ -568,7 +645,48 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
     spans: &[Span<'_>],
     keep: &[core::ops::Range<u32>],
     erase: Erase,
-    as_found: &mut D8hAsFound,
+    earlier: &mut EarlierAttempts,
+    log: impl FnMut(&str),
+    now: impl FnMut() -> T,
+) -> Result<Vec<SpanWrite>, ProbeError> {
+    let done = write_and_stay_halted(target, spans, keep, erase, earlier, log, now)?;
+    target.reset_and_run()?;
+    Ok(done)
+}
+
+/// [`flash_spans_with`], except that it does not start the chip. When the spans are written and read
+/// back, core 0 stays halted and core 1 waits in the boot ROM. It is for a caller that has something
+/// to do before the program runs, such as removing the breakpoints that a debugger left behind, and
+/// that then starts the chip itself.
+///
+/// Start the chip with one reset of core 0 ([`TargetAccess::reset_and_run`]), never with two. A reset
+/// of core 0 leaves core 1 as it is. A program that uses core 1 starts it soon after its own start, so
+/// after a second reset it asks for a core that is no longer in the boot ROM to answer, and waits for
+/// ever.
+///
+/// The last line that `log` receives says that the chip is being reset, which is the caller's next
+/// step.
+///
+/// Like [`flash_image`], it is not in a WebAssembly build for a web page.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub fn flash_spans_halted<A: TargetAccess>(
+    target: &mut A,
+    spans: &[Span<'_>],
+    keep: &[core::ops::Range<u32>],
+    erase: Erase,
+    earlier: &mut EarlierAttempts,
+    log: impl FnMut(&str),
+) -> Result<Vec<SpanWrite>, ProbeError> {
+    write_and_stay_halted(target, spans, keep, erase, earlier, log, std::time::Instant::now)
+}
+
+/// Writes `spans` as [`flash_spans_with`] says, and leaves core 0 halted with core 1 in the boot ROM.
+fn write_and_stay_halted<A: TargetAccess, T: Moment>(
+    target: &mut A,
+    spans: &[Span<'_>],
+    keep: &[core::ops::Range<u32>],
+    erase: Erase,
+    earlier: &mut EarlierAttempts,
     mut log: impl FnMut(&str),
     mut now: impl FnMut() -> T,
 ) -> Result<Vec<SpanWrite>, ProbeError> {
@@ -579,6 +697,29 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
 
     log("reset-halt into the secure boot context...");
     reset_halt(target)?;
+    let core1 = HeldCore1::hold(&mut *target)?;
+    let written = write_spans(&mut *core1.target, spans, erase, earlier, &mut log, &mut now);
+    let let_go = core1.let_go();
+    if let (Err(_), Err(why)) = (&written, &let_go) {
+        log(&format!(
+            "core 1 could not be let out of its reset ({why}); unplug the board and plug it in again \
+             to start it"
+        ));
+    }
+    let done = written?;
+    let_go?;
+    Ok(done)
+}
+
+/// The write itself, on the halted core 0 with core 1 held in reset.
+fn write_spans<A: TargetAccess, T: Moment>(
+    target: &mut A,
+    spans: &[Span<'_>],
+    erase: Erase,
+    earlier: &mut EarlierAttempts,
+    mut log: &mut dyn FnMut(&str),
+    now: &mut dyn FnMut() -> T,
+) -> Result<Vec<SpanWrite>, ProbeError> {
     log("secure setup (stack limits + ACCESSCTRL + RCP)...");
     secure_setup(target)?;
 
@@ -596,9 +737,11 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
     log("connect_internal_flash + flash_exit_xip...");
     target.call_target(u32::from(connect_internal_flash), &[], &frame)?;
     target.call_target(u32::from(flash_exit_xip), &[], &frame)?;
+    load_partition_table(target, &slow, &mut log)?;
 
     target.call_target(u32::from(flash_flush_cache), &[], &frame)?;
     let several = spans.len() > 1;
+    earlier.spans.resize(spans.len(), (0, 0));
     let mut present = Vec::with_capacity(spans.len());
     let mut changed = Vec::with_capacity(spans.len());
     for (span, wanted) in spans.iter().zip(&words) {
@@ -618,9 +761,9 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
         changed.push(runs);
     }
     if changed.iter().all(Vec::is_empty) {
-        if as_found.0 == Some(false) {
+        if earlier.d8h == Some(false) {
             let mut held = HeldD8h { target: &mut *target, bit: None };
-            allow_block_erase(&mut held, as_found, &mut log)?;
+            allow_block_erase(&mut held, earlier, &mut log)?;
             held.release()?;
         }
         target.write_word(BOOTLOCK_FLASH_OP, 0)?;
@@ -631,13 +774,13 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
         } else {
             "image already matches; resetting to boot it without erasing or programming."
         });
-        target.reset_and_run()?;
         return Ok(present
             .into_iter()
             .zip(&words)
-            .map(|(mut read, wanted)| {
+            .zip(&earlier.spans)
+            .map(|((mut read, wanted), &(sectors_erased, bytes_programmed))| {
                 read.truncate(wanted.len());
-                SpanWrite { sectors_erased: 0, bytes_programmed: 0, read }
+                SpanWrite { sectors_erased, bytes_programmed, read }
             })
             .collect());
     }
@@ -647,11 +790,12 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
     let mut written = 0;
     let mut erasing_said = false;
     let mut done = Vec::with_capacity(spans.len());
-    for (((span, plan), wanted), compared) in spans.iter().zip(&plans).zip(&words).zip(present) {
+    for (index, (((span, plan), wanted), compared)) in spans.iter().zip(&plans).zip(&words).zip(present).enumerate() {
         if plan.is_held() {
+            let (sectors_erased, bytes_programmed) = earlier.spans[index];
             let mut read = compared;
             read.truncate(wanted.len());
-            done.push(SpanWrite { sectors_erased: 0, bytes_programmed: 0, read });
+            done.push(SpanWrite { sectors_erased, bytes_programmed, read });
             continue;
         }
         let erased_runs: Vec<core::ops::Range<usize>> = plan
@@ -663,7 +807,7 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
         let mut held = HeldD8h { target: &mut *target, bit: None };
         let by_block = match erase {
             Erase::Sectors => Ok(false),
-            Erase::Blocks => allow_block_erase(&mut held, as_found, &mut log),
+            Erase::Blocks => allow_block_erase(&mut held, earlier, &mut log),
         };
         let erased = by_block.and_then(|by_block| {
             let by_block = if by_block { ", each whole 64 KiB block by one block erase" } else { "" };
@@ -676,6 +820,7 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
                 erasing_said = true;
                 log(lamella_flash_backend::progress::ERASING);
             }
+            earlier.spans[index].0 += different / SECTOR_BYTES;
             erase_spans(&mut *held, flash_op, &erased_runs, &slow, &mut log)
         });
         let released = held.release();
@@ -695,6 +840,7 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
             written += bytes;
             chunk_lines.completed(written, total, now())
         };
+        earlier.spans[index].1 += programmed_len(&plan.runs(), wanted);
         for run in &plan.body {
             program_run(&mut *target, flash_op, &slow, span.offset, wanted, run, &mut chunk, &mut log)?;
         }
@@ -716,17 +862,13 @@ pub fn flash_spans_with_clock<A: TargetAccess, T: Moment>(
                 read
             }
         };
-        done.push(SpanWrite {
-            sectors_erased: different / SECTOR_BYTES,
-            bytes_programmed: programmed_len(&plan.runs(), wanted),
-            read,
-        });
+        let (sectors_erased, bytes_programmed) = earlier.spans[index];
+        done.push(SpanWrite { sectors_erased, bytes_programmed, read });
     }
 
     target.write_word(BOOTLOCK_FLASH_OP, 0)?;
     log(lamella_flash_backend::progress::COMPLETE);
     log("flashed + verified; resetting to boot the image.");
-    target.reset_and_run()?;
     Ok(done)
 }
 
@@ -873,7 +1015,7 @@ fn program_run<A: TargetAccess>(
         )?;
         if status != 0 {
             log(&format!("flash_op program status = {} ({status:#010x})", status as i32));
-            return Err(ProbeError::Timeout("flash_op program returned an error status"));
+            return Err(ProbeError::Device(flash_op_refusal(status)));
         }
         if let Some(line) = chunk(slice.len() * 4) {
             log(&line);
@@ -912,12 +1054,13 @@ const CHIP_SELECT_BYTES: u32 = 0x0100_0000;
 /// as the settings a board stores.
 ///
 /// [`open`](Self::open) reads the boot ROM's magic before it changes anything, so a probe wired to
-/// another part is refused with that part untouched. Then it resets the chip into its secure boot
-/// context and takes the flash out of execute-in-place, as a whole-image write does. The boot ROM
-/// leaves the flash readable through the XIP window between its operations, and each erase and
-/// program here flushes the XIP cache after it, so a read sees the flash as it now is (datasheet
-/// 5.4.8.9). [`close`](Self::close) releases the boot ROM's flash lock and starts the chip again,
-/// and a session dropped without closing does the same, as far as the probe still answers.
+/// another part is refused with that part untouched. Then it resets core 0 into its secure boot
+/// context, holds core 1 in reset, takes the flash out of execute-in-place and has the boot ROM load
+/// its partition table, as a whole-image write does. The boot ROM leaves the flash readable through
+/// the XIP window between its operations, and each erase and program here flushes the XIP cache after
+/// it, so a read sees the flash as it now is (datasheet 5.4.8.9). [`close`](Self::close) releases the
+/// boot ROM's flash lock, lets core 1 out of its reset and starts the chip again, and a session
+/// dropped without closing does the same, as far as the probe still answers.
 pub struct FlashSession<'a, A: TargetAccess> {
     target: &'a mut A,
     flash_op: u16,
@@ -943,9 +1086,10 @@ impl<'a, A: TargetAccess> FlashSession<'a, A> {
         Ok(session)
     }
 
-    /// The secure context, the four boot ROM functions, the flash lock, and the flash taken out of
-    /// execute-in-place, as a whole-image write prepares them.
+    /// Core 1 held in reset, the secure context, the four boot ROM functions, the flash lock, and the
+    /// flash taken out of execute-in-place, as a whole-image write prepares them.
     fn prepare(&mut self) -> Result<(), ProbeError> {
+        hold_core1(self.target, true)?;
         secure_setup(self.target)?;
         let connect_internal_flash = rom_function(self.target, b'I', b'F')?;
         let flash_exit_xip = rom_function(self.target, b'E', b'X')?;
@@ -955,6 +1099,8 @@ impl<'a, A: TargetAccess> FlashSession<'a, A> {
         let frame = CallFrame::new(CALL_SP, CALL_TRAP);
         self.target.call_target(u32::from(connect_internal_flash), &[], &frame)?;
         self.target.call_target(u32::from(flash_exit_xip), &[], &frame)?;
+        let slow = CallFrame { poll_tries: FLASH_OP_POLLS, ..frame };
+        load_partition_table(self.target, &slow, &mut |_| {})?;
         self.flush()
     }
 
@@ -1026,21 +1172,23 @@ impl<'a, A: TargetAccess> FlashSession<'a, A> {
         self.flush()
     }
 
-    /// Releases the boot ROM's flash lock and starts the chip again.
+    /// Releases the boot ROM's flash lock, lets core 1 out of its reset and starts the chip again.
     ///
     /// # Errors
-    /// Either step the probe did not complete; the other is still made.
+    /// Any of the three steps that the probe did not complete; the others are still made.
     pub fn close(mut self) -> Result<(), ProbeError> {
         self.closed = true;
         self.leave()
     }
 
-    /// Releases the boot ROM's flash lock (a write unclaims it), so the starting program finds boot
-    /// RAM as a power-on boot leaves it, then starts the chip again.
+    /// Releases the boot ROM's flash lock (a write unclaims it) and lets core 1 out of its reset, so
+    /// the starting program finds boot RAM and core 1 as a power-on boot leaves them. Then starts the
+    /// chip again.
     fn leave(&mut self) -> Result<(), ProbeError> {
         let released = self.target.write_word(BOOTLOCK_FLASH_OP, 0);
+        let let_go = hold_core1(self.target, false);
         let started = self.target.reset_and_run();
-        released.and(started)
+        released.and(let_go).and(started)
     }
 }
 
@@ -1059,6 +1207,32 @@ fn claim_flash_lock<A: TargetAccess>(target: &mut A) -> Result<(), ProbeError> {
     if target.read_word(BOOTLOCK_FLASH_OP)? == 0 {
         target.write_word(BOOTLOCK_FLASH_OP, 0)?;
         let _ = target.read_word(BOOTLOCK_FLASH_OP)?;
+    }
+    Ok(())
+}
+
+/// Loads the boot ROM's resident partition table, which its flash calls check every operation
+/// against: while the table is not loaded, `flash_op` permits nothing (datasheet 5.4.8.9 and
+/// 5.4.8.20). A boot clears the table early and loads it partway through, and [`reset_halt`] catches
+/// the chip at its reset vector, before either, so the table is whatever the chip's last boot
+/// reached: loaded when that boot finished, not loaded when the reset came first. Asked not to
+/// reload, the call returns at once when the table is loaded. It reads the flash through the XIP
+/// window, which `flash_exit_xip` leaves readable (5.4.8.7).
+///
+/// # Errors
+/// A call the probe did not complete, and a status other than 0, which goes to `log` by number.
+fn load_partition_table<A: TargetAccess>(
+    target: &mut A,
+    frame: &CallFrame,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), ProbeError> {
+    let load = rom_function(target, b'L', b'P')?;
+    let status = target.call_target(u32::from(load), &[PT_WORKAREA, PT_WORKAREA_BYTES, 0], frame)?;
+    if status != 0 {
+        log(&format!("load_partition_table returned status {} ({status:#010x})", status.cast_signed()));
+        return Err(ProbeError::Device(
+            "the boot ROM could not load its partition table, without which it permits no flash operation",
+        ));
     }
     Ok(())
 }
@@ -1127,7 +1301,7 @@ fn erase_spans<A: TargetAccess>(
             .inspect_err(|error| log(&format!("{call} did not complete: {error}")))?;
         if status != 0 {
             log(&format!("{call} returned status {} ({status:#010x})", status as i32));
-            return Err(ProbeError::Timeout("flash_op erase returned an error status"));
+            return Err(ProbeError::Device(flash_op_refusal(status)));
         }
         erased += bytes as usize;
         if erased.is_multiple_of(ERASE_PROGRESS_BYTES) && erased < erase_len {
@@ -1148,6 +1322,32 @@ fn erase_calls(span: core::ops::Range<usize>) -> impl ExactSizeIterator<Item = (
 
 #[cfg(test)]
 mod tests {
+    /// The work area a write gives the boot ROM's `load_partition_table` is larger than the 3 KiB the
+    /// boot ROM refused as too small (-13), although its datasheet asks 3,064 bytes (5.4.8.20). It is
+    /// word-aligned, and clear of every other region of SRAM a write uses: the word each call returns
+    /// to, the secure-setup stubs, the window an image is staged in, and the calls' stack.
+    #[test]
+    fn the_partition_table_work_area_is_large_enough_and_clear_of_the_rest_of_the_writes_ram() {
+        use super::{CALL_SP, CALL_TRAP, STAGE_BASE, STAGE_MAX, STUB_BASE};
+        let (base, bytes) = (super::PT_WORKAREA, super::PT_WORKAREA_BYTES);
+        assert!(bytes > 3 * 1024, "{bytes} bytes");
+        assert!(base.is_multiple_of(4), "{base:#x}");
+        let stage_end = STAGE_BASE + STAGE_MAX as u32;
+        let work_area = base..base + bytes;
+        let others = [
+            ("the word each call returns to", CALL_TRAP..CALL_TRAP + 4),
+            ("the secure-setup stubs, below the staging window", STUB_BASE..STAGE_BASE),
+            ("the staging window", STAGE_BASE..stage_end),
+            ("the calls' stack, above the staging window", stage_end..CALL_SP),
+        ];
+        for (name, region) in others {
+            assert!(
+                work_area.end <= region.start || work_area.start >= region.end,
+                "the work area {work_area:#x?} overlaps {name}, {region:#x?}"
+            );
+        }
+    }
+
     /// An unaligned differing span preserves its neighbours and still permits whole block erases.
     #[test]
     fn sparse_erase_calls_stop_at_block_boundaries() {

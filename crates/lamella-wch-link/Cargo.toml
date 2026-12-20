@@ -9,6 +9,8 @@ description = "WCH-Link (RV mode) debug-probe host: the vendor USB command proto
 publish = false
 
 [dependencies]
+# The RISC-V Debug Module this probe drives through its `dmi_op` command.
+lamella-riscv-debug = { path = "../lamella-riscv-debug" }
 # The host USB transport reuses the shared bulk backend (WinUSB on Windows, usbfs on Linux); it opens
 # by VID/PID and matches any class-0xFF interface with bulk IN/OUT -- exactly the WCH-Link's interface 0.
 lamella-usbbulk = { path = "../lamella-usbbulk", optional = true }

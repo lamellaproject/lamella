@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use lamella_cil_runtime::tls::{
     ClientIdentity, ClockPolicy, IdentityError, PlainRead, TlsBackend, TlsConfigHandle, TlsHandle,
-    TlsStack, TlsState, TlsVersion, TlsVersionRange, VerifyMode, session_flag,
+    TlsRecordInput, TlsStack, TlsState, TlsVersion, TlsVersionRange, VerifyMode, session_flag,
 };
 
 unsafe extern "C" {
@@ -458,12 +458,52 @@ fn check_in_shim(identity: &StoredIdentity) -> Result<(), IdentityError> {
 struct Session {
     shim: *mut c_void,
     bio: *mut BioState,
+    input: TlsRecordInput,
+    peeked: Option<u8>,
     established: bool,
     closed: bool,
+    write_closed: bool,
     failed: bool,
     /// Whether this is a [`VerifyMode::Report`] session, so `session_flags` reads the
     /// post-handshake verification findings (`lam_tls_report_flags`) too.
     report: bool,
+}
+
+impl Session {
+    fn read_plain(&mut self, out: &mut [u8]) -> PlainRead {
+        if self.failed {
+            return PlainRead::Failed;
+        }
+        if self.closed {
+            return PlainRead::Closed;
+        }
+        if out.is_empty() {
+            return PlainRead::Data(0);
+        }
+        if let Some(byte) = self.peeked.take() {
+            out[0] = byte;
+            return PlainRead::Data(1);
+        }
+        let rc = unsafe { lam_tls_read(self.shim, out.as_mut_ptr(), out.len()) };
+        match rc {
+            n if n > 0 => PlainRead::Data(n as usize),
+            SHIM_WANT | 0 => {
+                let result = self.input.needs_input(!self.established);
+                self.failed = result == PlainRead::Failed;
+                self.closed = result == PlainRead::Closed;
+                result
+            }
+            SHIM_CLOSED => {
+                self.closed = true;
+                self.write_closed = true;
+                PlainRead::Closed
+            }
+            _ => {
+                self.failed = true;
+                PlainRead::Failed
+            }
+        }
+    }
 }
 
 /// The device TLS engine. A handle is an index into `configs` or `sessions`, the same shape as
@@ -612,6 +652,23 @@ impl TlsBackend for MbedTlsDevice {
         self.configure_client(verify, roots_pem, Some(identity))
     }
 
+    fn client_config_with_versions(
+        &mut self,
+        stack: TlsStack,
+        verify: VerifyMode,
+        roots_pem: Option<&[u8]>,
+        identity: Option<ClientIdentity<'_>>,
+        versions: TlsVersionRange,
+    ) -> Result<TlsConfigHandle, IdentityError> {
+        if !versions.admits(TlsVersion::Tls12) {
+            return Err(IdentityError::Configuration);
+        }
+        match identity {
+            Some(id) => self.client_config_identity(stack, verify, roots_pem, id),
+            None => self.configure_client(verify, roots_pem, None),
+        }
+    }
+
     fn check_identity(&mut self, identity: ClientIdentity<'_>) -> Result<(), IdentityError> {
         if ENTROPY_SOURCE.load(Ordering::Acquire).is_null() {
             return Err(IdentityError::Configuration);
@@ -627,8 +684,10 @@ impl TlsBackend for MbedTlsDevice {
         u8::try_from(unsafe { lam_tls_peer_alert(session.shim) }).ok()
     }
 
-    /// The device rung is client-only (the NETMF-parity direction); serving TLS from the
-    /// board is a later tier.
+    fn client_only(&self) -> bool {
+        true
+    }
+
     fn server_config(
         &mut self,
         _stack: TlsStack,
@@ -700,8 +759,11 @@ impl TlsBackend for MbedTlsDevice {
         let session = Session {
             shim,
             bio,
+            input: TlsRecordInput::default(),
+            peeked: None,
             established: false,
             closed: false,
+            write_closed: false,
             failed: false,
             report: stored_verify == VerifyMode::Report,
         };
@@ -732,7 +794,7 @@ impl TlsBackend for MbedTlsDevice {
         if !session.established {
             match unsafe { lam_tls_handshake(session.shim) } {
                 1 => session.established = true,
-                0 => return TlsState::Handshaking,
+                0 if !session.input.eof() => return TlsState::Handshaking,
                 _ => {
                     session.failed = true;
                     return TlsState::Error;
@@ -741,6 +803,18 @@ impl TlsBackend for MbedTlsDevice {
         }
         if session.closed {
             TlsState::Closed
+        } else if session.input.eof() && session.peeked.is_none() {
+            // Mbed TLS decrypts on read. Ask for a byte to distinguish
+            // buffered data from an alert or a request for more input.
+            let mut byte = [0];
+            match session.read_plain(&mut byte) {
+                PlainRead::Data(_) => {
+                    session.peeked = Some(byte[0]);
+                    TlsState::Established
+                }
+                PlainRead::Closed => TlsState::Closed,
+                PlainRead::Failed => TlsState::Error,
+            }
         } else {
             TlsState::Established
         }
@@ -769,42 +843,27 @@ impl TlsBackend for MbedTlsDevice {
         let Some(session) = self.session_mut(tls) else {
             return 0;
         };
+        if session.input.eof() || session.closed || session.failed {
+            return 0;
+        }
+        session.input.received(input);
         let bio = unsafe { &mut *session.bio };
         bio.incoming.extend(input.iter().copied());
         input.len()
     }
 
     fn read_plain(&mut self, tls: TlsHandle, out: &mut [u8]) -> PlainRead {
-        let Some(session) = self.session_mut(tls) else {
-            return PlainRead::Failed;
-        };
-        if session.failed {
-            return PlainRead::Failed;
-        }
-        if session.closed {
-            return PlainRead::Closed;
-        }
-        if out.is_empty() {
-            return PlainRead::Data(0);
-        }
-        let rc = unsafe { lam_tls_read(session.shim, out.as_mut_ptr(), out.len()) };
-        match rc {
-            n if n >= 0 => PlainRead::Data(n as usize),
-            SHIM_WANT => PlainRead::Data(0),
-            SHIM_CLOSED => {
-                session.closed = true;
-                PlainRead::Closed
-            }
-            _ => {
-                session.failed = true;
-                PlainRead::Failed
-            }
+        match self.session_mut(tls) {
+            Some(session) => session.read_plain(out),
+            None => PlainRead::Failed,
         }
     }
 
     fn write_plain(&mut self, tls: TlsHandle, input: &[u8]) -> Option<usize> {
         let session = self.session_mut(tls)?;
-        if session.failed {
+        if session.failed || session.write_closed
+            || session.input.needs_input(!session.established) == PlainRead::Failed
+        {
             return None;
         }
         if input.is_empty() {
@@ -828,6 +887,7 @@ impl TlsBackend for MbedTlsDevice {
         if session.failed {
             return;
         }
+        session.write_closed = true;
         unsafe { lam_tls_close_notify(session.shim) };
     }
 

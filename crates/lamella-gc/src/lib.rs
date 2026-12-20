@@ -18,7 +18,10 @@ pub use device::{lamella_gc_alloc_impl, lamella_gc_device_free_bytes, lamella_gc
 #[cfg(feature = "second-segment")]
 pub use device::lamella_gc_init_device_second_segment;
 #[cfg(feature = "gc-collect")]
-pub use device::{set_device_collect_hook, set_device_oom_roots_hook, DeviceCollectHook};
+pub use device::{
+    lamella_gc_device_collect_now, set_device_collect_hook, set_device_oom_roots_hook,
+    DeviceCollectHook,
+};
 #[cfg(feature = "gc-collect")]
 pub use heap::mark_words_for;
 #[cfg(feature = "gc-collect")]

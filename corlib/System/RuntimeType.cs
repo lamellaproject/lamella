@@ -1,9 +1,11 @@
 // Lamella managed corlib (from scratch). -- System.RuntimeType
 namespace System
 {
-    internal sealed class RuntimeType : Type
+    internal sealed class RuntimeType : Type, ICloneable
     {
         private RuntimeType() { }
+
+        public object Clone() { return this; }
 
 #if LAMELLA_SURFACE_REFLECTION
         public override string Namespace
@@ -37,14 +39,15 @@ namespace System
 
         [Lamella.Runtime.RuntimeProvided] public override System.Reflection.MethodInfo[] GetMethods(System.Reflection.BindingFlags bindingAttr) { return null; }
 
+        [Lamella.Runtime.RuntimeProvided] private System.Reflection.FieldInfo[] FieldsNamed(System.Reflection.BindingFlags bindingAttr, string name) { return null; }
+
+        [Lamella.Runtime.RuntimeProvided] internal override System.Reflection.MethodInfo[] MethodsNamed(System.Reflection.BindingFlags bindingAttr, string name) { return null; }
+
         public override System.Reflection.FieldInfo GetField(string name, System.Reflection.BindingFlags bindingAttr)
         {
-            System.Reflection.FieldInfo[] fields = GetFields(bindingAttr);
-            for (int i = 0; i < fields.Length; i++)
-            {
-                if (fields[i].Name == name) return fields[i];
-            }
-            return null;
+            if (name == null) throw new ArgumentNullException("name");
+            System.Reflection.FieldInfo[] found = FieldsNamed(bindingAttr, name);
+            return found.Length == 0 ? null : found[0];
         }
 #endif
 

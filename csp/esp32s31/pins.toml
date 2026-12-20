@@ -1,0 +1,7 @@
+# PIN map: pin x function -> (instance, signal) for the ESP32-S31.
+# It lists only the cells a binding uses, not the datasheet's whole table, and no binding uses one.
+
+[table]
+kind = "pins"
+family = "esp32s31"
+sources = ["ESP32-S31 Series Datasheet, pre-release v0.6, chapter 2 (the pins and their functions)"]

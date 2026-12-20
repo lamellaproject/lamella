@@ -2,13 +2,9 @@
 # field at a time. Offsets are instance-base-relative; the port instance bases live in
 # ../instances.toml.
 #
-# Every value here was read from this family's own book. Nothing was carried over from
-# csp/stm32l476, and the reason is that a carry-over would have LOOKED right: that family's USART2
-# sits at the same address as this one's and its RCC block does too, while its GPIOA sits at
-# 0x48000000 where this family puts GPIOA at 0x50000000. Two of three values survive a copy and
-# the third is silently wrong. The field NAMES differ as well -- RM0377 spells the mode fields
-# MODE0..MODE15 where RM0351 spells them MODER0..MODER15 -- so even a correct offset can carry a
-# name this book does not use.
+# This family puts GPIOA at 0x50000000, where the STM32L476 puts it at 0x48000000, though the two
+# put USART2 and the RCC block at the same addresses. RM0377 spells the mode fields MODE0..MODE15,
+# where RM0351 spells them MODER0..MODER15.
 #
 
 [table]

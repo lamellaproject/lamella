@@ -257,6 +257,7 @@ mod tests {
             handle: TypeHandle(0),
             refs: RefWords::NONE,
             size: 4,
+            align: 4,
         }
     }
 

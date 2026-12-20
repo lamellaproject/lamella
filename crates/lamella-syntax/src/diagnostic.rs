@@ -113,6 +113,12 @@ pub enum DiagnosticKind {
     /// then falls short. C# gives no syntax for a one-tuple at all -- `ValueTuple<T>` exists but
     /// has no surface form -- so the shortfall is a syntax error rather than a missing type.
     TupleTooFewElements,
+    /// An explicit name in a tuple type violates its naming rules
+    /// (ECMA-334 7th ed 8.3.11, Tuple types).
+    InvalidTupleElementName(crate::tuple::TupleNameError),
+    /// `CS8187`: an element of a deconstruction's left side has a name, `(x: a, b) = t`. No tuple element of the
+    /// left operand has one (ECMA-334 7th ed 12.21.2, Simple assignment).
+    TupleElementNameInDeconstruction,
     /// An element access supplied NO index -- `a[]` (12.8.11.2).
     ///
     ValueExpectedInElementAccess,
@@ -124,6 +130,9 @@ pub enum DiagnosticKind {
     /// A `#line` directive had no valid line number, file name, or `default`
     /// indicator (9.5.7).
     InvalidLineDirective,
+    /// The compiler does not recognize the name in a C# 2 line directive
+    /// (ECMA-334 4th ed 9.5.7, Line directives).
+    UnrecognizedLineIndicator,
     /// A `#line` line number parsed as an integer but lay past the range a
     /// `#line` directive accepts (9.5.7).
     LineNumberOutOfRange,
@@ -214,6 +223,8 @@ pub enum DiagnosticKind {
     /// position there is no block whose rest is its own. A local declaration in the same position
     /// is a pre-existing gap this parser still accepts.
     EmbeddedStatementCannotBeDeclaration,
+    /// An anonymous method contains a yield statement (ECMA-334 4th ed 15.14, The yield statement).
+    YieldInAnonymousMethod,
     /// A block or similar construct was not closed by the required `}`.
     CloseBraceExpected,
     /// CS0178: an implicit array rank contains a size expression.
@@ -254,6 +265,12 @@ pub enum DiagnosticKind {
     /// type OR a namespace -- which is exactly the condition the file-scoped-namespace work already
     /// tracks as `members_precede`. Reported at the TARGET keyword, not at the `[`.
     GlobalAttributeMustPrecedeMembers,
+    /// An unrecognized global attribute target requires a warning in C# 2
+    /// (ECMA-334 4th ed 24.2, Attribute specification).
+    UnrecognizedGlobalAttributeTarget {
+        /// The target name used in the attribute section.
+        target: Box<str>,
+    },
     /// `CS1529`: a `using` directive appeared after a statement, a type or a namespace in the same
     /// compilation unit (16.3).
     ///
@@ -323,6 +340,11 @@ pub enum DiagnosticKind {
     /// `CS4033`: the `await` operator outside an async method (ECMA-334 5th ed, 12.8.8.1).
     ///
     AwaitOutsideAsync,
+    /// An await expression occurs in a non-async anonymous method (ECMA-334 5th ed 12.8.8.1, General).
+    AwaitInNonAsyncAnonymousMethod,
+    /// An await expression occurs in a lambda that is not async, in a method that is not async either
+    /// (ECMA-334 5th ed 12.8.8.1, General).
+    AwaitInNonAsyncLambda,
     /// `CS4003`: `await` used as a declared identifier inside an async method (12.8.8.1, which
     /// reserves the word there and offers `@await` as the escape).
     AwaitAsIdentifier,
@@ -332,6 +354,26 @@ pub enum DiagnosticKind {
     /// `CS4004`: `await` inside an `unsafe { }` block (measured). Parser-raised, because the
     /// parser lowers the block to a plain one and is the last stage that can see it.
     AwaitInUnsafe,
+    /// CS0631 reports a `ref` or `out` modifier on an indexer parameter
+    /// (ECMA-334 2nd ed 17.8, Indexers).
+    InvalidIndexerParameterModifier,
+    /// CS1551 reports an indexer with no parameters (ECMA-334 2nd ed 17.8, Indexers).
+    EmptyIndexerParameterList,
+    /// A subpattern name must be an identifier or a dotted sequence of
+    /// identifiers (C# 10.0 proposal, Extended property patterns, Detailed design).
+    InvalidPropertyPatternName,
+    /// CS1073 points to the first unexpected token after a plain `_` or a positional
+    /// pattern's designation, as in .NET's compilers (C# 8.0 proposal, Recursive
+    /// Pattern Matching, Discard Pattern, and Positional Pattern).
+    UnexpectedToken {
+        /// The spelling of the unexpected token.
+        token: Box<str>,
+    },
+    /// CS1627 reports a missing expression after `yield return`
+    /// (ECMA-334 4th ed 15.14, The yield statement).
+    MissingYieldExpression,
+    /// The result type to print in CS1624 for the implicit entry point.
+    TopLevelIterator(&'static str),
 }
 
 /// The namespace a diagnostic code belongs to.
@@ -405,6 +447,8 @@ impl DiagnosticKind {
             DiagnosticKind::DuplicateNullSuppression => 8715,
             DiagnosticKind::EndOfLineExpected => 1025,
             DiagnosticKind::TupleTooFewElements => 8124,
+            DiagnosticKind::InvalidTupleElementName(error) => error.code(),
+            DiagnosticKind::TupleElementNameInDeconstruction => 8187,
             DiagnosticKind::ValueExpectedInElementAccess => 443,
             DiagnosticKind::NonTrailingNamedArgument => 1738,
             DiagnosticKind::CloseParenExpected => 1026,
@@ -420,6 +464,7 @@ impl DiagnosticKind {
             DiagnosticKind::DirectiveNotFirstOnLine => 1040,
             DiagnosticKind::InvalidPreprocessorExpression => 1517,
             DiagnosticKind::InvalidLineDirective => 1576,
+            DiagnosticKind::UnrecognizedLineIndicator => 1576,
             DiagnosticKind::LineNumberOutOfRange => 1687,
             DiagnosticKind::ExpectedExpression => 1733,
             DiagnosticKind::InterpolationCloseDelimiterExpected => 8076,
@@ -435,6 +480,7 @@ impl DiagnosticKind {
             DiagnosticKind::PatternMissing => 8504,
             DiagnosticKind::SemicolonExpected => 1002,
             DiagnosticKind::EmbeddedStatementCannotBeDeclaration => 1023,
+            DiagnosticKind::YieldInAnonymousMethod => 1621,
             DiagnosticKind::CloseBraceExpected => 1513,
             DiagnosticKind::InvalidRankSpecifier => 178,
             DiagnosticKind::InvalidTokenInMemberDeclaration { .. } => 1519,
@@ -445,6 +491,7 @@ impl DiagnosticKind {
             DiagnosticKind::TypeDeclarationExpected => 1518,
             DiagnosticKind::NamespaceCannotHaveModifiersOrAttributes => 1671,
             DiagnosticKind::GlobalAttributeMustPrecedeMembers => 1730,
+            DiagnosticKind::UnrecognizedGlobalAttributeTarget { .. } => 658,
             DiagnosticKind::UsingMustPrecedeMembers => 1529,
             DiagnosticKind::GlobalUsingMustPrecedeUsings => 8915,
             DiagnosticKind::GlobalUsingInNamespace => 8914,
@@ -459,9 +506,17 @@ impl DiagnosticKind {
             DiagnosticKind::ArglistMustBeLast => 257,
             DiagnosticKind::ArglistNotValidInThisContext => 1669,
             DiagnosticKind::AwaitOutsideAsync => 4033,
+            DiagnosticKind::AwaitInNonAsyncAnonymousMethod => 4034,
+            DiagnosticKind::AwaitInNonAsyncLambda => 4034,
             DiagnosticKind::AwaitAsIdentifier => 4003,
             DiagnosticKind::AsyncRequiresBody => 1994,
             DiagnosticKind::AwaitInUnsafe => 4004,
+            DiagnosticKind::InvalidIndexerParameterModifier => 631,
+            DiagnosticKind::EmptyIndexerParameterList => 1551,
+            DiagnosticKind::InvalidPropertyPatternName => 8918,
+            DiagnosticKind::UnexpectedToken { .. } => 1073,
+            DiagnosticKind::MissingYieldExpression => 1627,
+            DiagnosticKind::TopLevelIterator(_) => 1624,
         }
     }
 
@@ -472,8 +527,29 @@ impl DiagnosticKind {
             DiagnosticKind::UnrecognizedPragma | DiagnosticKind::WarningDirective { .. } => {
                 Severity::Warning
             }
+            DiagnosticKind::LineNumberOutOfRange => Severity::Warning,
+            DiagnosticKind::UnrecognizedGlobalAttributeTarget { .. } => Severity::Warning,
+            DiagnosticKind::UnrecognizedLineIndicator => Severity::Warning,
             _ => Severity::Error,
         }
+    }
+
+    /// Whether the reference compiler reports this error when it binds the program rather than
+    /// when it parses it.
+    ///
+    /// The parser raises these four errors because it holds the context they need: whether the
+    /// function around an `await` is async, and whether an `unsafe` block encloses it. The
+    /// reference compiler raises them when it binds the `await`, and it does not bind a program
+    /// that has a syntax error. So beside a syntax error none of them is reported.
+    #[must_use]
+    pub fn is_reported_when_binding(&self) -> bool {
+        matches!(
+            self,
+            DiagnosticKind::AwaitOutsideAsync
+                | DiagnosticKind::AwaitInNonAsyncAnonymousMethod
+                | DiagnosticKind::AwaitInNonAsyncLambda
+                | DiagnosticKind::AwaitInUnsafe
+        )
     }
 }
 
@@ -528,6 +604,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::TupleTooFewElements => {
                 f.write_str("Tuple must contain at least two elements.")
             }
+            DiagnosticKind::InvalidTupleElementName(error) => error.fmt(f),
+            DiagnosticKind::TupleElementNameInDeconstruction => {
+                f.write_str("Tuple element names are not permitted on the left of a deconstruction.")
+            }
             DiagnosticKind::ValueExpectedInElementAccess => {
                 f.write_str("Syntax error; value expected")
             }
@@ -563,6 +643,7 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::InvalidLineDirective => {
                 f.write_str("The line number specified for #line directive is missing or invalid")
             }
+            DiagnosticKind::UnrecognizedLineIndicator => f.write_str("Unrecognized name in #line directive"),
             DiagnosticKind::LineNumberOutOfRange => {
                 f.write_str("The line number specified for #line directive is out of range")
             }
@@ -601,6 +682,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::EmbeddedStatementCannotBeDeclaration => {
                 f.write_str("Embedded statement cannot be a declaration or labeled statement")
             }
+            DiagnosticKind::YieldInAnonymousMethod => {
+                f.write_str("The yield statement cannot be used inside an anonymous method or lambda expression")
+            }
             DiagnosticKind::CloseBraceExpected => f.write_str("} expected"),
             DiagnosticKind::InvalidRankSpecifier => {
                 f.write_str("Invalid rank specifier: expected ',' or ']'")
@@ -629,6 +713,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::GlobalAttributeMustPrecedeMembers => f.write_str(
                 "Assembly and module attributes must precede all other elements defined in a \
                  file except using clauses and extern alias declarations",
+            ),
+            DiagnosticKind::UnrecognizedGlobalAttributeTarget { target } => write!(
+                f, "'{target}' is not a recognized global attribute location. \
+                    All attributes in this section will be ignored."
             ),
             DiagnosticKind::UsingMustPrecedeMembers => f.write_str(
                 "A using clause must precede all other elements defined in the namespace except \
@@ -695,6 +783,14 @@ impl fmt::Display for DiagnosticKind {
                 "The 'await' operator can only be used within an async method. Consider marking \
                  this method with the 'async' modifier and changing its return type to 'Task'.",
             ),
+            DiagnosticKind::AwaitInNonAsyncAnonymousMethod => f.write_str(
+                "The 'await' operator can only be used within an async anonymous method. Consider \
+                 marking this anonymous method with the 'async' modifier.",
+            ),
+            DiagnosticKind::AwaitInNonAsyncLambda => f.write_str(
+                "The 'await' operator can only be used within an async lambda expression. Consider \
+                 marking this lambda expression with the 'async' modifier.",
+            ),
             DiagnosticKind::AwaitAsIdentifier => f.write_str(
                 "'await' cannot be used as an identifier within an async method or lambda expression",
             ),
@@ -702,6 +798,23 @@ impl fmt::Display for DiagnosticKind {
                 f.write_str("The 'async' modifier can only be used in methods that have a body.")
             }
             DiagnosticKind::AwaitInUnsafe => f.write_str("Cannot await in an unsafe context"),
+            DiagnosticKind::InvalidIndexerParameterModifier => {
+                f.write_str("ref and out are not valid in this context")
+            }
+            DiagnosticKind::EmptyIndexerParameterList => {
+                f.write_str("Indexers must have at least one parameter")
+            }
+            DiagnosticKind::InvalidPropertyPatternName => {
+                f.write_str("Identifier or a simple member access expected.")
+            }
+            DiagnosticKind::UnexpectedToken { token } => write!(f, "Unexpected token '{token}'"),
+            DiagnosticKind::MissingYieldExpression => {
+                f.write_str("Expression expected after yield return")
+            }
+            DiagnosticKind::TopLevelIterator(ty) => write!(
+                f, "The body of '{}' cannot be an iterator block because '{ty}' is not an iterator interface type",
+                crate::ast::TOP_LEVEL_ENTRY_POINT_DISPLAY
+            ),
         }
     }
 }

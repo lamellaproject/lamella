@@ -726,6 +726,25 @@ fn a_short_tail_is_left_erased_rather_than_programmed_with_padding() {
     }
 }
 
+/// **AN STM32F0 THE F0 PLAN DOES NOT TAKE IS REFUSED IN WORDS THAT ARE TRUE OF IT.** An F05x answers
+/// `DEV_ID` 0x440, which RM0091 32.4.1 gives it, so it IS an STM32F0: the refusal names the group the
+/// plan takes, the F07x and F09x, and the ids it lists, and erases nothing.
+#[test]
+fn an_f0_the_plan_does_not_take_is_refused_naming_the_group_it_takes() {
+    let mut backend = StProbe::new(FakeL0::new(), crate::StFamily::F0.plan());
+    backend.target.dev_id = 0x440;
+    let original = backend.target.flash.clone();
+    let error = flash(&mut backend, &l0_image(), VerifyPolicy::ReadBack, &Allow::Any)
+        .expect_err("an F05x is not a part this plan's 2 KB stride erases");
+    let text = format!("{error}");
+    assert!(
+        text.contains("0x440") && text.contains("no STM32F07x/F09x device id"),
+        "the refusal names the part's id and the group the plan takes: {text}"
+    );
+    assert!(text.contains("0x448") && text.contains("0x442"), "and the ids it lists: {text}");
+    assert!(backend.target.array_untouched(&original), "nothing was erased: {text}");
+}
+
 /// **THE REFUSAL HAS TO LAND BEFORE THE ERASE, AND THE ARRAY IS THE WITNESS.** A guard that fires
 /// after the erase has already destroyed what it was protecting, so this checks the flash rather
 /// than the error.
@@ -886,6 +905,7 @@ fn the_read_back_is_used_and_a_bad_one_fails_the_flash() {
 
 
 use lamella_cmsis_dap_stm32::{
+    STM32F4_DBGMCU_IDCODE, STM32F4_FLASH_BASE, STM32F4_FLASH_SIZE_REG, STM32F4_PARTS,
     STM32F7_DBG_IWDG_STOP, STM32F7_DBG_WWDG_STOP, STM32F7_DBGMCU_APB1_FZ, STM32F7_DBGMCU_CR,
     STM32F7_DBGMCU_CR_LOW_POWER_DEBUG, STM32F7_DBGMCU_IDCODE, STM32F7_FLASH_BASE,
     STM32F7_FLASH_SIZE_REG, STM32F7_OPTCR_NDBANK, STM32F7_PARTS, STM32H7_BANK2_BASE,
@@ -947,6 +967,17 @@ fn every_plan_takes_its_numbers_from_the_part_crate() {
         })
     );
 
+    let f4 = crate::StFamily::F4.plan();
+    assert_eq!(f4.flash_base, STM32F4_FLASH_BASE);
+    assert_eq!(f4.size_register, STM32F4_FLASH_SIZE_REG);
+    assert_eq!(f4.id_register, STM32F4_DBGMCU_IDCODE);
+    assert_eq!(f4.parts, STM32F4_PARTS);
+    assert_eq!(f4.erase, EraseMap::PartSectors, "sectors of 16, 64 and 128 KB, read from the part");
+    assert_eq!(f4.banks, &[STM32F4_FLASH_BASE]);
+    assert_eq!(f4.program_align, 4, "a 32-bit word, as the F4 primitives program");
+    assert_eq!(f4.watchdog_freeze, None);
+    assert_eq!(f4.low_power_debug, None);
+
     for family in [
         crate::StFamily::L0,
         crate::StFamily::C0,
@@ -954,6 +985,8 @@ fn every_plan_takes_its_numbers_from_the_part_crate() {
         crate::StFamily::H7,
         crate::StFamily::U5,
         crate::StFamily::F7,
+        crate::StFamily::F0,
+        crate::StFamily::F4,
     ] {
         let plan = family.plan();
         assert!(
@@ -991,6 +1024,8 @@ fn every_plan_takes_its_numbers_from_the_part_crate() {
         crate::StFamily::L0,
         crate::StFamily::C0,
         crate::StFamily::U5,
+        crate::StFamily::F0,
+        crate::StFamily::F4,
     ] {
         assert!(
             !family.plan().attach_under_reset,
@@ -1005,6 +1040,8 @@ fn every_plan_takes_its_numbers_from_the_part_crate() {
         crate::StFamily::H7,
         crate::StFamily::U5,
         crate::StFamily::F7,
+        crate::StFamily::F0,
+        crate::StFamily::F4,
     ] {
         let plan = family.plan();
         assert!(
@@ -1024,7 +1061,9 @@ fn every_plan_takes_its_numbers_from_the_part_crate() {
 ///
 /// **THE L4 AND THE F7 BOTH ANSWER AT `0xE0042000`, AND THAT IS THEIR MANUALS RATHER THAN A COPY.**
 /// What keeps a route from mistaking one for the other there is the `DEV_ID` list, so for that pair
-/// the check is that the two lists name no id in common.
+/// the check is that the two lists name no id in common. The F4 answers there too (RM0090 38.6.1),
+/// and the L0, the C0 and the F0 share `0x40015800`, so the same check runs over every two families
+/// that read one register.
 #[test]
 fn an_identity_register_is_shared_only_where_the_device_ids_are_disjoint() {
     let registers = [
@@ -1048,6 +1087,34 @@ fn an_identity_register_is_shared_only_where_the_device_ids_are_disjoint() {
             !f7.parts.iter().any(|(other, _)| other == id),
             "{id:#x} names a part in both families that share this register"
         );
+    }
+    assert_eq!(crate::StFamily::F4.plan().id_register, 0xE004_2000, "RM0090 38.6.1");
+
+    let families = [
+        crate::StFamily::L0,
+        crate::StFamily::C0,
+        crate::StFamily::L4,
+        crate::StFamily::H7,
+        crate::StFamily::U5,
+        crate::StFamily::F7,
+        crate::StFamily::F0,
+        crate::StFamily::F4,
+    ];
+    for (index, one) in families.iter().enumerate() {
+        for other in &families[index + 1..] {
+            let (a, b) = (one.plan(), other.plan());
+            if a.id_register != b.id_register {
+                continue;
+            }
+            for (id, _) in a.parts {
+                assert!(
+                    !b.parts.iter().any(|(listed, _)| listed == id),
+                    "{id:#x} names a part of both {} and {}, which read one register",
+                    one.name(),
+                    other.name()
+                );
+            }
+        }
     }
 }
 
@@ -2384,12 +2451,13 @@ fn a_routes_flash_base_is_the_one_its_backend_expects() {
             continue;
         };
         let backend = SamProbe::new(FakeSam4l::new(), family, SAM_TEST_MECHANISM);
+        let base = row.programmer.flash_base().unwrap();
         assert_eq!(
-            row.programmer.flash_base(),
+            base,
             backend.flash_base(),
             "{} builds its image at {:#010x} and its backend writes from {:#010x}",
             row.board,
-            row.programmer.flash_base(),
+            base,
             backend.flash_base()
         );
         checked += 1;
@@ -2884,9 +2952,10 @@ fn the_due_is_routed_by_an_external_probe_and_says_so() {
     );
     assert_eq!(row.programmer.usb_identity(), None, "this board has no debugger to filter on");
     assert_eq!(row.alternate, None, "and no second route to offer");
-    assert_eq!(row.programmer.flash_base(), SAM3X_FLASH0_BASE);
-    assert_ne!(row.programmer.flash_base(), crate::SamFamily::Sam4Eefc.flash_base());
-    assert_ne!(row.programmer.flash_base(), crate::SamFamily::Samd21.flash_base());
+    let base = row.programmer.flash_base().unwrap();
+    assert_eq!(base, SAM3X_FLASH0_BASE);
+    assert_ne!(base, crate::SamFamily::Sam4Eefc.flash_base());
+    assert_ne!(base, crate::SamFamily::Samd21.flash_base());
 }
 
 /// The fake really would catch a page number that kept counting across the join.
@@ -3531,19 +3600,30 @@ const F7_CR_SER: u32 = 1 << 1;
 const F7_CR_STRT: u32 = 1 << 16;
 const F7_SR_WRPERR: u32 = 1 << 4;
 const F7_SR_ERSERR: u32 = 1 << 7;
+/// The aligned word holding an STM32F4's flash-size halfword, which sits at `0x1FFF_7A22` (RM0090
+/// 39.2).
+const F4_FSIZE_WORD: u32 = 0x1FFF_7A20;
+/// `FLASH_OPTCR`'s reset value on an STM32F42x or F43x in RM0090 3.9.10, with `DB1M` clear.
+const F4_OPTCR_RESET: u32 = 0x0FFF_AAED;
+/// `FLASH_OPTCR.DB1M`, bit 30 in RM0090 3.9.10: set, a 1 MB part's flash is two banks of 512 KB.
+const F4_OPTCR_DB1M: u32 = 1 << 30;
 
 /// An STM32F7 modelled as its controller and its array, with the two behaviors that decide whether
-/// a backend is correct rather than lucky.
+/// a backend is correct rather than lucky. It models an STM32F42x as well ([`FakeF7::f429`]): RM0090
+/// gives that part's flash controller the same registers, keys and `FLASH_CR` bits, a flash-size
+/// register at another address, and a numbering of its own for the sectors of bank 2.
 ///
 /// **A SECTOR NUMBER MEANS AN ADDRESS ONLY UNDER THE MAP THE PART IS USING**, so this fake keeps its
-/// OWN maps, written out from RM0385 Table 3 and RM0410 Tables 3 and 4 rather than borrowed from the
-/// part crate: a fake that asked the driver which bytes sector 5 covers would agree with the driver
-/// by construction. **AND A KEY SEQUENCE WRITTEN TO A REGISTER THAT IS NOT LOCKED IS THE MANUAL'S
-/// WRONG SEQUENCE**, which locks the controller until reset.
+/// OWN maps, written out from RM0385 Table 3, RM0410 Tables 3 and 4, and RM0090 Tables 6 and 7 and
+/// 3.9.8, rather than borrowed from the part crate: a fake that asked the driver which bytes sector 5
+/// covers would agree with the driver by construction. **AND A KEY SEQUENCE WRITTEN TO A REGISTER
+/// THAT IS NOT LOCKED IS THE MANUAL'S WRONG SEQUENCE**, which locks the controller until reset.
 struct FakeF7 {
     log: Vec<String>,
     dev_id: u32,
     flash_kb: u32,
+    /// The aligned word that holds the flash-size register in its upper half.
+    fsize_word: u32,
     optcr: u32,
     flash: Vec<u8>,
     locked: bool,
@@ -3573,6 +3653,7 @@ impl FakeF7 {
             log: Vec::new(),
             dev_id: 0x451,
             flash_kb: 2048,
+            fsize_word: F7_FSIZE_WORD,
             optcr: F7_OPTCR_RESET,
             flash: vec![0xFF; 2048 * 1024],
             locked: true,
@@ -3609,32 +3690,56 @@ impl FakeF7 {
         }
     }
 
-    /// Where sector `number` starts and how long it is, under the map this part is in.
+    /// A 2 MB STM32F429 as it comes out of reset: `DEV_ID` 0x419, two banks of 1 MB, erased and
+    /// locked, and `FLASH_OPTCR` at the reset value RM0090 3.9.10 gives it.
+    fn f429() -> Self {
+        FakeF7 {
+            dev_id: 0x419,
+            fsize_word: F4_FSIZE_WORD,
+            optcr: F4_OPTCR_RESET,
+            ..FakeF7::f769()
+        }
+    }
+
+    /// A 1 MB STM32F42x, erased and locked, with `FLASH_OPTCR` as `optcr`.
+    fn f42x_one_megabyte(optcr: u32) -> Self {
+        FakeF7 {
+            flash_kb: 1024,
+            flash: vec![0xFF; 1024 * 1024],
+            optcr,
+            ..FakeF7::f429()
+        }
+    }
+
+    /// Where the sector commanded by the `SNB` value `number` starts and how long it is, under the map
+    /// this part is in.
     fn sector(&self, number: u32) -> Option<(u32, u32)> {
         const K: u32 = 1024;
+        const BANK_OF_TWELVE: [u32; 12] = [
+            16 * K, 16 * K, 16 * K, 16 * K, 64 * K, 128 * K, 128 * K, 128 * K, 128 * K, 128 * K,
+            128 * K, 128 * K,
+        ];
         let single_bank = self.optcr & (1 << 29) != 0;
-        let (sizes, numbered_per_bank): (&[u32], bool) = match (self.dev_id, single_bank) {
-            (0x449, _) => (&[32 * K, 32 * K, 32 * K, 32 * K, 128 * K, 256 * K, 256 * K, 256 * K][..], false),
+        let (sizes, bank_two): (&[u32], Option<(u32, u32)>) = match (self.dev_id, single_bank) {
+            (0x449, _) => (&[32 * K, 32 * K, 32 * K, 32 * K, 128 * K, 256 * K, 256 * K, 256 * K][..], None),
             (0x451, true) => (
                 &[
                     32 * K, 32 * K, 32 * K, 32 * K, 128 * K, 256 * K, 256 * K, 256 * K, 256 * K,
                     256 * K, 256 * K, 256 * K,
                 ][..],
-                false,
+                None,
             ),
-            (0x451, false) => (
-                &[
-                    16 * K, 16 * K, 16 * K, 16 * K, 64 * K, 128 * K, 128 * K, 128 * K, 128 * K,
-                    128 * K, 128 * K, 128 * K,
-                ][..],
-                true,
-            ),
+            (0x451, false) => (&BANK_OF_TWELVE[..], Some((12, 0x0810_0000))),
+            (0x419, _) if self.flash_kb == 2048 => (&BANK_OF_TWELVE[..], Some((0b1_0000, 0x0810_0000))),
+            (0x419, _) if self.optcr & F4_OPTCR_DB1M != 0 => {
+                (&BANK_OF_TWELVE[..8], Some((0b1_0000, 0x0808_0000)))
+            }
+            (0x419, _) => (&BANK_OF_TWELVE[..], None),
             _ => return None,
         };
-        let (index, bank_base) = if numbered_per_bank && number >= 12 {
-            (number - 12, 0x0810_0000)
-        } else {
-            (number, STM32F7_FLASH_BASE)
+        let (index, bank_base) = match bank_two {
+            Some((first, base)) if number >= first => (number - first, base),
+            _ => (number, STM32F7_FLASH_BASE),
         };
         let index = usize::try_from(index).ok()?;
         let size = *sizes.get(index)?;
@@ -3660,7 +3765,7 @@ impl TargetAccess for FakeF7 {
     fn read_word(&mut self, address: u32) -> Result<u32, ProbeError> {
         match address {
             STM32F7_DBGMCU_IDCODE => Ok((0x1001 << 16) | self.dev_id),
-            F7_FSIZE_WORD => Ok(self.flash_kb << 16),
+            address if address == self.fsize_word => Ok(self.flash_kb << 16),
             F7_OPTCR => Ok(self.optcr),
             STM32F7_DBGMCU_APB1_FZ => Ok(self.apb1_fz),
             F7_CR => Ok(if self.locked { self.cr | F7_CR_LOCK } else { self.cr }),
@@ -4042,6 +4147,95 @@ fn an_f7_write_stops_the_watchdogs_before_it_halts_and_puts_the_register_back() 
     control.locked = false;
     assert!(control.write_word(F7_CR, F7_CR_SER | F7_CR_STRT).is_err());
     assert!(control.log.iter().any(|entry| entry == "watchdog reset"));
+}
+
+
+fn f4_flash(backend: &mut StProbe<FakeF7>, bytes: &[u8]) -> Result<lamella_flash_backend::Report, FlashError> {
+    flash(
+        backend,
+        &Image {
+            bytes,
+            base: STM32F4_FLASH_BASE,
+        },
+        VerifyPolicy::ReadBack,
+        &Allow::Any,
+    )
+}
+
+/// **AN IMAGE PAST BANK 1 OF A 2 MB F429 ERASES BANK 2's FIRST SECTOR BY THE VALUE RM0090 GIVES IT.**
+/// One byte past the first megabyte needs bank 2's sector 12, which RM0090 3.9.8 commands as
+/// `0b10000`, and nothing beyond it.
+#[test]
+fn an_f429_image_one_byte_into_bank_two_erases_sector_12_by_its_own_field_value() {
+    let bytes = f7_pattern(1024 * 1024 + 1);
+    let mut backend = StProbe::new(FakeF7::f429(), crate::StFamily::F4.plan());
+    let report = f4_flash(&mut backend, &bytes).expect("the F4 sequence");
+
+    assert_eq!(report.verification, Verification::ReadBack);
+    let mut commanded: Vec<u32> = (0..12).collect();
+    commanded.push(0b1_0000);
+    assert_eq!(backend.target.erased, commanded, "{:?}", backend.target.log);
+    assert!(!backend.target.wedged, "{:?}", backend.target.log);
+    assert!(
+        backend.target.flash[(1024 + 16) * 1024..].iter().all(|byte| *byte == 0xFF),
+        "nothing past sector 12 was touched"
+    );
+}
+
+/// The whole of a 2 MB F429: every sector of both banks erased once, in address order, bank 2's by
+/// the values `0b10000` to `0b11011`, and every byte read back.
+#[test]
+fn a_whole_f429_image_erases_both_banks_once_in_order() {
+    let bytes = f7_pattern(2048 * 1024);
+    let mut backend = StProbe::new(FakeF7::f429(), crate::StFamily::F4.plan());
+    let report = f4_flash(&mut backend, &bytes).expect("a whole 2 MB write");
+    assert_eq!(report.verification, Verification::ReadBack);
+    let commanded: Vec<u32> = (0..12).chain(0b1_0000..=0b1_1011).collect();
+    assert_eq!(backend.target.erased, commanded);
+}
+
+/// **A 1 MB F42x IN TWO BANKS IS REFUSED BEFORE THE CORE IS HALTED.** With `DB1M` set its bank 2's
+/// sectors are numbered from 12, so an erase that commanded them as 8 to 11 would erase nothing:
+/// RM0090 3.9.10's note says the erase "is not performed".
+#[test]
+fn a_one_megabyte_f42x_in_two_banks_is_refused_before_anything_is_halted_or_erased() {
+    let part = FakeF7::f42x_one_megabyte(F4_OPTCR_RESET | F4_OPTCR_DB1M);
+    assert_eq!(part.sector(0b1_0000), Some((0x0808_0000, 16 * 1024)), "the fake's own two-bank map");
+    let original = part.flash.clone();
+    let mut backend = StProbe::new(part, crate::StFamily::F4.plan());
+
+    let error = f4_flash(&mut backend, &f7_pattern(64 * 1024)).expect_err("a two-bank 1 MB part is refused");
+    assert!(error.to_string().contains("DB1M"), "{error}");
+    assert!(backend.target.erased.is_empty());
+    assert!(!backend.target.log.iter().any(|entry| entry == "halt"), "{:?}", backend.target.log);
+    assert!(backend.target.flash == original, "not one byte changed");
+}
+
+/// A 1 MB F42x in one bank takes its twelve sectors, and one byte more is refused before anything
+/// is erased: the bound is the flash the part reports.
+#[test]
+fn a_one_megabyte_f42x_in_one_bank_takes_its_twelve_sectors_and_no_more() {
+    let mut backend = StProbe::new(FakeF7::f42x_one_megabyte(F4_OPTCR_RESET), crate::StFamily::F4.plan());
+    f4_flash(&mut backend, &f7_pattern(1024 * 1024)).expect("a whole 1 MB write");
+    assert_eq!(backend.target.erased, (0..12).collect::<Vec<u32>>());
+
+    let mut backend = StProbe::new(FakeF7::f42x_one_megabyte(F4_OPTCR_RESET), crate::StFamily::F4.plan());
+    f4_flash(&mut backend, &f7_pattern(1024 * 1024 + 1)).expect_err("past the fitted flash");
+    assert!(backend.target.erased.is_empty());
+    assert!(!backend.target.log.iter().any(|entry| entry == "halt"), "{:?}", backend.target.log);
+}
+
+/// An F405 or F407 answers `DEV_ID` 0x413, and the F4 plan refuses it at its identity, naming the id
+/// it takes and the manual. Its flash is one bank, and no board in the catalog carries one.
+#[test]
+fn an_f4_route_refuses_the_f40x_device_id_naming_the_one_it_takes() {
+    let mut part = FakeF7::f429();
+    part.dev_id = 0x413;
+    let mut backend = StProbe::new(part, crate::StFamily::F4.plan());
+    let error = f4_flash(&mut backend, &f7_pattern(1024)).expect_err("an F405 or F407 is not this route's part");
+    let text = error.to_string();
+    assert!(text.contains("0x413") && text.contains("0x419") && text.contains("RM0090"), "{text}");
+    assert!(backend.target.erased.is_empty());
 }
 
 /// The two replies a DfuSe download receives when the device takes it: dfuDNBUSY with no wait asked,
@@ -4793,6 +4987,8 @@ struct FakeRp2350 {
     program_clock: Option<(std::rc::Rc<std::cell::Cell<std::time::Instant>>, std::collections::VecDeque<std::time::Instant>)>,
     flash_ops: Vec<(u32, u32, usize)>,
     fail_xip_read: bool,
+    /// Which read of the XIP window the part answers with a transfer fault, once: the first from now on is 1.
+    fault_at_xip_read: Option<usize>,
     corrupt_after_program: Option<usize>,
     /// The flash behind the XIP window, from its base.
     flash: Vec<u8>,
@@ -4829,7 +5025,51 @@ struct FakeRp2350 {
     models_cache: bool,
     /// The flash as the cache holds it, while it holds bytes an erase or program has changed.
     xip_cache: Option<Vec<u8>>,
+    /// What the chip's second processor core does.
+    core1: Core1,
+    /// Whether core 1's bit in the register that holds a core in reset does not take.
+    core1_cannot_be_held: bool,
+    /// Whether the program in the flash uses core 1: each time it starts, it asks the boot ROM on
+    /// core 1 to start that core too (datasheet 5.3).
+    program_uses_core1: bool,
+    /// Whether the program asked for core 1 when that core was not in the boot ROM to answer. The
+    /// program then waits for the answer for ever.
+    program_waits_for_core1: bool,
+    /// Whether the boot ROM's resident partition table is loaded. While it is not, `flash_op`
+    /// permits nothing and answers -4, `BOOTROM_ERROR_NOT_PERMITTED` (datasheet 5.4.8.9). A boot
+    /// that finishes loads it, and so does a call to `load_partition_table` (5.4.8.20); a reset the
+    /// routine catches at the reset vector leaves it as the last boot did. Loaded unless a test says
+    /// the chip was caught before its last boot loaded it.
+    partition_table_loaded: bool,
+    /// How many times `load_partition_table` was called.
+    partition_table_loads: usize,
+    /// A status `load_partition_table` answers with instead of loading the table, for a boot ROM
+    /// that cannot load it.
+    refuse_partition_table: Option<u32>,
+    /// A status every `flash_op` answers with instead of doing anything, for a boot ROM that
+    /// refuses whatever the table says.
+    refuse_flash_op: Option<u32>,
 }
+
+/// The fake RP2350's second processor core. A reset that a probe asks core 0 for leaves it as it is
+/// (datasheet, `AIRCR.SYSRESETREQ`: "This resets only the core on which SYSRESETREQ is asserted").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Core1 {
+    /// It waits in the boot ROM until a program starts it, as after a power-on.
+    Waiting,
+    /// It runs the board's program. The program may store into any SRAM, so while it runs the fake
+    /// lets no call succeed that uses the SRAM or the flash.
+    Running,
+    /// It is held in reset, through its bit in `PSM_FRCE_OFF` (datasheet 7.4).
+    Held,
+}
+
+/// `PSM_FRCE_OFF`, with the aliases that set and clear the bits written as 1 (datasheet 2.1.3), and
+/// core 1's bit in it (datasheet 7.4.4).
+const RP2350_PSM_FRCE_OFF: u32 = 0x4001_8004;
+const RP2350_PSM_FRCE_OFF_SET: u32 = 0x4001_a004;
+const RP2350_PSM_FRCE_OFF_CLEAR: u32 = 0x4001_b004;
+const RP2350_PSM_PROC1: u32 = 1 << 24;
 
 /// Where the fake's ROM table starts, and the addresses its four functions answer at.
 const RP2350_TABLE: u32 = 0x7000;
@@ -4837,6 +5077,11 @@ const RP2350_CONNECT_INTERNAL_FLASH: u16 = 0x7100;
 const RP2350_FLASH_EXIT_XIP: u16 = 0x7102;
 const RP2350_FLASH_OP: u16 = 0x7104;
 const RP2350_FLASH_FLUSH_CACHE: u16 = 0x7106;
+const RP2350_LOAD_PARTITION_TABLE: u16 = 0x7108;
+/// The largest work area `load_partition_table` refuses as too small, in bytes. The boot ROM checks
+/// the area before it does anything else, and it needs more than the 3,064 bytes its datasheet
+/// gives (5.4.8.20): it refused a 3 KiB area with -13, `BOOTROM_ERROR_BUFFER_TOO_SMALL`.
+const RP2350_PARTITION_TABLE_WORK_AREA_REFUSED: u32 = 3 * 1024;
 /// Where the part routine runs its two secure-setup stubs (the part crate's `STUB_BASE`).
 const RP2350_STUBS: u32 = 0x2000_8000;
 /// Where the fake's ROM keeps the 32-bit pointer literal that its 'F','D' data item names.
@@ -4872,6 +5117,7 @@ impl FakeRp2350 {
             (*b"EX", RP2350_FLASH_EXIT_XIP),
             (*b"FO", RP2350_FLASH_OP),
             (*b"FC", RP2350_FLASH_FLUSH_CACHE),
+            (*b"LP", RP2350_LOAD_PARTITION_TABLE),
         ] {
             rom[at..at + 2].copy_from_slice(&code);
             rom[at + 2..at + 4].copy_from_slice(&0x0004_u16.to_le_bytes());
@@ -4884,6 +5130,7 @@ impl FakeRp2350 {
             program_clock: None,
             flash_ops: Vec::new(),
             fail_xip_read: false,
+            fault_at_xip_read: None,
             corrupt_after_program: None,
             flash: vec![0xFF; bytes],
             ram: std::collections::HashMap::from([(RP2350_DEVINFO & !3, RP2350_DEVINFO_WORD)]),
@@ -4898,6 +5145,14 @@ impl FakeRp2350 {
             fail_clear: None,
             models_cache: false,
             xip_cache: None,
+            core1: Core1::Waiting,
+            core1_cannot_be_held: false,
+            program_uses_core1: false,
+            program_waits_for_core1: false,
+            partition_table_loaded: true,
+            partition_table_loads: 0,
+            refuse_partition_table: None,
+            refuse_flash_op: None,
         }
     }
 
@@ -4949,6 +5204,7 @@ impl TargetAccess for FakeRp2350 {
             OTP_CHIPID_BASE => 0x1122_3344,
             _ if address == OTP_CHIPID_BASE + 4 => 0x5566_7788,
             0x400e_0810 => self.ram.get(&address).copied().unwrap_or(1),
+            RP2350_PSM_FRCE_OFF => if self.core1 == Core1::Held { RP2350_PSM_PROC1 } else { 0 },
             _ => self.ram.get(&address).copied().unwrap_or(0),
         })
     }
@@ -4980,6 +5236,24 @@ impl TargetAccess for FakeRp2350 {
             self.log.push(format!("boot RAM {what} {value:#010x} at {plain:#010x}"));
             return Ok(());
         }
+        if address == RP2350_PSM_FRCE_OFF_SET || address == RP2350_PSM_FRCE_OFF_CLEAR {
+            assert_eq!(value, RP2350_PSM_PROC1, "a write holds core 1 in reset and no other block");
+            if address == RP2350_PSM_FRCE_OFF_SET {
+                self.log.push("core 1 into reset".to_owned());
+                if !self.core1_cannot_be_held {
+                    self.core1 = Core1::Held;
+                }
+            } else {
+                self.log.push("core 1 out of reset".to_owned());
+                if self.core1 == Core1::Held {
+                    self.core1 = Core1::Waiting;
+                }
+            }
+            return Ok(());
+        }
+        if address == RP2350_PSM_FRCE_OFF {
+            return Err(ProbeError::Device("PSM_FRCE_OFF is written only through its set and clear aliases"));
+        }
         if address == RP2350_DEVINFO & !3 {
             return Err(ProbeError::Device("FLASH_DEVINFO's word is written only through an alias"));
         }
@@ -4992,6 +5266,12 @@ impl TargetAccess for FakeRp2350 {
             self.events.push(format!("read {address:#010x} {}", out.len()));
             if self.fail_xip_read {
                 return Err(ProbeError::Device("flash read failed"));
+            }
+            if let Some(left) = self.fault_at_xip_read.take() {
+                if left == 1 {
+                    return Err(ProbeError::Ack(lamella_probe_core::Ack::Fault));
+                }
+                self.fault_at_xip_read = Some(left - 1);
             }
         }
         for (index, slot) in out.iter_mut().enumerate() {
@@ -5020,7 +5300,14 @@ impl TargetAccess for FakeRp2350 {
     }
     fn reset_and_run(&mut self) -> Result<(), ProbeError> {
         self.dhcsr.reset_and_run();
+        self.partition_table_loaded = true;
         self.log.push("reset_and_run".to_owned());
+        if self.program_uses_core1 {
+            self.program_waits_for_core1 = self.core1 != Core1::Waiting;
+            if self.core1 == Core1::Waiting {
+                self.core1 = Core1::Running;
+            }
+        }
         Ok(())
     }
     fn set_breakpoints(&mut self, addresses: &[u32]) -> Result<(), ProbeError> {
@@ -5033,6 +5320,9 @@ impl TargetAccess for FakeRp2350 {
         args: &[u32],
         frame: &lamella_probe_core::CallFrame,
     ) -> Result<u32, ProbeError> {
+        if self.core1 == Core1::Running {
+            return Err(ProbeError::Device("core 1 runs the board's program and wrote over this call's SRAM"));
+        }
         let named = |function: u16| address == u32::from(function);
         if named(RP2350_FLASH_FLUSH_CACHE) {
             self.xip_cache = None;
@@ -5041,8 +5331,34 @@ impl TargetAccess for FakeRp2350 {
         if address == RP2350_STUBS || named(RP2350_CONNECT_INTERNAL_FLASH) || named(RP2350_FLASH_EXIT_XIP) {
             return Ok(0);
         }
+        if named(RP2350_LOAD_PARTITION_TABLE) {
+            if let Some(status) = self.refuse_partition_table {
+                self.log.push(format!("load_partition_table refused with {status:#010x}"));
+                return Ok(status);
+            }
+            if !args[0].is_multiple_of(4) {
+                self.log.push(format!("load_partition_table refused the unaligned work area {:#010x}", args[0]));
+                return Ok((-11_i32).cast_unsigned());
+            }
+            if args[1] <= RP2350_PARTITION_TABLE_WORK_AREA_REFUSED {
+                self.log.push(format!("load_partition_table refused a work area of {} bytes", args[1]));
+                return Ok((-13_i32).cast_unsigned());
+            }
+            assert_eq!(args[2], 0, "a write has no reason to force a reload");
+            self.partition_table_loaded = true;
+            self.partition_table_loads += 1;
+            return Ok(0);
+        }
         if !named(RP2350_FLASH_OP) {
             return Err(ProbeError::Device("a call to an address this fake does not model"));
+        }
+        if let Some(status) = self.refuse_flash_op {
+            self.log.push(format!("flash_op refused with {status:#010x}"));
+            return Ok(status);
+        }
+        if !self.partition_table_loaded {
+            self.log.push("flash_op refused: no partition table loaded".to_owned());
+            return Ok((-4_i32).cast_unsigned());
         }
         let (operation, at, length, from) = (args[0] >> 16, args[1], args[2] as usize, args[3]);
         self.flash_ops.push((operation, at, length));
@@ -5270,7 +5586,9 @@ fn an_rp2350_unchanged_image_is_compared_without_erasing_or_programming() {
     board.flash[..bytes.len()].copy_from_slice(&bytes);
     let before = board.flash.clone();
     let (outcome, board, lines) = rp2350_write(board, &bytes, Erase::Blocks);
-    assert_eq!(outcome.unwrap().verification, Verification::ReadBack);
+    let report = outcome.unwrap();
+    assert_eq!(report.verification, Verification::ReadBack);
+    assert!(report.held, "nothing was erased or programmed, and the report says so");
     assert!(lines.iter().all(|line| lamella_flash_backend::progress::for_run(line).is_none()), "{lines:?}");
     assert!(board.flash_ops.is_empty(), "{:?}", board.flash_ops);
     assert_eq!(board.flash, before);
@@ -5312,7 +5630,7 @@ fn an_rp2350_change_in_sector_padding_is_erased_but_the_next_sector_is_kept() {
     board.flash[4095] = 0;
     board.flash[4096] = 0x5a;
     let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
-    outcome.unwrap();
+    assert!(!outcome.unwrap().held, "one sector was written");
     assert_eq!(board.flash_ops, [(0, 0x1000_0000, 4096), (1, 0x1000_0000, 512)]);
     assert_eq!(&board.flash[..bytes.len()], &bytes);
     assert!(board.flash[bytes.len()..4096].iter().all(|&byte| byte == 0xff));
@@ -5523,6 +5841,142 @@ fn a_write_that_panics_while_the_d8h_bit_is_set_clears_it_as_it_unwinds() {
     assert!(set < clear && part.erase_with_d8h.is_empty(), "{:?}", part.log);
 }
 
+/// **A WRITE HOLDS CORE 1 IN RESET FROM BEFORE ITS FIRST CALL UNTIL ITS LAST BYTE IS CHECKED.** The
+/// reset that begins a write stops core 0 alone. A program that the board runs on core 1 would go on
+/// reading its code out of the flash that is being erased, and storing into the SRAM that the image
+/// is staged in. Once the image is written, core 1 comes out of its reset and waits in the boot ROM
+/// for the new program to start it, as it does after a power-on.
+#[test]
+fn an_rp2350_write_holds_core_1_until_the_image_is_written() {
+    let bytes = rp2350_image(1000);
+    let mut board = FakeRp2350::new();
+    board.core1 = Core1::Running;
+    let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
+
+    outcome.unwrap_or_else(|why| panic!("{why}: {:?}", board.log));
+    assert_eq!(&board.flash[..bytes.len()], &bytes[..]);
+    let held = first_at(&board.log, |entry| entry == "core 1 into reset");
+    let erased = first_at(&board.log, |entry| entry.starts_with("erase "));
+    let programmed = first_at(&board.log, |entry| entry.starts_with("program "));
+    let let_go = first_at(&board.log, |entry| entry == "core 1 out of reset");
+    let started = first_at(&board.log, |entry| entry == "reset_and_run");
+    assert!(held < erased && programmed < let_go && let_go < started, "{:?}", board.log);
+    assert_eq!(board.core1, Core1::Waiting);
+}
+
+/// Checks that a program that uses core 1 has what it needs after a write: it started once, and it
+/// has core 1.
+fn started_once_with_core_1(board: &FakeRp2350) {
+    let starts = board.log.iter().filter(|entry| *entry == "reset_and_run").count();
+    assert_eq!(starts, 1, "the program starts once: {:?}", board.log);
+    assert_eq!(board.core1, Core1::Running, "{:?}", board.log);
+    assert!(!board.program_waits_for_core1, "{:?}", board.log);
+}
+
+/// **A WRITE STARTS THE PROGRAM ONCE**, whether it writes an image, writes several spans, or finds
+/// the image on the board already. Each start resets core 0 alone. A program that uses core 1 has
+/// started it by the time a second start comes. The program then begins again and asks for core 1,
+/// which is no longer in the boot ROM to answer, and it waits for ever.
+#[test]
+fn an_rp2350_write_starts_the_program_once() {
+    let bytes = rp2350_image(1000);
+    for already_there in [false, true] {
+        let mut board = FakeRp2350::new();
+        board.program_uses_core1 = true;
+        if already_there {
+            board.flash[..bytes.len()].copy_from_slice(&bytes);
+        }
+        let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
+        outcome.unwrap_or_else(|why| panic!("{why}: {:?}", board.log));
+        assert_eq!(board.flash_ops.is_empty(), already_there, "{:?}", board.flash_ops);
+        started_once_with_core_1(&board);
+    }
+
+    let mut board = FakeRp2350::new();
+    board.program_uses_core1 = true;
+    let mut route = Rp2350Probe::new(board, 0x4c01_3477, "an RP2350");
+    let spans = [(0, &bytes[..]), (8192, &bytes[..500])]
+        .map(|(offset, bytes)| lamella_cmsis_dap_rp2350::Span { offset, bytes, header: 0 });
+    route.write_spans(&spans, &[], &Allow::Any).expect("both spans are written");
+    started_once_with_core_1(&route.target);
+}
+
+/// A write that finds the image on the board already only compares it, and holds core 1 for that
+/// too: the comparison also runs from SRAM and reads the flash through the boot ROM's settings.
+#[test]
+fn an_rp2350_comparison_alone_holds_core_1_too() {
+    let bytes = rp2350_image(1000);
+    let mut board = FakeRp2350::new();
+    board.flash[..bytes.len()].copy_from_slice(&bytes);
+    board.core1 = Core1::Running;
+    let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
+
+    outcome.unwrap_or_else(|why| panic!("{why}: {:?}", board.log));
+    assert!(board.flash_ops.is_empty(), "{:?}", board.flash_ops);
+    let let_go = first_at(&board.log, |entry| entry == "core 1 out of reset");
+    let started = first_at(&board.log, |entry| entry == "reset_and_run");
+    assert!(let_go < started, "{:?}", board.log);
+    assert_eq!(board.core1, Core1::Waiting);
+}
+
+/// **A WRITE THAT STOPS PART WAY LETS CORE 1 OUT OF ITS RESET**, whichever step stopped it. A board
+/// whose core 1 stayed in reset would start the next program with half of it dead.
+#[test]
+fn an_rp2350_write_that_fails_lets_core_1_out_of_its_reset() {
+    let bytes = rp2350_image(1000);
+    let stops: [(&str, fn(&mut FakeRp2350)); 4] = [
+        ("the comparison", |board| board.fail_xip_read = true),
+        ("the erase", |board| board.erase_hangs_at = Some(lamella_cmsis_dap_rp2350::XIP_BASE)),
+        ("the staging", |board| board.fail_staging = Some(ProbeError::Device("the staging RAM refused"))),
+        ("the read-back", |board| board.corrupt_after_program = Some(7)),
+    ];
+    for (step, stop) in stops {
+        let mut board = FakeRp2350::new();
+        board.core1 = Core1::Running;
+        stop(&mut board);
+        let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
+        assert!(outcome.is_err(), "{step} did not stop the write");
+        assert_eq!(board.core1, Core1::Waiting, "{step} stopped the write: {:?}", board.log);
+    }
+}
+
+/// A write that panics while core 1 is held lets it out of its reset as it unwinds: here the line
+/// that says the erase panics, as printing it does when standard output has gone.
+#[test]
+fn a_write_that_panics_lets_core_1_out_of_its_reset_as_it_unwinds() {
+    let bytes = rp2350_image(1000);
+    let mut board = FakeRp2350::new();
+    board.core1 = Core1::Running;
+    let mut backend = Rp2350Probe::new(board, 0x4c01_3477, "an RP2350")
+        .saying(|line: &str| assert!(!line.contains("flash_op ERASE"), "standard output has gone"));
+    let image = Image {
+        bytes: &bytes,
+        base: lamella_cmsis_dap_rp2350::XIP_BASE,
+    };
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        flash(&mut backend, &image, VerifyPolicy::ReadBack, &Allow::Any)
+    }));
+
+    let part = &backend.target;
+    assert!(matches!(unwound, Err(_)), "the line panicked: {:?}", part.log);
+    assert_eq!(part.core1, Core1::Waiting, "{:?}", part.log);
+}
+
+/// **A CORE 1 THAT DOES NOT GO INTO RESET STOPS THE WRITE BEFORE ANYTHING IS ERASED**, and the write
+/// says which core it is.
+#[test]
+fn an_rp2350_write_stops_before_the_erase_when_core_1_is_not_held() {
+    let bytes = rp2350_image(1000);
+    let mut board = FakeRp2350::new();
+    board.core1 = Core1::Running;
+    board.core1_cannot_be_held = true;
+    let (outcome, board, _) = rp2350_write(board, &bytes, Erase::Sectors);
+
+    let why = outcome.expect_err("core 1 still runs").to_string();
+    assert!(why.contains("core 1 did not go into reset"), "{why}");
+    assert!(board.flash_ops.is_empty(), "{:?}", board.flash_ops);
+}
+
 /// **THE RP2350 ROUTE READS THE IMAGE BACK ONCE**, inside the part routine, and the contract compares
 /// that one read against the caller's bytes. A second read of the same window would take as long
 /// as the first, and could find nothing the first did not.
@@ -5576,17 +6030,17 @@ fn write_rp2350_over(
     let mut clocks = Vec::new();
     let mut lines = Vec::new();
     let written = write_rp2350(
-        |clock_hz, d8h, say| {
+        |clock_hz, earlier, say| {
             clocks.push(clock_hz);
             let mut fake = board.take().expect("the board, back from the last attempt");
             prepare(clock_hz, &mut fake);
             let mut backend = Rp2350Probe::new(fake, 0x4c01_3477, "an RP2350")
                 .erasing(erase)
-                .remembering(*d8h)
+                .remembering(earlier.clone())
                 .saying(&mut *say);
             let written = flash(&mut backend, &image, VerifyPolicy::ReadBack, &Allow::Any)
                 .map_err(|why| rp2350_failure(why, clock_hz));
-            *d8h = backend.remembered();
+            *earlier = backend.remembered();
             board = Some(backend.target);
             written
         },
@@ -5630,6 +6084,57 @@ fn a_probe_that_cannot_be_opened_says_nothing_was_written_before_the_first_write
         &mut |_| {},
     );
     assert_eq!(retried.err().as_deref(), Some(missing), "the first attempt had begun the write");
+}
+
+/// **A WRITE MADE AGAIN AT THE FALLBACK CLOCK SAYS WHAT BOTH ATTEMPTS DID.** The second finds the image on
+/// the board when the first programmed it and failed after that, and the image was written all the same.
+/// When the first failed while it compared, it had erased nothing, and the board did hold the image.
+#[test]
+fn a_write_made_again_is_held_only_when_the_first_attempt_wrote_nothing() {
+    use lamella_cmsis_dap_rp2350::SWD_CLOCK_HZ;
+
+    let bytes = rp2350_image(1000);
+    for held_before in [false, true] {
+        let mut board = FakeRp2350::new();
+        if held_before {
+            board.flash[..bytes.len()].copy_from_slice(&bytes);
+        }
+        let (written, clocks, lines, board) =
+            write_rp2350_over(board, &bytes, Erase::Sectors, |clock_hz, board| {
+                let failing = if held_before { 1 } else { 2 };
+                board.fault_at_xip_read = (clock_hz == SWD_CLOCK_HZ).then_some(failing);
+            });
+        let report = written.expect("the write at the fallback clock");
+        assert_eq!(clocks.len(), 2, "{lines:?}");
+        assert_eq!(board.flash_ops.is_empty(), held_before, "{:?}", board.flash_ops);
+        assert_eq!(&board.flash[..bytes.len()], &bytes[..]);
+        assert!(lines.iter().any(|line| line.contains("image already matches")), "{lines:?}");
+        assert_eq!(report.held, held_before, "{lines:?}");
+    }
+}
+
+/// **EACH SPAN's COUNTS ARE THE WHOLE WRITE's**, over both attempts. The first attempt wrote two spans and failed
+/// as it read the second one back, so the next attempt finds all three on the board: two were written all the
+/// same, and the third, which the board held from the start, was not.
+#[test]
+fn a_write_made_again_counts_what_both_attempts_did_to_each_span() {
+    let bytes = rp2350_image(1000);
+    let mut board = FakeRp2350::with_flash(64 * 1024);
+    board.flash[0x8000..0x8000 + 500].copy_from_slice(&bytes[..500]);
+    let spans = [(0, &bytes[..]), (0x4000, &bytes[..700]), (0x8000, &bytes[..500])]
+        .map(|(offset, bytes)| lamella_cmsis_dap_rp2350::Span { offset, bytes, header: 0 });
+    board.fault_at_xip_read = Some(5);
+    let mut first = Rp2350Probe::new(board, 0x4c01_3477, "an RP2350");
+    let stopped = first.write_spans(&spans, &[], &Allow::Any);
+    assert!(matches!(stopped, Err(FlashError::Probe(ProbeError::Ack(_)))), "{stopped:?}");
+    let earlier = first.remembered();
+    assert_eq!(first.target.flash_ops.len(), 4, "{:?}", first.target.flash_ops);
+
+    let mut second = Rp2350Probe::new(first.target, 0x4c01_3477, "an RP2350").remembering(earlier);
+    let (_, written) = second.write_spans(&spans, &[], &Allow::Any).expect("the second attempt");
+    assert_eq!(second.target.flash_ops.len(), 4, "the second attempt only compared");
+    let counts: Vec<_> = written.iter().map(|span| (span.sectors_erased, span.bytes_programmed)).collect();
+    assert_eq!(counts, [(1, 1024), (1, 768), (0, 0)]);
 }
 
 /// **A TRANSFER FAULT AT THE FASTER CLOCK MAKES THE WHOLE WRITE AGAIN AT THE FALLBACK CLOCK**: one
@@ -6183,8 +6688,8 @@ fn an_rp2350_probe_write_reports_each_region_and_checks_its_hash() {
             ("extra".to_owned(), RegionOutcome::Held),
         ]
     );
-    assert!(!report.image_held, "the image was programmed");
     let shown = report.image.expect("the image's report");
+    assert!(!shown.held, "the image was programmed");
     assert_eq!((shown.base, shown.bytes, shown.verification), (XIP_BASE, 100, Verification::ReadBack));
 
     let held = [
@@ -6194,7 +6699,8 @@ fn an_rp2350_probe_write_reports_each_region_and_checks_its_hash() {
     ];
     let report = crate::rp2350_report(identity.clone(), mechanism, XIP_BASE, Some(&image[..100]), &regions, &order, &held)
         .expect("the report");
-    assert!(report.image_held, "the flash already held the image: nothing was erased or programmed");
+    let shown = report.image.expect("the image's report");
+    assert!(shown.held, "the flash already held the image: nothing was erased or programmed");
 
     let wrong = [region("radio", XIP_BASE + REGION_AT, [0xab; 32])];
     let why = crate::rp2350_report(identity, mechanism, XIP_BASE, None, &wrong, &crate::rp2350_order(None, &wrong), &written[..1])
@@ -6291,6 +6797,73 @@ fn a_network_stored_through_the_rp2350_route_lands_at_the_boards_place_and_the_b
     assert_eq!(board.log.last().map(String::as_str), Some("reset_and_run"), "{:?}", board.log);
 }
 
+/// **A WRITE WHOSE RESET CAUGHT THE CHIP BEFORE ITS LAST BOOT LOADED THE PARTITION TABLE LOADS THE
+/// TABLE ITSELF, AND WRITES.** The boot ROM permits no flash operation while its resident partition
+/// table is not loaded, a boot loads it only partway through, and the route catches its reset at the
+/// reset vector, before the boot ROM's first instruction. So a write made a moment after a reset
+/// would otherwise be refused at its first erase.
+#[test]
+fn an_rp2350_write_whose_reset_caught_the_chip_before_its_boot_loaded_the_partition_table_writes() {
+    let bytes = rp2350_image(3 * 4096);
+    let mut board = FakeRp2350::new();
+    board.partition_table_loaded = false;
+    let (outcome, board, lines) = rp2350_write(board, &bytes, Erase::Sectors);
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => panic!("{error}\n{:?}\n{lines:?}", board.log),
+    };
+    assert_eq!(report.verification, Verification::ReadBack);
+    assert_eq!(&board.flash[..bytes.len()], &bytes[..]);
+    assert_eq!(board.partition_table_loads, 1, "the table is loaded once, before the first flash_op");
+}
+
+/// **A NETWORK STORED THROUGH A PROBE A MOMENT AFTER A RESET LANDS TOO**: the session loads the boot
+/// ROM's partition table before its first flash operation, as a whole-image write does.
+#[test]
+fn a_network_stored_through_the_rp2350_route_on_a_chip_caught_before_its_boot_loaded_the_partition_table_lands() {
+    let mut board = settings_board();
+    board.partition_table_loaded = false;
+    let written = through_the_route(&mut board, |store| {
+        lamella_stored_settings::store(store, &stored_network(b"Home Net", b"hunter2hunter2"))
+    });
+    assert_eq!(written, RecordWrite::Written);
+    let at = SETTINGS_AT as usize;
+    assert_eq!(&board.flash[at..at + 4], b"LWFR", "format 1's magic at the first slot");
+    assert_eq!(board.partition_table_loads, 1, "the table is loaded once, before the first flash_op");
+}
+
+/// **A FLASH OPERATION THE BOOT ROM REFUSES IS NAMED BY WHAT THE BOOT ROM SAID**, not reported as
+/// something that timed out. The write stops there, and like every write that stops it leaves the
+/// chip halted rather than starting what may be a partly erased image. The next write does not need
+/// the chip started: it catches it again and loads the boot ROM's partition table itself.
+#[test]
+fn an_rp2350_write_the_boot_rom_refuses_names_the_boot_roms_status() {
+    let bytes = rp2350_image(4096);
+    let mut board = FakeRp2350::new();
+    board.refuse_flash_op = Some((-4_i32).cast_unsigned());
+    let (outcome, board, lines) = rp2350_write(board, &bytes, Erase::Sectors);
+    let error = outcome.expect_err("the boot ROM refused every flash operation").to_string();
+    assert!(error.contains("did not permit the flash operation"), "{error}");
+    assert!(!error.contains("timed out"), "{error}");
+    assert!(!board.log.iter().any(|line| line == "reset_and_run"), "{:?}\n{lines:?}", board.log);
+}
+
+/// **A WRITE WHOSE PARTITION TABLE THE BOOT ROM WILL NOT LOAD STOPS BEFORE ANY ERASE, AND SAYS WHY**:
+/// the boot ROM's status goes to the write's lines by number, the refusal says the table could not be
+/// loaded, nothing is erased or programmed, and the chip is left halted, like every write that stops.
+#[test]
+fn an_rp2350_write_whose_partition_table_the_boot_rom_will_not_load_stops_before_any_erase() {
+    let bytes = rp2350_image(4096);
+    let mut board = FakeRp2350::new();
+    board.refuse_partition_table = Some((-13_i32).cast_unsigned());
+    let (outcome, board, lines) = rp2350_write(board, &bytes, Erase::Sectors);
+    let error = outcome.expect_err("the boot ROM refused to load its partition table").to_string();
+    assert!(error.contains("could not load its partition table"), "{error}");
+    assert!(lines.iter().any(|line| line.contains("load_partition_table returned status -13")), "{lines:?}");
+    assert!(board.flash_ops.is_empty(), "nothing erased or programmed: {:?}", board.flash_ops);
+    assert!(!board.log.iter().any(|line| line == "reset_and_run"), "{:?}\n{lines:?}", board.log);
+}
+
 /// **THE NEW SLOT IS READ BACK BEFORE THE OLD ONE IS ERASED**, over the route as over memory: the
 /// second network is programmed into the other slot, read back through the XIP window, which shows
 /// the new page only because the session flushes the cache after its program, and only then is the
@@ -6368,6 +6941,49 @@ fn a_session_dropped_without_closing_starts_the_board_again() {
     drop(FlashSession::open(&mut board).expect("the session opens"));
     assert_eq!(board.log.last().map(String::as_str), Some("reset_and_run"), "{:?}", board.log);
     assert_eq!(board.ram.get(&BOOTLOCK_FLASH_OP), Some(&0), "the boot ROM's flash lock is released");
+}
+
+/// **A SESSION HOLDS CORE 1 IN RESET UNTIL IT STARTS THE BOARD AGAIN**, as a write does: closed, or
+/// dropped without closing. The network it stored reads back whole, although the board runs a
+/// program on core 1.
+#[test]
+fn a_session_holds_core_1_until_it_starts_the_board_again() {
+    let mut board = settings_board();
+    board.core1 = Core1::Running;
+    let written = through_the_route(&mut board, |store| {
+        lamella_stored_settings::store(store, &stored_network(b"Home Net", b"hunter2hunter2"))
+    });
+    assert_eq!(written, RecordWrite::Written);
+    let let_go = first_at(&board.log, |entry| entry == "core 1 out of reset");
+    let started = first_at(&board.log, |entry| entry == "reset_and_run");
+    assert!(let_go < started, "{:?}", board.log);
+    assert_eq!(board.core1, Core1::Waiting);
+
+    board.core1 = Core1::Running;
+    drop(FlashSession::open(&mut board).expect("the session opens"));
+    assert_eq!(board.core1, Core1::Waiting, "dropped without closing: {:?}", board.log);
+}
+
+/// A session starts the board's program once, as a write does, so a program that uses core 1 gets it.
+#[test]
+fn a_session_starts_the_program_once() {
+    let mut board = settings_board();
+    board.core1 = Core1::Running;
+    board.program_uses_core1 = true;
+    FlashSession::open(&mut board).expect("the session opens").close().expect("the board starts again");
+    started_once_with_core_1(&board);
+}
+
+/// A session that cannot hold core 1 does not open, and the board starts again.
+#[test]
+fn a_session_does_not_open_when_core_1_is_not_held() {
+    let mut board = settings_board();
+    board.core1 = Core1::Running;
+    board.core1_cannot_be_held = true;
+    let why = FlashSession::open(&mut board).err().expect("core 1 still runs").to_string();
+    assert!(why.contains("core 1 did not go into reset"), "{why}");
+    assert!(board.flash_ops.is_empty(), "{:?}", board.flash_ops);
+    assert_eq!(board.log.last().map(String::as_str), Some("reset_and_run"), "{:?}", board.log);
 }
 
 /// **AN ERASE THAT DOES NOT COMPLETE STOPS THE STORE AT ITS ERROR**, which names the place, and the

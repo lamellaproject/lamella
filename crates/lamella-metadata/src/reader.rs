@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::heaps::{StringsHeap, read_compressed_u32};
 use crate::image::{MetadataError, MetadataImage};
-use crate::layout::{LayoutError, TargetLayout, TypeLayout, layout_value_type};
+use crate::layout::{DeclaredLayout, LayoutError, TargetLayout, TypeLayout, layout_declared_value_type};
 use crate::pe::PeImage;
 use crate::rows::Tables;
 use crate::signature::{
@@ -1023,6 +1023,32 @@ impl<'a> Assembly<'a> {
         parse_type(blob).ok()
     }
 
+    /// The local-variable slots that a method body's `StandAloneSig` token describes (II.23.2.6), by slot number.
+    /// Empty for a token that names no local-variable signature.
+    #[must_use]
+    pub fn local_signature(&self, token: Token) -> Vec<LocalVar> {
+        if token.table() != table::STAND_ALONE_SIG {
+            return Vec::new();
+        }
+        self.tables
+            .row(table::STAND_ALONE_SIG, token.row())
+            .and_then(|row| self.image.blob().get(row.raw(0)).ok())
+            .and_then(|blob| parse_local_vars(blob).ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether a struct of the assembly that has instance fields declares a packing or a size for a sequential
+    /// layout ([`TypeDef::declared_layout`]).
+    #[must_use]
+    pub fn declares_a_struct_layout(&self) -> bool {
+        (1..=self.tables.row_count(table::CLASS_LAYOUT))
+            .filter_map(|index| self.tables.row(table::CLASS_LAYOUT, index))
+            .filter_map(|row| self.type_def(row.raw(2)))
+            .any(|type_def| {
+                type_def.declared_layout() != DeclaredLayout::default() && type_def.fields().any(|field| !field.is_static())
+            })
+    }
+
     /// [`Assembly::type_spec_signature`], and the required custom modifiers the `TypeSpec`'s blob
     /// applies ([`crate::signature::parse_type_with_modifiers`]).
     #[must_use]
@@ -1201,15 +1227,13 @@ impl<'a> Assembly<'a> {
         if token.table() != table::TYPE_DEF {
             return Err(LayoutError::UnresolvedValueType(token));
         }
-        let fields: Vec<SigType> = match self.type_def(token.row()) {
-            Some(type_def) => type_def
-                .fields()
-                .filter(|field| !field.is_static())
-                .filter_map(|field| field.signature())
-                .collect(),
-            None => return Err(LayoutError::UnresolvedValueType(token)),
-        };
-        layout_value_type(&fields, target, &|nested| match nested {
+        let type_def = self.type_def(token.row()).ok_or(LayoutError::UnresolvedValueType(token))?;
+        let fields: Vec<SigType> = type_def
+            .fields()
+            .filter(|field| !field.is_static())
+            .filter_map(|field| field.signature())
+            .collect();
+        layout_declared_value_type(&fields, type_def.declared_layout(), target, &|nested| match nested {
             SigType::ValueType(token) => self.value_type_layout(*token, target).ok(),
             _ => None,
         })
@@ -1480,20 +1504,35 @@ impl<'a> Assembly<'a> {
     /// number.
     #[must_use]
     pub fn tokens_with_attribute(&self, namespace: &str, name: &str) -> BTreeSet<Token> {
-        let owners = MethodOwners::new(*self);
-        let mut found = BTreeSet::new();
-        for index in 1..=self.tables.row_count(table::CUSTOM_ATTRIBUTE) {
-            let Some(row) = self.tables.row(table::CUSTOM_ATTRIBUTE, index) else {
-                continue;
-            };
-            let matches = self
-                .attribute_type(row.token(1), &owners)
-                .is_some_and(|declaring| declaring.namespace == namespace && declaring.name == name);
-            if matches {
-                found.insert(row.token(0));
-            }
+        self.attributes_of_type(namespace, name).map(|(parent, _)| parent).collect()
+    }
+
+    /// The value blob (II.23.3) of `[namespace.name]` on every token that carries it, read in the same one pass. Of several on
+    /// one token this keeps the first.
+    #[must_use]
+    pub fn attribute_values(&self, namespace: &str, name: &str) -> BTreeMap<Token, &'a [u8]> {
+        let mut found = BTreeMap::new();
+        for (parent, attribute) in self.attributes_of_type(namespace, name) {
+            found.entry(parent).or_insert(attribute.value);
         }
         found
+    }
+
+    /// Every attribute of the type `namespace`.`name` beside the token that carries it. An assembly applies an attribute type
+    /// through a few constructors and many rows, so the type of each constructor is resolved once.
+    fn attributes_of_type<'s>(
+        &'s self,
+        namespace: &'s str,
+        name: &'s str,
+    ) -> impl Iterator<Item = (Token, CustomAttribute<'a>)> + 's {
+        let owners = MethodOwners::new(*self);
+        let mut constructors: BTreeMap<Token, bool> = BTreeMap::new();
+        self.all_custom_attributes().filter(move |(_, attribute)| {
+            *constructors.entry(attribute.constructor).or_insert_with(|| {
+                self.attribute_type(attribute.constructor, &owners)
+                    .is_some_and(|declaring| declaring.namespace == namespace && declaring.name == name)
+            })
+        })
     }
 
     /// The single `string` argument of every assembly-level custom attribute of type
@@ -1993,6 +2032,43 @@ impl<'a> TypeDef<'a> {
             .map(|row| (row.raw(0), row.raw(1)))
     }
 
+    /// The packing and the size that the type declares for a sequential layout, in the form
+    /// [`layout_declared_value_type`] takes them. A type that declares neither gets the default, and so does one whose
+    /// layout is explicit, whose fields the sequential rule does not place, and a class, whose fields follow its
+    /// base's.
+    #[must_use]
+    pub fn declared_layout(&self) -> DeclaredLayout {
+        match self.class_layout() {
+            Some((packing, size)) if self.is_value_type() && !self.is_explicit_layout() => DeclaredLayout { packing, size },
+            _ => DeclaredLayout::default(),
+        }
+    }
+
+    /// How many values of its one field's type the struct has room for, when it declares a size: 8 for
+    /// `[StructLayout(LayoutKind.Sequential, Size = 32)] struct S { int A; }`. This is the form in which a
+    /// compiler writes a fixed-size buffer (`fixed int data[8];`): the field is the first element, and the
+    /// declared size makes room for the rest, which only a pointer reaches.
+    ///
+    /// 1 for every other type: a class, an explicit layout, a struct with no field or with several, one whose
+    /// field is no number of a fixed width, and one that declares no size or one that is not a whole number of
+    /// the field's.
+    #[must_use]
+    pub fn repeated_field_count(&self) -> u32 {
+        let mut fields = self.fields().filter(|field| !field.is_static());
+        let (Some(field), None) = (fields.next(), fields.next()) else {
+            return 1;
+        };
+        let width = match field.signature() {
+            Some(SigType::Boolean | SigType::I1 | SigType::U1) => 1,
+            Some(SigType::Char | SigType::I2 | SigType::U2) => 2,
+            Some(SigType::I4 | SigType::U4 | SigType::R4) => 4,
+            Some(SigType::I8 | SigType::U8 | SigType::R8) => 8,
+            _ => return 1,
+        };
+        let size = self.declared_layout().size;
+        if size > width && size.is_multiple_of(width) { size / width } else { 1 }
+    }
+
     /// Whether the type is sealed.
     #[must_use]
     pub fn is_sealed(&self) -> bool {
@@ -2063,10 +2139,16 @@ impl<'a> TypeDef<'a> {
     /// `InterfaceImpl` is a side table keyed by the implementing type, so this
     /// scans it for rows whose `Class` is this type.
     pub fn interfaces(&self) -> impl Iterator<Item = Token> + '_ {
+        self.interface_impls().map(|(_, interface)| interface)
+    }
+
+    /// [`TypeDef::interfaces`], each beside the token of its `InterfaceImpl` row, which is what an attribute about the implemented
+    /// interface is attached to.
+    pub fn interface_impls(&self) -> impl Iterator<Item = (Token, Token)> + '_ {
         let index = self.index;
         (1..=self.assembly.tables.row_count(table::INTERFACE_IMPL)).filter_map(move |row_index| {
             let row = self.assembly.tables.row(table::INTERFACE_IMPL, row_index)?;
-            (row.raw(0) == index).then(|| row.token(1))
+            (row.raw(0) == index).then(|| (Token::new(table::INTERFACE_IMPL, row_index), row.token(1)))
         })
     }
 
@@ -2179,6 +2261,12 @@ impl<'a> Event<'a> {
     pub fn name(&self) -> Option<&'a str> {
         let row = self.assembly.tables.row(table::EVENT, self.index)?;
         self.assembly.strings().get(row.raw(1)).ok()
+    }
+
+    /// The event's `Event` metadata token (II.22.13), the key under which its custom attributes are recorded.
+    #[must_use]
+    pub fn token(&self) -> Token {
+        Token::new(table::EVENT, self.index)
     }
 
     /// The event's delegate type, as a `TypeDefOrRef` token.
@@ -2424,14 +2512,9 @@ impl<'a> Method<'a> {
     /// `T*` the statement hands the program valid across a collection.
     #[must_use]
     pub fn local_variable_slots(&self) -> Vec<LocalVar> {
-        let Some(token) = self.body().and_then(|body| body.local_var_sig) else {
-            return Vec::new();
-        };
-        self.assembly
-            .tables
-            .row(table::STAND_ALONE_SIG, token.row())
-            .and_then(|row| self.assembly.image.blob().get(row.raw(0)).ok())
-            .and_then(|blob| parse_local_vars(blob).ok())
+        self.body()
+            .and_then(|body| body.local_var_sig)
+            .map(|token| self.assembly.local_signature(token))
             .unwrap_or_default()
     }
 

@@ -1,6 +1,7 @@
 //! The binder's type representation (ECMA-334 1st ed, clause 11).
 
 use crate::special::SpecialType;
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
@@ -111,6 +112,98 @@ impl AsRef<str> for TypeParameterSymbol {
     }
 }
 
+/// The names of a tuple type's elements in order, `None` for an element without one. A tuple of more than seven elements
+/// has all of them here, although its eighth type argument holds the rest of its elements.
+pub type TupleElementNames = [Option<Box<str>>];
+
+/// The type arguments of a constructed type. Those of a tuple type can also hold the names of its elements.
+///
+/// The names are not part of the type's identity: an identity conversion exists between two tuple types whose element names
+/// alone differ (ECMA-334 7th ed 10.2.2, Identity conversion). Two argument lists are therefore equal when their types are,
+/// and whatever finds a type by comparing it finds it under any names.
+#[derive(Debug, Clone)]
+pub struct TypeArguments {
+    types: Box<[TypeSymbol]>,
+    names: Option<Box<Box<TupleElementNames>>>,
+}
+
+impl TypeArguments {
+    /// The same arguments with `names` for the elements of the tuple type they belong to. A list that names no element
+    /// is the same as none.
+    #[must_use]
+    pub fn named(mut self, names: Vec<Option<Box<str>>>) -> Self {
+        self.names = names.iter().any(Option::is_some).then(|| Box::new(names.into_boxed_slice()));
+        self
+    }
+
+    /// The names of the elements, when these are the arguments of a tuple type that names one.
+    #[must_use]
+    pub fn names(&self) -> Option<&TupleElementNames> {
+        self.names.as_deref().map(|names| &**names)
+    }
+
+    /// Another argument for each of these, with the names kept. `types` has to have as many.
+    #[must_use]
+    pub fn replaced_by(&self, types: impl Into<Box<[TypeSymbol]>>) -> Self {
+        let types = types.into();
+        let names = if types.len() == self.types.len() { self.names.clone() } else { None };
+        TypeArguments { types, names }
+    }
+
+    /// Each argument as `close` gives it, with the names kept.
+    #[must_use]
+    pub fn map(&self, close: impl FnMut(&TypeSymbol) -> TypeSymbol) -> Self {
+        TypeArguments { types: self.types.iter().map(close).collect(), names: self.names.clone() }
+    }
+
+    /// The arguments without the names.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<TypeSymbol> {
+        self.types.into_vec()
+    }
+}
+
+impl PartialEq for TypeArguments {
+    fn eq(&self, other: &Self) -> bool {
+        self.types == other.types
+    }
+}
+
+impl Eq for TypeArguments {}
+
+impl core::ops::Deref for TypeArguments {
+    type Target = [TypeSymbol];
+    fn deref(&self) -> &[TypeSymbol] {
+        &self.types
+    }
+}
+
+impl core::ops::DerefMut for TypeArguments {
+    fn deref_mut(&mut self) -> &mut [TypeSymbol] {
+        &mut self.types
+    }
+}
+
+impl<T: Into<Box<[TypeSymbol]>>> From<T> for TypeArguments {
+    fn from(types: T) -> Self {
+        TypeArguments { types: types.into(), names: None }
+    }
+}
+
+impl FromIterator<TypeSymbol> for TypeArguments {
+    fn from_iter<I: IntoIterator<Item = TypeSymbol>>(types: I) -> Self {
+        TypeArguments { types: types.into_iter().collect(), names: None }
+    }
+}
+
+impl<'a> IntoIterator for &'a TypeArguments {
+    type Item = &'a TypeSymbol;
+    type IntoIter = core::slice::Iter<'a, TypeSymbol>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.types.iter()
+    }
+}
+
 /// A type, as the binder understands it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeSymbol {
@@ -130,7 +223,7 @@ pub enum TypeSymbol {
         /// The generic definition's dotted name, as [`TypeSymbol::Named`] carries one.
         definition: Box<[Box<str>]>,
         /// The type arguments, in declaration order; at least one.
-        arguments: Box<[TypeSymbol]>,
+        arguments: TypeArguments,
     },
     /// An array type: `rank` dimensions of `element` (`int[]` is rank 1,
     /// `int[,]` rank 2).
@@ -216,6 +309,110 @@ impl TypeSymbol {
         self
     }
 
+    /// The names of this tuple type's elements. `None` for a tuple type that names none, and for every other type.
+    #[must_use]
+    pub fn tuple_element_names(&self) -> Option<&TupleElementNames> {
+        match self {
+            TypeSymbol::Instantiation { arguments, .. } => arguments.names(),
+            _ => None,
+        }
+    }
+
+    /// This tuple type with `names` for its elements.
+    #[must_use]
+    pub fn with_tuple_element_names(self, names: Vec<Option<Box<str>>>) -> TypeSymbol {
+        match self {
+            TypeSymbol::Instantiation { definition, arguments } => {
+                TypeSymbol::Instantiation { definition, arguments: arguments.named(names) }
+            }
+            other => other,
+        }
+    }
+
+    /// This type with the element names of `written`, the tuple type as its declaration has it. Finding the definition that a
+    /// type names builds the type again.
+    #[must_use]
+    pub(crate) fn with_names_of(self, written: &TypeSymbol) -> TypeSymbol {
+        match written.tuple_element_names() {
+            Some(names) => self.with_tuple_element_names(names.to_vec()),
+            None => self,
+        }
+    }
+
+    /// This type with `names` for the elements of the tuple types in it, taken in the order in which metadata has them: those of a
+    /// tuple type, and after them those of the types that it is made of, one type argument after the other.
+    ///
+    /// A tuple type of more than seven elements names all of them, and its eighth type argument, the tuple of the others, takes a
+    /// name for each of those again.
+    #[must_use]
+    pub(crate) fn with_names_in_order(&self, names: &mut dyn Iterator<Item = Option<Box<str>>>) -> TypeSymbol {
+        match self {
+            TypeSymbol::Instantiation { definition, arguments } => {
+                let own: Vec<_> = match crate::bound::tuple_arity(self) {
+                    Some(count) => (0..count).map_while(|_| names.next()).collect(),
+                    None => Vec::new(),
+                };
+                let arguments = arguments.map(|argument| argument.with_names_in_order(names));
+                TypeSymbol::Instantiation { definition: definition.clone(), arguments: arguments.named(own) }
+            }
+            TypeSymbol::Array { element, rank } => element.with_names_in_order(names).into_array(*rank),
+            TypeSymbol::Pointer(element) => TypeSymbol::Pointer(Box::new(element.with_names_in_order(names))),
+            TypeSymbol::ByRef(element) => TypeSymbol::ByRef(Box::new(element.with_names_in_order(names))),
+            TypeSymbol::Special(_) | TypeSymbol::Named(_) | TypeSymbol::Parameter(_) | TypeSymbol::Error => self.clone(),
+        }
+    }
+
+    /// Whether a tuple type that names an element stands anywhere in this type.
+    #[must_use]
+    pub fn has_tuple_names(&self) -> bool {
+        match self {
+            TypeSymbol::Instantiation { arguments, .. } => {
+                arguments.names().is_some() || arguments.iter().any(TypeSymbol::has_tuple_names)
+            }
+            TypeSymbol::Array { element, .. } | TypeSymbol::Pointer(element) | TypeSymbol::ByRef(element) => {
+                element.has_tuple_names()
+            }
+            TypeSymbol::Special(_) | TypeSymbol::Named(_) | TypeSymbol::Parameter(_) | TypeSymbol::Error => false,
+        }
+    }
+
+    /// This type with the tuple element names that it and `other` agree on. The two are the same type, and an expression
+    /// takes its type from both: the arms of a conditional, the elements of an array, the arguments that one type parameter
+    /// is inferred from.
+    #[must_use]
+    pub fn merge_tuple_names(&self, other: &TypeSymbol) -> TypeSymbol {
+        match (self, other) {
+            (
+                TypeSymbol::Instantiation { definition, arguments },
+                TypeSymbol::Instantiation { arguments: others, .. },
+            ) if arguments.len() == others.len() => {
+                let mut pairs = others.iter();
+                let merged = arguments.map(|argument| {
+                    pairs.next().map_or_else(|| argument.clone(), |other| argument.merge_tuple_names(other))
+                });
+                let agreed = match (arguments.names(), others.names()) {
+                    (Some(names), Some(others)) if names.len() == others.len() => names
+                        .iter()
+                        .zip(others)
+                        .map(|(name, other)| if name == other { name.clone() } else { None })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                TypeSymbol::Instantiation { definition: definition.clone(), arguments: merged.named(agreed) }
+            }
+            (TypeSymbol::Array { element, rank }, TypeSymbol::Array { element: other, .. }) => {
+                element.merge_tuple_names(other).into_array(*rank)
+            }
+            (TypeSymbol::Pointer(element), TypeSymbol::Pointer(other)) => {
+                TypeSymbol::Pointer(Box::new(element.merge_tuple_names(other)))
+            }
+            (TypeSymbol::ByRef(element), TypeSymbol::ByRef(other)) => {
+                TypeSymbol::ByRef(Box::new(element.merge_tuple_names(other)))
+            }
+            _ => self.clone(),
+        }
+    }
+
     /// Whether this is `void`.
     #[must_use]
     pub fn is_void(&self) -> bool {
@@ -253,7 +450,26 @@ pub(crate) fn is_nullable(definition: &[Box<str>], arguments: &[TypeSymbol]) -> 
 /// produce one it takes it from there rather than growing a second implementation here.
 impl fmt::Display for TypeSymbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_type(f, self, &|_| 0)
+        write_type(f, self, &|_| 0, IdentifierStyle::Plain)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IdentifierStyle {
+    Plain,
+    EscapeKeywords,
+}
+
+impl IdentifierStyle {
+    // Escape identifiers while the writer can still distinguish a declared
+    // name such as `@int` from the predefined type `int` (ECMA-334 2nd ed
+    // 9.4.2, Identifiers).
+    pub(crate) fn identifier(self, name: &str) -> Cow<'_, str> {
+        if matches!(self, Self::EscapeKeywords) && lamella_syntax::token::Keyword::from_text(name).is_some() {
+            Cow::Owned(alloc::format!("@{name}"))
+        } else {
+            Cow::Borrowed(name)
+        }
     }
 }
 
@@ -269,17 +485,18 @@ pub(crate) fn write_type(
     f: &mut dyn fmt::Write,
     ty: &TypeSymbol,
     namespace_parts: &dyn Fn(&TypeSymbol) -> usize,
+    style: IdentifierStyle,
 ) -> fmt::Result {
     match ty {
         TypeSymbol::Special(special) => f.write_str(special.keyword()),
-        TypeSymbol::Parameter(parameter) => f.write_str(&parameter.name),
+        TypeSymbol::Parameter(parameter) => f.write_str(&style.identifier(&parameter.name)),
         TypeSymbol::Named(parts) => {
             let first = namespace_parts(ty).min(parts.len().saturating_sub(1));
             for (index, part) in parts.iter().enumerate().skip(first) {
                 if index > first {
                     f.write_str(".")?;
                 }
-                f.write_str(part)?;
+                f.write_str(&style.identifier(part))?;
             }
             Ok(())
         }
@@ -287,7 +504,7 @@ pub(crate) fn write_type(
             definition,
             arguments,
         } if is_nullable(definition, arguments) => {
-            write_type(f, &arguments[0], namespace_parts)?;
+            write_type(f, &arguments[0], namespace_parts, style)?;
             f.write_str("?")
         }
         TypeSymbol::Instantiation {
@@ -307,14 +524,14 @@ pub(crate) fn write_type(
                     if index > first {
                         f.write_str(".")?;
                     }
-                    f.write_str(&crate::symbols::unmangled_type_name(part))?;
+                    f.write_str(&style.identifier(&crate::symbols::unmangled_type_name(part)))?;
                     if taken < end {
                         f.write_str("<")?;
                         for (position, argument) in arguments[taken..end].iter().enumerate() {
                             if position > 0 {
                                 f.write_str(", ")?;
                             }
-                            write_type(f, argument, namespace_parts)?;
+                            write_type(f, argument, namespace_parts, style)?;
                         }
                         f.write_str(">")?;
                     }
@@ -324,7 +541,7 @@ pub(crate) fn write_type(
             Ok(())
         }
         TypeSymbol::Array { element, rank } => {
-            write_type(f, element, namespace_parts)?;
+            write_type(f, element, namespace_parts, style)?;
             f.write_str("[")?;
             for _ in 1..*rank {
                 f.write_str(",")?;
@@ -332,12 +549,12 @@ pub(crate) fn write_type(
             f.write_str("]")
         }
         TypeSymbol::Pointer(element) => {
-            write_type(f, element, namespace_parts)?;
+            write_type(f, element, namespace_parts, style)?;
             f.write_str("*")
         }
         TypeSymbol::ByRef(element) => {
             f.write_str("ref ")?;
-            write_type(f, element, namespace_parts)
+            write_type(f, element, namespace_parts, style)
         }
         TypeSymbol::Error => f.write_str("<error>"),
     }

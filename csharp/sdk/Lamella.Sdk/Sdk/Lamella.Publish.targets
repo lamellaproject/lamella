@@ -1,6 +1,9 @@
 <!--
   What dotnet publish writes for a lamella1.0 program: the image a board takes, for the board the project names, with
-  nothing else in the publish folder. Sdk.targets imports this file for a lamella1.0 build alone.
+  its manifest. When the image holds the firmware of the board's Wi-Fi chip, because the program uses the network,
+  THIRD-PARTY-NOTICES.txt is published beside it: that firmware's license has to go with every copy of it. A flash
+  region that the board's package declares is published too (Lamella.Boards.targets), and nothing else is in the
+  publish folder. Sdk.targets imports this file for a lamella1.0 build alone.
 
   With LamellaPublishAot true, as PublishAot is unless the project says otherwise, the image is the native one: the
   program compiled ahead of time and linked for the board, as a linked ELF that also carries the program's debug
@@ -14,7 +17,11 @@
   <!-- The image, written under the intermediate output folder by the lamella tool and published in
        place of the assembly and its libraries, which the image carries. The tool is given the
        compile's inputs, the board, the assembly the build made, the format, and the build kind as the
-       project's Optimize, which the C# compiler reads: a Debug build is not optimized. -->
+       project's Optimize, which the C# compiler reads: a Debug build is not optimized. The tool writes
+       the notices beside the image when the image holds the Wi-Fi chip's firmware, which only the tool
+       can tell. The ones that an earlier publish left are deleted first, so a program that no longer
+       uses the network publishes none, and .NET's own publish then deletes the older copy in the
+       publish folder, as it deletes every file that it published before and publishes no longer. -->
   <Target Name="_LamellaPublishImage"
           AfterTargets="ComputeResolvedFilesToPublishList"
           DependsOnTargets="_LamellaPublishNeedsBoard;_LamellaCheckTool;_LamellaCompileInputs">
@@ -25,6 +32,7 @@
       <_LamellaImageModel Condition="'$(LamellaPublishAot)' == 'true'">a native image</_LamellaImageModel>
       <_LamellaImageName>$(AssemblyName).$(_LamellaImageFormat)</_LamellaImageName>
       <_LamellaImage>$(_LamellaIntermediateDir)$(_LamellaImageName)</_LamellaImage>
+      <_LamellaImageNotices>$(_LamellaIntermediateDir)THIRD-PARTY-NOTICES.txt</_LamellaImageNotices>
       <_LamellaPublishInputsFile>$(_LamellaIntermediateDir)lamella.publish.txt</_LamellaPublishInputsFile>
     </PropertyGroup>
     <ItemGroup>
@@ -36,7 +44,7 @@
     </ItemGroup>
     <Message Importance="high" Text="$(MSBuildProjectName) publishes for $(LamellaTargetBoard) as $(_LamellaImageModel), $(_LamellaImageName)." />
     <WriteLinesToFile File="$(_LamellaPublishInputsFile)" Lines="@(_LamellaPublishInput)" Overwrite="true" />
-    <Delete Files="$(_LamellaImage);$(_LamellaImage).manifest.json" />
+    <Delete Files="$(_LamellaImage);$(_LamellaImage).manifest.json;$(_LamellaImageNotices)" />
     <LamellaRunProgram Program="$(_LamellaTool)"
                        Arguments="build;--msbuild-publish;$(_LamellaPublishInputsFile)"
                        EnvironmentVariables="LAMELLA_REF_DIR=$(LamellaRefDir);LAMELLA_RUNTIME_SUPPORT_DIR=$(LamellaRuntimeSupportDir)"
@@ -46,7 +54,19 @@
       <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" />
       <ResolvedFileToPublish Include="$(_LamellaImage)" RelativePath="$(_LamellaImageName)" CopyToPublishDirectory="PreserveNewest" />
       <ResolvedFileToPublish Include="$(_LamellaImage).manifest.json" RelativePath="$(_LamellaImageName).manifest.json" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(_LamellaImage).manifest.json')" />
+      <ResolvedFileToPublish Include="$(_LamellaImageNotices)" RelativePath="THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" Condition="Exists('$(_LamellaImageNotices)')" />
     </ItemGroup>
+  </Target>
+
+  <!-- What the person who publishes is told about the notices, once they are in the publish folder: the sentence that
+       lamella build says, with the file's name there. It is a message and no warning, because nothing is wrong. An
+       interactive terminal shows it only at the verbosity detailed, and the file is in the folder either way. A run and
+       a debug session publish their image as well (Lamella.Run.targets) and say nothing, because that image goes to
+       the user's own board. -->
+  <Target Name="_LamellaPublishLicense" AfterTargets="Publish" Condition="'$(_LamellaPublishesForRun)' != 'true'">
+    <Message Condition="'$(_LamellaImageNotices)' != '' and Exists('$(_LamellaImageNotices)')"
+             Importance="high"
+             Text="License: the image holds the Wi-Fi chip's firmware. If you distribute the image, include that firmware's license: $([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', 'THIRD-PARTY-NOTICES.txt'))" />
   </Target>
 
 </Project>

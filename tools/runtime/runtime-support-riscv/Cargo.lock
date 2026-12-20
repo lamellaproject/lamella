@@ -15,12 +15,17 @@ name = "lamella-decimal"
 version = "0.6.0"
 
 [[package]]
+name = "lamella-gc"
+version = "0.6.0"
+
+[[package]]
 name = "lamella-runtime-support-riscv"
 version = "0.0.0"
 dependencies = [
  "lamella-alloc",
  "lamella-board-buses",
  "lamella-decimal",
+ "lamella-gc",
  "lamella-softmath",
 ]
 

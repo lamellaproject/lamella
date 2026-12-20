@@ -1,9 +1,7 @@
 # PARTS table for the STM32L0x3 family, category 3 (STM32L053x). Every row is an ORDERABLE variant.
 #
-# This is a different family from csp/stm32l0, and the manual is the reason. csp/stm32l0 is the
-# L0x1 line, read from RM0377 and scoped to category 1. This is the L0x3 line, read from RM0367,
-# and it is category 3. Two reference manuals and two datasheets, which is the split
-# csp/stm32u585's header states as the rule: a family owns one of each.
+# This is the L0x3 line, category 3, described by RM0367. csp/stm32l0 is the L0x1 line, category
+# 1, described by RM0377.
 #
 # And the difference is not cosmetic. RM0367 table 2 gives category 3 GPIOA, GPIOB and GPIOC FULL,
 # plus GPIOD[2] and GPIOH[0:1], where RM0377 gives category 1 GPIOB as [0:9] and GPIOC as [14:15]
@@ -17,7 +15,7 @@ family = "stm32l053"
 sources = [
     "STM32L053C6/C8/R6/R8 datasheet DS10152 Rev 10: table 15 (pin definitions) LQFP64 column for the pad set, and the feature list for 64 Kbytes of flash, 8 Kbytes of SRAM and 2 Kbytes of data EEPROM",
     "STM32L0x3 reference manual RM0367 Rev 8 table 1 (memory density), which places STM32L053x in category 3 at 32 and 64 Kbytes, and table 2 (overview of features per category) for what category 3 carries",
-    "A read of the part on a NUCLEO-L053R8: F_SIZE reports 64 Kbytes, and the SRAM was bounded from both sides at 0x20000000-0x20001FFF, which is 8 Kbytes exactly",
+    "A read of the part itself: F_SIZE reports 64 Kbytes, and the SRAM was bounded from both sides at 0x20000000-0x20001FFF, which is 8 Kbytes exactly",
 ]
 notes = [
     "RAM is 8 Kbytes and it is MEASURED rather than relayed. RM0367 has the same defect RM0377 does -- its only sizing sentence is a line-wide ceiling, 'up to 20 Kbytes of static SRAM' -- so the manual cannot settle a part. The datasheet feature line and a both-sides-bounded read on silicon agree on 8.",
@@ -39,6 +37,6 @@ device_id_reg = 0x40015800
 device_id_mask = 0xFFF
 device_id = 0x417
 device_id_identifies = "class"
-identity_source = "Read from a NUCLEO-L053R8 over SWD with the core still running: DBGMCU_IDCODE sits at the peripheral address 0x40015800 on this line, with DEV_ID in bits 11:0 (RM0367 33.4.1). IDENTIFIES A CLASS RATHER THAN A PART: 0x417 is ST product category 3, which covers the STM32L051 of RM0377 and the STM32L053 of RM0367 alike. The category is the safety-relevant reading rather than a label -- it is category 3 where a program to an unerased word is PERFORMED rather than discarded. No DP IDCODE is stated: the 0x0bc11477 value was read from an STM32L073Z-EVAL, and a value read from one part is not a fact about another."
+identity_source = "DBGMCU_IDCODE sits at the peripheral address 0x40015800 on this line, with DEV_ID in bits 11:0 (RM0367 33.4.1). IDENTIFIES A CLASS RATHER THAN A PART: 0x417 is ST product category 3, which covers the STM32L051 of RM0377 and the STM32L053 of RM0367 alike. The category is the safety-relevant reading rather than a label -- it is category 3 where a program to an unerased word is PERFORMED rather than discarded. No DP IDCODE is stated: the 0x0bc11477 value was read from an STM32L073, and a value read from one part is not a fact about another."
 pins = ["PA0-PA15", "PB0-PB15", "PC0-PC15", "PD2", "PH0-PH1"]
-source = "DS10152 Rev 10 table 15, LQFP64 pin-number column, for the 51-pad set. Flash 64 Kbytes and RAM 8 Kbytes from the datasheet feature list, both corroborated on silicon -- F_SIZE reads 64 Kbytes and the SRAM was bounded at 0x20000000-0x20001FFF. RM0367 table 1 places STM32L053x in category 3. This is the part on the NUCLEO-L053R8: UM1724 names it STM32L053R8T6 explicitly and states its package in its own words, an STM32 microcontroller in an LQFP64 package. The core is an Arm Cortex-M0+."
+source = "DS10152 Rev 10 table 15, LQFP64 pin-number column, for the 51-pad set. Flash 64 Kbytes and RAM 8 Kbytes from the datasheet feature list, both corroborated on silicon -- F_SIZE reads 64 Kbytes and the SRAM was bounded at 0x20000000-0x20001FFF. RM0367 table 1 places STM32L053x in category 3. The core is an Arm Cortex-M0+."

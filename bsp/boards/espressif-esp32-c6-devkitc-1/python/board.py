@@ -59,3 +59,9 @@ PLANS = {
 # own idiom.
 DEVICES = {
 }
+
+# Memory regions the board fits. A region with a "controller" does not exist until
+# that instance is brought up; touching it first is a bus fault, not a wrong value.
+MEMORY = {
+    "flash": {"kind": "flash", "size": 0x800000, "optional": False},
+}

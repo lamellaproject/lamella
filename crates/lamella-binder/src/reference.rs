@@ -5,8 +5,8 @@ use crate::declaration::real_constant;
 use crate::special::SpecialType;
 use crate::symbols::{
     TypeParameterConstraints,
-    Accessibility, EventSymbol, FieldSymbol, MethodSymbol, Model, PropertySymbol, TypeInfo,
-    TypeKind, Variance,
+    Accessibility, AttributeClassMetadata, EventSymbol, FieldSymbol, MethodSymbol, Model, PropertySymbol, TypeInfo,
+    ObsoleteMember, ObsoleteTarget, ObsoleteUse, TypeKind, Variance,
 };
 use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
@@ -74,14 +74,18 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
         "System.Runtime.CompilerServices",
         "IsByRefLikeAttribute",
     );
+    let (mut attribute_classes, mut obsolete) = attribute_class_metadata(assembly, &by_ref_like);
     let readonly = assembly.tokens_with_attribute("System.Runtime.CompilerServices", "IsReadOnlyAttribute");
     let constants = assembly.constants();
-    // Accessor identity comes from metadata associations, not a get_/set_ naming convention.
-    let accessor_methods: BTreeSet<u32> =
+    let decimal_constants = decimal_field_constants(assembly);
+    let tuple_names = tuple_names(assembly);
+    // Keep the associated property or event so that its attributes stay
+    // separate from the accessor's (ECMA-335 1st ed II.21.26, MethodSemantics : 0x18).
+    let accessor_methods: BTreeMap<u32, Token> =
         (1..=assembly.tables().row_count(table::METHOD_SEMANTICS))
             .filter_map(|row| assembly.tables().row(table::METHOD_SEMANTICS, row))
             .filter(|row| row.raw(0) & 0x001B != 0) // Getter, setter, event add or remove.
-            .map(|row| row.raw(1))
+            .map(|row| (row.raw(1), row.token(2)))
             .collect();
     for type_def in assembly.type_defs() {
         let token = type_def.token();
@@ -103,10 +107,16 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
             &by_ref_like,
             &readonly,
             &constants,
+            &decimal_constants,
+            &tuple_names,
             &accessor_methods,
+            &mut obsolete,
             internals_visible,
         ) {
             let mut info = info;
+            if let Some(attributes) = attribute_classes.remove(&token) {
+                info.attribute_class = attributes;
+            }
             if !own_parameters.is_empty() {
                 let owner = type_def.token().row() << 1;
                 info.type_parameter_variance = (0..own_parameters.len())
@@ -131,6 +141,135 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
             .is_some_and(|object| !object.is_interface() && object.extends().is_nil())
     });
     model.record_array_bases(core_library);
+}
+
+/// The element names that an assembly records for the tuple types in its declarations, by the declaration.
+type TupleNames = BTreeMap<Token, Vec<Option<Box<str>>>>;
+
+/// Reads every `[TupleElementNames]`. A signature says `System.ValueTuple<...>` and nothing about names (ECMA-334 7th ed 8.3.11, Tuple
+/// types), so the compiler that wrote the assembly put them there.
+fn tuple_names(assembly: &Assembly) -> TupleNames {
+    use lamella_metadata::{AttrArg, decode_custom_attribute, signature::element};
+
+    let strings = [SigType::SzArray(Box::new(SigType::String))];
+    assembly
+        .attribute_values("System.Runtime.CompilerServices", "TupleElementNamesAttribute")
+        .into_iter()
+        .filter_map(|(declaration, value)| {
+            let decoded = decode_custom_attribute(value, &strings, &|_| element::I4)?;
+            let [AttrArg::Array(_, names)] = decoded.fixed.as_slice() else {
+                return None;
+            };
+            let names = names.iter().map(|name| match name {
+                AttrArg::Str(name) => Some((*name).into()),
+                _ => None,
+            });
+            Some((declaration, names.collect()))
+        })
+        .collect()
+}
+
+fn with_tuple_names(ty: TypeSymbol, names: &TupleNames, declaration: Token) -> TypeSymbol {
+    match names.get(&declaration) {
+        Some(names) => ty.with_names_in_order(&mut names.iter().cloned()),
+        None => ty,
+    }
+}
+
+// The parent token identifies the declaration. The constructor identifies
+// the attribute class and gives the types of its fixed arguments
+// (ECMA-335 1st ed II.21.10, CustomAttribute : 0x0C, and II.22.3, Custom Attributes).
+fn attribute_class_metadata(
+    assembly: &Assembly,
+    by_ref_like: &BTreeSet<Token>,
+) -> (BTreeMap<Token, AttributeClassMetadata>, BTreeMap<Token, ObsoleteUse>) {
+    use lamella_metadata::{AttrArg, decode_custom_attribute, signature::element};
+
+    let owners = assembly.method_owners();
+    let mut result = BTreeMap::<Token, AttributeClassMetadata>::new();
+    let mut obsolete = Vec::new();
+    let mut guards = BTreeMap::new();
+    for (parent, attribute) in assembly.all_custom_attributes() {
+        if !matches!(parent.table(),
+            table::TYPE_DEF | table::FIELD | table::METHOD_DEF | table::PROPERTY | table::EVENT
+        ) {
+            continue;
+        }
+        let Some(ctor) = owners.resolve_method(attribute.constructor) else {
+            continue;
+        };
+        if ctor.name != Some(".ctor") {
+            continue;
+        }
+        let Some(signature) = ctor.signature else { continue };
+        let parameters = signature.parameters.as_slice();
+        match (parent.table(), ctor.declaring_type, parameters) {
+            (table::TYPE_DEF, Some(TypeName { namespace: "System", name: "AttributeUsageAttribute" }),
+             [SigType::ValueType(targets)])
+                if matches!(assembly.type_token_name(*targets), Some(TypeName {
+                    namespace: "System", name: "AttributeTargets",
+                })) =>
+            {
+                if let Some(usage) = decode_custom_attribute(attribute.value, parameters, &|_| element::I4)
+                    && let [AttrArg::Int(targets)] = usage.fixed.as_slice()
+                {
+                    result.entry(parent).or_default().usage = Some(crate::symbols::AttributeUsage {
+                        targets: *targets as u32,
+                        allow_multiple: usage.named.iter().any(|arg| {
+                            !arg.is_field && arg.name == "AllowMultiple" && arg.value == AttrArg::Bool(true)
+                        }),
+                    });
+                }
+            }
+            (table::TYPE_DEF, Some(TypeName { namespace: "System.Diagnostics", name: "ConditionalAttribute" }),
+             [SigType::String]) =>
+            {
+                if let Some(condition) = decode_custom_attribute(attribute.value, parameters, &|_| element::I4)
+                    && let [AttrArg::Str(symbol)] = condition.fixed.as_slice()
+                {
+                    result.entry(parent).or_default().conditions.push((*symbol).into());
+                }
+            }
+            // The error flag is independent of a null or empty message
+            // (ECMA-334 2nd ed 24.4.3, The Obsolete attribute).
+            (_, Some(TypeName { namespace: "System", name: "ObsoleteAttribute" }),
+             [] | [SigType::String] | [SigType::String, SigType::Boolean]) =>
+            {
+                if let Some(value) = decode_custom_attribute(attribute.value, parameters, &|_| element::I4) {
+                    let message = match value.fixed.first() {
+                        Some(AttrArg::Str(text)) => Some((*text).into()),
+                        _ => None,
+                    };
+                    let error = matches!(value.fixed.get(1), Some(AttrArg::Bool(true)));
+                    obsolete.push((parent, ObsoleteUse { message, error }));
+                }
+            }
+            (_, Some(TypeName {
+                namespace: "System.Runtime.CompilerServices", name: "CompilerFeatureRequiredAttribute",
+            }), [SigType::String]) => {
+                let Some(value) = decode_custom_attribute(attribute.value, parameters, &|_| element::I4)
+                    else { continue };
+                let message = match value.fixed.as_slice() {
+                    [AttrArg::Str("RefStructs")] if by_ref_like.contains(&parent) =>
+                        "Types with embedded references are not supported in this version of your compiler.",
+                    [AttrArg::Str("RequiredMembers")] if parent.table() == table::METHOD_DEF
+                        && assembly.method(parent.row()).and_then(|m| m.name()) == Some(".ctor") =>
+                        "Constructors of types with required members are not supported in this version of your compiler.",
+                    _ => continue,
+                };
+                guards.insert(parent, message);
+            }
+            _ => {}
+        }
+    }
+    // A feature guard, as .NET's compilers write it, pairs CompilerFeatureRequired
+    // with an Obsolete error to keep older compilers from using the declaration.
+    // Match the exact error on the same token after reading both attributes in
+    // either order. Keep any separate warning or error from the author.
+    let obsolete = obsolete.into_iter().filter(|(parent, value)| {
+        !value.error || !guards.get(parent).is_some_and(|text| value.message.as_deref() == Some(*text))
+    }).collect();
+    (result, obsolete)
 }
 
 /// Turns one imported parameter's `(flags, constraint tokens)` into the binder's model.
@@ -205,6 +344,18 @@ fn enclosing_full_name(type_def: &lamella_metadata::TypeDef) -> Option<Box<str>>
     })
 }
 
+fn import_obsolete_named(
+    info: &mut TypeInfo,
+    obsolete: &mut BTreeMap<Token, ObsoleteUse>,
+    token: Token,
+    kind: ObsoleteMember,
+    name: &str,
+) {
+    if let Some(value) = obsolete.remove(&token) {
+        info.obsolete.push((ObsoleteTarget::Named(kind, name.into()), value));
+    }
+}
+
 fn type_info(
     assembly: &Assembly,
     type_def: &lamella_metadata::TypeDef,
@@ -219,9 +370,14 @@ fn type_info(
     by_ref_like: &BTreeSet<lamella_token::Token>,
     readonly: &BTreeSet<Token>,
     constants: &BTreeMap<lamella_token::Token, ConstantValue>,
-    accessor_methods: &BTreeSet<u32>,
+    decimal_constants: &BTreeMap<Token, Literal>,
+    tuple_names: &TupleNames,
+    accessor_methods: &BTreeMap<u32, Token>,
+    obsolete: &mut BTreeMap<Token, ObsoleteUse>,
     internals_visible: bool,
 ) -> Option<TypeInfo> {
+    use ObsoleteMember::*;
+
     let TypeName { namespace, name } = type_def.name()?;
     if name == "<Module>" {
         return None;
@@ -238,7 +394,8 @@ fn type_info(
     let extends = type_def.extends();
     let base = (!extends.is_nil())
         .then(|| signature_token_type(assembly, extends, &[], own_parameters))
-        .filter(|symbol| !symbol.is_error());
+        .filter(|symbol| !symbol.is_error())
+        .map(|symbol| with_tuple_names(symbol, tuple_names, type_def.token()));
     // Every enum type derives from the class System.Enum (ECMA-334 2nd ed 21.4),
     // which is not itself an enum type (ECMA-334 4th ed 21.4; C# 3.0 spec, 14.4;
     // C# 4.0 spec, 14.4; ECMA-334 5th ed 19.5; 6th ed 18.5; 7th ed 19.5).
@@ -260,6 +417,9 @@ fn type_info(
     };
 
     let mut info = TypeInfo::new(namespace, name, kind);
+    if let Some(value) = obsolete.remove(&type_def.token()) {
+        info.obsolete.push((ObsoleteTarget::Type, value));
+    }
     info.is_external = true;
     info.internals_visible = internals_visible;
     info.is_sealed = type_def.is_sealed();
@@ -272,10 +432,10 @@ fn type_info(
         info.bases.push(base.clone());
         info.base = Some(base);
     }
-    for interface in type_def.interfaces() {
+    for (implementation, interface) in type_def.interface_impls() {
         let symbol = signature_token_type(assembly, interface, &[], own_parameters);
         if !symbol.is_error() {
-            info.bases.push(symbol);
+            info.bases.push(with_tuple_names(symbol, tuple_names, implementation));
         }
     }
     for field in type_def.fields() {
@@ -290,14 +450,30 @@ fn type_info(
             continue;
         }
         if let (Some(field_name), Some(signature)) = (field.name(), field.signature()) {
+            import_obsolete_named(&mut info, obsolete, field.token(), Field, field_name);
+            let ty = with_tuple_names(
+                sigtype_to_symbol(assembly, &signature, &[], own_parameters),
+                tuple_names,
+                field.token(),
+            );
             let constant = constants
                 .get(&field.token())
                 .cloned()
-                .and_then(constant_to_literal);
+                .and_then(constant_to_literal)
+                .or_else(|| {
+                    // This importer reads DecimalConstantAttribute as a constant only
+                    // on a static initonly field: Static and InitOnly set, Literal clear
+                    // (ECMA-335 1st ed II.22.1.5; 4th ed II.23.1.5). Mutable and
+                    // instance fields retain their variable semantics
+                    // (ECMA-334 2nd ed 17.4; 4th ed 17.4).
+                    (ty == TypeSymbol::Special(SpecialType::Decimal)
+                        && field.flags() & 0x0070 == 0x0030)
+                        .then(|| decimal_constants.get(&field.token()).cloned())
+                        .flatten()
+                });
             info.fields.push(FieldSymbol {
-                tuple_names: Vec::new(),
                 name: field_name.into(),
-                ty: sigtype_to_symbol(assembly, &signature, &[], own_parameters),
+                ty,
                 is_static: field.flags() & 0x0010 != 0
                     && (field.flags() & 0x0040 == 0 || constant.is_some()),
                 is_readonly: field.flags() & 0x0020 != 0,
@@ -313,16 +489,34 @@ fn type_info(
         .filter(|property| required_members.contains(&property.token()))
         .filter_map(|property| property.name())
         .collect();
+    let mut parameter_arrays = BTreeSet::new();
+    if !param_array.is_empty() {
+        for method in type_def.methods().filter(|m| method_is_imported(m.flags(), internals_visible)) {
+            if let Some(name) = method.name()
+                && method.params().any(|p| param_array.contains(&p.token().row()))
+            {
+                parameter_arrays.insert(crate::symbols::overload_name(name, accessor_methods.contains_key(&method.rid())));
+            }
+        }
+    }
     for method in type_def.methods() {
-        if !method_is_imported(method.flags(), internals_visible) {
+        let association = accessor_methods.get(&method.rid()).copied();
+        let imported = method_is_imported(method.flags(), internals_visible);
+        if !imported {
             info.hidden_constructors |= method.name() == Some(".ctor");
-            continue;
+            if !method.name().is_some_and(|name| parameter_arrays.contains(
+                &crate::symbols::overload_name(name, association.is_some()),
+            )) {
+                continue;
+            }
         }
         let Some(method_name) = method.name() else {
             continue;
         };
         let Some(signature) = method.signature() else {
-            info.undecodable_members.push(method_name.into());
+            if imported {
+                info.undecodable_members.push(method_name.into());
+            }
             continue;
         };
         let owner = TypeParameterOwner::Metadata { reference, declaration: method.token() };
@@ -341,28 +535,37 @@ fn type_info(
             .iter()
             .map(|modifier| token_type_symbol(assembly, *modifier))
             .collect();
+        let parameter_rows: BTreeMap<u32, Token> = if tuple_names.is_empty() {
+            BTreeMap::new()
+        } else {
+            method.params().map(|parameter| (parameter.sequence(), parameter.token())).collect()
+        };
+        // The names in a parameter's type stand on its row, and those in the return type on the row of sequence 0
+        // (ECMA-335 6th ed II.22.33, Param).
+        let named = |ty: TypeSymbol, sequence: usize| match parameter_rows.get(&(sequence as u32)) {
+            Some(row) => with_tuple_names(ty, tuple_names, *row),
+            None => ty,
+        };
         let symbol = MethodSymbol {
-            is_accessor: accessor_methods.contains(&method.rid()),
+            is_accessor: association.is_some(),
             // CLI operators carry SpecialName as well as their operator name
             // (ECMA-335 1st ed I.9.3 and 4th ed I.10.3).
             is_operator: method.flags() & 0x0800 != 0
                 && method_is_static(method.flags())
                 && method_name.starts_with("op_"),
-            return_tuple_names: Vec::new(),
             explicit_interface: None,
             return_required_modifiers,
             name: method_name.into(),
-            return_type: sigtype_to_symbol(
-                assembly,
-                &signature.return_type,
-                &method_own_parameters,
-                own_parameters,
+            return_type: named(
+                sigtype_to_symbol(assembly, &signature.return_type, &method_own_parameters, own_parameters),
+                0,
             ),
             parameters: signature
                 .parameters
                 .iter()
-                .map(|parameter| {
-                    sigtype_to_symbol(assembly, parameter, &method_own_parameters, own_parameters)
+                .enumerate()
+                .map(|(index, parameter)| {
+                    named(sigtype_to_symbol(assembly, parameter, &method_own_parameters, own_parameters), index + 1)
                 })
                 .collect(),
             parameter_info: imported_parameter_info(
@@ -390,6 +593,10 @@ fn type_info(
             conditional: conditional.get(&method.rid()).cloned().unwrap_or_default(),
             sets_required_members: sets_required.contains(&method.token()),
         };
+        if !imported {
+            info.hidden_parameter_overloads.push(symbol);
+            continue;
+        }
         let property = method_name
             .strip_prefix("get_")
             .filter(|_| signature.parameters.is_empty())
@@ -399,9 +606,11 @@ fn type_info(
                     .strip_prefix("set_")
                     .filter(|_| symbol.parameters.len() == 1)
                     .map(|name| (name, symbol.parameters[0].clone()))
-            })
-            .filter(|_| symbol.is_accessor);
-        if let Some((property_name, ty)) = property {
+            });
+        if let (Some((property_name, ty)), Some(parent)) = (property, association) {
+            let accessor = if method_name.starts_with("get_") { Getter } else { Setter };
+            import_obsolete_named(&mut info, obsolete, parent, Property, property_name);
+            import_obsolete_named(&mut info, obsolete, method.token(), accessor, property_name);
             if let Some(existing) = info
                 .properties
                 .iter_mut()
@@ -418,7 +627,6 @@ fn type_info(
             }
             if info.find_property(property_name).is_none() {
                 info.properties.push(PropertySymbol {
-                    tuple_names: Vec::new(),
                     name: property_name.into(),
                     ty,
                     is_static: symbol.is_static,
@@ -445,9 +653,11 @@ fn type_info(
             .strip_prefix("add_")
             .or_else(|| method_name.strip_prefix("remove_"))
             .filter(|_| symbol.parameters.len() == 1)
-            .filter(|_| symbol.is_accessor)
             .map(|name| (name, symbol.parameters[0].clone()));
-        if let Some((event_name, ty)) = event {
+        if let (Some((event_name, ty)), Some(parent)) = (event, association) {
+            let accessor = if method_name.starts_with("add_") { Adder } else { Remover };
+            import_obsolete_named(&mut info, obsolete, parent, Event, event_name);
+            import_obsolete_named(&mut info, obsolete, method.token(), accessor, event_name);
             if info.find_event(event_name).is_none() {
                 info.events.push(EventSymbol {
                     explicit_interface: None,
@@ -463,8 +673,21 @@ fn type_info(
             }
         }
         if method_name == ".ctor" {
+            if let Some(value) = obsolete.remove(&method.token()) {
+                info.obsolete.push((ObsoleteTarget::Constructor(info.constructors.len()), value));
+            }
             info.constructors.push(symbol);
+        } else if matches!(method_name, "op_Implicit" | "op_Explicit")
+            && symbol.accessibility == Accessibility::Public
+            && symbol.is_static
+            // SpecialName (ECMA-335 1st ed II.22.1.9; 4th ed II.23.1.10).
+            && method.flags() & 0x0800 != 0
+        {
+            info.push_conversion(symbol);
         } else {
+            if let Some(value) = obsolete.remove(&method.token()) {
+                info.obsolete.push((ObsoleteTarget::Method(info.methods.len()), value));
+            }
             info.methods.push(symbol);
         }
     }
@@ -584,6 +807,60 @@ fn member_accessibility(flags: u32) -> Accessibility {
         0x0005 => Accessibility::ProtectedInternal,
         _ => Accessibility::Public,
     }
+}
+
+/// Indexes decimal values carried by DecimalConstantAttribute (ECMA-335 1st ed
+/// II.20.2.5; 4th ed II.21.2.5). Decimal is not a Constant-table type (1st ed
+/// II.21.9; 4th ed II.22.9); field import checks whether the field can be constant.
+fn decimal_field_constants(assembly: &Assembly) -> BTreeMap<Token, Literal> {
+    let owners = assembly.method_owners();
+    let mut constants = BTreeMap::new();
+    for (parent, attribute) in assembly.all_custom_attributes() {
+        if parent.table() != table::FIELD {
+            continue;
+        }
+        let Some(constructor) = owners.resolve_method(attribute.constructor) else {
+            continue;
+        };
+        if constructor.name != Some(".ctor")
+            || !matches!(constructor.declaring_type, Some(TypeName {
+                namespace: "System.Runtime.CompilerServices",
+                name: "DecimalConstantAttribute",
+            }))
+        {
+            continue;
+        }
+        let Some(signature) = constructor.signature else {
+            continue;
+        };
+        if !signature.has_this
+            || signature.return_type != SigType::Void
+            || signature.generic_param_count != 0
+            || !matches!(signature.parameters.as_slice(),
+                [SigType::U1, SigType::U1, SigType::I4, SigType::I4, SigType::I4]
+                | [SigType::U1, SigType::U1, SigType::U4, SigType::U4, SigType::U4])
+        {
+            continue;
+        }
+        // Fixed arguments use the constructor's types and little-endian encoding
+        // (ECMA-335 1st ed II.22.3; 4th ed II.23.3). The unsigned-word constructor
+        // defines scale, sign, and high/middle/low coefficient words; any nonzero
+        // sign byte is negative (4th ed IV.7.1, library XML,
+        // System.Runtime.CompilerServices.DecimalConstantAttribute constructor).
+        let blob = attribute.value;
+        if blob.len() != 18 || blob[..2] != [1, 0] || blob[2] > 28 || blob[16..] != [0, 0] {
+            continue;
+        }
+        let word = |at: usize| u32::from_le_bytes([blob[at], blob[at + 1], blob[at + 2], blob[at + 3]]);
+        constants.insert(parent, Literal::Decimal {
+            lo: word(12),
+            mid: word(8),
+            hi: word(4),
+            scale: blob[2],
+            negative: blob[3] != 0,
+        });
+    }
+    constants
 }
 
 /// Maps a metadata constant to the literal the binder folds a `const` field or enum member

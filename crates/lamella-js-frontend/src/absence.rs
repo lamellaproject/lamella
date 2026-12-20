@@ -55,7 +55,7 @@ impl Absence {
     #[must_use]
     pub fn knob(self) -> Option<&'static str> {
         match self {
-            Absence::Eval => Some("eval"),
+            Absence::Eval | Absence::FunctionConstructor => Some("eval"),
             _ => None,
         }
     }
@@ -67,7 +67,7 @@ impl Absence {
     #[must_use]
     pub fn refusable(self) -> bool {
         match self {
-            Absence::Eval => cfg!(not(feature = "eval")),
+            Absence::Eval | Absence::FunctionConstructor => cfg!(not(feature = "eval")),
             _ => true,
         }
     }
@@ -214,12 +214,14 @@ mod tests {
     /// `eval` is knob-controlled, and `refusable()` must follow the feature in both directions.
     #[test]
     fn the_eval_knob_moves_the_entry() {
-        assert_eq!(Absence::Eval.knob(), Some("eval"));
-        assert_eq!(
-            Absence::Eval.refusable(),
-            cfg!(not(feature = "eval")),
-            "the entry must be absent exactly when the feature is off"
-        );
+        for absence in [Absence::Eval, Absence::FunctionConstructor] {
+            assert_eq!(absence.knob(), Some("eval"), "{absence:?}");
+            assert_eq!(
+                absence.refusable(),
+                cfg!(not(feature = "eval")),
+                "{absence:?}: the entry must be absent exactly when the feature is off"
+            );
+        }
     }
 
     /// A MESSAGE THAT DOES NOT SAY IT IS AN ABSENCE reads as a defect to whoever meets it, which

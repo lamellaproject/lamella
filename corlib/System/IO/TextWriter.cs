@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.IO.TextWriter
 namespace System.IO
 {
-    public abstract class TextWriter : IDisposable
+    public abstract class TextWriter : MarshalByRefObject, IDisposable
     {
         private string _coreNewLine = "\n";
         public virtual string NewLine

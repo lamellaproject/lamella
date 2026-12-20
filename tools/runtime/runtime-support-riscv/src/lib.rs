@@ -14,9 +14,46 @@
 use core::hint::black_box;
 use core::panic::PanicInfo;
 
+/// Ends the program because Rust code in this archive panicked: the collector refusing a heap it
+/// cannot walk, or any other refusal the runtime's own code makes by panicking. Prints one line on the
+/// console, `PANIC at <file>:<line>:<column>: <message>`, as the ARM twin does, then writes the QEMU
+/// `virt` test-finisher FAIL with exit code 9, then halts -- real silicon has no finisher and stops in
+/// the loop. The exit codes are listed at [`sched_deadlock_trap`].
+///
+/// A line break inside the message prints as a space, so the reason stays on one line.
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    write_ascii(b"PANIC");
+    if let Some(location) = info.location() {
+        write_ascii(b" at ");
+        write_ascii(location.file().as_bytes());
+        write_ascii(b":");
+        write_figure(location.line());
+        write_ascii(b":");
+        write_figure(location.column());
+    }
+    write_ascii(b": ");
+    let _ = core::fmt::write(&mut PanicLine, format_args!("{}", info.message()));
+    write_ascii(b"\n");
+    const FINISHER: *mut u32 = 0x0010_0000 as *mut u32;
+    unsafe { core::ptr::write_volatile(FINISHER, 0x0009_3333) };
     loop {}
+}
+
+/// The console as a [`core::fmt::Write`], for the message on the line a panic prints. A line break is
+/// written as a space.
+struct PanicLine;
+
+impl core::fmt::Write for PanicLine {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for &byte in text.as_bytes() {
+            console_put(match byte {
+                b'\n' | b'\r' => b' ',
+                other => other,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "none")]
@@ -281,6 +318,9 @@ pub extern "C" fn lamella_thread_pingpong_demo_riscv() -> u32 {
 
 
 const MAX_THREADS: usize = 4;
+/// The largest id a thread gets: `Thread.ManagedThreadId` is one more than it, and both are C# ints.
+const MAX_THREAD_ID: u32 = i32::MAX as u32 - 1;
+
 /// Thread `id`'s stack top (4 KiB apart). Thread 0 (main) keeps the boot stack; only ids 1.. use these.
 const fn worker_stack_top(id: usize) -> u32 {
     0x8040_0000 + (id as u32) * 0x1000
@@ -314,8 +354,7 @@ struct Scheduler {
     runnable: u32,
     /// The managed-frame ANCHOR the GC stack walk starts from (design sec 2.3 refinement 1; the
     /// ARM crate documents the full contract): SP at the thread's last managed->runtime seam call,
-    /// written by the seam entry shims below. RISC-V records and its walker are not built here yet;
-    /// the anchors are written regardless, so the Scheduler stays the ARM struct's twin.
+    /// written by the seam entry shims below. The root walker starts each thread's walk here.
     anchor_sp: [u32; MAX_THREADS],
     /// The anchor's PC twin (the seam call's `ra`); 0 = never crossed a seam.
     anchor_pc: [u32; MAX_THREADS],
@@ -324,15 +363,58 @@ struct Scheduler {
     entries: [u32; MAX_THREADS],
     /// ... and the ThreadStart delegate it invokes (an object pointer, opaque to this side).
     entry_args: [u32; MAX_THREADS],
-    /// Bit `i` set = thread `i` has exited -- what `lamella_thread_join` waits on.
+    /// Bit `i` set = the thread in place `i` has ended, and the place is free for another
+    /// ([`sched_free_place`]).
     done: u32,
     /// Bit `i` set = thread `i` is asleep for good (`Thread.Sleep(Timeout.Infinite)`). It waits on
     /// no timer or socket, so the reactor never sees it and nothing wakes it; while any bit is set, a
     /// scheduler with nothing to run and nothing to wait for is a program still waiting, not a
     /// deadlock ([`sched_idle`]).
     asleep_forever: u32,
+    /// Each switched-out thread's in-flight exception pair -- the image's tag word and the message
+    /// word after it ([`in_flight_pair`]) -- so an exception propagates only in the thread that threw
+    /// it: a `finally` that yields while one is in flight does not lend it to the thread that runs
+    /// next ([`swap_in_flight`]). The collection roots these as it roots the image's own pair
+    /// ([`lamella_gc_walk_roots_impl`]).
+    in_flight: [[u32; 2]; MAX_THREADS],
+    /// The scheduler's roots beyond the threads' stacks and delegates, which only a program that
+    /// schedules threads can hold: [`visit_in_flight_roots`], set by [`sched_ensure_init`]. Empty
+    /// until then, so the walk of a program that never schedules a thread pays only the check.
+    roots: Option<unsafe fn(&mut Scheduler, RootVisitor, &mut u32)>,
+    /// The id of the thread that has each place, or had it last, and 0 for a place no thread has had
+    /// ([`next_thread_id`]). A place is used again once its thread has ended, so this is what tells a
+    /// `Thread` object kept from an earlier one that the place no longer speaks for it.
+    ids: [u32; MAX_THREADS],
 }
 const SCHED: *mut Scheduler = 0x8040_4000 as *mut Scheduler;
+
+extern "C" {
+    /// The image's in-flight exception word, nonzero while an exception propagates: a throw writes
+    /// it, a catch clears it, and each call site tests it. `lamella-linker` lays it at word 0 of the
+    /// entry's statics region, and the in-flight message is the word after it.
+    static mut __lamella_eh_tag: u32;
+}
+
+/// The image's in-flight exception pair: the tag word, then the message word.
+#[inline(always)]
+fn in_flight_pair() -> *mut u32 {
+    core::ptr::addr_of_mut!(__lamella_eh_tag)
+}
+
+/// The root kind the in-flight pair carries, as the entry statics record gives the image's own pair:
+/// a managed interior pointer (`STACKMAP_KIND_MANAGED_PTR`), which a stale or zero word may be.
+const IN_FLIGHT_ROOT_KIND: u32 = 1;
+
+/// Hands the in-flight exception pair over at a switch from thread `from` to thread `to`: `from`'s
+/// pair is saved in its slot and `to`'s is put back, so each thread resumes with the exception it had
+/// in flight and no other.
+#[inline(always)]
+unsafe fn swap_in_flight(s: &mut Scheduler, from: usize, to: usize) {
+    let pair = in_flight_pair();
+    s.in_flight[from] = [core::ptr::read_volatile(pair), core::ptr::read_volatile(pair.add(1))];
+    core::ptr::write_volatile(pair, s.in_flight[to][0]);
+    core::ptr::write_volatile(pair.add(1), s.in_flight[to][1]);
+}
 const SCHED_COUNTER: *mut u32 = 0x8040_4800 as *mut u32;
 
 macro_rules! anchor_seam_shim {
@@ -382,6 +464,7 @@ unsafe fn sched_yield() {
         return;
     }
     s.current = next as u32;
+    swap_in_flight(s, from, next);
     lamella_thread_switch_riscv(&mut s.contexts[from], &s.contexts[next]);
 }
 
@@ -402,6 +485,7 @@ unsafe fn sched_exit() -> ! {
                 sp: 0,
                 ra: 0,
             };
+            swap_in_flight(s, cur, next);
             lamella_thread_switch_riscv(&mut dead, &s.contexts[next]);
             loop {}
         }
@@ -409,21 +493,67 @@ unsafe fn sched_exit() -> ! {
     }
 }
 
-unsafe fn sched_spawn(entry: extern "C" fn() -> !) {
+/// The id of the next thread in `place`, whose last one had the id `last`: the place itself for the first,
+/// and [`MAX_THREADS`] more for each one after it. So an id gives its place by its remainder, the first
+/// three threads of a program are 1 to 3, and no two threads have one id until a place has run through
+/// all of its own, after half a billion threads.
+fn next_thread_id(last: u32, place: usize) -> u32 {
+    let next = last + MAX_THREADS as u32;
+    if last == 0 || next > MAX_THREAD_ID {
+        place as u32
+    } else {
+        next
+    }
+}
+
+/// The place a new thread gets: one that no thread has had, else one whose thread has ended. `None` when
+/// each has a living thread, or one that ended inside a lock. That lock stays held, as .NET's does, and the
+/// lock table names an owner by its place, so a thread that moved in would own it.
+///
+/// A thread that has ended runs on its stack until it switches away ([`sched_exit`]), and only a running
+/// thread starts another, so nobody is on the stack of a place this answers.
+unsafe fn sched_free_place(s: &Scheduler) -> Option<usize> {
+    let used = s.count as usize;
+    if used < MAX_THREADS {
+        return Some(used);
+    }
+    (1..MAX_THREADS).find(|&place| s.done & (1u32 << place) != 0 && !place_holds_a_lock(place as u32))
+}
+
+/// Whether the thread in `place` holds a lock, living or ended.
+unsafe fn place_holds_a_lock(place: u32) -> bool {
+    (*LOCKS).entries.iter().any(|e| e.recursion != 0 && e.owner == place)
+}
+
+/// Whether thread `id` has ended. Its place answers for it while the place still has that id; once the
+/// place has another, the thread `id` names ended before that one began. An id that no start returned
+/// counts as ended, since nothing can ever wait for such a thread.
+unsafe fn thread_finished(id: i32) -> bool {
+    let s = &*SCHED;
+    let place = id as usize % MAX_THREADS;
+    id < 1 || s.ids[place] != id as u32 || s.done & (1u32 << place) != 0
+}
+
+/// Start a green thread running `entry` in `place`, on that place's stack from its top; add it to the ready
+/// set and return its id.
+unsafe fn sched_spawn(place: usize, entry: extern "C" fn() -> !) -> u32 {
     let s = &mut *SCHED;
-    let id = s.count as usize;
     core::ptr::write(
-        &mut s.contexts[id],
+        &mut s.contexts[place],
         ThreadContext {
             saved: [0; 12],
-            sp: worker_stack_top(id) & !15,
+            sp: worker_stack_top(place) & !15,
             ra: entry as *const () as usize as u32,
         },
     );
-    s.anchor_sp[id] = 0;
-    s.anchor_pc[id] = 0;
-    s.runnable |= 1u32 << id;
-    s.count += 1;
+    s.anchor_sp[place] = 0;
+    s.anchor_pc[place] = 0;
+    s.in_flight[place] = [0; 2];
+    s.done &= !(1u32 << place);
+    s.ids[place] = next_thread_id(s.ids[place], place);
+    s.runnable |= 1u32 << place;
+    s.count = s.count.max(place as u32 + 1);
+    s.ids[place]
 }
 
 extern "C" fn sched_worker() -> ! {
@@ -450,9 +580,9 @@ pub extern "C" fn lamella_sched_demo_riscv() -> u32 {
         s.current = 0;
         s.runnable = 1;
         core::ptr::write_volatile(SCHED_COUNTER, 0);
-        sched_spawn(sched_worker);
-        sched_spawn(sched_worker);
-        sched_spawn(sched_worker);
+        for place in 1..=3 {
+            sched_spawn(place, sched_worker);
+        }
         while (*SCHED).runnable != 1 {
             sched_yield();
         }
@@ -509,8 +639,9 @@ fn sched_any_parked(s: &Scheduler) -> bool {
 /// Fail LOUD -- write the QEMU `virt` SiFive test-finisher FAIL with exit code 2 (the finisher exits
 /// with the HIGH sixteen bits, so a bare 0x3333 would exit 0, indistinguishable from PASS; real
 /// silicon has no finisher and halts in the loop) rather than silently spinning forever. The ARM twin
-/// prints `DEADLOCK`; the trap codes here are DEADLOCK = 2, LOCKFULL = 3, MONITOR = 4, NULLLOCK = 5
-/// and HEAPFULL = 7 (harness wrong-result FAILs use 1, and the harness trap handler uses 6).
+/// prints `DEADLOCK`; the trap codes here are DEADLOCK = 2, LOCKFULL = 3, MONITOR = 4, NULLLOCK = 5,
+/// HEAPFULL = 7, an exhausted local memory pool 8 and a panic 9 (harness wrong-result FAILs use 1,
+/// and the harness trap handler uses 6).
 fn sched_deadlock_trap() -> ! {
     const FINISHER: *mut u32 = 0x0010_0000 as *mut u32;
     unsafe { core::ptr::write_volatile(FINISHER, 0x0002_3333) };
@@ -766,6 +897,7 @@ unsafe fn sched_block_current(s: &mut Scheduler) {
                 return;
             }
             s.current = next as u32;
+            swap_in_flight(s, cur, next);
             lamella_thread_switch_riscv(&mut s.contexts[cur], &s.contexts[next]);
             return;
         }
@@ -887,8 +1019,8 @@ pub extern "C" fn lamella_reactor_demo_riscv() -> u32 {
         core::ptr::write_volatile(SCHED_COUNTER, 0);
         core::ptr::write_volatile(REACTOR_NOW, 0);
         core::ptr::write_volatile(REACTOR_NET_READY, 7);
-        sched_spawn(reactor_worker_io);
-        sched_spawn(reactor_worker_sleep);
+        sched_spawn(1, reactor_worker_io);
+        sched_spawn(2, reactor_worker_sleep);
         loop {
             if (*SCHED).runnable & !1u32 != 0 {
                 sched_yield();
@@ -914,8 +1046,24 @@ extern "C" fn thread_entry_trampoline() -> ! {
         let entry: extern "C" fn(u32) = core::mem::transmute((*SCHED).entries[cur] as usize);
         let arg = (*SCHED).entry_args[cur];
         entry(arg);
+        let tag = core::ptr::read_volatile(in_flight_pair());
+        if tag != 0 {
+            unhandled_thread_exception();
+        }
         sched_exit();
     }
+}
+
+/// Ends the program because a thread's delegate let an exception escape: .NET ends the process then,
+/// whatever its other threads are doing (.NET documentation, "Exceptions in Managed Threads": "In
+/// most cases, this means that the unhandled exception causes the application to terminate."), and
+/// so does this, through the finisher with exit status 134,
+/// the code a program that ends with an exception in flight carries. No thread runs again, so none
+/// observes the exception.
+fn unhandled_thread_exception() -> ! {
+    const FINISHER: *mut u32 = 0x0010_0000 as *mut u32;
+    unsafe { core::ptr::write_volatile(FINISHER, (134 << 16) | 0x3333) };
+    loop {}
 }
 
 /// First-use scheduler init: the CALLER becomes thread 0 on the boot stack. QEMU zeroes RAM, so
@@ -933,25 +1081,37 @@ unsafe fn sched_ensure_init() {
         for i in 0..MAX_THREADS {
             s.parks[i] = ParkReason::NotParked;
         }
+        s.roots = Some(visit_in_flight_roots);
+    }
+}
+
+/// Visits each switched-out live thread's saved in-flight pair ([`Scheduler::in_flight`]) for a
+/// collection; the running thread's pair is the image's own, which its statics record roots.
+unsafe fn visit_in_flight_roots(s: &mut Scheduler, visit: RootVisitor, live: &mut u32) {
+    let count = (s.count as usize).clamp(1, MAX_THREADS);
+    for i in 0..count {
+        if i != s.current as usize && s.done & (1u32 << i) == 0 {
+            visit_root(core::ptr::addr_of_mut!(s.in_flight[i][0]), IN_FLIGHT_ROOT_KIND, visit, live);
+            visit_root(core::ptr::addr_of_mut!(s.in_flight[i][1]), IN_FLIGHT_ROOT_KIND, visit, live);
+        }
     }
 }
 
 /// C# `Thread.Start` -> spawn a green thread running the managed `entry(delegate)`. Returns the new
-/// thread's scheduler id (its slot, always >= 1), or -1 when the fixed thread table is full.
+/// thread's scheduler id (always >= 1, [`next_thread_id`]), or -1 when every place in the fixed thread
+/// table is taken ([`sched_free_place`]): three threads can live beside `Main` at one time.
 /// `is_background` is accepted but unused: Tier 1 has no daemon-abandon semantics.
 #[no_mangle]
 pub extern "C" fn lamella_thread_start(entry: u32, delegate: u32, _is_background: i32) -> i32 {
     unsafe {
         sched_ensure_init();
         let s = &mut *SCHED;
-        let id = s.count as usize;
-        if id >= MAX_THREADS {
+        let Some(place) = sched_free_place(s) else {
             return -1;
-        }
-        s.entries[id] = entry;
-        s.entry_args[id] = delegate;
-        sched_spawn(thread_entry_trampoline);
-        id as i32
+        };
+        s.entries[place] = entry;
+        s.entry_args[place] = delegate;
+        sched_spawn(place, thread_entry_trampoline) as i32
     }
 }
 
@@ -966,7 +1126,8 @@ extern "C" fn lamella_thread_yield_impl() {
     }
 }
 
-/// C# `Thread.Join(id)` -> run the other threads until thread `id` exits (its `done` bit sets). The
+/// C# `Thread.Join(id)` -> run the other threads until thread `id` has ended ([`thread_finished`], asked
+/// again at each turn, since a later thread can have its place by then). The
 /// joiner stays RUNNABLE and donates its turn while anything else can run (the cooperative
 /// busy-join); with everything else PARKED it drives the reactor block point instead -- so joining a
 /// thread that is asleep or blocked on a socket waits in the ONE real wait rather than spinning a
@@ -977,10 +1138,7 @@ extern "C" fn lamella_thread_yield_impl() {
 #[no_mangle]
 extern "C" fn lamella_thread_join_impl(id: i32) {
     unsafe {
-        if id < 1 || id as u32 >= (*SCHED).count {
-            return;
-        }
-        while (*SCHED).done & (1u32 << id) == 0 {
+        while !thread_finished(id) {
             let s = &mut *SCHED;
             let cur = s.current as usize;
             if sched_next_runnable(s, cur) != cur {
@@ -990,6 +1148,15 @@ extern "C" fn lamella_thread_join_impl(id: i32) {
             }
         }
     }
+}
+
+/// C# `Thread.IsAlive`'s and `Thread.ThreadState`'s backing seam: has thread `id` finished? It answers from
+/// [`thread_finished`], the question [`lamella_thread_join_impl`] loops on, so the two cannot drift, and an
+/// id no start returned is finished here as it is there. It neither parks nor allocates, so it needs no
+/// anchor shim and carries no `_impl`.
+#[no_mangle]
+pub extern "C" fn lamella_thread_finished(id: i32) -> i32 {
+    i32::from(unsafe { thread_finished(id) })
 }
 
 /// C# `Thread.Sleep(ms)`. This archive links no clock, so a timed park could never truly wait: a
@@ -1055,13 +1222,13 @@ fn monitor_table_full_trap() -> ! {
     loop {}
 }
 
-/// `Monitor.Wait`/`Pulse`/`PulseAll` by a thread that does not own the lock -- the interpreter's
-/// `SynchronizationLockException` site. A native seam cannot raise a managed exception, so fail
-/// LOUD (finisher FAIL with exit code 4 -- the trap-code map at [`sched_deadlock_trap`]; the ARM
-/// twin prints `MONITOR`) rather than silently diverge. (A non-owner `Exit` does not come here: the
-/// compiled `Monitor.ExitLock` asks [`lamella_monitor_is_entered`] first and raises
-/// `SynchronizationLockException` itself, so through `Monitor.Exit` only the owner reaches
-/// [`lamella_monitor_exit`].)
+/// A `Monitor.Wait`, `Pulse` or `PulseAll` seam reached by a thread that does not own the lock. A
+/// native seam cannot raise a managed exception, so this fails LOUD (finisher FAIL with exit code 4
+/// -- the trap-code map at [`sched_deadlock_trap`]; the ARM twin prints `MONITOR`). It is a
+/// backstop: the compiled `ExitLock`, `WaitLock`, `PulseLock` and `PulseAllLock` ask
+/// [`lamella_monitor_is_entered`] first and raise `SynchronizationLockException` themselves, as the
+/// library text requires, so through `Monitor` only the owner reaches [`lamella_monitor_exit`],
+/// `lamella_monitor_wait`, [`lamella_monitor_pulse`] and [`lamella_monitor_pulse_all`].
 fn monitor_not_owner_trap() -> ! {
     const FINISHER: *mut u32 = 0x0010_0000 as *mut u32;
     unsafe { core::ptr::write_volatile(FINISHER, 0x0004_3333) };
@@ -1226,8 +1393,9 @@ pub extern "C" fn lamella_monitor_is_entered(obj: u32) -> i32 {
 /// C# `Monitor.Wait(obj)`: park in the object's condition wait-set at the CURRENT recursion depth
 /// and FULLY release the lock (hand-off if contended; the entry survives -- its wait-set is
 /// nonempty), then block until a Pulse moves us to the acquire set AND a later release hands the
-/// lock back at the saved depth. Ownership is the precondition (the interp's
-/// `SynchronizationLockException` site; this seam fails loud instead).
+/// lock back at the saved depth. Ownership is the precondition: the compiled `Monitor.WaitLock`
+/// raises `SynchronizationLockException` for anyone else before calling here, and this seam fails
+/// loud ([`monitor_not_owner_trap`]) if a caller that skipped that check arrives anyway.
 #[no_mangle]
 extern "C" fn lamella_monitor_wait_impl(obj: u32) {
     unsafe {
@@ -1255,7 +1423,8 @@ extern "C" fn lamella_monitor_wait_impl(obj: u32) {
 }
 
 /// C# `Monitor.Pulse(obj)`: move ONE `Monitor.Wait`-er (lowest id) into the acquire set; it is
-/// handed the lock -- and woken -- by a later release, not now. Owner-only (loud otherwise).
+/// handed the lock -- and woken -- by a later release, not now. Owner-only: the compiled
+/// `Monitor.PulseLock` raises `SynchronizationLockException` for anyone else first.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_pulse(obj: u32) {
     unsafe {
@@ -1265,7 +1434,8 @@ pub extern "C" fn lamella_monitor_pulse(obj: u32) {
 }
 
 /// C# `Monitor.PulseAll(obj)`: move EVERY `Monitor.Wait`-er into the acquire set; each is handed
-/// the lock by successive releases. Owner-only (loud otherwise).
+/// the lock by successive releases. Owner-only: the compiled `Monitor.PulseAllLock` raises
+/// `SynchronizationLockException` for anyone else first.
 #[no_mangle]
 pub extern "C" fn lamella_monitor_pulse_all(obj: u32) {
     unsafe {
@@ -1461,6 +1631,9 @@ extern "C" fn lamella_gc_walk_roots_impl(visit: RootVisitor) -> u32 {
                 visit_root(core::ptr::addr_of_mut!(s.entry_args[i]), 0, visit, &mut live);
             }
         }
+        if let Some(visit_scheduler_roots) = s.roots {
+            visit_scheduler_roots(s, visit, &mut live);
+        }
         let table = &mut *LOCKS;
         for entry in table.entries.iter_mut() {
             if entry.obj != 0 {
@@ -1492,42 +1665,382 @@ extern "C" fn lamella_gc_count_roots_impl() -> u32 {
     lamella_gc_walk_roots_impl(None)
 }
 
-
-/// The bump allocator's high-water cursor (the harness RAM plan: cursor word at 0x8010_0000, heap
-/// growing from 0x8010_0004) -- the same word every example's `lamella_gc_alloc` provider bumps.
-const HEAP_PTR: *mut u32 = 0x8010_0000 as *mut u32;
-
-/// Bump-allocate `bytes` (rounded to 8, the provider's rounding), returning the block base.
+/// THE DEVICE COLLECTOR'S WIRING, IN A MODULE OF ITS OWN SO AN IMAGE THAT DOES NOT COLLECT PAYS
+/// NOTHING FOR IT: this archive builds with a codegen unit per module so that an entry point no
+/// program references costs that program nothing, and wiring left in the crate root would share a unit
+/// with symbols every image does reference.
 ///
-/// There is no heap end to compare against here. The cursor word is shared with whichever
-/// `lamella_gc_alloc` provider the image links, and only that provider knows where its heap stops.
-/// A request whose rounding or sum overflows cannot fit by construction and ends the program through
-/// [`lamella_heap_exhausted`], which can name no free figure for a heap whose end it does not know,
-/// and reports 0; a request that runs past the provider's end without overflowing is not caught here.
-fn bump_alloc(bytes: u32) -> *mut u32 {
-    unsafe {
-        let base = core::ptr::read_volatile(HEAP_PTR);
-        let Some(next) = bytes
-            .checked_add(7)
-            .map(|n| n & !7)
-            .and_then(|n| base.checked_add(n))
-        else {
-            lamella_heap_exhausted(bytes, 0);
-        };
-        core::ptr::write_volatile(HEAP_PTR, next);
-        base as *mut u32
+/// The RV32 twin of the thumb crate's collector wiring, to the same contract: the same pin pre-pass,
+/// the same root kinds, the same refusal rather than a partial collection, and the same lazy adoption
+/// of the heap band, with its mark bitmap and forwarding index carved off the band's top. Two things
+/// differ. The band is the one [`super::lamella_gc_seed_heap`] was handed, where the thumb crate reads
+/// two words its reset stub seeded. And the heap has one segment.
+///
+/// A payload is word-aligned, as the heap reserves every block: RV32IM loads and stores nothing wider
+/// than a word, so a 64-bit field is two word accesses.
+mod collector {
+    use super::lamella_gc_walk_roots_impl;
+
+    /// The root kind a stack-map entry carries in its top two bits: an object reference the collector
+    /// traces and relocates. See [`lamella_gc_walk_roots_impl`].
+    const ROOT_KIND_OBJECT: u32 = 0;
+    /// A managed interior pointer: it addresses the inside of an object, so it is relocated by the same
+    /// delta as the object containing it.
+    const ROOT_KIND_MANAGED_PTR: u32 = 1;
+    /// A PINNED slot -- a `fixed` statement's holder, which holds an object or an address inside one.
+    /// The object must survive AND must not move, so the slot is reported as a root as well as being
+    /// listed as a pin: a pinned root left out of the root set would let the collection reclaim the
+    /// very object the pin exists to hold still.
+    const ROOT_KIND_PINNED: u32 = 2;
+    /// A TAGGED word: a managed reference only when its low two bits are clear and it is non-null. A
+    /// fixnum or singleton sets a low bit and must be left exactly as it is.
+    const ROOT_KIND_TAGGED: u32 = 3;
+
+    /// The most PINNED objects one collection can carry.
+    ///
+    /// A pin list cannot grow -- there is no allocator on this path -- so it is a fixed array, and
+    /// overflow is not something to absorb quietly. **A pin the collector does not know about is an
+    /// object it may MOVE**, which leaves a parked native callee holding an address that now names
+    /// something else: a silent wrong answer, not a crash. So an overflow REFUSES the collection
+    /// instead, and a request that still cannot fit returns an allocation failure.
+    const MAX_PINS: usize = 32;
+
+    /// The mark bitmap the device collection works in: the TOP of the image's own heap band, carved
+    /// off before the heap is handed over, so its cost scales with the heap -- one bit per 4-byte word,
+    /// about 3% of the band.
+    static mut MARK_BASE: *mut u32 = core::ptr::null_mut();
+    /// How many `u32` words [`MARK_BASE`] addresses. Zero until the heap is adopted.
+    static mut MARK_WORDS: usize = 0;
+
+    /// The heap band's FORWARDING INDEX, carved off the top of the band below its mark bitmap: what
+    /// lets a collection find where each survivor lands by replaying one 256-byte chunk of the heap
+    /// rather than the heap from its base, once per reference it rewrites. Two words per 256 bytes,
+    /// about 3% of the band, as the bitmap is.
+    static mut INDEX_BASE: *mut u32 = core::ptr::null_mut();
+    /// How many `u32` words [`INDEX_BASE`] addresses. Zero until the heap is adopted.
+    static mut INDEX_WORDS: usize = 0;
+
+    /// The pinned payload addresses gathered for the collection in progress; `PIN_COUNT` is how many of
+    /// them are live, and `PIN_OVERFLOW` records that there were more than [`MAX_PINS`].
+    static mut PINS: [u32; MAX_PINS] = [0u32; MAX_PINS];
+    /// How many entries of [`PINS`] the current gather filled.
+    static mut PIN_COUNT: usize = 0;
+    /// Set when a pin did not fit, which REFUSES the collection -- see [`MAX_PINS`].
+    static mut PIN_OVERFLOW: bool = false;
+
+    /// The collector's per-slot visitor: the slot, and what kind of root it is.
+    type RootVisitor<'a> = &'a mut dyn FnMut(&mut lamella_gc::Ref, lamella_gc::RootKind);
+
+    /// The visitor the collector handed us, parked so the C-ABI walker can reach it.
+    ///
+    /// [`lamella_gc_walk_roots_impl`] takes an `extern "C" fn`, which cannot close over anything, while
+    /// the collector supplies a [`RootVisitor`]. This is the one place the two meet, and it is
+    /// sound because the walk is driven synchronously from the allocator's masked call: the pointer is
+    /// set, the walk runs to completion, and it is cleared before anything else can observe it.
+    static mut ACTIVE_VISITOR: *mut core::ffi::c_void = core::ptr::null_mut();
+
+    /// Gathers the PINNED roots, as a read-only pre-pass.
+    ///
+    /// The compaction has to know which objects may not move before it places the first survivor, so
+    /// this runs before the collection rather than during it.
+    extern "C" fn gather_pin(slot: *mut u32, kind: u32) {
+        if kind != ROOT_KIND_PINNED {
+            return;
+        }
+        let value = unsafe { core::ptr::read_volatile(slot) };
+        if value == 0 {
+            return;
+        }
+        unsafe {
+            let count = PIN_COUNT;
+            if count < MAX_PINS {
+                PINS[count] = value;
+                PIN_COUNT = count + 1;
+            } else {
+                PIN_OVERFLOW = true;
+            }
+        }
     }
+
+    /// Reports ONE root slot to the parked visitor and writes back whatever the collector left there.
+    ///
+    /// **A TAGGED slot is reported only when it actually holds a reference** -- low two bits clear and
+    /// non-null. A fixnum or singleton sets a low bit, and handing one to the collector would have it
+    /// treated as an address.
+    extern "C" fn report_root(slot: *mut u32, kind: u32) {
+        let value = unsafe { core::ptr::read_volatile(slot) };
+        let root_kind = match kind {
+            ROOT_KIND_TAGGED if value == 0 || value & 0b11 != 0 => return,
+            ROOT_KIND_OBJECT | ROOT_KIND_TAGGED => lamella_gc::RootKind::Object,
+            ROOT_KIND_MANAGED_PTR | ROOT_KIND_PINNED => lamella_gc::RootKind::Interior,
+            _ => return,
+        };
+        let visitor = unsafe { ACTIVE_VISITOR };
+        if visitor.is_null() {
+            return;
+        }
+        let mut reference = lamella_gc::Ref(value);
+        let visit = unsafe { &mut *(visitor as *mut RootVisitor<'_>) };
+        visit(&mut reference, root_kind);
+        if reference.0 != value {
+            unsafe { core::ptr::write_volatile(slot, reference.0) };
+        }
+    }
+
+    /// Runs ONE device collection: gather the pins, then drive the allocation-free mark-compact with the
+    /// archive's own root walker. Answers whether it ran.
+    ///
+    /// **This is the hook `lamella-gc` calls when the heap is exhausted**, and the division of labour is
+    /// why it lives here: this side owns the stack maps, so it is the only side that knows where the
+    /// roots are, which of them are pinned, and where a mark bitmap can live.
+    ///
+    /// **It REFUSES rather than collecting partially.** A pin list that overflowed would let the
+    /// compaction move an object a parked native callee still addresses; a bitmap short of the region
+    /// would report everything past its end as unreachable. Both conditions return `false` and
+    /// leave all objects in place. The allocator then reports failure if the request still cannot fit.
+    fn collect_device_heap(heap: &mut lamella_gc::DeviceHeap) -> bool {
+        unsafe {
+            PIN_COUNT = 0;
+            PIN_OVERFLOW = false;
+        }
+        lamella_gc_walk_roots_impl(Some(gather_pin));
+        if unsafe { PIN_OVERFLOW } {
+            return false;
+        }
+        let (pins, marks, index) = unsafe {
+            (
+                &*core::ptr::addr_of!(PINS),
+                carved(MARK_BASE, MARK_WORDS),
+                carved(INDEX_BASE, INDEX_WORDS),
+            )
+        };
+        if marks.is_empty() {
+            return false;
+        }
+        let pin_count = unsafe { PIN_COUNT };
+        let roots = |visit: &mut dyn FnMut(&mut lamella_gc::Ref, lamella_gc::RootKind)| {
+            let mut parked: RootVisitor<'_> = visit;
+            unsafe {
+                ACTIVE_VISITOR = core::ptr::addr_of_mut!(parked) as *mut core::ffi::c_void;
+            }
+            lamella_gc_walk_roots_impl(Some(report_root));
+            unsafe {
+                ACTIVE_VISITOR = core::ptr::null_mut();
+            }
+        };
+        heap.collect_no_alloc(roots, &pins[..pin_count], lamella_gc::SegmentScratch { marks, index })
+    }
+
+    /// The `words` words at `base` that [`ensure_device_heap`] carved, or the empty slice for none.
+    ///
+    /// # Safety
+    /// Inside the allocator's masked call, with `base` and `words` as the carving set them: a band of
+    /// the heap's region that nothing else addresses, or zero words.
+    unsafe fn carved(base: *mut u32, words: usize) -> &'static mut [u32] {
+        if words == 0 {
+            return &mut [];
+        }
+        unsafe { core::slice::from_raw_parts_mut(base, words) }
+    }
+
+    /// Whether the `DeviceHeap` has adopted the image's heap band yet.
+    static mut HEAP_ADOPTED: bool = false;
+
+    /// Hands the heap band [`super::lamella_gc_seed_heap`] named to `lamella-gc` on the FIRST
+    /// allocation, and installs the collection above in the same step.
+    ///
+    /// **It has to be lazy, because `DeviceHeap::from_raw` ZEROES the region it adopts.** It cannot
+    /// take over a band that already holds objects, so there is exactly one moment it can run: before
+    /// the first allocation.
+    ///
+    /// **Lazy rather than an entry point the image calls**, because an image that forgot to call it
+    /// would allocate onto an uninitialised heap -- a fault with no message. Here there is nothing to
+    /// remember but the seed, and a missing seed stops the first allocation with `HEAPFULL`.
+    ///
+    /// Returns whether the seed supplies a usable heap.
+    ///
+    /// # Safety
+    /// Inside the allocator's masked call. The seeded band must be owned by the GC for the program's
+    /// lifetime and aliased by nothing else.
+    pub(super) unsafe fn ensure_device_heap() -> bool {
+        unsafe {
+            if HEAP_ADOPTED {
+                return true;
+            }
+            let base = core::ptr::read_volatile(&raw const super::HEAP_SEED_BASE);
+            let end = core::ptr::read_volatile(&raw const super::HEAP_SEED_END);
+            if end <= base {
+                return false;
+            }
+
+            let total = (end - base) as usize;
+            let mark_bytes = lamella_gc::mark_words_for(total) * 4;
+            let index_bytes = lamella_gc::forwarding_index_words_for(total) * 4;
+            let heap_len = total.saturating_sub(mark_bytes + index_bytes) & !3;
+            if heap_len <= super::HEAP_MIN_BYTES {
+                return false;
+            }
+            HEAP_ADOPTED = true;
+            INDEX_BASE = base.wrapping_add(heap_len as u32) as *mut u32;
+            INDEX_WORDS = index_bytes / 4;
+            MARK_BASE = base.wrapping_add((heap_len + index_bytes) as u32) as *mut u32;
+            MARK_WORDS = (total - heap_len - index_bytes) / 4;
+
+            lamella_gc::lamella_gc_init_device_heap(base as *mut u8, heap_len);
+            lamella_gc::set_device_collect_hook(collect_device_heap);
+            true
+        }
+    }
+
+    /// Installs the collection this archive runs when the managed heap is exhausted.
+    ///
+    /// **[`ensure_device_heap`] already does this on the first allocation**, so nothing has to call
+    /// this for the collector to be live. It stays exported because it is the one seam an embedder
+    /// with its OWN allocator can use to reach this archive's root walker, and because a debugger
+    /// halted in it names what wired the two sides together.
+    #[no_mangle]
+    pub extern "C" fn lamella_gc_install_collector() {
+        lamella_gc::set_device_collect_hook(collect_device_heap);
+    }
+}
+
+
+/// The base of the RAM the managed heap may use, as [`lamella_gc_seed_heap`] was given it. Zero until
+/// then, which reads as "no heap".
+static mut HEAP_SEED_BASE: u32 = 0;
+
+/// One past the last byte the managed heap may use, as [`lamella_gc_seed_heap`] was given it. Zero
+/// until then: a zero end is "no heap", not "unbounded".
+static mut HEAP_SEED_END: u32 = 0;
+
+/// The smallest heap, in bytes, that is worth handing to the collector: the reserved null word plus
+/// one header plus one payload word. Below this the band cannot hold an object at all, so the first
+/// allocation would fail anyway -- and saying so at adoption names the cause instead of the symptom.
+const HEAP_MIN_BYTES: usize = 12;
+
+/// Hands this archive the RAM its managed heap may use: `[base, end)`, with `base` on a word. The
+/// image's startup calls it once, before the program's entry point runs.
+///
+/// **A call rather than a pair of words at a fixed address**, because where a board's free RAM lies
+/// is that board's fact, and this archive is built once for every board on this instruction set. The
+/// startup knows the image's memory plan; the archive keeps what it is told wherever the link lays
+/// the archive's own state.
+///
+/// The heap is adopted at the first allocation, so a call after that changes nothing. A startup that
+/// never calls it, or that passes an `end` at or below `base`, leaves no heap: the first allocation
+/// stops the program with `HEAPFULL`.
+#[no_mangle]
+pub extern "C" fn lamella_gc_seed_heap(base: u32, end: u32) {
+    unsafe {
+        core::ptr::write_volatile(&raw mut HEAP_SEED_BASE, base);
+        core::ptr::write_volatile(&raw mut HEAP_SEED_END, end);
+    }
+}
+
+/// The device GC-alloc entry the AOT emits `newobj`/`box`/array-alloc calls against:
+/// `lamella_gc_alloc(payload_size [a0], &TypeDesc [a1]) -> payload* [a0]`. Serves the request from
+/// the image's [`lamella_gc::DeviceHeap`], laid over the band [`lamella_gc_seed_heap`] named, writes
+/// the object's header word and returns the payload pointer.
+///
+/// **This archive's `lamella_gc_alloc` is the image's only allocator entry.** `lamella-gc` supplies
+/// the body and exports no entry of its own, and the entry has to be this one: its shim writes the
+/// thread anchor the root walker walks from, which is how a collection finds the roots it must keep.
+///
+/// A request that does not fit runs a collection and retries. On exhaustion the entry records the
+/// requested and available bytes in `__lamella_heap_failure` for the startup code and returns null
+/// to the managed caller. The stress build (feature `gc-stress`) also runs a collection before every
+/// request, the seams' requests included.
+///
+/// **Machine interrupts are masked for the whole call** (`mstatus.MIE`) and restored as they were, so
+/// a bump or a collection cannot be interleaved with an interrupt handler that allocates.
+/// `lamella-gc`'s own critical section masks interrupts on Arm only.
+#[no_mangle]
+extern "C" fn lamella_gc_alloc_impl(payload_size: u32, type_desc: *const u32) -> *mut u8 {
+    with_interrupts_masked(|| {
+        unsafe {
+            if !collector::ensure_device_heap() {
+                record_heap_failure(block_bytes(payload_size), 0);
+                return core::ptr::null_mut();
+            }
+            // The stress build collects here, whether or not the request fits. A collection that
+            // declines leaves every object where it was, so the request goes on either way.
+            #[cfg(feature = "gc-stress")]
+            lamella_gc::lamella_gc_device_collect_now();
+            let payload = lamella_gc::lamella_gc_alloc_impl(
+                payload_size,
+                type_desc as *const lamella_gc::DeviceTypeDesc,
+                0,
+                0,
+            );
+            if payload.is_null() {
+                record_heap_failure(block_bytes(payload_size), lamella_gc::lamella_gc_device_free_bytes());
+            }
+            payload
+        }
+    })
+}
+
+anchor_seam_shim!("lamella_gc_alloc");
+
+/// Runs `body` with machine interrupts masked (`mstatus.MIE` clear), then sets the bit again only if
+/// it was set on entry.
+#[inline(always)]
+fn with_interrupts_masked<R>(body: impl FnOnce() -> R) -> R {
+    let status: usize;
+    unsafe { core::arch::asm!("csrrci {}, mstatus, 8", out(reg) status, options(nostack)) };
+    let result = body();
+    if status & 8 != 0 {
+        unsafe { core::arch::asm!("csrsi mstatus, 8", options(nostack)) };
+    }
+    result
+}
+
+/// Diagnostic data for an uncaught allocation failure: the bytes asked for, the bytes free, and the
+/// function that reports them. The startup reads it when the program's entry returns with an
+/// out-of-memory exception still in flight. The function pointer keeps the console diagnostic
+/// reachable in images that discard unused runtime code.
+#[repr(C)]
+struct HeapFailure {
+    asked: u32,
+    free: u32,
+    report: Option<extern "C" fn(u32, u32) -> !>,
+}
+
+#[no_mangle]
+static mut __lamella_heap_failure: HeapFailure = HeapFailure { asked: 0, free: 0, report: None };
+
+fn record_heap_failure(asked: u32, free: u32) {
+    let failure = HeapFailure { asked, free, report: Some(lamella_heap_exhausted) };
+    unsafe { core::ptr::write_volatile(&raw mut __lamella_heap_failure, failure) };
+}
+
+/// Allocates for native code whose ABI requires a usable pointer.
+fn required_allocation(bytes: u32, descriptor: *const u32) -> *mut u8 {
+    let object = lamella_gc_alloc_impl(bytes, descriptor);
+    if object.is_null() {
+        let failure = unsafe { core::ptr::read_volatile(&raw const __lamella_heap_failure) };
+        lamella_heap_exhausted(failure.asked, failure.free);
+    }
+    object
+}
+
+/// The bytes the heap is asked for when an object's payload is `payload_size` bytes: its header word
+/// and its payload rounded up to a word, as the heap reserves them. A request too large to state in 32
+/// bits answers `u32::MAX`, more than any heap holds.
+fn block_bytes(payload_size: u32) -> u32 {
+    payload_size.checked_add(3).map_or(u32::MAX, |rounded| (rounded & !3).saturating_add(4))
 }
 
 /// Ends the program because the heap cannot serve an allocation: `HEAPFULL`, the bytes the
 /// allocation asked for and the bytes the heap had free, on the console, then the QEMU `virt`
 /// test-finisher FAIL with exit code 7, then a halt -- real silicon has no finisher and stops in the
-/// loop. The line reads `HEAPFULL: asked for 40 B, 0 B free`, as the ARM twin's does; the exit codes
-/// are listed at [`sched_deadlock_trap`].
+/// loop. The line reads `HEAPFULL: asked for 40 B, 28 B free`, as the ARM twin's does: both figures
+/// count header words, as the heap reserves them, so they compare directly. The exit codes are listed
+/// at [`sched_deadlock_trap`].
 ///
-/// Exported, because on this instruction set the image supplies `lamella_gc_alloc`: a provider with
-/// a heap end calls this when a request does not fit, with the request (`a0`) and the room it had
-/// left (`a1`), so an exhausted heap reads the same whichever allocator ran out.
+/// Exported so the image's startup can end a program whose entry returned with an out-of-memory
+/// exception in flight, with the figures the allocator recorded in `__lamella_heap_failure`, and so
+/// a debugger halted in it names the cause.
 #[no_mangle]
 pub extern "C" fn lamella_heap_exhausted(asked: u32, free: u32) -> ! {
     write_ascii(b"HEAPFULL: asked for ");
@@ -1581,47 +2094,36 @@ unsafe extern "C" {
     static __lamella_string_typedesc: u32;
 }
 
-/// Allocate a `[desc][len: u32][u16 units ...]` string of `units` code units and return the OBJECT
-/// pointer -- the word after the header, which is what every string reader is handed.
+/// Allocate a `[len: u32][u16 units ...]` string of `units` code units, WITH ITS OBJECT HEADER, and
+/// return the OBJECT pointer -- the payload after the header, which is what every string reader is
+/// handed.
 ///
 /// **THE ONE WAY THIS ARCHIVE MAKES A STRING, AND THAT IS THE POINT RATHER THAN A TIDINESS.** A seam
-/// that bump-allocated its own with no header word at all would make a virtual call through any
-/// string it produced take the word before it -- the previous allocation's tail -- for a descriptor
-/// pointer, and read a method offset relative to that bogus address. A seam that produces a string
-/// calls this, and then it cannot get it wrong, because reserving and writing the header is this
-/// function's job and not the seam's.
-///
-/// **THE HEADER IS THIS FUNCTION'S JOB HERE AND THE ALLOCATOR'S ON ARM**, and that asymmetry is the
-/// targets' allocator convention rather than a divergence: `lamella_gc_alloc_impl` in the thumb crate
-/// reserves and writes the word itself, while every RISC-V provider returns the raw BLOCK and the
-/// emitted `Alloc` lays `[block+0] = descriptor` and hands back `block + 4`. This does exactly what
-/// the emitted `Alloc` does, so a seam string and an `Alloc`-made object have one shape.
+/// that allocated its own string without naming the descriptor would make a virtual call through any
+/// string it produced read its method table through a bogus word. A seam that produces a string
+/// calls this, and then it cannot get it wrong, because naming the descriptor is this function's job
+/// and not the seam's.
 ///
 /// `None` (a null return) when the ambient descriptor is 0 -- a build that could not name
 /// `System.String` at all. **Every caller already treats a null string as the empty string**, so such
 /// an image degrades to empty text rather than dispatching through a zero. That path is unreachable
 /// once the emitter refuses such a build on the host, and it is kept because a degradation that is
 /// dead is still cheaper than a fault that is not.
+///
+/// A length that overflows or exceeds the available heap ends the program through
+/// [`lamella_heap_exhausted`].
 fn alloc_string(units: u32) -> *mut u32 {
     let type_desc = unsafe { core::ptr::read_volatile(&raw const __lamella_string_typedesc) };
     if type_desc == 0 {
         return core::ptr::null_mut();
     }
-    // Reserve both header words and the terminator required by ECMA-334 2nd ed 25.6 (4th ed 27.6).
-    let Some(bytes) = units
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(10))
-    else {
-        lamella_heap_exhausted(u32::MAX, 0);
+    // The zeroed payload includes the terminator required by ECMA-334 2nd ed 25.6 (4th ed 27.6).
+    let Some(payload) = units.checked_mul(2).and_then(|n| n.checked_add(6)) else {
+        lamella_heap_exhausted(u32::MAX, lamella_gc::lamella_gc_device_free_bytes());
     };
-    let block = bump_alloc(bytes);
-    unsafe {
-        core::ptr::write(block, type_desc);
-        let obj = block.add(1);
-        core::ptr::write(obj, units);
-        core::ptr::write(obj.add(1).cast::<u16>().add(units as usize), 0);
-        obj
-    }
+    let obj = required_allocation(payload, type_desc as *const u32) as *mut u32;
+    unsafe { core::ptr::write(obj, units) };
+    obj
 }
 
 anchor_seam_shim!("lamella_string_substring");

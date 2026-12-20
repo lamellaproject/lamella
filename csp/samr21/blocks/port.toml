@@ -23,7 +23,7 @@ sources = [
 notes = [
     "PMUX[n] covers pins 2n (PMUXE, low nibble) and 2n+1 (PMUXO, high nibble); function values A..H = 0..7.",
     "PINCFG: PMUXEN hands the pin to the muxed function; INEN enables the input buffer (required for any pin the peripheral READS -- an RX line, MISO).",
-    "THREE GROUPS ON THIS PART, NOT TWO. The offset expressions range x over 0..2, so the PORT covers PA, PB and PC. The SAMD21's range 0..1 is the visible difference between the two blocks, and it is the reason the group bases are enumerated in instances.toml rather than derived by a consumer that assumes two.",
+    "THREE GROUPS ON THIS PART, NOT TWO. The offset expressions range x over 0..2, so the PORT covers PA, PB and PC. The SAMD21's range 0..1 is the visible difference between the two blocks, so the group bases are enumerated in instances.toml rather than derived by a consumer that assumes two.",
     "DRVSTR (PINCFG bit 6) is transcribed because it is stated, not because a driver uses it: the field list is what a reader checks a write against, and a register described with a hole where a documented bit lives invites the assumption that the hole is reserved.",
 ]
 

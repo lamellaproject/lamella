@@ -1,9 +1,8 @@
-# BLOCK layout: the nRF52833 SPI, the LEGACY polled SPI master. It is chosen over SPIM for the
-# reason the legacy TWI is chosen over TWIM: SPIM moves data only through EasyDMA buffer pointers,
-# which the Mmio register seam does not hand out, while this master is register-per-byte (TXD/RXD)
-# with one event, the polled shape a table-driven driver wants. The product specification marks each
-# instance deprecated and describes the section as added for legacy support; it is fully specified
-# and instantiated on this part.
+# BLOCK layout: the nRF52833 SPI, the LEGACY polled SPI master. SPIM moves data only through
+# EasyDMA buffer pointers, while this master is register-per-byte (TXD/RXD) with one event, the
+# polled shape a table-driven driver wants. The product specification marks each instance
+# deprecated and describes the section as added for legacy support; it is fully specified and
+# instantiated on this part.
 #
 # The peripheral SHARES its ID and its registers with the other serial personalities at the same
 # base: SPI0 with SPIM0, SPIS0, TWI0, TWIM0 and TWIS0 (ID 3), SPI1 likewise (ID 4), and SPI2 with

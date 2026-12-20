@@ -674,10 +674,11 @@ fn retained_sections(
 ) -> BTreeSet<usize> {
     let mut retained: BTreeSet<usize> = BTreeSet::new();
     for r in &obj.data_relocations {
-        if obj
-            .symbols
-            .get(r.symbol as usize)
-            .is_some_and(needs_section)
+        if keeps_its_target(obj.machine, r.kind)
+            && obj
+                .symbols
+                .get(r.symbol as usize)
+                .is_some_and(needs_section)
         {
             retained.extend(sections.get(r.symbol as usize).copied().flatten());
         }
@@ -718,7 +719,7 @@ fn retained_sections(
     };
     loop {
         let before = retained.len();
-        for r in &obj.relocations {
+        for r in obj.relocations.iter().filter(|r| keeps_its_target(obj.machine, r.kind)) {
             let from_kept = in_span(r.offset)
                 || retained.iter().any(|&i| {
                     let section = &obj.input_sections[i];
@@ -808,7 +809,7 @@ fn reachable_from(
         }
     }
     for obj in objects {
-        for r in &obj.data_relocations {
+        for r in obj.data_relocations.iter().filter(|r| keeps_its_target(obj.machine, r.kind)) {
             if let Some(target) = obj.symbols.get(r.symbol as usize)
                 && !target.name.is_empty()
             {
@@ -847,7 +848,7 @@ fn reachable_from(
             let start = symbol_offset(obj, sym);
             let end = start + sym.size;
             let descriptor = sym.name.starts_with(TYPE_DESC_PREFIX);
-            for r in &obj.relocations {
+            for r in obj.relocations.iter().filter(|r| keeps_its_target(obj.machine, r.kind)) {
                 if r.offset >= start && r.offset < end {
                     if let Some(target) = obj.symbols.get(r.symbol as usize) {
                         if descriptor && is_function(&target.name) {
@@ -903,11 +904,11 @@ fn root_retained_sections(
                     stack.push(s.name.clone());
                 }
             }
-            for r in obj
-                .relocations
-                .iter()
-                .filter(|r| r.offset >= span.offset && r.offset < span.offset + span.size)
-            {
+            for r in obj.relocations.iter().filter(|r| {
+                r.offset >= span.offset
+                    && r.offset < span.offset + span.size
+                    && keeps_its_target(obj.machine, r.kind)
+            }) {
                 if let Some(target) = obj.symbols.get(r.symbol as usize)
                     && !target.name.is_empty()
                     && !reachable.contains(&target.name)
@@ -917,6 +918,17 @@ fn root_retained_sections(
             }
         }
     }
+}
+
+/// Whether a relocation of `kind` KEEPS its target in a dead-stripped link. Every kind does except
+/// the one word that names its target without keeping it, `R_LAMELLA_ABS32_IF_KEPT`: the
+/// reachability walk never follows it, and the link writes it as 0 when nothing else kept its target
+/// (see [`apply_relocation`]).
+fn keeps_its_target(machine: Machine, kind: u32) -> bool {
+    !matches!(
+        (machine, kind),
+        (Machine::Arm, arm::R_LAMELLA_ABS32_IF_KEPT) | (Machine::RiscV, riscv::R_LAMELLA_ABS32_IF_KEPT)
+    )
 }
 
 /// Whether [`trim_object`] keeps this symbol WITHOUT asking whether anything reaches it.
@@ -2302,6 +2314,15 @@ fn apply_relocation(
         return Ok(());
     }
     let sym = &obj_syms[r.symbol as usize];
+    if !keeps_its_target(machine, r.kind) {
+        return match relocation_target(machine, sym, obj_base, bss_base, data_base, defined) {
+            Some((target, _)) => {
+                let addend = relocation_addend(text, machine, site, r);
+                apply_abs32(text, site, text_base, i64::from(target) + addend, false)
+            }
+            None => encode_abs32(text, site, 0, false),
+        };
+    }
     let (target, target_is_thumb) =
         relocation_target(machine, sym, obj_base, bss_base, data_base, defined)
             .ok_or_else(|| LinkError::UndefinedSymbol(sym.name.clone()))?;
@@ -3798,6 +3819,72 @@ mod tests {
         assert!(defined.contains(&"m"), "a method reached only through a descriptor's reloc is kept");
         assert!(!defined.contains(&"__lamella_typedesc_2"), "an unreached descriptor is dropped");
         assert!(!defined.contains(&"dead"), "a method only an unreached descriptor referenced drops out");
+    }
+
+    /// A WORD THAT NAMES ITS TARGET WITHOUT KEEPING IT (`R_LAMELLA_ABS32_IF_KEPT`) is no edge of the
+    /// dead-strip, on either machine: its target survives only when something else keeps it, and so
+    /// does whatever the target alone references. The word is then the target's address plus its
+    /// addend, with no Thumb bit, and 0 when nothing keeps the target. A type descriptor's `Type`
+    /// object names the class `Type` objects dispatch as this way.
+    #[test]
+    fn a_word_that_keeps_nothing_names_its_target_only_when_something_else_keeps_it() {
+        const BASE: u32 = 0x1000_0000;
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let (abs32, if_kept) = match machine {
+                Machine::Arm => (arm::R_ARM_ABS32, arm::R_LAMELLA_ABS32_IF_KEPT),
+                Machine::RiscV => (riscv::R_RISCV_32, riscv::R_LAMELLA_ABS32_IF_KEPT),
+            };
+            let symbols = [
+                func("f0", u32::from(machine == Machine::Arm), 8),
+                data("__lamella_typedesc_1", 8, 8),
+                data("__lamella_typedesc_2", 16, 8),
+                data("__lamella_typedesc_3", 24, 8),
+            ];
+            let descriptor = Relocation { offset: 0, symbol: 1, kind: abs32, addend: 0 };
+            let class = Relocation { offset: 4, symbol: 2, kind: abs32, addend: 0 };
+            let header = Relocation { offset: 8, symbol: 2, kind: if_kept, addend: 4 };
+            let base = Relocation { offset: 16, symbol: 3, kind: abs32, addend: 0 };
+            for keeps_class in [false, true] {
+                let mut relocations = vec![descriptor, header, base];
+                if keeps_class {
+                    relocations.push(class);
+                }
+                let object =
+                    read_object(&write_relocatable_object(machine, &[0u8; 32], &symbols, &relocations)).unwrap();
+                let kept = kept_names(core::slice::from_ref(&object), "f0");
+                assert!(kept.contains("__lamella_typedesc_1"), "{machine:?}: the descriptor is reached");
+                assert_eq!(
+                    kept.contains("__lamella_typedesc_2"),
+                    keeps_class,
+                    "{machine:?}: the class is kept only when another reference keeps it"
+                );
+                assert_eq!(
+                    kept.contains("__lamella_typedesc_3"),
+                    keeps_class,
+                    "{machine:?}: and its base with it"
+                );
+                let image = link_at_base_gc(&[object], "f0", BASE)
+                    .unwrap_or_else(|e| panic!("{machine:?}: a word whose target is dropped links: {e:?}"));
+                let at = |name: &str| image.symbols.iter().find(|(n, _)| n == name).map(|(_, offset)| *offset);
+                let laid = at("__lamella_typedesc_1").expect("the descriptor is laid") as usize;
+                let word = u32::from_le_bytes([
+                    image.text[laid],
+                    image.text[laid + 1],
+                    image.text[laid + 2],
+                    image.text[laid + 3],
+                ]);
+                match at("__lamella_typedesc_2") {
+                    Some(class_at) => {
+                        assert!(keeps_class, "{machine:?}: the class is laid only when kept");
+                        assert_eq!(word, BASE + class_at + 4, "{machine:?}: the class's address plus the addend");
+                    }
+                    None => {
+                        assert!(!keeps_class, "{machine:?}: a kept class is laid");
+                        assert_eq!(word, 0, "{machine:?}: 0 when nothing keeps the class");
+                    }
+                }
+            }
+        }
     }
 
     /// A managed object for the called-slot rows, written as named parts -- functions with the

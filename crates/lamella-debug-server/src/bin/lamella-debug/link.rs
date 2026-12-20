@@ -17,9 +17,13 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// The image is written when the session launches, not here.
 ///
 /// # Errors
-/// Why the program cannot be debugged, in words for the user: a file that cannot be read, a board
-/// that cannot be reached or does not answer, or a board other than the one the build was for.
+/// Why the program cannot be debugged, in words for the user: a network address, which this debugger
+/// does not take, a file that cannot be read, a board that cannot be reached or does not answer, or a
+/// board other than the one the build was for.
 pub fn backend(plan: &Plan, target: &str) -> Result<Box<dyn DebugBackend>, String> {
+    if let Some(refused) = WireHostBackend::refusal(target) {
+        return Err(could_not_reach(target, refused));
+    }
     let image_path = plan.image.display();
     let image = std::fs::read(&plan.image)
         .map_err(|error| format!("could not read the image {image_path}: {error}"))?;
@@ -29,13 +33,15 @@ pub fn backend(plan: &Plan, target: &str) -> Result<Box<dyn DebugBackend>, Strin
         })?),
         None => None,
     };
-    let backend = WireHostBackend::open_target(target, BAUD, image, ANSWER).map_err(|failure| {
-        format!(
-            "could not reach the device {target}: {}",
-            lamella_wire_host::open_failure(failure)
-        )
-    })?;
+    let backend =
+        WireHostBackend::open_target(target, BAUD, image, ANSWER).map_err(|failure| could_not_reach(target, failure))?;
     serve(plan, target, backend, line_map)
+}
+
+/// Why the device `target` names could not be reached, in words for the user: the target, then why,
+/// in the words every host gives.
+fn could_not_reach(target: &str, failure: lamella_wire_host::OpenFailure) -> String {
+    format!("could not reach the device {target}: {}", lamella_wire_host::open_failure(failure))
 }
 
 /// A board that answered its HELLO, as [`serve`] decides what to do with it.
@@ -220,5 +226,22 @@ pub(crate) mod tests {
         let reason = outcome.expect_err("unknown");
         assert!(!served, "{reason}");
         assert!(reason.contains("no board this debugger knows") && reason.contains("raspberrypi-pico-2-w"), "{reason}");
+    }
+
+    /// **A NETWORK ADDRESS IS REFUSED, NAMING IT, BEFORE ANYTHING IS READ OR OPENED.** The plan's
+    /// image is a file that does not exist, so an answer about reading it would show the address was
+    /// taken further than its refusal. Both spellings of an address are refused.
+    #[test]
+    fn a_network_address_is_refused_naming_it_before_anything_else() {
+        for target in ["tcp:127.0.0.1:48240", "192.0.2.50:14825"] {
+            let reason = backend(&built_for(None), target).err().unwrap_or_else(|| panic!("{target} was opened"));
+            assert_eq!(
+                reason,
+                format!(
+                    "could not reach the device {target}: the debugger takes a COM port or a usb target, not a \
+                     network address"
+                )
+            );
+        }
     }
 }

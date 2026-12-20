@@ -54,6 +54,17 @@ lamella-stlink = { path = "../lamella-stlink" }
 # The settings a board keeps in its flash: the region a probe route reads, erases and programs for
 # them, and its page.
 lamella-stored-settings = { path = "../lamella-stored-settings" }
+# The Espressif routes: the chip table each reads its chip's facts from, the layout of a linked
+# program as the image the chip's ROM boots, and the ROM's serial download protocol with the host
+# loop and the operating system's serial port it is driven over; and the chip's own JTAG through its
+# USB-Serial-JTAG controller, with the RISC-V debug module it reaches and the flash routines run there.
+lamella-esp-chip = { path = "../lamella-esp-chip" }
+lamella-esp-image = { path = "../lamella-esp-image" }
+lamella-esp-serial = { path = "../lamella-esp-serial" }
+lamella-esp-serial-host = { path = "../lamella-esp-serial-host" }
+lamella-serial-port = { path = "../lamella-serial-port" }
+lamella-esp-usb-jtag = { path = "../lamella-esp-usb-jtag", features = ["usbbulk"] }
+lamella-riscv-debug = { path = "../lamella-riscv-debug" }
 
 [dev-dependencies]
 # An example opens a HID interface by its id, sending it nothing.

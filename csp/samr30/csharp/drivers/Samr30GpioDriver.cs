@@ -5,17 +5,17 @@ using Lamella.Hardware;
 
 internal sealed class Samr30GpioDriver : GpioDriver
 {
-    protected override int PinCount { get { return 96; } }
+    protected internal override int PinCount { get { return 96; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         Mmio.Write32(GroupBase(pinNumber) + Samr30PortLayout.DIRCLR_OFF, PinMask(pinNumber));
         Mmio.Write8(PinCfgAddress(pinNumber), 0);
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         uint group = GroupBase(pinNumber);
         uint mask = PinMask(pinNumber);
@@ -54,7 +54,7 @@ internal sealed class Samr30GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), (byte)Samr30PortLayout.PINCFG0_INEN);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         if ((Mmio.Read32(GroupBase(pinNumber) + Samr30PortLayout.DIR_OFF) & PinMask(pinNumber)) != 0u)
         {
@@ -69,7 +69,7 @@ internal sealed class Samr30GpioDriver : GpioDriver
         return (level & PinMask(pinNumber)) != 0u ? PinMode.InputPullUp : PinMode.InputPullDown;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         if (mode == PinMode.Output)
         {
@@ -79,13 +79,13 @@ internal sealed class Samr30GpioDriver : GpioDriver
             || mode == PinMode.InputPullUp || mode == PinMode.InputPullDown;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         uint levels = Mmio.Read32(GroupBase(pinNumber) + Samr30PortLayout.IN_OFF);
         return (levels & PinMask(pinNumber)) != 0u ? PinValue.High : PinValue.Low;
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         uint offset = (bool)value ? Samr30PortLayout.OUTSET_OFF : Samr30PortLayout.OUTCLR_OFF;
         Mmio.Write32(GroupBase(pinNumber) + offset, PinMask(pinNumber));
@@ -138,7 +138,7 @@ internal sealed class Samr30GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -149,7 +149,7 @@ internal sealed class Samr30GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("SAMR30 pin-change events are not implemented");

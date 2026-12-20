@@ -1,6 +1,9 @@
 // Lamella managed corlib (from scratch). -- System.Collections.ArrayList
 namespace System.Collections
 {
+    // Every public instance member is virtual, as ECMA-335's library (TR/84, 1st edition) and .NET declare
+    // them, so a subclass overrides any of them and its override is the one an ArrayList or IList
+    // reference calls.
     public class ArrayList : IList, ICloneable
     {
         private object[] items;
@@ -20,17 +23,17 @@ namespace System.Collections
         }
 
 
+        // A full list grows by setting its own Capacity, which is virtual, so a subclass that overrides
+        // Capacity's setter is called at every growth, as .NET calls it. An empty list grows to the
+        // default capacity, and any other list to twice its capacity.
         private void Grow()
         {
-            int capacity = items.Length == 0 ? DefaultCapacity : items.Length * 2;
-            object[] bigger = new object[capacity];
-            for (int i = 0; i < size; i++) bigger[i] = items[i];
-            items = bigger;
+            Capacity = items.Length == 0 ? DefaultCapacity : items.Length * 2;
         }
 
-        public int Count { get { return size; } }
+        public virtual int Count { get { return size; } }
 
-        public int Capacity
+        public virtual int Capacity
         {
             get { return items.Length; }
             set
@@ -43,16 +46,16 @@ namespace System.Collections
             }
         }
 
-        public bool IsFixedSize { get { return false; } }
-        public bool IsReadOnly { get { return false; } }
+        public virtual bool IsFixedSize { get { return false; } }
+        public virtual bool IsReadOnly { get { return false; } }
 
-        public bool IsSynchronized { get { return false; } }
+        public virtual bool IsSynchronized { get { return false; } }
 
-        public object SyncRoot { get { return this; } }
+        public virtual object SyncRoot { get { return this; } }
 
-        public IEnumerator GetEnumerator() { return new ArrayListEnumerator(this); }
+        public virtual IEnumerator GetEnumerator() { return new ArrayListEnumerator(this); }
 
-        public object this[int index]
+        public virtual object this[int index]
         {
             get
             {
@@ -67,7 +70,7 @@ namespace System.Collections
             }
         }
 
-        public int Add(object value)
+        public virtual int Add(object value)
         {
             if (size == items.Length) Grow();
             items[size] = value;
@@ -76,7 +79,7 @@ namespace System.Collections
             return size - 1;
         }
 
-        public int IndexOf(object value)
+        public virtual int IndexOf(object value)
         {
             for (int i = 0; i < size; i++)
             {
@@ -93,13 +96,13 @@ namespace System.Collections
             return -1;
         }
 
-        public int IndexOf(object value, int startIndex)
+        public virtual int IndexOf(object value, int startIndex)
         {
             if (startIndex < 0 || startIndex > size) throw new ArgumentOutOfRangeException("startIndex");
             return IndexOf(value, startIndex, size - startIndex);
         }
 
-        public int IndexOf(object value, int startIndex, int count)
+        public virtual int IndexOf(object value, int startIndex, int count)
         {
             if (startIndex < 0 || startIndex > size) throw new ArgumentOutOfRangeException("startIndex");
             if (count < 0 || startIndex > size - count) throw new ArgumentOutOfRangeException("count");
@@ -119,9 +122,9 @@ namespace System.Collections
             return -1;
         }
 
-        public bool Contains(object value) { return IndexOf(value) >= 0; }
+        public virtual bool Contains(object value) { return IndexOf(value) >= 0; }
 
-        public int BinarySearch(object value, IComparer comparer)
+        public virtual int BinarySearch(object value, IComparer comparer)
         {
             if (comparer == null) comparer = Comparer.Default;
             int lo = 0;
@@ -137,7 +140,7 @@ namespace System.Collections
             return ~lo;
         }
 
-        public void Insert(int index, object value)
+        public virtual void Insert(int index, object value)
         {
             if (index < 0 || index > size) throw new ArgumentOutOfRangeException("index");
             if (size == items.Length) Grow();
@@ -147,7 +150,7 @@ namespace System.Collections
             version = version + 1;
         }
 
-        public void RemoveAt(int index)
+        public virtual void RemoveAt(int index)
         {
             if (index < 0 || index >= size) throw new ArgumentOutOfRangeException("index");
             for (int i = index; i < size - 1; i++) items[i] = items[i + 1];
@@ -156,28 +159,28 @@ namespace System.Collections
             version = version + 1;
         }
 
-        public void Remove(object value)
+        public virtual void Remove(object value)
         {
             int i = IndexOf(value);
             if (i >= 0) RemoveAt(i);
         }
 
-        public void Clear()
+        public virtual void Clear()
         {
             for (int i = 0; i < size; i++) items[i] = null;
             size = 0;
             version = version + 1;
         }
 
-        public void CopyTo(System.Array array, int index)
+        public virtual void CopyTo(System.Array array, int index)
         {
             if ((object)array != null && array.Rank != 1) throw new ArgumentException("array");
             System.Array.Copy(items, 0, array, index, size);
         }
 
-        public void CopyTo(System.Array array) { CopyTo(array, 0); }
+        public virtual void CopyTo(System.Array array) { CopyTo(array, 0); }
 
-        public object Clone()
+        public virtual object Clone()
         {
             ArrayList copy = new ArrayList();
             copy.Capacity = size > 0 ? size : DefaultCapacity;
@@ -185,14 +188,14 @@ namespace System.Collections
             return copy;
         }
 
-        public object[] ToArray()
+        public virtual object[] ToArray()
         {
             object[] result = new object[size];
             for (int i = 0; i < size; i++) result[i] = items[i];
             return result;
         }
 
-        public System.Array ToArray(Type type)
+        public virtual System.Array ToArray(Type type)
         {
             if ((object)type == null) throw new ArgumentNullException("type");
             System.Array result = System.Array.CreateInstance(type, size);

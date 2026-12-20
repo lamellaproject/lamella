@@ -699,14 +699,14 @@ pub fn choose_device<'a>(
         return match named.as_slice() {
             [one] => Ok(one),
             [] if candidates.is_empty() => Err(format!(
-                "no DFU bootloader under vendor {vendor_id:04x} is attached, so none reports serial {serial}."
+                "no DFU bootloader under vendor {vendor_id:04x} is attached, so none reports the serial number {serial}."
             )),
             [] => Err(format!(
-                "no attached DFU bootloader reports serial {serial}. Attached under vendor {vendor_id:04x}:\n{listing}\n\n\
-                 Name one with --dfu <serial>."
+                "no attached DFU bootloader reports the serial number {serial}. Attached under vendor {vendor_id:04x}:\n{listing}\n\n\
+                 Name one with --dfu <serial-number>."
             )),
             several => Err(format!(
-                "{} attached DFU bootloaders report serial {serial}, so it names none of them:\n{listing}",
+                "{} attached DFU bootloaders report the serial number {serial}, so it names none of them:\n{listing}",
                 several.len()
             )),
         };
@@ -716,7 +716,7 @@ pub fn choose_device<'a>(
         [] => Err(format!("no DFU bootloader under vendor {vendor_id:04x} is attached.")),
         several => Err(format!(
             "{} DFU bootloaders are attached under vendor {vendor_id:04x} and none was named:\n{listing}\n\n\
-             Name one with --dfu <serial>.",
+             Name one with --dfu <serial-number>.",
             several.len()
         )),
     }
@@ -783,7 +783,9 @@ impl crate::StFamily {
             | crate::StFamily::C0
             | crate::StFamily::L4
             | crate::StFamily::U5
-            | crate::StFamily::F7 => None,
+            | crate::StFamily::F7
+            | crate::StFamily::F0
+            | crate::StFamily::F4 => None,
         }
     }
 }

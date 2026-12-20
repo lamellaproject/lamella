@@ -2,7 +2,7 @@
 #if LAMELLA_SURFACE_THREADS
 namespace System.Threading
 {
-    public sealed class Timer : IDisposable
+    public sealed class Timer : MarshalByRefObject, IDisposable
     {
         private const int SliceMilliseconds = 50;
 

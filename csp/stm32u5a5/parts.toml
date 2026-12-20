@@ -1,4 +1,4 @@
-# PARTS table for the STM32U5A5, the part on the NUCLEO-U5A5ZJ-Q.
+# PARTS table for the STM32U5A5.
 #
 # Why this is its own family and not a row in csp/stm32u585, which is the assumption it looks like
 # it should be. csp/stm32u585's own header states the rule this follows: a family owns ONE reference
@@ -26,7 +26,7 @@ sources = [
     "STM32U5 series reference manual RM0456 Rev 7: Table 7 (SRAM sizes), STM32U59x/5Ax column -- SRAM1 768 Kbytes, SRAM2 64, SRAM3 832, SRAM4 16, SRAM5 832, BKSRAM 2, TOTAL 2514 Kbytes",
     "RM0456 Rev 7 Table 6 (memory map and peripheral register boundary addresses), STM32U59x/5Ax column, for which peripherals this sub-group carries",
     "STM32U5Axxx datasheet DS13543 Rev 3: section 7 (ordering information scheme) for the decode of STM32U5A5ZJT6Q, and figure 13 (LQFP144_SMPS pinout) for the pad set of the Q variant",
-    "A read of the part itself on a NUCLEO-U5A5ZJ-Q: the FLASH_SIZE register reports 4096 Kbytes, and the contiguous SRAM span was bounded from both sides at 0x20000000-0x2026FFFF with SRAM4 separately bounded at 0x28000000-0x28003FFF. TZEN = 0 and RDP level 0 on this kit",
+    "A read of the part itself: the FLASH_SIZE register reports 4096 Kbytes, and the contiguous SRAM span was bounded from both sides at 0x20000000-0x2026FFFF with SRAM4 separately bounded at 0x28000000-0x28003FFF",
 ]
 notes = [
     "ram is the CONTIGUOUS span a linker can believe, 2496 Kbytes, and it is NOT the manual's 2514 total. Table 7 composes the total from six memories: SRAM1 768 + SRAM2 64 + SRAM3 832 + SRAM5 832 are contiguous from 0x20000000, while SRAM4 (16 Kbytes) sits alone at 0x28000000 and the 2-Kbyte BKSRAM is in the backup domain among the peripherals. The manual's arithmetic and the measurement agree to the kilobyte, and they agree on the SPLIT as well as on the sum.",
@@ -35,7 +35,7 @@ notes = [
     "THE CONCRETE DIFFERENCE THE Q MAKES, so it is not an abstract warning: on figure 13 pins 68, 69 and 70 are VLXSMPS, VDDSMPS and VSSSMPS, and PB12 IS ABSENT FROM THE PART ENTIRELY. The non-SMPS variant carries I/O there. A pad set taken from figure 14 would claim general-purpose pins this part does not have.",
     "THE DIE HAS TEN GPIO PORTS AND THIS PACKAGE BONDS OUT EIGHT. ../instances.toml lists gpioa through gpioj because RM0456 table 6 marks all ten present on this sub-group -- that is a statement about the silicon. Figure 13 has no PI or PJ pad at all, and the pad set above has none. A `pins` list is a PACKAGE fact and an instance list is a DIE fact, and on this part they genuinely differ.",
     "PC4, PC5, PG11 and PH2 are likewise absent from this package while their ports are present, so the ranges above have holes in them on purpose rather than by transcription.",
-    "TrustZone is OFF on the kit as it arrived (TZEN = 0, a FLASH_OPTR user option byte rather than a property of the part), so the nonsecure aliases in ../instances.toml are the meaningful ones. That is chip STATE and can be changed; the instance table is correct either way, because with TZEN = 1 the secure alias exists in ADDITION at the same offset.",
+    "TrustZone is OFF while TZEN = 0 (a FLASH_OPTR user option byte rather than a property of the part), and then the nonsecure aliases in ../instances.toml are the meaningful ones. That is chip STATE and can be changed; the instance table is correct either way, because with TZEN = 1 the secure alias exists in ADDITION at the same offset.",
 ]
 
 [[parts]]
@@ -49,4 +49,4 @@ pins = ["PA0-PA15", "PB0-PB11", "PB13-PB15", "PC0-PC3", "PC6-PC15", "PD0-PD15", 
 pins_complete = true
 rails = { vddio2 = ["PG2-PG15"] }
 rail_valid = { vddio2 = "pwr.SVMCR.IO2SV" }
-source = "DS13543 Rev 3 section 7 ordering information decodes STM32U5A5ZJT6Q as 5A5 = STM32U5A5xx with OTG_HS and hardware encryption accelerators, Z = 144 pins or 150 balls, J = 4 Mbytes flash, T = LQFP, 6 = industrial -40 to 85 C, and Q = DEDICATED PINOUT SUPPORTING INTERNAL SMPS STEP-DOWN CONVERTER. Z with T resolves to LQFP144, and the Q selects figure 13 (LQFP144_SMPS pinout) rather than figure 14 (LQFP144). The pad set above is the COMPLETE general-purpose I/O set of figure 13, 111 pads. flash 0x400000 is the 4096 Kbytes the part's own FLASH_SIZE register reports, read on a NUCLEO-U5A5ZJ-Q. ram 0x270000 is the 2496-Kbyte CONTIGUOUS span, bounded on silicon at 0x20000000-0x2026FFFF and independently equal to RM0456 Rev 7 table 7's SRAM1 768 + SRAM2 64 + SRAM3 832 + SRAM5 832 for the STM32U59x/5Ax column. The 16-Kbyte SRAM4 at 0x28000000-0x28003FFF and the 2-Kbyte backup SRAM are real and are NOT in this figure, because neither is contiguous with it. The core is an Arm Cortex-M33."
+source = "DS13543 Rev 3 section 7 ordering information decodes STM32U5A5ZJT6Q as 5A5 = STM32U5A5xx with OTG_HS and hardware encryption accelerators, Z = 144 pins or 150 balls, J = 4 Mbytes flash, T = LQFP, 6 = industrial -40 to 85 C, and Q = DEDICATED PINOUT SUPPORTING INTERNAL SMPS STEP-DOWN CONVERTER. Z with T resolves to LQFP144, and the Q selects figure 13 (LQFP144_SMPS pinout) rather than figure 14 (LQFP144). The pad set above is the COMPLETE general-purpose I/O set of figure 13, 111 pads. flash 0x400000 is the 4096 Kbytes the part's own FLASH_SIZE register reports. ram 0x270000 is the 2496-Kbyte CONTIGUOUS span, bounded on silicon at 0x20000000-0x2026FFFF and independently equal to RM0456 Rev 7 table 7's SRAM1 768 + SRAM2 64 + SRAM3 832 + SRAM5 832 for the STM32U59x/5Ax column. The 16-Kbyte SRAM4 at 0x28000000-0x28003FFF and the 2-Kbyte backup SRAM are real and are NOT in this figure, because neither is contiguous with it. The core is an Arm Cortex-M33."

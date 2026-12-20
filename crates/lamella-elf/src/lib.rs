@@ -39,6 +39,11 @@ pub mod riscv {
     /// so unlike ARM it needs no Thumb-bit care. Same private number as the ARM constant (112); the
     /// linker keys off `(machine, kind)`, so the shared value never clashes with a standard RISC-V type.
     pub const R_LAMELLA_REL_DESC: u32 = 112;
+    /// A lamella-private 32-bit absolute data word that names its target WITHOUT KEEPING IT -- the
+    /// RISC-V twin of [`super::arm::R_LAMELLA_ABS32_IF_KEPT`]. The word is `S + A` when the link keeps
+    /// `S` for some other reason and 0 when it does not, and the linker's reachability walk never
+    /// follows it. Same private number as the ARM constant (113).
+    pub const R_LAMELLA_ABS32_IF_KEPT: u32 = 113;
 }
 
 /// ARM (AArch32) ELF relocation type numbers (the `r_info` low byte), from "ELF for the ARM
@@ -73,6 +78,15 @@ pub mod arm {
     /// stored value must stay Thumb-bit-free -- which `R_ARM_REL32`'s `| T` would spoil. Numbered in the
     /// ARM ELF ABI private range (`R_ARM_PRIVATE_0` = 112), so it never clashes with a standard type.
     pub const R_LAMELLA_REL_DESC: u32 = 112;
+    /// A lamella-private 32-bit absolute data word that names its target WITHOUT KEEPING IT: the word
+    /// is `S + A` when the link keeps `S` for some other reason, and 0 when it does not. The linker's
+    /// reachability walk never follows it, so it is the one reference that cannot keep what it names.
+    /// No Thumb bit is applied: the target is data. Its one use is the header of the `System.Type`
+    /// object every type descriptor carries, which names the class `Type` objects dispatch as. A
+    /// program that makes no `Type` object then keeps no such class, and every header in its image is
+    /// 0; the code that makes `Type` objects keeps the class through an ordinary reference. Numbered in
+    /// the ARM ELF ABI private range (`R_ARM_PRIVATE_1` = 113).
+    pub const R_LAMELLA_ABS32_IF_KEPT: u32 = 113;
 }
 
 /// A target machine, selecting the ELF `e_machine`.
@@ -1259,8 +1273,42 @@ pub fn flat_image(bytes: &[u8]) -> Result<FlatImage, ElfError> {
 pub struct LoadSegment<'a> {
     /// The physical address (`p_paddr`) the first byte belongs at.
     pub address: u32,
+    /// The virtual address (`p_vaddr`) the segment runs at. It differs from [`address`](Self::address)
+    /// where startup code copies the segment from where it is stored to where it runs, as a
+    /// microcontroller's initialized data is copied from flash to RAM.
+    pub virtual_address: u32,
     /// The bytes the file carries for the segment: `p_filesz` of them.
     pub bytes: &'a [u8],
+}
+
+/// What a linked executable's file header says about running it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutableHeader {
+    /// The machine it is built for (`e_machine`): 243 for RISC-V, 40 for 32-bit ARM.
+    pub machine: u16,
+    /// The address execution starts at (`e_entry`). On ARM, an entry in Thumb code carries the Thumb
+    /// bit (bit 0), so a caller that wants the address masks it.
+    pub entry: u32,
+}
+
+/// The file header of a linked ELF32 executable: its machine and its entry.
+///
+/// # Errors
+/// [`ElfError::NotExecutableElf32`] for anything but a little-endian ELF32 executable.
+pub fn executable_header(bytes: &[u8]) -> Result<ExecutableHeader, ElfError> {
+    const ET_EXEC: u16 = 2;
+    if bytes.len() < EHDR_SIZE as usize
+        || bytes[..4] != [0x7F, b'E', b'L', b'F']
+        || bytes[4] != 1
+        || bytes[5] != 1
+        || u16::from_le_bytes([bytes[16], bytes[17]]) != ET_EXEC
+    {
+        return Err(ElfError::NotExecutableElf32);
+    }
+    Ok(ExecutableHeader {
+        machine: u16::from_le_bytes([bytes[18], bytes[19]]),
+        entry: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+    })
 }
 
 /// Every `PT_LOAD` segment of a linked ELF32 executable that carries file bytes, in program-header
@@ -1276,7 +1324,6 @@ pub struct LoadSegment<'a> {
 /// [`ElfError::Truncated`] for a program header or segment that runs past the file.
 pub fn load_segments(bytes: &[u8]) -> Result<Vec<LoadSegment<'_>>, ElfError> {
     const PT_LOAD: u32 = 1;
-    const ET_EXEC: u16 = 2;
     const PHDR_SIZE: usize = 32;
 
     let u16_at = |o: usize| -> Result<u16, ElfError> {
@@ -1292,14 +1339,7 @@ pub fn load_segments(bytes: &[u8]) -> Result<Vec<LoadSegment<'_>>, ElfError> {
             .ok_or(ElfError::Truncated)
     };
 
-    if bytes.len() < EHDR_SIZE as usize
-        || bytes[..4] != [0x7F, b'E', b'L', b'F']
-        || bytes[4] != 1
-        || bytes[5] != 1
-        || u16_at(16)? != ET_EXEC
-    {
-        return Err(ElfError::NotExecutableElf32);
-    }
+    executable_header(bytes)?;
 
     let phoff = u32_at(28)? as usize;
     let phentsize = u16_at(42)? as usize;
@@ -1315,6 +1355,7 @@ pub fn load_segments(bytes: &[u8]) -> Result<Vec<LoadSegment<'_>>, ElfError> {
             continue;
         }
         let offset = u32_at(p + 4)? as usize;
+        let vaddr = u32_at(p + 8)?;
         let paddr = u32_at(p + 12)?;
         let filesz = u32_at(p + 16)? as usize;
         if filesz == 0 {
@@ -1323,7 +1364,7 @@ pub fn load_segments(bytes: &[u8]) -> Result<Vec<LoadSegment<'_>>, ElfError> {
         let data = bytes
             .get(offset..offset + filesz)
             .ok_or(ElfError::Truncated)?;
-        loads.push(LoadSegment { address: paddr, bytes: data });
+        loads.push(LoadSegment { address: paddr, virtual_address: vaddr, bytes: data });
     }
     Ok(loads)
 }
@@ -2308,6 +2349,29 @@ mod tests {
             0x1_0000
         );
         assert_eq!(&exe[84..84 + text.len()], &text);
+    }
+
+    /// **AN EXECUTABLE's HEADER NAMES ITS MACHINE AND ITS ENTRY**, as `write_executable` wrote them,
+    /// and anything shorter than a file header is not an executable.
+    #[test]
+    fn an_executables_header_names_its_machine_and_its_entry() {
+        let text = [0x13, 0x05, 0xa0, 0x02, 0x67, 0x80, 0x00, 0x00];
+        let exe = write_executable(Machine::RiscV, &text, 4, 0x4080_0000);
+        assert_eq!(executable_header(&exe), Ok(ExecutableHeader { machine: 243, entry: 0x4080_0000 + 84 + 4 }));
+        let arm = write_executable(Machine::Arm, &text, 0, 0x1_0000);
+        assert_eq!(executable_header(&arm).map(|header| header.machine), Ok(40));
+        assert_eq!(executable_header(&exe[..40]), Err(ElfError::NotExecutableElf32));
+    }
+
+    /// **A LOAD SEGMENT CARRIES WHERE IT RUNS AS WELL AS WHERE IT IS LOADED**, each read from its
+    /// own field of the program header: here `p_paddr` is moved off `p_vaddr` by hand.
+    #[test]
+    fn a_load_segment_carries_its_virtual_address_beside_its_physical_one() {
+        let mut exe = write_executable(Machine::RiscV, &[0x13, 0, 0, 0], 0, 0x4080_0000);
+        exe[64..68].copy_from_slice(&0x4200_1000u32.to_le_bytes());
+        let segments = load_segments(&exe).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].address, segments[0].virtual_address), (0x4200_1000, 0x4080_0000));
     }
 
     #[test]

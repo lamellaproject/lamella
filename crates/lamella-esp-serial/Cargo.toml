@@ -9,6 +9,8 @@ description = "The Espressif serial-bootloader protocol, transport-free: framing
 
 publish = false
 [dependencies]
+# Each chip's serial dialect, in the row the JTAG route reads too.
+lamella-esp-chip = { path = "../lamella-esp-chip" }
 
 [lints]
 workspace = true

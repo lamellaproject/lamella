@@ -1,22 +1,31 @@
 //! Statement binding (ECMA-334 1st ed, clause 15).
 
 use crate::bind::bind_type;
+use crate::bound::pattern_space::{Coverage, ProductCoverage, Relation};
 use crate::bound::{Binder, BoundExpr, BoundExprKind, MethodReference};
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use lamella_syntax::version::{Feature, LanguageVersion};
 use crate::special::SpecialType;
 use crate::types::TypeSymbol;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use lamella_syntax::ast::{
     AssignmentOperator, CatchClause, Expr, ExprKind, ForInitializer, Literal, Pattern, Stmt,
-    StmtKind, SwitchLabel, SwitchSection, TypeRef, TypeRefKind, TypeTestOperation, UnaryOperator,
+    StmtKind, SwitchLabel, SwitchSection, TupleElementExpr, TypeRef, TypeRefKind, UnaryOperator,
     UsingResource, VariableDeclarator,
 };
 use lamella_syntax::span::Span;
+
+/// A constant-only switch reaches pattern binding after the binder
+/// has checked the governing conversions. Keep that value so that
+/// binding the labels does not bind the input a second time.
+enum PatternSwitchInput<'a> {
+    Expression(&'a Expr),
+    Governing(Span, BoundExpr),
+}
 
 /// A bound statement (15).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,9 +38,67 @@ pub struct BoundStmt {
 }
 
 impl BoundStmt {
+    /// Replaces a jump's index in the binder's pending list with its destination section.
+    /// Nested switches resolve their own lists, and a nested function has its own body.
+    fn resolve_switch_jumps(&mut self, destinations: &[Option<usize>]) {
+        use BoundStmtKind as Kind;
+        match &mut self.kind {
+            Kind::GotoSwitch(id) => match destinations[*id] {
+                Some(section) => *id = section,
+                None => self.kind = Kind::Error,
+            },
+            Kind::Block(statements) => {
+                for statement in statements {
+                    statement.resolve_switch_jumps(destinations);
+                }
+            }
+            Kind::If { then_branch, else_branch, .. } => {
+                then_branch.resolve_switch_jumps(destinations);
+                if let Some(other) = else_branch {
+                    other.resolve_switch_jumps(destinations);
+                }
+            }
+            Kind::While { body, .. }
+            | Kind::DoWhile { body, .. }
+            | Kind::ForEach { body, .. }
+            | Kind::Lock { body, .. }
+            | Kind::Fixed { body, .. }
+            | Kind::Labeled { body, .. }
+            | Kind::Checked(body)
+            | Kind::Unchecked(body) => body.resolve_switch_jumps(destinations),
+            Kind::For { initializer, body, .. } | Kind::Using { resource: initializer, body } => {
+                for statement in initializer {
+                    statement.resolve_switch_jumps(destinations);
+                }
+                body.resolve_switch_jumps(destinations);
+            }
+            Kind::Try { body, catches, finally } => {
+                body.resolve_switch_jumps(destinations);
+                for catch in catches {
+                    catch.body.resolve_switch_jumps(destinations);
+                }
+                if let Some(handler) = finally {
+                    handler.resolve_switch_jumps(destinations);
+                }
+            }
+            Kind::Switch { .. }
+            | Kind::LocalFunction(_)
+            | Kind::Empty
+            | Kind::Local { .. }
+            | Kind::Expression(_)
+            | Kind::Return(_)
+            | Kind::Yield(..)
+            | Kind::Break
+            | Kind::Continue
+            | Kind::Throw(_)
+            | Kind::Goto(_)
+            | Kind::Error => {}
+        }
+    }
+
     /// The statements this one holds directly, in source order: a block's statements, both
     /// branches of an `if`, the body of a loop, of a `lock`, `using` or `fixed`, of a label and of
-    /// a `checked` or `unchecked` block, a `for`'s initializers and a `using`'s resources, every
+    /// a `checked` or `unchecked` block, a `for`'s initializers and iterators, a `using`'s resources, every
     /// switch section's statements, and a `try`'s body, catch bodies and `finally`.
     ///
     /// The one list of which statements hold statements, so a walker over a bound body states only
@@ -54,8 +121,8 @@ impl BoundStmt {
             | Kind::Fixed { body, .. }
             | Kind::Labeled { body, .. } => core::iter::once(&**body).collect(),
             Kind::For {
-                initializer, body, ..
-            } => initializer.iter().chain(core::iter::once(&**body)).collect(),
+                initializer, iterators, body, ..
+            } => initializer.iter().chain(iterators).chain(core::iter::once(&**body)).collect(),
             Kind::Using { resource, body } => {
                 resource.iter().chain(core::iter::once(&**body)).collect()
             }
@@ -77,13 +144,12 @@ impl BoundStmt {
             | Kind::Local { .. }
             | Kind::Expression(_)
             | Kind::Return(_)
+            | Kind::Yield(..)
             | Kind::Break
             | Kind::Continue
             | Kind::Throw(_)
             | Kind::Goto(_)
-            | Kind::GotoCase(_)
-            | Kind::GotoCaseString(_)
-            | Kind::GotoDefault
+            | Kind::GotoSwitch(_)
             | Kind::Error => Vec::new(),
         }
     }
@@ -112,15 +178,107 @@ impl BoundLabel {
 }
 
 /// Label spaces follow source blocks and switch blocks, independently of local-variable scopes
-/// and blocks introduced by lowering. A nested function cannot see the spaces below its floor.
+/// and blocks introduced by lowering. The floor limits the search for a jump target.
 #[derive(Debug, Default)]
 pub(crate) struct LabelScopes {
     scopes: Vec<BTreeMap<Box<str>, BoundLabel>>,
-    next_scope: usize,
+    /// The outermost active block depth for each label after a using declaration.
+    /// These names participate in conflict checks without becoming jump targets.
+    labels_after_using: BTreeMap<Box<str>, usize>,
+    pub(crate) next_scope: usize,
     floor: usize,
+    switches: Vec<SwitchLabels>,
+}
+
+#[derive(Debug, Default)]
+struct SwitchLabels {
+    scope: usize,
+    function_floor: usize,
+    targets: BTreeMap<SwitchTarget, usize>,
+    constant_types: Vec<TypeSymbol>,
+    jumps: Vec<(SwitchTarget, Span, JumpBoundary)>,
+}
+
+#[derive(Debug)]
+enum JumpBoundary {
+    SameRegion,
+    LeavesFinally,
+    LeavesFunction,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SwitchTarget {
+    Integer(i128),
+    Character(u16),
+    Boolean(bool),
+    Real(u64),
+    Decimal(Box<str>),
+    String(Box<[u16]>),
+    Typed(usize, Box<SwitchTarget>),
+    Null,
+    Default,
+}
+
+impl SwitchTarget {
+    pub(crate) fn integer(value: i64, ty: Option<SpecialType>) -> Self {
+        match ty {
+            Some(SpecialType::Char) => Self::Character(value as u16),
+            Some(SpecialType::Boolean) => Self::Boolean(value != 0),
+            Some(SpecialType::UInt64) => Self::Integer(i128::from(value as u64)),
+            _ => Self::Integer(i128::from(value)),
+        }
+    }
+
+    fn label(&self) -> Box<str> {
+        match self {
+            Self::Integer(value) => format!("case {value}:").into(),
+            Self::Character(unit) => format!("case {}:", String::from_utf16_lossy(&[*unit])).into(),
+            Self::Boolean(value) => if *value { "case True:" } else { "case False:" }.into(),
+            Self::Real(bits) => format!("case {}:", f64::from_bits(*bits)).into(),
+            Self::Decimal(value) => format!("case {value}:").into(),
+            Self::String(text) => format!("case {}:", String::from_utf16_lossy(text)).into(),
+            Self::Typed(_, value) => value.label(),
+            Self::Null => "case :".into(),
+            Self::Default => "default:".into(),
+        }
+    }
+}
+
+fn goto_keyword(span: Span) -> Span {
+    Span::new(span.start, span.start.saturating_add(4).min(span.end))
+}
+
+fn goto_leaves_finally(span: Span) -> Diagnostic {
+    Diagnostic::new(DiagnosticKind::ControlLeavesFinally, goto_keyword(span))
 }
 
 impl LabelScopes {
+    /// Label spaces follow exactly the source blocks and switch blocks
+    /// (ECMA-334 2nd ed 10.3, Declarations). Count the two separately
+    /// because the binder opens their local scopes in different orders.
+    pub(crate) fn source_block_depths(&self) -> (usize, usize) {
+        (self.scopes.len() - self.switches.len(), self.switches.len())
+    }
+
+    pub(crate) fn enter_block(&mut self, mut statements: &[Stmt]) {
+        self.enter(statements.iter());
+        // The parser wraps the rest of the source block in the declaration's body.
+        // Follow those wrappers only. A braced using statement has its own labels.
+        while let Some(StmtKind::Using { declaration: true, body, .. }) =
+            statements.last().map(|statement| &statement.kind)
+        {
+            let StmtKind::Block(rest) = &body.kind else { break };
+            statements = rest;
+            for statement in rest {
+                let mut current = statement;
+                while let StmtKind::Labeled { label, statement } = &current.kind {
+                    self.labels_after_using.entry(label.clone()).or_insert(self.scopes.len());
+                    current = statement;
+                }
+            }
+        }
+    }
+
     pub(crate) fn enter<'a>(&mut self, statements: impl Iterator<Item = &'a Stmt>) {
         let scope = self.next_scope;
         self.next_scope += 1;
@@ -143,6 +301,95 @@ impl LabelScopes {
 
     pub(crate) fn exit(&mut self) {
         self.scopes.pop();
+        self.labels_after_using.retain(|_, depth| *depth <= self.scopes.len());
+    }
+
+    pub(crate) fn enter_switch(&mut self, sections: &[SwitchSection]) {
+        self.switches.push(SwitchLabels {
+            scope: self.next_scope,
+            function_floor: self.floor,
+            ..SwitchLabels::default()
+        });
+        self.enter(sections.iter().flat_map(|section| &section.statements));
+    }
+
+    fn declare_switch_target(&mut self, target: SwitchTarget, section: usize) -> bool {
+        let switch = self.switches.last_mut().expect("switch label outside a switch");
+        switch.targets.insert(target, section).is_none()
+    }
+
+    /// Gives constants of the same bound type the same index within this switch.
+    pub(crate) fn typed_switch_target(&mut self, ty: &TypeSymbol, value: SwitchTarget) -> SwitchTarget {
+        let switch = self.switches.last_mut().expect("constant pattern outside a switch");
+        let types = &mut switch.constant_types;
+        let index = types.iter().position(|existing| existing == ty).unwrap_or_else(|| {
+            types.push(ty.clone());
+            types.len() - 1
+        });
+        SwitchTarget::Typed(index, Box::new(value))
+    }
+
+    fn switch_jump(
+        &mut self,
+        target: SwitchTarget,
+        span: Span,
+        finally_floor: usize,
+    ) -> BoundStmtKind {
+        let switch = self.switches.last_mut().expect("switch jump outside a switch");
+        let boundary = if switch.function_floor != self.floor {
+            JumpBoundary::LeavesFunction
+        } else if switch.scope < finally_floor {
+            JumpBoundary::LeavesFinally
+        } else {
+            JumpBoundary::SameRegion
+        };
+        let id = switch.jumps.len();
+        switch.jumps.push((target, span, boundary));
+        BoundStmtKind::GotoSwitch(id)
+    }
+
+    /// Resolves each jump once all sections have bound, so a later label can be its target
+    /// (ECMA-334 2nd ed 15.9.3, The goto statement).
+    pub(crate) fn exit_switch(&mut self, sections: &mut [BoundSwitchSection]) -> Vec<Diagnostic> {
+        self.exit();
+        let switch = self.switches.pop().expect("leaving an unopened switch");
+        let mut diagnostics = Vec::new();
+        let mut destinations = Vec::with_capacity(switch.jumps.len());
+        for (target, span, boundary) in switch.jumps {
+            let section = switch.targets.get(&target).copied();
+            destinations.push(section);
+            match (section, boundary) {
+                (Some(index), JumpBoundary::SameRegion) => sections[index].has_incoming_jump = true,
+                (Some(_), JumpBoundary::LeavesFinally) => diagnostics.push(goto_leaves_finally(span)),
+                (Some(_), JumpBoundary::LeavesFunction) => {
+                    let label = if target == SwitchTarget::Default {
+                        "default".into()
+                    } else {
+                        target.label()
+                    };
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::UndefinedLabel { label },
+                        goto_keyword(span),
+                    ));
+                }
+                (None, _) => diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::UndefinedLabel { label: target.label() }, span,
+                )),
+            }
+        }
+        if !destinations.is_empty() {
+            for statement in sections.iter_mut().flat_map(|section| &mut section.statements) {
+                statement.resolve_switch_jumps(&destinations);
+            }
+        }
+        diagnostics
+    }
+
+    /// Labels below the function's floor still conflict with declarations in nested blocks
+    /// (ECMA-334 4th ed 10.3, Declarations). Flow analysis checks duplicates within each function.
+    fn conflicts_with_enclosing_label(&self, name: &str) -> bool {
+        self.scopes[..self.floor].iter().any(|scope| scope.contains_key(name))
+            || self.labels_after_using.get(name).is_some_and(|&depth| depth <= self.floor)
     }
 
     fn find(&self, name: &str) -> Option<&BoundLabel> {
@@ -200,6 +447,10 @@ pub enum BoundStmtKind {
     },
     /// A `return` statement (15.9.4).
     Return(Option<BoundExpr>),
+    /// A value suspends the iterator. An absent value ends the iteration
+    /// (ECMA-334 4th ed 15.14, The yield statement). The span locates
+    /// the yielded expression, when present, for assignment diagnostics.
+    Yield(Option<BoundExpr>, Span),
     /// A `do ... while` statement (15.8.2).
     DoWhile {
         /// The loop body.
@@ -207,15 +458,17 @@ pub enum BoundStmtKind {
         /// The (boolean) condition tested after each iteration.
         condition: BoundExpr,
     },
-    /// A `for` statement (15.8.3). The initializer is a local declaration or a
-    /// list of expression statements, already in the loop's scope.
+    /// A loop with optional initialization, condition and iteration clauses
+    /// (ECMA-334 2nd ed 15.8.3, The for statement).
     For {
         /// The initializer statements.
         initializer: Vec<BoundStmt>,
         /// The (boolean) loop condition, if any.
         condition: Option<BoundExpr>,
-        /// The iterator expressions.
-        iterators: Vec<BoundExpr>,
+        /// The iterator statements. A null-conditional call can expand to a
+        /// receiver declaration and an `if` (ECMA-334 6th ed 11.7.9, Null
+        /// Conditional Invocation Expression).
+        iterators: Vec<BoundStmt>,
         /// The loop body.
         body: Box<BoundStmt>,
     },
@@ -303,12 +556,8 @@ pub enum BoundStmtKind {
     },
     /// A `goto` statement (15.9.3), naming the label to branch to.
     Goto(BoundLabel),
-    /// `goto case constant;` -- a jump to a case of the enclosing switch (15.9.3).
-    GotoCase(i64),
-    /// `goto case "string";` -- a jump to a string case of the enclosing switch.
-    GotoCaseString(Box<[u16]>),
-    /// `goto default;` -- a jump to the default section of the enclosing switch.
-    GotoDefault,
+    /// A case or default jump to the section at this index in the enclosing switch.
+    GotoSwitch(usize),
     /// A statement form not yet bound, for recovery.
     Error,
 }
@@ -318,6 +567,11 @@ pub enum BoundStmtKind {
 pub struct BoundSwitchSection {
     /// The `case`/`default` labels introducing the section.
     pub labels: Vec<BoundSwitchLabel>,
+    /// Whether a case or default jump in this switch names a label of this section.
+    pub has_incoming_jump: bool,
+    /// The variables that the labels and guards introduce in this section's declaration space
+    /// (ECMA-334 7th ed 7.3, Declarations).
+    pub label_variables: BTreeSet<Box<str>>,
     /// The statements run when a label matches.
     pub statements: Vec<BoundStmt>,
 }
@@ -342,9 +596,9 @@ pub enum BoundSwitchLabel {
         guard: Option<BoundExpr>,
         /// The label as a fall-through diagnostic quotes it.
         text: Box<str>,
-        /// Whether the label matches EVERY value the switch can have -- unguarded `var x`, `var _`,
-        /// or a type pattern a value-type governing value always passes -- so that, like
-        /// `default`, it leaves no way past the switch.
+        /// Flow analysis uses this flag when this case and the preceding
+        /// cases cover every input. Only absent and constant true guards
+        /// count (ECMA-334 7th ed 13.8.3, The switch statement).
         catch_all: bool,
     },
     /// `default:`.
@@ -354,10 +608,8 @@ pub enum BoundSwitchLabel {
 /// Render a section label as the fall-through diagnostics quote it: `case 5:`,
 /// `case "hi":`, `case null:` or `default:`.
 ///
-/// A label written as anything but a decimal literal -- `case K:`, `case 0x10:`,
-/// `case E.B:` -- renders as its FOLDED VALUE, because the binder holds bound labels
-/// and not source text. The reported code is unaffected; only the quoted text differs
-/// from the oracle's, and closing that needs source access threaded to the binder.
+/// A bound label retains its constant value rather than its source spelling, so
+/// named constants and expressions render as their folded values.
 fn switch_label_text(label: &BoundSwitchLabel) -> Box<str> {
     match label {
         BoundSwitchLabel::Case(value) => format!("case {value}:").into(),
@@ -408,31 +660,119 @@ pub struct BoundCatch {
 pub struct BoundDeclarator {
     /// The variable's name.
     pub name: Box<str>,
+    /// Where the name is written: where csc reports what is wrong with the variable itself, an
+    /// unused local's warning among them. A local the compiler makes has the span of the
+    /// construct that made it.
+    pub name_span: Span,
     /// The bound initializer, if present.
     pub initializer: Option<BoundExpr>,
 }
 
-/// The element names a TUPLE LITERAL was written with, or EMPTY when the expression is not one.
-///
-/// The counterpart of [`crate::bind::tuple_element_names`] for the other place a name can be
-/// written: `var t = (a: 1, b: 2)` says `var`, so the literal is all there is to read.
-///
-/// A PARENTHESIZED literal is looked through -- `var t = ((a: 1, b: 2))` names the same two -- and
-/// nothing else is, because no other expression carries element names of its own.
-fn tuple_literal_names(expr: &Expr) -> Vec<Option<Box<str>>> {
+/// The names that the type of a tuple expression has: the ones its elements are written with, and from C# 7.1, the release
+/// that introduced it, the ones that the other elements infer (ECMA-334 7th ed 12.8.6, Tuple expressions).
+pub(crate) fn tuple_expression_names(
+    elements: &[TupleElementExpr],
+    version: LanguageVersion,
+) -> Vec<Option<Box<str>>> {
+    element_names(elements, (version >= LanguageVersion::CSharp7_1).then_some(version))
+}
+
+/// At C# 7.0, the names a tuple literal would infer at C# 7.1, which csc refuses to read by with CS8306; empty at
+/// any other version. At C# 7.0 there is no inference for the edition to govern, so a name is one only if csc infers
+/// it, which excludes the names its tuple members use; and only if it is not a position, which the edition decides
+/// for every `Item` name at the levels it covers, since that is a rule of tuples and C# 7.0 has them.
+fn tuple_literal_unavailable_names(expr: &Expr, version: LanguageVersion) -> Vec<Option<Box<str>>> {
+    if version != LanguageVersion::CSharp7 {
+        return Vec::new();
+    }
+    let by_csc = literal_tuple_names(expr, Some(LanguageVersion::CSharp8));
+    let by_edition = literal_tuple_names(expr, Some(LanguageVersion::CSharp7_1));
+    let written = literal_tuple_names(expr, None);
+    let unavailable: Vec<Option<Box<str>>> = by_csc
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            name.filter(|name| {
+                by_edition.get(index).is_some_and(|edition| edition.as_deref() == Some(&**name))
+                    && written.get(index).is_none_or(Option::is_none)
+            })
+        })
+        .collect();
+    if unavailable.iter().any(Option::is_some) { unavailable } else { Vec::new() }
+}
+
+/// The names of a tuple literal's elements: each written name, and with `inference` the name each other element
+/// infers under that version's rules; empty when there are none.
+fn literal_tuple_names(expr: &Expr, inference: Option<LanguageVersion>) -> Vec<Option<Box<str>>> {
     match &expr.kind {
-        ExprKind::Parenthesized(inner) => tuple_literal_names(inner),
-        ExprKind::Tuple { elements } => {
-            if elements.iter().all(|element| element.name.is_none()) {
-                return Vec::new();
-            }
-            elements
-                .iter()
-                .map(|element| element.name.as_ref().map(|name| name.text.clone()))
-                .collect()
-        }
+        ExprKind::Parenthesized(inner) => literal_tuple_names(inner, inference),
+        ExprKind::Tuple { elements } => element_names(elements, inference),
         _ => Vec::new(),
     }
+}
+
+fn element_names(elements: &[TupleElementExpr], inference: Option<LanguageVersion>) -> Vec<Option<Box<str>>> {
+    let mut counts = BTreeMap::new();
+    let candidates: Vec<_> = elements
+        .iter()
+        .map(|element| {
+            let name = match &element.name {
+                Some(explicit) => Some(explicit.text.as_ref()),
+                None if inference.is_some() => projected_tuple_name(&element.value),
+                None => None,
+            };
+            if let Some(name) = name {
+                *counts.entry(name).or_insert(0usize) += 1;
+            }
+            name
+        })
+        .collect();
+    if counts.is_empty() {
+        return Vec::new();
+    }
+    candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let name = candidate?;
+            let explicit = elements[index].name.is_some();
+            let inferred = inference.is_some_and(|version| can_infer_tuple_name(name, index + 1, version));
+            (explicit || (counts[name] == 1 && inferred))
+                .then(|| name.into())
+        })
+        .collect()
+}
+
+fn projected_tuple_name(mut expr: &Expr) -> Option<&str> {
+    while let ExprKind::ConditionalAccess { access, .. } = &expr.kind {
+        expr = access;
+    }
+    match &expr.kind {
+        ExprKind::Name { name, .. } => Some(name),
+        ExprKind::MemberAccess { name, .. } => Some(&name.text),
+        _ => None,
+    }
+}
+
+fn can_infer_tuple_name(name: &str, position: usize, version: LanguageVersion) -> bool {
+    if version >= LanguageVersion::CSharp8
+        && matches!(
+            name,
+            "Rest" | "CompareTo" | "Deconstruct" | "Equals" | "GetHashCode" | "ToString"
+        )
+    {
+        return false;
+    }
+    let Some(digits) = name.strip_prefix("Item") else {
+        return true;
+    };
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if version >= LanguageVersion::CSharp8 && digits.parse::<i32>().is_err() {
+        return true;
+    }
+    digits.parse::<usize>() == Ok(position)
 }
 
 /// Lowers a monitor on a reference to a single evaluation, Enter, and try/finally Exit.
@@ -485,6 +825,7 @@ pub fn lower_monitor(held: BoundExpr, bound_body: BoundStmt, span: Span) -> Boun
             ty: object_ty.clone(),
             declarators: alloc::vec![BoundDeclarator {
                 name: lock_obj.clone(),
+                name_span: span,
                 initializer: Some(held),
             }],
         },
@@ -505,11 +846,12 @@ pub fn lower_monitor(held: BoundExpr, bound_body: BoundStmt, span: Span) -> Boun
 }
 
 impl Binder {
-    /// Binds a statement (15).
+    /// Binds a statement (ECMA-334 2nd ed 15, 4th ed 15, C# 3.0 spec, 8,
+    /// C# 4.0 spec, 8, ECMA-334 5th ed 13, 6th ed 12, and 7th ed 13).
     pub fn bind_statement(&mut self, stmt: &Stmt) -> BoundStmt {
         let kind = match &stmt.kind {
             StmtKind::Block(statements) => {
-                self.label_scopes.enter(statements.iter());
+                self.label_scopes.enter_block(statements);
                 self.enter_scope_at(stmt.span);
                 self.declare_local_functions(statements);
                 let contexts = self.take_body_statement_contexts();
@@ -537,6 +879,26 @@ impl Binder {
             }
             StmtKind::Empty => BoundStmtKind::Empty,
             StmtKind::Expression(expr) => {
+                // A method's expression body that is a throw expression, `void M() => throw e;`,
+                // which only the parser builds, is the throw statement it means. Through C# 7.3 the
+                // body of a method whose effective return type is void shall be a statement
+                // expression (ECMA-334 7th ed 15.6.11, Method body), and a throw expression is not
+                // one (13.7, Expression statements).
+                if let ExprKind::Throw(operand) = &expr.kind {
+                    if self.language_version() < LanguageVersion::CSharp8 && self.method_returns_effectively_void() {
+                        self.report(Diagnostic::new(DiagnosticKind::IllegalStatementExpression, expr.span));
+                    }
+                    let bound = self.bind_thrown_value(operand);
+                    self.check_thrown_operand(&bound, operand.span);
+                    return BoundStmt { kind: BoundStmtKind::Throw(Some(bound)), span: stmt.span };
+                }
+                // A member's expression body is an expression, so from C# 8 a deconstruction there declares nothing.
+                if self.language_version() >= LanguageVersion::CSharp8
+                    && Self::is_deconstruction_body(stmt.span, expr)
+                    && let Some(kind) = self.bind_unused_deconstruction(expr)
+                {
+                    return BoundStmt { kind, span: stmt.span };
+                }
                 if let Some(kind) = self.bind_deconstruction_statement(expr) {
                     return BoundStmt { kind, span: stmt.span };
                 }
@@ -559,11 +921,7 @@ impl Binder {
                         expr.span,
                     ));
                 }
-                if self.conditional_call_omitted(&bound) {
-                    BoundStmtKind::Empty
-                } else {
-                    BoundStmtKind::Expression(bound)
-                }
+                BoundStmtKind::Expression(self.statement_expression(bound))
             }
             StmtKind::LocalDeclaration {
                 ty,
@@ -577,6 +935,9 @@ impl Binder {
                     ));
                 }
                 if *is_const {
+                    if let Some(spans) = &mut self.constant_declaration_spans {
+                        spans.insert(stmt.span);
+                    }
                     self.bind_const_local(ty, declarators)
                 } else {
                     self.bind_local(ty, declarators)
@@ -599,15 +960,22 @@ impl Binder {
                 }
             }
             StmtKind::While { condition, body } => {
-                let condition = self.bind_condition(condition);
+                let condition = self.bind_loop_condition(condition);
                 self.enter_loop();
                 let body = Box::new(self.bind_statement(body));
                 self.exit_loop();
                 BoundStmtKind::While { condition, body }
             }
+            StmtKind::YieldReturn(value) => self.bind_yield(Some(value), stmt.span),
+            StmtKind::YieldBreak => self.bind_yield(None, stmt.span),
+            // `async Task M() => e;` means `{ e; }` (ECMA-334 7th ed 15.6.11, Method body).
+            StmtKind::Return(Some(expression)) if self.is_async_task_expression_body(stmt, expression) => {
+                return self.bind_statement(&Stmt::new(StmtKind::Expression(expression.clone()), stmt.span));
+            }
             StmtKind::Return(value) => {
                 let value_syntax = value.as_ref();
                 let expected = self.current_return_type();
+                let before_value = self.diagnostic_count();
                 let value = value.as_ref().map(|expr| {
                     match expected
                         .as_ref()
@@ -617,13 +985,17 @@ impl Binder {
                         None => self.bind_expression(expr),
                     }
                 });
+                // Check the lifetime of a reference only after its operand binds successfully.
+                let valid_value_syntax = value_syntax.filter(|_| !self.errors_since(before_value));
                 if self.return_leaves_finally() {
                     self.report(Diagnostic::new(
                         DiagnosticKind::ControlLeavesFinally,
                         stmt.span,
                     ));
                 }
-                self.check_return(value.as_ref(), stmt.span);
+                self.with_delegate_conversion_span(stmt.span, value_syntax, |binder| {
+                    binder.check_return(value.as_ref(), valid_value_syntax, stmt.span)
+                });
                 let value = value.map(|v| self.convert_to_return_type(v));
                 if let (Some(bound), Some(written)) = (&value, value_syntax) {
                     self.check_stack_escape(bound, written);
@@ -634,7 +1006,7 @@ impl Binder {
                 self.enter_loop();
                 let body = Box::new(self.bind_statement(body));
                 self.exit_loop();
-                let condition = self.bind_condition(condition);
+                let condition = self.bind_loop_condition(condition);
                 BoundStmtKind::DoWhile { body, condition }
             }
             StmtKind::For {
@@ -646,15 +1018,18 @@ impl Binder {
             StmtKind::ForEachDeconstruction {
                 var_span,
                 targets,
+                targets_span,
                 collection,
                 body,
-            } => self.bind_foreach_deconstruction(*var_span, targets, collection, body, stmt.span),
+            } => self.bind_foreach_deconstruction(*var_span, targets, *targets_span, collection, body, stmt.span),
             StmtKind::ForEach {
                 ty,
                 name,
+                name_span,
                 collection,
                 body,
             } => {
+                let collection_span = collection.span;
                 let collection = self.bind_expression(collection);
                 let element_type = if self.is_implicitly_typed(ty) {
                     self.gate_feature(Feature::ImplicitlyTypedLocalVariable, ty.span);
@@ -662,14 +1037,14 @@ impl Binder {
                 } else {
                     self.resolve_type_ref(ty)
                 };
-                // Edition 2, 15.8.4, uses System.Array's object-valued enumerator for every rank.
-                // Later single-dimensional arrays use indexed loads of the array element type.
-                // Rectangular arrays (19.6) retain System.Array's row-major enumeration order;
-                // non-array collections use their selected enumerator pattern (15.8.4).
+                // ECMA-334 2nd ed 15.8.4 uses System.Array's object-valued enumerator;
+                // 4th ed 15.8.4 uses the array's element type. From C# 2 on, this lowering
+                // uses indexed loads for single-dimensional arrays. Both editions 15.8.4 require
+                // increasing indices, rightmost first, and define the non-array enumerator
+                // pattern used by the other path.
                 let single_dimension_array =
                     matches!(collection.ty, TypeSymbol::Array { rank: 1, .. })
                         && !self.language_version().array_foreach_uses_object_current();
-                self.enter_readonly_local(name, "foreach iteration variable");
                 let enumerable = if single_dimension_array {
                     None
                 } else {
@@ -678,12 +1053,13 @@ impl Binder {
                         stmt.span,
                         &element_type,
                         name,
+                        *name_span,
                         collection.clone(),
+                        collection_span,
                         body,
                     )
                 };
                 if let Some(desugared) = enumerable {
-                    self.exit_readonly_local();
                     desugared
                 } else {
                     if !single_dimension_array
@@ -694,7 +1070,7 @@ impl Binder {
                             DiagnosticKind::ForEachNotEnumerable {
                                 ty: format!("{}", collection.ty).into(),
                             },
-                            stmt.span,
+                            collection_span,
                         ));
                     }
                     let before_conversion = self.diagnostic_count();
@@ -738,12 +1114,12 @@ impl Binder {
                         ));
                     }
                     self.enter_scope_at(stmt.span);
-                    self.declare_local(name, element_type.clone());
+                    self.check_variable_name_available(name, *name_span);
+                    self.declare_iteration_variable(name, element_type.clone());
                     self.enter_loop();
                     let body = Box::new(self.bind_statement(body));
                     self.exit_loop();
                     self.exit_scope();
-                    self.exit_readonly_local();
                     BoundStmtKind::ForEach {
                         name: name.clone(),
                         element_type,
@@ -756,6 +1132,8 @@ impl Binder {
             StmtKind::Break => {
                 if !self.in_loop_or_switch() {
                     self.report(Diagnostic::new(DiagnosticKind::NoEnclosingLoop, stmt.span));
+                } else if self.jump_leaves_anonymous_method(false) {
+                    self.report(Diagnostic::new(DiagnosticKind::ControlLeavesAnonymousMethod, stmt.span));
                 } else if self.jump_leaves_finally() {
                     self.report(Diagnostic::new(
                         DiagnosticKind::ControlLeavesFinally,
@@ -767,6 +1145,8 @@ impl Binder {
             StmtKind::Continue => {
                 if !self.in_loop() {
                     self.report(Diagnostic::new(DiagnosticKind::NoEnclosingLoop, stmt.span));
+                } else if self.jump_leaves_anonymous_method(true) {
+                    self.report(Diagnostic::new(DiagnosticKind::ControlLeavesAnonymousMethod, stmt.span));
                 } else if self.jump_leaves_finally() {
                     self.report(Diagnostic::new(
                         DiagnosticKind::ControlLeavesFinally,
@@ -791,11 +1171,8 @@ impl Binder {
             StmtKind::Switch {
                 expression,
                 sections,
-            } if sections
-                .iter()
-                .any(|section| section.labels.iter().any(|label| matches!(label, SwitchLabel::Pattern { .. }))) =>
-            {
-                self.bind_pattern_switch(stmt.span, expression, sections)
+            } if let Some(patterns) = self.classify_pattern_switch(sections) => {
+                self.bind_pattern_switch(stmt.span, PatternSwitchInput::Expression(expression), &patterns)
             }
             StmtKind::Switch {
                 expression,
@@ -803,59 +1180,79 @@ impl Binder {
             } => {
                 let switch_span = expression.span;
                 let expression = self.bind_expression(expression);
-                let expression = self.coerce_switch_governing(expression);
-                if matches!(expression.ty, TypeSymbol::Special(SpecialType::Boolean)) {
+                let (expression, use_tests) = self.coerce_switch_governing(expression, switch_span);
+                let can_govern = self.is_switch_governing_type(&expression.ty);
+                // In C# 1 the version error takes precedence. C# 2 and 3 use
+                // the original list of governing types, which excludes bool
+                // (ECMA-334 2nd ed 15.7.2, The switch statement).
+                if matches!(expression.ty, TypeSymbol::Special(SpecialType::Boolean))
+                    && !self.language_version().supports(Feature::SwitchOnBool)
+                {
                     self.gate_feature(Feature::SwitchOnBool, switch_span);
                 } else if !expression.ty.is_error()
-                    && !self.is_switch_governing_type(&expression.ty)
+                    && !use_tests
+                    && !can_govern
+                    && (!self.language_version().supports(Feature::PatternCaseLabel)
+                        || sections.iter().any(|section| {
+                            section.labels.iter().any(|label| matches!(label, SwitchLabel::Case(_)))
+                        }))
                 {
+                    // From C# 7 the expression's own type can govern when no unique
+                    // conversion applies (ECMA-334 7th ed 13.8.3, The switch statement).
+                    // A switch with only a default label needs no comparison.
+                    if self.uses_constant_patterns(&expression.ty) {
+                        let input = PatternSwitchInput::Governing(switch_span, expression);
+                        return BoundStmt {
+                            kind: self.bind_pattern_switch(stmt.span, input, sections),
+                            span: stmt.span,
+                        };
+                    }
                     self.report(Diagnostic::new(
                         DiagnosticKind::SwitchGoverningType,
                         switch_span,
                     ));
                 }
                 self.enter_scope_at(stmt.span);
-                self.enter_switch();
-                self.label_scopes.enter(sections.iter().flat_map(|section| &section.statements));
-                let mut seen_values: Vec<i64> = Vec::new();
-                let mut seen_strings: Vec<Box<[u16]>> = Vec::new();
-                let mut seen_null = false;
-                let mut seen_default = false;
+                let outer_switch = self.enter_switch(expression.ty.clone(), sections);
+                // Keep the whole nullable value so a null input cannot match
+                // the underlying type's zero (C# 4.0 spec, 8.7.2, The switch statement).
+                let underlying = crate::conversion::nullable_underlying(&expression.ty);
+                let subject: Option<Box<str>> =
+                    (use_tests || (can_govern && underlying.is_some()))
+                        .then(|| format!("<switch>{}", stmt.span.start).into());
+                let case_type = match underlying.unwrap_or(&expression.ty) {
+                    TypeSymbol::Special(special) => Some(*special),
+                    ty => self.integral_constant_type(ty),
+                };
                 let mut bound_sections = Vec::with_capacity(sections.len());
+                let mut invalid_last_labels = BTreeSet::new();
                 for (index, section) in sections.iter().enumerate() {
                     let mut labels = Vec::with_capacity(section.labels.len());
+                    let mut last_label_is_invalid = false;
                     for label in &section.labels {
                         let bound = self.bind_switch_label(label, &expression.ty);
+                        last_label_is_invalid = bound.is_none();
+                        let Some((bound, constant)) = bound else {
+                            continue;
+                        };
                         let duplicate = match &bound {
-                            BoundSwitchLabel::Case(value) if seen_values.contains(value) => {
+                            BoundSwitchLabel::Case(value)
+                                if !self.label_scopes.declare_switch_target(SwitchTarget::integer(*value, case_type), index) => {
                                 Some(format!("case {value}").into())
                             }
-                            BoundSwitchLabel::Case(value) => {
-                                seen_values.push(*value);
-                                None
-                            }
-                            BoundSwitchLabel::CaseString(text) if seen_strings.contains(text) => {
+                            BoundSwitchLabel::CaseString(text)
+                                if !self.label_scopes.declare_switch_target(SwitchTarget::String(text.clone()), index) => {
                                 Some(Box::<str>::from("a duplicate string case"))
                             }
-                            BoundSwitchLabel::CaseString(text) => {
-                                seen_strings.push(text.clone());
-                                None
-                            }
-                            BoundSwitchLabel::CaseNull if seen_null => {
+                            BoundSwitchLabel::CaseNull
+                                if !self.label_scopes.declare_switch_target(SwitchTarget::Null, index) => {
                                 Some(Box::<str>::from("case null"))
                             }
-                            BoundSwitchLabel::CaseNull => {
-                                seen_null = true;
-                                None
-                            }
-                            BoundSwitchLabel::Pattern { .. } => None,
-                            BoundSwitchLabel::Default if seen_default => {
+                            BoundSwitchLabel::Default
+                                if !self.label_scopes.declare_switch_target(SwitchTarget::Default, index) => {
                                 Some(Box::<str>::from("default"))
                             }
-                            BoundSwitchLabel::Default => {
-                                seen_default = true;
-                                None
-                            }
+                            _ => None,
                         };
                         if let Some(text) = duplicate {
                             let span = match label {
@@ -868,34 +1265,50 @@ impl Binder {
                                 span,
                             ));
                         }
-                        labels.push(bound);
+                        // Keep duplicate detection and jump resolution on the constant
+                        // value. Only the run-time comparison needs the stored subject.
+                        if let (Some(name), Some(value), SwitchLabel::Case(expr)) = (&subject, constant, label) {
+                            let input = BoundExpr {
+                                kind: BoundExprKind::Local(name.clone()),
+                                ty: expression.ty.clone(),
+                            };
+                            labels.push(BoundSwitchLabel::Pattern {
+                                test: Some(self.switch_case_test(input, value, expr.span)),
+                                guard: None,
+                                text: switch_label_text(&bound),
+                                catch_all: false,
+                            });
+                        } else {
+                            labels.push(bound);
+                        }
                     }
                     let statements: Vec<BoundStmt> = section
                         .statements
                         .iter()
                         .map(|statement| self.bind_statement(statement))
                         .collect();
-                    if !statements.is_empty() && crate::flow::switch_section_completes(&statements) {
-                        let label = labels
-                            .last()
-                            .map(switch_label_text)
-                            .unwrap_or_else(|| Box::from("default:"));
-                        let kind = if index + 1 == sections.len() {
-                            DiagnosticKind::SwitchFallOutFinal { label }
-                        } else {
-                            DiagnosticKind::SwitchFallThrough { label }
-                        };
-                        self.report(Diagnostic::new(kind, section_anchor(section, switch_span)));
+                    if last_label_is_invalid {
+                        invalid_last_labels.insert(index);
                     }
-                    bound_sections.push(BoundSwitchSection { labels, statements });
+                    bound_sections.push(BoundSwitchSection {
+                        labels,
+                        label_variables: BTreeSet::new(),
+                        has_incoming_jump: false,
+                        statements,
+                    });
                 }
-                self.exit_switch();
+                self.finish_switch(
+                    outer_switch,
+                    sections,
+                    &mut bound_sections,
+                    switch_span,
+                    &invalid_last_labels,
+                );
                 self.exit_scope();
-                self.label_scopes.exit();
                 BoundStmtKind::Switch {
                     expression,
                     sections: bound_sections,
-                    subject: None,
+                    subject,
                 }
             }
             StmtKind::Try {
@@ -903,7 +1316,12 @@ impl Binder {
                 catches,
                 finally_block,
             } => BoundStmtKind::Try {
-                body: Box::new(self.bind_statement(body)),
+                body: {
+                    let outer = self.enter_iterator_try(!catches.is_empty());
+                    let bound = Box::new(self.bind_statement(body));
+                    self.exit_iterator_try(outer);
+                    bound
+                },
                 catches: {
                     if let Some(index) = catches
                         .iter()
@@ -916,7 +1334,8 @@ impl Binder {
                             ));
                         }
                     }
-                    catches.iter().map(|catch| self.bind_catch(catch)).collect()
+                    let mut earlier_types = Vec::new();
+                    catches.iter().map(|catch| self.bind_catch(catch, &mut earlier_types)).collect()
                 },
                 finally: finally_block.as_ref().map(|block| {
                     self.enter_finally();
@@ -958,36 +1377,69 @@ impl Binder {
                 self.unchecked_context = saved_unchecked;
                 BoundStmtKind::Unchecked(Box::new(bound))
             }
-            StmtKind::Labeled { label, statement } => BoundStmtKind::Labeled {
-                label: self.label_scopes.resolve(label),
-                body: Box::new(self.bind_statement(statement)),
-            },
-            StmtKind::Goto(lamella_syntax::ast::GotoTarget::Label(name)) => {
-                BoundStmtKind::Goto(self.label_scopes.resolve(name))
-            }
-            StmtKind::Goto(lamella_syntax::ast::GotoTarget::Case(expr)) => {
-                if !self.in_switch() {
+            StmtKind::Labeled { label, statement } => {
+                if self.label_scopes.conflicts_with_enclosing_label(label) {
                     self.report(Diagnostic::new(
-                        DiagnosticKind::GotoCaseOutsideSwitch,
+                        DiagnosticKind::EnclosingLabelConflict { label: label.clone() },
                         stmt.span,
                     ));
                 }
+                BoundStmtKind::Labeled {
+                    label: self.label_scopes.resolve(label),
+                    body: Box::new(self.bind_statement(statement)),
+                }
+            }
+            StmtKind::Goto(lamella_syntax::ast::GotoTarget::Label(name)) => {
+                let target = self.label_scopes.resolve(name);
+                if target.scope.is_some_and(|scope| scope < self.first_finally_label_scope()) {
+                    self.report(goto_leaves_finally(stmt.span));
+                }
+                BoundStmtKind::Goto(target)
+            }
+            StmtKind::Goto(
+                lamella_syntax::ast::GotoTarget::Case(_) | lamella_syntax::ast::GotoTarget::Default,
+            )
+                if self.switch_governing_type().is_none() =>
+            {
+                self.report(Diagnostic::new(DiagnosticKind::GotoCaseOutsideSwitch, stmt.span));
+                BoundStmtKind::Error
+            }
+            StmtKind::Goto(lamella_syntax::ast::GotoTarget::Case(expr)) => {
+                let before = self.diagnostic_count();
                 let bound = self.bind_expression(expr);
                 self.record_case_label_uses(&bound);
                 match self.required_constant(expr, &bound) {
-                    Some(Literal::String(text)) => BoundStmtKind::GotoCaseString(text),
-                    Some(literal) => match crate::bound::literal_int_value(&literal) {
-                        Some(value) => BoundStmtKind::GotoCase(value),
-                        None => BoundStmtKind::Error,
-                    },
+                    Some(literal) => {
+                        let source = bound.ty.clone();
+                        let value = self.convert_goto_case_constant(bound, literal, expr.span, stmt.span);
+                        if let Some(value) = value {
+                            let target = self.switch_constant_target(&source, value);
+                            self.label_scopes.switch_jump(target, stmt.span, self.first_finally_label_scope())
+                        } else {
+                            BoundStmtKind::Error
+                        }
+                    }
                     None => {
-                        self.report(Diagnostic::new(DiagnosticKind::ConstantExpected, expr.span));
+                        let (kind, span) =
+                            if self.is_unresolved_constant_expression(&bound)
+                                || self.diagnostics()[before..].iter().any(|diagnostic| {
+                                    diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                                })
+                            {
+                                (
+                                    DiagnosticKind::UndefinedLabel { label: "case :".into() },
+                                    stmt.span,
+                                )
+                            } else {
+                                (DiagnosticKind::ConstantExpected, expr.span)
+                            };
+                        self.report(Diagnostic::new(kind, span));
                         BoundStmtKind::Error
                     }
                 }
             }
             StmtKind::Goto(lamella_syntax::ast::GotoTarget::Default) => {
-                BoundStmtKind::GotoDefault
+                self.label_scopes.switch_jump(SwitchTarget::Default, stmt.span, self.first_finally_label_scope())
             }
             StmtKind::Error => BoundStmtKind::Error,
         };
@@ -997,35 +1449,84 @@ impl Binder {
         }
     }
 
-    /// Binds a `switch` label: a `case` constant to its value, or `default`. A
-    /// non-constant case is `CS0150`, recovered as `case 0`.
-    fn bind_switch_label(&mut self, label: &SwitchLabel, governing: &TypeSymbol) -> BoundSwitchLabel {
+    /// Resolves forward jumps before checking section endpoints. A reachable endpoint is an
+    /// error (ECMA-334 2nd ed 15.7.2, The switch statement). During error recovery, flow
+    /// analysis continues past a jump whose target could not be found.
+    fn finish_switch(
+        &mut self,
+        outer: Option<TypeSymbol>,
+        syntax: &[SwitchSection],
+        sections: &mut [BoundSwitchSection],
+        switch_span: Span,
+        invalid_last_labels: &BTreeSet<usize>,
+    ) {
+        self.exit_switch(outer, sections);
+        for (index, section) in sections.iter().enumerate() {
+            if section.statements.is_empty()
+                || !crate::flow::switch_section_completes(&section.statements, self.model())
+            {
+                continue;
+            }
+            let label = section.labels.last()
+                .filter(|_| !invalid_last_labels.contains(&index))
+                .map(switch_label_text)
+                .unwrap_or_else(|| Box::from("case <invalid>:"));
+            let kind = if index + 1 == sections.len() {
+                DiagnosticKind::SwitchFallOutFinal { label }
+            } else {
+                DiagnosticKind::SwitchFallThrough { label }
+            };
+            self.report(Diagnostic::new(kind, section_anchor(&syntax[index], switch_span)));
+        }
+    }
+
+    /// Binds a `switch` label: a `case` constant to its value, or `default`.
+    /// Duplicate case values are errors (ECMA-334 2nd ed 15.7.2; 4th ed 15.7.2).
+    /// For recovery, this binder gives invalid labels no value and excludes them
+    /// from duplicate checks.
+    fn bind_switch_label(
+        &mut self,
+        label: &SwitchLabel,
+        governing: &TypeSymbol,
+    ) -> Option<(BoundSwitchLabel, Option<BoundExpr>)> {
         match label {
-            SwitchLabel::Default => BoundSwitchLabel::Default,
-            SwitchLabel::Pattern { .. } => BoundSwitchLabel::Case(0),
+            SwitchLabel::Default => Some((BoundSwitchLabel::Default, None)),
+            SwitchLabel::Pattern { .. } => None,
             SwitchLabel::Case(expr) if crate::bound::is_default_literal(expr) => {
                 self.report(Diagnostic::new(DiagnosticKind::DefaultLiteralPattern, expr.span));
-                BoundSwitchLabel::Case(0)
+                None
             }
             SwitchLabel::Case(expr) => {
+                let before = self.diagnostic_count();
                 let bound = self.bind_expression(expr);
                 self.record_case_label_uses(&bound);
-                self.check_assignable(&bound, governing, expr.span);
-                match self.required_constant(expr, &bound) {
-                    Some(Literal::String(text)) => BoundSwitchLabel::CaseString(text),
-                    Some(Literal::Null) => BoundSwitchLabel::CaseNull,
+                let unresolved = self.is_unresolved_constant_expression(&bound);
+                if !unresolved || crate::bound::constant_narrowing_target(&bound.ty, governing).is_none() {
+                    self.check_assignable(&bound, governing, expr.span);
+                }
+                if unresolved
+                    || self.diagnostics()[before..].iter().any(|diagnostic| {
+                        diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                    })
+                {
+                    return None;
+                }
+                let label = match self.required_constant(expr, &bound) {
+                    Some(Literal::String(text)) => Some(BoundSwitchLabel::CaseString(text)),
+                    Some(Literal::Null) => Some(BoundSwitchLabel::CaseNull),
                     Some(literal) => match crate::bound::literal_int_value(&literal) {
-                        Some(value) => BoundSwitchLabel::Case(value),
+                        Some(value) => Some(BoundSwitchLabel::Case(value)),
                         None => {
                             self.report_non_constant_case(governing, expr.span);
-                            BoundSwitchLabel::Case(0)
+                            None
                         }
                     },
                     None => {
                         self.report_non_constant_case(governing, expr.span);
-                        BoundSwitchLabel::Case(0)
+                        None
                     }
-                }
+                }?;
+                Some((label, Some(bound)))
             }
         }
     }
@@ -1126,6 +1627,13 @@ impl Binder {
     /// -- `object` is `Exception`'s BASE, not its descendant -- and a struct, enum, interface
     /// or delegate cannot derive from a class at all.
     pub(crate) fn is_provably_not_exception(&self, ty: &TypeSymbol) -> bool {
+        if let Some(constraints) = self.constraints_of_type_parameter(ty) {
+            // The effective base class determines whether a type parameter can name an
+            // exception (ECMA-334 4th ed 15.10, The try statement, and 15.9.5, The throw
+            // statement). Folding System.Object lets the check work without a class library.
+            return constraints.value_type
+                || self.is_provably_not_exception(&self.lookup_type_of(ty).fold_builtin());
+        }
         match ty {
             TypeSymbol::Error => return false,
             TypeSymbol::Special(SpecialType::Null) => return false,
@@ -1152,7 +1660,7 @@ impl Binder {
         false
     }
 
-    fn bind_catch(&mut self, catch: &CatchClause) -> BoundCatch {
+    fn bind_catch(&mut self, catch: &CatchClause, earlier_types: &mut Vec<TypeSymbol>) -> BoundCatch {
         let scope_span = catch.span;
         let exception_type = catch
             .exception_type
@@ -1164,18 +1672,34 @@ impl Binder {
                     DiagnosticKind::CaughtTypeMustBeException,
                     written.span,
                 ));
+            } else if !resolved.is_error() {
+                // An earlier handler covers its own exception type and every derived type
+                // (ECMA-334 2nd ed 15.10, The try statement). A filter can decline an exception,
+                // leaving it for a later handler (ECMA-334 6th ed 12.11, The try statement).
+                if let Some(earlier) = earlier_types.iter()
+                    .find(|earlier| self.builtin_implicit_conversion(resolved, earlier))
+                {
+                    self.report(Diagnostic::new(
+                        DiagnosticKind::ExceptionAlreadyCaught { earlier: earlier.short_name().into() },
+                        written.span,
+                    ));
+                }
+                if catch.filter.is_none() {
+                    earlier_types.push(resolved.clone());
+                }
             }
         }
         self.enter_scope_at(scope_span);
+        let handler = self.innermost_scope_id().expect("the catch scope is open");
         if let Some(name) = &catch.name {
-            if self.local_in_enclosing_scope(name) {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::LocalShadowsEnclosing { name: name.clone() },
-                    catch.name_span,
-                ));
-            }
+            self.check_variable_name_available(name, catch.name_span);
             let ty = exception_type.clone().unwrap_or(TypeSymbol::Error);
             self.declare_local(name, ty);
+            // Track the variable across both the filter and the body
+            // (ECMA-334 6th ed 12.11, The try statement).
+            if self.language_version() >= LanguageVersion::CSharp8 {
+                self.catch_uses.insert(handler, (name.clone(), BTreeSet::new()));
+            }
         }
         let filter = catch.filter.as_ref().map(|condition| {
             self.enter_catch_filter();
@@ -1201,6 +1725,11 @@ impl Binder {
         self.enter_catch();
         let body = Box::new(self.bind_statement(&catch.body));
         self.exit_catch();
+        if let Some((name, uses)) = self.catch_uses.remove(&handler)
+            && uses.is_empty()
+        {
+            self.report(Diagnostic::new(DiagnosticKind::UnusedLocal { name }, catch.name_span));
+        }
         self.exit_scope();
         BoundCatch {
             exception_type,
@@ -1227,7 +1756,7 @@ impl Binder {
         span: Span,
     ) -> BoundExpr {
         if self.assignable(&current, element_type) {
-            return self.convert(current, element_type);
+            return self.apply_conversion(current, element_type, span);
         }
         // Edition 4, 13.2.3 and 13.2.5, allow a type parameter to convert to any interface.
         // Boxing through object preserves value copies and reference identity before the cast.
@@ -1257,7 +1786,9 @@ impl Binder {
         statement_span: Span,
         element_type: &TypeSymbol,
         name: &str,
+        name_span: Span,
         collection: BoundExpr,
+        collection_span: Span,
         body: &Stmt,
     ) -> Option<BoundStmtKind> {
         let array_element = match &collection.ty {
@@ -1281,11 +1812,12 @@ impl Binder {
                     enumerator: format!("{enumerator_type}").into(),
                     collection: format!("{}", collection.ty).into(),
                 },
-                statement_span,
+                collection_span,
             ));
             // An invalid pattern still binds the body in the iteration variable's loop scope.
             self.enter_scope_at(span);
-            self.declare_local(name, element_type.clone());
+            self.check_variable_name_available(name, name_span);
+            self.declare_iteration_variable(name, element_type.clone());
             self.enter_loop();
             let _ = self.bind_statement(body);
             self.exit_loop();
@@ -1319,6 +1851,7 @@ impl Binder {
                 ty: enumerator_type.clone(),
                 declarators: alloc::vec![BoundDeclarator {
                     name: enumerator.clone(),
+                    name_span: span,
                     initializer: Some(self.foreach_call(collection, get_enumerator, statement_span)),
                 }],
             },
@@ -1354,7 +1887,8 @@ impl Binder {
         };
 
         self.enter_scope_at(span);
-        self.declare_local(name, element_type.clone());
+        self.check_variable_name_available(name, name_span);
+        self.declare_iteration_variable(name, element_type.clone());
         self.enter_loop();
         let bound_body = self.bind_statement(body);
         self.exit_loop();
@@ -1366,6 +1900,7 @@ impl Binder {
                 ty: element_type.clone(),
                 declarators: alloc::vec![BoundDeclarator {
                     name: name.into(),
+                    name_span: name_span,
                     initializer: Some(element_value),
                 }],
             },
@@ -1388,6 +1923,9 @@ impl Binder {
             TypeSymbol::Named(parts.into_boxed_slice())
         };
         let disposal_would_box = self.type_is_by_ref_like(&enumerator_type);
+        if disposal_would_box {
+            self.gate_iterator_ref_or_unsafe(statement_span);
+        }
         let loop_stmt = match self
             .resolve_instance_method(&idisposable, "Dispose", span)
             .filter(|_| !disposal_would_box)
@@ -1403,6 +1941,7 @@ impl Binder {
                         ty: idisposable.clone(),
                         declarators: alloc::vec![BoundDeclarator {
                             name: disposable.clone(),
+                            name_span: span,
                             initializer: Some(BoundExpr {
                                 kind: BoundExprKind::TypeTest {
                                     operation: lamella_syntax::ast::TypeTestOperation::As,
@@ -1549,7 +2088,7 @@ impl Binder {
                         span: ty.span,
                     });
                     resources.push((declarator.name.clone(), resource_ty.clone()));
-                    self.enter_readonly_local(&declarator.name, "using variable");
+                    self.mark_read_only(&declarator.name, "using variable");
                 }
             }
             UsingResource::Expression(expression) => {
@@ -1567,6 +2106,7 @@ impl Binder {
                         ty: resource_ty.clone(),
                         declarators: alloc::vec![BoundDeclarator {
                             name: temp.clone(),
+                            name_span: span,
                             initializer: Some(bound),
                         }],
                     },
@@ -1579,9 +2119,6 @@ impl Binder {
             self.merge_next_scope_into_current();
         }
         let bound_body = self.bind_statement(body);
-        for _ in 0..resources.len() {
-            self.exit_readonly_local();
-        }
         self.exit_scope();
 
         let span = body.span;
@@ -1647,7 +2184,9 @@ impl Binder {
                 });
                 continue;
             }
-            if self.is_value_type(resource_ty) {
+            // A struct-constrained resource uses the same unboxed disposal as a concrete
+            // value type (ECMA-334 4th ed 15.13, The using statement).
+            if self.satisfies_value_type_constraint(resource_ty) {
                 // Interface dispatch includes explicit implementations. Ref structs use
                 // their pattern member because they cannot be boxed to an interface.
                 let resource = BoundExpr {
@@ -1691,6 +2230,7 @@ impl Binder {
                     ty: idisposable.clone(),
                     declarators: alloc::vec![BoundDeclarator {
                         name: disposable.clone(),
+                        name_span: span,
                         initializer: Some(BoundExpr {
                             kind: BoundExprKind::TypeTest {
                                 operation: lamella_syntax::ast::TypeTestOperation::As,
@@ -1779,8 +2319,8 @@ impl Binder {
         inner.kind
     }
 
-    /// Binds a `fixed (T* name = init) body`: `init` (an array/string) is pinned, and `name`
-    /// is a `T*` bound (definitely assigned) in the body's scope.
+    /// Checks each initializer against the declared pointer type and binds the
+    /// local as assigned in the body (ECMA-334 2nd ed 25.6, The fixed statement).
     fn bind_fixed(
         &mut self,
         span: Span,
@@ -1797,13 +2337,17 @@ impl Binder {
             TypeSymbol::Pointer(inner) => (**inner).clone(),
             _ => TypeSymbol::Error,
         };
-        let bound_init = self.bind_expression(init);
+        // A leading ampersand in a fixed initializer takes a variable reference
+        // (ECMA-334 2nd ed 25.6, The fixed statement).
+        let bound_init = match &init.kind {
+            ExprKind::AddressOf(variable) => self.bind_address_of(variable, init.span, true),
+            _ => self.bind_expression(init),
+        };
         self.check_fixed_address(init, &bound_init);
+        self.check_fixed_initializer(init, &bound_init, &pointer_ty);
         self.enter_scope_at(span);
-        self.declare_local(name, pointer_ty);
-        self.enter_fixed_variable(name);
+        self.declare_fixed_variable(name, pointer_ty);
         let body = Box::new(self.bind_statement(body));
-        self.exit_readonly_local();
         self.exit_scope();
         BoundStmtKind::Fixed {
             name: name.into(),
@@ -1825,7 +2369,9 @@ impl Binder {
         let initializer = match initializer {
             None => Vec::new(),
             Some(ForInitializer::Declaration { ty, declarators }) => {
-                let kind = self.bind_local(ty, declarators);
+                let kind = self.with_for_declarators(declarators, |binder| {
+                    binder.bind_local(ty, declarators)
+                });
                 alloc::vec![BoundStmt {
                     kind,
                     span: ty.span,
@@ -1833,16 +2379,24 @@ impl Binder {
             }
             Some(ForInitializer::Expressions(expressions)) => expressions
                 .iter()
-                .map(|expression| BoundStmt {
-                    kind: BoundStmtKind::Expression(self.bind_expression(expression)),
-                    span: expression.span,
+                .map(|expression| {
+                    let kind = self.bind_deconstruction_statement(expression)
+                        .unwrap_or_else(|| self.bind_for_expression(expression));
+                    BoundStmt {
+                        kind,
+                        span: expression.span,
+                    }
                 })
                 .collect(),
         };
-        let condition = condition.map(|condition| self.bind_condition(condition));
+        let condition = condition.map(|condition| self.bind_loop_condition(condition));
         let iterators = iterators
             .iter()
-            .map(|iterator| self.bind_expression(iterator))
+            .map(|iterator| {
+                let kind = self.bind_unused_deconstruction(iterator)
+                    .unwrap_or_else(|| self.bind_for_expression(iterator));
+                BoundStmt { kind, span: iterator.span }
+            })
             .collect();
         self.enter_loop();
         let body = Box::new(self.bind_statement(body));
@@ -1854,6 +2408,19 @@ impl Binder {
             iterators,
             body,
         }
+    }
+
+    /// Binds one expression of a `for` statement's initializer or iterators, which must be a statement expression
+    /// (ECMA-334 2nd ed 15.8.3, The for statement).
+    fn bind_for_expression(&mut self, expression: &Expr) -> BoundStmtKind {
+        if let Some(kind) = self.bind_conditional_access_statement(expression) {
+            return kind;
+        }
+        let bound = self.bind_expression(expression);
+        if !is_statement_expression_as_written(expression, &bound.kind) {
+            self.report(Diagnostic::new(DiagnosticKind::IllegalStatementExpression, expression.span));
+        }
+        BoundStmtKind::Expression(self.statement_expression(bound))
     }
 
     fn bind_local(&mut self, ty: &TypeRef, declarators: &[VariableDeclarator]) -> BoundStmtKind {
@@ -1923,13 +2490,15 @@ impl Binder {
                 if value.ty.is_error() || !self.assignable(&value, &declared) {
                     self.exempt_local_from_unused(&declarator.name);
                 }
-                self.check_assignable(&value, &declared, declarator.span);
+                self.with_delegate_conversion_span(declarator.span, Some(expr), |binder| {
+                    binder.check_assignable(&value, &declared, declarator.span)
+                });
                 self.convert(value, &declared)
             });
             self.note_stack_bound_local(&declarator.name, initializer.as_ref());
-            self.record_local_tuple_names(&declarator.name, crate::bind::tuple_element_names(ty));
             bound.push(BoundDeclarator {
                 name: declarator.name.clone(),
+                name_span: declarator.name_span,
                 initializer,
             });
         }
@@ -1987,14 +2556,19 @@ impl Binder {
         };
         let mut bound = Vec::with_capacity(declarators.len());
         for declarator in declarators {
+            self.gate_iterator_ref_or_unsafe(declarator.name_span);
             self.check_local_name_available(declarator);
             let (initializer, returnable) = match &declarator.initializer {
-                Some(expr) if matches!(expr.kind, ExprKind::RefArgument { .. }) => {
+                Some(expr)
+                    if let ExprKind::RefArgument { operand: written, position, .. } = &expr.kind =>
+                {
+                    let before_operand = self.diagnostic_count();
                     let value = self.bind_expression(expr);
                     let returnable = match &value.kind {
                         BoundExprKind::Ref { operand, .. } => {
-                            self.check_assignable(operand, &declared, declarator.span);
-                            self.storage_outlives_frame(operand)
+                            let type_mismatch = !self.errors_since(before_operand)
+                                && !self.check_ref_identity(&operand.ty, &declared, written, *position);
+                            !type_mismatch && self.storage_outlives_frame(operand)
                         }
                         _ => false,
                     };
@@ -2022,6 +2596,7 @@ impl Binder {
             self.declare_ref_local(&declarator.name, returnable, is_readonly);
             bound.push(BoundDeclarator {
                 name: declarator.name.clone(),
+                name_span: declarator.name_span,
                 initializer,
             });
         }
@@ -2031,33 +2606,14 @@ impl Binder {
         }
     }
 
-    /// Reports `CS0128` (a local of this name is already declared in this scope) or `CS0136` (it
-    /// shadows one in an enclosing scope) for `declarator`, if either applies (15.5.1).
-    ///
-    /// Shared by all three declaration binders -- explicit local, implicitly typed local, local
-    /// constant. It was written out at two of them, and a copied block is invisible to whoever adds
-    /// the third: extracting it is what makes "every local declaration checks its name" true by
-    /// construction rather than by inspection.
+    /// Checks a local declarator against the names in its enclosing declaration spaces.
     fn check_local_name_available(&mut self, declarator: &VariableDeclarator) {
-        if self.local_in_current_scope(&declarator.name) {
-            self.report(Diagnostic::new(
-                DiagnosticKind::DuplicateLocal {
-                    name: declarator.name.clone(),
-                },
-                declarator.span,
-            ));
-        } else if self.local_in_enclosing_scope(&declarator.name) {
-            self.report(Diagnostic::new(
-                DiagnosticKind::LocalShadowsEnclosing {
-                    name: declarator.name.clone(),
-                },
-                declarator.span,
-            ));
-        }
+        self.check_variable_name_available(&declarator.name, declarator.span);
     }
 
-    /// Whether `ty` is the contextual keyword `var` standing for an inferred type, rather than a
-    /// type name (C# 3.0 spec, 8.5.1).
+    /// A local with a bare `var` type uses inference only when no type named `var` is in
+    /// scope. Ambiguous imports require ordinary type lookup (C# 3.0 spec, 8.5.1, Local
+    /// variable declarations).
     ///
     ///
     ///
@@ -2075,11 +2631,15 @@ impl Binder {
         let [only] = &parts[..] else {
             return false;
         };
+        if &**only == crate::deconstruct::INFERRED_PATTERN_OUTPUT {
+            return true;
+        }
         if &**only != "var" {
             return false;
         }
         self.resolve_named_type_quietly(&bind_type(ty), ty.span)
             .is_error()
+            && self.ambiguous_import(only).is_none()
     }
 
     /// The type of an implicitly typed iteration variable -- `foreach (var v in collection)`
@@ -2179,19 +2739,10 @@ impl Binder {
             }
             self.declare_local(&declarator.name, declared.clone());
             self.note_stack_bound_local(&declarator.name, initializer.as_ref());
-            let mut names = declarator
-                .initializer
-                .as_ref()
-                .map(tuple_literal_names)
-                .unwrap_or_default();
-            if names.is_empty()
-                && let Some(value) = &initializer
-            {
-                names = self.tuple_names_of(value);
-            }
-            self.record_local_tuple_names(&declarator.name, names);
+            self.record_unavailable_tuple_names(&declarator.name, declarator.initializer.as_ref(), initializer.as_ref());
             bound.push(BoundDeclarator {
                 name: declarator.name.clone(),
+                name_span: declarator.name_span,
                 initializer,
             });
         }
@@ -2199,6 +2750,23 @@ impl Binder {
             ty: declared,
             declarators: bound,
         }
+    }
+
+    /// Records the names that the local `name`, declared just before this at C# 7.0, would have for its elements at C# 7.1:
+    /// those that the tuple literal `written` would infer, or those of the local that it copies.
+    pub(crate) fn record_unavailable_tuple_names(
+        &mut self,
+        name: &str,
+        written: Option<&Expr>,
+        value: Option<&BoundExpr>,
+    ) {
+        let version = self.language_version();
+        let mut unavailable =
+            written.map(|expr| tuple_literal_unavailable_names(expr, version)).unwrap_or_default();
+        if unavailable.is_empty() && let Some(value) = value {
+            unavailable = self.unavailable_tuple_names_of(value);
+        }
+        self.record_local_unavailable_tuple_names(name, unavailable);
     }
 
     /// Binds the initializer of an implicitly typed local, or reports why its type cannot be
@@ -2226,7 +2794,17 @@ impl Binder {
             ));
             return unusable();
         }
-        let value = self.bind_initializer_expression(expr);
+        let bad_value = |value: Box<str>| {
+            Diagnostic::new(DiagnosticKind::ImplicitlyTypedLocalBadValue { value }, declarator.span)
+        };
+        let value = match self.bind_typed_tuple(expr) {
+            Some(Ok(value)) => value,
+            Some(Err(tuple)) => {
+                self.report(bad_value(tuple));
+                return unusable();
+            }
+            None => self.bind_initializer_expression(expr),
+        };
         if value.ty.is_error() {
             return Some(value);
         }
@@ -2236,21 +2814,17 @@ impl Binder {
             _ => None,
         };
         if let Some(name) = value_name {
-            self.report(Diagnostic::new(
-                DiagnosticKind::ImplicitlyTypedLocalBadValue { value: name.into() },
-                declarator.span,
-            ));
+            self.report(bad_value(name.into()));
             return unusable();
         }
         Some(value)
     }
 
-    /// Binds a local constant declaration `const T x = value;`: each initializer is a constant
-    /// expression (ECMA-334 2nd ed 15.5.2, 14.15; 4th ed 15.5.2, 14.16;
-    /// C# 3.0 spec, 8.5.2, 7.18; C# 4.0 spec, 8.5.2, 7.19; ECMA-334 5th ed 13.6.3, 12.20;
-    /// 6th ed 12.6.3, 11.20; 7th ed 13.6.3, 12.23). Its value is folded at compile time
-    /// and bound to the name, which then reads as that constant. A local constant has no storage,
-    /// so the declaration emits an empty statement. A non-constant initializer is `CS0133`.
+    /// A local constant follows the type and initializer rules for constant members
+    /// (ECMA-334 2nd ed 15.5.2, 4th ed 15.5.2, C# 3.0 spec, 8.5.2,
+    /// C# 4.0 spec, 8.5.2, ECMA-334 5th ed 13.6.3, 6th ed 12.6.3 and 7th ed 13.6.3).
+    /// Each valid initializer supplies a value for later reads. The declaration
+    /// requires no storage.
     fn bind_const_local(
         &mut self,
         ty: &TypeRef,
@@ -2265,44 +2839,29 @@ impl Binder {
         } else {
             self.resolve_type_ref(ty)
         };
+        let valid_type = self.check_constant_declaration_type(&declared, ty.span);
         for declarator in declarators {
             self.check_local_name_available(declarator);
-            let diagnostics_before = self.diagnostics().len();
-            let value = declarator.initializer.as_ref().map(|expr| {
-                let bound = self.bind_expression(expr);
-                self.check_assignable(&bound, &declared, declarator.span);
-                self.convert(bound, &declared)
-            });
-            let folded = match (declarator.initializer.as_ref(), value.as_ref()) {
-                (Some(syntax), Some(bound)) => self.required_constant(syntax, bound),
-                _ => None,
+            let Some(initializer) = &declarator.initializer else {
+                self.report(Diagnostic::new(DiagnosticKind::ConstantExpected, declarator.span));
+                self.declare_local(&declarator.name, declared.clone());
+                continue;
             };
-            let non_null_reference = value
-                .as_ref()
-                .is_some_and(|value| self.non_null_reference_constant(value, &declared));
-            let folded = folded.filter(|_| !non_null_reference);
-            let recovered = folded.is_none() && declarator.initializer.is_some();
-            match folded {
-                Some(folded) => self.declare_const_local(&declarator.name, folded, declared.clone()),
-                None if recovered => self.declare_const_local(
-                    &declarator.name,
-                    crate::declaration::default_value_literal(ty),
-                    declared.clone(),
-                ),
-                None => {
-                    self.report(Diagnostic::new(DiagnosticKind::ConstantExpected, declarator.span));
-                    self.declare_local(&declarator.name, declared.clone());
-                }
+            let before = self.diagnostics().len();
+            let bound = self.bind_expression(initializer);
+            let unresolved = self.is_unresolved_constant_expression(&bound);
+            if !unresolved || crate::bound::constant_narrowing_target(&bound.ty, &declared).is_none() {
+                self.check_assignable(&bound, &declared, declarator.span);
             }
-            if recovered
-                && !self.diagnostics()[diagnostics_before..].iter().any(|diagnostic| {
-                    diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
-                })
-            {
-                let span = declarator
-                    .initializer
-                    .as_ref()
-                    .map_or(declarator.span, |expr| expr.span);
+            let converted = self.convert(bound, &declared);
+            let non_null_reference = self.non_null_reference_constant(&converted, &declared);
+            let folded = self
+                .required_constant(initializer, &converted)
+                .filter(|_| !non_null_reference);
+            let failed = !valid_type || self.diagnostics()[before..].iter().any(|diagnostic| {
+                diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+            });
+            if folded.is_none() && !unresolved && !failed {
                 let kind = if non_null_reference {
                     DiagnosticKind::NonNullReferenceConstant {
                         name: declarator.name.clone(),
@@ -2313,8 +2872,10 @@ impl Binder {
                         field: declarator.name.clone(),
                     }
                 };
-                self.report(Diagnostic::new(kind, span));
+                self.report(Diagnostic::new(kind, initializer.span));
             }
+            let value = if failed || unresolved { None } else { folded };
+            self.declare_const_local(&declarator.name, value, declared.clone());
         }
         BoundStmtKind::Empty
     }
@@ -2331,28 +2892,72 @@ impl Binder {
         ));
     }
 
-    /// Binds a Boolean condition (fourth edition 14.17): the value itself when it converts to `bool`, an
-    /// `op_Implicit` call when a user conversion reaches one, an `op_True` call when the type
-    /// declares one, and a diagnostic otherwise.
-    ///
-    /// `pub(crate)` because a switch expression's `when` guard is the same question, and a second
-    /// implementation of it would be a second place for the `op_True` rule to be forgotten.
+    /// A constant true condition provides no exit from a loop (ECMA-334 2nd ed
+    /// 14.15, Constant expressions, 15.8.1, The while statement, 15.8.2, The do
+    /// statement, and 15.8.3, The for statement). Fold it while the binder has
+    /// the type and language version information. The end point checks and
+    /// the code generator then see the same literal and omit the same exit.
+    fn bind_loop_condition(&mut self, condition: &Expr) -> BoundExpr {
+        let mut bound = self.bind_condition(condition);
+        if matches!(self.constant_value(&bound), Some(Literal::Boolean(true))) {
+            bound.kind = BoundExprKind::Literal(Literal::Boolean(true));
+        }
+        bound
+    }
+
+    /// An ordinary condition can use operator true when no implicit conversion
+    /// to bool exists (ECMA-334 2nd ed 14.16, Boolean expressions).
     pub(crate) fn bind_condition(&mut self, condition: &Expr) -> BoundExpr {
-        let bound = self.bind_expression(condition);
+        self.bind_boolean_condition(condition, false)
+    }
+
+    pub(crate) fn bind_boolean_condition(&mut self, condition: &Expr, is_guard: bool) -> BoundExpr {
         let boolean = TypeSymbol::Special(SpecialType::Boolean);
+        // The guard supplies bool as the target of default (ECMA-334 7th ed
+        // 10.2.16, Default literal conversions). Give flow analysis the
+        // resulting constant so it can recognize an unreachable section.
+        if is_guard && crate::bound::is_default_literal(condition) {
+            return BoundExpr {
+                kind: BoundExprKind::Literal(Literal::Boolean(false)),
+                ty: boolean,
+            };
+        }
+        let bound = self.bind_expression(condition);
         if bound.ty.is_error() || crate::conversion::converts(self.model(), &bound.ty, &boolean) {
             return bound;
         }
-        if self
-            .user_conversion(&bound.ty, &boolean, "op_Implicit")
-            .is_some()
-        {
-            return self.convert(bound, &boolean);
+        // A boolean condition applies its implicit conversion to bool before considering
+        // operator true (ECMA-334 2nd ed 14.16, 4th ed 14.17, C# 3.0 spec, 7.19,
+        // C# 4.0 spec, 7.20, ECMA-334 5th ed 12.21, 6th ed 11.21, and 7th ed 12.24).
+        match self.user_conversion_result(&bound.ty, &boolean, "op_Implicit") {
+            Ok(Some(_)) => return self.convert(bound, &boolean),
+            Ok(None) => {}
+            Err(kind) => {
+                self.report(Diagnostic::new(kind, condition.span));
+                return bound;
+            }
         }
-        if let Some(call) = self.bind_operator_true(&bound) {
+        // A case guard requires an implicit conversion to bool in C# 7 through
+        // 7.3 (ECMA-334 7th ed 13.8.3, The switch statement).
+        let needs_conversion = is_guard
+            && (LanguageVersion::CSharp7..=LanguageVersion::CSharp7_3)
+                .contains(&self.language_version());
+        if !needs_conversion && let Some(call) = self.bind_operator_true(&bound) {
             return call;
         }
-        self.report_no_implicit_conversion(&bound.ty, &boolean, condition.span);
+        if is_guard && matches!(bound.kind, BoundExprKind::Literal(Literal::Null)) {
+            self.check_assignable(&bound, &boolean, condition.span);
+        } else if is_guard && self.user_conversion(&bound.ty, &boolean, "op_Explicit").is_some() {
+            self.report(Diagnostic::new(
+                DiagnosticKind::ExplicitConversionExists {
+                    from: format!("{}", bound.ty).into(),
+                    to: "bool".into(),
+                },
+                condition.span,
+            ));
+        } else {
+            self.report_no_implicit_conversion(&bound.ty, &boolean, condition.span);
+        }
         bound
     }
 
@@ -2366,15 +2971,26 @@ impl Binder {
     fn bind_pattern_switch(
         &mut self,
         span: Span,
-        expression: &Expr,
+        input: PatternSwitchInput<'_>,
         sections: &[SwitchSection],
     ) -> BoundStmtKind {
-        let switch_span = expression.span;
-        let governing = self.bind_expression(expression);
-        if !self.language_version().supports(Feature::PatternCaseLabel)
-            && !governing.ty.is_error()
-            && !self.is_switch_governing_type(&governing.ty)
-        {
+        let (switch_span, mut governing, needs_conversion) = match input {
+            PatternSwitchInput::Expression(expr) => (expr.span, self.bind_expression(expr), true),
+            PatternSwitchInput::Governing(span, value) => (span, value, false),
+        };
+        let mut retained_input = None;
+        if needs_conversion && self.language_version().supports(Feature::PatternCaseLabel) {
+            // Convert once before storing the subject for all the labels. An
+            // operator returning a nullable integral type also counts when
+            // deciding whether the conversion is unique
+            // (ECMA-334 7th ed 13.8.3, The switch statement).
+            let input = governing.ty.clone();
+            let (value, use_tests) = self.coerce_switch_governing(governing, switch_span);
+            if use_tests && value.ty == input {
+                retained_input = Some(input);
+            }
+            governing = value;
+        } else if needs_conversion && !governing.ty.is_error() && !self.is_switch_governing_type(&governing.ty) {
             self.report(Diagnostic::new(DiagnosticKind::SwitchGoverningType, switch_span));
         }
         let subject: Box<str> = format!("<switch>{}", span.start).into();
@@ -2387,19 +3003,18 @@ impl Binder {
             },
             switch_span,
         );
-        self.enter_switch();
-        self.label_scopes.enter(sections.iter().flat_map(|section| &section.statements));
+        let outer_switch = self.enter_switch(governing.ty.clone(), sections);
         let mut covered = PatternCoverage::default();
-        let mut seen_default = false;
-        let mut declared: Vec<(Box<str>, TypeSymbol)> = Vec::new();
         let mut bound_sections = Vec::with_capacity(sections.len());
         for (index, section) in sections.iter().enumerate() {
             self.enter_scope();
+            let mut declared = Vec::new();
+            let mut label_variables = BTreeSet::new();
             let mut labels = Vec::with_capacity(section.labels.len());
             for label in &section.labels {
                 let bound = match label {
                     SwitchLabel::Default => {
-                        if seen_default {
+                        if !self.label_scopes.declare_switch_target(SwitchTarget::Default, index) {
                             self.report(Diagnostic::new(
                                 DiagnosticKind::DuplicateCaseLabel {
                                     label: Box::from("default"),
@@ -2407,7 +3022,6 @@ impl Binder {
                                 section_anchor(section, switch_span),
                             ));
                         }
-                        seen_default = true;
                         BoundSwitchLabel::Default
                     }
                     SwitchLabel::Case(value) if crate::bound::is_default_literal(value) => {
@@ -2421,47 +3035,49 @@ impl Binder {
                     }
                     SwitchLabel::Case(value) => {
                         let pattern = Pattern::Constant(Box::new(value.clone()));
-                        self.bind_pattern_label(&subject_expr, &governing.ty, &pattern, None, value.span, &mut covered, &mut declared)
+                        self.bind_pattern_label(
+                            &subject_expr, &governing.ty, retained_input.as_ref(), &pattern, None,
+                            value.span, value.span, index, &mut covered, &mut declared,
+                        )
                     }
                     SwitchLabel::Pattern {
                         pattern,
+                        pattern_span,
                         guard,
                         span,
-                    } => self.bind_pattern_label(
-                        &subject_expr,
-                        &governing.ty,
-                        pattern,
-                        guard.as_ref(),
-                        *span,
-                        &mut covered,
-                        &mut declared,
-                    ),
+                    } => {
+                        if let Some(guard) = guard {
+                            crate::top_level::expression_variables(guard, &mut label_variables);
+                        }
+                        self.bind_pattern_label(
+                            &subject_expr,
+                            &governing.ty,
+                            retained_input.as_ref(),
+                            pattern,
+                            guard.as_ref(),
+                            *span,
+                            *pattern_span,
+                            index,
+                            &mut covered,
+                            &mut declared,
+                        )
+                    }
                 };
                 labels.push(bound);
             }
-            let statements: Vec<BoundStmt> = section
-                .statements
-                .iter()
-                .map(|statement| self.bind_statement(statement))
-                .collect();
-            if !statements.is_empty() && crate::flow::switch_section_completes(&statements) {
-                let label = labels
-                    .last()
-                    .map(switch_label_text)
-                    .unwrap_or_else(|| Box::from("default:"));
-                let kind = if index + 1 == sections.len() {
-                    DiagnosticKind::SwitchFallOutFinal { label }
-                } else {
-                    DiagnosticKind::SwitchFallThrough { label }
-                };
-                self.report(Diagnostic::new(kind, section_anchor(section, switch_span)));
-            }
-            self.exit_scope();
-            bound_sections.push(BoundSwitchSection { labels, statements });
+            label_variables.retain(|name| self.local_in_current_scope(name));
+            label_variables.extend(declared.into_iter().map(|(name, _)| name));
+            let statements = self.bind_pattern_section(&section.statements, &mut label_variables);
+            bound_sections.push(BoundSwitchSection {
+                labels,
+                label_variables,
+                has_incoming_jump: false,
+                statements,
+            });
         }
-        self.exit_switch();
+        covered.finish_pattern_coverage(&mut bound_sections);
+        self.finish_switch(outer_switch, sections, &mut bound_sections, switch_span, &BTreeSet::new());
         self.exit_scope();
-        self.label_scopes.exit();
         BoundStmtKind::Switch {
             expression: governing,
             sections: bound_sections,
@@ -2476,58 +3092,33 @@ impl Binder {
         &mut self,
         subject: &Expr,
         governing: &TypeSymbol,
+        retained_input: Option<&TypeSymbol>,
         pattern: &Pattern,
         guard: Option<&Expr>,
         span: Span,
+        pattern_span: Span,
+        section_index: usize,
         covered: &mut PatternCoverage,
         declared: &mut Vec<(Box<str>, TypeSymbol)>,
     ) -> BoundSwitchLabel {
-        let unguarded = guard.is_none();
         let (test, text, coverage) = match pattern {
+            Pattern::Composite(pattern) => self.bind_recursive_label(subject, governing, pattern, covered, declared),
             Pattern::Discard(_) => (None, Box::from("case var _:"), Coverage::Everything),
-            Pattern::Declaration { ty, name, span: at } if self.is_implicitly_typed(ty) => {
-                self.declare_expression_variable(name, governing.clone(), *at);
-                self.report(Diagnostic::new(
-                    DiagnosticKind::FeatureNotInThisBuild {
-                        feature: "a var pattern that declares a variable".into(),
-                        permitted_by: self.language_version(),
-                        instead: Some(
-                            "Match everything with 'case var _:' and read the switch's value.".into(),
-                        ),
-                    },
-                    *at,
-                ));
-                let declares = BoundExpr {
-                    kind: BoundExprKind::TypeTest {
-                        operation: TypeTestOperation::Is,
-                        operand: Box::new(self.bind_expression(subject)),
-                        target: TypeSymbol::Error,
-                        declares: Some(name.clone()),
-                    },
-                    ty: TypeSymbol::Special(SpecialType::Boolean),
-                };
-                (Some(declares), format!("case var {name}:").into(), Coverage::Everything)
-            }
             _ => {
-                let test = self.bind_expression(&Expr::new(
-                    ExprKind::TypeTest {
-                        operation: TypeTestOperation::Is,
-                        operand: Box::new(subject.clone()),
-                        target: pattern.clone(),
-                    },
-                    span,
-                ));
-                let coverage = match (&test.kind, pattern) {
-                    (BoundExprKind::TypeTest { target, .. }, _) if !target.is_error() => {
-                        Coverage::Type(target.clone())
+                let test = if let Pattern::Constant(value) = pattern {
+                    let input = self.bind_expression(subject);
+                    let test_span = Span::new(subject.span.start, value.span.end);
+                    let (test, target) = self.bind_constant_pattern_with_target(
+                        input, value, test_span, guard.is_none(), retained_input,
+                    );
+                    if let Some(target) = target {
+                        self.label_scopes.declare_switch_target(target, section_index);
                     }
-                    (BoundExprKind::Binary { right, .. }, Pattern::Constant(_))
-                        if !right.ty.is_error() =>
-                    {
-                        Coverage::Constant(right.ty.clone(), self.constant_value(right))
-                    }
-                    _ => Coverage::Nothing,
+                    test
+                } else {
+                    self.bind_switch_type_test(subject, governing, pattern, span)
                 };
+                let coverage = Coverage::from_test(self, governing, pattern, &test);
                 let text: Box<str> = match (pattern, &coverage) {
                     (Pattern::Type(_), Coverage::Type(ty)) => format!("case {ty} _:").into(),
                     (Pattern::Declaration { name, span: at, .. }, Coverage::Type(ty)) => {
@@ -2535,10 +3126,10 @@ impl Binder {
                         self.check_pattern_variable(name, &ty, *at, declared);
                         format!("case {ty} {name}:").into()
                     }
-                    (_, Coverage::Constant(_, Some(Literal::Integer { value, .. }))) => {
+                    (_, Coverage::Constant(_, Literal::Integer { value, .. })) => {
                         format!("case {value}:").into()
                     }
-                    (_, Coverage::Constant(_, Some(Literal::String(units)))) => {
+                    (_, Coverage::Constant(_, Literal::String(units))) => {
                         format!("case \"{}\":", String::from_utf16_lossy(units)).into()
                     }
                     _ => Box::from("case:"),
@@ -2546,22 +3137,36 @@ impl Binder {
                 (Some(test), text, coverage)
             }
         };
+        // A declaration pattern never covers null (ECMA-334 7th ed 11.2.2,
+        // Declaration pattern), even when it matches every present value.
         let coverage = match coverage {
             Coverage::Type(tested)
-                if self.is_value_type(governing) && self.pattern_type_covers(&tested, governing) =>
+                if self.is_value_type(governing)
+                    && crate::conversion::nullable_underlying(governing).is_none()
+                    && self.pattern_type_covers(&tested, governing) =>
             {
                 Coverage::Everything
             }
             other => other,
         };
-        if covered.covers(self, &coverage) {
-            self.report(Diagnostic::new(DiagnosticKind::SwitchCaseSubsumed, span));
+        if covered.covers(self, governing, &coverage) {
+            self.report(Diagnostic::new(DiagnosticKind::SwitchCaseSubsumed, pattern_span));
         }
-        let catch_all = unguarded && matches!(coverage, Coverage::Everything);
-        if unguarded {
-            covered.add(coverage);
+        let (guard, always_enabled) = match guard {
+            None => (None, true),
+            Some(syntax) => {
+                let bound = self.bind_boolean_condition(syntax, true);
+                let version = self.language_version();
+                let always_true = version.supports(Feature::PatternCaseLabel)
+                    && matches!(self.constant_value(&bound), Some(Literal::Boolean(true)))
+                    && guard_has_constant_form(syntax, version);
+                (Some(bound), always_true)
+            }
+        };
+        let catch_all = always_enabled && matches!(coverage, Coverage::Everything);
+        if always_enabled {
+            covered.add(self, governing, coverage);
         }
-        let guard = guard.map(|guard| self.bind_condition(guard));
         BoundSwitchLabel::Pattern {
             test,
             guard,
@@ -2570,34 +3175,73 @@ impl Binder {
         }
     }
 
-    /// Records a pattern variable's type for the reuse refusal [`Self::bind_pattern_switch`]
-    /// describes, and reports one declared again at a different type.
-    fn check_pattern_variable(
+    fn bind_recursive_label(
         &mut self,
+        subject: &Expr,
+        governing: &TypeSymbol,
+        pattern: &lamella_syntax::ast::CompositePattern,
+        covered: &mut PatternCoverage,
+        declared: &mut Vec<(Box<str>, TypeSymbol)>,
+    ) -> (Option<BoundExpr>, Box<str>, Coverage) {
+        use lamella_syntax::ast::{PatternDesignation, PatternForm};
+
+        let (test, facts) = self.bind_pattern_tree(subject, pattern, false);
+        if matches!(pattern.form, PatternForm::TypedDiscard(_))
+            && let BoundExprKind::TypeTest { target, .. } = &test.kind
+        {
+            let text = format!("case {target} _:").into();
+            let coverage = Coverage::Type(target.clone());
+            return (Some(test), text, coverage);
+        }
+        if let PatternForm::Var(_, designation) = &pattern.form {
+            match designation {
+                PatternDesignation::Name(id) => {
+                    self.check_pattern_variable(&id.text, governing, id.span, declared);
+                    return (Some(test), format!("case var {}:", id.text).into(), Coverage::Everything);
+                }
+                PatternDesignation::Discard(_) => {
+                    return (None, Box::from("case var _:"), Coverage::Everything);
+                }
+                PatternDesignation::Tuple(_) => {}
+            }
+        }
+        let coverage = match facts {
+            Some(Coverage::Relation(range)) if covered.completes_range(self, governing, &range) => {
+                Coverage::Everything
+            }
+            Some(range @ Coverage::Relation(_)) => range,
+            _ if test.known_pattern_result() == Some(true) => Coverage::Everything,
+            _ if test.known_pattern_result() == Some(false) => {
+                if !covered.everything {
+                    self.report(Diagnostic::new(DiagnosticKind::SwitchCaseSubsumed, pattern.span));
+                }
+                Coverage::Nothing
+            }
+            Some(facts) => facts,
+            None => Coverage::Nothing,
+        };
+        (Some(test), Box::from("case:"), coverage)
+    }
+
+    /// Records the variable bound by this label. The ordinary local declaration check has
+    /// already diagnosed any duplicate in the section (ECMA-334 7th ed 7.3, Declarations).
+    fn check_pattern_variable(
+        &self,
         name: &str,
         ty: &TypeSymbol,
-        span: Span,
+        _span: Span,
         declared: &mut Vec<(Box<str>, TypeSymbol)>,
     ) {
-        match declared.iter().find(|(seen, _)| &**seen == name) {
-            Some((_, seen)) if seen != ty => {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::FeatureNotInThisBuild {
-                        feature: "a pattern variable named again at another type in one switch".into(),
-                        permitted_by: self.language_version(),
-                        instead: Some("Give the variable a different name in each section.".into()),
-                    },
-                    span,
-                ));
-            }
-            Some(_) => {}
-            None => declared.push((name.into(), ty.clone())),
+        if self.local_in_current_scope(name) {
+            declared.push((name.into(), ty.clone()));
         }
     }
 
-    /// Whether a value of type `tested` always matches a type pattern of type `covering`: the same
-    /// type, or one it reaches by a reference or a boxing conversion -- the conversions a run-time
-    /// type test performs. A numeric conversion does not count: an `int` is never a `long`.
+    /// Check whether every non-null value of `tested` matches `covering`.
+    /// Only identity, implicit reference and boxing conversions count
+    /// (ECMA-334 7th ed 11.4, Pattern exhaustiveness). For a type parameter,
+    /// these include conversions to its effective base class and interfaces
+    /// (ECMA-334 7th ed 10.2.12, Implicit conversions involving type parameters).
     pub(crate) fn pattern_type_covers(&self, covering: &TypeSymbol, tested: &TypeSymbol) -> bool {
         if covering == tested {
             return true;
@@ -2605,56 +3249,203 @@ impl Binder {
         if self.is_value_type(covering) {
             return false;
         }
-        crate::conversion::converts(self.model(), tested, covering)
+        self.builtin_implicit_conversion(tested, covering)
     }
 }
 
-/// What a pattern switch's label MATCHES, for csc's CS8120: every value, the non-null values of a
-/// type, one constant, or -- for a null test, or a test that did not bind -- nothing it can tell.
-enum Coverage {
-    Everything,
-    Type(TypeSymbol),
-    Constant(TypeSymbol, Option<Literal>),
-    Nothing,
+/// Earlier labels contribute their patterns when the guard is absent or constant true
+/// (ECMA-334 7th ed 13.8.3, The switch statement).
+#[derive(Default)]
+pub(crate) struct PatternCoverage {
+    everything: bool,
+    products: ProductCoverage,
+    types: Vec<TypeSymbol>,
+    null: bool,
+    strings: BTreeSet<Box<[u16]>>,
+    relations: crate::bound::pattern_space::RelationCoverage,
 }
 
-/// What the UNGUARDED labels of a pattern switch have matched so far: a label they already cover
-/// can never run, which csc reports as CS8120.
-#[derive(Default)]
-struct PatternCoverage {
-    everything: bool,
-    types: Vec<TypeSymbol>,
-    constants: Vec<Literal>,
+/// Binding can fold an expression even when its source form is not permitted in a constant
+/// expression (ECMA-334 7th ed 12.23, Constant expressions).
+fn guard_has_constant_form(expr: &Expr, version: LanguageVersion) -> bool {
+    let permitted = |operand: &Expr| guard_has_constant_form(operand, version);
+    match &expr.kind {
+        ExprKind::Parenthesized(operand) | ExprKind::Checked(operand) | ExprKind::Unchecked(operand)
+        | ExprKind::Cast { operand, .. } | ExprKind::Unary { operand, .. } => permitted(operand),
+        ExprKind::Binary { left, right, .. } => permitted(left) && permitted(right),
+        ExprKind::Conditional { condition, when_true, when_false } => {
+            permitted(condition) && permitted(when_true) && permitted(when_false)
+        }
+        ExprKind::Literal(_) | ExprKind::Name { .. } | ExprKind::MemberAccess { .. }
+        | ExprKind::DefaultValue(_) | ExprKind::SizeOf(_) => true,
+        ExprKind::Invocation { receiver, .. } => receiver.contextual_keyword() == Some("nameof"),
+        ExprKind::InterpolatedString(_) | ExprKind::ObjectCreation { .. } => {
+            version >= LanguageVersion::CSharp8
+        }
+        _ => false,
+    }
+}
+
+impl Coverage {
+    fn from_test(binder: &Binder, input: &TypeSymbol, pattern: &Pattern, test: &BoundExpr) -> Self {
+        if let BoundExprKind::TypeTest { target, .. } = &test.kind
+            && !target.is_error()
+        {
+            return Self::Type(target.clone());
+        }
+        if matches!(pattern, Pattern::Constant(_))
+            && let Some((ty, value)) = binder.switch_pattern_constant(input, test)
+        {
+            return Self::Constant(ty, value);
+        }
+        Self::Nothing
+    }
 }
 
 impl PatternCoverage {
-    fn covers(&self, binder: &Binder, coverage: &Coverage) -> bool {
+    pub(crate) fn gap_warning(
+        &mut self,
+        binder: &Binder,
+        input: &TypeSymbol,
+        arms: &[lamella_syntax::ast::SwitchArm],
+        position: u32,
+    ) -> Option<DiagnosticKind> {
+        self.products.gap_warning(binder, input, arms, position)
+    }
+
+    pub(crate) fn is_exhaustive(&self) -> bool {
+        self.everything
+    }
+
+    /// The last case carries the result for the whole switch. Keep its
+    /// test and guard intact because they may also assign variables.
+    fn finish_pattern_coverage(&self, sections: &mut [BoundSwitchSection]) {
+        if self.everything
+            && let Some(BoundSwitchLabel::Pattern { catch_all, .. }) = sections
+                .iter_mut()
+                .flat_map(|section| &mut section.labels)
+                .rfind(|label| matches!(label, BoundSwitchLabel::Pattern { .. }))
+        {
+            *catch_all = true;
+        }
+    }
+
+    /// Use the same converted values and type tests for labels and arms.
+    /// A guard on the current arm cannot undo an earlier match (C# 8.0
+    /// proposal, Recursive Pattern Matching, Switch Expression).
+    pub(crate) fn record_arm(
+        &mut self,
+        binder: &mut Binder,
+        input: &TypeSymbol,
+        pattern: &Pattern,
+        test: Option<&BoundExpr>,
+        facts: Option<Coverage>,
+        guard: Option<(&Expr, &BoundExpr)>,
+    ) -> bool {
+        let at = match pattern {
+            Pattern::Discard(span) => *span,
+            Pattern::Type(ty) | Pattern::Declaration { ty, .. } => ty.span,
+            Pattern::Constant(value) => value.span,
+            Pattern::Composite(p) => p.span,
+        };
+        let coverage = match (test, facts) {
+            (_, Some(range @ Coverage::Relation(_))) => range,
+            (None, _) => Coverage::Everything,
+            (Some(test), _) if test.known_pattern_result() == Some(true) => Coverage::Everything,
+            (_, Some(facts)) => facts,
+            (Some(test), _) => Coverage::from_test(binder, input, pattern, test),
+        };
+        if self.covers(binder, input, &coverage)
+            || test.is_some_and(|test| test.known_pattern_result() == Some(false))
+        {
+            binder.report(Diagnostic::new(DiagnosticKind::SwitchArmSubsumed, at));
+            return false;
+        }
+        if let Some((syntax, guard)) = guard
+            && (binder.constant_value(guard) != Some(Literal::Boolean(true))
+                || !guard_has_constant_form(syntax, binder.language_version()))
+        {
+            self.products.guard(binder, input, &coverage);
+            return false;
+        }
+        let complete = matches!(&coverage, Coverage::Relation(range)
+            if self.completes_range(binder, input, range));
+        self.add(binder, input, coverage);
+        complete
+    }
+
+    fn completes_range(&mut self, binder: &Binder, input: &TypeSymbol, range: &Relation) -> bool {
+        range.target == *input && !self.everything && if binder.language_version() >= LanguageVersion::CSharp8 {
+            self.products.complete(binder, input, range)
+        } else {
+            self.relations.is_full(range)
+        }
+    }
+
+    /// The integral and enum rule covers the entire underlying domain,
+    /// including values without an enum member (ECMA-334 7th ed 11.4,
+    /// Pattern exhaustiveness). Boolean values have a separate domain
+    /// (ECMA-334 7th ed 8.3.6, Integral types).
+    fn covers_non_null(&self, binder: &Binder, ty: &TypeSymbol) -> bool {
+        self.types.iter().any(|t| binder.pattern_type_covers(t, ty))
+            || (binder.language_version() >= LanguageVersion::CSharp8
+                || binder.integral_constant_type(ty).is_some())
+                && self.relations.covers_type(ty)
+    }
+
+    fn covers(&mut self, binder: &Binder, input: &TypeSymbol, coverage: &Coverage) -> bool {
         if self.everything {
             return true;
         }
+        if binder.language_version() >= LanguageVersion::CSharp8 {
+            return self.products.covers(binder, input, coverage);
+        }
+        let matches_type = |ty| self.types.iter().any(|t| binder.pattern_type_covers(t, ty));
         match coverage {
-            Coverage::Everything | Coverage::Nothing => false,
-            Coverage::Type(tested) => self
-                .types
-                .iter()
-                .any(|covering| binder.pattern_type_covers(covering, tested)),
-            Coverage::Constant(ty, constant) => {
-                !matches!(constant, Some(Literal::Null))
-                    && (self
-                        .types
-                        .iter()
-                        .any(|covering| binder.pattern_type_covers(covering, ty))
-                        || constant.as_ref().is_some_and(|value| self.constants.contains(value)))
+            Coverage::Everything | Coverage::Nothing | Coverage::Present | Coverage::Read(_)
+            | Coverage::And(_) | Coverage::Or(_) | Coverage::Not(_) => false,
+            Coverage::Relation(range) => matches_type(&range.target) || self.relations.covers(range),
+            Coverage::Type(tested) => self.covers_non_null(binder, tested),
+            Coverage::Constant(_, Literal::Null) => self.null,
+            Coverage::Constant(ty, value) => {
+                matches_type(ty) || match value {
+                    Literal::String(s) => self.strings.contains(s),
+                    _ => crate::bound::pattern_space::Relation::point(binder, ty, value)
+                        .is_some_and(|point| self.relations.covers(&point)),
+                }
             }
         }
     }
 
-    fn add(&mut self, coverage: Coverage) {
+    fn add(&mut self, binder: &Binder, input: &TypeSymbol, coverage: Coverage) {
+        if binder.language_version() >= LanguageVersion::CSharp8 {
+            self.everything = self.products.add(binder, input, &coverage);
+            return;
+        }
         match coverage {
             Coverage::Everything => self.everything = true,
             Coverage::Type(ty) => self.types.push(ty),
-            Coverage::Constant(_, Some(value)) => self.constants.push(value),
-            Coverage::Constant(_, None) | Coverage::Nothing => {}
+            Coverage::Relation(range) => {
+                self.relations.insert(&range);
+            }
+            Coverage::Constant(_, Literal::Null) => self.null = true,
+            Coverage::Constant(_, Literal::String(s)) => {
+                self.strings.insert(s);
+            }
+            Coverage::Constant(ty, value) => {
+                if let Some(point) = crate::bound::pattern_space::Relation::point(binder, &ty, &value) {
+                    self.relations.insert(&point);
+                }
+            }
+            Coverage::Nothing | Coverage::Present | Coverage::Read(_)
+            | Coverage::And(_) | Coverage::Or(_) | Coverage::Not(_) => {}
+        }
+        // A later var pattern still matches null when the earlier
+        // labels cover only present values (ECMA-334 7th ed 11.3,
+        // Pattern subsumption).
+        if !self.everything && (self.null || binder.satisfies_value_type_constraint(input)) {
+            let present = crate::conversion::nullable_underlying(input).unwrap_or(input);
+            self.everything = self.covers_non_null(binder, present);
         }
     }
 }
@@ -2674,22 +3465,17 @@ fn section_anchor(section: &SwitchSection, fallback: Span) -> Span {
         .unwrap_or(fallback)
 }
 
-/// Whether a bound expression is one C# allows to stand alone as a statement
-/// (15.6): assignment, invocation, object creation, pre/post
-/// increment/decrement -- or an `await` expression, which ECMA-334 5th ed 13.7 adds to the
-/// list (`await t;` discards the result, exactly as a call statement does). An array creation is
-/// not among them, sized or implicitly typed: `new int[3];` is CS0201. `checked`/
-/// `unchecked` wrappers and a binding error are admitted conservatively, so an
-/// odd-but-legal form is a gap, not a false CS0201.
+/// Whether an expression written as a statement expression bound to one. An invocation may bind to no call at all:
+/// `nameof(x)` is a constant, so it is refused. A binding error is admitted, because it has its own diagnostic.
 ///
 /// **A `Sequence` IS A WRAPPER AND NOT A FORM OF ITS OWN, so the question passes through it to the
 /// value.** It appears wherever a lowering had to name an operand more than once, and the source
 /// never writes one: a named call that reordered its arguments, a lifted operator, a `?.` chain.
 /// Answering `false` for it refused `c[b: 1, a: 43] = 0;` -- an assignment the source wrote
 /// correctly -- with a message about what may stand as a statement.
-pub(crate) fn is_statement_expression(kind: &BoundExprKind) -> bool {
+fn binds_to_a_statement_expression(kind: &BoundExprKind) -> bool {
     if let BoundExprKind::Sequence { value, .. } = kind {
-        return is_statement_expression(&value.kind);
+        return binds_to_a_statement_expression(&value.kind);
     }
     matches!(
         kind,
@@ -2702,19 +3488,30 @@ pub(crate) fn is_statement_expression(kind: &BoundExprKind) -> bool {
                 ..
             }
             | BoundExprKind::Await { .. }
-            | BoundExprKind::Checked(_)
-            | BoundExprKind::Unchecked(_)
             | BoundExprKind::Error
     )
 }
 
-/// Whether `syntax`, bound as `bound`, may stand where only a statement expression may: as an
-/// expression statement, or as the body of a lambda converted to a `void`-returning delegate
-/// (14.5.11). An assignment or a postfix step is one however it binds: `_ = b[2]` binds to the
-/// value alone, and a postfix step on an indexer ends in the old value it saved.
+/// Whether `syntax`, bound as `bound`, may stand where only a statement expression may: as an expression statement, in
+/// a `for` statement's lists, or as the body of a lambda converted to a delegate that returns nothing.
+///
+/// The written form decides: an invocation, an object creation, an assignment, and an increment or decrement (ECMA-334
+/// 2nd ed 15.6, Expression statements), and from C# 5 an `await` (5th ed 13.7, Expression statements). So `a + b` is
+/// not a statement when it calls a user-defined operator, and neither is a call in parentheses or in `checked`.
 pub(crate) fn is_statement_expression_as_written(syntax: &Expr, bound: &BoundExprKind) -> bool {
-    matches!(syntax.kind, ExprKind::Assignment { .. } | ExprKind::PostfixUnary { .. })
-        || is_statement_expression(bound)
+    match &syntax.kind {
+        ExprKind::ObjectCreation { initializer: Some(_), .. }
+            if matches!(bound, BoundExprKind::Sequence { .. }) => true,
+        ExprKind::Assignment { .. }
+        | ExprKind::PostfixUnary { .. }
+        | ExprKind::Deconstruction { .. }
+        | ExprKind::Error => true,
+        ExprKind::Invocation { .. }
+        | ExprKind::ObjectCreation { .. }
+        | ExprKind::Unary { operator: UnaryOperator::PreIncrement | UnaryOperator::PreDecrement, .. }
+        | ExprKind::Await(_) => binds_to_a_statement_expression(bound),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -2811,7 +3608,7 @@ mod tests {
     #[test]
     fn scoped_labels_keep_nested_function_flow_separate() {
         let source = "delegate int F(); class C {
-            static int M() { goto done; done: ;
+            static int M() { goto outer; outer: ;
                 int Local() { goto done; done: return 1; }
                 F f = () => { goto done; done: return 2; };
                 return Local() + f(); }
@@ -2905,7 +3702,8 @@ mod tests {
     #[test]
     fn a_switch_section_whose_endpoint_is_reachable_falls_through() {
 
-        assert_eq!(codes("switch (1) { case 0: if (1 > 0) break; }"), [8070]);
+        assert_eq!(codes("{ int n = 1; switch (n) { case 0: if (n > 0) break; } }"), [8070]);
+        assert_eq!(codes("switch (1) { case 0: if (1 > 0) break; }"), []);
         assert_eq!(codes("switch (1) { case 0: break; }"), []);
         assert_eq!(codes("switch (1) { case 0: { break; } }"), []);
         assert_eq!(codes("switch (1) { case 0: if (1 > 0) break; else break; }"), []);

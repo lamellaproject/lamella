@@ -209,6 +209,7 @@ pub fn emit_expression(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     match &expr.kind {
+        BoundExprKind::PatternTest(test) => emit_pattern_test(test, frame, tokens, out),
         BoundExprKind::Literal(literal) => emit_literal(literal, &expr.ty, tokens, out),
         BoundExprKind::Local(name) => emit_local(name, frame, tokens, out),
         BoundExprKind::Sequence { spilled, value } => {
@@ -359,6 +360,25 @@ pub fn emit_expression(
                 emit_load_indirect(&expr.ty, tokens, out)?;
             }
             Ok(())
+        }
+        BoundExprKind::BaseOf(instance) => emit_expression(instance, frame, tokens, out),
+        BoundExprKind::Initialize {
+            target,
+            initializer,
+        } => {
+            let addressed = is_value_type(&target.ty, tokens);
+            let mut path = Vec::new();
+            if addressed {
+                emit_value_type_receiver(target, frame, tokens, &mut path)?;
+            } else {
+                emit_expression(target, frame, tokens, &mut path)?;
+            }
+            let target = InitTarget {
+                root: InitRoot::Path,
+                steps: path,
+                addressed,
+            };
+            emit_initializer(initializer, &target, frame, tokens, out)
         }
         BoundExprKind::ObjectCreation {
             arguments,
@@ -518,8 +538,9 @@ pub fn emit_expression(
                 out.push(load_i4(0));
                 return Ok(());
             }
-            // ECMA-335 III.4.6 requires an object reference for isinst. Both value types
-            // and type parameters need box; III.4.1 leaves reference instantiations unchanged.
+            // isinst takes an object reference (ECMA-335 1st ed III.4.6; 4th ed III.4.6).
+            // Value types need box (both editions III.4.1). Type parameters also use box,
+            // which leaves reference instantiations unchanged (4th ed III.4.1).
             if boxes_to_a_reference(&operand.ty, tokens) {
                 let box_token =
                     tokens
@@ -536,7 +557,9 @@ pub fn emit_expression(
             if matches!(operation, lamella_syntax::ast::TypeTestOperation::Is) {
                 out.push(Instruction::simple(Opcode::Ldnull));
                 out.push(Instruction::simple(Opcode::CgtUn));
-            } else if is_value_type(target, tokens) {
+            } else if boxes_to_a_reference(target, tokens) {
+                // `o as T`: `isinst !T` leaves a boxed T, and the expression's type is T
+                // (ECMA-335 4th ed III.4.6 and III.4.33).
                 out.push(Instruction::new(Opcode::UnboxAny, Operand::Token(token)));
             }
             Ok(())
@@ -611,6 +634,16 @@ pub fn emit_expression(
                 "this assignment target is not lowered as an expression yet",
             )),
         },
+        // A compound assignment yields the converted value sent to the store
+        // (ECMA-334 2nd ed 14.13.2, Compound assignment, and 14.13.1, Simple assignment).
+        BoundExprKind::Assignment { operator, target, value, checked } => {
+            let binary = crate::method::compound_binary_operator(*operator)
+                .expect("simple assignment handled above");
+            crate::method::emit_compound(
+                target, binary, Some(value), None, None, *checked, frame, tokens, out,
+                crate::method::Leave::New,
+            )
+        }
         BoundExprKind::Await { .. } => Err(EmitError::Unsupported(
             "an await expression is not lowered yet (the async state machine is in flight)",
         )),
@@ -621,6 +654,25 @@ pub fn emit_expression(
             "this expression form is not lowered yet",
         )),
     }
+}
+
+pub(crate) fn reserve_pattern_slots(test: &lamella_binder::bound::PatternTest, frame: &Frame) {
+    for slot in &test.slots {
+        frame.declare_expression_local(&slot.name, &slot.ty);
+    }
+}
+
+fn emit_pattern_test(
+    test: &lamella_binder::bound::PatternTest,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<(), EmitError> {
+    reserve_pattern_slots(test, frame);
+    for effect in &test.effects {
+        crate::method::emit_statement_expression(effect, frame, tokens, out)?;
+    }
+    emit_expression(&test.predicate, frame, tokens, out)
 }
 
 /// Lowers `a && b` (or `a || b`): evaluate `a`, and short-circuit to the constant
@@ -685,40 +737,38 @@ fn emit_declaration_pattern(
         .ok_or(EmitError::Unsupported(
             "a declaration pattern against a type with no metadata token",
         ))?;
-    let variable = match frame.slot(name) {
-        Some(slot) => slot,
-        None => frame.declare_expression_local(name, target),
-    };
+    let variable = frame.declare_expression_local(name, target);
     if is_value_type(&operand.ty, tokens) && operand.ty == *target {
         emit_expression(operand, frame, tokens, out)?;
         out.push(variable.store());
         out.push(load_i4(1));
         return Ok(());
     }
-    if !boxes_to_a_reference(target, tokens) {
-        emit_expression(operand, frame, tokens, out)?;
-        if is_value_type(&operand.ty, tokens) {
-            let box_token = tokens
-                .instruction_type_token(&operand.ty)
-                .ok_or(EmitError::Unsupported(
-                    "boxing a value type for a declaration pattern with no metadata token",
-                ))?;
-            out.push(Instruction::new(Opcode::Box, Operand::Token(box_token)));
-        }
+    // Boxing a nullable input gives us null or the boxed underlying
+    // value (ECMA-334 7th ed 10.2.9, Boxing conversions). Keep that
+    // same reference for the test and the successful unbox.
+    let needs_box = boxes_to_a_reference(&operand.ty, tokens);
+    let spilled = boxes_to_a_reference(target, tokens).then(|| {
+        let object = TypeSymbol::Special(SpecialType::Object);
+        Slot::Local(frame.reserve_local(if needs_box { &object } else { &operand.ty }))
+    });
+    emit_expression(operand, frame, tokens, out)?;
+    if needs_box {
+        let box_token = tokens
+            .instruction_type_token(&operand.ty)
+            .ok_or(EmitError::Unsupported(
+                "boxing a declaration pattern operand with no metadata token",
+            ))?;
+        out.push(Instruction::new(Opcode::Box, Operand::Token(box_token)));
+    }
+    let Some(spilled) = spilled else {
         out.push(Instruction::new(Opcode::Isinst, Operand::Token(token)));
         out.push(variable.store());
         out.push(variable.load());
         out.push(Instruction::simple(Opcode::Ldnull));
         out.push(Instruction::simple(Opcode::CgtUn));
         return Ok(());
-    }
-    if is_value_type(&operand.ty, tokens) {
-        return Err(EmitError::Unsupported(
-            "a declaration pattern between two different value types",
-        ));
-    }
-    let spilled = Slot::Local(frame.reserve_local(&operand.ty));
-    emit_expression(operand, frame, tokens, out)?;
+    };
     out.push(spilled.store());
     out.push(spilled.load());
     out.push(Instruction::new(Opcode::Isinst, Operand::Token(token)));
@@ -750,8 +800,7 @@ fn emit_declaration_pattern(
 /// br     end
 /// next:
 /// -- after the last arm --
-/// <fallback>              `newobj SwitchExpressionException; throw`, absent when an arm is a
-///                         catch-all -- nothing can reach it then
+/// <fallback>              omitted if the arms cover every input
 /// end:
 /// ```
 ///
@@ -772,27 +821,28 @@ fn emit_switch_expression(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    let slot = match frame.slot(subject) {
-        Some(slot) => slot,
-        None => frame.declare_expression_local(subject, &governing.ty),
-    };
+    let slot = frame.declare_expression_local(subject, &governing.ty);
     emit_expression(governing, frame, tokens, out)?;
     out.push(slot.store());
 
     let mut to_end = Vec::with_capacity(arms.len());
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         let mut to_next = Vec::with_capacity(2);
-        if let Some(test) = &arm.test {
-            emit_expression(test, frame, tokens, out)?;
-            to_next.push(out.len());
-            out.push(Instruction::new(Opcode::Brfalse, Operand::Target(0)));
-        }
-        if let Some(guard) = &arm.guard {
-            emit_expression(guard, frame, tokens, out)?;
-            to_next.push(out.len());
-            out.push(Instruction::new(Opcode::Brfalse, Operand::Target(0)));
-        }
-        emit_expression(&arm.value, frame, tokens, out)?;
+        let last_match = fallback.is_none() && index + 1 == arms.len();
+        frame.in_pattern_arm(arm, || {
+            for condition in arm.test.iter().chain(&arm.guard) {
+                emit_expression(condition, frame, tokens, out)?;
+                if last_match {
+                    // Keep the stores. A branch past the last value would
+                    // reach the end of the switch with an empty stack.
+                    out.push(Instruction::simple(Opcode::Pop));
+                } else {
+                    to_next.push(out.len());
+                    out.push(Instruction::new(Opcode::Brfalse, Operand::Target(0)));
+                }
+            }
+            emit_expression(&arm.value, frame, tokens, out)
+        })?;
         to_end.push(out.len());
         out.push(Instruction::new(Opcode::Br, Operand::Target(0)));
         let next = out.len() as u32;
@@ -1121,11 +1171,10 @@ fn emit_element_size(
     }
 }
 
-/// The byte size of `ty` when C# makes it a constant: a fixed-width primitive, `decimal`, or an
-/// enum (its underlying type's). `None` for a struct, whose size only the runtime knows.
+/// Returns the byte width the emitter can use to scale a pointer offset.
+/// When the width depends on runtime layout, the caller emits a size instruction.
 fn constant_size_of(ty: &TypeSymbol, tokens: &Tokens) -> Option<i32> {
     match ty {
-        TypeSymbol::Special(SpecialType::Decimal) => Some(16),
         TypeSymbol::Special(special) => primitive_byte_size(*special),
         _ if tokens.is_enum(ty) => {
             primitive_byte_size(tokens.enum_underlying(ty).unwrap_or(SpecialType::Int32))
@@ -1443,7 +1492,10 @@ pub(crate) fn emit_argument(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if let BoundExprKind::Ref { operand, .. } = &argument.kind {
+    if let BoundExprKind::Ref { out: is_out, operand } = &argument.kind {
+        if *is_out && let BoundExprKind::Local(name) = &operand.kind {
+            frame.reserve_out_local(name, &operand.ty);
+        }
         emit_ref_argument(operand, frame, tokens, out)
     } else {
         emit_expression(argument, frame, tokens, out)
@@ -1471,14 +1523,14 @@ fn emit_delegate_creation(
             "delegate target outside this module",
         ))?;
     let through_object = matches!(receiver, Some(r)
-        if !matches!(r.kind, BoundExprKind::Base) && !is_value_type(&r.ty, tokens));
+        if !is_base(r) && !is_value_type(&r.ty, tokens));
     let virtual_target = !target.is_static && through_object && virtual_slot;
     match receiver {
         Some(receiver) => {
             emit_expression(receiver, frame, tokens, out)?;
             if !target.is_static
-                && !matches!(receiver.kind, BoundExprKind::Base)
-                && is_value_type(&receiver.ty, tokens)
+                && !is_base(receiver)
+                && (is_value_type(&receiver.ty, tokens) || matches!(receiver.ty, TypeSymbol::Parameter(_)))
             {
                 let box_token = tokens.instruction_type_token(&receiver.ty).ok_or(EmitError::Unsupported(
                     "boxing a delegate receiver with no type token",
@@ -1495,6 +1547,19 @@ fn emit_delegate_creation(
             Operand::Token(target_token),
         ));
     } else {
+        if through_object && !target.is_static
+            && tokens.language_version < lamella_syntax::version::LanguageVersion::CSharp8
+        {
+            // A null instance target throws at delegate creation (ECMA-334 2nd ed 14.5.10.3,
+            // Delegate creation expressions). ldftn takes no receiver, so check the copy here.
+            out.push(Instruction::simple(Opcode::Dup));
+            let non_null = out.len();
+            out.push(Instruction::new(Opcode::Brtrue, Operand::Target(0)));
+            out.push(Instruction::simple(Opcode::Pop));
+            out.push(Instruction::simple(Opcode::Ldnull));
+            out.push(Instruction::simple(Opcode::Throw));
+            out[non_null].operand = Operand::Target(out.len() as u32);
+        }
         out.push(Instruction::new(
             Opcode::Ldftn,
             Operand::Token(target_token),
@@ -1607,7 +1672,7 @@ fn emit_call(
         Some(r) if matches!(&r.ty, TypeSymbol::Parameter(_)) => Some(&r.ty),
         _ => None,
     };
-    let is_base_call = matches!(receiver, Some(r) if matches!(r.kind, BoundExprKind::Base));
+    let is_base_call = receiver.is_some_and(is_base);
     // An inherited instance member is named on Object, ValueType or Enum. Edition 2 requires a
     // boxed receiver; edition 4 uses constrained dispatch. A member declared on the
     // value type takes its address directly. The comparison normalizes predefined
@@ -1762,14 +1827,11 @@ pub(crate) fn emit_ref_argument(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if let BoundExprKind::Local(name) = &operand.kind {
-        if let Some((slot, _)) = frame.byref(name) {
-            out.push(slot.load());
-            return Ok(());
-        }
-        if frame.slot(name).is_none() {
-            frame.declare_expression_local(name, &operand.ty);
-        }
+    if let BoundExprKind::Local(name) = &operand.kind
+        && let Some((slot, _)) = frame.byref(name)
+    {
+        out.push(slot.load());
+        return Ok(());
     }
     emit_value_type_receiver(operand, frame, tokens, out)
 }
@@ -1888,7 +1950,7 @@ pub(crate) fn accessor_call_opcode(
     value_type_receiver: bool,
     receiver: &BoundExpr,
 ) -> Opcode {
-    if is_static || value_type_receiver || matches!(receiver.kind, BoundExprKind::Base) {
+    if is_static || value_type_receiver || is_base(receiver) {
         Opcode::Call
     } else {
         Opcode::Callvirt
@@ -2031,6 +2093,8 @@ enum InitRoot {
     Stack,
     /// A value type being built in a local, addressed with `ldloca`.
     Address(u16),
+    /// Nothing: the steps reach the object from the start.
+    Path,
 }
 
 impl InitTarget {
@@ -2071,6 +2135,7 @@ impl InitTarget {
             InitRoot::Address(slot) => {
                 out.push(Instruction::new(Opcode::Ldloca, Operand::Variable(slot)));
             }
+            InitRoot::Path => {}
         }
         out.extend(self.steps.iter().cloned());
     }
@@ -2084,6 +2149,11 @@ impl InitTarget {
             Opcode::Callvirt
         }
     }
+}
+
+/// Whether `receiver` is a `base` access, whose member is called without a virtual dispatch.
+fn is_base(receiver: &BoundExpr) -> bool {
+    matches!(receiver.kind, BoundExprKind::Base | BoundExprKind::BaseOf(_))
 }
 
 /// Lowers an object or collection initializer against `target`, the path to the object its
@@ -2162,6 +2232,7 @@ fn emit_member_initializer(
             BoundInitializerTarget::Property {
                 setter_declaring_type,
                 ty,
+                ..
             },
             BoundMemberInitializerValue::Expression(value),
         ) => {
@@ -2198,6 +2269,7 @@ fn emit_member_initializer(
             BoundInitializerTarget::Property {
                 setter_declaring_type,
                 ty,
+                ..
             },
             BoundMemberInitializerValue::Nested(nested),
         ) => {
@@ -2227,11 +2299,11 @@ pub(crate) fn accessor_name(prefix: &str, property: &str) -> String {
     name
 }
 
-/// Emits the instruction (if any) for an explicit cast from `from` to `to`. An
-/// identity cast is a no-op; a cast to an enum or a numeric/char type is the
-/// corresponding `conv.*` (an enum's operand is already its underlying integer, so
-/// `conv.i4` is the v1 underlying conversion). A reference downcast (`castclass`)
-/// and unboxing arrive with the reference-type work.
+/// Emits an explicit cast from `from` to `to`. Numeric casts use the underlying
+/// types of any participating enums (ECMA-334 2nd ed 13.2.2; 4th ed 13.2.2).
+/// Identity conversions emit nothing, including the steps between an unboxed
+/// enum and its underlying type (ECMA-335 1st ed II.13.3; 4th ed II.14.3).
+/// Reference casts, boxing, and unboxing retain the declared types.
 fn emit_cast(
     from: &TypeSymbol,
     to: &TypeSymbol,
@@ -2279,7 +2351,7 @@ fn emit_cast(
     }
     // A cast TO A TYPE PARAMETER is `unbox.any`, whatever the parameter's constraints: its
     // instantiation decides at run time whether the value is unboxed or the reference is cast
-    // (ECMA-335 III.4.33). `unbox` cannot name a type parameter at all, and `castclass !T` leaves a
+    // (ECMA-335 4th ed III.4.33). `unbox` cannot name a type parameter at all, and `castclass !T` leaves a
     // value-type instantiation's value boxed. A source that travels as a box itself -- a value, or
     // another type parameter -- is boxed first, so `(U)t` is `box !T; unbox.any !U`.
     if matches!(to, TypeSymbol::Parameter(_)) {
@@ -2319,6 +2391,12 @@ fn emit_cast(
     if let Some(target_special) = target_special {
         let source = conversion_operand_type(from, tokens);
         let target = TypeSymbol::Special(target_special);
+        if source == target {
+            return Ok(());
+        }
+        // A checked conversion to an integral type throws when the value is outside
+        // the target range (ECMA-334 2nd ed 13.2.1; 4th ed 13.2.1). The `.un` form
+        // treats the source as unsigned (ECMA-335 1st ed III.3.29; 4th ed III.3.29).
         if checked {
             let unsigned_source =
                 matches!(&source, TypeSymbol::Special(special) if special.is_unsigned());
@@ -2364,6 +2442,10 @@ pub(crate) fn open_sequence(
     let mut slots = Vec::with_capacity(spilled.len());
     for operand in spilled {
         emit_argument(operand, frame, tokens, out)?;
+        // A setter runs in order with the other operands but supplies no temporary.
+        if operand.ty.is_void() {
+            continue;
+        }
         let ty = match &operand.kind {
             BoundExprKind::Ref { operand, .. } => TypeSymbol::ByRef(Box::new(operand.ty.clone())),
             _ => operand.ty.clone(),
@@ -2458,7 +2540,7 @@ pub(crate) fn own_override_target<'a>(
         || method.is_static
         || method.instantiation.is_some()
         || method.declaring_instantiation.is_some()
-        || matches!(receiver.kind, BoundExprKind::Base)
+        || is_base(receiver)
         || !is_value_type(&receiver.ty, tokens)
         || matches!(&receiver.ty, TypeSymbol::Parameter(_))
         || same_type(&method.declaring_type, &receiver.ty)
@@ -3317,8 +3399,7 @@ pub(crate) fn emit_sizeof(
     Ok(())
 }
 
-/// The constant byte size of a fixed-width primitive, or `None` for one whose size is not a
-/// compile-time constant here (`IntPtr`/`UIntPtr`, `object`/`string`/`void`, `decimal`).
+/// Returns the storage width in bytes for a fixed-width primitive.
 fn primitive_byte_size(special: SpecialType) -> Option<i32> {
     use SpecialType as S;
     Some(match special {
@@ -3326,6 +3407,7 @@ fn primitive_byte_size(special: SpecialType) -> Option<i32> {
         S::Int16 | S::UInt16 | S::Char => 2,
         S::Int32 | S::UInt32 | S::Single => 4,
         S::Int64 | S::UInt64 | S::Double => 8,
+        S::Decimal => 16,
         _ => return None,
     })
 }

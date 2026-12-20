@@ -247,13 +247,15 @@
        build alone. A build that carries a probe's id therefore publishes, natively whatever the
        project's PublishAot, since a probe takes a native image; and a run with the no-build option
        runs the image the last publish left, and is refused by name when there is none. The publish is
-       made through the project itself, with the publishing flag that keeps it from publishing again.
+       made through the project itself, with the publishing flag that keeps it from publishing again,
+       and with _LamellaPublishesForRun, which keeps it from speaking to somebody who passes the image
+       on (Lamella.Publish.targets).
        The device is checked first, so that nothing is published for an id the project cannot run on. -->
   <Target Name="_LamellaRunPublish"
           AfterTargets="Build"
           DependsOnTargets="_LamellaNamedDevice"
           Condition="'$(TargetFrameworkIdentifier)' == 'Lamella' and '$(_IsPublishing)' != 'true' and $(Device.ToLowerInvariant().StartsWith('probe:'))">
-    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Publish" Properties="_IsPublishing=true;PublishAot=true" />
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Publish" Properties="_IsPublishing=true;PublishAot=true;_LamellaPublishesForRun=true" />
   </Target>
 
   <!-- A net11.0 run's build ends in Lamella RHU's own publish, after Build, when dotnet run names a device. The device
@@ -300,7 +302,7 @@
   <!-- Both probe routes require a published image before a package prepares regions for the run.
        A lamella1.0 file-based app publishes here; a net11.0 file-based app publishes when it chooses its device. -->
   <Target Name="_LamellaProbeRunImage" DependsOnTargets="_LamellaCheckTool">
-    <MSBuild Condition="'$(TargetFrameworkIdentifier)' == 'Lamella' and '$(Device)' == ''" Projects="$(MSBuildProjectFullPath)" Targets="Publish" Properties="_IsPublishing=true;PublishAot=true" />
+    <MSBuild Condition="'$(TargetFrameworkIdentifier)' == 'Lamella' and '$(Device)' == ''" Projects="$(MSBuildProjectFullPath)" Targets="Publish" Properties="_IsPublishing=true;PublishAot=true;_LamellaPublishesForRun=true" />
     <PropertyGroup>
       <_LamellaRunManifest>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(PublishDir)', '$(AssemblyName).elf.manifest.json'))</_LamellaRunManifest>
     </PropertyGroup>

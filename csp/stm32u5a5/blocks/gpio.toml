@@ -29,7 +29,7 @@ notes = [
     "WHICH AFR REGISTER A PIN USES IS DECIDED BY THE PIN NUMBER, NOT BY THE FUNCTION: AFRL covers pins 0..7 and AFRH pins 8..15, each with 4 bits per pin counted from its OWN base. Pin 10's nibble is at bit 8 of AFRH, not at bit 40 of anything.",
     "OTYPER, IDR, ODR, BSRR and BRR carry ONE bit per pin rather than two, so their shift is the pin index itself and not twice it. A rule applied uniformly across these registers is wrong for exactly those five.",
     "BSRR's low half SETS a pin and its high half CLEARS one, so either takes a single write and no read-modify-write. BRR at 0x28 is a SECOND way to clear: its low half alone does what BSRR's high half does. Two registers reaching one effect is worth knowing before reading a driver that uses one and a manual passage describing the other.",
-    "SECCFGR at 0x30 exists only because this is a TrustZone part and governs nothing while TZEN is 0, which is how the NUCLEO-U5A5ZJ-Q arrives. HSLVR at 0x2C is the per-port high-speed low-voltage control and pairs with an option byte. Neither states fields here because neither has been read.",
+    "SECCFGR at 0x30 exists only because this is a TrustZone part and governs nothing while TZEN is 0. HSLVR at 0x2C is the per-port high-speed low-voltage control and pairs with an option byte. Neither states fields here because neither has been read.",
     "The per-pin field rows are PARTIAL on purpose. A pin's span follows from its index by rule -- 2 bits at [2n], a nibble at [4n] within its own AFR half, one bit at [n] -- and that rule is what composes a binding at generation time, so a row per pin would restate the same arithmetic rather than add a fact.",
 ]
 

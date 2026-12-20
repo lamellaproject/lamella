@@ -63,7 +63,8 @@ pub trait ReactorEnv {
 /// receive timeout): the deadline then shapes the poll timeout, the thread wakes when EITHER entry
 /// fires, and it may appear in the woken ids once per fired entry -- callers treat the woken ids as
 /// a SET. On a deadline (non-ready) wake the socket stays registered; the CALLER deregisters it when
-/// it applies the wake.
+/// it applies the wake, unless another thread is still parked on the same socket, whose wait the
+/// registration then is.
 #[must_use]
 pub fn block_point(parks: &[(u32, WaitReason)], env: &mut dyn ReactorEnv) -> Option<Vec<u32>> {
     let mut woken = alloc::vec![0u32; parks.len()];

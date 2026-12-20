@@ -287,7 +287,8 @@ fn project_of(inputs: &Inputs, board: Option<&str>) -> crate::project::Project {
 /// What `dotnet publish` makes of the project, for the board it names: the image `format` names,
 /// written where `image` says.
 /// - `elf`, the native image: the program compiled for a debugger and linked for the board, as
-///   `lamella build --format elf` links it, with its record beside it.
+///   `lamella build --format elf` links it, with its record beside it. An image that holds the firmware
+///   of the board's Wi-Fi chip has that firmware's license beside it too, as `THIRD-PARTY-NOTICES.txt`.
 /// - `lmli`, the image Lamella's firmware runs a program from: the assembly the build made, baked
 ///   for the board with its libraries, as `dotnet run` sends it to a board running the firmware,
 ///   with its record beside it, whose model is the interpreter's.
@@ -315,7 +316,19 @@ fn publish(inputs: &Inputs) -> Result<(), String> {
             let loaded = lamella_elf::flat_image(&elf)
                 .map_err(|error| format!("lamella publish: the ELF this built does not read back as one: {error:?}"))?;
             crate::flash::refuse_unless_it_fits("publish", board, &loaded.bytes)?;
-            crate::program::write_elf_with_record(image, &elf, board, "publish").map(|_| ())
+            crate::program::write_elf_with_record(image, &elf, board, "publish")?;
+            match crate::wifi_license::license_of(board, &loaded.bytes, &folders) {
+                None => Ok(()),
+                Some(Ok(license)) => crate::wifi_license::put_beside(image, &license),
+                Some(Err(why)) => {
+                    eprintln!(
+                        "{} : warning : the image holds the Wi-Fi chip's firmware, whose license has to go with \
+                         every copy of it, and the publish folder does not have that license. {why}",
+                        inputs.project
+                    );
+                    Ok(())
+                }
+            }
         }
         Some("lmli") => publish_baked(inputs, board, image, &folders),
         other => Err(format!("lamella: error: the publish's inputs name the format {other:?}; a publish writes elf or lmli.")),

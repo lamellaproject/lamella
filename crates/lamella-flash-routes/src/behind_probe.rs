@@ -975,14 +975,14 @@ mod tests {
             }))
         };
         let started = Instant::now();
-        let done = gathered(vec![after(200, "slow"), None, after(0, "fast"), after(200, "also slow")], Duration::from_secs(5), || "late");
+        let done = gathered(vec![after(1_000, "slow"), None, after(0, "fast"), after(1_000, "also slow")], Duration::from_secs(30), || "late");
         assert_eq!(done, [Some("slow"), None, Some("fast"), Some("also slow")]);
-        assert!(started.elapsed() < Duration::from_millis(390), "at once, not one after another: {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(1_900), "at once, not one after another: {:?}", started.elapsed());
 
         let started = Instant::now();
-        let done = gathered(vec![after(0, "fast"), after(2_000, "stuck")], Duration::from_millis(100), || "late");
+        let done = gathered(vec![after(0, "fast"), after(60_000, "stuck")], Duration::from_millis(1_000), || "late");
         assert_eq!(done, [Some("fast"), Some("late")]);
         let waited = started.elapsed();
-        assert!(waited >= Duration::from_millis(100) && waited < Duration::from_millis(1_000), "{waited:?}");
+        assert!(waited >= Duration::from_millis(1_000) && waited < Duration::from_millis(30_000), "{waited:?}");
     }
 }

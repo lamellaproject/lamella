@@ -33,6 +33,11 @@ pub(crate) fn layout(ty: SpecialType) -> Option<(u32, bool)> {
     })
 }
 
+/// Whether an integral type can represent the value without wrapping.
+pub(crate) fn fits(number: i128, ty: SpecialType) -> bool {
+    layout(ty).is_some_and(|(width, signed)| wrap(number, width, signed) == number)
+}
+
 /// The value of an integral or `char` constant held at `ty`: its low bits, as many as `ty` has, read
 /// as signed or unsigned. `None` for any other literal, or when `ty` is not integral.
 pub(crate) fn value(literal: &Literal, ty: SpecialType) -> Option<i128> {

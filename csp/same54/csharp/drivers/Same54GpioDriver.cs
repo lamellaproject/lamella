@@ -30,11 +30,11 @@ internal sealed class Same54GpioDriver : GpioDriver
         _reservedB = reservedB;
     }
 
-    protected override int PinCount { get { return GroupCount * PinsPerGroup; } }
+    protected internal override int PinCount { get { return GroupCount * PinsPerGroup; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         if (IsReserved(pinNumber)) return;
 
@@ -70,7 +70,7 @@ internal sealed class Same54GpioDriver : GpioDriver
 #endif
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         if (IsReserved(pinNumber))
         {
@@ -108,7 +108,7 @@ internal sealed class Same54GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), (byte)Same54PortLayout.PINCFG_INEN);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         if ((Mmio.Read32(GroupBase(pinNumber) + Same54PortLayout.DIR_OFF) & PinMask(pinNumber)) != 0u)
         {
@@ -123,25 +123,25 @@ internal sealed class Same54GpioDriver : GpioDriver
         return (level & PinMask(pinNumber)) != 0u ? PinMode.InputPullUp : PinMode.InputPullDown;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         return mode == PinMode.Input || mode == PinMode.Output
             || mode == PinMode.InputPullUp || mode == PinMode.InputPullDown;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         uint levels = Mmio.Read32(GroupBase(pinNumber) + Same54PortLayout.IN_OFF);
         return (levels & PinMask(pinNumber)) != 0u ? PinValue.High : PinValue.Low;
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         uint offset = (bool)value ? Same54PortLayout.OUTSET_OFF : Same54PortLayout.OUTCLR_OFF;
         Mmio.Write32(GroupBase(pinNumber) + offset, PinMask(pinNumber));
     }
 
-    protected override void Toggle(int pinNumber)
+    protected internal override void Toggle(int pinNumber)
     {
         Mmio.Write32(GroupBase(pinNumber) + Same54PortLayout.OUTTGL_OFF, PinMask(pinNumber));
     }
@@ -167,7 +167,7 @@ internal sealed class Same54GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -178,7 +178,7 @@ internal sealed class Same54GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("SAM E54 pin-change events are not implemented");

@@ -203,7 +203,7 @@ pub fn resolve_type(
             }
             TypeSymbol::Instantiation {
                 definition: definition.clone(),
-                arguments: resolved.into(),
+                arguments: arguments.replaced_by(resolved),
             }
         }
         TypeSymbol::Array { element, rank } => {

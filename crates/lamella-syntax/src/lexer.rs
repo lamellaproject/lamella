@@ -45,8 +45,8 @@ pub struct Tokenized {
 pub struct LineDirective {
     /// Byte offset of the directive's number sign.
     pub position: u32,
-    /// The next line's number, or `None` to restore physical line numbering.
-    pub line: Option<u32>,
+    /// The significant decimal digits of the next line's number, or `None` for physical lines.
+    pub line: Option<Span>,
     /// The effective file name inside its quotes, or `None` for the original source file.
     pub file: Option<Span>,
 }
@@ -373,6 +373,11 @@ struct Conditional {
     seen_else: bool,
 }
 
+enum ConditionalWord {
+    Symbol(String),
+    Boolean(bool),
+}
+
 /// A pre-processing directive name (9.5), the word right after the `#`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectiveKind {
@@ -491,6 +496,7 @@ impl<'a> Lexer<'a> {
             return Token::new(TokenKind::EndOfFile, Span::empty_at(start as u32));
         };
 
+        let mut has_format_characters = false;
         let kind = if is_new_line(c) {
             self.scan_new_line()
         } else if is_whitespace(c) {
@@ -508,11 +514,11 @@ impl<'a> Lexer<'a> {
         } else if is_identifier_start(c)
             || (c == '\\' && matches!(self.peek_second(), Some('u' | 'U')))
         {
-            self.scan_identifier_or_keyword(start, false)
+            self.scan_identifier_or_keyword(start, false, &mut has_format_characters)
         } else if c == '$' && matches!(self.peek_second(), Some('"' | '@')) {
             self.scan_interpolated_string(start)
         } else if c == '@' {
-            self.scan_verbatim(start)
+            self.scan_verbatim(start, &mut has_format_characters)
         } else if c.is_ascii_digit()
             || (c == '.' && self.peek_second().is_some_and(|next| next.is_ascii_digit()))
         {
@@ -545,6 +551,7 @@ impl<'a> Lexer<'a> {
             && !matches!(self.source.as_bytes().get(start + 1), Some(b'x' | b'X' | b'b' | b'B'));
         let mut token =
             Token::with_verbatim(kind, Span::new(start as u32, self.position as u32), verbatim);
+        token.has_format_characters = has_format_characters;
         token.decimal_integer = decimal_integer;
         token
     }
@@ -563,14 +570,10 @@ impl<'a> Lexer<'a> {
         TokenKind::SkippedText
     }
 
-    /// Scans one pre-processing directive line (9.5), beginning at the `#`, and
-    /// applies its effect. `active` says whether the enclosing conditional
-    /// section is being compiled. A directive must be lexically correct even in
-    /// a skipped section (9.5.4), so malformed-directive diagnostics fire either
-    /// way; only the *effects* -- defining symbols, evaluating which branch to
-    /// include, raising `#error`/`#warning`, the first-token rule -- are gated on
-    /// `active`. The structural stack of conditionals is always maintained, so
-    /// nesting stays correct through skipped regions.
+    /// Scans a pre-processing directive and tracks conditional nesting through skipped
+    /// sections. ECMA-334 2nd ed 9.5.4, Conditional compilation directives, requires a
+    /// skipped directive to be lexically correct. Each directive handler receives the
+    /// enclosing section's state when it needs to check the syntax or apply an effect.
     fn scan_directive(&mut self, start: usize) -> TokenKind {
         let active = self.including();
         self.bump();
@@ -649,17 +652,15 @@ impl<'a> Lexer<'a> {
         TokenKind::PreprocessingDirective
     }
 
-    /// Processes a `#define` or `#undef` (9.5.3): the named symbol, which must be
-    /// an identifier-or-keyword other than `true` or `false`, becomes defined or
-    /// undefined for the rest of the file when this section is being compiled.
+    /// Defines or removes the named symbol when the directive is in an active section
+    /// of the file (ECMA-334 2nd ed 9.5.3, Declaration directives).
     fn scan_define_or_undef(&mut self, start: usize, active: bool, is_define: bool) {
         self.skip_inline_whitespace();
-        let symbol = self.read_pp_symbol();
-        if symbol.is_empty() || symbol == "true" || symbol == "false" {
+        let Some(ConditionalWord::Symbol(symbol)) = self.read_conditional_word() else {
             self.report(DiagnosticKind::IdentifierExpected, start);
             self.consume_to_line_end();
             return;
-        }
+        };
         if active && self.seen_token {
             self.report(DiagnosticKind::SymbolAfterFirstToken, start);
         }
@@ -930,6 +931,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_line(&mut self, start: usize, active: bool) {
+        // From C# 8, a `#line` directive in a skipped section is neither checked nor applied.
+        // Through C# 7.3 it must still be lexically correct (ECMA-334 2nd ed 9.5.4,
+        // Conditional compilation directives).
+        if !active && self.options.version >= LanguageVersion::CSharp8 {
+            self.consume_to_line_end();
+            return;
+        }
         self.skip_inline_whitespace();
         let indicator = self.position;
         if self.peek().is_some_and(|c| c.is_ascii_digit()) {
@@ -950,34 +958,79 @@ impl<'a> Lexer<'a> {
                 let file = file.or_else(|| mappings.last().and_then(|previous| previous.file));
                 mappings.push(LineDirective { position: start as u32, line: Some(number), file });
             }
-        } else if self.read_directive_name() == "default" {
-            if active && let Some(mappings) = &mut self.line_directives {
-                mappings.push(LineDirective { position: start as u32, line: None, file: None });
-            }
         } else {
-            self.report(DiagnosticKind::InvalidLineDirective, indicator);
-            self.consume_to_line_end();
-            return;
+            // C# 1 requires the literal default (ECMA-334 2nd ed 9.5.7, Line directives).
+            // C# 2 compares the decoded identifier with default (ECMA-334 4th ed 9.5.7,
+            // Line directives, and 9.4.2, Identifiers). C# 3 restores the literal spelling
+            // (C# 3.0 spec, 2.5.7, Line directives).
+            let iso2 = self.options.version == LanguageVersion::CSharp2;
+            let mut name = String::new();
+            let valid = self.scan_pp_identifier(&mut name);
+            let spelling = if iso2 {
+                name.as_str()
+            } else {
+                &self.source[indicator..self.position]
+            };
+            if valid && spelling == "default" {
+                if active && let Some(mappings) = &mut self.line_directives {
+                    mappings.push(LineDirective { position: start as u32, line: None, file: None });
+                }
+            } else if valid && iso2 {
+                if active {
+                    self.report(DiagnosticKind::UnrecognizedLineIndicator, indicator);
+                }
+            } else {
+                self.report(DiagnosticKind::InvalidLineDirective, indicator);
+                self.consume_to_line_end();
+                return;
+            }
         }
         self.skip_inline_whitespace();
         self.expect_directive_line_end(self.position);
     }
 
-    /// Returns a line number in the supported range and diagnoses an invalid number.
-    fn validate_line_number(&mut self, digits: &str, start: usize) -> Option<u32> {
-        const MAX_LINE: u64 = 16_707_565;
-        let value = digits.parse::<u64>().unwrap_or(u64::MAX);
-        if value == 0 {
+    /// Keeps the digits of a line indicator so a diagnostic can print the full number
+    /// (ECMA-334 2nd ed 9.5.7, Line directives).
+    fn validate_line_number(&mut self, digits: &str, start: usize) -> Option<Span> {
+        const MAX_LINE: i32 = 16_707_565;
+        let number = digits.trim_start_matches('0');
+        if number.is_empty() {
+            // Zero is a decimal digit (ECMA-334 2nd ed 9.4.4.2, Integer literals).
+            // Keep one digit for the diagnostic when the number ends the
+            // directive or white space separates it from the file name
+            // (ECMA-334 2nd ed 9.5.7, Line directives, and 9.5.3,
+            // Declaration directives).
+            // From C# 8, report CS1576 for `#line 0`, as .NET's compilers do.
+            if self.options.version < LanguageVersion::CSharp8
+                && (self.peek().is_none_or(|c| is_whitespace(c) || is_new_line(c))
+                    || self.remaining().starts_with("//"))
+            {
+                let end = (start + digits.len()) as u32;
+                return Some(Span::new(end - 1, end));
+            }
             self.report(DiagnosticKind::InvalidLineDirective, start);
-        } else if value > i32::MAX as u64 {
-            self.report(DiagnosticKind::IntegerLiteralTooLarge, start);
-            self.report(DiagnosticKind::InvalidLineDirective, start);
-        } else if value > MAX_LINE {
-            self.report(DiagnosticKind::LineNumberOutOfRange, start);
-        } else {
-            return Some(value as u32);
+            return None;
         }
-        None
+        // The maximum is implementation-defined from C# 7 (ECMA-334 7th ed 6.5.8,
+        // Line directives). Earlier editions accept a decimal digit sequence of any length.
+        if self.options.version >= LanguageVersion::CSharp7
+            || !number.bytes().all(|digit| digit.is_ascii_digit())
+        {
+            match number.parse::<i32>() {
+                Ok(value) if value <= MAX_LINE => {}
+                Ok(_) => {
+                    self.report(DiagnosticKind::LineNumberOutOfRange, start);
+                    return None;
+                }
+                Err(_) => {
+                    self.report(DiagnosticKind::IntegerLiteralTooLarge, start);
+                    self.report(DiagnosticKind::InvalidLineDirective, start);
+                    return None;
+                }
+            }
+        }
+        let end = start + digits.len();
+        Some(Span::new((end - number.len()) as u32, end as u32))
     }
 
     /// Consumes a `#line` file name (9.5.7): a `"`-delimited run with no escapes.
@@ -1010,25 +1063,52 @@ impl<'a> Lexer<'a> {
         &self.source[name_start..self.position]
     }
 
-    /// Reads a pre-processing conditional symbol (9.5.1) at the current position, decoding
-    /// `\u`/`\U` unicode escapes and removing Formatting (Cf) characters, so two symbols that
-    /// are equal under 9.4.2 -- e.g. `A` and `AFFFB` -- reduce to the same string. Returns
-    /// the normalized symbol (empty when none is there). `#define`/`#undef` and an `#if`/`#elif`
-    /// expression compare symbols by this reduced spelling, so both the definition and the use
-    /// read through here; unlike the token lexer's identifier scan, the Cf strip is applied at
-    /// read time because a pre-processing symbol has no later normalization pass.
+    /// Reads a conditional symbol, or the keyword `true` or `false`, in a directive. The keywords
+    /// are recognized by their source spelling, because a Unicode escape is not processed to form
+    /// a keyword, so an escaped spelling of `true` is a symbol, compared by its decoded name
+    /// (ECMA-334 2nd ed 9.4.1, Unicode escape sequences, and 9.5.1, Conditional compilation
+    /// symbols; 4th ed 9.4.1 and 9.5.1; 7th ed 6.4.2 and 6.5.2). From C# 8 such a symbol is still
+    /// read as the Boolean it spells (`symbol_value`). C# 2 also accepts a verbatim identifier as
+    /// a symbol (4th ed 9.5.1 and 9.4.2, Identifiers).
+    fn read_conditional_word(&mut self) -> Option<ConditionalWord> {
+        let start = self.position;
+        if self.options.version == LanguageVersion::CSharp2 && self.peek() == Some('@') {
+            self.bump();
+        }
+        let name = self.read_pp_symbol();
+        if name.is_empty() {
+            return None;
+        }
+        Some(match &self.source[start..self.position] {
+            "true" => ConditionalWord::Boolean(true),
+            "false" => ConditionalWord::Boolean(false),
+            _ => ConditionalWord::Symbol(name),
+        })
+    }
+
+    /// Reads a conditional symbol with the identifier grammar (ECMA-334 2nd ed 9.5.1,
+    /// Conditional compilation symbols). Definitions and expressions compare the decoded
+    /// name after removing formatting characters (ECMA-334 2nd ed 9.4.2, Identifiers).
     fn read_pp_symbol(&mut self) -> String {
         let mut symbol = String::new();
+        self.scan_pp_identifier(&mut symbol);
+        symbol
+    }
+
+    /// Appends the decoded identifier to the word. Returns false if the name is missing
+    /// or contains an invalid Unicode escape so the caller can diagnose the whole word.
+    fn scan_pp_identifier(&mut self, symbol: &mut String) -> bool {
+        let start = self.position;
         match self.peek() {
             Some(c) if is_identifier_start(c) => {
                 symbol.push(c);
                 self.bump();
             }
             Some('\\') => match self.unicode_escape_char() {
-                Some(c) if is_identifier_start(c) => symbol.push(c),
-                _ => return symbol,
+                Some(c) if self.is_escaped_identifier_start(c, start) => symbol.push(c),
+                _ => return false,
             },
-            _ => return symbol,
+            _ => return false,
         }
         loop {
             match self.peek() {
@@ -1045,13 +1125,13 @@ impl<'a> Lexer<'a> {
                                 symbol.push(c);
                             }
                         }
-                        _ => break,
+                        _ => return false,
                     }
                 }
                 _ => break,
             }
         }
-        symbol
+        true
     }
 
     /// Skips white space within a line (9.3.3), stopping at a line terminator.
@@ -1159,19 +1239,34 @@ impl<'a> Lexer<'a> {
                 }
                 value
             }
-            Some(c) if is_identifier_start(c) => match self.read_pp_symbol().as_str() {
-                "true" => true,
-                "false" => false,
-                symbol => self.defined_symbols.contains(symbol),
-            },
-            _ => {
-                if !errors.invalid_reported {
-                    self.report(DiagnosticKind::InvalidPreprocessorExpression, start);
-                    errors.invalid_reported = true;
+            _ => match self.read_conditional_word() {
+                Some(ConditionalWord::Boolean(value)) => value,
+                Some(ConditionalWord::Symbol(name)) => self.symbol_value(&name),
+                None => {
+                    if !errors.invalid_reported {
+                        self.report(DiagnosticKind::InvalidPreprocessorExpression, start);
+                        errors.invalid_reported = true;
+                    }
+                    false
                 }
-                false
+            },
+        }
+    }
+
+    /// The value of a conditional symbol in a pre-processing expression: true when it is
+    /// defined (ECMA-334 2nd ed 9.5.1, Conditional compilation symbols; 7th ed 6.5.2). From
+    /// C# 8, which no ECMA edition covers, a symbol whose name spells `true` or `false` in any
+    /// letter case is that Boolean whether or not it is defined, as Microsoft's compiler reads it.
+    fn symbol_value(&self, name: &str) -> bool {
+        if self.options.version >= LanguageVersion::CSharp8 {
+            if name.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("false") {
+                return false;
             }
         }
+        self.defined_symbols.contains(name)
     }
 
     /// Consumes `text` at the current position if it appears there exactly,
@@ -1237,24 +1332,44 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scans an identifier or keyword (9.4.2). The common case -- no `\uXXXX` escape --
-    /// stays a zero-allocation source slice; an escape (anywhere, including the first
-    /// character) switches to building the decoded identifier text, which is what names
-    /// the keyword/identifier (so `if` is the keyword `if`).
-    /// An identifier's name, folded per the lexer's [`Normalization`] mode (9.4.2). ASCII is
-    /// already in NFC, so it is returned unchanged regardless of mode.
-    fn identifier_name(&self, text: &str) -> Box<str> {
+    /// Identifier comparison drops formatting characters after decoding escapes
+    /// (ECMA-334 2nd ed 9.4.2, Identifiers). The scanner checks for keywords
+    /// first so that removing a character cannot turn a name into a keyword.
+    fn identifier_name(&self, text: &str, has_format_characters: &mut bool) -> Box<str> {
+        if text.is_ascii() {
+            return text.into();
+        }
+        let mut name = text.to_string();
+        name.retain(|c| !is_format_char(c));
+        *has_format_characters = name.len() != text.len();
         match self.options.normalization {
-            Normalization::None => text.into(),
-            Normalization::Nfc => nfc_identifier(text),
+            Normalization::None => name.into_boxed_str(),
+            Normalization::Nfc => nfc_identifier(&name),
         }
     }
 
-    fn scan_identifier_or_keyword(&mut self, start: usize, verbatim: bool) -> TokenKind {
+    /// ECMA-334 2nd ed 9.4.2, Identifiers, admits an escaped letter at the start of a name.
+    /// ECMA-334 5th ed 7.4.3, Identifiers, also admits an escape for underscore. ECMA-334
+    /// 6th ed 6.4.3, Identifiers, gives that escape its four-digit spelling.
+    fn is_escaped_identifier_start(&self, decoded: char, start: usize) -> bool {
+        if decoded != '_' {
+            return is_letter_character(decoded);
+        }
+        let version = self.options.version;
+        version == LanguageVersion::CSharp5 || version >= LanguageVersion::CSharp8
+            || (version >= LanguageVersion::CSharp6 && self.source.as_bytes()[start + 1] == b'u')
+    }
+
+    fn scan_identifier_or_keyword(
+        &mut self,
+        start: usize,
+        verbatim: bool,
+        has_format_characters: &mut bool,
+    ) -> TokenKind {
         let mut decoded: Option<String> = None;
         if self.peek() == Some('\\') {
             match self.unicode_escape_char() {
-                Some(c) if is_identifier_start(c) => decoded = Some(c.to_string()),
+                Some(c) if self.is_escaped_identifier_start(c, start) => decoded = Some(c.to_string()),
                 Some(_) => {
                     self.report(DiagnosticKind::UnexpectedCharacter { character: '\\' }, start);
                     return TokenKind::Unknown;
@@ -1268,9 +1383,21 @@ impl<'a> Lexer<'a> {
         } else {
             self.bump();
         }
+        // U+200B is a space separator in Unicode 4.0 (ECMA-334 4th ed 2,
+        // Conformance, and 9.4.2, Identifiers) and in Unicode 3.0
+        // (C# 3.0 spec, 2.4.2, Identifiers, and C# 4.0 spec, 2.4.2, Identifiers).
+        // It cannot continue an identifier at those levels. ECMA-334 5th ed
+        // 2, Conformance, allows the current Unicode tables again.
+        let zero_width_space_is_separator = matches!(
+            self.options.version,
+            LanguageVersion::CSharp2 | LanguageVersion::CSharp3 | LanguageVersion::CSharp4
+        );
+        let accepts_part = |c| {
+            !(zero_width_space_is_separator && c == '\u{200b}') && is_identifier_part(c)
+        };
         loop {
             match self.peek() {
-                Some(c) if is_identifier_part(c) => {
+                Some(c) if accepts_part(c) => {
                     if let Some(text) = &mut decoded {
                         text.push(c);
                     }
@@ -1281,7 +1408,7 @@ impl<'a> Lexer<'a> {
                     let Some(c) = self.unicode_escape_char() else { break };
                     let name =
                         decoded.get_or_insert_with(|| self.source[start..prefix_end].to_string());
-                    if !is_identifier_part(c) {
+                    if !accepts_part(c) {
                         let spelling = self.source[prefix_end..self.position].into();
                         self.report(
                             DiagnosticKind::UnexpectedIdentifierEscape { spelling },
@@ -1306,7 +1433,7 @@ impl<'a> Lexer<'a> {
                 return TokenKind::TypedRefKeyword(operator);
             }
         }
-        TokenKind::Identifier(self.identifier_name(text))
+        TokenKind::Identifier(self.identifier_name(text, has_format_characters))
     }
 
     /// The typed-reference operator `text` names, but only in csc-parity mode
@@ -1318,7 +1445,7 @@ impl<'a> Lexer<'a> {
             .flatten()
     }
 
-    fn scan_verbatim(&mut self, start: usize) -> TokenKind {
+    fn scan_verbatim(&mut self, start: usize, has_format_characters: &mut bool) -> TokenKind {
         match self.peek_second() {
             Some('"') => self.scan_verbatim_string(start),
             Some('$') if self.remaining().starts_with("@$\"") => {
@@ -1329,7 +1456,7 @@ impl<'a> Lexer<'a> {
             }
             Some(c) if c == '\\' || is_identifier_start(c) => {
                 self.bump();
-                self.scan_identifier_or_keyword(self.position, true)
+                self.scan_identifier_or_keyword(self.position, true, has_format_characters)
             }
             _ => {
                 self.bump();
@@ -1645,10 +1772,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Scans a hole's format specifier, with the cursor just past the `:`. The text is taken
-    /// LITERALLY -- no backslash escapes even in a non-verbatim string, because the specifier is
-    /// `String.Format`'s to interpret and not the lexer's -- up to the `}` that closes the hole.
-    /// A doubled `}}` stands for one `}`; a `{` there is `CS1056`, measured.
+    /// Reads the format text after the colon and consumes the brace that closes the interpolation.
+    /// In a verbatim format, two consecutive quotes represent one quote in the text passed to the
+    /// formatter (ECMA-334 6th ed 11.7.3, Interpolated string expressions).
     fn scan_interpolation_format(&mut self, hole_start: usize, verbatim: bool) -> ScannedFormat {
         let mut text = String::new();
         let mut unterminated = false;
@@ -1669,6 +1795,11 @@ impl<'a> Lexer<'a> {
                     );
                     unterminated = true;
                     break;
+                }
+                Some('"') if verbatim && self.peek_second() == Some('"') => {
+                    self.bump();
+                    self.bump();
+                    text.push('"');
                 }
                 Some('"') => {
                     self.report(
@@ -2082,6 +2213,10 @@ impl<'a> Lexer<'a> {
             ("??", Feature::NullCoalescing),
         ];
         let rest = self.remaining();
+        // Leave the entire assignment token for the parser's version check.
+        if rest.starts_with("??=") {
+            return None;
+        }
         for &(spelling, feature) in GATED {
             if !rest.starts_with(spelling)
                 || feature.gate_against(self.options.version).is_none()
@@ -2281,7 +2416,7 @@ fn is_letter_character(c: char) -> bool {
     category.is_letter() || category == lamella_unicode::GeneralCategory::LetterNumber
 }
 
-/// An identifier-start character (9.4.2): a letter-character, or the underscore `_` (U+005F).
+/// A literal identifier-start character (ECMA-334 2nd ed 9.4.2, Identifiers).
 fn is_identifier_start(c: char) -> bool {
     c == '_' || is_letter_character(c)
 }
@@ -2300,10 +2435,9 @@ fn is_identifier_part(c: char) -> bool {
         )
 }
 
-/// Whether `c` is a Unicode Formatting (Cf) character. These are valid identifier PARTS but are
-/// removed when two identifiers are compared for equality (9.4.2), so a pre-processing symbol
-/// strips them before it is matched against the defined set.
-fn is_format_char(c: char) -> bool {
+/// Recognizes the Unicode formatting characters ignored when comparing identifiers
+/// (ECMA-334 2nd ed 9.4.2, Identifiers).
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         lamella_unicode::general_category(c as u32),
         lamella_unicode::GeneralCategory::Format
@@ -3638,6 +3772,127 @@ class C { }
                 .diagnostics
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn verbatim_conditional_symbols_follow_the_language_version() {
+        // C# 2 admits an identifier as a conditional symbol, including one written with
+        // an @ prefix (ECMA-334 4th ed 9.5.1, Conditional compilation symbols, and
+        // 9.4.2, Identifiers).
+        let cases = [
+            ("#define @CINDER\n#if CINDER\n#define Chosen\n#endif", 1001),
+            ("#define CINDER\n#undef @CINDER\n#if !CINDER\n#define Chosen\n#endif", 1001),
+            ("#define CINDER\n#if @CINDER\n#define Chosen\n#endif", 1517),
+            ("#define CINDER\n#if false\n#elif @CINDER\n#define Chosen\n#endif", 1517),
+        ];
+        for version in LanguageVersion::ALL_SELECTABLE {
+            for (source, error) in cases {
+                let scanned = tokenize_with(source, LexOptions { version, ..LexOptions::default() });
+                if version == LanguageVersion::CSharp2 {
+                    assert!(scanned.diagnostics.is_empty(), "{source}: {:?}", scanned.diagnostics);
+                    assert!(scanned.defined_symbols.contains("Chosen"), "{source}");
+                } else {
+                    assert!(scanned.diagnostics.iter().any(|d| d.code() == error),
+                        "{version:?}: {source}: {:?}", scanned.diagnostics);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verbatim_conditional_symbols_keep_boolean_names_distinct_from_literals() {
+        // Identifier equality removes the prefix, decodes escapes and removes formatting
+        // characters. A Unicode escape cannot form a keyword (ECMA-334 4th ed 9.4.2,
+        // Identifiers, and 9.4.1, Unicode escape sequences).
+        let source = r"#define @\u0043IN\u200cDER
+#define @class
+#define @false
+#if CINDER && @CINDER && class && @cl\u0061ss && @false && !@true && !tr\u0075e && true && !false
+#define Before
+#endif
+#undef CINDER
+#undef f\u0061lse
+#define @true
+#if !@CINDER && !@false && tr\u0075e && true && !false
+#define After
+#endif
+#undef @true
+#if @true || tr\u0075e
+#error The symbol is still defined.
+#endif";
+        let scanned = tokenize_with(source, LexOptions {
+            version: LanguageVersion::CSharp2, ..LexOptions::default()
+        });
+        assert!(scanned.diagnostics.is_empty(), "{:?}", scanned.diagnostics);
+        let symbols: Vec<_> = scanned.defined_symbols.iter().map(|name| name.as_ref()).collect();
+        assert_eq!(symbols, ["After", "Before", "class"]);
+        for (source, code) in [
+            ("#define true", 1001), ("#undef false", 1001), ("#define @", 1001),
+            ("#define @9", 1001), ("#undef @@A", 1001), ("#if @\n#endif", 1517),
+            ("#@define A", 1024), ("#pragma @warning disable 169", 1633),
+        ] {
+            assert!(codes_at(source, LanguageVersion::CSharp2).contains(&code), "{source}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_boolean_spelling_is_a_conditional_symbol_through_csharp_7_3() {
+        // A Unicode escape is not processed to form a keyword, so through C# 7.3 an escaped
+        // spelling of `true` or `false` in a directive is a conditional symbol, compared by its
+        // decoded name and undefined until a `#define` names it (ECMA-334 2nd ed 9.4.1, Unicode
+        // escape sequences, and 9.5.1 to 9.5.3, Conditional compilation symbols, Pre-processing
+        // expressions and Declaration directives; 4th ed 9.4.1 and 9.5.1 to 9.5.3; the C# 3.0
+        // and 4.0 specifications' 2.4.1 and 2.5.1 to 2.5.3; 5th ed 7.4.2 and 7.5.2 to 7.5.4; 7th
+        // ed 6.4.2 and 6.5.2 to 6.5.4). The plain spellings are the Boolean keywords at every
+        // version. From C# 8, which no ECMA edition covers, the escaped spelling evaluates as the
+        // Boolean it spells, as Microsoft's compiler reads it, and its definitions are accepted.
+        let branches = "#if true\n#define LiteralTrue\n#endif\n\
+            #if tr\\u0075e\n#define EscapedTrue\n#else\n#define UndefinedTrue\n#endif\n\
+            #if false\n#elif tr\\u0075e\n#define ElifEscapedTrue\n#endif\n\
+            #if !false\n#define LiteralNotFalse\n#endif";
+        let definitions = "#define tr\\u0075e\n#define f\\u0061lse\n#undef f\\u0061lse\n\
+            #if tr\\u0075e && !f\\u0061lse && true && !false\n#define Chosen\n#endif";
+        for version in LanguageVersion::ALL_SELECTABLE {
+            let symbol = version <= LanguageVersion::CSharp7_3;
+            let scanned = tokenize_with(branches, LexOptions { version, ..LexOptions::default() });
+            assert!(scanned.diagnostics.is_empty(), "{version:?}: {:?}", scanned.diagnostics);
+            let defined = |name: &str| scanned.defined_symbols.contains(name);
+            assert!(defined("LiteralTrue") && defined("LiteralNotFalse"), "{version:?}");
+            assert_eq!(defined("UndefinedTrue"), symbol, "{version:?}");
+            assert_eq!(defined("EscapedTrue"), !symbol, "{version:?}");
+            assert_eq!(defined("ElifEscapedTrue"), !symbol, "{version:?}");
+            let options = LexOptions { version, ..LexOptions::default() };
+            let scanned = tokenize_with(definitions, options);
+            assert!(scanned.diagnostics.is_empty(), "{version:?}: {:?}", scanned.diagnostics);
+            let names: Vec<&str> = scanned.defined_symbols.iter().map(|name| &**name).collect();
+            assert_eq!(names, ["Chosen", "true"], "{version:?}");
+        }
+    }
+
+    #[test]
+    fn from_csharp_8_a_symbol_spelled_true_or_false_in_any_case_is_that_boolean() {
+        // Keywords keep their case, so through C# 7.3 `TRUE` and `True` are ordinary conditional
+        // symbols (ECMA-334 2nd ed 9.4.3, Keywords, and 9.5.1, Conditional compilation symbols;
+        // 7th ed 6.4.4 and 6.5.2). From C# 8, which no ECMA edition covers, a symbol whose name
+        // spells `true` or `false` in any letter case evaluates as that Boolean whether or not it
+        // is defined, as Microsoft's compiler reads it. Defining such a name is still accepted.
+        let source = "#define FALSE\n\
+            #if TRUE\n#define UpperTrue\n#endif\n\
+            #if True\n#define TitleTrue\n#endif\n\
+            #if FALSE\n#define DefinedFalse\n#endif\n\
+            #if FALSE == false\n#define FalseEqualsFalse\n#endif\n\
+            #if false\n#elif tRuE && !fAlSe\n#define Mixed\n#endif";
+        for version in LanguageVersion::ALL_SELECTABLE {
+            let scanned = tokenize_with(source, LexOptions { version, ..LexOptions::default() });
+            assert!(scanned.diagnostics.is_empty(), "{version:?}: {:?}", scanned.diagnostics);
+            let names: Vec<&str> = scanned.defined_symbols.iter().map(|name| &**name).collect();
+            if version <= LanguageVersion::CSharp7_3 {
+                assert_eq!(names, ["DefinedFalse", "FALSE"], "{version:?}");
+            } else {
+                let booleans = ["FALSE", "FalseEqualsFalse", "Mixed", "TitleTrue", "UpperTrue"];
+                assert_eq!(names, booleans, "{version:?}");
+            }
+        }
     }
 
     #[test]

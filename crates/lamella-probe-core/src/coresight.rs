@@ -310,6 +310,7 @@ pub fn designer_name(continuation: u16, identity: u8) -> Option<&'static str> {
         (0x4, 0x3b) => Some("Arm"),
         (0x0, 0x1f) => Some("Atmel (Microchip)"),
         (0x0, 0x20) => Some("STMicroelectronics"),
+        (0xc, 0x12) => Some("Espressif"),
         _ => None,
     }
 }
@@ -1695,6 +1696,20 @@ mod tests {
         assert_eq!(designer_name_of_eleven_bit(ARM_ELEVEN_BIT), Some("Arm"));
         assert_eq!(designer_name_of_eleven_bit(0x01f), Some("Atmel (Microchip)"));
         assert_eq!(designer_name_of_eleven_bit(0x21f), None, "bank 4, id 0x1F is a different code");
+    }
+
+    /// Espressif's code, as its own manual tabulates it in a RISC-V `mvendorid`.
+    ///
+    /// The ESP32-C6 manual gives `mvendorid` the value `0x612`, which the RISC-V privileged
+    /// specification's section 3.1.2 splits into twelve continuation codes and the identity `0x12`.
+    /// A JTAG IDCODE carries the same eleven bits in its manufacturer field, so the 11-bit entry
+    /// point must name the same vendor.
+    #[test]
+    fn espressif_is_named_by_the_code_its_manual_gives_mvendorid() {
+        let mvendorid: u16 = 0x612;
+        assert_eq!(designer_name(mvendorid >> 7, (mvendorid & 0x7f) as u8), Some("Espressif"));
+        assert_eq!(designer_name_of_eleven_bit(mvendorid), Some("Espressif"), "an IDCODE's bits 11:1");
+        assert_eq!(designer_name(0x0, 0x12), None, "the same identity in the first bank is another code");
     }
 
     /// An unnamed code answers `None` rather than a plausible name.

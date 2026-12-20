@@ -26,3 +26,11 @@ pub const UART0_IO_MUX_RX: u32 = 0x60090048;
 pub const UART0_MCU_SEL: u32 = 0;
 pub const UART0_SCLK_HZ: u32 = 40000000;
 pub const DEVICE_COUNT: u32 = 0;
+
+/// -- memory regions the board fits: SIZE is what a program may reach, which a device's own
+/// size may exceed; a region with a CONTROLLER does not exist until that instance is brought
+/// up, and touching it first is a bus fault rather than a wrong value --
+pub const MEMORY_REGION_COUNT: u32 = 1;
+pub const MEMORY_FLASH_KIND: &str = "flash";
+pub const MEMORY_FLASH_SIZE: u32 = 0x800000;
+pub const MEMORY_FLASH_OPTIONAL: u32 = 0;

@@ -480,7 +480,7 @@ mod serve {
 
     /// The deploy window in the part's internal flash, written through the F7 flash controller.
     ///
-    /// The window (the part's last sectors: 8 to 11 on the F769, 6 and 7 on the F746) is disjoint
+    /// The window (the part's last sectors: 8 to 11 on the F769, 7 alone on the F746) is disjoint
     /// from the firmware, which the memory map keeps below it, so an erase or a program only stalls
     /// the core's next fetch until it completes (section 3.3.3 of RM0410 and of RM0385); nothing
     /// erases the code that is running. Every write and erase is refused, and nothing is erased, on

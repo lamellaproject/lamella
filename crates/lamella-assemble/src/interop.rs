@@ -88,6 +88,15 @@ pub(crate) fn marshal_spec(
     attributes: &[AttributeSection],
 ) -> Option<MarshalSpec> {
     let attribute = find_attribute(attributes, "MarshalAs")?;
+    marshal_spec_of(binder, enclosing, attribute)
+}
+
+/// Reads the marshalling descriptor from an attribute that the caller has identified.
+pub(crate) fn marshal_spec_of(
+    binder: &mut Binder,
+    enclosing: &TypeSymbol,
+    attribute: &Attribute,
+) -> Option<MarshalSpec> {
     let native = positional(attribute, 0).and_then(|expr| constant(binder, enclosing, expr))?;
     let native = u8::try_from(native).ok()?;
     let array_sub_type =
@@ -191,21 +200,6 @@ fn find_attribute<'a>(sections: &'a [AttributeSection], simple_name: &str) -> Op
         .find(|attribute| matches_name(attribute, simple_name))
 }
 
-/// The marshalling descriptor of one already-found `[MarshalAs]`, for a caller that located the
-/// attribute itself (a `[return:]` section, a parameter's own list).
-pub(crate) fn marshal_spec_of(
-    binder: &mut Binder,
-    enclosing: &TypeSymbol,
-    attribute: &Attribute,
-) -> Option<MarshalSpec> {
-    let section = AttributeSection {
-        target: None,
-        span: attribute.span,
-        attributes: alloc::vec![attribute.clone()],
-    };
-    marshal_spec(binder, enclosing, &[section])
-}
-
 fn matches_name(attribute: &Attribute, simple_name: &str) -> bool {
     match attribute.name.parts.last() {
         Some(last) => {
@@ -223,10 +217,7 @@ fn positional(attribute: &Attribute, index: usize) -> Option<&Expr> {
     attribute
         .arguments
         .iter()
-        .filter_map(|argument| match argument {
-            AttributeArgument::Positional(expr) => Some(expr),
-            AttributeArgument::Named { .. } => None,
-        })
+        .filter_map(AttributeArgument::constructor_argument)
         .nth(index)
 }
 

@@ -325,12 +325,77 @@ pub enum WriteUse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagnosticKind {
+    /// An explicit name in a tuple expression violates the tuple type's naming rules
+    /// (ECMA-334 7th ed 8.3.11, Tuple types, and 12.8.6, Tuple expressions).
+    InvalidTupleElementName(lamella_syntax::tuple::TupleNameError),
+    /// `CS8306`: at C# 7.0, an element read by the name its tuple literal would infer from C# 7.1.
+    InferredTupleElementName {
+        /// The name the element would infer.
+        name: Box<str>,
+    },
+    /// CS0108 identifies an unmarked declaration that hides an inherited member
+    /// (ECMA-334 2nd ed 10.7.1.2, Hiding through inheritance).
+    HidesInheritedMember {
+        /// The derived member.
+        member: Box<str>,
+        /// The hidden base member.
+        inherited: Box<str>,
+    },
+    /// CS0109 identifies a declaration marked `new` without a member to hide
+    /// (ECMA-334 2nd ed 17.2.2, The new modifier).
+    UnnecessaryNew(Box<str>),
+    /// CS0114 identifies a declaration that hides a virtual member
+    /// (ECMA-334 2nd ed 17.2.2, The new modifier).
+    HidesVirtualMember {
+        /// The derived member.
+        member: Box<str>,
+        /// The hidden virtual member.
+        inherited: Box<str>,
+    },
+    /// CS0249 identifies an ordinary method that explicitly overrides System.Object.Finalize
+    /// (ECMA-334 2nd ed 17.12, Destructors).
+    ExplicitFinalizerOverride,
+    /// CS0250 identifies a call of System.Object.Finalize, or an override of it, through `base`
+    /// (ECMA-334 2nd ed 17.12, Destructors).
+    BaseFinalizerCall,
+    /// CS0245 identifies any other direct call of System.Object.Finalize or an override of it
+    /// (ECMA-334 2nd ed 17.12, Destructors).
+    FinalizerCall,
+    /// CS0736 identifies a static member offered for an instance interface member
+    /// (ECMA-334 2nd ed 20.4.2, Interface mapping).
+    InterfaceImplementationStatic {
+        /// The type that declares the interface in its base list.
+        type_name: Box<str>,
+        /// The qualified interface member.
+        interface_member: Box<str>,
+        /// The qualified static member.
+        member: Box<str>,
+    },
+    /// CS0545 and CS0546 identify an accessor absent from the overridden property
+    /// (ECMA-334 2nd ed 17.6.3, Virtual, sealed, override, and abstract accessors).
+    NoAccessorToOverride {
+        /// The qualified overriding property.
+        property: Box<str>,
+        /// The qualified overridden property.
+        base: Box<str>,
+        /// Whether the override declares a setter.
+        setter: bool,
+    },
+    /// CS0655 identifies a named argument whose member has a forbidden attribute parameter type
+    /// (ECMA-334 2nd ed 24.1.3, Attribute parameter types).
+    InvalidNamedAttributeParameterType {
+        /// The field or property named by the argument.
+        name: Box<str>,
+    },
     /// CS1605 identifies a writable reference to a read-only current instance.
     ReadOnlyThisByReference,
     /// CS8354 identifies a reference to the current instance in a ref return or read-only initializer.
     CannotReturnThisByReference,
     /// CS0213 identifies an address initializer whose variable is already fixed.
     AlreadyFixedAddress,
+    /// CS8385 identifies a `fixed` initializer that is neither an address, an array, a string nor a value whose
+    /// type has the pinnable pattern.
+    NotFixable,
     /// CS1686 identifies a captured variable whose address is taken.
     AddressOfCapturedLocal(Box<str>),
     /// CS1016 identifies a positional attribute argument after a named member assignment.
@@ -538,6 +603,34 @@ pub enum DiagnosticKind {
         /// The type parameter named twice.
         parameter: Box<str>,
     },
+    /// A where clause names the same type twice (CS0405, ECMA-334 4th ed 25.7, Constraints).
+    DuplicateConstraintType {
+        /// The repeated type.
+        constraint: Box<str>,
+        /// The parameter being constrained.
+        parameter: Box<str>,
+    },
+    /// A class type follows another named constraint (CS0406, ECMA-334 4th ed 25.7, Constraints).
+    ClassTypeConstraintMustBeFirst {
+        /// The class named after another type.
+        constraint: Box<str>,
+    },
+    /// A type parameter depends on itself (CS0454, ECMA-334 4th ed 25.7, Constraints).
+    CircularConstraintDependency {
+        /// The type parameter reached a second time.
+        parameter: Box<str>,
+        /// The type parameter whose constraint closes the cycle.
+        dependent: Box<str>,
+    },
+    /// A parameter inherits incompatible class constraints (CS0455, ECMA-334 4th ed 25.7, Constraints).
+    ConflictingParameterConstraints {
+        /// The parameter whose constraints conflict.
+        parameter: Box<str>,
+        /// The class contributed by the current constraint.
+        inherited: Box<str>,
+        /// The class already required by the parameter.
+        previous: Box<str>,
+    },
     /// `CS0449`: `class`/`struct` combined with each other, duplicated, or written after another
     /// constraint. One code covers all three cases in csc, measured.
     ClassOrStructConstraintMustBeFirst,
@@ -588,6 +681,12 @@ pub enum DiagnosticKind {
         /// The type parameter named.
         parameter: Box<str>,
     },
+    /// CS0417 reports a nonempty argument list in the construction of a type parameter
+    /// (ECMA-334 4th ed 14.5.10.1, Object creation expressions).
+    TypeParameterConstructorArguments {
+        /// The type parameter being constructed.
+        parameter: Box<str>,
+    },
     /// `CS0308`: a NON-generic type or method was used with type arguments (`Plain<int>`). A
     /// separate code from CS0305 in csc, measured rather than assumed, because there is no arity
     /// to suggest.
@@ -611,13 +710,26 @@ pub enum DiagnosticKind {
         /// The qualified member name, e.g. `E.A`.
         member: Box<str>,
     },
-    /// `CS0220`: a constant arithmetic operation overflows the result type in a checked context
-    /// (14.16), e.g. `int.MaxValue + 1`. Constant expressions are checked by default, so this
-    /// fires unless an explicit `unchecked` context suppresses it.
+    /// `CS0543`: an implicit enum value exceeds the range of the underlying type
+    /// (ECMA-334 2nd ed 21.3, 4th ed 21.3, C# 3.0 spec, 14.3, C# 4.0 spec, 14.3,
+    /// ECMA-334 5th ed 19.4, 6th ed 18.4, and 7th ed 19.4).
+    ImplicitEnumValueOverflow {
+        /// The qualified name of the overflowing member.
+        member: Box<str>,
+    },
+    /// `CS0220`: constant integral arithmetic overflows in a checked context
+    /// (ECMA-334 2nd ed 14.15; 4th ed 14.16), as in `int.MaxValue + 1`.
+    /// Constant integral operations are checked unless explicitly unchecked.
     ConstantOverflowInCheckedContext,
-    /// `CS0221`: a constant CONVERSION (an explicit cast, or a narrowing) overflows the target type
-    /// in a checked context (14.16 / 13.1.7). Constant conversions are checked by default, so this
-    /// fires unless an explicit `unchecked` context suppresses it -- e.g. `checked((byte)300)`.
+    /// `CS0463`: decimal arithmetic throws on overflow in any context (ECMA-334
+    /// 2nd ed 11.1.6; 4th ed 11.1.7). Constant evaluation turns that exception into a
+    /// compile-time error (2nd ed 14.15; 4th ed 14.16).
+    DecimalConstantOverflow,
+    /// `CS0221`: a numeric or enumeration constant cast overflows an integral target
+    /// in a checked context (ECMA-334 2nd ed 13.2.1-13.2.2, 14.15;
+    /// 4th ed 13.2.1-13.2.2, 14.16), as in `checked((byte)300)`.
+    /// An explicit unchecked context permits integral wrapping or, for an out-of-range
+    /// floating-point source, an unspecified value (2nd ed 13.2.1; 4th ed 13.2.1).
     CheckedConstantConversionOverflow {
         /// The constant value, as rendered.
         value: Box<str>,
@@ -633,6 +745,12 @@ pub enum DiagnosticKind {
         /// The field's disallowed type, as rendered.
         ty: Box<str>,
     },
+    /// C# 1 rejects a volatile field passed as a reference or output argument
+    /// (ECMA-334 2nd ed 14.4.1, Argument lists).
+    VolatileReferenceArgumentNotPermitted(Box<str>),
+    /// C# 2 warns that the callee may access the field without volatile semantics
+    /// (ECMA-334 4th ed 14.4.1, Argument lists).
+    VolatileReferenceArgument(Box<str>),
     /// `CS1599`: a method or delegate may not RETURN a restricted type.
     ///
     /// `System.TypedReference`, `System.ArgIterator` and `System.RuntimeArgumentHandle` are the
@@ -684,6 +802,15 @@ pub enum DiagnosticKind {
     /// `CS8754`: a target-typed `new()` in a position that supplies no type to take.
     ///
     NoTargetTypeForNew,
+    /// `CS8754`: a tuple expression that has no type, because an element has none, in a position that supplies no type
+    /// (ECMA-334 7th ed 12.8.6, Tuple expressions).
+    NoTargetTypeForTuple {
+        /// The elements' types, as `(int, <null>)`.
+        tuple: Box<str>,
+    },
+    /// `CS8307`: the operand of `as` is a tuple expression that has no type, because an element has none (ECMA-334 7th ed 12.8.6,
+    /// Tuple expressions, and 12.12.13, The as operator).
+    AsOperandIsTypelessTuple,
     /// `CS0551`: an explicit interface implementation OMITS an accessor the interface member
     /// declares. The mirror of [`DiagnosticKind::ExplicitImplementationAddsAccessor`] and the same
     /// consequence: an explicit implementation fills the interface's slots and nothing else, so an
@@ -704,6 +831,45 @@ pub enum DiagnosticKind {
     AbstractTypeSealedOrStatic {
         /// The offending type's name.
         type_name: Box<str>,
+    },
+    /// CS0441: a static class explicitly declares the sealed modifier
+    /// (ECMA-334 4th ed 17.1.1.3, Static classes).
+    StaticClassSealed {
+        /// The declared class name.
+        type_name: Box<str>,
+    },
+    /// A static class names an interface in its base list (CS0714,
+    /// ECMA-334 4th ed 17.1.1.3, Static classes).
+    StaticClassImplementsInterface {
+        /// The class that names the interface.
+        type_name: Box<str>,
+    },
+    /// A static class explicitly specifies a base class (ECMA-334 4th ed 17.1.1.3, Static classes).
+    StaticClassWithBaseClass {
+        /// The name of the static class.
+        type_name: Box<str>,
+        /// An explicit object base is represented by `None` so its diagnostic explains implicit inheritance.
+        base: Option<Box<str>>,
+    },
+    /// A class names a type parameter as its direct base (ECMA-334 4th ed 17.1.2.1, Base classes).
+    TypeParameterAsBaseClass {
+        /// The name of the type parameter in the base list.
+        name: Box<str>,
+    },
+    /// An instance member is declared in a static class (CS0708,
+    /// ECMA-334 4th ed 17.1.1.3, Static classes).
+    InstanceMemberInStaticClass {
+        /// The member declared without a static modifier.
+        member: Box<str>,
+    },
+    /// A static class declares an instance constructor (CS0710,
+    /// ECMA-334 4th ed 17.1.1.3, Static classes).
+    InstanceConstructorInStaticClass,
+    /// A static class declares a protected member (CS1057,
+    /// ECMA-334 4th ed 17.1.1.3, Static classes).
+    ProtectedMemberInStaticClass {
+        /// The member or accessor with protected accessibility.
+        member: Box<str>,
     },
     /// `CS0112`: a `static` member cannot also be `virtual`, `abstract`, or `override` -- static
     /// members are not part of the virtual dispatch a derived type overrides.
@@ -1054,6 +1220,8 @@ pub enum DiagnosticKind {
     EventOutsideAddRemove {
         /// The qualified event name.
         event: Box<str>,
+        /// The type that declares the event, where its other uses are allowed.
+        declaring: Box<str>,
     },
     /// `CS0139`: a `break`/`continue` with no enclosing loop (or switch, for `break`).
     NoEnclosingLoop,
@@ -1150,9 +1318,22 @@ pub enum DiagnosticKind {
         /// The shadowing name.
         name: Box<str>,
     },
+    /// `CS0412` reports a parameter or a local named after a type parameter of its method
+    /// (ECMA-334 4th ed 10.3, Declarations).
+    LocalConflictsWithMethodTypeParameter {
+        /// The name shared by the two declarations.
+        name: Box<str>,
+    },
     /// `CS8978`: `receiver?.M` naming a METHOD GROUP. A method group is not a value, so there is
     /// no nullable form of one to produce; csc's own wording is what this renders.
     MethodGroupNotNullable,
+    /// CS8978 reports a conditional access whose result is a type parameter that could be
+    /// either a reference type or a value type (ECMA-334 6th ed 11.7.7, Null Conditional
+    /// Member Access, and 11.7.11, Null Conditional Element Access).
+    ConditionalAccessTypeCannotBeNullable {
+        /// The name of the type parameter returned by the access.
+        parameter: Box<str>,
+    },
     /// `CS0201`: an expression that is not assignment, call, increment, decrement, await,
     /// or object creation was used as a statement.
     IllegalStatementExpression,
@@ -1200,6 +1381,16 @@ pub enum DiagnosticKind {
         /// The duplicated type name.
         name: Box<str>,
     },
+    /// CS0277 identifies a non-public accessor that an interface implementation
+    /// requires (ECMA-334 4th ed 17.6.2, Accessors).
+    ImplementingAccessorNotPublic {
+        /// The type that lists the interface.
+        type_name: Box<str>,
+        /// The accessor required by the interface.
+        interface_member: Box<str>,
+        /// The accessor declared by the implementing type or its base.
+        member: Box<str>,
+    },
     /// `CS0737`: a class member matches an interface member's signature but is not public, so it
     /// cannot implement it (13.4.4). An implicit implementation is public or it is nothing.
     InterfaceImplementationNotPublic {
@@ -1245,8 +1436,14 @@ pub enum DiagnosticKind {
         /// True when the declaration requires a non-nullable value type.
         value_type: bool,
     },
-    /// `CS0768`: a constructor reaches itself through a chain of `: this(...)` initializers
-    /// (17.10.1), so no constructor in the chain could ever finish.
+    /// `CS0516`: a constructor's own `: this(...)` initializer selects that constructor
+    /// (ECMA-334 2nd ed 17.10.1, Constructor initializers).
+    ConstructorCallsItself {
+        /// The constructor, as the message names it (`C.C(int)`).
+        constructor: Box<str>,
+    },
+    /// `CS0768`: a constructor reaches itself through the `: this(...)` initializers of others
+    /// (ECMA-334 5th ed 15.11.2, Constructor initializers).
     ConstructorInitializerCycle {
         /// The constructor, as the message names it (`C.C(int)`).
         constructor: Box<str>,
@@ -1281,6 +1478,12 @@ pub enum DiagnosticKind {
     /// `CS0182`: an attribute argument that is not a constant, a `typeof`, or an array creation.
     /// An attribute is baked into metadata, so nothing evaluated at run time can supply one.
     NonConstantAttributeArgument,
+    /// CS0416 reports an open type in an attribute argument (ECMA-334 4th ed 24.2,
+    /// Attribute specification).
+    OpenTypeInAttributeArgument {
+        /// The open type named by the argument.
+        ty: Box<str>,
+    },
     /// `CS9244`: a BY-REF-LIKE type used as a type argument.
     ///
     ///
@@ -1315,6 +1518,15 @@ pub enum DiagnosticKind {
     /// declared `unsafe`, or an `unsafe` block. Only the `stackalloc` is checked; a pointer TYPE
     /// written in a safe context is not yet.
     PointerInSafeContext,
+    /// The operand of `sizeof` requires an unsafe context
+    /// (ECMA-334 2nd ed 25.5, Pointers in expressions).
+    SizeofRequiresUnsafe {
+        /// The type whose size the expression requests.
+        type_name: Box<str>,
+    },
+    /// `CS0242`: a pointer to an unknown type cannot be used in arithmetic
+    /// (ECMA-334 2nd ed 25.2, Pointer types).
+    VoidPointerArithmetic,
     /// `CS0208`: a `stackalloc` of a managed type. The block is raw memory the collector never
     /// scans, so an element that holds a reference, at any depth, cannot live in it.
     ManagedTypeAddress {
@@ -1489,6 +1701,17 @@ pub enum DiagnosticKind {
         /// The duplicated member name.
         member: Box<str>,
     },
+    /// CS8851 warns when a record declares strongly typed `Equals` without declaring
+    /// `GetHashCode()` (C# 9.0 proposal, Records, Equality members).
+    RecordEqualsWithoutGetHashCode {
+        /// The record's simple name.
+        name: Box<str>,
+    },
+    /// CS8859 reports a member named `Clone` in a record (C# 9.0 proposal, Records).
+    RecordMemberNamedClone,
+    /// CS8862 reports a missing `this` initializer in a positional record's secondary
+    /// constructor (C# 9.0 proposal, Records, Primary Constructor).
+    RecordConstructorMustChainToThis,
     /// `CS8869`: a record declares `GetHashCode()` or `ToString()` without overriding `object`'s.
     RecordMemberNotOverriding {
         /// The member, as `R.ToString()`.
@@ -1670,10 +1893,8 @@ pub enum DiagnosticKind {
     /// **A WARNING, NOT AN ERROR** -- the program compiles and runs, and only an unmatched value
     /// reaches the throw.
     ///
-    /// **THE TEST IS "IS THERE AN UNGUARDED DISCARD ARM", NOT A COVERAGE ANALYSIS**, so this is
-    /// reported for a switch that is in fact exhaustive by enumeration --
-    /// `bool b switch { true => .., false => .. }` draws it. The program compiles and runs
-    /// correctly either way; only the warning is spurious.
+    /// The binder recognizes an unguarded discard arm and a pair of unguarded
+    /// constant patterns that cover both values of a Boolean subject.
     SwitchExpressionNotExhaustive,
     /// `CS8506`: a switch expression's arms have no type in common, and nothing converts the
     /// expression to one.
@@ -1720,12 +1941,15 @@ pub enum DiagnosticKind {
     NullableReferenceTypeInObjectCreation,
     /// `CS1521`: a base class or interface written with `?`, `class X : B?`. Reported at the base.
     InvalidBaseType,
-    /// `CS8703`: an interface member declares an access modifier. Every interface member is
-    /// implicitly public in C# 1.0 (13.2), so the modifier is not merely redundant -- it is a
-    /// later-version form, and csc gives it its own code because the repair is to delete it.
+    /// `CS8703`: below C# 8, an interface member declares a modifier that C# 8 admits there. Every
+    /// interface member is implicitly public and abstract through C# 7.3 (ECMA-334 2nd ed 20.2,
+    /// Interface members), so the modifier is not merely redundant: it is a later-version form, and
+    /// csc gives it its own code because the repair is to delete it.
     InterfaceMemberModifier {
-        /// The offending modifier, as the message names it.
+        /// The offending modifier, as the message names it: one word, or a two-word accessibility.
         modifier: Box<str>,
+        /// The language version being compiled, which the message names.
+        current: LanguageVersion,
     },
     /// `CS0513`: an `abstract` member is declared in a non-abstract type.
     AbstractMemberInNonAbstractType {
@@ -1829,6 +2053,12 @@ pub enum DiagnosticKind {
         /// The operator as written.
         operator: Box<str>,
     },
+    /// CS8310 reports a default literal in an ordering comparison
+    /// (ECMA-334 7th ed 12.12.1, General).
+    DefaultLiteralOrderingOperand {
+        /// The comparison operator as written in the source.
+        operator: &'static str,
+    },
     /// `CS8505`: a `default` literal written as a pattern -- `x is default`, `case default:`.
     DefaultLiteralPattern,
     /// `CS1763`: a parameter of a reference type has a default other than `null` -- a boxed
@@ -1896,6 +2126,19 @@ pub enum DiagnosticKind {
         /// The property, qualified as csc renders it (`C.P`).
         property: Box<str>,
     },
+    /// A value read needs a getter (ECMA-334 2nd ed 17.6.2, Accessors).
+    PropertyHasNoGetter {
+        /// The qualified name of the selected property or indexer.
+        property: Box<str>,
+    },
+    /// The use requires an accessor outside its accessibility domain
+    /// (ECMA-334 4th ed 17.6.2, Accessors).
+    PropertyAccessorInaccessible {
+        /// The qualified name of the selected property or indexer.
+        property: Box<str>,
+        /// True when the diagnostic describes a read through the getter.
+        getter: bool,
+    },
     /// `CS8050`: an initializer on a property that is not automatically implemented -- one with a
     /// written accessor body, or an `abstract` or `extern` one, which has no backing field for the
     /// value to initialize.
@@ -1947,6 +2190,28 @@ pub enum DiagnosticKind {
     UninferredDeconstructionVariable {
         /// The variable that has no inferred type.
         name: Box<str>,
+    },
+    /// `CS8131`: the value of a deconstruction has no type, as `null`, a lambda or a method group has none, so
+    /// there is nothing to take apart (ECMA-334 7th ed 12.7, Deconstruction).
+    DeconstructedValueHasNoType,
+    /// `CS8210`: an element of a tuple expression has no value, because it is a call of a `void` method (ECMA-334
+    /// 7th ed 12.8.6, Tuple expressions).
+    VoidTupleElement,
+    /// `CS8123`, a warning: the tuple type that a tuple expression converts to has another name, or none, for an element that the
+    /// expression names (ECMA-334 7th ed 10.2.13, Implicit tuple conversions).
+    TupleElementNameIgnored {
+        /// The name in the tuple expression.
+        name: Box<str>,
+        /// The tuple type.
+        target: Box<str>,
+    },
+    /// `CS8135`: a tuple expression without a type of its own does not convert to the type its context gives it (ECMA-334 7th ed
+    /// 12.8.6, Tuple expressions).
+    TupleDoesNotConvert {
+        /// How many elements the expression has.
+        count: usize,
+        /// The type of the context.
+        target: Box<str>,
     },
     /// `CS8185`: a declaring deconstruction was written where a value is wanted.
     ///
@@ -2036,6 +2301,16 @@ pub enum DiagnosticKind {
     NoMethodToOverride {
         /// The offending method's qualified signature (`C.M()`).
         method: Box<str>,
+    },
+    /// CS0462 identifies the two inherited declarations whose signatures coincide after
+    /// substitution (ECMA-334 4th ed 25.1.9, Overriding and generic classes).
+    AmbiguousOverrideAfterSubstitution {
+        /// The first matching declaration in the generic definition.
+        first: Box<str>,
+        /// The second matching declaration in the generic definition.
+        second: Box<str>,
+        /// The type containing the override.
+        owner: Box<str>,
     },
     /// `CS0506`: an `override` matches a base method that is not `virtual`, `abstract`, or
     /// `override`, so there is no slot to override.
@@ -2196,6 +2471,14 @@ pub enum DiagnosticKind {
         /// The type that was indexed.
         type_name: Box<str>,
     },
+    /// CS0022. An array access requires one index per dimension
+    /// (ECMA-334 2nd ed 14.5.6.1, Array access).
+    WrongIndexCount {
+        /// The rank of the indexed array.
+        rank: u32,
+    },
+    /// CS1742. An array access cannot contain a named argument (C# 4.0 spec, 7.6.6.1, Array access).
+    ArrayIndexNamedArgument,
     /// `CS1729`: the type has no constructor taking the given number of arguments.
     NoConstructor {
         /// The type being constructed.
@@ -2236,6 +2519,9 @@ pub enum DiagnosticKind {
         /// The delegate type being created.
         delegate: Box<str>,
     },
+    /// CS1618 identifies a conditional method selected as a delegate target
+    /// (ECMA-334 2nd ed 24.4.2, The Conditional attribute).
+    ConditionalDelegate(Box<str>),
     /// `CS0407`: the selected method's return type is incompatible with the delegate.
     WrongDelegateReturnType {
         /// The selected method, including its return type and parameter types.
@@ -2263,6 +2549,12 @@ pub enum DiagnosticKind {
     },
     /// `CS8156`: `return ref <rvalue>;` -- an expression with no storage to take the address of.
     ExpressionCannotBeReturnedByReference,
+    /// CS8151 identifies a reference return whose variable has a different type
+    /// from the method's referent (ECMA-334 7th ed 13.10.5, The return statement).
+    RefReturnTypeMismatch {
+        /// The referent type declared by the member.
+        ty: Box<str>,
+    },
     /// `CS1510`: the operand of a `ref`/`out` names no storage -- a literal, a constant, an
     /// arithmetic result, or a call to a method that does not return by reference.
     ///
@@ -2322,6 +2614,32 @@ pub enum DiagnosticKind {
     ///
     CannotReturnScopedParameterByReference {
         /// The parameter's name, which csc quotes.
+        name: Box<str>,
+    },
+    /// CS8170 identifies a reference return through a struct's own receiver
+    /// (ECMA-334 7th ed 9.7.2.3, Parameter ref safe context).
+    CannotReturnStructReceiverByReference,
+    /// CS8167 identifies a returned field whose storage belongs to a value parameter
+    /// (ECMA-334 7th ed 9.7.2.4, Field ref safe context).
+    CannotReturnParameterFieldByReference {
+        /// The parameter that contains the field.
+        name: Box<str>,
+    },
+    /// CS8169 identifies a returned field whose storage belongs to an ordinary local
+    /// (ECMA-334 7th ed 9.7.2.4, Field ref safe context).
+    CannotReturnLocalFieldByReference {
+        /// The local that contains the field.
+        name: Box<str>,
+    },
+    /// CS8158 identifies a field reached through a ref local whose initializer has
+    /// limited scope (ECMA-334 7th ed 9.7.2.2, Local variable ref safe context).
+    CannotReturnRefLocalFieldByReference {
+        /// The ref local through which the field was accessed.
+        name: Box<str>,
+    },
+    /// CS9076 identifies a returned field whose parameter is scoped to the method.
+    CannotReturnScopedParameterFieldByReference {
+        /// The scoped parameter that contains the field.
         name: Box<str>,
     },
     /// `CS0126`: a `return` in a value-returning method has no expression.
@@ -2477,6 +2795,8 @@ pub enum DiagnosticKind {
     /// the stack unwinds, and there is no point in that pass at which a continuation could resume.
     /// Measured at 6, where the two siblings are silent.
     AwaitInCatchFilter,
+    /// An await expression occurs in a non-async lambda (ECMA-334 5th ed 12.8.8.1, General).
+    AwaitInNonAsyncLambda,
     /// `CS1660`: a lambda converted to something that is not a delegate type.
     LambdaNeedsDelegateTarget {
         /// The type it could not convert to, as csc renders it.
@@ -2496,6 +2816,22 @@ pub enum DiagnosticKind {
     },
     /// `CS0748`: a lambda parameter list that mixes written and inferred types.
     LambdaParameterTypesMixed,
+    /// `CS1676` identifies a lambda parameter missing the delegate parameter's modifier
+    /// (C# 3.0 spec, 6.5, Anonymous function conversions).
+    LambdaParameterModifierRequired {
+        /// The one-based position in the parameter list.
+        position: usize,
+        /// The required parameter modifier.
+        keyword: &'static str,
+    },
+    /// `CS1677` identifies an explicitly typed lambda parameter written `ref` or `out` where the
+    /// delegate's parameter is passed by value (C# 3.0 spec, 6.5, Anonymous function conversions).
+    LambdaParameterModifierNotAllowed {
+        /// The one-based position in the parameter list.
+        position: usize,
+        /// The modifier the parameter was written with.
+        keyword: &'static str,
+    },
     /// `CS1661`: a lambda whose written parameter types do not match the delegate's. Reported
     /// ALONGSIDE [`DiagnosticKind::LambdaParameterTypeMismatch`], which names the offending
     /// parameter -- csc emits both, measured.
@@ -2541,6 +2877,17 @@ pub enum DiagnosticKind {
     },
     /// `CS8030`: a lambda converted to a `void`-returning delegate returns a value.
     LambdaReturnsValueToVoidDelegate,
+    /// `CS8031`: an async lambda converted to a delegate that returns `Task` returns a value.
+    AsyncLambdaReturnsValueToTask,
+    /// `CS1662`: a value the lambda returns does not convert to the delegate's return type. It stands
+    /// beside the conversion's own error.
+    LambdaReturnDoesNotConvert,
+    /// `CS4010`: an async lambda converted to a delegate that returns neither `void` nor a task, or one
+    /// whose value does not convert to the task's result. It names the delegate, or the task.
+    AsyncLambdaNeedsTask {
+        /// The type the lambda does not fit, as csc renders it.
+        type_name: Box<str>,
+    },
     /// `CS1643`: a block-bodied lambda whose delegate returns a value has a path that does not.
     LambdaNotAllPathsReturn {
         /// The delegate type, as csc renders it.
@@ -2578,6 +2925,571 @@ pub enum DiagnosticKind {
         /// The function as csc renders it: its name and its parameter types, `F(int)`.
         signature: Box<str>,
     },
+    /// `CS4004`: an await expression in an unsafe context (ECMA-334 5th ed 12.8.8.1; 7th ed 12.9.8.1, General):
+    /// in a type or member declared `unsafe`, or in a type nested in one. The parser reports the same code for an
+    /// await in an `unsafe` block.
+    AwaitInUnsafeContext,
+    /// `CS8186`: a target of a deconstructing `foreach` that is neither a declaration nor a discard -- an existing
+    /// variable, a field, a property or a local named `_`. Reported once per loop, at the first such target.
+    ForEachIterationVariableNotDeclared,
+    /// A constant array dimension has a negative length
+    /// (ECMA-334 2nd ed 14.5.10.2, Array creation expressions).
+    NegativeArrayLength,
+    /// A parenthesized expression encloses a method group where the language version forbids it
+    /// (ECMA-334 2nd ed 14.5.3, Parenthesized expressions).
+    ParenthesizedMethodGroup,
+    /// C# 1 forbids taking a volatile field's address with the address-of operator
+    /// (ECMA-334 2nd ed 25.5.4, The address-of operator).
+    VolatileFieldAddressNotPermitted(Box<str>),
+    /// The address operand has no variable to refer to
+    /// (ECMA-334 2nd ed 25.5.4, The address-of operator).
+    AddressRequiresVariable,
+    /// A type name was used where a variable is required
+    /// (ECMA-334 2nd ed 14.1, Expression classifications).
+    TypeUsedLikeVariable(Box<str>),
+    /// The operand of `*` or `->` must have pointer type
+    /// (ECMA-334 2nd ed 25.5.1, Pointer indirection, and 25.5.2, Pointer member access).
+    IndirectionRequiresPointer,
+    /// CS0160 identifies a catch whose exception type an earlier handler already covers
+    /// (ECMA-334 2nd ed 15.10, The try statement).
+    ExceptionAlreadyCaught {
+        /// The name of the exception type in the earlier handler.
+        earlier: Box<str>,
+    },
+    /// Records the governing type printed in CS0469 for a `goto case` statement.
+    GotoCaseExplicitConversion {
+        /// The type to which the case value is converted.
+        governing: Box<str>,
+    },
+    /// CS0035 reports that a unary expression has applicable operators with no unique best
+    /// (ECMA-334 2nd ed 14.2.3, Unary operator overload resolution).
+    AmbiguousUnaryOperator {
+        /// The operator symbol as written in source.
+        operator: Box<str>,
+        /// The type of the operand.
+        operand: Box<str>,
+    },
+    /// CS0034 reports that no applicable binary operator is better than all the others
+    /// (ECMA-334 2nd ed 14.2.4, Binary operator overload resolution).
+    AmbiguousBinaryOperator {
+        /// The operator symbol as written in source.
+        operator: Box<str>,
+        /// The type of the left operand.
+        left: Box<str>,
+        /// The type of the right operand.
+        right: Box<str>,
+    },
+    /// CS0576 identifies a using alias whose name conflicts with a namespace member
+    /// (ECMA-334 2nd ed 16.3.1, Using alias directives).
+    AliasConflictsWithMember {
+        /// The namespace containing both names.
+        namespace: Box<str>,
+        /// The identifier introduced by the directive.
+        alias: Box<str>,
+    },
+    /// CS0217 identifies a bitwise operator whose signature prevents conditional use
+    /// (ECMA-334 2nd ed 14.11.2, User-defined conditional logical operators).
+    ConditionalLogicalSignature {
+        /// The selected operator with its declaring type and parameter types.
+        method: Box<str>,
+    },
+    /// CS0218 identifies a bitwise operator whose declaring type lacks the required
+    /// truth operators (ECMA-334 2nd ed 14.11.2, User-defined conditional logical operators).
+    ConditionalLogicalTruthPair {
+        /// The selected operator with its declaring type and parameter types.
+        method: Box<str>,
+        /// The type that must supply the truth test.
+        declaring: Box<str>,
+    },
+    /// CS1511 reports base access in a static member
+    /// (ECMA-334 2nd ed 14.5.8, Base access).
+    BaseInStaticContext,
+    /// CS1512 reports base access outside an instance member's body, as in a
+    /// constructor initializer (ECMA-334 2nd ed 14.5.8, Base access).
+    BaseNotAvailableInContext,
+    /// CS0212 reports the address of a moveable variable outside a fixed
+    /// initializer (ECMA-334 2nd ed 25.5.4, The address-of operator).
+    MoveableVariableAddress,
+    /// CS0837 reports a method group where the left operand of `is` or `as`
+    /// must supply a value (ECMA-334 2nd ed 14.1.1, Values of expressions).
+    InvalidTypeTestOperand,
+    /// CS0205 reports a base access that selects an abstract method or
+    /// accessor (ECMA-334 2nd ed 14.5.8, Base access).
+    AbstractBaseMember {
+        /// The qualified name includes the parameters of a method or indexer.
+        member: Box<str>,
+    },
+    /// CS0135 reports a simple name that changes meaning in a nested scope
+    /// (ECMA-334 2nd ed 14.5.2.1, Invariant meaning in blocks).
+    InconsistentSimpleName {
+        /// The identifier used in the enclosing block.
+        name: Box<str>,
+    },
+    /// CS0504 reports an explicit `static` modifier on a constant declaration
+    /// (ECMA-334 2nd ed 17.3, Constants).
+    ConstantCannotBeStatic {
+        /// The name of the first constant in the declaration.
+        name: Box<str>,
+    },
+    /// A field cannot be both `readonly` and `volatile`
+    /// (ECMA-334 2nd ed 17.4, Fields).
+    ReadonlyVolatileField(Box<str>),
+    /// CS0283 identifies a type that a constant declaration cannot use
+    /// (ECMA-334 2nd ed 17.3, Constants, and 15.5.2, Local constant declarations).
+    InvalidConstantType(Box<str>),
+    /// CS0592 identifies an attribute whose usage excludes the declaration
+    /// (ECMA-334 2nd ed 24.1.1, Attribute usage).
+    InvalidAttributeTarget {
+        /// The attribute name as written.
+        name: Box<str>,
+        /// The kinds of declaration on which this attribute is valid.
+        allowed: Box<str>,
+    },
+    /// CS0641 reports the use of `AttributeUsage` on a class outside the
+    /// `System.Attribute` hierarchy (ECMA-334 2nd ed 24.4.1, The AttributeUsage attribute).
+    AttributeUsageOnNonAttributeClass(Box<str>),
+    /// CS0107 reports conflicting access modifiers on a member
+    /// (ECMA-334 2nd ed 17.2.3, Access modifiers).
+    ConflictingAccessModifiers,
+    /// CS0065 reports an event whose accessor list omits add or remove
+    /// (ECMA-334 2nd ed 17.7.2, Event accessors).
+    EventMissingAccessor(Box<str>),
+    /// CS0074 reports an initializer on an abstract event
+    /// (ECMA-334 2nd ed 17.7.1, Field-like events).
+    AbstractEventInitializer(Box<str>),
+    /// CS8760 reports an initializer on an external event
+    /// (ECMA-334 2nd ed 17.7.1, Field-like events).
+    ExternEventInitializer(Box<str>),
+    /// CS0068 reports an initializer on an instance event in an interface
+    /// (ECMA-334 2nd ed 20.2.3, Interface events).
+    InstanceInterfaceEventInitializer(Box<str>),
+    /// CS9262 identifies an overload priority attribute on an ineligible member.
+    PriorityNotAllowed,
+    /// CS0158 identifies a label that repeats a name from an enclosing function
+    /// (ECMA-334 4th ed 10.3, Declarations).
+    EnclosingLabelConflict {
+        /// The name of the inner label.
+        label: Box<str>,
+    },
+    /// CS0644 identifies a prohibited direct base class (ECMA-334 2nd ed
+    /// 17.1.2.1, Base classes, and 22.1, Delegate declarations).
+    DeriveFromSpecialClass {
+        /// The class being declared.
+        derived: Box<str>,
+        /// The name of the special class.
+        base: Box<str>,
+    },
+    /// CS0557 names the type that declares the same conversion twice
+    /// (ECMA-334 2nd ed 17.9.3, Conversion operators).
+    DuplicateConversion(Box<str>),
+    /// CS0316 reports a parameter named `value` on an indexer with a setter
+    /// (ECMA-334 2nd ed 17.8, Indexers).
+    IndexerValueParameter,
+    /// CS0631 reports an operator with a `ref` or `out` parameter
+    /// (ECMA-334 2nd ed 17.9, Operators).
+    OperatorRefOrOut,
+    /// CS1670 reports a parameter array in an operator declaration
+    /// (ECMA-334 2nd ed 17.9, Operators, and 17.5.1, Method parameters).
+    OperatorParameterArray,
+    /// CS0082 reports a method with a signature reserved for an accessor
+    /// (ECMA-334 2nd ed 17.2.7, Reserved member names).
+    ReservedAccessor {
+        /// The type containing both declarations.
+        type_name: Box<str>,
+        /// The reserved accessor method name.
+        member: Box<str>,
+    },
+    /// CS0538 reports a qualifier that does not name an interface
+    /// (ECMA-334 2nd ed 20.4.1, Explicit interface member implementations).
+    ExplicitQualifierNotInterface(Box<str>),
+    /// CS0540 reports an interface outside the declaring type's base list and
+    /// its base interfaces (ECMA-334 2nd ed 20.4.1, Explicit interface member implementations).
+    ExplicitInterfaceNotImplemented {
+        /// The explicit implementation in the class or struct.
+        member: Box<str>,
+        /// The interface named by the qualifier.
+        interface: Box<str>,
+    },
+    /// CS9334 reports a return type that differs from the interface method's
+    /// (ECMA-334 2nd ed 20.4.1, Explicit interface member implementations).
+    ExplicitMethodReturnType {
+        /// The implementing method.
+        member: Box<str>,
+        /// The interface method with the matching parameter list.
+        interface_member: Box<str>,
+        /// The return type the interface requires.
+        return_type: Box<str>,
+    },
+    /// CS0683 reports an ordinary method that names an interface accessor
+    /// (ECMA-334 2nd ed 20.4.2, Interface mapping).
+    ExplicitMethodForAccessor {
+        /// The explicit method in the class or struct.
+        member: Box<str>,
+        /// The accessor whose signature the method matches.
+        interface_member: Box<str>,
+    },
+    /// CS9333 reports a property, event or indexer whose type differs from
+    /// the interface member's (ECMA-334 2nd ed 20.4.1, Explicit interface
+    /// member implementations).
+    ExplicitMemberType {
+        /// The implementing member.
+        member: Box<str>,
+        /// The matching declaration in the interface.
+        interface_member: Box<str>,
+        /// The type of the interface member.
+        required: Box<str>,
+    },
+    /// CS0466 reports a parameter array added by an explicit implementation
+    /// (ECMA-334 4th ed 20.4.1, Explicit interface member implementations).
+    ExplicitImplementationAddsParams {
+        /// The method or indexer that adds `params`.
+        member: Box<str>,
+        /// The interface declaration with an ordinary final parameter.
+        interface_member: Box<str>,
+    },
+    /// CS0612 warns about an obsolete declaration without a message
+    /// (ECMA-334 2nd ed 24.4.3, The Obsolete attribute).
+    Obsolete(Box<str>),
+    /// CS0618 includes the message supplied by the declaration
+    /// (ECMA-334 2nd ed 24.4.3, The Obsolete attribute).
+    ObsoleteWarning {
+        /// The type or member used at this site.
+        member: Box<str>,
+        /// The message from the attribute.
+        message: Box<str>,
+    },
+    /// CS0619 reports a use for which the attribute requests an error
+    /// (ECMA-334 2nd ed 24.4.3, The Obsolete attribute).
+    ObsoleteError {
+        /// The type or member used at this site.
+        member: Box<str>,
+        /// The message from the attribute, if present.
+        message: Option<Box<str>>,
+    },
+    /// CS0171 identifies a field left unassigned on a normal return from
+    /// a struct constructor (ECMA-334 2nd ed 18.3.8, Constructors).
+    ConstructorFieldNotAssigned {
+        /// The field name qualified by its declaring type.
+        field: Box<str>,
+    },
+    /// CS0188 reports a use of the whole instance before all its fields
+    /// are assigned (ECMA-334 2nd ed 12.3, Definite assignment).
+    UnassignedThis,
+    /// CS9015 reports a read of an unassigned field of the instance under
+    /// construction (ECMA-334 2nd ed 12.3, Definite assignment).
+    UnassignedThisField {
+        /// The name of the field read.
+        name: Box<str>,
+    },
+    /// From C# 8, CS8423 marks an Obsolete attribute on an event accessor.
+    /// In earlier versions the attribute applies to the add or remove method
+    /// (ECMA-334 2nd ed 17.7, Events, and 24.2, Attribute specification).
+    ObsoleteEventAccessor,
+    /// CS0843 identifies an automatic property whose backing field remains
+    /// unassigned on return (C# 3.0 spec, 11.3.8, Constructors, and 10.7.3,
+    /// Automatically implemented properties).
+    ConstructorPropertyNotAssigned {
+        /// The property name qualified by its declaring type.
+        property: Box<str>,
+    },
+    /// CS9014 identifies an automatic property read before its backing
+    /// field is assigned (C# 3.0 spec, 5.3, Definite assignment, and
+    /// 10.7.3, Automatically implemented properties).
+    UnassignedThisProperty {
+        /// The name of the property read.
+        name: Box<str>,
+    },
+    /// CS8083 marks the whole alias-qualified name in an expression.
+    AliasQualifiedNameNotExpression,
+    /// CS0306 identifies a pointer used as a type argument
+    /// (ECMA-334 4th ed 25.7, Constraints).
+    PointerTypeArgument(Box<str>),
+    /// CS0079 reports an attempt to use an event without a backing field
+    /// as a value (ECMA-334 2nd ed 17.7.1, Field-like events).
+    EventRequiresAddRemove(Box<str>),
+    /// CS0426 identifies a missing nested type in a qualified name
+    /// (ECMA-334 2nd ed 10.8, Namespace and type names).
+    NestedTypeNotFound {
+        /// The type searched for a nested declaration.
+        enclosing: Box<str>,
+        /// The requested nested type.
+        name: Box<str>,
+    },
+    /// CS1661 identifies a signature mismatch (ECMA-334 4th ed 13.5,
+    /// Anonymous method conversions).
+    AnonymousMethodParameterTypesDoNotMatch(Box<str>),
+    /// CS1643 reports a reachable endpoint when the delegate requires a
+    /// value (ECMA-334 4th ed 13.5, Anonymous method conversions).
+    AnonymousMethodNotAllPathsReturn(Box<str>),
+    /// CS1662 reports an incompatible return value (ECMA-334 4th ed
+    /// 13.5, Anonymous method conversions).
+    AnonymousMethodReturnTypeMismatch,
+    /// CS1632 reports a jump out of an anonymous method (ECMA-334 4th ed
+    /// 14.5.15.2, Anonymous method blocks).
+    ControlLeavesAnonymousMethod,
+    /// CS0841 marks a reference before a local variable's declarator
+    /// (ECMA-334 2nd ed 12.1.7, Local variables).
+    LocalBeforeDeclaration(Box<str>),
+    /// CS0844 identifies the field hidden by the local variable
+    /// (ECMA-334 2nd ed 10.7, Scopes).
+    LocalBeforeDeclarationHidesField {
+        /// The name at the point of use.
+        name: Box<str>,
+        /// The field name qualified by its declaring type.
+        field: Box<str>,
+    },
+    /// CS0643 identifies a repeated named argument in one attribute.
+    DuplicateNamedAttributeArgument(Box<str>),
+    /// CS1740 identifies a repeated argument name (C# 4.0 spec, 7.5.1.1,
+    /// Corresponding parameters).
+    DuplicateNamedArgument(Box<str>),
+    /// CS8781 names the type for which no relational pattern is defined (C# 9.0
+    /// proposal, Pattern-matching changes for C# 9.0, Relational Patterns).
+    RelationalPatternType(Box<str>),
+    /// CS8782 identifies a NaN used as a bound in a relational pattern (C# 9.0
+    /// proposal, Pattern-matching changes for C# 9.0, Relational Patterns).
+    RelationalPatternNaN,
+    /// CS8518 names an input type for which the pattern has no matches
+    /// (C# 8.0 proposal, Recursive Pattern Matching, Property Pattern, and
+    /// C# 9.0 proposal, Pattern-matching changes for C# 9.0, Diagnostics,
+    /// subsumption, and exhaustiveness).
+    ImpossiblePattern(Box<str>),
+    /// CS8794 names an input type for which every value matches (C# 9.0 proposal,
+    /// Pattern-matching changes for C# 9.0, Diagnostics, subsumption, and
+    /// exhaustiveness).
+    InevitablePattern(Box<str>),
+    /// CS8793 reports that the constant input matches the pattern (C# 9.0 proposal,
+    /// Pattern-matching changes for C# 9.0, Relational Patterns).
+    ConstantPatternMatch,
+    /// CS8519 reports that the constant input fails the pattern (C# 8.0 proposal,
+    /// Recursive Pattern Matching, Constant Pattern, and C# 9.0 proposal,
+    /// Pattern-matching changes for C# 9.0, Relational Patterns).
+    ConstantPatternMismatch,
+    /// CS8510 identifies an arm with no remaining inputs (C# 8.0 proposal, Recursive
+    /// Pattern Matching, Switch Expression).
+    SwitchArmSubsumed,
+    /// CS0664 suggests the literal suffix for the required type (ECMA-334 2nd ed
+    /// 9.4.4.3, Real literals).
+    DoubleLiteralSuffix {
+        /// The type required at the literal's use.
+        target: Box<str>,
+        /// The letter that selects that type.
+        suffix: char,
+    },
+    /// CS8974 flags a method group converted to `object` through its natural type
+    /// (C# 10.0 proposal, Lambda improvements, Natural (function) type).
+    MethodGroupToObject(Box<str>),
+    /// CS8780 identifies a declaration under `or` or a prohibited use of a
+    /// declaration under `not` (C# 9.0 proposal, Pattern-matching changes for C# 9.0,
+    /// Variable definitions and definite assignment).
+    InvalidPatternVariable,
+    /// CS8520 identifies a constant input that matches a constant pattern (C# 8.0
+    /// proposal, Recursive Pattern Matching, Constant Pattern).
+    ConstantValueMatch,
+    /// CS0723 identifies a static class used as the type of a pattern (ECMA-334 4th
+    /// ed 17.1.1.3, Static classes).
+    StaticPatternType(Box<str>),
+    /// CS8503 identifies a subpattern that omits the member name (C# 8.0 proposal,
+    /// Recursive Pattern Matching, Property Pattern).
+    MissingPropertyName,
+    /// CS0572 identifies a nested type used in place of a member of the value (C# 8.0
+    /// proposal, Recursive Pattern Matching, Property Pattern).
+    NestedTypeInPropertyPattern {
+        /// The type that contains the nested type.
+        owner: Box<str>,
+        /// The name written before the colon.
+        name: Box<str>,
+    },
+    /// CS8502 reports a positional pattern with the wrong number of tuple elements
+    /// (C# 8.0 proposal, Recursive Pattern Matching, Positional Pattern).
+    TuplePatternArity {
+        /// The input type with its element names.
+        ty: Box<str>,
+        /// The number of tuple elements.
+        expected: usize,
+        /// The number of subpatterns.
+        actual: usize,
+    },
+    /// CS8516 identifies a name that does not match its tuple position (C# 8.0
+    /// proposal, Recursive Pattern Matching, Positional Pattern).
+    TuplePatternName {
+        /// The name before the colon.
+        name: Box<str>,
+        /// The one-based position of the subpattern.
+        position: usize,
+    },
+    /// CS8517 identifies a name that differs from the output parameter's name (C# 8.0
+    /// proposal, Recursive Pattern Matching, Positional Pattern).
+    DeconstructPatternName {
+        /// The name before the colon.
+        name: Box<str>,
+        /// The parameter at this position in the selected method.
+        parameter: Box<str>,
+    },
+    /// CS1001 identifies a dotted property path where a positional pattern requires a
+    /// single identifier (C# 8.0 proposal, Recursive Pattern Matching, Positional
+    /// Pattern, and C# 10.0 proposal, Extended property patterns, Detailed design).
+    PositionalIdentifierExpected,
+    /// CS8522 identifies an element name in a match through `ITuple` (C# 8.0
+    /// proposal, Recursive Pattern Matching, Positional Pattern).
+    TupleInterfaceElementName,
+    /// CS8508 identifies a `var` pattern where the name resolves to a type
+    /// (C# 8.0 proposal, Recursive Pattern Matching, Var Pattern).
+    VarPatternNamesType,
+    /// CS8331 identifies a write through a member's readonly return (ECMA-334 7th ed
+    /// 13.10.5, The return statement).
+    ReadonlyReturnWrite {
+        /// The kind of member that supplied the reference.
+        kind: &'static str,
+        /// The source name of the member.
+        name: Box<str>,
+    },
+    /// CS0118 identifies a variable name in a type test (ECMA-334 2nd ed 10.8,
+    /// Namespace and type names).
+    VariableUsedLikeType(Box<str>),
+    /// CS8512 warns that `case _:` tests a constant named `_` where a discard might
+    /// be intended (C# 8.0 proposal, Recursive Pattern Matching, Discard Pattern).
+    UnderscoreConstant,
+    /// CS8513 warns that `is _` tests a type or alias named `_` where a discard might
+    /// be intended (C# 8.0 proposal, Recursive Pattern Matching, Discard Pattern).
+    UnderscoreType(Box<str>),
+    /// CS8314 identifies a declaration pattern that needs the open type rule
+    /// (ECMA-334 7th ed 11.2.2, Declaration pattern).
+    OpenTypePattern {
+        /// The static type of the input.
+        from: Box<str>,
+        /// The type named in the pattern.
+        to: Box<str>,
+        /// The language version selected for this compilation.
+        current: LanguageVersion,
+    },
+    /// CS0426 identifies the missing nested type in a qualified type test (ECMA-334
+    /// 2nd ed 10.8, Namespace and type names).
+    MissingPatternType {
+        /// The last identifier in the name.
+        name: Box<str>,
+        /// The type that precedes the last identifier.
+        container: Box<str>,
+    },
+    /// CS8511 reports a constant that needs the open input type test introduced
+    /// in C# 8 (ECMA-334 7th ed 11.2.3, Constant pattern, and C# 8.0 proposal, Recursive
+    /// Pattern Matching, Constant Pattern).
+    OpenConstantPattern {
+        /// The type of the input.
+        from: Box<str>,
+        /// The type of the constant.
+        to: Box<str>,
+    },
+    /// CS9013 rejects a null string as a span pattern. An empty string is a valid
+    /// pattern (C# 11.0 proposal, Pattern match `Span<char>` on a constant string,
+    /// Detailed design).
+    NullStringPattern {
+        /// The type of the span being matched.
+        ty: Box<str>,
+    },
+    /// CS0656 names a missing member needed to match a span against a string (C# 11.0
+    /// proposal, Pattern match `Span<char>` on a constant string, Well-known
+    /// members).
+    MissingCompilerMember {
+        /// The qualified name of the missing member.
+        member: Box<str>,
+    },
+    /// CS8509 gives an example of a value no arm matches (C# 8.0 proposal, Recursive
+    /// Pattern Matching, Switch Expression).
+    SwitchMissingCase(Box<str>),
+    /// CS8524 gives an example of a value without an enum member (C# 8.0 proposal,
+    /// Recursive Pattern Matching, Switch Expression).
+    SwitchMissingEnumValue(Box<str>),
+    /// CS8655 gives an example of a null input or component (C# 8.0 proposal,
+    /// Recursive Pattern Matching, Switch Expression).
+    SwitchMissingNull(Box<str>),
+    /// CS8846 gives an example of a value that a guard can exclude (C# 8.0 proposal,
+    /// Recursive Pattern Matching, Switch Expression).
+    SwitchGuardedCase(Box<str>),
+    /// CS8847 gives an example of a null input or component that a guard can exclude
+    /// (C# 8.0 proposal, Recursive Pattern Matching, Switch Expression).
+    SwitchGuardedNull(Box<str>),
+    /// CS0656 names a missing library member. For `new T()` the compiler
+    /// needs `System.Activator.CreateInstance<T>()` (C# 10.0 proposal,
+    /// Parameterless struct constructors, Type parameter constraints:
+    /// `new()` and `struct`).
+    MissingCompilerRequiredMember(&'static str),
+    /// CS1624 reports an iterator block with an invalid return type
+    /// (ECMA-334 4th ed 26.1, Iterator blocks).
+    InvalidIteratorReturnType {
+        /// The function whose body contains the yield.
+        member: Box<str>,
+        /// The return type of the function.
+        ty: Box<str>,
+    },
+    /// CS8403 reports a missing `async` modifier on an iterator that returns
+    /// an asynchronous interface (C# 8.0 proposal, Async Streams,
+    /// Async Iterators, Syntax).
+    IteratorRequiresAsync {
+        /// The function whose body contains the yield.
+        member: Box<str>,
+        /// The asynchronous interface the function returns.
+        ty: Box<str>,
+    },
+    /// CS1623 identifies an iterator parameter passed by reference
+    /// (ECMA-334 4th ed 26.1, Iterator blocks).
+    IteratorByRefParameter,
+    /// The `__arglist` extension declares a variable argument list
+    /// (ECMA-335 1st ed II.14.4.5, vararg Methods). Report CS1636 for
+    /// this extension on an iterator, as .NET's compilers do.
+    IteratorVariableArguments,
+    /// CS8154 names a member that returns by reference and contains a yield
+    /// (ECMA-334 7th ed 13.15, The yield statement).
+    IteratorByRefReturn(Box<str>),
+    /// CS1621 rejects both forms of yield inside a lambda expression
+    /// (C# 3.0 spec, 8.14, The yield statement).
+    YieldInLambda,
+    /// CS1622 rejects a return statement with or without a value in an
+    /// iterator block (ECMA-334 4th ed 26.1, Iterator blocks).
+    ReturnInIterator,
+    /// CS1625 identifies a yield in a finally clause (ECMA-334 4th ed 15.14, The yield statement).
+    YieldInFinally,
+    /// CS1626 identifies a yield return in a try body with a catch clause
+    /// (ECMA-334 4th ed 15.14, The yield statement).
+    YieldInTryWithCatch,
+    /// CS1631 identifies a yield return in a catch clause (ECMA-334 4th ed 15.14, The yield statement).
+    YieldInCatch,
+    /// CS1637 identifies an iterator's pointer parameter (C# 13.0 proposal,
+    /// Allow ref and unsafe in iterators and async, Alternatives).
+    IteratorPointerParameter,
+    /// CS4007 identifies a ref struct value that would have to be saved in
+    /// the iterator object (ECMA-334 7th ed 16.2.3, Ref modifier).
+    IteratorStorage(Box<str>),
+    /// CS4013 identifies a ref struct declaration in an iterator even
+    /// when the value needs no storage across a yield (ECMA-334 7th ed
+    /// 15.14.1, General, and 13.6.2.4, Ref local variable declarations).
+    IteratorRefStruct(Box<str>),
+    /// CS1912 identifies a second initializer for the same field or property
+    /// (C# 3.0 spec, 7.5.10.2, Object initializers).
+    DuplicateMemberInitializer(Box<str>),
+    /// CS1917 identifies a nested initializer on a readonly field of a value
+    /// type (C# 3.0 spec, 7.5.10.2, Object initializers).
+    ReadonlyFieldInitializer {
+        /// The field name qualified by its declaring type.
+        member: Box<str>,
+        /// The value type stored in the field.
+        type_name: Box<str>,
+    },
+    /// CS1913 identifies a member that cannot be initialized because it is
+    /// neither a field nor a property (C# 3.0 spec, 7.5.10.2, Object initializers).
+    InvalidInitializerMember(Box<str>),
+    /// CS0079 identifies an assignment to an event that exposes only its
+    /// add and remove accessors (C# 3.0 spec, 10.8, Events).
+    InvalidEventAssignment(Box<str>),
+    /// CS1921 identifies a static Add selected for a call on the collection
+    /// (C# 3.0 spec, 7.5.5.1, Method invocations).
+    StaticCollectionAdd(Box<str>),
+    /// CS1950 names the Add overload whose argument failed to convert
+    /// (C# 3.0 spec, 7.5.10.3, Collection initializers).
+    InvalidCollectionArguments(Box<str>),
+    /// CS1954 identifies an Add parameter that requires a ref or out
+    /// argument (C# 3.0 spec, 7.4.3.1, Applicable function member).
+    ByRefCollectionAdd(Box<str>),
 }
 
 impl DiagnosticKind {
@@ -2585,9 +3497,22 @@ impl DiagnosticKind {
     #[must_use]
     pub fn code(&self) -> u16 {
         match self {
+            DiagnosticKind::HidesInheritedMember { .. } => 108,
+            DiagnosticKind::InvalidTupleElementName(error) => error.code(),
+            DiagnosticKind::InferredTupleElementName { .. } => 8306,
+            DiagnosticKind::UnnecessaryNew(_) => 109,
+            DiagnosticKind::HidesVirtualMember { .. } => 114,
+            DiagnosticKind::ExplicitFinalizerOverride => 249,
+            DiagnosticKind::BaseFinalizerCall => 250,
+            DiagnosticKind::FinalizerCall => 245,
+            DiagnosticKind::InterfaceImplementationStatic { .. } => 736,
+            DiagnosticKind::NoAccessorToOverride { setter: false, .. } => 545,
+            DiagnosticKind::NoAccessorToOverride { setter: true, .. } => 546,
+            DiagnosticKind::InvalidNamedAttributeParameterType { .. } => 655,
             DiagnosticKind::ReadOnlyThisByReference => 1605,
             DiagnosticKind::CannotReturnThisByReference => 8354,
             DiagnosticKind::AlreadyFixedAddress => 213,
+            DiagnosticKind::NotFixable => 8385,
             DiagnosticKind::AddressOfCapturedLocal(_) => 1686,
             DiagnosticKind::NamedAttributeArgumentExpected => 1016,
             DiagnosticKind::InterfaceInstanceConstructor => 526,
@@ -2633,6 +3558,10 @@ impl DiagnosticKind {
             }
             DiagnosticKind::UnknownConstrainedTypeParameter { .. } => 699,
             DiagnosticKind::DuplicateConstraintClause { .. } => 409,
+            DiagnosticKind::DuplicateConstraintType { .. } => 405,
+            DiagnosticKind::ClassTypeConstraintMustBeFirst { .. } => 406,
+            DiagnosticKind::CircularConstraintDependency { .. } => 454,
+            DiagnosticKind::ConflictingParameterConstraints { .. } => 455,
             DiagnosticKind::ClassOrStructConstraintMustBeFirst => 449,
             DiagnosticKind::NewConstraintMustBeLast => 401,
             DiagnosticKind::NewConstraintWithStructConstraint => 451,
@@ -2654,12 +3583,17 @@ impl DiagnosticKind {
             }
             DiagnosticKind::InvalidConstraintType { .. } => 701,
             DiagnosticKind::CannotCreateVariableTypeInstance { .. } => 304,
+            DiagnosticKind::TypeParameterConstructorArguments { .. } => 417,
             DiagnosticKind::NonGenericTypeWithTypeArguments { .. } => 308,
             DiagnosticKind::ConstantOutOfRange { .. } => 31,
             DiagnosticKind::NonConstantEnumMember { .. } => 133,
+            DiagnosticKind::ImplicitEnumValueOverflow { .. } => 543,
             DiagnosticKind::ConstantOverflowInCheckedContext => 220,
+            DiagnosticKind::DecimalConstantOverflow => 463,
             DiagnosticKind::CheckedConstantConversionOverflow { .. } => 221,
             DiagnosticKind::VolatileFieldType { .. } => 677,
+            DiagnosticKind::VolatileReferenceArgumentNotPermitted(_) => 420,
+            DiagnosticKind::VolatileReferenceArgument(_) => 420,
             DiagnosticKind::RestrictedTypeReturn { .. } => 1599,
             DiagnosticKind::RestrictedTypeField { .. } => 610,
             DiagnosticKind::RestrictedTypeArrayElement { .. } => 611,
@@ -2667,9 +3601,16 @@ impl DiagnosticKind {
             DiagnosticKind::OperatorMustBeStaticAndPublic { .. } => 558,
             DiagnosticKind::ExplicitImplementationAddsAccessor { .. } => 550,
             DiagnosticKind::ExplicitImplementationMissingAccessor { .. } => 551,
-            DiagnosticKind::NoTargetTypeForNew => 8754,
+            DiagnosticKind::NoTargetTypeForNew | DiagnosticKind::NoTargetTypeForTuple { .. } => 8754,
             DiagnosticKind::IndexerNameOnExplicitImplementation => 415,
             DiagnosticKind::AbstractTypeSealedOrStatic { .. } => 418,
+            DiagnosticKind::StaticClassSealed { .. } => 441,
+            DiagnosticKind::StaticClassImplementsInterface { .. } => 714,
+            DiagnosticKind::StaticClassWithBaseClass { .. } => 713,
+            DiagnosticKind::TypeParameterAsBaseClass { .. } => 689,
+            DiagnosticKind::InstanceMemberInStaticClass { .. } => 708,
+            DiagnosticKind::InstanceConstructorInStaticClass => 710,
+            DiagnosticKind::ProtectedMemberInStaticClass { .. } => 1057,
             DiagnosticKind::StaticMemberCannotBeVirtual { .. } => 112,
             DiagnosticKind::EnumUnderlyingTypeExpected => 1008,
             DiagnosticKind::MultipleClassBases { .. } => 1721,
@@ -2743,7 +3684,9 @@ impl DiagnosticKind {
             DiagnosticKind::SwitchFallOutFinal { .. } => 8070,
             DiagnosticKind::DuplicateLocal { .. } => 128,
             DiagnosticKind::LocalShadowsEnclosing { .. } => 136,
+            DiagnosticKind::LocalConflictsWithMethodTypeParameter { .. } => 412,
             DiagnosticKind::MethodGroupNotNullable => 8978,
+            DiagnosticKind::ConditionalAccessTypeCannotBeNullable { .. } => 8978,
             DiagnosticKind::IllegalStatementExpression => 201,
             DiagnosticKind::MissingPartialModifier { .. } => 260,
             DiagnosticKind::PartialDeclarationsDifferentKinds { .. } => 261,
@@ -2754,6 +3697,7 @@ impl DiagnosticKind {
             DiagnosticKind::DuplicateTypeInNamespace { .. } => 101,
             DiagnosticKind::DuplicateMember { .. } => 102,
             DiagnosticKind::DuplicateParameterName { .. } => 100,
+            DiagnosticKind::ImplementingAccessorNotPublic { .. } => 277,
             DiagnosticKind::InterfaceImplementationNotPublic { .. } => 737,
             DiagnosticKind::InterfaceImplementationReturnType { .. } => 738,
             DiagnosticKind::InterfaceImplementationConstraints { .. } => 425,
@@ -2761,17 +3705,21 @@ impl DiagnosticKind {
             DiagnosticKind::InheritedMethodConstraints => 460,
             DiagnosticKind::InheritedConstraintMismatch { value_type: true, .. } => 8666,
             DiagnosticKind::InheritedConstraintMismatch { value_type: false, .. } => 8665,
+            DiagnosticKind::ConstructorCallsItself { .. } => 516,
             DiagnosticKind::ConstructorInitializerCycle { .. } => 768,
             DiagnosticKind::UsingRequiresDisposable { .. } => 1674,
             DiagnosticKind::NotAnAttributeClass { .. } => 616,
             DiagnosticKind::AmbiguousAttribute { .. } => 1614,
             DiagnosticKind::DuplicateAttribute { .. } => 579,
             DiagnosticKind::NonConstantAttributeArgument => 182,
+            DiagnosticKind::OpenTypeInAttributeArgument { .. } => 416,
             DiagnosticKind::ThrowExpressionNotAllowed => 8115,
             DiagnosticKind::ByRefLikeFieldType { .. } => 8345,
             DiagnosticKind::ByRefLikeTypeArgument { .. } => 9244,
             DiagnosticKind::UnsafeCodeRequiresOption => 227,
             DiagnosticKind::PointerInSafeContext => 214,
+            DiagnosticKind::SizeofRequiresUnsafe { .. } => 233,
+            DiagnosticKind::VoidPointerArithmetic => 242,
             DiagnosticKind::ManagedTypeAddress { .. } => 208,
             DiagnosticKind::StackAllocInHandler => 255,
             DiagnosticKind::StackAllocNegativeSize => 247,
@@ -2806,6 +3754,9 @@ impl DiagnosticKind {
             DiagnosticKind::BaseTypeNotInterface { .. } => 527,
             DiagnosticKind::DestructorNameMismatch => 574,
             DiagnosticKind::DestructorNotInClass => 575,
+            DiagnosticKind::RecordEqualsWithoutGetHashCode { .. } => 8851,
+            DiagnosticKind::RecordMemberNamedClone => 8859,
+            DiagnosticKind::RecordConstructorMustChainToThis => 8862,
             DiagnosticKind::RecordMemberNotOverriding { .. } => 8869,
             DiagnosticKind::RecordMemberNotOverridable { .. } => 8872,
             DiagnosticKind::RecordMemberNotPublic { .. } => 8873,
@@ -2863,6 +3814,7 @@ impl DiagnosticKind {
             DiagnosticKind::DiscardWithoutType => 8183,
             DiagnosticKind::VoidAssignedToDiscard => 8209,
             DiagnosticKind::DefaultLiteralAmbiguousOperator { .. } => 8315,
+            DiagnosticKind::DefaultLiteralOrderingOperand { .. } => 8310,
             DiagnosticKind::DefaultLiteralPattern => 8505,
             DiagnosticKind::DefaultValueNullableNotSimple { .. } => 1770,
             DiagnosticKind::ParamsNotLast => 231,
@@ -2891,10 +3843,17 @@ impl DiagnosticKind {
             },
             DiagnosticKind::InitOnlyAssignment { .. } => 8852,
             DiagnosticKind::PropertyCannotBeAssigned { .. } => 200,
+            DiagnosticKind::PropertyHasNoGetter { .. } => 154,
+            DiagnosticKind::PropertyAccessorInaccessible { getter, .. } => if *getter { 271 } else { 272 },
             DiagnosticKind::MemberNotFoundOnExpression { .. } => 1061,
             DiagnosticKind::DeconstructWrongCardinality { .. } => 8132,
             DiagnosticKind::MissingDeconstruct { .. } => 8129,
             DiagnosticKind::UninferredDeconstructionVariable { .. } => 8130,
+            DiagnosticKind::DeconstructedValueHasNoType => 8131,
+            DiagnosticKind::VoidTupleElement => 8210,
+            DiagnosticKind::TupleElementNameIgnored { .. } => 8123,
+            DiagnosticKind::TupleDoesNotConvert { .. } => 8135,
+            DiagnosticKind::AsOperandIsTypelessTuple => 8307,
             DiagnosticKind::DeclarationNotPermitted => 8185,
             DiagnosticKind::NotACollectionInitializerTarget { .. } => 1922,
             DiagnosticKind::StaticMemberInObjectInitializer { .. } => 1914,
@@ -2906,6 +3865,7 @@ impl DiagnosticKind {
             DiagnosticKind::OverrideMustBeRequired { .. } => 9030,
             DiagnosticKind::InterfaceMemberNotImplemented { .. } => 535,
             DiagnosticKind::NoMethodToOverride { .. } => 115,
+            DiagnosticKind::AmbiguousOverrideAfterSubstitution { .. } => 462,
             DiagnosticKind::CannotOverrideNonVirtual { .. } => 506,
             DiagnosticKind::CaughtTypeMustBeException => 155,
             DiagnosticKind::OperatorRequiresMatchingOperator { .. } => 216,
@@ -2931,12 +3891,15 @@ impl DiagnosticKind {
             DiagnosticKind::ThisNotAvailableInContext => 27,
             DiagnosticKind::StaticMemberViaInstance { .. } => 176,
             DiagnosticKind::CannotIndex { .. } => 21,
+            DiagnosticKind::WrongIndexCount { .. } => 22,
+            DiagnosticKind::ArrayIndexNamedArgument => 1742,
             DiagnosticKind::NoConstructor { .. } => 1729,
             DiagnosticKind::MethodNameExpected => 149,
             DiagnosticKind::NonInvocableMember { .. } => 1955,
             DiagnosticKind::TypeArgumentsOnNonGenericName { .. } => 307,
             DiagnosticKind::NamespaceUsedLikeVariable { .. } => 118,
             DiagnosticKind::NoOverloadMatchesDelegate { .. } => 123,
+            DiagnosticKind::ConditionalDelegate(_) => 1618,
             DiagnosticKind::WrongDelegateReturnType { .. } => 407,
             DiagnosticKind::ReturnValueInVoidMethod { .. } => 127,
             DiagnosticKind::ReturnValueRequired { .. } => 126,
@@ -2945,6 +3908,7 @@ impl DiagnosticKind {
             DiagnosticKind::CannotReturnLocalByReference { .. } => 8168,
             DiagnosticKind::CannotReturnParameterByReference { .. } => 8166,
             DiagnosticKind::ExpressionCannotBeReturnedByReference => 8156,
+            DiagnosticKind::RefReturnTypeMismatch { .. } => 8151,
             DiagnosticKind::RefOperandNotAssignable => 1510,
             DiagnosticKind::RefOperandNonRefProperty => 206,
             DiagnosticKind::RefAssignTargetNotRef => 8373,
@@ -2955,6 +3919,11 @@ impl DiagnosticKind {
             DiagnosticKind::CannotInitializeByValueWithRef => 8171,
             DiagnosticKind::CannotReturnRefLocalInitializedToValue { .. } => 8157,
             DiagnosticKind::CannotReturnScopedParameterByReference { .. } => 9075,
+            DiagnosticKind::CannotReturnStructReceiverByReference => 8170,
+            DiagnosticKind::CannotReturnParameterFieldByReference { .. } => 8167,
+            DiagnosticKind::CannotReturnLocalFieldByReference { .. } => 8169,
+            DiagnosticKind::CannotReturnRefLocalFieldByReference { .. } => 8158,
+            DiagnosticKind::CannotReturnScopedParameterFieldByReference { .. } => 9076,
             DiagnosticKind::NotAllPathsReturn { .. } => 161,
             DiagnosticKind::CannotCast { .. } => 30,
             DiagnosticKind::TypeTestOnPointer => 244,
@@ -2982,10 +3951,13 @@ impl DiagnosticKind {
             DiagnosticKind::AwaitInFinally => 1984,
             DiagnosticKind::AwaitInLock => 1996,
             DiagnosticKind::AwaitInCatchFilter => 7094,
+            DiagnosticKind::AwaitInNonAsyncLambda => 4034,
             DiagnosticKind::LambdaNeedsDelegateTarget { .. } => 1660,
             DiagnosticKind::LambdaTypeNotInferred => 8917,
             DiagnosticKind::LambdaParameterCount { .. } => 1593,
             DiagnosticKind::LambdaParameterTypesMixed => 748,
+            DiagnosticKind::LambdaParameterModifierRequired { .. } => 1676,
+            DiagnosticKind::LambdaParameterModifierNotAllowed { .. } => 1677,
             DiagnosticKind::LambdaParameterTypesDoNotMatch { .. } => 1661,
             DiagnosticKind::LambdaParameterTypeMismatch { .. } => 1678,
             DiagnosticKind::LambdaCapturesStructThis => 1673,
@@ -2993,6 +3965,9 @@ impl DiagnosticKind {
             DiagnosticKind::LambdaCapturesRefLocal { .. } => 8175,
             DiagnosticKind::LambdaCapturesRefLikeParameter { .. } => 9108,
             DiagnosticKind::LambdaReturnsValueToVoidDelegate => 8030,
+            DiagnosticKind::AsyncLambdaReturnsValueToTask => 8031,
+            DiagnosticKind::LambdaReturnDoesNotConvert => 1662,
+            DiagnosticKind::AsyncLambdaNeedsTask { .. } => 4010,
             DiagnosticKind::LambdaNotAllPathsReturn { .. } => 1643,
             DiagnosticKind::ConstantTrueFilter => 7095,
             DiagnosticKind::ConstantFalseFilter => 8360,
@@ -3001,6 +3976,127 @@ impl DiagnosticKind {
             DiagnosticKind::StaticLocalFunctionCapture { .. } => 8421,
             DiagnosticKind::StaticLocalFunctionThis => 8422,
             DiagnosticKind::LocalFunctionMissingBody { .. } => 8112,
+            DiagnosticKind::AwaitInUnsafeContext => 4004,
+            DiagnosticKind::ForEachIterationVariableNotDeclared => 8186,
+            DiagnosticKind::NegativeArrayLength => 248,
+            DiagnosticKind::ParenthesizedMethodGroup => 119,
+            DiagnosticKind::VolatileFieldAddressNotPermitted(_) => 420,
+            DiagnosticKind::AddressRequiresVariable => 211,
+            DiagnosticKind::TypeUsedLikeVariable(_) => 118,
+            DiagnosticKind::IndirectionRequiresPointer => 193,
+            DiagnosticKind::ExceptionAlreadyCaught { .. } => 160,
+            DiagnosticKind::GotoCaseExplicitConversion { .. } => 469,
+            DiagnosticKind::AmbiguousUnaryOperator { .. } => 35,
+            DiagnosticKind::AmbiguousBinaryOperator { .. } => 34,
+            DiagnosticKind::AliasConflictsWithMember { .. } => 576,
+            DiagnosticKind::ConditionalLogicalSignature { .. } => 217,
+            DiagnosticKind::ConditionalLogicalTruthPair { .. } => 218,
+            DiagnosticKind::BaseInStaticContext => 1511,
+            DiagnosticKind::BaseNotAvailableInContext => 1512,
+            DiagnosticKind::MoveableVariableAddress => 212,
+            DiagnosticKind::InvalidTypeTestOperand => 837,
+            DiagnosticKind::AbstractBaseMember { .. } => 205,
+            DiagnosticKind::InconsistentSimpleName { .. } => 135,
+            DiagnosticKind::ConstantCannotBeStatic { .. } => 504,
+            DiagnosticKind::ReadonlyVolatileField(_) => 678,
+            DiagnosticKind::InvalidConstantType(_) => 283,
+            DiagnosticKind::InvalidAttributeTarget { .. } => 592,
+            DiagnosticKind::AttributeUsageOnNonAttributeClass(_) => 641,
+            DiagnosticKind::ConflictingAccessModifiers => 107,
+            DiagnosticKind::EventMissingAccessor(_) => 65,
+            DiagnosticKind::AbstractEventInitializer(_) => 74,
+            DiagnosticKind::ExternEventInitializer(_) => 8760,
+            DiagnosticKind::InstanceInterfaceEventInitializer(_) => 68,
+            DiagnosticKind::PriorityNotAllowed => 9262,
+            DiagnosticKind::EnclosingLabelConflict { .. } => 158,
+            DiagnosticKind::DeriveFromSpecialClass { .. } => 644,
+            DiagnosticKind::DuplicateConversion(_) => 557,
+            DiagnosticKind::IndexerValueParameter => 316,
+            DiagnosticKind::OperatorRefOrOut => 631,
+            DiagnosticKind::OperatorParameterArray => 1670,
+            DiagnosticKind::ReservedAccessor { .. } => 82,
+            DiagnosticKind::ExplicitQualifierNotInterface(_) => 538,
+            DiagnosticKind::ExplicitInterfaceNotImplemented { .. } => 540,
+            DiagnosticKind::ExplicitMethodReturnType { .. } => 9334,
+            DiagnosticKind::ExplicitMethodForAccessor { .. } => 683,
+            DiagnosticKind::ExplicitMemberType { .. } => 9333,
+            DiagnosticKind::ExplicitImplementationAddsParams { .. } => 466,
+            DiagnosticKind::Obsolete(_) => 612,
+            DiagnosticKind::ObsoleteWarning { .. } => 618,
+            DiagnosticKind::ObsoleteError { .. } => 619,
+            DiagnosticKind::ConstructorFieldNotAssigned { .. } => 171,
+            DiagnosticKind::UnassignedThis => 188,
+            DiagnosticKind::UnassignedThisField { .. } => 9015,
+            DiagnosticKind::ObsoleteEventAccessor => 8423,
+            DiagnosticKind::ConstructorPropertyNotAssigned { .. } => 843,
+            DiagnosticKind::UnassignedThisProperty { .. } => 9014,
+            DiagnosticKind::AliasQualifiedNameNotExpression => 8083,
+            DiagnosticKind::PointerTypeArgument(_) => 306,
+            DiagnosticKind::EventRequiresAddRemove(_) => 79,
+            DiagnosticKind::NestedTypeNotFound { .. } => 426,
+            DiagnosticKind::AnonymousMethodParameterTypesDoNotMatch(_) => 1661,
+            DiagnosticKind::AnonymousMethodNotAllPathsReturn(_) => 1643,
+            DiagnosticKind::AnonymousMethodReturnTypeMismatch => 1662,
+            DiagnosticKind::ControlLeavesAnonymousMethod => 1632,
+            DiagnosticKind::LocalBeforeDeclaration(_) => 841,
+            DiagnosticKind::LocalBeforeDeclarationHidesField { .. } => 844,
+            DiagnosticKind::DuplicateNamedAttributeArgument(_) => 643,
+            DiagnosticKind::DuplicateNamedArgument(_) => 1740,
+            DiagnosticKind::RelationalPatternType(_) => 8781,
+            DiagnosticKind::RelationalPatternNaN => 8782,
+            DiagnosticKind::ImpossiblePattern(_) => 8518,
+            DiagnosticKind::InevitablePattern(_) => 8794,
+            DiagnosticKind::ConstantPatternMatch => 8793,
+            DiagnosticKind::ConstantPatternMismatch => 8519,
+            DiagnosticKind::SwitchArmSubsumed => 8510,
+            DiagnosticKind::DoubleLiteralSuffix { .. } => 664,
+            DiagnosticKind::MethodGroupToObject(_) => 8974,
+            DiagnosticKind::InvalidPatternVariable => 8780,
+            DiagnosticKind::ConstantValueMatch => 8520,
+            DiagnosticKind::StaticPatternType(_) => 723,
+            DiagnosticKind::MissingPropertyName => 8503,
+            DiagnosticKind::NestedTypeInPropertyPattern { .. } => 572,
+            DiagnosticKind::TuplePatternArity { .. } => 8502,
+            DiagnosticKind::TuplePatternName { .. } => 8516,
+            DiagnosticKind::DeconstructPatternName { .. } => 8517,
+            DiagnosticKind::PositionalIdentifierExpected => 1001,
+            DiagnosticKind::TupleInterfaceElementName => 8522,
+            DiagnosticKind::VarPatternNamesType => 8508,
+            DiagnosticKind::ReadonlyReturnWrite { .. } => 8331,
+            DiagnosticKind::VariableUsedLikeType(_) => 118,
+            DiagnosticKind::UnderscoreConstant => 8512,
+            DiagnosticKind::UnderscoreType(_) => 8513,
+            DiagnosticKind::OpenTypePattern { .. } => 8314,
+            DiagnosticKind::MissingPatternType { .. } => 426,
+            DiagnosticKind::OpenConstantPattern { .. } => 8511,
+            DiagnosticKind::NullStringPattern { .. } => 9013,
+            DiagnosticKind::MissingCompilerMember { .. } => 656,
+            DiagnosticKind::SwitchMissingCase(_) => 8509,
+            DiagnosticKind::SwitchMissingEnumValue(_) => 8524,
+            DiagnosticKind::SwitchMissingNull(_) => 8655,
+            DiagnosticKind::SwitchGuardedCase(_) => 8846,
+            DiagnosticKind::SwitchGuardedNull(_) => 8847,
+            DiagnosticKind::MissingCompilerRequiredMember(_) => 656,
+            DiagnosticKind::InvalidIteratorReturnType { .. } => 1624,
+            DiagnosticKind::IteratorRequiresAsync { .. } => 8403,
+            DiagnosticKind::IteratorByRefParameter => 1623,
+            DiagnosticKind::IteratorVariableArguments => 1636,
+            DiagnosticKind::IteratorByRefReturn(_) => 8154,
+            DiagnosticKind::YieldInLambda => 1621,
+            DiagnosticKind::ReturnInIterator => 1622,
+            DiagnosticKind::YieldInFinally => 1625,
+            DiagnosticKind::YieldInTryWithCatch => 1626,
+            DiagnosticKind::YieldInCatch => 1631,
+            DiagnosticKind::IteratorPointerParameter => 1637,
+            DiagnosticKind::IteratorStorage(_) => 4007,
+            DiagnosticKind::IteratorRefStruct(_) => 4013,
+            DiagnosticKind::DuplicateMemberInitializer(_) => 1912,
+            DiagnosticKind::ReadonlyFieldInitializer { .. } => 1917,
+            DiagnosticKind::InvalidInitializerMember(_) => 1913,
+            DiagnosticKind::InvalidEventAssignment(_) => 79,
+            DiagnosticKind::StaticCollectionAdd(_) => 1921,
+            DiagnosticKind::InvalidCollectionArguments(_) => 1950,
+            DiagnosticKind::ByRefCollectionAdd(_) => 1954,
         }
     }
 
@@ -3027,6 +4123,27 @@ impl DiagnosticKind {
             | DiagnosticKind::NullableAnnotationOutsideContext
             | DiagnosticKind::TopLevelStatementsIgnoreMain { .. }
             | DiagnosticKind::RepeatedUsingDirective { .. } => Severity::Warning,
+            DiagnosticKind::HidesInheritedMember { .. } => Severity::Warning,
+            DiagnosticKind::TupleElementNameIgnored { .. } => Severity::Warning,
+            DiagnosticKind::UnnecessaryNew(_) => Severity::Warning,
+            DiagnosticKind::HidesVirtualMember { .. } => Severity::Warning,
+            DiagnosticKind::RecordEqualsWithoutGetHashCode { .. } => Severity::Warning,
+            DiagnosticKind::VolatileReferenceArgument(_) => Severity::Warning,
+            DiagnosticKind::GotoCaseExplicitConversion { .. } => Severity::Warning,
+            DiagnosticKind::Obsolete(_) => Severity::Warning,
+            DiagnosticKind::ObsoleteWarning { .. } => Severity::Warning,
+            DiagnosticKind::InevitablePattern(_) => Severity::Warning,
+            DiagnosticKind::ConstantPatternMatch => Severity::Warning,
+            DiagnosticKind::ConstantPatternMismatch => Severity::Warning,
+            DiagnosticKind::MethodGroupToObject(_) => Severity::Warning,
+            DiagnosticKind::ConstantValueMatch => Severity::Warning,
+            DiagnosticKind::UnderscoreConstant => Severity::Warning,
+            DiagnosticKind::UnderscoreType(_) => Severity::Warning,
+            DiagnosticKind::SwitchMissingCase(_) => Severity::Warning,
+            DiagnosticKind::SwitchMissingEnumValue(_) => Severity::Warning,
+            DiagnosticKind::SwitchMissingNull(_) => Severity::Warning,
+            DiagnosticKind::SwitchGuardedCase(_) => Severity::Warning,
+            DiagnosticKind::SwitchGuardedNull(_) => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -3035,6 +4152,41 @@ impl DiagnosticKind {
 impl fmt::Display for DiagnosticKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DiagnosticKind::HidesInheritedMember { member, inherited } => write!(
+                f, "'{member}' hides inherited member '{inherited}'. Use the new keyword if hiding was intended."
+            ),
+            DiagnosticKind::InvalidTupleElementName(error) => error.fmt(f),
+            DiagnosticKind::InferredTupleElementName { name } => write!(
+                f,
+                "Tuple element name '{name}' is inferred. Please use language version 7.1 or greater to access an element by its inferred name."
+            ),
+            DiagnosticKind::UnnecessaryNew(member) => write!(
+                f, "The member '{member}' does not hide an accessible member. The new keyword is not required."
+            ),
+            DiagnosticKind::HidesVirtualMember { member, inherited } => write!(
+                f, "'{member}' hides inherited member '{inherited}'. To make the current member override that implementation, add the override keyword. Otherwise add the new keyword."
+            ),
+            DiagnosticKind::ExplicitFinalizerOverride => {
+                f.write_str("Do not override object.Finalize. Instead, provide a destructor.")
+            }
+            DiagnosticKind::BaseFinalizerCall => f.write_str(
+                "Do not directly call your base type Finalize method. It is called automatically from your destructor.",
+            ),
+            DiagnosticKind::FinalizerCall => f.write_str(
+                "Destructors and object.Finalize cannot be called directly. Consider calling IDisposable.Dispose if available.",
+            ),
+            DiagnosticKind::InterfaceImplementationStatic { type_name, interface_member, member } => write!(
+                f,
+                "'{type_name}' does not implement instance interface member '{interface_member}'. \
+                 '{member}' cannot implement the interface member because it is static."
+            ),
+            DiagnosticKind::NoAccessorToOverride { property, base, setter } => {
+                let accessor = if *setter { "set" } else { "get" };
+                write!(f, "'{property}.{accessor}': cannot override because '{base}' does not have an overridable {accessor} accessor")
+            }
+            DiagnosticKind::InvalidNamedAttributeParameterType { name } => write!(
+                f, "'{name}' is not a valid named attribute argument because it is not a valid attribute parameter type"
+            ),
             DiagnosticKind::ReadOnlyThisByReference => {
                 f.write_str("Cannot use 'this' as a ref or out value because it is read-only")
             }
@@ -3044,6 +4196,7 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::AlreadyFixedAddress => f.write_str(
                 "You cannot use the fixed statement to take the address of an already fixed expression",
             ),
+            DiagnosticKind::NotFixable => f.write_str("The given expression cannot be used in a fixed statement"),
             DiagnosticKind::AddressOfCapturedLocal(name) => write!(
                 f,
                 "Local '{name}' or its members cannot have their address taken and be used inside an anonymous method or lambda expression"
@@ -3257,6 +4410,18 @@ impl fmt::Display for DiagnosticKind {
                  '{parameter}'. All of the constraints for a type parameter must be specified in \
                  a single where clause."
             ),
+            DiagnosticKind::DuplicateConstraintType { constraint, parameter } => {
+                write!(f, "Duplicate constraint '{constraint}' for type parameter '{parameter}'")
+            }
+            DiagnosticKind::ClassTypeConstraintMustBeFirst { constraint } => write!(
+                f, "The class type constraint '{constraint}' must come before any other constraints"
+            ),
+            DiagnosticKind::CircularConstraintDependency { parameter, dependent } => write!(
+                f, "Circular constraint dependency involving '{parameter}' and '{dependent}'"
+            ),
+            DiagnosticKind::ConflictingParameterConstraints { parameter, inherited, previous } => write!(
+                f, "Type parameter '{parameter}' inherits conflicting constraints '{inherited}' and '{previous}'"
+            ),
             DiagnosticKind::ClassOrStructConstraintMustBeFirst => f.write_str(
                 "The 'class', 'struct', 'unmanaged', 'notnull', and 'default' constraints cannot \
                  be combined or duplicated, and must be specified first in the constraints list.",
@@ -3311,6 +4476,10 @@ impl fmt::Display for DiagnosticKind {
                 "Cannot create an instance of the variable type '{parameter}' because it does not \
                  have the new() constraint"
             ),
+            DiagnosticKind::TypeParameterConstructorArguments { parameter } => write!(
+                f,
+                "'{parameter}': cannot provide arguments when creating an instance of a variable type"
+            ),
             DiagnosticKind::NonGenericTypeWithTypeArguments { name, member } => write!(
                 f,
                 "The non-generic {} '{name}' cannot be used with type arguments",
@@ -3319,6 +4488,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ConstantOverflowInCheckedContext => {
                 write!(f, "The operation overflows at compile time in checked mode")
             }
+            DiagnosticKind::DecimalConstantOverflow => {
+                write!(f, "Evaluation of the decimal constant expression failed")
+            }
             DiagnosticKind::CheckedConstantConversionOverflow { value, to } => write!(
                 f,
                 "Constant value '{value}' cannot be converted to a '{to}' (use 'unchecked' syntax to override)"
@@ -3326,11 +4498,20 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ConstantOutOfRange { value, to } => {
                 write!(f, "Constant value '{value}' cannot be converted to a '{to}'")
             }
+            DiagnosticKind::ImplicitEnumValueOverflow { member } => {
+                write!(f, "'{member}': the enumerator value is too large to fit in its type")
+            }
             DiagnosticKind::NonConstantEnumMember { member } => {
                 write!(f, "The expression being assigned to '{member}' must be constant")
             }
             DiagnosticKind::VolatileFieldType { field, ty } => {
                 write!(f, "'{field}': a volatile field cannot be of the type '{ty}'")
+            }
+            DiagnosticKind::VolatileReferenceArgumentNotPermitted(field) => {
+                write!(f, "The volatile field '{field}' cannot be passed as a reference or output argument")
+            }
+            DiagnosticKind::VolatileReferenceArgument(field) => {
+                write!(f, "'{field}': a reference to a volatile field will not be treated as volatile")
             }
             DiagnosticKind::RestrictedTypeReturn { ty } => write!(
                 f,
@@ -3359,6 +4540,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::NoTargetTypeForNew => {
                 write!(f, "There is no target type for 'new()'")
             }
+            DiagnosticKind::NoTargetTypeForTuple { tuple } => {
+                write!(f, "There is no target type for '{tuple}'")
+            }
             DiagnosticKind::ExplicitImplementationMissingAccessor {
                 implementation,
                 accessor,
@@ -3376,6 +4560,28 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "'{type_name}': an abstract type cannot be sealed or static"
             ),
+            DiagnosticKind::StaticClassSealed { type_name } => {
+                write!(f, "'{type_name}': a type cannot be both static and sealed")
+            }
+            DiagnosticKind::StaticClassImplementsInterface { type_name } => {
+                write!(f, "'{type_name}': static classes cannot implement interfaces")
+            }
+            DiagnosticKind::StaticClassWithBaseClass { type_name, base } => match base {
+                Some(base) => write!(f, "Static class '{type_name}' cannot derive from type '{base}'. Static classes must derive from object."),
+                None => write!(f, "Static class '{type_name}' inherits from object implicitly and cannot specify it as a base class."),
+            },
+            DiagnosticKind::TypeParameterAsBaseClass { name } => {
+                write!(f, "Cannot derive from '{name}' because it is a type parameter")
+            }
+            DiagnosticKind::InstanceMemberInStaticClass { member } => {
+                write!(f, "'{member}': cannot declare instance members in a static class")
+            }
+            DiagnosticKind::InstanceConstructorInStaticClass => {
+                f.write_str("Static classes cannot have instance constructors")
+            }
+            DiagnosticKind::ProtectedMemberInStaticClass { member } => {
+                write!(f, "'{member}': static classes cannot contain protected members")
+            }
             DiagnosticKind::StaticMemberCannotBeVirtual { modifier } => {
                 write!(f, "A static member cannot be marked as '{modifier}'")
             }
@@ -3611,10 +4817,10 @@ impl fmt::Display for DiagnosticKind {
                 "Cannot access protected member '{member}' via a qualifier of type '{qualifier}'; \
                  the qualifier must be of type '{accessing}' (or derived from it)"
             ),
-            DiagnosticKind::EventOutsideAddRemove { event } => write!(
+            DiagnosticKind::EventOutsideAddRemove { event, declaring } => write!(
                 f,
                 "The event '{event}' can only appear on the left hand side of += or -= \
-                 (except when used from within the type that declares it)"
+                 (except when used from within the type '{declaring}')"
             ),
             DiagnosticKind::NoEnclosingLoop => {
                 write!(f, "No enclosing loop out of which to break or continue")
@@ -3677,8 +4883,15 @@ impl fmt::Display for DiagnosticKind {
                  because it would give a different meaning to '{name}', which is \
                  already used in a 'parent or current' scope to denote something else"
             ),
+            DiagnosticKind::LocalConflictsWithMethodTypeParameter { name } => write!(
+                f,
+                "'{name}': a parameter, local variable, or local function cannot have the same name as a method type parameter"
+            ),
             DiagnosticKind::MethodGroupNotNullable => {
                 write!(f, "'method group' cannot be made nullable")
+            }
+            DiagnosticKind::ConditionalAccessTypeCannotBeNullable { parameter } => {
+                write!(f, "'{parameter}' cannot be made nullable")
             }
             DiagnosticKind::IllegalStatementExpression => write!(
                 f,
@@ -3724,6 +4937,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::DuplicateParameterName { name } => {
                 write!(f, "The parameter name '{name}' is a duplicate")
             }
+            DiagnosticKind::ImplementingAccessorNotPublic { type_name, interface_member, member } => write!(
+                f, "'{type_name}' does not implement interface member '{interface_member}'. '{member}' is not public."
+            ),
             DiagnosticKind::InterfaceImplementationNotPublic {
                 type_name,
                 interface_member,
@@ -3761,6 +4977,9 @@ impl fmt::Display for DiagnosticKind {
                     ("class", "a reference type")
                 };
                 write!(f, "The '{constraint}' constraint on '{parameter}' requires the corresponding type parameter of the overridden or explicitly implemented method to be {required}")
+            }
+            DiagnosticKind::ConstructorCallsItself { constructor } => {
+                write!(f, "Constructor '{constructor}' cannot call itself")
             }
             DiagnosticKind::ConstructorInitializerCycle { constructor } => write!(
                 f,
@@ -3807,12 +5026,21 @@ impl fmt::Display for DiagnosticKind {
                 "An attribute argument must be a constant expression, typeof expression or \
                  array creation expression of an attribute parameter type"
             ),
+            DiagnosticKind::OpenTypeInAttributeArgument { ty } => {
+                write!(f, "'{ty}': an attribute argument cannot use type parameters")
+            }
             DiagnosticKind::UnsafeCodeRequiresOption => {
                 write!(f, "Unsafe code may only appear if compiling with /unsafe")
             }
             DiagnosticKind::PointerInSafeContext => write!(
                 f,
                 "Pointers and fixed size buffers may only be used in an unsafe context"
+            ),
+            DiagnosticKind::VoidPointerArithmetic => {
+                f.write_str("The operation in question is undefined on void pointers")
+            }
+            DiagnosticKind::SizeofRequiresUnsafe { type_name } => write!(
+                f, "'{type_name}' does not have a predefined size, therefore sizeof can only be used in an unsafe context"
             ),
             DiagnosticKind::ManagedTypeAddress { type_name } => write!(
                 f,
@@ -3936,6 +5164,13 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::DestructorNotInClass => {
                 write!(f, "Only class types can contain destructors")
             }
+            DiagnosticKind::RecordEqualsWithoutGetHashCode { name } => {
+                write!(f, "'{name}' defines 'Equals' but not 'GetHashCode'")
+            }
+            DiagnosticKind::RecordMemberNamedClone => f.write_str("Members named 'Clone' are disallowed in records."),
+            DiagnosticKind::RecordConstructorMustChainToThis => {
+                f.write_str("A constructor declared in a type with parameter list must have 'this' constructor initializer.")
+            }
             DiagnosticKind::RecordMemberNotOverriding { member } => {
                 write!(f, "'{member}' does not override expected method from 'object'.")
             }
@@ -4035,10 +5270,10 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "Cannot use a nullable reference type in object creation.")
             }
             DiagnosticKind::InvalidBaseType => write!(f, "Invalid base type"),
-            DiagnosticKind::InterfaceMemberModifier { modifier } => write!(
+            DiagnosticKind::InterfaceMemberModifier { modifier, current } => write!(
                 f,
-                "The modifier '{modifier}' is not valid for this item in C# 1.0; \
-                 it requires C# 8.0 or greater"
+                "The modifier '{modifier}' is not valid for this item in C# {}. Please use language version '8.0' or greater.",
+                current.message_name()
             ),
             DiagnosticKind::FeatureRequiresLaterVersion {
                 feature,
@@ -4167,6 +5402,9 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Operator '{operator}' is ambiguous on operands 'default' and 'default'"
             ),
+            DiagnosticKind::DefaultLiteralOrderingOperand { operator } => {
+                write!(f, "Operator '{operator}' cannot be applied to operand 'default'")
+            }
             DiagnosticKind::DefaultLiteralPattern => f.write_str(
                 "A default literal 'default' is not valid as a pattern. Use another literal (e.g. '0' or 'null') as appropriate. To match everything, use a discard pattern '_'."
             ),
@@ -4263,6 +5501,13 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Property or indexer '{property}' cannot be assigned to -- it is read only"
             ),
+            DiagnosticKind::PropertyHasNoGetter { property } => write!(
+                f, "The property or indexer '{property}' cannot be used in this context because it lacks the get accessor"
+            ),
+            DiagnosticKind::PropertyAccessorInaccessible { property, getter } => write!(
+                f, "The property or indexer '{property}' cannot be used in this context because the {} accessor is inaccessible",
+                if *getter { "get" } else { "set" }
+            ),
             DiagnosticKind::MemberNotFoundOnExpression { type_name, member } => write!(
                 f,
                 "'{type_name}' does not contain a definition for '{member}' and no accessible \
@@ -4282,6 +5527,23 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Cannot infer the type of implicitly-typed deconstruction variable '{name}'."
             ),
+            DiagnosticKind::DeconstructedValueHasNoType => write!(
+                f,
+                "Deconstruct assignment requires an expression with a type on the right-hand-side."
+            ),
+            DiagnosticKind::VoidTupleElement => {
+                write!(f, "A tuple may not contain a value of type 'void'.")
+            }
+            DiagnosticKind::TupleElementNameIgnored { name, target } => write!(
+                f,
+                "The tuple element name '{name}' is ignored because a different name or no name is specified by the target type '{target}'."
+            ),
+            DiagnosticKind::AsOperandIsTypelessTuple => {
+                write!(f, "The first operand of an 'as' operator may not be a tuple literal without a natural type.")
+            }
+            DiagnosticKind::TupleDoesNotConvert { count, target } => {
+                write!(f, "Tuple with {count} elements cannot be converted to type '{target}'.")
+            }
             DiagnosticKind::DeclarationNotPermitted => {
                 write!(f, "A declaration is not allowed in this context.")
             }
@@ -4334,6 +5596,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::NoMethodToOverride { method } => {
                 write!(f, "'{method}': no suitable method found to override")
             }
+            DiagnosticKind::AmbiguousOverrideAfterSubstitution { first, second, owner } => write!(
+                f,
+                "The inherited members '{first}' and '{second}' have the same signature in type '{owner}', so they cannot be overridden"
+            ),
             DiagnosticKind::CannotOverrideNonVirtual { method, base } => write!(
                 f,
                 "'{method}': cannot override inherited member '{base}' because it is not marked \
@@ -4444,6 +5710,12 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Cannot apply indexing with [] to an expression of type '{type_name}'"
             ),
+            DiagnosticKind::WrongIndexCount { rank } => {
+                write!(f, "Wrong number of indices inside []; expected {rank}")
+            }
+            DiagnosticKind::ArrayIndexNamedArgument => {
+                write!(f, "An array access may not have a named argument specifier")
+            }
             DiagnosticKind::NoConstructor { type_name, count } => write!(
                 f,
                 "'{type_name}' does not contain a constructor that takes {count} arguments"
@@ -4463,6 +5735,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::NoOverloadMatchesDelegate { method, delegate } => {
                 write!(f, "No overload for '{method}' matches delegate '{delegate}'")
             }
+            DiagnosticKind::ConditionalDelegate(method) => write!(
+                f, "Cannot create delegate with '{method}' because it or a method it overrides has a Conditional attribute"
+            ),
             DiagnosticKind::WrongDelegateReturnType { method } => {
                 write!(f, "'{method}' has the wrong return type")
             }
@@ -4493,6 +5768,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ExpressionCannotBeReturnedByReference => write!(
                 f,
                 "An expression cannot be used in this context because it may not be passed or returned by reference"
+            ),
+            DiagnosticKind::RefReturnTypeMismatch { ty } => write!(
+                f,
+                "The return expression must be of type '{ty}' because this method returns by reference"
             ),
             DiagnosticKind::RefOperandNotAssignable => {
                 write!(f, "A ref or out value must be an assignable variable")
@@ -4530,6 +5809,26 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::CannotReturnScopedParameterByReference { name } => write!(
                 f,
                 "Cannot return a parameter by reference '{name}' because it is scoped to the current method"
+            ),
+            DiagnosticKind::CannotReturnStructReceiverByReference => write!(
+                f,
+                "Struct members cannot return 'this' or other instance members by reference"
+            ),
+            DiagnosticKind::CannotReturnParameterFieldByReference { name } => write!(
+                f,
+                "Cannot return by reference a member of parameter '{name}' because it is not a ref or out parameter"
+            ),
+            DiagnosticKind::CannotReturnLocalFieldByReference { name } => write!(
+                f,
+                "Cannot return a member of local '{name}' by reference because it is not a ref local"
+            ),
+            DiagnosticKind::CannotReturnRefLocalFieldByReference { name } => write!(
+                f,
+                "Cannot return by reference a member of '{name}' because it was initialized to a value that cannot be returned by reference"
+            ),
+            DiagnosticKind::CannotReturnScopedParameterFieldByReference { name } => write!(
+                f,
+                "Cannot return by reference a member of parameter '{name}' because it is scoped to the current method"
             ),
             DiagnosticKind::NotAllPathsReturn { method } => {
                 write!(f, "'{method}': not all code paths return a value")
@@ -4639,6 +5938,12 @@ impl fmt::Display for DiagnosticKind {
                 "Inconsistent lambda parameter usage; parameter types must be all explicit or all \
                  implicit",
             ),
+            DiagnosticKind::LambdaParameterModifierRequired { position, keyword } => {
+                write!(f, "Parameter {position} must be declared with the '{keyword}' keyword")
+            }
+            DiagnosticKind::LambdaParameterModifierNotAllowed { position, keyword } => {
+                write!(f, "Parameter {position} should not be declared with the '{keyword}' keyword")
+            }
             DiagnosticKind::LambdaParameterTypesDoNotMatch { type_name } => write!(
                 f,
                 "Cannot convert lambda expression to type '{type_name}' because the parameter \
@@ -4676,6 +5981,19 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::LambdaReturnsValueToVoidDelegate => f.write_str(
                 "Anonymous function converted to a void returning delegate cannot return a value",
             ),
+            DiagnosticKind::AsyncLambdaReturnsValueToTask => f.write_str(
+                "Async lambda expression converted to a 'Task' returning delegate cannot return a value",
+            ),
+            DiagnosticKind::LambdaReturnDoesNotConvert => f.write_str(
+                "Cannot convert lambda expression to intended delegate type because some of the return \
+                 types in the block are not implicitly convertible to the delegate return type",
+            ),
+            DiagnosticKind::AsyncLambdaNeedsTask { type_name } => write!(
+                f,
+                "Cannot convert async lambda expression to delegate type '{type_name}'. An async lambda \
+                 expression may return void, Task or Task<T>, none of which are convertible to \
+                 '{type_name}'."
+            ),
             DiagnosticKind::LambdaNotAllPathsReturn { type_name } => write!(
                 f,
                 "Not all code paths return a value in lambda expression of type '{type_name}'"
@@ -4692,6 +6010,10 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::AwaitInLock => {
                 f.write_str("Cannot await in the body of a lock statement")
             }
+            DiagnosticKind::AwaitInNonAsyncLambda => f.write_str(
+                "The 'await' operator can only be used within an async lambda expression. Consider \
+                 marking this lambda expression with the 'async' modifier.",
+            ),
             DiagnosticKind::AsyncVoidEntryPoint => {
                 f.write_str("A void or int returning entry point cannot be async")
             }
@@ -4708,6 +6030,359 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Local function '{signature}' must declare a body because it is not marked 'static \
                  extern'."
+            ),
+            DiagnosticKind::AwaitInUnsafeContext => f.write_str("Cannot await in an unsafe context"),
+            DiagnosticKind::ForEachIterationVariableNotDeclared => {
+                f.write_str("A foreach loop must declare its iteration variables.")
+            }
+            DiagnosticKind::NegativeArrayLength => f.write_str("Cannot create an array with a negative size"),
+            DiagnosticKind::ParenthesizedMethodGroup => {
+                f.write_str("A method group cannot be enclosed in parentheses in this language version")
+            }
+            DiagnosticKind::VolatileFieldAddressNotPermitted(field) => {
+                write!(f, "Cannot take the address of the volatile field '{field}'")
+            }
+            DiagnosticKind::AddressRequiresVariable => write!(f, "Cannot take the address of the given expression"),
+            DiagnosticKind::TypeUsedLikeVariable(ty) => write!(f, "'{ty}' is a type but is used like a variable"),
+            DiagnosticKind::IndirectionRequiresPointer => f.write_str("The * or -> operator must be applied to a pointer"),
+            DiagnosticKind::ExceptionAlreadyCaught { earlier } => write!(
+                f,
+                "A previous catch clause already catches all exceptions of this or of a super type ('{earlier}')"
+            ),
+            DiagnosticKind::GotoCaseExplicitConversion { governing } => write!(
+                f, "The 'goto case' value is not implicitly convertible to type '{governing}'"
+            ),
+            DiagnosticKind::AmbiguousUnaryOperator { operator, operand } => write!(
+                f, "Operator '{operator}' is ambiguous on an operand of type '{operand}'"
+            ),
+            DiagnosticKind::AmbiguousBinaryOperator { operator, left, right } => write!(
+                f, "Operator '{operator}' is ambiguous on operands of type '{left}' and '{right}'"
+            ),
+            DiagnosticKind::AliasConflictsWithMember { namespace, alias } => write!(
+                f, "Namespace '{namespace}' contains a definition conflicting with alias '{alias}'"
+            ),
+            DiagnosticKind::ConditionalLogicalSignature { method } => write!(
+                f, "In order to be applicable as a short circuit operator a user-defined logical operator ('{method}') must have the same return type and parameter types"
+            ),
+            DiagnosticKind::ConditionalLogicalTruthPair { method, declaring } => write!(
+                f, "In order for '{method}' to be applicable as a short circuit operator, its declaring type '{declaring}' must define operator true and operator false"
+            ),
+            DiagnosticKind::BaseInStaticContext => {
+                f.write_str("Keyword 'base' is not available in a static method")
+            }
+            DiagnosticKind::BaseNotAvailableInContext => {
+                f.write_str("Keyword 'base' is not available in the current context")
+            }
+            DiagnosticKind::MoveableVariableAddress => f.write_str(
+                "You can only take the address of an unfixed expression inside of a fixed statement initializer"
+            ),
+            DiagnosticKind::InvalidTypeTestOperand => f.write_str(
+                "The first operand of an 'is' or 'as' operator may not be a lambda expression, anonymous method, or method group."
+            ),
+            DiagnosticKind::AbstractBaseMember { member } => {
+                write!(f, "Cannot call an abstract base member: '{member}'")
+            }
+            DiagnosticKind::InconsistentSimpleName { name } => write!(
+                f, "The name '{name}' conflicts with a declaration in a nested scope"
+            ),
+            DiagnosticKind::ConstantCannotBeStatic { name } => {
+                write!(f, "The constant '{name}' cannot be marked static")
+            }
+            DiagnosticKind::ReadonlyVolatileField(field) => {
+                write!(f, "'{field}': a field cannot be both volatile and readonly")
+            }
+            DiagnosticKind::InvalidConstantType(ty) => {
+                write!(f, "The type '{ty}' cannot be declared const")
+            }
+            DiagnosticKind::InvalidAttributeTarget { name, allowed } => write!(
+                f,
+                "Attribute '{name}' is not valid on this declaration type. It is only valid on '{allowed}' declarations."
+            ),
+            DiagnosticKind::AttributeUsageOnNonAttributeClass(name) => write!(
+                f,
+                "Attribute '{name}' is only valid on classes derived from System.Attribute"
+            ),
+            DiagnosticKind::ConflictingAccessModifiers => f.write_str("More than one protection modifier"),
+            DiagnosticKind::EventMissingAccessor(member) => write!(
+                f,
+                "'{member}': event property must have both add and remove accessors"
+            ),
+            DiagnosticKind::AbstractEventInitializer(member) => {
+                write!(f, "'{member}': abstract event cannot have initializer")
+            }
+            DiagnosticKind::ExternEventInitializer(member) => {
+                write!(f, "'{member}': extern event cannot have initializer")
+            }
+            DiagnosticKind::InstanceInterfaceEventInitializer(member) => {
+                write!(f, "'{member}': instance event in interface cannot have initializer")
+            }
+            DiagnosticKind::PriorityNotAllowed => f.write_str(
+                "Cannot use 'OverloadResolutionPriorityAttribute' on this member."
+            ),
+            DiagnosticKind::EnclosingLabelConflict { label } => write!(
+                f, "The label '{label}' shadows another label by the same name in a contained scope"
+            ),
+            DiagnosticKind::DeriveFromSpecialClass { derived, base } => {
+                write!(f, "'{derived}' cannot derive from special class '{base}'")
+            }
+            DiagnosticKind::DuplicateConversion(name) => {
+                write!(f, "Duplicate user-defined conversion in type '{name}'")
+            }
+            DiagnosticKind::IndexerValueParameter => f.write_str(
+                "The parameter name 'value' conflicts with an automatically-generated parameter name",
+            ),
+            DiagnosticKind::OperatorRefOrOut => {
+                f.write_str("ref and out are not valid in this context")
+            }
+            DiagnosticKind::OperatorParameterArray => {
+                f.write_str("params is not valid in this context")
+            }
+            DiagnosticKind::ReservedAccessor { type_name, member } => write!(
+                f,
+                "Type '{type_name}' already reserves a member called '{member}' \
+                 with the same parameter types"
+            ),
+            DiagnosticKind::ExplicitQualifierNotInterface(name) => write!(
+                f, "'{name}' in explicit interface declaration is not an interface"
+            ),
+            DiagnosticKind::ExplicitInterfaceNotImplemented { member, interface } => write!(
+                f, "'{member}': containing type does not implement interface '{interface}'"
+            ),
+            DiagnosticKind::ExplicitMethodReturnType { member, interface_member, return_type } => write!(
+                f, "'{member}': return type must be '{return_type}' to match implemented member '{interface_member}'"
+            ),
+            DiagnosticKind::ExplicitMethodForAccessor { member, interface_member } => write!(
+                f, "'{member}' explicit method implementation cannot implement '{interface_member}' because it is an accessor"
+            ),
+            DiagnosticKind::ExplicitMemberType { member, interface_member, required } => write!(
+                f, "'{member}': type must be '{required}' to match implemented member '{interface_member}'"
+            ),
+            DiagnosticKind::ExplicitImplementationAddsParams { member, interface_member } => write!(
+                f, "'{member}' should not have a params parameter since '{interface_member}' does not"
+            ),
+            DiagnosticKind::Obsolete(member) => write!(f, "'{member}' is obsolete"),
+            DiagnosticKind::ObsoleteWarning { member, message } => {
+                write!(f, "'{member}' is obsolete: '{message}'")
+            }
+            DiagnosticKind::ObsoleteError { member, message } => match message {
+                Some(message) => write!(f, "'{member}' is obsolete: '{message}'"),
+                None => write!(f, "'{member}' is obsolete"),
+            },
+            DiagnosticKind::ConstructorFieldNotAssigned { field } => write!(
+                f, "Field '{field}' must be fully assigned before control is returned to the caller"
+            ),
+            DiagnosticKind::UnassignedThis => f.write_str(
+                "The 'this' object cannot be used before all of its fields have been assigned"
+            ),
+            DiagnosticKind::UnassignedThisField { name } => write!(
+                f, "Use of possibly unassigned field '{name}'"
+            ),
+            DiagnosticKind::ObsoleteEventAccessor => f.write_str(
+                "Attribute 'System.ObsoleteAttribute' is not valid on event accessors. It is only valid on 'class, struct, enum, constructor, method, property, indexer, field, event, interface, delegate' declarations."
+            ),
+            DiagnosticKind::ConstructorPropertyNotAssigned { property } => write!(
+                f, "Auto-implemented property '{property}' must be fully assigned before control is returned to the caller"
+            ),
+            DiagnosticKind::UnassignedThisProperty { name } => write!(
+                f, "Use of possibly unassigned auto-implemented property '{name}'"
+            ),
+            DiagnosticKind::AliasQualifiedNameNotExpression => {
+                f.write_str("An alias-qualified name is not an expression.")
+            }
+            DiagnosticKind::PointerTypeArgument(ty) => {
+                write!(f, "The type '{ty}' may not be used as a type argument")
+            }
+            DiagnosticKind::EventRequiresAddRemove(event) => write!(
+                f, "The event '{event}' can only appear on the left hand side of += or -="
+            ),
+            DiagnosticKind::NestedTypeNotFound { enclosing, name } => write!(
+                f, "The type name '{name}' does not exist in the type '{enclosing}'"
+            ),
+            DiagnosticKind::AnonymousMethodParameterTypesDoNotMatch(target) => write!(
+                f, "Cannot convert anonymous method to type '{target}' because the parameter \
+                    types do not match the delegate parameter types"
+            ),
+            DiagnosticKind::AnonymousMethodNotAllPathsReturn(target) => write!(
+                f, "Not all code paths return a value in anonymous method of type '{target}'"
+            ),
+            DiagnosticKind::AnonymousMethodReturnTypeMismatch => f.write_str(
+                "Cannot convert anonymous method to intended delegate type because some of the \
+                 return types in the block are not implicitly convertible to the delegate return type"
+            ),
+            DiagnosticKind::ControlLeavesAnonymousMethod => f.write_str(
+                "Control cannot leave the body of an anonymous method or lambda expression"
+            ),
+            DiagnosticKind::LocalBeforeDeclaration(name) => write!(
+                f, "Cannot use local variable '{name}' before it is declared"
+            ),
+            DiagnosticKind::LocalBeforeDeclarationHidesField { name, field } => write!(
+                f, "Cannot use local variable '{name}' before it is declared. \
+                    The declaration of the local variable hides the field '{field}'."
+            ),
+            DiagnosticKind::DuplicateNamedAttributeArgument(name) => write!(
+                f, "'{name}' duplicate named attribute argument"
+            ),
+            DiagnosticKind::DuplicateNamedArgument(name) => write!(
+                f, "Named argument '{name}' cannot be specified multiple times"
+            ),
+            DiagnosticKind::RelationalPatternType(ty) => write!(
+                f, "Relational patterns may not be used for a value of type '{ty}'."
+            ),
+            DiagnosticKind::RelationalPatternNaN => f.write_str(
+                "Relational patterns may not be used for a floating-point NaN."
+            ),
+            DiagnosticKind::ImpossiblePattern(ty) => write!(
+                f, "An expression of type '{ty}' can never match the provided pattern."
+            ),
+            DiagnosticKind::InevitablePattern(ty) => write!(
+                f, "An expression of type '{ty}' always matches the provided pattern."
+            ),
+            DiagnosticKind::ConstantPatternMatch => f.write_str(
+                "The given expression always matches the provided pattern."
+            ),
+            DiagnosticKind::ConstantPatternMismatch => f.write_str(
+                "The given expression never matches the provided pattern."
+            ),
+            DiagnosticKind::SwitchArmSubsumed => f.write_str(
+                "The pattern is unreachable. It has already been handled by a previous arm of the switch expression or it is impossible to match."
+            ),
+            DiagnosticKind::DoubleLiteralSuffix { target, suffix } => write!(
+                f, "Literal of type double cannot be implicitly converted to type '{target}'; use an '{suffix}' suffix to create a literal of this type"
+            ),
+            DiagnosticKind::MethodGroupToObject(name) => write!(
+                f, "Converting method group '{name}' to non-delegate type 'object'. Did you intend to invoke the method?"
+            ),
+            DiagnosticKind::InvalidPatternVariable => f.write_str(
+                "A variable may not be declared within a 'not' or 'or' pattern."
+            ),
+            DiagnosticKind::ConstantValueMatch => f.write_str(
+                "The given expression always matches the provided constant."
+            ),
+            DiagnosticKind::StaticPatternType(name) => write!(
+                f, "Cannot declare a variable of static type '{name}'"
+            ),
+            DiagnosticKind::MissingPropertyName => f.write_str(
+                "A property subpattern requires a reference to the property or field to be matched"
+            ),
+            DiagnosticKind::NestedTypeInPropertyPattern { owner, name } => write!(
+                f, "'{name}': cannot reference a type through an expression; try '{owner}.{name}' instead"
+            ),
+            DiagnosticKind::TuplePatternArity { ty, expected, actual } => write!(
+                f, "Matching the tuple type '{ty}' requires '{expected}' subpatterns, but '{actual}' subpatterns are present."
+            ),
+            DiagnosticKind::TuplePatternName { name, position } => write!(
+                f, "The name '{name}' does not identify tuple element 'Item{position}'."
+            ),
+            DiagnosticKind::DeconstructPatternName { name, parameter } => write!(
+                f, "The name '{name}' does not match the corresponding 'Deconstruct' parameter '{parameter}'."
+            ),
+            DiagnosticKind::PositionalIdentifierExpected => f.write_str("Identifier expected"),
+            DiagnosticKind::TupleInterfaceElementName => f.write_str(
+                "Element names are not permitted when pattern-matching via 'System.Runtime.CompilerServices.ITuple'."
+            ),
+            DiagnosticKind::VarPatternNamesType => f.write_str(
+                "The syntax 'var' for a pattern is not permitted to refer to a type, but 'var' is in scope here."
+            ),
+            DiagnosticKind::ReadonlyReturnWrite { kind, name } => write!(
+                f,
+                "Cannot assign to {kind} '{name}' or use it as the right hand side of a ref assignment because it is a readonly variable"
+            ),
+            DiagnosticKind::VariableUsedLikeType(name) => write!(
+                f, "'{name}' is a variable but is used like a type"
+            ),
+            DiagnosticKind::UnderscoreConstant => f.write_str(
+                "The name '_' refers to the constant, not the discard pattern. Use 'var _' to discard the value, or '@_' to refer to a constant by that name."
+            ),
+            DiagnosticKind::UnderscoreType(name) => write!(
+                f, "The name '_' refers to the type '{name}', not the discard pattern. Use '@_' for the type, or 'var _' to discard."
+            ),
+            DiagnosticKind::OpenTypePattern { from, to, current } => write!(
+                f, "An expression of type '{from}' cannot be handled by a pattern of type '{to}' in C# {}. Please use language version 7.1 or greater.",
+                current.message_name()
+            ),
+            DiagnosticKind::MissingPatternType { name, container } => write!(
+                f, "The type name '{name}' does not exist in the type '{container}'"
+            ),
+            DiagnosticKind::OpenConstantPattern { from, to } => write!(
+                f, "An expression of type '{from}' cannot be handled by a pattern of type '{to}'. Please use language version '8.0' or greater to match an open type with a constant pattern."
+            ),
+            DiagnosticKind::NullStringPattern { ty } => write!(
+                f, "A string 'null' constant is not supported as a pattern for '{ty}'. Use an empty string instead."
+            ),
+            DiagnosticKind::MissingCompilerMember { member } => {
+                write!(f, "Missing compiler required member '{member}'")
+            }
+            DiagnosticKind::SwitchMissingCase(pattern) => write!(
+                f, "The switch expression does not handle all possible values of its input type (it is not exhaustive). For example, the pattern '{pattern}' is not covered."
+            ),
+            DiagnosticKind::SwitchMissingEnumValue(pattern) => write!(
+                f, "The switch expression does not handle some values of its input type (it is not exhaustive) involving an unnamed enum value. For example, the pattern '{pattern}' is not covered."
+            ),
+            DiagnosticKind::SwitchMissingNull(pattern) => write!(
+                f, "The switch expression does not handle some null inputs (it is not exhaustive). For example, the pattern '{pattern}' is not covered."
+            ),
+            DiagnosticKind::SwitchGuardedCase(pattern) => write!(
+                f, "The switch expression does not handle all possible values of its input type (it is not exhaustive). For example, the pattern '{pattern}' is not covered. However, a pattern with a 'when' clause might successfully match this value."
+            ),
+            DiagnosticKind::SwitchGuardedNull(pattern) => write!(
+                f, "The switch expression does not handle some null inputs (it is not exhaustive). For example, the pattern '{pattern}' is not covered. However, a pattern with a 'when' clause might successfully match this value."
+            ),
+            DiagnosticKind::MissingCompilerRequiredMember(member) => {
+                write!(f, "Missing compiler required member '{member}'")
+            }
+            DiagnosticKind::InvalidIteratorReturnType { member, ty } => write!(
+                f, "The body of '{member}' cannot be an iterator block because '{ty}' is not an iterator interface type"
+            ),
+            DiagnosticKind::IteratorRequiresAsync { member, ty } => write!(
+                f, "Method '{member}' with an iterator block must be 'async' to return '{ty}'"
+            ),
+            DiagnosticKind::IteratorByRefParameter => f.write_str("Iterators cannot have ref, in or out parameters"),
+            DiagnosticKind::IteratorVariableArguments => f.write_str("__arglist is not allowed in the parameter list of iterators"),
+            DiagnosticKind::IteratorByRefReturn(member) => write!(
+                f, "The body of '{member}' cannot be an iterator block because '{member}' returns by reference"
+            ),
+            DiagnosticKind::YieldInLambda => {
+                f.write_str("The yield statement cannot be used inside an anonymous method or lambda expression")
+            }
+            DiagnosticKind::ReturnInIterator => f.write_str(
+                "Cannot return a value from an iterator. Use the yield return statement to return a value, \
+                 or yield break to end the iteration.",
+            ),
+            DiagnosticKind::YieldInFinally => f.write_str("Cannot yield in the body of a finally clause"),
+            DiagnosticKind::YieldInTryWithCatch => {
+                f.write_str("Cannot yield a value in the body of a try block with a catch clause")
+            }
+            DiagnosticKind::YieldInCatch => f.write_str("Cannot yield a value in the body of a catch clause"),
+            DiagnosticKind::IteratorPointerParameter => f.write_str("Iterators cannot have pointer type parameters"),
+            DiagnosticKind::IteratorStorage(ty) => write!(
+                f, "Instance of type '{ty}' cannot be preserved across 'await' or 'yield' boundary."
+            ),
+            DiagnosticKind::IteratorRefStruct(ty) => write!(
+                f, "Instance of type '{ty}' cannot be used inside a nested function, query expression, iterator block or async method"
+            ),
+            DiagnosticKind::DuplicateMemberInitializer(name) => {
+                write!(f, "Duplicate initialization of member '{name}'")
+            }
+            DiagnosticKind::ReadonlyFieldInitializer { member, type_name } => write!(
+                f, "Members of readonly field '{member}' of type '{type_name}' cannot be assigned with an \
+                    object initializer because it is of a value type"
+            ),
+            DiagnosticKind::InvalidInitializerMember(name) => write!(
+                f, "Member '{name}' cannot be initialized. It is not a field or property."
+            ),
+            DiagnosticKind::InvalidEventAssignment(name) => write!(
+                f, "The event '{name}' can only appear on the left hand side of += or -="
+            ),
+            DiagnosticKind::StaticCollectionAdd(method) => write!(
+                f, "The best overloaded method match for '{method}' has wrong signature for the initializer element. \
+                    The initializable Add must be an accessible instance method."
+            ),
+            DiagnosticKind::InvalidCollectionArguments(method) => write!(
+                f, "The best overloaded Add method '{method}' for the collection initializer has some invalid arguments"
+            ),
+            DiagnosticKind::ByRefCollectionAdd(method) => write!(
+                f, "The best overloaded method match '{method}' for the collection initializer element cannot be used. \
+                    Collection initializer 'Add' methods cannot have ref or out parameters."
             ),
         }
     }

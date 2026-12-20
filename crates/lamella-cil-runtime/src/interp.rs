@@ -447,10 +447,11 @@ impl Vm {
         id
     }
 
-    /// Requests that the scheduler spawn a green thread (under the reserved `id`) running `method`
-    /// with `target` as its receiver (`Null` for a static method). Raised by `Thread.Start`.
-    pub fn request_spawn(&mut self, id: u32, method: MethodId, target: Value, background: bool) {
-        self.thread_op = Some(ThreadOp::Spawn { id, method, target, background });
+    /// Requests that the scheduler spawn a green thread (under the reserved `id`) running the bound methods of
+    /// a delegate in turn: each a `(target, method)` pair, with `Null` for a static method's target. Raised by
+    /// `Thread.Start`.
+    pub fn request_spawn(&mut self, id: u32, invocations: Vec<(Value, MethodId)>, background: bool) {
+        self.thread_op = Some(ThreadOp::Spawn { id, invocations, background });
     }
 
     /// Requests a cooperative yield to the scheduler (`Thread.Yield` / `Thread.Sleep`).
@@ -2337,9 +2338,9 @@ const FOREVER_IDLE_SLICE_MS: u64 = 16;
 /// A scheduler request an intrinsic raises; the scheduler takes it once the running thread pauses.
 #[derive(Debug)]
 enum ThreadOp {
-    /// Spawn a green thread (id `id`) running `method` with `target` as its receiver; `background`
-    /// marks a daemon thread (a `Timer`) the run loop abandons once the foreground threads finish.
-    Spawn { id: u32, method: MethodId, target: Value, background: bool },
+    /// Spawn a green thread (id `id`) running a delegate's bound methods in turn; `background` marks a
+    /// daemon thread (a `Timer`) the run loop abandons once the foreground threads finish.
+    Spawn { id: u32, invocations: Vec<Invocation>, background: bool },
     /// Cooperatively yield the running thread.
     Yield,
     /// Block the running thread until thread `target` completes, or -- with a `deadline` (monotonic
@@ -2555,10 +2556,11 @@ fn idle_wait(threads: &mut [ThreadSlot], vm: &mut Vm, until: Option<u64>) -> boo
     match crate::reactor::block_point(&parks, vm) {
         None => false,
         Some(woken) => {
+            let mut timed_sockets: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
             for slot in threads.iter_mut() {
                 if woken.contains(&slot.id) {
                     if let ThreadState::IoWait(handle, Some(_)) = slot.state {
-                        vm.net_deregister(handle);
+                        timed_sockets.push(handle);
                     }
                     if let ThreadState::BlockedUntil(_) = slot.state {
                         if vm.resolve_lock_deadline(slot.id) {
@@ -2572,6 +2574,11 @@ fn idle_wait(threads: &mut [ThreadSlot], vm: &mut Vm, until: Option<u64>) -> boo
                         vm.record_park_timeout(slot.id);
                     }
                     slot.state = ThreadState::Ready;
+                }
+            }
+            for handle in timed_sockets {
+                if !threads.iter().any(|slot| matches!(slot.state, ThreadState::IoWait(other, _) if other == handle)) {
+                    vm.net_deregister(handle);
                 }
             }
             true
@@ -3306,9 +3313,8 @@ impl Threads {
                     self.cursor = index + 1;
                 }
                 ThreadStatus::Yielded => match vm.take_thread_op() {
-                    Some(ThreadOp::Spawn { id, method, target, background }) => {
-                        let mut session =
-                            Session::new(module, method, delegate_call_args(&target, &[]))?;
+                    Some(ThreadOp::Spawn { id, invocations, background }) => {
+                        let mut session = Session::of_delegate(module, vm, invocations)?;
                         if DEBUG {
                             session.breakpoints = self.slots[index].session.breakpoints.clone();
                         }
@@ -3545,15 +3551,58 @@ impl Session {
     /// # Errors
     /// Returns [`Trap::NoSuchMethod`] if `entry` is not a managed method.
     pub fn new(module: &Module, entry: MethodId, args: Vec<Value>) -> Result<Session, Trap> {
-        Ok(Session {
-            frames: alloc::vec![new_frame_cold(module, entry, args)?],
+        Ok(Session::with_entry(new_frame_cold(module, entry, args)?))
+    }
+
+    /// The session of a call of `method` that the runtime makes for managed code, as an intrinsic that
+    /// invokes a method does: the static constructor of the method's type runs first, where it has not run
+    /// yet (ECMA-335 6th ed I.8.9.5), and the call's arguments are roots while it does. A method that the
+    /// runtime implements itself has run when this returns, and the session has its result.
+    ///
+    /// # Errors
+    /// Returns [`Trap::NoSuchMethod`] if the module has no body of `method`, and
+    /// [`Trap::TypeInitializationFailed`] if its type's static constructor has failed before; propagates a
+    /// [`Trap`] from a method that the runtime implements.
+    pub(crate) fn of_call(module: &Module, vm: &mut Vm, method: MethodId, args: Vec<Value>) -> Result<Session, Trap> {
+        if let Some(MethodKind::Intrinsic(func)) = module.method_kind(method) {
+            let mut session = Session::with_entry(waiting_frame(vm, method, (Vec::new(), Vec::new())));
+            call_intrinsic(&mut session.frames, module, vm, method, func, args)?;
+            session.result = Some(session.frames.last_mut().and_then(|frame| frame.stack.pop()));
+            return Ok(session);
+        }
+        let mut session = Session::new(module, method, args)?;
+        push_pending_cctor(&mut session.frames, module, vm, method)?;
+        Ok(session)
+    }
+
+    /// The session of a thread that starts at a delegate over `invocations` (`Thread.Start`): it calls each
+    /// bound method in turn, as the delegate's `Invoke` would, and ends when the last returns.
+    fn of_delegate(module: &Module, vm: &mut Vm, mut invocations: Vec<Invocation>) -> Result<Session, Trap> {
+        let &(_, method) = invocations.first().ok_or(Trap::TypeMismatch(Opcode::Call))?;
+        let entry = match module.method_kind(method) {
+            Some(MethodKind::Managed) => {
+                let (target, _) = invocations.remove(0);
+                let mut frame = new_frame_cold(module, method, delegate_receiver_args(module, vm, method, &target, &[]))?;
+                frame.multicast = (!invocations.is_empty()).then(|| (invocations, Vec::new()));
+                frame
+            }
+            Some(MethodKind::Intrinsic(_)) => waiting_frame(vm, method, (invocations, Vec::new())),
+            None => return Err(Trap::NoSuchMethod(method)),
+        };
+        Ok(Session::with_entry(entry))
+    }
+
+    /// A session about to run `entry`, its one frame.
+    fn with_entry(entry: Frame) -> Session {
+        Session {
+            frames: alloc::vec![entry],
             breakpoints: BTreeMap::new(),
             result: None,
             #[cfg(feature = "exceptions")]
             pause_on_exception: false,
             #[cfg(feature = "exceptions")]
             unhandled_exception: None,
-        })
+        }
     }
 
     /// Sets (and enables) a breakpoint before instruction `instruction` of `method`. Setting
@@ -4050,19 +4099,30 @@ impl Session {
         }
         let Session { frames, result, .. } = self;
         let current = match frames.len() {
-            0 => return Ok(Status::Done(None)),
+            0 => {
+                *result = Some(None);
+                return Ok(Status::Done(None));
+            }
             len => len - 1,
         };
         let (callers, current_frame) = frames.split_at_mut(current);
         let top = &mut current_frame[0];
         let asm = top.context.asm;
         #[cfg(feature = "code-in-place")]
-        let code = match top.context.code {
-            Some(code) => code,
-            None => method_code(module, top.method)?,
-        };
+        let kept = top.context.code;
         #[cfg(not(feature = "code-in-place"))]
-        let code = method_code(module, top.method)?;
+        let kept = None;
+        let code = match kept {
+            Some(code) => code,
+            None => match method_code(module, top.method) {
+                Ok(code) => code,
+                Err(trap) => {
+                    let chain = top.multicast.take().ok_or(trap)?;
+                    drop_top_frame(frames, vm);
+                    return call_bound_methods(frames, module, vm, chain);
+                }
+            },
+        };
         let instruction_ip = top.ip;
         top.fault_ip = instruction_ip;
         #[cfg(not(feature = "code-in-place"))]
@@ -4095,22 +4155,11 @@ impl Session {
             Flow::Next => Ok(Status::Running),
             Flow::Return(value) => {
                 let mut returned = frames.pop();
-                if let Some((rest, params)) = returned.as_mut().and_then(|f| f.multicast.take()) {
-                    if let Some(((target, method), remaining)) = rest.split_first() {
-                        let call_args = delegate_call_args(target, &params);
-                        let (method, remaining) = (*method, remaining.to_vec());
-                        if let Some(finished) = returned {
-                            vm.frame_pool.retire(finished);
-                        }
-                        if frames.len() >= MAX_CALL_DEPTH {
-                            return Err(Trap::CallStackOverflow);
-                        }
-                        let mut next = new_frame(vm, module, method, call_args)?;
-                        next.multicast = Some((remaining, params));
-                        frames.push(next);
-                        push_pending_cctor(frames, module, vm, method)?;
-                        return Ok(Status::Running);
+                if let Some(chain) = returned.as_mut().and_then(|f| f.multicast.take()) {
+                    if let Some(finished) = returned {
+                        vm.frame_pool.retire(finished);
                     }
+                    return call_bound_methods(frames, module, vm, chain);
                 }
                 let returned_object = returned.as_ref().and_then(|frame| frame.new_object);
                 let returned_value_location = returned.as_mut().and_then(|frame| frame.new_value.take());
@@ -4156,49 +4205,10 @@ impl Session {
                     push_pending_cctor(frames, module, vm, method)?;
                     Ok(Status::Running)
                 }
-                Some(MethodKind::Intrinsic(func)) => {
-                    let mut args = args;
-                    run_pending_cctor_nested(module, vm, method, frames, &mut args)?;
-                    if !is_compare_exchange(module, method) {
-                        read_builtin_receiver(frames, vm, module, method, &mut args)?;
-                        deref_byref_args_in_place(frames, vm, &mut args)?;
-                    }
-                    #[cfg(feature = "gc")]
-                    vm.park_frames(core::mem::take(frames));
-                    let outcome = func(vm, module, &args);
-                    #[cfg(feature = "gc")]
-                    {
-                        *frames = vm.unpark_frames();
-                    }
-                    vm.frame_pool.give_values(args);
-                    match outcome {
-                        Ok(result) => {
-                            if let Some(value) = result {
-                                frames
-                                    .last_mut()
-                                    .ok_or(Trap::CallStackOverflow)?
-                                    .stack
-                                    .push(value);
-                            }
-                            Ok(Status::Running)
-                        }
-                        #[cfg(feature = "exceptions")]
-                        Err(trap) => match catchable_fault(
-                            &trap,
-                            module,
-                            vm,
-                            frames.last().map(|frame| frame.method),
-                        ) {
-                            Some(exception) => {
-                                vm.note_unhandled(exception);
-                                raise(frames, module, vm, exception)
-                            }
-                            None => Err(trap),
-                        },
-                        #[cfg(not(feature = "exceptions"))]
-                        Err(trap) => Err(trap),
-                    }
-                }
+                Some(MethodKind::Intrinsic(func)) => match call_intrinsic(frames, module, vm, method, func, args)? {
+                    Called::Returned => Ok(Status::Running),
+                    Called::Raised(status) => Ok(status),
+                },
                 None => Err(Trap::NoSuchMethod(method)),
             },
             Flow::CallVararg {
@@ -4456,6 +4466,13 @@ impl Session {
                 Ok(Status::Running)
             }
             Flow::InitObj { location, kind } => {
+                // A `localloc` buffer holds bytes and no value, so the type's own bytes there are zeroed.
+                if let Location::Stack { .. } = location {
+                    let storage = obj_storage(module, asm, kind).ok_or(Trap::Unsupported(Opcode::Initobj))?;
+                    let width = stack_field_width(module, storage, Opcode::Initobj)?;
+                    write_bytes_at(frames, vm, module, &location, &alloc::vec![0; width as usize], Opcode::Initobj)?;
+                    return Ok(Status::Running);
+                }
                 let value = match declared_variable_kind(frames, module, &location) {
                     // A local or an argument of a recorded number kind zeroes as that kind (ECMA-335 6th ed
                     // III.4.5 and I.12.1.1.1): `initobj int32*` leaves the null pointer.
@@ -4544,24 +4561,134 @@ impl Session {
                 store_stack_indirect(frame, owner, opcode, location, value)?;
                 Ok(Status::Running)
             }
-            Flow::InvokeMulticast {
-                mut invocations,
-                params,
-            } => {
-                if invocations.is_empty() {
-                    return Ok(Status::Running);
-                }
-                let (target, method) = invocations.remove(0);
-                let call_args = delegate_receiver_args(module, vm, method, &target, &params);
-                if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(Trap::CallStackOverflow);
-                }
-                let mut frame = new_frame(vm, module, method, call_args)?;
-                frame.multicast = Some((invocations, params));
-                frames.push(frame);
-                Ok(Status::Running)
+            Flow::InvokeMulticast { invocations, params } => {
+                call_bound_methods(frames, module, vm, (invocations, params))
             }
         }
+    }
+}
+
+/// How a call of one of the runtime's own methods ended ([`call_intrinsic`]).
+enum Called {
+    /// It returned, and what it returned, if anything, is on the top frame's evaluation stack.
+    Returned,
+    /// It raised an exception, which has gone to the frame that handles it.
+    #[cfg_attr(not(feature = "exceptions"), allow(dead_code))]
+    Raised(Status),
+}
+
+/// Calls `method`, which the runtime implements itself as `func`, with `args`. It gets no frame: what it
+/// returns joins the top frame's evaluation stack, and an exception it raises is raised in that frame.
+fn call_intrinsic(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    method: MethodId,
+    func: crate::module::IntrinsicFn,
+    mut args: Vec<Value>,
+) -> Result<Called, Trap> {
+    run_pending_cctor_nested(module, vm, method, frames, &mut args)?;
+    if reads_a_native_int(module, method) {
+        // An `IntPtr` can hold a pointer no instruction converted ([`pop_address`]), and its number is the
+        // pointer's image. The argument is the value itself, so nothing is read through it.
+        if let Some(Value::ByRef(location)) = args.first()
+            && let Some((frame, callers)) = frames.split_last()
+        {
+            args[0] = Value::NativeInt(pointer_image(vm, Some(module), frame, callers.len(), callers, &location.clone())?);
+        }
+    } else if !is_compare_exchange(module, method) {
+        read_builtin_receiver(frames, vm, module, method, &mut args)?;
+        deref_byref_args_in_place(frames, vm, &mut args)?;
+    }
+    #[cfg(feature = "gc")]
+    vm.park_frames(core::mem::take(frames));
+    let outcome = func(vm, module, &args);
+    #[cfg(feature = "gc")]
+    {
+        *frames = vm.unpark_frames();
+    }
+    vm.frame_pool.give_values(args);
+    match outcome {
+        Ok(result) => {
+            if let Some(value) = result {
+                frames.last_mut().ok_or(Trap::CallStackOverflow)?.stack.push(value);
+            }
+            Ok(Called::Returned)
+        }
+        #[cfg(feature = "exceptions")]
+        Err(trap) => {
+            if frames.last().is_some_and(|frame| frame.method == method) {
+                drop_top_frame(frames, vm);
+            }
+            match catchable_fault(&trap, module, vm, frames.last().map(|frame| frame.method)) {
+                Some(exception) => {
+                    vm.note_unhandled(exception);
+                    raise(frames, module, vm, exception).map(Called::Raised)
+                }
+                None => Err(trap),
+            }
+        }
+        #[cfg(not(feature = "exceptions"))]
+        Err(trap) => Err(trap),
+    }
+}
+
+/// Calls the methods of a combined delegate in the order of its list, each with the same arguments (ECMA-335 6th ed
+/// I.8.9.3), up to the first that has a body: that one's frame keeps the rest of the list, and its return comes back
+/// here. What the last one returns is what the delegate's `Invoke` returns, and what the others return is dropped. An
+/// exception that one of them raises ends the call, and the rest are not called.
+///
+/// One of the runtime's own methods runs at once, with no frame of its own. While it runs, a frame under its id
+/// ([`waiting_frame`]) keeps the rest of the list.
+fn call_bound_methods(frames: &mut Vec<Frame>, module: &Module, vm: &mut Vm, chain: Multicast) -> Result<Status, Trap> {
+    let (mut invocations, mut params) = chain;
+    loop {
+        if invocations.is_empty() {
+            return Ok(Status::Running);
+        }
+        let (target, method) = invocations.remove(0);
+        let args = delegate_receiver_args(module, vm, method, &target, &params);
+        if frames.len() >= MAX_CALL_DEPTH {
+            return Err(Trap::CallStackOverflow);
+        }
+        let Some(MethodKind::Intrinsic(func)) = module.method_kind(method) else {
+            let mut frame = new_frame(vm, module, method, args)?;
+            frame.multicast = (!invocations.is_empty()).then(|| (invocations, params));
+            frames.push(frame);
+            push_pending_cctor(frames, module, vm, method)?;
+            return Ok(Status::Running);
+        };
+        let last = invocations.is_empty();
+        if !last {
+            let waiting = waiting_frame(vm, method, (invocations, params));
+            frames.push(waiting);
+        }
+        if let Called::Raised(status) = call_intrinsic(frames, module, vm, method, func, args)? {
+            return Ok(status);
+        }
+        if last || vm.has_thread_op() {
+            return Ok(Status::Running);
+        }
+        let chain = frames.last_mut().and_then(|frame| frame.multicast.take());
+        drop_top_frame(frames, vm);
+        (invocations, params) = chain.ok_or(Trap::StackUnderflow)?;
+    }
+}
+
+/// The frame that keeps the rest of a combined delegate's list, `chain`, while `method`, one of the runtime's own
+/// methods, is called. A collection during that call finds the targets and the arguments through it, and what the method
+/// returns goes onto its evaluation stack and is dropped with it. It has no code: where the method made its thread wait,
+/// the thread's next step finds it on top and calls the next method of the list.
+fn waiting_frame(vm: &mut Vm, method: MethodId, chain: Multicast) -> Frame {
+    let mut frame = vm.frame_pool.revive(method, MethodContext::NONE, Vec::new());
+    frame.multicast = Some(chain);
+    frame
+}
+
+/// Takes the top frame off the call stack and gives its buffers back.
+fn drop_top_frame(frames: &mut Vec<Frame>, vm: &mut Vm) {
+    if let Some(finished) = frames.pop() {
+        vm.frame_pool.retire(finished);
     }
 }
 
@@ -6018,11 +6145,12 @@ fn variable_bytes_pair(module: Option<&Module>, method: MethodId, frame_index: u
 }
 
 /// Whether the storage `location` points into holds bytes that a typed access reads and writes: a
-/// local or an argument whose declared kind is a number, or an array whose elements are packed.
+/// local or an argument whose declared kind is a number, an array whose elements are packed, a
+/// string's characters, or a `localloc` buffer.
 fn holds_bytes(frames: &[Frame], vm: &Vm, module: &Module, location: &Location) -> bool {
     match *location {
         Location::Element { array, .. } => vm.heap().packed_array_bytes(array).is_some(),
-        Location::StringChar { .. } => true,
+        Location::StringChar { .. } | Location::Stack { .. } => true,
         _ => declared_number_variable(frames, module, location).is_some(),
     }
 }
@@ -6316,12 +6444,17 @@ fn obj_access(frames: &[Frame], vm: &Vm, module: &Module, asm: u8, location: &Lo
 }
 
 /// `len` bytes of the storage `location` points into, from the pointer on: a variable's declared bytes
-/// ([`declared_slot_bits`]), a struct variable's ([`struct_variable_bytes`]), a packed array's, or an
-/// object's, a static's or an array of structs' ([`object_bytes`]), in the target's byte order
-/// (ECMA-335 6th ed I.12.6.3). A read past the storage, or of a variable holding
+/// ([`declared_slot_bits`]), a struct variable's ([`struct_variable_bytes`]), a packed array's, a
+/// `localloc` buffer's, or an object's, a static's or an array of structs' ([`object_bytes`]), in the
+/// target's byte order (ECMA-335 6th ed I.12.6.3). A read past the storage, or of a variable holding
 /// a value that has no bytes here, is refused as `opcode`.
 fn bytes_at(frames: &[Frame], vm: &Vm, module: &Module, location: &Location, len: usize, opcode: Opcode) -> Result<Vec<u8>, Trap> {
     let refused = || Trap::Unsupported(opcode);
+    if let Location::Stack { frame, buffer, offset } = *location {
+        let bytes = frames.get(frame).and_then(|frame| frame.buffers.get(buffer)).ok_or_else(refused)?;
+        let start = offset as usize;
+        return bytes.get(start..start.checked_add(len).ok_or_else(refused)?).map(<[u8]>::to_vec).ok_or_else(refused);
+    }
     if let Location::Element { array, index, byte_offset } = *location
         && let Some((bytes, element)) = vm.heap().packed_array_bytes(array)
     {
@@ -6354,11 +6487,18 @@ fn bytes_at(frames: &[Frame], vm: &Vm, module: &Module, location: &Location, len
 /// Writes `bytes` into the storage `location` points into, from the pointer on, keeping the bytes it
 /// does not cover: into a variable's declared bytes, which the variable then holds as its declared
 /// kind ([`declared_slot_value`]), into a struct variable's, which it then holds as the struct they
-/// make ([`set_struct_variable_bytes`]), into a packed array's, or into an object's, a static's or an
-/// array of structs' ([`write_object_bytes`]). A write past the storage, or into a
-/// variable holding a value that has no bytes here, is refused as `opcode` and changes nothing.
+/// make ([`set_struct_variable_bytes`]), into a packed array's, into a `localloc` buffer's, or into an
+/// object's, a static's or an array of structs' ([`write_object_bytes`]). A write past the storage, or
+/// into a variable holding a value that has no bytes here, is refused as `opcode` and changes nothing.
 fn write_bytes_at(frames: &mut [Frame], vm: &mut Vm, module: &Module, location: &Location, bytes: &[u8], opcode: Opcode) -> Result<(), Trap> {
     let refused = || Trap::Unsupported(opcode);
+    if let Location::Stack { frame, buffer, offset } = *location {
+        let storage = frames.get_mut(frame).and_then(|frame| frame.buffers.get_mut(buffer)).ok_or_else(refused)?;
+        let start = offset as usize;
+        let end = start.checked_add(bytes.len()).ok_or_else(refused)?;
+        storage.get_mut(start..end).ok_or_else(refused)?.copy_from_slice(bytes);
+        return Ok(());
+    }
     if let Location::Element { array, index, byte_offset } = *location
         && let Some((storage, element)) = vm.heap_mut().packed_array_bytes_mut(array)
     {
@@ -6811,6 +6951,7 @@ mod intrinsic_ids {
 
     pub(super) const OBJECT_TO_STRING: u32 = intrinsic_id("object_to_string");
     pub(super) const INTERLOCKED_COMPARE_EXCHANGE: u32 = intrinsic_id("interlocked_compare_exchange");
+    pub(super) const INTPTR_TO_RAW_VALUE: u32 = intrinsic_id("intptr_to_raw_value");
     pub(super) const STRING_CTOR_CHAR_PTR: u32 = intrinsic_id("string_ctor_char_ptr");
     pub(super) const STRING_CTOR_CHAR_PTR_RANGE: u32 = intrinsic_id("string_ctor_char_ptr_range");
     pub(super) const STRING_CTOR_CHAR_ARRAY: u32 = intrinsic_id("string_ctor_char_array");
@@ -6835,6 +6976,18 @@ fn is_compare_exchange(module: &Module, method: MethodId) -> bool {
 
 #[cfg(not(feature = "bcl"))]
 fn is_compare_exchange(_module: &Module, _method: MethodId) -> bool {
+    false
+}
+
+/// Whether `method` is the class library's bridge from an `IntPtr` or a `UIntPtr` to its number, which takes
+/// the value and not a pointer to it. Always `false` without the `bcl` intrinsics.
+#[cfg(feature = "bcl")]
+fn reads_a_native_int(module: &Module, method: MethodId) -> bool {
+    module.intrinsic_id(method) == Some(intrinsic_ids::INTPTR_TO_RAW_VALUE)
+}
+
+#[cfg(not(feature = "bcl"))]
+fn reads_a_native_int(_module: &Module, _method: MethodId) -> bool {
     false
 }
 
@@ -6873,6 +7026,19 @@ fn string_value_ctor_form(module: &Module, method: MethodId) -> Option<StringVal
         intrinsic_ids::STRING_CTOR_CHAR_REPEAT => Some(StringValueCtor::Repeat),
         _ => None,
     }
+}
+
+/// The string that `ctor` makes of `args`, where it is one of the String constructors the runtime implements: what
+/// `ConstructorInfo.Invoke` of it answers, for such a constructor has no body to run on an object allocated before it.
+#[cfg(all(feature = "bcl", feature = "reflection"))]
+pub(crate) fn string_constructed(
+    vm: &mut Vm,
+    module: &Module,
+    ctor: MethodId,
+    args: &[Value],
+) -> Option<Result<crate::object::ObjectRef, Trap>> {
+    let form = string_value_ctor_form(module, ctor)?;
+    Some(build_string_value(vm, args, form))
 }
 
 /// The three SAFE String constructors, by the shape of their arguments.
@@ -6952,32 +7118,26 @@ fn set_slot(slots: &mut Vec<Value>, slot: usize, value: Value) {
     slots[slot] = value;
 }
 
-/// Builds a delegate invocation's arguments: the bound target (if any) ahead of the
-/// shared parameters -- an instance method receives `this`, a static method does not.
-fn delegate_call_args(target: &Value, params: &[Value]) -> Vec<Value> {
-    let mut call_args = Vec::with_capacity(params.len() + 1);
-    if !matches!(target, Value::Null) {
-        call_args.push(target.clone());
-    }
-    call_args.extend_from_slice(params);
-    call_args
-}
-
-/// The argument list for invoking a delegate's bound `method` on `target`: `delegate_call_args`
-/// prepends the bound target as `this`, then -- for a delegate over a VALUE-TYPE instance method,
-/// whose receiver was boxed at delegate construction -- the box reference is replaced with a
+/// The argument list for invoking a delegate's bound `method` on `target`: the bound target, if
+/// any, ahead of the shared `params`, for an instance method receives `this` and a static one does
+/// not. For a delegate over a VALUE-TYPE instance method,
+/// whose receiver was boxed at delegate construction, the box reference is replaced with a
 /// managed pointer INTO the box. The value type's own method takes `this` as a managed pointer
 /// (ECMA-335 III.4.2, the `unbox` a `box` callvirt-ed to its value type's method reduces to), so
 /// the body reads the boxed value through `this` (`ldarg.0; ldfld` / `ldind`). This mirrors the
 /// ordinary boxed-callvirt path; a reference-type target keeps its object `this`.
-fn delegate_receiver_args(
+pub(crate) fn delegate_receiver_args(
     module: &Module,
     vm: &Vm,
     method: MethodId,
     target: &Value,
     params: &[Value],
 ) -> Vec<Value> {
-    let mut args = delegate_call_args(target, params);
+    let mut args = Vec::with_capacity(params.len() + 1);
+    if !matches!(target, Value::Null) {
+        args.push(target.clone());
+    }
+    args.extend_from_slice(params);
     if module.method_declares_value_type(method) {
         if let Some(&Value::Object(reference)) = args.first() {
             if vm.heap().boxed_type_token(reference).is_some() {
@@ -7312,92 +7472,10 @@ struct FaultIdentity {
 /// fault's text is a constant and stays borrowed.
 #[cfg(feature = "exceptions")]
 fn fault_exception(trap: &Trap) -> Option<(Cow<'static, str>, &'static [&'static str])> {
-    const ARITHMETIC: &[&str] = &[
-        "System.DivideByZeroException",
-        "System.ArithmeticException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const OVERFLOW: &[&str] = &[
-        "System.OverflowException",
-        "System.ArithmeticException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const NULL_REF: &[&str] = &[
-        "System.NullReferenceException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const OUT_OF_MEMORY: &[&str] = &[
-        "System.OutOfMemoryException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const INDEX_OOB: &[&str] = &[
-        "System.IndexOutOfRangeException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const ARG_OOR: &[&str] = &[
-        "System.ArgumentOutOfRangeException",
-        "System.ArgumentException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const INVALID_CAST: &[&str] = &[
-        "System.InvalidCastException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const ARRAY_MISMATCH: &[&str] = &[
-        "System.ArrayTypeMismatchException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const ARGUMENT: &[&str] = &[
-        "System.ArgumentException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const SYNC_LOCK: &[&str] = &[
-        "System.Threading.SynchronizationLockException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const MISSING_METHOD: &[&str] = &[
-        "System.MissingMethodException",
-        "System.MissingMemberException",
-        "System.MemberAccessException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const MISSING_FIELD: &[&str] = &[
-        "System.MissingFieldException",
-        "System.MissingMemberException",
-        "System.MemberAccessException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
-    const ENCODER_FALLBACK: &[&str] = &[
-        "System.Text.EncoderFallbackException",
-        "System.ArgumentException",
-        "System.SystemException",
-        "System.Exception",
-        "System.Object",
-    ];
+    use crate::exception::{
+        ARG_OOR, ARGUMENT, ARRAY_MISMATCH, DIVIDE_BY_ZERO, ENCODER_FALLBACK, INDEX_OOB, INVALID_CAST, MISSING_FIELD,
+        MISSING_METHOD, NULL_REF, OUT_OF_MEMORY, OVERFLOW, SYNC_LOCK,
+    };
     if let Trap::EncoderFallback {
         char_unknown,
         index,
@@ -7411,7 +7489,7 @@ fn fault_exception(trap: &Trap) -> Option<(Cow<'static, str>, &'static [&'static
         ));
     }
     let (text, chain): (&str, &[&str]) = match trap {
-        Trap::DivideByZero => ("Attempted to divide by zero.", ARITHMETIC),
+        Trap::DivideByZero => ("Attempted to divide by zero.", DIVIDE_BY_ZERO),
         Trap::NullReference => (
             "Object reference not set to an instance of an object.",
             NULL_REF,
@@ -7450,15 +7528,6 @@ fn fault_exception(trap: &Trap) -> Option<(Cow<'static, str>, &'static [&'static
     Some((Cow::Borrowed(text), chain))
 }
 
-/// The base chain of the wrapper a failed type initializer raises, leaf-first to `System.Object`.
-#[cfg(feature = "exceptions")]
-const TYPE_INIT: &[&str] = &[
-    "System.TypeInitializationException",
-    "System.SystemException",
-    "System.Exception",
-    "System.Object",
-];
-
 /// If `method` is a type initializer that is unwinding, poisons its type and returns the
 /// `TypeInitializationException` to propagate in place of `exception`; otherwise returns
 /// `exception` unchanged.
@@ -7490,13 +7559,13 @@ fn poison_failed_type(
     let wrapper = vm.heap_mut().alloc_instance(EXTERNAL_TYPE_ID, Vec::new());
     let text = vm.heap_mut().alloc_text(&message);
     vm.set_exception_message(wrapper, text);
-    let chain: Vec<u32> = TYPE_INIT
+    let chain: Vec<u32> = crate::exception::TYPE_INIT
         .iter()
         .copied()
         .map(crate::exception::exception_tag)
         .collect();
-    let type_handle = TYPE_INIT.first().and_then(|leaf| module.type_handle_by_name(leaf));
-    let type_name = TYPE_INIT.first().copied().unwrap_or_default();
+    let type_handle = crate::exception::TYPE_INIT.first().and_then(|leaf| module.type_handle_by_name(leaf));
+    let type_name = crate::exception::TYPE_INIT.first().copied().unwrap_or_default();
     vm.set_exception_identity(wrapper, FaultIdentity { chain, type_handle, type_name, raised_in: None });
     vm.set_exception_inner(wrapper, exception);
     vm.note_cctor_failed(type_id, wrapper);
@@ -7522,6 +7591,10 @@ fn catchable_fault(
         return vm.raised_in_nested_run.take();
     }
     let (text, chain_names) = fault_exception(trap)?;
+    debug_assert!(
+        crate::exception::RAISED_EXCEPTIONS.contains(&chain_names),
+        "a loader and the trim hold only the raised types listed: {chain_names:?}"
+    );
     let chain: Vec<u32> = chain_names
         .iter()
         .copied()
@@ -8078,7 +8151,9 @@ fn step(
             let result = match stack_pointer_arithmetic(vm.heap(), opcode, &a, &b)? {
                 Some(pointer) => pointer,
                 None if matches!(a, Value::ByRef(_)) || matches!(b, Value::ByRef(_)) => {
-                    match field_pointer_arithmetic(module, vm, opcode, &a, &b)? {
+                    let method = frame.method;
+                    let method_of = |index: usize| if index == frame_index { Some(method) } else { callers.get(index).map(|frame| frame.method) };
+                    match field_pointer_arithmetic(module, &method_of, vm, opcode, &a, &b)? {
                         Some(pointer) => pointer,
                         None if matches!((&a, &b), (Value::ByRef(left), Value::ByRef(right))
                             if pointer_storage(left) == pointer_storage(right)) =>
@@ -8424,7 +8499,7 @@ fn step(
                             return Ok(Flow::Next);
                         }
                         if module.is_enum_by_handle(handle) {
-                            let string = vm.heap_mut().alloc_text(&value.to_string());
+                            let string = vm.heap_mut().alloc_text(&module.enum_value_text(handle, value));
                             frame.stack.push(Value::Object(string));
                             return Ok(Flow::Next);
                         }
@@ -8432,7 +8507,8 @@ fn step(
                     if unread && module.is_enum_by_handle(handle) {
                         return Err(Trap::Unsupported(Opcode::Callvirt));
                     }
-                    if let Some(name) = module.type_name_by_handle(handle) {
+                    let full_name = module.type_id_by_handle(handle).and_then(|type_id| module.type_full_name(type_id));
+                    if let Some(name) = full_name.or_else(|| module.type_name_by_handle(handle)) {
                         let string = vm.heap_mut().alloc_text(name);
                         frame.stack.push(Value::Object(string));
                         return Ok(Flow::Next);
@@ -8500,8 +8576,10 @@ fn step(
         Opcode::Ldvirtftn => {
             let module = module.ok_or(Trap::Unsupported(Opcode::Ldvirtftn))?;
             let token = token_operand(instruction)?;
-            let this = object_ref(frame.pop()?, Opcode::Ldvirtftn)?;
-            let runtime_type = receiver_type_id(module, vm, this);
+            let runtime_type = match frame.pop()? {
+                Value::NativeInt(handle) => reflection_class_of(module, handle as u64),
+                this => receiver_type_id(module, vm, object_ref(this, Opcode::Ldvirtftn)?),
+            };
             let sig_key = module.call_target(asm, token).map(|(key, _)| key);
             let explicit_override =
                 runtime_type.and_then(|type_id| module.explicit_override(asm, type_id, token));
@@ -8644,7 +8722,15 @@ fn step(
                 .saturating_sub(1);
             let args = take_args_pooled(frame, vm, param_count)?;
             if module.is_value_type_ctor(asm, token) {
-                let zero = Value::Struct(defaults.into_boxed_slice());
+                // A type with no instance fields is either a built-in value type, whose zero is the
+                // primitive or native int the virtual machine carries it as (ECMA-335 6th ed I.8.2.2), or a
+                // struct declared empty, whose zero is the empty struct; the name tells them apart, as it
+                // does for `initobj` (`zero_of_type`).
+                let zero = if defaults.is_empty() {
+                    module.primitive_zero_of_type(type_id).unwrap_or_else(|| Value::Struct(Default::default()))
+                } else {
+                    Value::Struct(defaults.into_boxed_slice())
+                };
                 let temporary = vm.heap_mut().alloc_boxed(asm_key(asm, token.0), zero);
                 return Ok(Flow::NewValueObj {
                     ctor,
@@ -8666,7 +8752,7 @@ fn step(
             let slot = module
                 .field_slot(asm, token)
                 .ok_or_else(|| unresolved_field(module, asm, token))?;
-            match frame.pop()? {
+            match pop_address(frame, vm, Some(module), frame_index)? {
                 Value::Object(object) => {
                     let value = vm
                         .heap()
@@ -8705,7 +8791,7 @@ fn step(
             } else {
                 value
             };
-            match frame.pop()? {
+            match pop_address(frame, vm, Some(module), frame_index)? {
                 Value::Object(object) => {
                     if !vm.heap_mut().set_instance_field(object, slot, value) {
                         return Err(Trap::FieldSlotMissing { field: token, slot });
@@ -8729,7 +8815,7 @@ fn step(
             let slot = module
                 .field_slot(asm, token)
                 .ok_or_else(|| unresolved_field(module, asm, token))?;
-            match frame.pop()? {
+            match pop_address(frame, vm, Some(module), frame_index)? {
                 Value::Object(object) => {
                     frame
                         .stack
@@ -8796,7 +8882,7 @@ fn step(
         }
         Opcode::Initobj => {
             let token = token_operand(instruction)?;
-            match frame.pop()? {
+            match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(location) => {
                     let location = match module {
                         Some(module) => {
@@ -8814,7 +8900,7 @@ fn step(
                 _ => return Err(Trap::TypeMismatch(Opcode::Initobj)),
             }
         }
-        Opcode::Ldobj => match frame.pop()? {
+        Opcode::Ldobj => match pop_address(frame, vm, module, frame_index)? {
             Value::ByRef(location) => return Ok(Flow::LoadObj { location, opcode, token: token_operand(instruction)? }),
             other @ (Value::Struct(_) | Value::Object(_)) => frame.stack.push(other),
             Value::Null => return Err(Trap::NullReference),
@@ -8822,7 +8908,7 @@ fn step(
         },
         Opcode::Stobj => {
             let value = frame.pop()?;
-            match frame.pop()? {
+            match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(location) => return Ok(Flow::StoreObj { location, value, opcode, token: token_operand(instruction)? }),
                 Value::Null => return Err(Trap::NullReference),
                 _ => return Err(Trap::TypeMismatch(Opcode::Stobj)),
@@ -8833,12 +8919,12 @@ fn step(
         // III.4.4), and a struct starts where the struct holding it starts (II.10.1.2).
         Opcode::Cpobj => {
             let token = token_operand(instruction)?;
-            let src = match frame.pop()? {
+            let src = match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(location) => location,
                 Value::Null => return Err(Trap::NullReference),
                 _ => return Err(Trap::TypeMismatch(Opcode::Cpobj)),
             };
-            let dest = match frame.pop()? {
+            let dest = match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(dest) => dest,
                 Value::Null => return Err(Trap::NullReference),
                 _ => return Err(Trap::TypeMismatch(Opcode::Cpobj)),
@@ -8872,7 +8958,7 @@ fn step(
         | Opcode::LdindI
         | Opcode::LdindR4
         | Opcode::LdindR8
-        | Opcode::LdindRef => match frame.pop()? {
+        | Opcode::LdindRef => match pop_address(frame, vm, module, frame_index)? {
             Value::ByRef(Location::Stack {
                 frame: owner,
                 buffer,
@@ -8906,7 +8992,7 @@ fn step(
         // ([`stored_at_instruction_width`]); the others store the value as it is.
         Opcode::StindI1 | Opcode::StindI2 => {
             let value = frame.pop()?;
-            match frame.pop()? {
+            match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(Location::Stack {
                     frame: owner,
                     buffer,
@@ -8943,7 +9029,7 @@ fn step(
         | Opcode::StindR8
         | Opcode::StindRef => {
             let value = frame.pop()?;
-            match frame.pop()? {
+            match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(Location::Stack {
                     frame: owner,
                     buffer,
@@ -9087,7 +9173,7 @@ fn step(
                 frame.stack.push(Value::ByRef(Location::Boxed { object }));
                 return Ok(Flow::Next);
             }
-            let reference = object_ref(frame.pop()?, Opcode::Unbox)?;
+            let reference = unboxed_object(frame.pop()?, Opcode::Unbox)?;
             if !unbox_matches(module, asm, vm, reference, token) {
                 return Err(Trap::InvalidCast);
             }
@@ -9111,17 +9197,7 @@ fn step(
             // knows to be a reference type takes this path; one it cannot resolve might be a value type.
             if is_value_type_operand(module, asm, token) == Some(false) {
                 let value = frame.pop()?;
-                // A value this runtime models as a number is an object to the program: a `System.Type` value is
-                // the handle of the type it stands for, and a reflection member's value, such as a `MethodInfo`
-                // or a `FieldInfo`, the member's handle. This runtime's cast test does not see such a value as
-                // an object, so the value is refused at a reference type rather than answered with an
-                // InvalidCastException, but for a `System.Type` value at a reference type the module names that
-                // a `System.Type` is no instance of: there castclass throws InvalidCastException (ECMA-335 6th ed
-                // III.4.3), and so does this.
-                if !matches!(value, Value::Null | Value::Object(_)) {
-                    if is_a_type_value_no_instance_of(module, asm, &value, token) {
-                        return Err(Trap::InvalidCast);
-                    }
+                if !matches!(value, Value::Null | Value::Object(_) | Value::NativeInt(_)) {
                     return Err(Trap::TypeMismatch(Opcode::UnboxAny));
                 }
                 if !cast_matches(module, asm, vm, &value, token) {
@@ -9130,7 +9206,7 @@ fn step(
                 frame.stack.push(value);
                 return Ok(Flow::Next);
             }
-            let reference = object_ref(frame.pop()?, Opcode::UnboxAny)?;
+            let reference = unboxed_object(frame.pop()?, Opcode::UnboxAny)?;
             match vm.heap().boxed_value(reference) {
                 // A box: its value, where the box's type may be unboxed as the operand type
                 // (`unbox_matches`); InvalidCastException where it may not.
@@ -9222,7 +9298,7 @@ fn step(
             let len = vm.heap().array_len(array).ok_or(Trap::NullReference)?;
             let index = bounded_index(index, len)?;
             if matches!(instruction.opcode, Opcode::StelemRef | Opcode::Stelem) {
-                if let (Value::Object(_), Some(element_type)) =
+                if let (Value::Object(_) | Value::NativeInt(_), Some(element_type)) =
                     (&value, vm.heap().array_element_type(array))
                 {
                     let exact_element = instruction.opcode == Opcode::Stelem
@@ -9230,7 +9306,9 @@ fn step(
                             token_operand(instruction)
                                 .is_ok_and(|token| array_element_is(module, element_type, asm, token))
                         });
-                    if element_type != 0 && !exact_element {
+                    let number = matches!(value, Value::NativeInt(_))
+                        && !module.is_some_and(|module| holds_references(module, element_type));
+                    if element_type != 0 && !exact_element && !number {
                         let element_asm = (element_type >> 32) as u8;
                         let element_token = Token((element_type & 0xFFFF_FFFF) as u32);
                         let matches = module.is_some_and(|module| {
@@ -9334,12 +9412,15 @@ fn step(
                 } => {
                     let expected = asm_key(asm, token.0);
                     let matches = type_token == expected
-                        || matches!(
-                            module.and_then(|m| m
-                                .type_name_by_handle(type_token)
-                                .zip(m.type_name_by_handle(expected))),
-                            Some((actual, wanted)) if actual == wanted
-                        );
+                        || module.is_some_and(|m| {
+                            match m.type_id_by_handle(type_token).zip(m.type_id_by_handle(expected)) {
+                                Some((actual, wanted)) => actual == wanted,
+                                None => m
+                                    .type_name_by_handle(type_token)
+                                    .zip(m.type_name_by_handle(expected))
+                                    .is_some_and(|(actual, wanted)| actual == wanted),
+                            }
+                        });
                     if !matches {
                         return Err(Trap::InvalidCast);
                     }
@@ -9383,7 +9464,7 @@ fn step(
         Opcode::Initblk => {
             let size = block_size(frame.pop()?)?;
             let value = block_byte(frame.pop()?);
-            match frame.pop()? {
+            match pop_address(frame, vm, module, frame_index)? {
                 Value::ByRef(Location::Stack {
                     frame: owner,
                     buffer,
@@ -9409,8 +9490,8 @@ fn step(
         }
         Opcode::Cpblk => {
             let size = block_size(frame.pop()?)?;
-            let source = frame.pop()?;
-            match (frame.pop()?, source) {
+            let source = pop_address(frame, vm, module, frame_index)?;
+            match (pop_address(frame, vm, module, frame_index)?, source) {
                 (
                     Value::ByRef(Location::Stack {
                         frame: dest_owner,
@@ -10045,9 +10126,13 @@ fn stack_pointer_arithmetic(
 /// fields, which C# may form without dereferencing (a loop's end pointer). `pointer - pointer`
 /// between two field addresses of one object is their distance in bytes. Any other byte -- inside
 /// a field, on a struct-typed field, outside the object -- is refused by name rather than
-/// addressed whole. The fields walked are a class instance's and a boxed struct's.
+/// addressed whole. The fields walked are a class instance's, a boxed struct's, and those of a
+/// struct held in an object's field, a static, an array element or another struct, whose type is
+/// the declared one ([`declared_storage_at`]). A struct held in a local or an argument is walked
+/// as the bytes of that variable before this is asked ([`as_variable_bytes`]).
 fn field_pointer_arithmetic(
     module: Option<&Module>,
+    method_of: &impl Fn(usize) -> Option<MethodId>,
     vm: &Vm,
     opcode: Opcode,
     a: &Value,
@@ -10062,9 +10147,9 @@ fn field_pointer_arithmetic(
         if let (Value::ByRef(la), Value::ByRef(lb)) = (a, b) {
             if is_field_address(la) && is_field_address(lb) {
                 let module = module.ok_or(Trap::TypeMismatch(opcode))?;
-                let (container_a, at_a) = field_walk_start(module, vm, la)?;
-                let (container_b, at_b) = field_walk_start(module, vm, lb)?;
-                if container_a.object != container_b.object {
+                let (_, at_a) = field_walk_start(module, method_of, vm, la)?;
+                let (_, at_b) = field_walk_start(module, method_of, vm, lb)?;
+                if !in_one_container(vm.heap(), la, lb) {
                     return Err(Trap::TypeMismatch(opcode));
                 }
                 return Ok(Some(Value::NativeInt(i64::from(at_a) - i64::from(at_b))));
@@ -10080,7 +10165,7 @@ fn field_pointer_arithmetic(
         return Ok(None);
     };
     let module = module.ok_or(Trap::TypeMismatch(opcode))?;
-    let (container, start) = field_walk_start(module, vm, location)?;
+    let (container, start) = field_walk_start(module, method_of, vm, location)?;
     let signed = if sub { delta.wrapping_neg() } else { delta };
     let name = || module.type_full_name(container.owner).unwrap_or("<unknown>");
     let target = i64::from(start) + signed;
@@ -10097,7 +10182,7 @@ fn field_pointer_arithmetic(
                 layout.end()
             )))
         })?;
-    if matches!(container.fields.get(slot), Some(Value::Struct(_))) {
+    if container.holds_struct(module, slot) {
         return Err(Trap::FieldPointerWalk(Cow::Owned(alloc::format!(
             "pointer arithmetic moved the address of a field of `{}` to the struct-typed field at \
              byte {target}; the interpreter cannot reach the fields inside it through that pointer",
@@ -10123,55 +10208,80 @@ fn is_field_address(location: &Location) -> bool {
     matches!(location, Location::Field { .. } | Location::Nested { .. })
 }
 
+/// Whether the fields whose addresses `a` and `b` are lie in one object or one struct value.
+fn in_one_container(heap: &Heap, a: &Location, b: &Location) -> bool {
+    match (a, b) {
+        (Location::Field { object: x, .. }, Location::Field { object: y, .. }) => x == y,
+        (Location::Nested { base: x, .. }, Location::Nested { base: y, .. }) => same_place(heap, x, y),
+        _ => false,
+    }
+}
+
 /// The storage a field address points into, for [`field_pointer_arithmetic`].
 struct FieldContainer<'v, 'm> {
-    /// The object holding the fields: the instance, or the box.
-    object: ObjectRef,
-    /// The type whose layout numbers them.
+    /// The type whose layout numbers the fields.
     owner: TypeId,
     /// That layout.
     layout: FieldOffsets<'m>,
-    /// The field slots themselves.
-    fields: &'v [Value],
+    /// The field slots themselves, of a class instance or a box. A struct held anywhere else is known by
+    /// its declared type alone.
+    fields: Option<&'v [Value]>,
+}
+
+impl FieldContainer<'_, '_> {
+    /// Whether the field at `slot` is a struct, whose own fields a pointer to it does not name.
+    fn holds_struct(&self, module: &Module, slot: usize) -> bool {
+        match self.fields {
+            Some(fields) => matches!(fields.get(slot), Some(Value::Struct(_))),
+            None => matches!(
+                module.type_field_storage(self.owner, slot),
+                Some(crate::module::FieldStorage::ValueType(id))
+                    if matches!(storage_of_type(module, id), crate::module::FieldStorage::ValueType(_))
+            ),
+        }
+    }
 }
 
 /// The fields a field address points into and the byte its field starts at, or the refusal that
 /// says why that address cannot be walked.
 fn field_walk_start<'v, 'm>(
     module: &'m Module,
+    method_of: &impl Fn(usize) -> Option<MethodId>,
     vm: &'v Vm,
     location: &Location,
 ) -> Result<(FieldContainer<'v, 'm>, u32), Trap> {
-    let (object, slot) = match location {
-        Location::Field { object, slot } => (*object, *slot),
-        Location::Nested { base, slot } => match base.as_ref() {
-            Location::Boxed { object } => (*object, *slot),
-            _ => {
-                return Err(Trap::FieldPointerWalk(Cow::Borrowed(
-                    "pointer arithmetic on the address of a field of a struct held in a local, an \
-                     argument, a static, an array element or another object's field: the \
-                     interpreter walks the fields of a class instance or a boxed struct only",
-                )));
-            }
-        },
-        _ => return Err(Trap::TypeMismatch(Opcode::Add)),
-    };
-    let (owner, fields) = match vm.heap().get(object) {
-        Some(crate::object::Object::Instance { type_id, fields }) => (*type_id, &fields[..]),
+    let held = |object: ObjectRef| match vm.heap().get(object) {
+        Some(crate::object::Object::Instance { type_id, fields }) => Ok((*type_id, Some(&fields[..]))),
         Some(crate::object::Object::Boxed {
             type_token,
             value: Value::Struct(fields),
-        }) => (
+        }) => Ok((
             module
                 .type_id_by_handle(*type_token)
                 .ok_or(Trap::TypeMismatch(Opcode::Add))?,
-            &fields[..],
-        ),
+            Some(&fields[..]),
+        )),
+        _ => Err(Trap::TypeMismatch(Opcode::Add)),
+    };
+    let ((owner, fields), slot) = match location {
+        Location::Field { object, slot } => (held(*object)?, *slot),
+        Location::Nested { base, slot } => match base.as_ref() {
+            Location::Boxed { object } => (held(*object)?, *slot),
+            base => match declared_storage_at(method_of, vm, module, base) {
+                Some(crate::module::FieldStorage::ValueType(owner)) => ((owner, None), *slot),
+                _ => {
+                    return Err(Trap::FieldPointerWalk(Cow::Borrowed(
+                        "pointer arithmetic on the address of a field of a struct whose type the loader \
+                         did not record, so its fields cannot be walked by a pointer",
+                    )));
+                }
+            },
+        },
         _ => return Err(Trap::TypeMismatch(Opcode::Add)),
     };
     let layout = module
         .type_field_offsets(owner)
-        .filter(|layout| layout.slot_count() == fields.len())
+        .filter(|layout| fields.is_none_or(|fields| layout.slot_count() == fields.len()))
         .ok_or_else(|| {
             Trap::FieldPointerWalk(Cow::Owned(alloc::format!(
                 "pointer arithmetic on the address of a field of `{}`: no byte layout of its \
@@ -10182,15 +10292,7 @@ fn field_walk_start<'v, 'm>(
     let start = layout
         .offset_of(slot as usize)
         .ok_or(Trap::TypeMismatch(Opcode::Add))?;
-    Ok((
-        FieldContainer {
-            object,
-            owner,
-            layout,
-            fields,
-        },
-        start,
-    ))
+    Ok((FieldContainer { owner, layout, fields }, start))
 }
 
 /// Whether a managed pointer is one of the byte-addressed kinds that pointer arithmetic
@@ -10811,6 +10913,26 @@ fn compared(
     Ok((a, b))
 }
 
+/// Takes the address operand of an access through a pointer off the evaluation stack. An unmanaged pointer
+/// and a native int are one type there (ECMA-335 6th ed III.1.1.5.1), so a compiler converts neither to the
+/// other: `*(int*)p` of an `IntPtr p` that holds a pointer is `ldloc`, `ldind.i4`. So an integer that is a
+/// living pointer's image ([`image_location`]) is that pointer here, and zero is the null pointer. Any other
+/// operand, an object reference among them, is itself.
+fn pop_address(frame: &mut Frame, vm: &Vm, module: Option<&Module>, frame_index: usize) -> Result<Value, Trap> {
+    let value = frame.pop()?;
+    if let Value::NativeInt(address) = value {
+        if address == 0 {
+            return Ok(Value::Null);
+        }
+        if !vm.heap().images.is_empty()
+            && let Some(location) = image_location(vm, module, frame_index + 1, &value)
+        {
+            return Ok(Value::ByRef(location));
+        }
+    }
+    Ok(value)
+}
+
 /// `value` as an integer for an operation that reads its operands as integers: a pointer is its image
 /// ([the mapping](crate::pointer_image)), and any other value is itself.
 fn imaged(vm: &mut Vm, module: Option<&Module>, frame: &Frame, frame_index: usize, callers: &[Frame], value: Value) -> Result<Value, Trap> {
@@ -10822,8 +10944,9 @@ fn imaged(vm: &mut Vm, module: Option<&Module>, frame: &Frame, frame_index: usiz
 
 /// The byte offset within its container of the field whose address `location` is ([`Location::Nested`]),
 /// by the layout the loader recorded for the container's declared struct type ([`declared_storage_at`]).
-/// `None` for any other pointer and where no layout was recorded: the loader records none for an
-/// explicit layout or a `[StructLayout]` packing or size, whose fields' order does not say where they sit.
+/// The slot after the last field is at the type's end, where a loop over the fields stops. `None` for any
+/// other pointer and where no layout was recorded: the loader records none for an explicit layout, whose
+/// fields' order does not say where they sit.
 fn recorded_field_offset(
     method_of: &impl Fn(usize) -> Option<MethodId>, vm: &Vm, module: &Module, location: &Location,
 ) -> Option<u32> {
@@ -10833,9 +10956,7 @@ fn recorded_field_offset(
     let crate::module::FieldStorage::ValueType(owner) = declared_storage_at(method_of, vm, module, base)? else {
         return None;
     };
-    let offsets = module.type_field_offsets(owner)?;
-    let slot = *slot as usize;
-    if slot < offsets.slot_count() { offsets.offset_of(slot) } else { None }
+    module.type_field_offsets(owner)?.offset_of(*slot as usize)
 }
 
 /// [`recorded_field_offset`] in the frame at `frame_index`, which runs `method` above `callers`.
@@ -11337,6 +11458,15 @@ fn object_ref(value: Value, opcode: Opcode) -> Result<ObjectRef, Trap> {
     }
 }
 
+/// The object `unbox` and `unbox.any` are given at a value type. A reflection value, which is its token, is no
+/// boxed value type, so it is the InvalidCastException of III.4.32 and III.4.33.
+fn unboxed_object(value: Value, opcode: Opcode) -> Result<ObjectRef, Trap> {
+    match value {
+        Value::NativeInt(_) => Err(Trap::InvalidCast),
+        value => object_ref(value, opcode),
+    }
+}
+
 /// The sentinel `ldvirtftn` pushes for `d.Invoke` on a delegate value (the `new D(d)`
 /// delegate-from-a-delegate-value form): the delegate `newobj` recognizes it and copies `d`'s
 /// invocation list instead of binding the bodyless Invoke. `u32::MAX` is never a real method id --
@@ -11366,6 +11496,10 @@ fn function_pointer(value: Value) -> Result<MethodId, Trap> {
 /// `None` now means only that no loader recorded a type for this shape, which leaves the caller's
 /// static target in place rather than dispatching against something invented.
 pub(crate) fn receiver_type_id(module: &Module, vm: &Vm, this: ObjectRef) -> Option<u32> {
+    #[cfg(feature = "exceptions")]
+    if vm.heap().type_of(this) == Some(EXTERNAL_TYPE_ID) && vm.exception_fault(this).is_some() {
+        return module.intrinsic_type_id(IntrinsicType::Exception);
+    }
     vm.heap()
         .type_of(this)
         .or_else(|| vm.heap().delegate_type_id(this))
@@ -11383,35 +11517,68 @@ pub(crate) fn receiver_type_id(module: &Module, vm: &Vm, this: ObjectRef) -> Opt
 
 /// The class a reflection value is an instance of, read off the token it is: a type handle a
 /// `System.RuntimeType` (the class of .NET's own type objects, which overrides `System.Type`'s
-/// abstract and virtual members), a field a `FieldInfo`, a method a `MethodBase` (a method and a
-/// constructor alike), an assembly's id with token 0 an `Assembly`, with the Module row's token a
-/// `Module`, and a property's, an event's or a parameter's row a `MemberInfo` (the class library reads
-/// its attributes through one). `None` for any other number, and where the class library declares no
-/// such class.
+/// abstract and virtual members), a field a `FieldInfo`, a method a `MethodInfo` or, for the two names
+/// metadata gives a constructor, a `ConstructorInfo` (a member of a constructed type as its generic
+/// definition's is), an assembly's id with the Assembly row's token a
+/// `RuntimeAssembly` (the class of .NET's own assemblies, which overrides
+/// `System.Reflection.Assembly`'s members), with the Module row's token a `Module`, and a property's, an
+/// event's or a parameter's row a `MemberInfo` (the class library reads its attributes through one).
+/// `None` for any other number, and where the class library declares no such class.
+///
+/// A program's image can leave out a class that nothing in it names, and then a member's nearest base
+/// class the image holds is the answer. A type test against the class itself names it, so the image
+/// holds it whenever the difference could show.
 pub(crate) fn reflection_class_of(module: &Module, handle: u64) -> Option<u32> {
-    let name = if handle >> 63 != 0 {
-        "System.Reflection.MemberInfo"
-    } else {
-        match (Token(handle as u32).table(), handle as u32 & 0x00FF_FFFF) {
-            (0x20, 1) => "System.Reflection.Assembly",
-            (0x00, 1) => "System.Reflection.Module",
-            (0x01 | 0x02 | 0x1B, _) => return module.intrinsic_type_id(IntrinsicType::RuntimeType),
-            (0x04, _) => "System.Reflection.FieldInfo",
-            (0x06, _) => "System.Reflection.MethodBase",
-            (0x14 | 0x17, _) => "System.Reflection.MemberInfo",
-            _ if is_type_token(module, handle) => return module.intrinsic_type_id(IntrinsicType::RuntimeType),
-            _ => return None,
+    let held = |name: &str| module.type_handle_by_name(name).and_then(|class| module.type_id_by_handle(class));
+    let member = || held("System.Reflection.MemberInfo");
+    if handle >> 63 != 0 {
+        return member();
+    }
+    match (crate::module::member_table(Token(handle as u32)), handle as u32 & 0x00FF_FFFF) {
+        (0x20, 1) => assembly_class_handle(module, handle).and_then(|class| module.type_id_by_handle(class)),
+        (0x00, 1) => held("System.Reflection.Module"),
+        (0x01 | 0x02 | 0x1B, _) => module.intrinsic_type_id(IntrinsicType::RuntimeType),
+        (0x04, _) => held("System.Reflection.FieldInfo").or_else(member),
+        (0x06, _) => {
+            let constructor = matches!(module.type_name_by_handle(handle), Some(".ctor" | ".cctor"));
+            held(if constructor { "System.Reflection.ConstructorInfo" } else { "System.Reflection.MethodInfo" })
+                .or_else(|| held("System.Reflection.MethodBase"))
+                .or_else(member)
         }
-    };
-    module.type_handle_by_name(name).and_then(|class| module.type_id_by_handle(class))
+        (0x14 | 0x17, _) => member(),
+        _ if is_type_token(module, handle) => module.intrinsic_type_id(IntrinsicType::RuntimeType),
+        _ => None,
+    }
+}
+
+/// Whether a reflection value, which is the token `handle`, is an instance of the type `token` names in
+/// assembly `asm`, as an object of its class is: of that class, of each class it derives from and of
+/// each interface those implement (ECMA-335 6th ed III.4.3, III.4.6), and of nothing else.
+fn reflection_value_matches(module: &Module, handle: u64, asm: u8, token: Token) -> bool {
+    let class = reflection_class_of(module, handle);
+    if class.is_none() && !is_type_token(module, handle) {
+        return false;
+    }
+    if module.is_object_type_token(asm, token)
+        || matches!(module.cast_elem(asm_key(asm, token.0)), Some(CastElem::Object))
+    {
+        return true;
+    }
+    match (class, module.type_id_of(asm, token)) {
+        (Some(class), Some(target)) => module.is_subtype(class, target) || module.implements_interface(class, target),
+        _ => false,
+    }
 }
 
 /// Whether `handle` is a type's token, so that a value holding it is a `Type`: a `TypeRef`, `TypeDef`
-/// or `TypeSpec` token (ECMA-335 6th ed II.22.38, II.22.37, II.22.39), or the token an instantiation
-/// was bound under. That token lies in a row space no metadata table uses, which methods share, so it
-/// is a type's exactly when the module binds it to a type.
+/// or `TypeSpec` token (ECMA-335 6th ed II.22.38, II.22.37, II.22.39), or the token an instantiation or
+/// a type argument was bound under. That token lies in a row space no metadata table uses, which methods
+/// share, so it is a type's exactly when the module binds it to a type or records a type's shape for it:
+/// an array has a shape and no type of its own (`typeof(T)` at `T = int[]`).
 fn is_type_token(module: &Module, handle: u64) -> bool {
-    matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B) || module.type_id_by_handle(handle).is_some()
+    matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B)
+        || module.type_id_by_handle(handle).is_some()
+        || module.cast_elem(handle).is_some()
 }
 
 /// The handle of the class a `System.Type` value is an instance of, `System.RuntimeType`, as .NET
@@ -11424,6 +11591,19 @@ pub(crate) fn runtime_type_class_handle(module: &Module, handle: u64) -> Option<
     module
         .intrinsic_type_id(IntrinsicType::RuntimeType)
         .and_then(|class| module.type_handle_of(class))
+}
+
+/// The handle of the class an assembly value is an instance of: `System.Reflection.RuntimeAssembly`, as
+/// on .NET, where `typeof(object).Assembly.GetType()` answers it, and whose members answer for the
+/// assembly; `System.Reflection.Assembly` for a class library that declares no such class. `None` for a
+/// value that is no assembly's, and where the class library declares neither.
+pub(crate) fn assembly_class_handle(module: &Module, handle: u64) -> Option<u64> {
+    if handle >> 63 != 0 || (Token(handle as u32).table(), handle as u32 & 0x00FF_FFFF) != (0x20, 1) {
+        return None;
+    }
+    module
+        .type_handle_by_name("System.Reflection.RuntimeAssembly")
+        .or_else(|| module.type_handle_by_name("System.Reflection.Assembly"))
 }
 
 /// Resolves a `callvirt` target on a `this` of `runtime_type`: an explicit interface
@@ -11643,11 +11823,14 @@ pub(crate) fn boxed_is_underlying(module: &Module, box_handle: u64, underlying: 
 ///   `ValueType` and IS castable to an interface it implements;
 /// - a heap **string** matches `System.String`, `System.Object`, or an interface the
 ///   `System.String` type declares, and nothing else;
+/// - a **reflection value** (a `Type`, a member, an assembly, a module), which is its token, matches as an
+///   instance of its reflection class;
 /// - a target that is a `Nullable<T>` matches a boxed **T**, per III.4.3 and III.4.6.
 pub(crate) fn cast_matches(module: &Module, asm: u8, vm: &Vm, value: &Value, token: Token) -> bool {
     let reference = match value {
         Value::Null => return true,
         Value::Object(reference) => *reference,
+        Value::NativeInt(handle) => return reflection_value_matches(module, *handle as u64, asm, token),
         _ => return false,
     };
     if let Some(underlying) = nullable_underlying_of(module, asm, token) {
@@ -11667,6 +11850,13 @@ pub(crate) fn cast_matches(module: &Module, asm: u8, vm: &Vm, value: &Value, tok
         } else {
             runtime
         };
+        #[cfg(feature = "exceptions")]
+        if runtime == EXTERNAL_TYPE_ID
+            && let Some(chain) = vm.exception_chain(reference)
+            && let Some(tag) = target_type_id.and_then(|target| module.exception_tag_of(target))
+        {
+            return chain.contains(&tag);
+        }
         return match target_type_id {
             Some(target) => {
                 module.is_subtype(runtime, target) || module.implements_interface(runtime, target)
@@ -11724,12 +11914,22 @@ pub(crate) fn cast_matches(module: &Module, asm: u8, vm: &Vm, value: &Value, tok
     true
 }
 
-/// Whether an object reference can be stored in an array element described by `target`.
-/// Declared elements use the ordinary cast relation; array elements retain their rank and
-/// covariance rules. Shapes without a resolved element identity remain unverified.
+/// Whether `value`, an object reference or a reflection value, can be stored in an array element
+/// described by `target`. Declared elements use the ordinary cast relation; array elements retain their
+/// rank and covariance rules. Shapes without a resolved element identity remain unverified.
 pub(crate) fn reference_matches_element(
-    module: &Module, vm: &Vm, reference: ObjectRef, target: &CastElem,
+    module: &Module, vm: &Vm, value: &Value, target: &CastElem,
 ) -> bool {
+    let &Value::Object(reference) = value else {
+        return match target {
+            CastElem::Named(handle) => {
+                !holds_references(module, *handle)
+                    || cast_matches(module, (handle >> 32) as u8, vm, value, Token(*handle as u32))
+            }
+            CastElem::String | CastElem::Array(_) | CastElem::MdArray { .. } => false,
+            _ => true,
+        };
+    };
     match target {
         CastElem::Object => true,
         CastElem::String => vm.heap().is_string(reference),
@@ -11772,6 +11972,12 @@ fn is_value_type_operand(module: &Module, asm: u8, token: Token) -> Option<bool>
         ) => Some(false),
         _ => module.type_id_of(asm, token).map(|type_id| module.type_is_value_type(type_id)),
     }
+}
+
+/// Whether the element type `element` (asm-folded) is known to be a reference type. A native int in an
+/// array of references is a reflection value's token, and in any other array it is a number.
+pub(crate) fn holds_references(module: &Module, element: u64) -> bool {
+    is_value_type_operand(module, (element >> 32) as u8, Token(element as u32)) == Some(false)
 }
 
 /// Whether an array whose `newarr` element handle is `element` (asm-folded) holds exactly the type
@@ -12110,46 +12316,6 @@ fn is_recorded_plain_struct(module: &Module, type_id: TypeId) -> bool {
             .type_base(type_id)
             .and_then(|base| module.type_full_name(base))
             .is_some_and(|base| base != "System.Enum")
-}
-
-/// The full names of the reference types a `System.Type` value is an instance of on .NET: the type of
-/// .NET's runtime type object, each of its base types and each of its interfaces.
-const TYPE_VALUE_IS_AN_INSTANCE_OF: [&str; 9] = [
-    "System.Object",
-    "System.Type",
-    "System.RuntimeType",
-    "System.ICloneable",
-    "System.Reflection.MemberInfo",
-    "System.Reflection.TypeInfo",
-    "System.Reflection.ICustomAttributeProvider",
-    "System.Reflection.IReflect",
-    "System.Reflection.IReflectableType",
-];
-
-/// Whether `value`, a value this runtime models as a number, is a `System.Type` value that is no instance of the
-/// reference type `token` names in assembly `asm`, so that castclass of it throws InvalidCastException (ECMA-335
-/// 6th ed III.4.3). A `System.Type` value is the handle of the type it stands for: a type definition, reference
-/// or specification token (II.22.37, II.22.38, II.22.39), or another token the module binds to a type. `false`
-/// for any other number, and for a target the module does not name.
-fn is_a_type_value_no_instance_of(module: &Module, asm: u8, value: &Value, token: Token) -> bool {
-    let &Value::NativeInt(handle) = value else {
-        return false;
-    };
-    let handle = handle as u64;
-    if !matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B) && module.type_id_by_handle(handle).is_none() {
-        return false;
-    }
-    if module.is_object_type_token(asm, token) {
-        return false;
-    }
-    match module.cast_elem(asm_key(asm, token.0)) {
-        Some(CastElem::Object) => false,
-        Some(CastElem::String | CastElem::Array(_) | CastElem::MdArray { .. }) => true,
-        _ => module
-            .type_id_of(asm, token)
-            .and_then(|target| module.type_full_name(target))
-            .is_some_and(|name| !TYPE_VALUE_IS_AN_INSTANCE_OF.contains(&name)),
-    }
 }
 
 /// The primitive a value of the type `type_id` is unboxed by, which a handle names with the cast shape
@@ -13258,7 +13424,8 @@ mod tests {
     }
 
     #[test]
-    fn stack_struct_whole_object_loads_do_not_return_null() {
+    fn a_whole_struct_in_stack_memory_loads_as_the_struct() {
+        let held = Value::Struct(alloc::vec![Value::Int32(0), Value::Int32(20)].into_boxed_slice());
         for cross_frame in [false, true] {
             let kind = Token(0x0200_0001);
             let callee_token = Token(0x0600_0001);
@@ -13283,7 +13450,7 @@ mod tests {
             ]), 1);
             module.bind_token(0, callee_token, callee);
             assert_eq!(super::run(&module, &mut Vm::new(), entry, Vec::new()),
-                Err(Trap::Unsupported(Opcode::Ldobj)), "cross_frame={cross_frame}");
+                Ok(Some(held.clone())), "cross_frame={cross_frame}");
         }
     }
 
@@ -13914,7 +14081,7 @@ mod tests {
         let (module, vm, object) = walkable_pair();
         let field = |slot| Value::ByRef(Location::Field { object, slot });
         let walk = |opcode, a: &Value, b: &Value| {
-            field_pointer_arithmetic(Some(&module), &vm, opcode, a, b)
+            field_pointer_arithmetic(Some(&module), &|_| None, &vm, opcode, a, b)
         };
         assert_eq!(walk(Opcode::Add, &field(0), &Value::NativeInt(4)), Ok(Some(field(1))));
         assert_eq!(walk(Opcode::Add, &Value::Int32(4), &field(0)), Ok(Some(field(1))));
@@ -13931,6 +14098,7 @@ mod tests {
         for offset in [1, 6, 12, -4] {
             let message = walk_refusal(field_pointer_arithmetic(
                 Some(&module),
+                &|_| None,
                 &vm,
                 Opcode::Add,
                 &field,
@@ -13959,6 +14127,7 @@ mod tests {
             let field = Value::ByRef(Location::Field { object, slot: 0 });
             let message = walk_refusal(field_pointer_arithmetic(
                 Some(&module),
+                &|_| None,
                 &vm,
                 Opcode::Add,
                 &field,
@@ -13972,7 +14141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_onto_a_struct_field_or_from_a_struct_held_in_a_local_is_refused_by_name() {
+    fn a_walk_onto_a_struct_field_or_from_a_struct_of_no_recorded_type_is_refused_by_name() {
         let mut module = Module::new();
         let point = || Value::Struct(alloc::vec![Value::Int32(0), Value::Int32(0)].into_boxed_slice());
         let holder = module.add_type(alloc::vec![Value::Int32(0), point()]);
@@ -13985,6 +14154,7 @@ mod tests {
         let field = Value::ByRef(Location::Field { object, slot: 0 });
         let message = walk_refusal(field_pointer_arithmetic(
             Some(&module),
+            &|_| None,
             &vm,
             Opcode::Add,
             &field,
@@ -13997,12 +14167,13 @@ mod tests {
         });
         let message = walk_refusal(field_pointer_arithmetic(
             Some(&module),
+            &|_| None,
             &vm,
             Opcode::Add,
             &in_local,
             &Value::Int32(4),
         ));
-        assert!(message.contains("held in a local"), "{message}");
+        assert!(message.contains("whose type the loader did not record"), "{message}");
     }
 
     /// A `localloc` buffer pointer at `offset`, for the pointer-arithmetic tests.
@@ -17913,36 +18084,57 @@ mod tests {
         ]
     }
 
-    /// [`unbox_program`], with the reference type 0x0200_0006 bound to a type of its own whose full name is `name`.
+    /// [`unbox_program`], with the reference type 0x0200_0006 bound to a type of its own whose full name is `name`, and
+    /// with the classes of a `System.Type` value and of a method's value: `System.Reflection.MemberInfo` (0x0200_0010),
+    /// its derived class `System.Type` (0x0200_0011) and that one's `System.RuntimeType` (0x0200_0012), which implements
+    /// `System.ICloneable` (0x0200_0013), and `System.Reflection.MethodInfo` (0x0200_0014), derived from `MemberInfo`.
     fn unbox_program_with_a_target_named(code: Vec<Instruction>, name: &str) -> (Module, MethodId) {
         let (mut module, main) = unbox_program(code, None);
-        let target = module.add_type(vec![]);
-        module.bind_type_token(0, Token(0x0200_0006), target);
-        module.bind_type_full_name(target, String::from(name));
+        let mut class = |row: u32, name: &str, base| {
+            let class = module.add_type(vec![]);
+            module.set_type_base(class, base);
+            module.bind_type_token(0, Token(0x0200_0000 | row), class);
+            module.bind_type_full_name(class, String::from(name));
+            module.bind_reflect_type(asm_key(0, 0x0200_0000 | row), crate::module::ReflectType {
+                full_name: String::from(name),
+                ..crate::module::ReflectType::default()
+            });
+            class
+        };
+        class(0x06, name, None);
+        let member = class(0x10, "System.Reflection.MemberInfo", None);
+        let abstract_type = class(0x11, "System.Type", Some(member));
+        let runtime_type = class(0x12, "System.RuntimeType", Some(abstract_type));
+        let cloneable = class(0x13, "System.ICloneable", None);
+        class(0x14, "System.Reflection.MethodInfo", Some(member));
+        module.set_type_interfaces(runtime_type, vec![cloneable]);
+        module.set_intrinsic_type_id(crate::module::IntrinsicType::RuntimeType, runtime_type);
         (module, main)
     }
 
-    /// A value this runtime models as a number, such as a `System.Type` value, is refused by `unbox.any` at
-    /// `System.Object` (the shape a generic body's `!!0` takes at T = object), where castclass would return
-    /// it unchanged (ECMA-335 6th ed III.4.33, III.4.3), rather than cast.
+    /// A `System.Type` value is an object, so `unbox.any` at `System.Object` (the shape a generic body's `!!0` takes at
+    /// T = object) returns it unchanged, as castclass does (ECMA-335 6th ed III.4.33, III.4.3), whether or not the module
+    /// holds the value's class.
     #[test]
-    fn unbox_any_at_object_of_a_number_is_refused() {
-        let (mut module, main) = unbox_program(unbox_any_of_a_number(7, 0x0200_0005), None);
-        module.bind_cast_elem(0, Token(0x0200_0005), CastElem::Object);
-        assert_eq!(super::run(&module, &mut Vm::new(), main, a_pair()), Err(Trap::TypeMismatch(Opcode::UnboxAny)));
+    fn unbox_any_of_a_type_value_at_object_returns_it() {
+        let code = || unbox_any_of_a_number(0x0200_0003, 0x0200_0005);
+        for (mut module, main) in [unbox_program(code(), None), unbox_program_with_a_target_named(code(), "Other")] {
+            module.bind_cast_elem(0, Token(0x0200_0005), CastElem::Object);
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert_eq!(ran, Ok(Some(Value::NativeInt(0x0200_0003))));
+        }
     }
 
-    /// A `System.Type` value cast to another reference type it is an instance of on .NET -- `System.Type`,
-    /// `System.Reflection.MemberInfo` or `System.ICloneable`, which castclass returns it unchanged at (ECMA-335 6th
-    /// ed III.4.3) -- is refused by `unbox.any` (III.4.33) as at `System.Object`, rather than answered with an
-    /// InvalidCastException a program could catch: this runtime's cast test does not see such a value as an object.
+    /// A `System.Type` value is an instance of `System.RuntimeType`, of the classes that one derives from and of the
+    /// interfaces it implements, so `unbox.any` at each of them returns the value unchanged, as castclass does (ECMA-335
+    /// 6th ed III.4.33, III.4.3).
     #[test]
-    fn unbox_any_of_a_type_value_at_a_type_it_is_an_instance_of_is_refused() {
-        for name in ["System.Type", "System.Reflection.MemberInfo", "System.ICloneable"] {
-            let code = unbox_any_of_a_number(0x0200_0003, 0x0200_0006);
-            let (module, main) = unbox_program_with_a_target_named(code, name);
+    fn unbox_any_of_a_type_value_at_a_type_it_is_an_instance_of_returns_it() {
+        for target in [0x0200_0010, 0x0200_0011, 0x0200_0012, 0x0200_0013] {
+            let code = unbox_any_of_a_number(0x0200_0003, target);
+            let (module, main) = unbox_program_with_a_target_named(code, "Other");
             let ran = super::run(&module, &mut Vm::new(), main, a_pair());
-            assert_eq!(ran, Err(Trap::TypeMismatch(Opcode::UnboxAny)), "at {name}");
+            assert_eq!(ran, Ok(Some(Value::NativeInt(0x0200_0003))), "at {target:#x}");
         }
     }
 
@@ -17960,19 +18152,50 @@ mod tests {
         }
     }
 
-    /// A reflection member's value (a `MethodInfo`'s, here the handle of the method 0x0600_0001), and a number that
-    /// names no type or member, are refused by `unbox.any` at any reference type, at the member's own type as at
-    /// `System.String`: this runtime does not test which reference types such a value is an instance of.
+    /// A method's value is an instance of `System.Reflection.MethodInfo`, so `unbox.any` at that class, and at the class
+    /// it derives from, returns the value unchanged, as castclass does (ECMA-335 6th ed III.4.33, III.4.3).
     #[test]
-    fn unbox_any_of_a_member_value_or_a_bare_number_is_refused() {
-        for (number, name) in [
-            (0x0600_0001, "System.Reflection.MethodInfo"),
-            (0x0600_0001, "System.String"),
-            (7, "System.String"),
-        ] {
-            let (module, main) = unbox_program_with_a_target_named(unbox_any_of_a_number(number, 0x0200_0006), name);
+    fn unbox_any_of_a_method_value_at_its_class_returns_it() {
+        for target in [0x0200_0014, 0x0200_0010] {
+            let code = unbox_any_of_a_number(0x0600_0001, target);
+            let (module, main) = unbox_program_with_a_target_named(code, "Other");
             let ran = super::run(&module, &mut Vm::new(), main, a_pair());
-            assert_eq!(ran, Err(Trap::TypeMismatch(Opcode::UnboxAny)), "{number:#x} at {name}");
+            assert_eq!(ran, Ok(Some(Value::NativeInt(0x0600_0001))), "at {target:#x}");
+        }
+    }
+
+    /// At a class a method's value is no instance of, the cast fails and `unbox.any` throws InvalidCastException
+    /// (ECMA-335 6th ed III.4.33, III.4.3), which a program can catch. So does a number that names no type and no member,
+    /// at every reference type, `System.Object` included: it stands for no object.
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_any_of_a_method_value_at_another_class_and_of_a_bare_number_throws() {
+        for (number, target) in [
+            (0x0600_0001, 0x0200_0006),
+            (0x0600_0001, 0x0200_0011),
+            (7, 0x0200_0006),
+            (7, 0x0200_0010),
+            (7, 0x0200_0005),
+        ] {
+            let code = unbox_any_of_a_number(number, target);
+            let (mut module, main) = unbox_program_with_a_target_named(code, "System.String");
+            module.bind_cast_elem(0, Token(0x0200_0005), CastElem::Object);
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert!(threw_invalid_cast(&ran), "{number:#x} at {target:#x}, got {ran:?}");
+        }
+    }
+
+    /// `unbox` and `unbox.any` at a value type throw InvalidCastException for a `System.Type` value, which is no boxed
+    /// value type (ECMA-335 6th ed III.4.32, III.4.33).
+    #[test]
+    #[cfg(feature = "exceptions")]
+    fn unbox_of_a_type_value_at_a_value_type_throws() {
+        for opcode in [Opcode::Unbox, Opcode::UnboxAny] {
+            let mut code = unbox_any_of_a_number(0x0200_0003, 0x0200_0001);
+            code[2] = Instruction::new(opcode, Operand::Token(Token(0x0200_0001)));
+            let (module, main) = unbox_program_with_a_target_named(code, "Other");
+            let ran = super::run(&module, &mut Vm::new(), main, a_pair());
+            assert!(threw_invalid_cast(&ran), "{opcode:?}, got {ran:?}");
         }
     }
 
@@ -18380,7 +18603,7 @@ mod tests {
             return Err(Trap::StackUnderflow);
         };
         let id = vm.alloc_thread_id();
-        vm.request_spawn(id, *method as MethodId, Value::Null, false);
+        vm.request_spawn(id, vec![(Value::Null, *method as MethodId)], false);
         Ok(None)
     }
 

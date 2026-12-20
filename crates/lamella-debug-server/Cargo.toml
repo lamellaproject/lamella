@@ -60,19 +60,28 @@ lamella-flash-backend = { path = "../lamella-flash-backend" }
 # reset vector, before the program it then runs to.
 lamella-cmsis-dap-rp2350 = { path = "../lamella-cmsis-dap-rp2350" }
 lamella-cmsis-dap-sam = { path = "../lamella-cmsis-dap-sam", optional = true }
+# An Espressif chip's own USB-Serial-JTAG controller as the probe: the chip behind it reached and named,
+# its flash written, and its RISC-V hart debugged by the RISC-V backend.
+lamella-esp-usb-jtag = { path = "../lamella-esp-usb-jtag", features = ["usbbulk"], optional = true }
+# A program for an Espressif chip laid out as the chip's ROM boots it directly from its flash, as every
+# route that writes one lays it out.
+lamella-esp-image = { path = "../lamella-esp-image", optional = true }
+lamella-debug-riscv = { path = "../lamella-debug-riscv", optional = true }
 
 # The refusal tests compile the programs they are refused with, so no assembly is committed to go
 # stale against the compiler.
 [dev-dependencies]
 lamella-assemble = { path = "../lamella-assemble" }
 lamella-clock-host = { path = "../lamella-clock-host" }
+# The ESP32-C6 arm's refusal tests link the programs they are refused with.
+lamella-elf = { path = "../lamella-elf" }
 
 # EVERY PROBE AND PART THE SERVER KNOWS IS ON BY DEFAULT. A server is installed to debug the board in
 # front of someone, and one built without that board's probe is not the server they asked for. The
 # features exist so a build can leave a family out; a build without one refuses an argument that
 # needs it, and names the command that installs a server with every feature on.
 [features]
-default = ["st", "sam"]
+default = ["st", "sam", "esp"]
 ## Lets `lamella-debug` drive an ST-Link and program STM32 flash, so an ST board with an
 ## on-board debugger can be deployed to and natively debugged over its one USB cable.
 st = ["dep:lamella-cmsis-dap-stm32"]
@@ -82,6 +91,12 @@ st = ["dep:lamella-cmsis-dap-stm32"]
 ## drives the DSU's cold-plugging reset extension instead. It is written against `TargetAccess`
 ## rather than against a CMSIS-DAP probe, so an ST-Link reaches it too.
 sam = ["dep:lamella-cmsis-dap-sam"]
+## Lets `lamella-debug` debug an Espressif chip with a USB-Serial-JTAG controller through that
+## controller, over the board's USB port with no debug probe. A launch writes the program to the
+## chip's flash, laid out to run in place from the board's flash, and starts it from a reset; an
+## attach takes the program already on the chip where it runs. Either way the chip's watchdogs are
+## held stopped while the hart is halted.
+esp = ["dep:lamella-esp-usb-jtag", "dep:lamella-esp-image", "dep:lamella-debug-riscv"]
 
 [[package.metadata.lamella.test-configuration]]
 name = "every-probe"
@@ -89,6 +104,6 @@ args = []
 why = "the debugger as it is installed: every probe and part this tree drives"
 
 [[package.metadata.lamella.test-configuration]]
-name = "no-st-no-sam"
+name = "no-st-no-sam-no-esp"
 args = ["--no-default-features"]
-why = "a build without the ST-LINK and SAM support, whose refusals name the feature that builds one"
+why = "a build without the ST-LINK, SAM and ESP support, whose refusals name the feature that builds one"

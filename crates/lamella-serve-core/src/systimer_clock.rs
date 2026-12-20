@@ -97,14 +97,25 @@ fn wr(address: usize, value: u32) {
     unsafe { core::ptr::write_volatile(address as *mut u32, value) }
 }
 
+/// How many times [`install`] reads the counter, at most, waiting to see it move. At 16 MHz it moves
+/// every 62.5 ns, and each read takes longer than that, so a running counter answers on the second.
+#[cfg_attr(test, allow(dead_code))]
+const PROBE_READS: u32 = 1_000;
+
 /// Put the timer in the state this clock reads, asserting every bit it depends on rather than
-/// trusting a reset value. Call once at boot.
+/// trusting a reset value, then check that the counter moves. Call once at boot.
 ///
 /// Every one of these is already the reset default, and the writes are still here on purpose: a ROM
 /// and a second-stage bootloader run before this code, both of them use timers, and a clock that is
 /// correct only because nothing upstream disturbed it is a clock that breaks on a toolchain update
 /// with no line of this code changing. The cost is four register writes, once.
-pub fn install() {
+///
+/// Returns whether the counter was seen moving. A serving firmware passes the answer to
+/// `lamella_runner::note_monotonic_clock`, so its `HELLO_ACK` advertises `MONOTONIC_CLOCK` only for a
+/// clock seen running: a counter that never moves still answers every read with a well-formed time,
+/// and nothing downstream could tell it from a fast program.
+#[cfg_attr(test, allow(dead_code))]
+pub fn install() -> bool {
     let conf = rd(PCR_SYSTIMER_CONF);
     wr(PCR_SYSTIMER_CONF, (conf | PCR_SYSTIMER_CLK_EN) & !PCR_SYSTIMER_RST_EN);
     let func = rd(PCR_SYSTIMER_FUNC_CLK_CONF);
@@ -114,6 +125,8 @@ pub fn install() {
     );
     let unit = rd(SYSTIMER_CONF);
     wr(SYSTIMER_CONF, (unit | UNIT0_WORK_EN) & !UNIT0_CORE0_STALL_EN);
+    let first = ticks();
+    (0..PROBE_READS).any(|_| ticks() != first)
 }
 
 /// Assemble a count from its latched halves: the high 20 bits above the low 32.
@@ -138,6 +151,12 @@ pub(crate) const fn ticks_to_ms(ticks: u64) -> u64 {
 
 /// Milliseconds since the counter started, monotonic.
 pub fn now_ms() -> u64 {
+    ticks_to_ms(ticks())
+}
+
+/// The counter's ticks since it started.
+#[cfg_attr(test, allow(dead_code))]
+fn ticks() -> u64 {
     wr(SYSTIMER_UNIT0_OP, UNIT0_UPDATE);
     let mut guard = 0u32;
     while rd(SYSTIMER_UNIT0_OP) & UNIT0_VALUE_VALID == 0 && guard < 10_000 {
@@ -145,7 +164,7 @@ pub fn now_ms() -> u64 {
     }
     let hi = rd(SYSTIMER_UNIT0_VALUE_HI);
     let lo = rd(SYSTIMER_UNIT0_VALUE_LO);
-    ticks_to_ms(counter_from(hi, lo))
+    counter_from(hi, lo)
 }
 
 /// The longest single block [`sleep_ms`] will take.

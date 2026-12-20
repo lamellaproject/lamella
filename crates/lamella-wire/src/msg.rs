@@ -335,10 +335,10 @@ pub const REPL_PING: u8 = 0x66;
 /// # Why a whole-target reset rather than a session reset
 ///
 /// The constrained serve allocates from a segregated-fit heap whose bump frontier never retreats and
-/// which never splits or coalesces across size classes. Once a session has carved the arena,
-/// dropping it returns its blocks to per-class free lists a fresh session cannot spend, so reopening
-/// yields a session refused its first submission. Nothing short of a reset reclaims, which is why
-/// this op exists and why it is honest about being a reboot.
+/// whose blocks never coalesce, and its session guard counts only that frontier as room. Once a
+/// session has carved the arena, dropping it returns its blocks to free lists the guard does not
+/// count, so reopening yields a session refused its first submission. Nothing short of a reset
+/// reclaims, which is why this op exists and why it is honest about being a reboot.
 pub const REPL_RESET: u8 = 0x67;
 /// Target -> host: the reset was accepted and is imminent. Payload = `ok(u8)`. Sent BEFORE the reset
 /// and flushed, so a host can tell an accepted reset from a target that simply stopped answering.

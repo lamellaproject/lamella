@@ -93,9 +93,9 @@ clock-board = []
 # a board takes by default never takes a UART the program may be using: nothing brings the board's
 # UART up, and its pins stay the program's.
 board-raspberrypi-pico-2 = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-raspberrypi-pico-2"]
-board-raspberrypi-pico-2-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-raspberrypi-pico-2-w"]
+board-raspberrypi-pico-2-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-raspberrypi-pico-2-w", "wifi"]
 board-pimoroni-pico-plus-2 = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-plus-2", "psram-heap"]
-board-pimoroni-pico-plus-2-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-plus-2-w", "psram-heap"]
+board-pimoroni-pico-plus-2-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-plus-2-w", "psram-heap", "wifi"]
 # A micro:bit's board build keeps the console ring and nothing else of a board's own: its console
 # goes to the ring in RAM that its DAPLink reads, so a program that prints runs with no debugger
 # attached. Both micro:bits link the Thumb-1 archive, and each has a build of its own.
@@ -113,7 +113,7 @@ board-adafruit-feather-rp2350-hstx-psram = ["console-memory", "clock-board", "de
 board-adafruit-metro-rp2350 = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-adafruit-metro-rp2350"]
 board-adafruit-metro-rp2350-psram = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-adafruit-metro-rp2350-psram"]
 board-pimoroni-pico-lipo-2 = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-lipo-2", "psram-heap"]
-board-pimoroni-pico-lipo-2-xl-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-lipo-2-xl-w", "psram-heap"]
+board-pimoroni-pico-lipo-2-xl-w = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-pimoroni-pico-lipo-2-xl-w", "psram-heap", "wifi"]
 board-sparkfun-iot-redboard-rp2350 = ["console-memory", "clock-board", "dep:lamella-board-support", "lamella-board-support/board-sparkfun-iot-redboard-rp2350", "psram-heap"]
 # The managed heap takes the PSRAM the board's startup brought up as its SECOND SEGMENT: objects go
 # to the SRAM band first and spill into the PSRAM once it is full, and one collection covers both.
@@ -124,9 +124,31 @@ psram-heap = ["dep:lamella-board-support", "second-segment"]
 # `HEAP_END`, as the first band is seeded: for a test harness that has RAM at a second address and no
 # board, such as QEMU's mps2-an505. No board build selects it; `psram-heap` wins if both are set.
 second-segment-seeded = ["second-segment"]
+# The green threads' stacks of an RP2350 image, three of 16 KB, which every RP2350 board's archive has (build.rs): for a
+# test harness that runs such an image and is no board, such as QEMU's musca-b1. The plan of any other image has other
+# things where these stacks lie, so no other build selects it.
+worker-stacks-16k = []
 # What the two above share: the heap can have a second segment. Not selected on its own.
 second-segment = ["lamella-gc/second-segment"]
 net = ["dep:lamella-runtime-support-net"]
+# An image whose program uses the network starts that network itself, before the program, and ends it after the program
+# (`lamella_run_with_network`). Not selected on its own: the feature below says which network it is.
+own-network = ["net", "lamella-runtime-support-net/own-network"]
+# The network is the stack's own loopback, 127.0.0.1: for a test harness that runs an image and is no board.
+network-loopback = ["own-network"]
+# The network is the board's radio, on a board that has one: the Pico 2 W, the Pico Plus 2 W or the Pico LiPo 2 XL W, whose
+# features above select it. Only the image of a program that uses the network holds the radio's firmware.
+#
+# An archive built with this feature contains the radio's firmware and a TCP/IP stack written by other projects. The
+# firmware's license requires its license text with every copy, so share THIRD-PARTY-NOTICES.txt with the archive.
+wifi = ["own-network", "dep:lamella-board-support", "lamella-board-support/wifi"]
+# Canned socket answers for the `qemu-net-recv` example, which checks the seam's marshalling against
+# them with no stack and no peer. Never a board's: without the net layer and without this, each socket
+# entry point answers as `lamella-runtime-support-net` does with no stack installed, and the class
+# library's `Socket` (corlib/System/Net/Sockets/Socket.cs) throws SocketException on that answer, the
+# exception .NET documents for a socket error (.NET API reference, `Socket.Connect(EndPoint)`,
+# Exceptions: "An error occurred when attempting to access the socket.").
+net-mock = []
 # The image SPEAKS Lamella Link: carrier frame loop + codec. This is the knob that costs flash, and
 # it is a prerequisite for both of the others below. It supplies no board carrier of its own -- the
 # image defines `lamella_board_link_read` / `lamella_board_link_write`, and an image that selects
@@ -152,6 +174,17 @@ debug-agent = ["link-host", "lamella-runtime-support-debug/debug-agent"]
 fw-update = ["link-host", "lamella-runtime-support-debug/fw-update"]
 # TLS entry points too (the vendored mbedTLS C cross-build; wants an ARM GCC on the path).
 tls = ["net", "lamella-runtime-support-net/tls"]
+# The image has a TLS engine beside its own network: the device's rustls client with the Mozilla roots. Only the image of a
+# program that can speak TLS holds it, and starts it with the network (`lamella_run_with_tls`). For a Cortex-M33. With `wifi`
+# it needs a board with a PSRAM, where the records of its sessions lie.
+tls-rustls = ["own-network", "lamella-runtime-support-net/tls-rustls"]
+# The engine's stack has 2 KB, too few for any handshake: for a test that shows what a full one does. Never a board's.
+engine-stack-2k = ["tls-rustls", "lamella-runtime-support-net/engine-stack-2k"]
+# The image also serves TLS: for a test harness whose client and server share one image, which runs on QEMU's musca-b1 and
+# keeps the records in that machine's second RAM. Never a board's.
+tls-test-server = ["tls-rustls", "lamella-runtime-support-net/tls-test-server"]
+# And the client trusts that server's certificate, for a test of what the program's clock decides. Never a board's.
+tls-test-root = ["tls-test-server", "lamella-runtime-support-net/tls-test-root"]
 
 [lib]
 crate-type = ["staticlib"]

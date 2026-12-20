@@ -475,7 +475,7 @@ impl BitWriter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The wrapper's header must satisfy the specification's three constraints on it, and the check
@@ -795,13 +795,14 @@ mod tests {
         assert_eq!(wrapper(Method::Stored), (FOREIGN_STORED[0], FOREIGN_STORED[1]));
     }
 
-    /// A zlib inflater, for the tests only.
+    /// A zlib inflater, for the tests only: these and the session's, whose model of a ROM inflates the
+    /// compressed path's stream as the ROM does.
     ///
     /// It reads the two block types this encoder emits and rejects the third, which is all the foreign
     /// streams above need. It checks the wrapper and the trailer, because a decoder that ignored them
     /// could not catch the two mistakes most worth catching -- a header that no inflater will accept,
     /// and a checksum taken over the compressed bytes instead of the original ones.
-    fn inflate(stream: &[u8]) -> Vec<u8> {
+    pub(crate) fn inflate(stream: &[u8]) -> Vec<u8> {
         assert!(stream.len() >= WRAPPER_LEN, "shorter than the wrapper");
         assert_eq!(stream[0] & 0x0F, 8, "not deflate");
         assert_eq!(((u16::from(stream[0]) << 8) | u16::from(stream[1])) % 31, 0, "bad header check");

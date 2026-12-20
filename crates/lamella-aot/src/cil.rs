@@ -12,7 +12,9 @@ use lamella_ir::{
 
 /// The reserved static-region offset of `g_exception_tag`: the no-GC exception model's
 /// in-flight tag word. A `throw` stores the thrown type's tag here; a catch dispatch loads it
-/// and compares; zero means no exception is propagating. User statics start past it (the
+/// and compares; zero means no exception is propagating. It is zero at every call: a handler that calls
+/// anything while an exception passes through it keeps that exception aside ([`PassingException`]), so a
+/// tag found after a call is the callee's. User statics start past it (the
 /// resolver's dense layout numbers slots past [`RESERVED_STATIC_SLOTS`]), so a throw/dispatch and
 /// an `ldsfld`/`stsfld` never alias -- which is what lets the arm32 OBJECT lowering split offset 0 out to the ONE
 /// VES-global `__lamella_eh_tag` symbol shared by every assembly, while any other offset
@@ -204,6 +206,12 @@ pub enum CilError {
         /// The field's type, in this tier's canonical spelling.
         field_type: alloc::string::String,
     },
+    /// A STRUCT's DECLARED PACKING OR SIZE LEAVES A VALUE OF THE METHOD's OFF ITS ALIGNMENT: an `int` at byte 1
+    /// under `Pack = 1`. The back ends move a halfword and a word with one access, and an ARMv6-M core faults on
+    /// one at such an address, so the method is refused rather than left to fault on some boards.
+    ///
+    /// Carries the value, as a clause: the field and the byte it lies at, or the type and its size.
+    UnalignedValue(alloc::string::String),
     /// A `catch (T)` clause bound NO tag, so nothing in flight could ever match it and the handler
     /// would be silently dead.
     ///
@@ -337,6 +345,10 @@ impl core::fmt::Display for CilError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CilError::UnsupportedControlFlow(gap) => write!(f, "{gap}"),
+            CilError::UnalignedValue(value) => write!(
+                f,
+                "{value}; some of the processors that this build's code runs on cannot read it there",
+            ),
             other => write!(f, "{other:?}"),
         }
     }
@@ -460,13 +472,21 @@ pub trait CallResolver {
     }
 
     /// The stack-cell shape of a value type (an `initobj` type-operand token), from its layout: its
-    /// size in bytes AND which of its words hold object references. Defaults to `None`.
+    /// size in bytes, which of its words hold object references, AND its alignment in bytes.
+    /// Defaults to `None`.
     ///
     /// **ONE CALL RATHER THAN TWO, AND THAT IS THE WHOLE REASON IT IS SHAPED THIS WAY.** These were
     /// a size alone, and the trace map went unasked -- so a struct local holding a live reference
     /// was laid with the right number of bytes and no GC map, and the reference was collectable
     /// while live on a mark-compact heap. Two calls are two chances to ask only the first.
-    fn value_type_cell(&self, _operand: &Operand) -> Option<(u32, lamella_ir::RefWords)> {
+    fn value_type_cell(&self, _operand: &Operand) -> Option<(u32, lamella_ir::RefWords, u32)> {
+        None
+    }
+
+    /// The value that `body` holds or reaches into and that a struct's declared packing or size leaves at an
+    /// address its width does not divide, as a clause that names it ([`CilError::UnalignedValue`]). Defaults to
+    /// `None`: a resolver with no types has no layouts.
+    fn unaligned_value(&self, _body: &MethodBodyImage) -> Option<alloc::string::String> {
         None
     }
 
@@ -515,6 +535,16 @@ pub trait CallResolver {
     /// type's [`MirType::ValueType`] (with size), so the lowering can allocate the instance.
     /// `None` for a reference type (use [`CallResolver::newobj_reference_layout`]).
     fn newobj_value_type(&self, _operand: &Operand) -> Option<MirType> {
+        None
+    }
+
+    /// The scalar a `newobj` of a value type leaves on the evaluation stack, named by its constructor
+    /// token, when the type's value is one scalar rather than its fields: `System.IntPtr` and
+    /// `System.UIntPtr`, whose value is the native int. The construction still runs through the
+    /// one-word instance [`CallResolver::newobj_value_type`] lays out (the constructor's `this`), and the
+    /// lowering then reads the scalar out of it. `None` for every other type, whose value is the
+    /// instance itself.
+    fn newobj_scalar(&self, _operand: &Operand) -> Option<MirType> {
         None
     }
 
@@ -720,6 +750,25 @@ pub trait CallResolver {
     /// pointer chain scan of the object's TypeDesc instead of per-subtype compares. `None` for a BCL
     /// TypeRef target (which uses [`cast_subtype_handles`]). `None` by default; the metadata resolver fills it.
     fn cast_target_chain(&self, _operand: &Operand) -> Option<TypeHandle> {
+        None
+    }
+
+    /// Whether an object can be of a class below the operand's class that this build does not see. A
+    /// library's own class, in that library's code, is one: an assembly that is linked with the library
+    /// later may extend it. [`Self::cast_subtype_handles`] is then not the whole set, and the object's
+    /// chain of base classes answers.
+    fn cast_target_may_be_extended_elsewhere(&self, _operand: &Operand) -> bool {
+        false
+    }
+
+    /// The constructed class that a cast or a type test names, where a type below it may exist: the
+    /// object's chain of base classes answers then. `None` where the class stands alone, which one
+    /// comparison with [`Self::cast_subtype_handles`]'s only handle answers, and for any other target.
+    ///
+    /// Comparing with each type below it would name every one of their descriptors, and a descriptor
+    /// that an instruction names stays in the image, where each constructed type counts
+    /// (`lamella_linker::INSTANTIATION_CAP`).
+    fn constructed_cast_chain(&self, _operand: &Operand) -> Option<TypeHandle> {
         None
     }
 
@@ -1274,6 +1323,9 @@ fn lower_with_source(
     kind: crate::BuildKind,
 ) -> Result<(Function, CilSourceMap), CilError> {
     let code = &body.code;
+    if let Some(value) = resolver.unaligned_value(body) {
+        return Err(CilError::UnalignedValue(value));
+    }
     refuse_non_reference_ldind(code, arg_types, local_types, narrowing.pointees)?;
     let widths = eval_stack_widths(code, arg_types, local_types, resolver);
     let mut byte_offsets: Vec<u32> = Vec::with_capacity(code.len());
@@ -1380,6 +1432,31 @@ fn lower_with_source(
         preds.insert(0, Vec::new());
     }
 
+    let finally_clauses: Vec<&EhClause> = body
+        .handlers
+        .iter()
+        .filter(|clause| matches!(clause.kind, EhKind::Finally | EhKind::Fault))
+        .collect();
+    let keeps_passing: Vec<bool> = finally_clauses
+        .iter()
+        .map(|clause| handler_keeps_the_passing_exception(code, clause, &body.handlers, resolver))
+        .collect();
+    for (clause, _) in finally_clauses.iter().zip(&keeps_passing).filter(|&(_, &keeps)| keeps) {
+        let handler = clause.handler_range.start as usize..clause.handler_range.end as usize;
+        let Some(head) = blocks.iter().position(|&(start, end)| start < end && start == handler.start) else {
+            continue;
+        };
+        if preds[head].is_empty() || !preds[head].iter().all(|&pred| handler.contains(&blocks[pred].0)) {
+            continue;
+        }
+        blocks.insert(head, (handler.start, handler.start));
+        for pred in preds.iter_mut().flatten().filter(|pred| **pred >= head) {
+            *pred += 1;
+        }
+        preds[head].insert(0, head);
+        preds.insert(head, Vec::new());
+    }
+
     let mut cell_types: Vec<MirType> = (0..local_count)
         .map(|n| match mem_elem[n] {
             Some(ty @ MirType::ValueType { .. }) => ty,
@@ -1395,6 +1472,7 @@ fn lower_with_source(
                     lamella_ir::RefWords::NONE
                 },
                 size: elem.stack_slot_bytes(),
+                align: 4,
             },
             None => local_types.get(n).copied().unwrap_or(MirType::I32),
         })
@@ -1402,16 +1480,11 @@ fn lower_with_source(
     cell_types.extend_from_slice(&promoted_types);
     mem_elem.resize(local_count + promoted_types.len(), None);
 
-    let finally_clauses: Vec<&EhClause> = body
-        .handlers
-        .iter()
-        .filter(|clause| matches!(clause.kind, EhKind::Finally))
-        .collect();
     let block_of = |instr: usize| blocks.iter().position(|&(s, e)| instr >= s && instr < e);
     let finally_handler_block: Vec<usize> = finally_clauses
         .iter()
         .map(|clause| {
-            block_of(clause.handler_range.start as usize).ok_or(
+            blocks.iter().position(|&(start, _)| start == clause.handler_range.start as usize).ok_or(
                 CilError::UnsupportedControlFlow(ControlFlowGap::TargetNotBlockStart),
             )
         })
@@ -1517,21 +1590,22 @@ fn lower_with_source(
                 .position(|clause| start < end && clause.handler_range.start as usize == start)
         })
         .collect();
+    let clause_span = |range: lamella_cil::InstructionRange| range.end - range.start;
+    let asked_before = |finally: Option<usize>, covers: &dyn Fn(lamella_cil::InstructionRange) -> bool| -> Vec<usize> {
+        let limit = finally.map_or(u32::MAX, |clause| clause_span(finally_clauses[clause].try_range));
+        let mut asked: Vec<usize> = (0..catch_clauses.len())
+            .filter(|&i| covers(catch_clauses[i].try_range) && clause_span(catch_clauses[i].try_range) < limit)
+            .collect();
+        asked.sort_by_key(|&i| clause_span(catch_clauses[i].try_range));
+        asked
+    };
     let throw_clauses: Vec<Vec<usize>> = blocks
         .iter()
-        .map(|&(start, end)| {
-            let mut covering: Vec<usize> = catch_clauses
-                .iter()
-                .enumerate()
-                .filter(|(_, clause)| {
-                    start < end && clause.try_range.start as usize <= start && end <= clause.try_range.end as usize
-                })
-                .map(|(index, _)| index)
-                .collect();
-            covering.sort_by_key(|&i| {
-                catch_clauses[i].try_range.end - catch_clauses[i].try_range.start
-            });
-            covering
+        .enumerate()
+        .map(|(b, &(start, end))| {
+            asked_before(finally_protect[b], &|range| {
+                start < end && range.start as usize <= start && end <= range.end as usize
+            })
         })
         .collect();
 
@@ -1539,33 +1613,11 @@ fn lower_with_source(
     let in_range = |idx: usize, range: lamella_cil::InstructionRange| {
         (range.start as usize) <= idx && idx < (range.end as usize)
     };
-    let finally_handler: Vec<Option<usize>> = blocks
-        .iter()
-        .map(|&(start, end)| {
-            finally_clauses
-                .iter()
-                .position(|clause| start < end && clause.handler_range.start as usize == start)
-        })
+    let finally_handler: Vec<Option<usize>> = (0..blocks.len())
+        .map(|b| finally_handler_block.iter().position(|&entry| entry == b))
         .collect();
     let finally_continuation: Vec<bool> = (0..blocks.len())
         .map(|b| finally_continuations.iter().any(|t| t.contains(&b)))
-        .collect();
-    let clause_span = |range: lamella_cil::InstructionRange| range.end - range.start;
-    let resume_catches: Vec<Vec<usize>> = finally_clauses
-        .iter()
-        .map(|clause| {
-            let mut covering: Vec<usize> = catch_clauses
-                .iter()
-                .enumerate()
-                .filter(|(_, catch)| {
-                    catch.try_range.start <= clause.try_range.start
-                        && clause.try_range.end <= catch.try_range.end
-                })
-                .map(|(index, _)| index)
-                .collect();
-            covering.sort_by_key(|&i| clause_span(catch_clauses[i].try_range));
-            covering
-        })
         .collect();
     let resume_finally: Vec<Option<usize>> = finally_clauses
         .iter()
@@ -1583,30 +1635,13 @@ fn lower_with_source(
                 .map(|(index, _)| index)
         })
         .collect();
-    let runs_with_tag_in_flight: Vec<bool> = blocks
+    let resume_catches: Vec<Vec<usize>> = finally_clauses
         .iter()
-        .map(|&(start, end)| {
-            body.handlers.iter().any(|clause| {
-                let from = match clause.kind {
-                    EhKind::Catch(_) => return false,
-                    EhKind::Filter { filter_start } => filter_start as usize,
-                    EhKind::Finally | EhKind::Fault => clause.handler_range.start as usize,
-                };
-                from <= start && end <= clause.handler_range.end as usize
+        .zip(&resume_finally)
+        .map(|(clause, &outer)| {
+            asked_before(outer, &|range| {
+                range.start <= clause.try_range.start && clause.try_range.end <= range.end
             })
-        })
-        .collect();
-    let finally_is_innermost: Vec<bool> = (0..blocks.len())
-        .map(|b| {
-            let Some(clause) = finally_protect[b] else {
-                return false;
-            };
-            let span = |range: lamella_cil::InstructionRange| range.end - range.start;
-            let finally_span = span(finally_clauses[clause].try_range);
-            match throw_clauses[b].first() {
-                Some(&catch) => finally_span < span(catch_clauses[catch].try_range),
-                None => true,
-            }
         })
         .collect();
     let unwind_finally = |b: usize| finally_protect[b].map(|clause| finally_handler_block[clause]);
@@ -1707,6 +1742,7 @@ fn lower_with_source(
     let mut split_blocks: Vec<BasicBlock> = Vec::new();
     let mut split_source: Vec<(Vec<u32>, Vec<(u32, u16, Option<ValueId>)>)> = Vec::new();
     let mut propagate_fixups: Vec<usize> = Vec::new();
+    let mut passing: Vec<Option<PassingException>> = alloc::vec![None; finally_clauses.len()];
     // Limit the space fixed buffers can add to a native frame. Larger requests take
     // the checked local memory pool even when their sizes are known at build time.
     let mut fixed_buffer_budget = 256u32;
@@ -1844,6 +1880,11 @@ fn lower_with_source(
             }
         }
         let mut il_index: Vec<u32> = Vec::new();
+        if let Some(clause) = finally_handler[b].filter(|&clause| keeps_passing[clause]) {
+            let with_message = resolver.exception_message_offset().is_some();
+            passing[clause] = Some(PassingException::take(with_message, &mut value_types, &mut insts));
+            il_index.resize(insts.len(), byte_offsets[start]);
+        }
         let saves_its_catch = handler_clause[b]
             .and_then(|clause| rethrow_slots.get(clause).copied().flatten())
             .zip(current_exception);
@@ -1887,6 +1928,7 @@ fn lower_with_source(
                         handle: TypeHandle(0),
                         size: elem.stack_slot_bytes(),
                         refs: lamella_ir::RefWords::NONE,
+                        align: 4,
                     },
                 );
                 insts.push((cell, Inst::InitStruct));
@@ -1944,7 +1986,6 @@ fn lower_with_source(
                 &catch_clauses,
                 &handler_block_of_clause,
                 finally_protect[b],
-                finally_is_innermost[b],
                 &finally_handler_block,
                 resolver,
                 &locals,
@@ -2056,7 +2097,6 @@ fn lower_with_source(
                         &catch_clauses,
                         &handler_block_of_clause,
                         finally_protect[b],
-                        finally_is_innermost[b],
                         &finally_handler_block,
                         resolver,
                         &locals,
@@ -2135,7 +2175,6 @@ fn lower_with_source(
                     &catch_clauses,
                     &handler_block_of_clause,
                     finally_protect[b],
-                    finally_is_innermost[b],
                     &finally_handler_block,
                     resolver,
                     &mut stack,
@@ -2153,21 +2192,12 @@ fn lower_with_source(
                 let clause = finally_body[b].ok_or(CilError::UnsupportedControlFlow(
                     ControlFlowGap::EndfinallyOutsideFinally,
                 ))?;
-                let resume_innermost = match (resume_finally[clause], resume_catches[clause].first())
-                {
-                    (Some(outer), Some(&catch)) => {
-                        clause_span(finally_clauses[outer].try_range)
-                            < clause_span(catch_clauses[catch].try_range)
-                    }
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
                 terminator = Some(build_eh_endfinally(
+                    passing[clause],
                     &finally_continuations[clause],
                     continuation_selectors[clause],
                     &resume_catches[clause],
                     resume_finally[clause],
-                    resume_innermost,
                     &catch_clauses,
                     &handler_block_of_clause,
                     &finally_handler_block,
@@ -2389,7 +2419,7 @@ fn lower_with_source(
                 if protected || check_dimensions {
                     let landing = eh_landing(
                         &throw_clauses[b], &catch_clauses, &handler_block_of_clause,
-                        finally_protect[b], finally_is_innermost[b], &finally_handler_block,
+                        finally_protect[b], &finally_handler_block,
                         resolver, &locals, &carried_locals, local_types, &mut value_types,
                         &mut split_blocks, original_block_count, &mut propagate_fixups,
                     )?;
@@ -2493,13 +2523,11 @@ fn lower_with_source(
                 }
             }
 
-            let guarded = !runs_with_tag_in_flight[b];
             let leave_covers_it = i + 2 == end
                 && matches!(code[end - 1].opcode, Opcode::Leave | Opcode::LeaveS)
                 && leave_exits[b].is_empty()
                 && !throw_clauses[b].is_empty();
-            if guarded
-                && !leave_covers_it
+            if !leave_covers_it
                 && terminator.is_none()
                 && insts[before..].iter().any(|(_, i)| may_leave_exception(i))
             {
@@ -2514,7 +2542,6 @@ fn lower_with_source(
                     &catch_clauses,
                     &handler_block_of_clause,
                     finally_protect[b],
-                    finally_is_innermost[b],
                     &finally_handler_block,
                     resolver,
                     &locals,
@@ -2604,7 +2631,7 @@ fn lower_with_source(
         while il_index.len() < insts.len() {
             il_index.push(
                 byte_offsets
-                    .get(end.saturating_sub(1))
+                    .get(end.saturating_sub(1).max(start))
                     .copied()
                     .unwrap_or(0),
             );
@@ -3002,6 +3029,7 @@ fn negate_float(
             handle: TypeHandle(0),
             refs: lamella_ir::RefWords::NONE,
             size: ty.stack_slot_bytes(),
+            align: 4,
         },
     );
     insts.push((cell, Inst::InitStruct));
@@ -3146,6 +3174,7 @@ fn fixed_buffer_address(reserved: u32, types: &mut Vec<MirType>, insts: &mut Vec
         handle: TypeHandle(0),
         size: reserved,
         refs: lamella_ir::RefWords::NONE,
+        align: 4,
     });
     insts.push((cell, Inst::InitStruct));
     let base = new_value(types, MirType::ManagedPtr);
@@ -4152,7 +4181,7 @@ fn apply_value_op(
         Opcode::Sizeof => {
             let size = resolver
                 .value_type_cell(&inst.operand)
-                .map(|(size, _)| size)
+                .map(|(size, ..)| size)
                 .or_else(|| resolver.primitive_sizeof(&inst.operand))
                 .ok_or(CilError::Unsupported(inst.opcode))?;
             push_const(value_types, stack, insts, i64::from(size));
@@ -5163,20 +5192,20 @@ fn apply_value_op(
                     source: AddrOf::Local(n),
                     ..
                 }) => {
-                    let (handle, size, refs) = match resolver.type_operand_mir(&inst.operand) {
-                        Some(MirType::ValueType { handle, size, refs }) => (handle, size, refs),
+                    let (handle, size, refs, align) = match resolver.type_operand_mir(&inst.operand) {
+                        Some(MirType::ValueType { handle, size, refs, align }) => (handle, size, refs, align),
                         _ => {
-                            let (size, refs) = resolver
+                            let (size, refs, align) = resolver
                                 .value_type_cell(&inst.operand)
                                 .ok_or(CilError::BadOperand)?;
                             let handle = match &inst.operand {
                                 Operand::Token(token) => lamella_ir::TypeHandle(token.0),
                                 _ => lamella_ir::TypeHandle(0),
                             };
-                            (handle, size, refs)
+                            (handle, size, refs, align)
                         }
                     };
-                    let zeroed = new_value(value_types, MirType::ValueType { handle, size, refs });
+                    let zeroed = new_value(value_types, MirType::ValueType { handle, size, refs, align });
                     insts.push((zeroed, Inst::InitStruct));
                     *locals.get_mut(n).ok_or(CilError::BadOperand)? = Some(zeroed);
                 }
@@ -5184,7 +5213,7 @@ fn apply_value_op(
                     let addr = stack.pop().ok_or(CilError::StackUnderflow)?;
                     let size = resolver
                         .value_type_cell(&inst.operand)
-                        .map(|(size, _)| size)
+                        .map(|(size, ..)| size)
                         .or_else(|| {
                             resolver
                                 .type_operand_mir(&inst.operand)
@@ -6045,6 +6074,20 @@ fn apply_value_op(
                     return Err(CilError::UnresolvedCall);
                 }
             }
+            let result_value = match resolver.newobj_scalar(&inst.operand) {
+                Some(ty) => {
+                    let scalar = new_value(value_types, ty);
+                    insts.push((
+                        scalar,
+                        Inst::FieldLoad {
+                            base: result_value,
+                            offset: 0,
+                        },
+                    ));
+                    scalar
+                }
+                None => result_value,
+            };
             stack.push(result_value);
         }
         Opcode::Box => {
@@ -6113,7 +6156,11 @@ fn apply_value_op(
             insts.push((object_desc, Inst::LoadTypeDesc { object }));
             let chain_target = resolver
                 .cast_target_chain(&inst.operand)
-                .filter(|target| crate::resolver::reference_handle_parts(*target).is_some());
+                .filter(|target| {
+                    crate::resolver::reference_handle_parts(*target).is_some()
+                        || resolver.cast_target_may_be_extended_elsewhere(&inst.operand)
+                })
+                .or_else(|| resolver.constructed_cast_chain(&inst.operand));
             let matched = if let Some(nullable) = resolver.nullable_layout(&inst.operand)? {
                 // A nullable type test asks whether the object is a boxed T (ECMA-335 6th ed III.4.6).
                 let descriptor = new_value(value_types, MirType::I32);
@@ -6714,8 +6761,10 @@ fn classify_catch_binding(
 /// THE CELL'S HANDLE IS A SENTINEL, and layout is never looked up for it -- the same contract
 /// [`crate::stackmaps::REF_CELL_HANDLE`] documents for an address-taken reference local:
 /// `InitStruct`/`FieldAddr` are size- and offset-based. It is deliberately NOT `REF_CELL_HANDLE`,
-/// whose word IS enumerated as a root; this cell's words must not be, because they are a descriptor
-/// address and null fields, and a mark-compact collector REWRITES what it accepts as a root.
+/// whose word 0 IS enumerated as a root: this cell's word 0 is a descriptor address, and a mark-compact
+/// collector REWRITES what it accepts as a root. Its one root is the word that holds the message the
+/// throw put in flight, when there is one: a message made at run time is a heap string the collector
+/// moves, and the cell's copy has to move with it.
 ///
 /// TWO LIMITS, both named rather than discovered later:
 ///
@@ -6741,7 +6790,11 @@ fn materialize_catch_binding(
         MirType::ValueType {
             handle: crate::stackmaps::EXCEPTION_CELL_HANDLE,
             size: layout.size + 4,
-            refs: lamella_ir::RefWords::NONE,
+            refs: match message_offset {
+                Some(offset) => lamella_ir::RefWords::at_word((4 + offset) / 4),
+                None => lamella_ir::RefWords::NONE,
+            },
+            align: 4,
         },
     );
     insts.push((cell, Inst::InitStruct));
@@ -6794,7 +6847,6 @@ fn build_eh_throw(
     catch_clauses: &[&EhClause],
     handler_block_of_clause: &[usize],
     finally_protect: Option<usize>,
-    finally_is_innermost: bool,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
     stack: &mut Vec<ValueId>,
@@ -6814,7 +6866,6 @@ fn build_eh_throw(
         catch_clauses,
         handler_block_of_clause,
         finally_protect,
-        finally_is_innermost,
         finally_handler_block,
         resolver,
         locals,
@@ -6897,6 +6948,89 @@ fn build_eh_throw(
         if_false: BlockId(object as u32),
         false_args: Vec::new(),
     })
+}
+
+/// The exception that was passing when a `finally` or `fault` handler was entered, kept in values of the handler's own while it runs:
+/// its tag, which is zero when the handler was entered on the normal way, and its message when the exception model carries one.
+///
+/// Every method asks the word in flight after each call it makes, and a set one means that the callee threw. So while a handler that
+/// calls anything runs, that word is clear. An exception of the handler's own then comes and goes there like any other, and one that
+/// leaves the handler takes the place of the passing one (ECMA-335 6th ed I.12.4.2.5).
+#[derive(Clone, Copy)]
+struct PassingException {
+    tag: ValueId,
+    message: Option<ValueId>,
+}
+
+impl PassingException {
+    /// Takes the passing exception, if there is one, out of flight at a handler's entry.
+    ///
+    /// The message is an object reference, so a collection that runs while the handler does finds it in the handler's frame.
+    fn take(with_message: bool, value_types: &mut Vec<MirType>, insts: &mut Vec<(ValueId, Inst)>) -> Self {
+        let tag = load_exception_word(G_EXCEPTION_TAG_OFFSET, MirType::I32, value_types, insts);
+        let message = with_message
+            .then(|| load_exception_word(G_EXCEPTION_MESSAGE_OFFSET, MirType::ObjectRef, value_types, insts));
+        let none = new_value(value_types, MirType::I32);
+        insts.push((none, zero_inst(MirType::I32)));
+        store_exception_word(G_EXCEPTION_TAG_OFFSET, none, value_types, insts);
+        Self { tag, message }
+    }
+
+    /// Puts the exception back in flight, where the search for its handler goes on.
+    fn put_back(self, value_types: &mut Vec<MirType>, insts: &mut Vec<(ValueId, Inst)>) {
+        if let Some(message) = self.message {
+            store_exception_word(G_EXCEPTION_MESSAGE_OFFSET, message, value_types, insts);
+        }
+        store_exception_word(G_EXCEPTION_TAG_OFFSET, self.tag, value_types, insts);
+    }
+}
+
+/// Whether the handler of a `finally` or `fault` clause can run other managed code, or has a protected region of its own, whose
+/// `leave` and `endfinally` ask the word in flight. Such a handler keeps the passing exception aside ([`PassingException`]).
+fn handler_keeps_the_passing_exception(
+    code: &[Instruction],
+    clause: &EhClause,
+    clauses: &[EhClause],
+    resolver: &dyn CallResolver,
+) -> bool {
+    let handler = clause.handler_range.start as usize..clause.handler_range.end as usize;
+    clauses.iter().any(|inner| handler.contains(&(inner.try_range.start as usize)))
+        || code
+            .get(handler)
+            .is_none_or(|body| !body.iter().all(|inst| runs_no_managed_code(inst, resolver)))
+}
+
+/// Whether an instruction is one of those that certainly run no other managed code. An opcode that is not named here counts as one
+/// that may, which costs its handler a few instructions and never an answer.
+fn runs_no_managed_code(inst: &Instruction, resolver: &dyn CallResolver) -> bool {
+    match inst.opcode {
+        Opcode::Ldsfld | Opcode::Ldsflda | Opcode::Stsfld => {
+            resolver.type_init_thunk(&inst.operand, InitTrigger::StaticField).is_none()
+        }
+        Opcode::Nop | Opcode::Dup | Opcode::Pop | Opcode::Endfinally | Opcode::Switch | Opcode::Volatile
+        | Opcode::Ldarg0 | Opcode::Ldarg1 | Opcode::Ldarg2 | Opcode::Ldarg3 | Opcode::LdargS | Opcode::Ldarg
+        | Opcode::LdargaS | Opcode::Ldarga | Opcode::StargS | Opcode::Starg
+        | Opcode::Ldloc0 | Opcode::Ldloc1 | Opcode::Ldloc2 | Opcode::Ldloc3 | Opcode::LdlocS | Opcode::Ldloc
+        | Opcode::LdlocaS | Opcode::Ldloca
+        | Opcode::Stloc0 | Opcode::Stloc1 | Opcode::Stloc2 | Opcode::Stloc3 | Opcode::StlocS | Opcode::Stloc
+        | Opcode::Ldnull | Opcode::LdcI8 | Opcode::LdcR4 | Opcode::LdcR8
+        | Opcode::Ldfld | Opcode::Ldflda | Opcode::Stfld
+        | Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Neg | Opcode::Not
+        | Opcode::Shl | Opcode::Shr | Opcode::ShrUn
+        | Opcode::Ceq | Opcode::Cgt | Opcode::CgtUn | Opcode::Clt | Opcode::CltUn => true,
+        op => control_flow::pushes_i4_constant(op) || control_flow::branch_kind(op).is_some(),
+    }
+}
+
+fn load_exception_word(
+    offset: u32,
+    ty: MirType,
+    value_types: &mut Vec<MirType>,
+    insts: &mut Vec<(ValueId, Inst)>,
+) -> ValueId {
+    let loaded = new_value(value_types, ty);
+    insts.push((loaded, Inst::StaticLoad { owner: StaticOwner::Own, offset }));
+    loaded
 }
 
 fn store_exception_word(
@@ -7011,13 +7145,10 @@ fn may_leave_exception(inst: &Inst) -> bool {
 /// carries no arguments: the dispatch cascade and the propagation exit take none by construction,
 /// and the finally arm gets a landing block that supplies the locals through a `Jump`.
 ///
-/// THE INNERMOST REGION WINS. When a `finally` guards the call more tightly than any catch does,
-/// the exception goes to the finally EVEN THOUGH a catch also covers it: every finally between the
-/// fault site and a handler has to complete first, so dispatching straight into the catch would
-/// skip it -- and that finally is a C# `using`'s `Dispose` or a `lock`'s release. (The finally then
-/// propagates rather than resuming into that catch, which is the separate `endfinally` gap: it has
-/// no continuation to resume a handler at. Skipping the catch is the pre-existing behaviour;
-/// skipping the finally would be a new resource leak.)
+/// THE INNERMOST REGION WINS. `throw_clauses` holds the catches inside the innermost `finally` around the call and no
+/// others: every finally between the fault site and a handler has to complete first, so a catch further out is asked by
+/// the end of that finally ([`build_eh_endfinally`]). Entering it from here would skip a C# `using`'s `Dispose` or a
+/// `lock`'s release.
 ///
 /// TOTAL over the three routings on purpose. WHICH call sites are worth testing is a code-size
 /// question the caller answers (it tests inside a protected region, so the propagation arm is the
@@ -7029,7 +7160,6 @@ fn eh_landing(
     catch_clauses: &[&EhClause],
     handler_block_of_clause: &[usize],
     finally_protect: Option<usize>,
-    finally_is_innermost: bool,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
     locals: &[Option<ValueId>],
@@ -7040,7 +7170,7 @@ fn eh_landing(
     block_count: usize,
     propagate_fixups: &mut Vec<usize>,
 ) -> Result<usize, CilError> {
-    if !throw_clauses.is_empty() && !finally_is_innermost {
+    if !throw_clauses.is_empty() {
         let catches = catch_dispatch_list(
             throw_clauses,
             resolver,
@@ -7420,9 +7550,13 @@ fn castclass_check_named(resolver: &dyn CallResolver, operand: &Operand) -> Opti
     if let Some(tag) = resolver.cast_interface_tag(operand) {
         return Some(TrapKind::CastInterface(tag));
     }
+    if let Some(target) = resolver.constructed_cast_chain(operand) {
+        return Some(TrapKind::CastClassChain(target));
+    }
     let handles = resolver.cast_subtype_handles(operand);
     if let Some(target) = resolver.cast_target_chain(operand) {
         if crate::resolver::reference_handle_parts(target).is_some()
+            || resolver.cast_target_may_be_extended_elsewhere(operand)
             || handles.len() > CAST_CHAIN_THRESHOLD
         {
             return Some(TrapKind::CastClassChain(target));
@@ -8965,7 +9099,6 @@ fn build_trap_access_check(
     catch_clauses: &[&EhClause],
     handler_block_of_clause: &[usize],
     finally_protect: Option<usize>,
-    finally_is_innermost: bool,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
     locals: &[Option<ValueId>],
@@ -9373,7 +9506,6 @@ fn build_trap_access_check(
         catch_clauses,
         handler_block_of_clause,
         finally_protect,
-        finally_is_innermost,
         finally_handler_block,
         resolver,
         locals,
@@ -9727,9 +9859,10 @@ struct FinallyExit {
 
 type FinallyExits = (Vec<Option<usize>>, Vec<Vec<FinallyExit>>, Vec<Vec<usize>>);
 
-/// For each block, find its innermost protecting finally and the handlers its
-/// `leave` exits. Each handler resumes at the next outer handler or the target
-/// of the leave (ECMA-335 6th ed III.3.46).
+/// For each block, find its innermost protecting finally or fault and the finally handlers
+/// its `leave` exits. Each handler resumes at the next outer handler or the target of the
+/// leave (ECMA-335 6th ed III.3.46). Leaving a protected block does not run its fault handler
+/// (I.12.4.2.6).
 fn finally_exit_analysis(
     code: &[Instruction],
     blocks: &[(usize, usize)],
@@ -9770,6 +9903,7 @@ fn finally_exit_analysis(
                 let range = finally_clauses[i].try_range;
                 !(range.start..range.end).contains(&target)
             })
+            .filter(|&i| matches!(finally_clauses[i].kind, EhKind::Finally))
             .peekable();
         while let Some(clause) = exited.next() {
             let next = exited.peek().map_or(target_block, |&outer| handler_blocks[outer]);
@@ -9784,8 +9918,9 @@ fn finally_exit_analysis(
     Ok((protecting, leaves, continuations))
 }
 
-/// Builds the terminator for a finally handler's `endfinally`: load the in-flight tag and branch on
-/// it. Zero means the finally ran on the NORMAL path, so it resumes at the pending leave target,
+/// Builds the terminator for a finally handler's `endfinally`: branch on the tag the handler was
+/// entered with, which is `passing`'s when the handler keeps one and the word in flight otherwise.
+/// Zero means the finally ran on the NORMAL path, so it resumes at the pending leave target,
 /// carrying the finally's locals through a landing block (a `Branch` edge carries no arguments).
 /// Nonzero means an exception passed THROUGH the finally, so the search for its handler resumes at
 /// the clauses enclosing this finally's own try -- [`eh_landing`] again, with `resume_*` naming that
@@ -9805,11 +9940,11 @@ fn finally_exit_analysis(
 /// has one target to offer, so every exit takes it.
 #[allow(clippy::too_many_arguments)]
 fn build_eh_endfinally(
+    passing: Option<PassingException>,
     continuations: &[usize],
     continuation_selector: Option<usize>,
     resume_catches: &[usize],
     resume_finally: Option<usize>,
-    resume_finally_is_innermost: bool,
     catch_clauses: &[&EhClause],
     handler_block_of_clause: &[usize],
     finally_handler_block: &[usize],
@@ -9831,7 +9966,6 @@ fn build_eh_endfinally(
             catch_clauses,
             handler_block_of_clause,
             resume_finally,
-            resume_finally_is_innermost,
             finally_handler_block,
             resolver,
             locals,
@@ -9844,20 +9978,19 @@ fn build_eh_endfinally(
         )
     };
     if continuations.is_empty() {
+        if let Some(passing) = passing {
+            passing.put_back(value_types, insts);
+        }
         let landing = in_flight_target(value_types, split_blocks, propagate_fixups)?;
         return Ok(Terminator::Jump {
             target: BlockId(landing as u32),
             args: Vec::new(),
         });
     }
-    let in_flight = new_value(value_types, MirType::I32);
-    insts.push((
-        in_flight,
-        Inst::StaticLoad {
-            owner: StaticOwner::Own,
-            offset: G_EXCEPTION_TAG_OFFSET,
-        },
-    ));
+    let in_flight = match passing {
+        Some(passing) => passing.tag,
+        None => load_exception_word(G_EXCEPTION_TAG_OFFSET, MirType::I32, value_types, insts),
+    };
     let landing = build_finally_resume(
         continuations,
         continuation_selector,
@@ -9868,7 +10001,17 @@ fn build_eh_endfinally(
         split_blocks,
         block_count,
     );
-    let unwind = in_flight_target(value_types, split_blocks, propagate_fixups)?;
+    let mut unwind = in_flight_target(value_types, split_blocks, propagate_fixups)?;
+    if let Some(passing) = passing {
+        let mut back = Vec::new();
+        passing.put_back(value_types, &mut back);
+        split_blocks.push(BasicBlock {
+            params: Vec::new(),
+            insts: back,
+            terminator: Some(Terminator::Jump { target: BlockId(unwind as u32), args: Vec::new() }),
+        });
+        unwind = block_count + split_blocks.len() - 1;
+    }
     Ok(Terminator::Branch {
         cond: in_flight,
         if_true: BlockId(unwind as u32),
@@ -10798,8 +10941,8 @@ mod control_flow {
                     _ => None,
                 }
             }
-            fn value_type_cell(&self, _: &Operand) -> Option<(u32, lamella_ir::RefWords)> {
-                Some((8, lamella_ir::RefWords::NONE))
+            fn value_type_cell(&self, _: &Operand) -> Option<(u32, lamella_ir::RefWords, u32)> {
+                Some((8, lamella_ir::RefWords::NONE, 4))
             }
         }
         let field = |row| Operand::Token(Token::new(0x04, row));
@@ -10833,6 +10976,7 @@ mod control_flow {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let (func, _) = lower_method_typed(&body, &Fields, &[], &[point], Returns::FromBody, Narrowing::default()).unwrap();
         let insts: Vec<_> = func.blocks[0].insts.iter().map(|(_, i)| i).collect();
@@ -11146,7 +11290,7 @@ mod control_flow {
             );
             let is_range_checked = checked_range(inst.opcode).is_some();
             let in_protected_try = handlers.iter().any(|clause| {
-                matches!(clause.kind, EhKind::Catch(_) | EhKind::Finally)
+                matches!(clause.kind, EhKind::Catch(_) | EhKind::Finally | EhKind::Fault)
                     && (clause.try_range.start as usize..clause.try_range.end as usize).contains(&i)
             });
             let checks_element_type = array_type_check(code, i, is_reference_element).is_some();
@@ -11478,6 +11622,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(0),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let body = MethodBodyImage {
             max_stack: 3,
@@ -11644,6 +11789,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(3),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         for dispatch in [
             Dispatch::Direct,
@@ -11763,6 +11909,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(3),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         for int_to_string in [false, true] {
             let case = if int_to_string { "p.S = n.ToString()" } else { "p.X = obj.Get()" };
@@ -11866,8 +12013,8 @@ mod tests {
                 _ => None,
             }
         }
-        fn value_type_cell(&self, _: &Operand) -> Option<(u32, lamella_ir::RefWords)> {
-            Some((8, lamella_ir::RefWords::NONE))
+        fn value_type_cell(&self, _: &Operand) -> Option<(u32, lamella_ir::RefWords, u32)> {
+            Some((8, lamella_ir::RefWords::NONE, 4))
         }
         fn newobj_reference_layout(&self, _: &Operand) -> Option<ReferenceLayout> {
             Some(ReferenceLayout {
@@ -11902,6 +12049,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(3),
             size: 24,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         }
     }
 
@@ -12669,6 +12817,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(3),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let read = Instruction::new(Opcode::Callvirt, Operand::Token(Token::new(0x0A, 2)));
         let body = MethodBodyImage {
@@ -12814,8 +12963,8 @@ mod tests {
             fn resolve(&self, _operand: &Operand) -> Option<CallInfo> {
                 None
             }
-            fn value_type_cell(&self, _operand: &Operand) -> Option<(u32, lamella_ir::RefWords)> {
-                Some((8, lamella_ir::RefWords::NONE))
+            fn value_type_cell(&self, _operand: &Operand) -> Option<(u32, lamella_ir::RefWords, u32)> {
+                Some((8, lamella_ir::RefWords::NONE, 4))
             }
         }
         let token = Token::new(0x02, 7);
@@ -12891,6 +13040,7 @@ mod tests {
                     handle: lamella_ir::TypeHandle(0),
                     size: 8,
                     refs: lamella_ir::RefWords::NONE,
+                    align: 4,
                 })
             }
         }
@@ -13017,6 +13167,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(2),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let body = MethodBodyImage {
             max_stack: 2,
@@ -13750,6 +13901,7 @@ mod tests {
                 handle: lamella_ir::TypeHandle(0),
                 size: 27,
                 refs: lamella_ir::RefWords::NONE,
+                align: 4,
             },
             "the cell has 20 bytes plus room to align its base"
         );
@@ -14029,6 +14181,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let field = || Operand::Token(lamella_token::Token::new(0x04, 1));
         let body = MethodBodyImage {
@@ -14093,6 +14246,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let body = MethodBodyImage {
             max_stack: 1,
@@ -14143,6 +14297,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let body = MethodBodyImage {
             max_stack: 2,
@@ -15169,35 +15324,396 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_call_inside_a_finally_is_not_tested_against_the_in_flight_tag() {
-        let func = lower_method_typed(
-            &a_finally_inside_a_catch_try(),
-            &CatchAllCalls,
-            &[],
-            &[],
-            Returns::FromBody,
-            Narrowing::default(),
+    /// The instruction that defines `value`, and the block it stands in.
+    fn defined_in(func: &Function, value: ValueId) -> Option<(usize, &Inst)> {
+        func.blocks.iter().enumerate().find_map(|(b, block)| {
+            block.insts.iter().find_map(|(id, inst)| (*id == value).then_some((b, inst)))
+        })
+    }
+
+    /// The one block that calls `callee`.
+    fn block_calling(func: &Function, callee: u32) -> usize {
+        let mut calling = func.blocks.iter().enumerate().filter(|(_, block)| {
+            block.insts.iter().any(|(_, inst)| matches!(inst, Inst::Call { callee: c, .. } if *c == callee))
+        });
+        let (at, _) = calling.next().unwrap_or_else(|| panic!("a call to {callee} is lowered somewhere"));
+        assert!(calling.next().is_none(), "one call to {callee}");
+        at
+    }
+
+    /// The value a block stores in the word at `offset` of the exception model, last store first.
+    fn stored_word(block: &BasicBlock, offset: u32) -> Option<ValueId> {
+        block.insts.iter().rev().find_map(|(_, inst)| match inst {
+            Inst::StaticStore { owner: StaticOwner::Own, offset: at, value } if *at == offset => Some(*value),
+            _ => None,
+        })
+    }
+
+    /// Whether `value` is read from the word at `offset` of the exception model.
+    fn loads_word(func: &Function, value: ValueId, offset: u32) -> bool {
+        matches!(
+            defined_in(func, value),
+            Some((_, Inst::StaticLoad { owner: StaticOwner::Own, offset: at })) if *at == offset
         )
-            .expect("a try/finally inside a try/catch lowers")
+    }
+
+    /// The blocks control can reach from `from`, itself included.
+    fn reached_from(func: &Function, from: usize) -> Vec<bool> {
+        let mut seen = alloc::vec![false; func.blocks.len()];
+        let mut work = alloc::vec![from];
+        while let Some(b) = work.pop() {
+            if core::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            match &func.blocks[b].terminator {
+                Some(Terminator::Jump { target, .. }) => work.push(target.0 as usize),
+                Some(Terminator::Branch { if_true, if_false, .. }) => {
+                    work.extend([if_true.0 as usize, if_false.0 as usize]);
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// [`CatchAllCalls`] for a class library whose exceptions carry a message.
+    struct CallsWithMessages;
+    impl CallResolver for CallsWithMessages {
+        fn resolve(&self, operand: &Operand) -> Option<CallInfo> {
+            CatchAllCalls.resolve(operand)
+        }
+        fn is_catch_all_type(&self, operand: &Operand) -> bool {
+            CatchAllCalls.is_catch_all_type(operand)
+        }
+        fn exception_message_offset(&self) -> Option<u32> {
+            Some(0)
+        }
+    }
+
+    fn lowered(body: &MethodBodyImage, resolver: &dyn CallResolver) -> Function {
+        let func = lower_method_typed(body, resolver, &[], &[], Returns::FromBody, Narrowing::default())
+            .expect("the body lowers")
             .0;
         assert!(lamella_ir::verify(&func).is_ok());
+        func
+    }
 
-        let block_of_call = |callee: u32| {
-            func.blocks
-                .iter()
-                .position(|blk| {
-                    blk.insts
-                        .iter()
-                        .any(|(_, inst)| matches!(inst, Inst::Call { callee: c, .. } if *c == callee))
-                })
-                .unwrap_or_else(|| panic!("call to {callee} is lowered somewhere"))
+    /// A `finally` handler that calls anything keeps the passing exception, its tag and its message, in values of its own and
+    /// clears the tag first. Whatever it calls then finds no exception in flight. Each method tests that word after each call it
+    /// makes, so with the tag set a callee would return at its first call, and a `catch` of its own would take the passing
+    /// exception.
+    #[test]
+    fn a_finally_that_calls_takes_the_passing_exception_out_of_flight_first() {
+        let func = lowered(&a_finally_inside_a_catch_try(), &CallsWithMessages);
+        let entry = &func.blocks[block_calling(&func, 2)];
+        let call = entry
+            .insts
+            .iter()
+            .position(|(_, inst)| matches!(inst, Inst::Call { callee: 2, .. }))
+            .expect("found by its callee");
+        let before: Vec<&Inst> = entry.insts[..call].iter().map(|(_, inst)| inst).collect();
+        let at = |wanted: &dyn Fn(&Inst) -> bool| before.iter().position(|inst| wanted(inst));
+        let tag = at(&|i| matches!(i, Inst::StaticLoad { offset: G_EXCEPTION_TAG_OFFSET, .. }));
+        let message = at(&|i| matches!(i, Inst::StaticLoad { offset: G_EXCEPTION_MESSAGE_OFFSET, .. }));
+        let cleared = at(&|i| matches!(i, Inst::StaticStore { offset: G_EXCEPTION_TAG_OFFSET, .. }));
+        assert!(tag.is_some() && message.is_some(), "both words are read before the first call: {before:?}");
+        assert!(cleared > tag, "and the tag is cleared after it is read: {before:?}");
+        let zero = stored_word(entry, G_EXCEPTION_TAG_OFFSET).expect("the store found above");
+        assert!(matches!(defined_in(&func, zero), Some((_, Inst::ConstInt { value: 0, .. }))), "with zero");
+    }
+
+    /// The end of the handler asks what the handler was entered with, not what is in flight there: that is nothing, whether an
+    /// exception passes or not. When one passes, both of its words go back in flight before the search for its handler goes on.
+    #[test]
+    fn the_end_of_a_finally_puts_the_passing_exception_back_in_flight() {
+        let func = lowered(&a_finally_inside_a_catch_try(), &CallsWithMessages);
+        let entry = block_calling(&func, 2);
+        let end = match &func.blocks[block_calling(&func, 3)].terminator {
+            Some(Terminator::Branch { if_false, .. }) => if_false.0 as usize,
+            other => panic!("the call is followed by its test, got {other:?}"),
+        };
+        let (passing, back) = match &func.blocks[end].terminator {
+            Some(Terminator::Branch { cond, if_true, .. }) => (*cond, if_true.0 as usize),
+            other => panic!("the handler ends in a branch, got {other:?}"),
+        };
+        assert!(loads_word(&func, passing, G_EXCEPTION_TAG_OFFSET), "it branches on the tag");
+        assert_eq!(defined_in(&func, passing).map(|(b, _)| b), Some(entry), "as the handler's entry read it");
+        let back = &func.blocks[back];
+        assert_eq!(stored_word(back, G_EXCEPTION_TAG_OFFSET), Some(passing), "which goes back in flight");
+        let message = stored_word(back, G_EXCEPTION_MESSAGE_OFFSET).expect("and so does the message");
+        assert!(loads_word(&func, message, G_EXCEPTION_MESSAGE_OFFSET));
+        assert_eq!(defined_in(&func, message).map(|(b, _)| b), Some(entry));
+    }
+
+    /// An exception that leaves a call in a `finally` handler abandons the rest of the handler and takes the place of the one
+    /// that passed (ECMA-335 6th ed I.12.4.2.5 and III.3.35): it goes to the clauses around the handler, here a `catch`, and
+    /// nothing on that way puts the old one back.
+    #[test]
+    fn an_exception_that_leaves_a_call_in_a_finally_takes_the_place_of_the_passing_one() {
+        let func = lowered(&a_finally_inside_a_catch_try(), &CallsWithMessages);
+        for callee in [2, 3] {
+            let block = block_calling(&func, callee);
+            let (cond, taken) = match &func.blocks[block].terminator {
+                Some(Terminator::Branch { cond, if_true, .. }) => (*cond, if_true.0 as usize),
+                other => panic!("call {callee} is followed by the test of the tag, got {other:?}"),
+            };
+            assert!(loads_word(&func, cond, G_EXCEPTION_TAG_OFFSET), "call {callee}");
+            assert_eq!(defined_in(&func, cond).map(|(b, _)| b), Some(block), "read after the call, not at the handler's entry");
+            let reached = reached_from(&func, taken);
+            assert!(!reached[block_calling(&func, 3)] || callee == 3, "the rest of the handler does not run");
+            let entry = block_calling(&func, 2);
+            for (b, block) in func.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+                let stored = stored_word(block, G_EXCEPTION_TAG_OFFSET);
+                let old = stored.and_then(|value| defined_in(&func, value)).is_some_and(|(at, inst)| {
+                    at == entry && matches!(inst, Inst::StaticLoad { .. })
+                });
+                assert!(!old, "block {b} puts the passing exception back");
+            }
+        }
+        assert_ne!(block_calling(&func, 2), block_calling(&func, 3), "the first call's test ends its block");
+    }
+
+    /// `try { T(); } finally { try { A(); } finally { B(); } C(); }`: the inner handler is entered on the normal way, with the
+    /// outer handler's exception waiting in the outer handler's own values. Its end has to find that it was entered with none, and
+    /// control goes on to C.
+    #[test]
+    fn a_finally_inside_a_finally_ends_by_what_it_was_entered_with() {
+        let call = |row: u32| Instruction::new(Opcode::Call, Operand::Token(lamella_token::Token(0x0600_0000 | row)));
+        let range = |start, end| lamella_cil::InstructionRange { start, end };
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: false,
+            local_var_sig: None,
+            code: vec![
+                call(1),
+                Instruction::new(Opcode::Leave, Operand::Target(8)),
+                call(2),
+                Instruction::new(Opcode::Leave, Operand::Target(6)),
+                call(3),
+                Instruction::simple(Opcode::Endfinally),
+                call(4),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::simple(Opcode::Ret),
+            ]
+            .into_boxed_slice(),
+            handlers: vec![
+                EhClause { try_range: range(2, 4), handler_range: range(4, 6), kind: EhKind::Finally },
+                EhClause { try_range: range(0, 2), handler_range: range(2, 8), kind: EhKind::Finally },
+            ]
+            .into_boxed_slice(),
+        };
+        let func = lowered(&body, &CallsWithMessages);
+        let end_of = |callee| match &func.blocks[block_calling(&func, callee)].terminator {
+            Some(Terminator::Branch { if_false, .. }) => if_false.0 as usize,
+            other => panic!("call {callee} is followed by its test, got {other:?}"),
+        };
+        let (passing, normal) = match &func.blocks[end_of(3)].terminator {
+            Some(Terminator::Branch { cond, if_false, .. }) => (*cond, if_false.0 as usize),
+            other => panic!("the inner handler ends in a branch, got {other:?}"),
         };
         assert_eq!(
-            block_of_call(2),
-            block_of_call(3),
-            "the finally handler's body must not be split by a post-call check"
+            defined_in(&func, passing).map(|(b, _)| b),
+            Some(block_calling(&func, 3)),
+            "the inner handler's end reads what its own entry kept"
         );
+        assert!(reached_from(&func, normal)[block_calling(&func, 4)], "and its normal way goes on to C");
+    }
+
+    /// A handler whose first instruction is the head of a loop is entered once and turned many times. Its entry is a block of
+    /// its own, ahead of the loop, or the second turn would read the cleared tag as the passing exception and lose it.
+    #[test]
+    fn a_finally_that_begins_with_a_loop_keeps_the_passing_exception_once() {
+        let call = |row: u32| Instruction::new(Opcode::Call, Operand::Token(lamella_token::Token(0x0600_0000 | row)));
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: false,
+            local_var_sig: None,
+            code: vec![
+                call(1),
+                Instruction::new(Opcode::Leave, Operand::Target(6)),
+                call(2),
+                Instruction::new(Opcode::LdcI4, Operand::Int32(1)),
+                Instruction::new(Opcode::Brtrue, Operand::Target(2)),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::simple(Opcode::Ret),
+            ]
+            .into_boxed_slice(),
+            handlers: vec![EhClause {
+                try_range: lamella_cil::InstructionRange { start: 0, end: 2 },
+                handler_range: lamella_cil::InstructionRange { start: 2, end: 6 },
+                kind: EhKind::Finally,
+            }]
+            .into_boxed_slice(),
+        };
+        let func = lowered(&body, &CallsWithMessages);
+        let turned = block_calling(&func, 2);
+        let clears = |block: &BasicBlock| stored_word(block, G_EXCEPTION_TAG_OFFSET).is_some_and(|value| {
+            matches!(defined_in(&func, value), Some((_, Inst::ConstInt { value: 0, .. })))
+        });
+        let entries: Vec<usize> = (0..func.blocks.len()).filter(|&b| clears(&func.blocks[b])).collect();
+        assert_eq!(entries.len(), 1, "the passing exception is taken out of flight in one place");
+        assert!(reached_from(&func, entries[0])[turned], "which the loop follows");
+        assert!(!reached_from(&func, turned)[entries[0]], "and never comes back to");
+    }
+
+    /// A handler that can run no other managed code leaves the passing exception where it is, and its end asks the word in
+    /// flight. Nothing in such a handler can see that word, so keeping the exception aside would only add code.
+    #[test]
+    fn a_finally_that_calls_nothing_leaves_the_passing_exception_in_flight() {
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: false,
+            local_var_sig: None,
+            code: vec![
+                Instruction::new(Opcode::Call, Operand::Token(lamella_token::Token(0x0600_0001))),
+                Instruction::new(Opcode::Leave, Operand::Target(5)),
+                Instruction::new(Opcode::LdcI4, Operand::Int32(7)),
+                Instruction::new(Opcode::Stloc, Operand::Variable(0)),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::new(Opcode::Ldloc, Operand::Variable(0)),
+                Instruction::simple(Opcode::Ret),
+            ]
+            .into_boxed_slice(),
+            handlers: vec![EhClause {
+                try_range: lamella_cil::InstructionRange { start: 0, end: 2 },
+                handler_range: lamella_cil::InstructionRange { start: 2, end: 5 },
+                kind: EhKind::Finally,
+            }]
+            .into_boxed_slice(),
+        };
+        let func = lower_method_typed(&body, &CallsWithMessages, &[], &[MirType::I32], Returns::FromBody, Narrowing::default())
+            .expect("the body lowers")
+            .0;
+        assert!(lamella_ir::verify(&func).is_ok());
+        let stores = func.blocks.iter().flat_map(|block| &block.insts).filter(|(_, inst)| matches!(inst, Inst::StaticStore { .. })).count();
+        assert_eq!(stores, 0, "no word of the exception is written");
+        let handler = func
+            .blocks
+            .iter()
+            .position(|block| block.insts.iter().any(|(_, inst)| matches!(inst, Inst::ConstInt { value: 7, .. })))
+            .expect("the handler's one constant");
+        match &func.blocks[handler].terminator {
+            Some(Terminator::Branch { cond, .. }) => {
+                assert!(loads_word(&func, *cond, G_EXCEPTION_TAG_OFFSET), "its end asks the word in flight");
+                assert_eq!(defined_in(&func, *cond).map(|(b, _)| b), Some(handler));
+            }
+            other => panic!("the handler ends in a branch, got {other:?}"),
+        }
+    }
+
+    /// `.try { T(); } fault { F(); }`, around it a `catch`: the fault handler runs when an exception leaves its try and not when a
+    /// `leave` does (ECMA-335 6th ed I.12.4.2.6), and the exception goes on to the `catch` from there.
+    #[test]
+    fn a_fault_handler_runs_for_an_exception_and_not_for_a_leave() {
+        let call = |row: u32| Instruction::new(Opcode::Call, Operand::Token(lamella_token::Token(0x0600_0000 | row)));
+        let range = |start, end| lamella_cil::InstructionRange { start, end };
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: false,
+            local_var_sig: None,
+            code: vec![
+                call(1),
+                Instruction::new(Opcode::Leave, Operand::Target(7)),
+                call(2),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::simple(Opcode::Pop),
+                call(3),
+                Instruction::new(Opcode::Leave, Operand::Target(7)),
+                Instruction::simple(Opcode::Ret),
+            ]
+            .into_boxed_slice(),
+            handlers: vec![
+                EhClause { try_range: range(0, 2), handler_range: range(2, 4), kind: EhKind::Fault },
+                EhClause {
+                    try_range: range(0, 4),
+                    handler_range: range(4, 7),
+                    kind: EhKind::Catch(lamella_token::Token(0x0100_0001)),
+                },
+            ]
+            .into_boxed_slice(),
+        };
+        let func = lowered(&body, &CallsWithMessages);
+        let (threw, left) = match &func.blocks[block_calling(&func, 1)].terminator {
+            Some(Terminator::Branch { if_true, if_false, .. }) => (if_true.0 as usize, if_false.0 as usize),
+            other => panic!("the call is followed by its test, got {other:?}"),
+        };
+        let [fault, caught] = [2, 3].map(|callee| block_calling(&func, callee));
+        assert!(reached_from(&func, threw)[fault], "an exception runs the fault handler");
+        assert!(!reached_from(&func, left)[fault], "and a leave does not");
+        let mut cut = func.clone();
+        cut.blocks[fault].terminator = Some(Terminator::Unreachable);
+        assert!(reached_from(&func, fault)[caught], "the catch takes the exception from the fault handler's end");
+        assert!(!reached_from(&cut, threw)[caught], "and not before it");
+        let kept = stored_word(&func.blocks[fault], G_EXCEPTION_TAG_OFFSET).expect("its entry clears the tag");
+        assert!(matches!(defined_in(&func, kept), Some((_, Inst::ConstInt { value: 0, .. }))));
+    }
+
+    /// `try { try { T(); } catch (Second) { } finally { F(); } } catch (First) { C(); }`: the outer clause covers the call and can
+    /// take what it throws, and the finally block runs before it does (ECMA-335 6th ed I.12.4.2.5). The same holds one level out,
+    /// where the end of a finally block goes on with the search and meets a clause that does not take the exception.
+    #[test]
+    fn a_catch_further_out_is_not_entered_past_a_finally() {
+        /// Two exception types, told apart by the row of the clause's type.
+        struct TwoTypes;
+        impl CallResolver for TwoTypes {
+            fn resolve(&self, operand: &Operand) -> Option<CallInfo> {
+                CatchAllCalls.resolve(operand)
+            }
+            fn subtype_tags(&self, operand: &Operand) -> Vec<u32> {
+                match operand {
+                    Operand::Token(token) => alloc::vec![0x8000_0000 | (token.0 & 0xFF)],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let call = |row: u32| Instruction::new(Opcode::Call, Operand::Token(lamella_token::Token(0x0600_0000 | row)));
+        let leave = || Instruction::new(Opcode::Leave, Operand::Target(13));
+        let clause = |start, handler, end, kind| EhClause {
+            try_range: lamella_cil::InstructionRange { start, end: handler },
+            handler_range: lamella_cil::InstructionRange { start: handler, end },
+            kind,
+        };
+        let catch = |row: u32| EhKind::Catch(lamella_token::Token(0x0100_0000 | row));
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: false,
+            local_var_sig: None,
+            code: vec![
+                call(1),
+                leave(),
+                Instruction::simple(Opcode::Pop),
+                leave(),
+                call(2),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::simple(Opcode::Pop),
+                leave(),
+                call(3),
+                Instruction::simple(Opcode::Endfinally),
+                Instruction::simple(Opcode::Pop),
+                call(4),
+                leave(),
+                Instruction::simple(Opcode::Ret),
+            ]
+            .into_boxed_slice(),
+            handlers: vec![
+                clause(0, 2, 4, catch(2)),
+                clause(0, 4, 6, EhKind::Finally),
+                clause(0, 6, 8, catch(2)),
+                clause(0, 8, 10, EhKind::Finally),
+                clause(0, 10, 13, catch(1)),
+            ]
+            .into_boxed_slice(),
+        };
+        let func = lowered(&body, &TwoTypes);
+        let [inner, outer, caught] = [2, 3, 4].map(|callee| block_calling(&func, callee));
+        let only_through = |from: usize, by: usize| {
+            let mut cut = func.clone();
+            cut.blocks[by].terminator = Some(Terminator::Unreachable);
+            assert!(reached_from(&func, from)[caught], "C is reached at all");
+            !reached_from(&cut, from)[caught]
+        };
+        assert!(only_through(block_calling(&func, 1), inner), "from the throwing call, past the inner finally");
+        assert!(only_through(inner, outer), "and from the end of that, past the outer one");
     }
 
     #[test]
@@ -17314,6 +17830,34 @@ mod tests {
         }
     }
 
+    /// [`CatchBindingResolver`] with an exception's message laid at the given offset, so a materialized
+    /// binding also stores the message the throw put in flight into its cell.
+    struct CatchBindingWithMessage(CatchBindingResolver, u32);
+
+    impl CallResolver for CatchBindingWithMessage {
+        fn resolve(&self, operand: &Operand) -> Option<CallInfo> {
+            self.0.resolve(operand)
+        }
+        fn exception_tag(&self, operand: &Operand) -> Option<u32> {
+            self.0.exception_tag(operand)
+        }
+        fn is_catch_all_type(&self, operand: &Operand) -> bool {
+            self.0.is_catch_all_type(operand)
+        }
+        fn catch_binding_layout(&self, operand: &Operand) -> Option<ReferenceLayout> {
+            self.0.catch_binding_layout(operand)
+        }
+        fn virtual_slot(&self, operand: &Operand) -> Option<usize> {
+            self.0.virtual_slot(operand)
+        }
+        fn builtin_exception_tag(&self, namespace: &str, name: &str) -> Option<u32> {
+            self.0.builtin_exception_tag(namespace, name)
+        }
+        fn exception_message_offset(&self) -> Option<u32> {
+            Some(self.1)
+        }
+    }
+
     /// Whether a lowered body carries the two instructions a materialization is made of.
     fn is_materialized(func: &Function) -> bool {
         let insts: Vec<_> = func.blocks.iter().flat_map(|b| &b.insts).collect();
@@ -17379,6 +17923,47 @@ mod tests {
             ),
             "the receiver must be the materialized payload pointer"
         );
+    }
+
+    #[test]
+    fn a_catch_binding_that_holds_the_message_traces_that_word_and_not_its_header() {
+        let body = binding_handler(vec![
+            Instruction::new(Opcode::Ldloc, Operand::Variable(0)),
+            Instruction::new(Opcode::Callvirt, Operand::Token(lamella_token::Token::new(0x0A, 2))),
+            Instruction::simple(Opcode::Pop),
+            Instruction::new(Opcode::Leave, Operand::Target(6)),
+        ]);
+        let resolver = CatchBindingWithMessage(
+            CatchBindingResolver {
+                args: 1,
+                layout: true,
+            },
+            4,
+        );
+        let (func, _) =
+            lower_method_typed(&body, &resolver, &[], &[MirType::ObjectRef], Returns::FromBody, Narrowing::default()).unwrap();
+        assert!(lamella_ir::verify(&func).is_ok());
+        let cell = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|(v, i)| matches!(i, Inst::InitStruct).then_some(*v))
+            .expect("the frame cell is defined");
+        assert!(
+            func.blocks.iter().flat_map(|b| &b.insts).any(|(_, i)| matches!(
+                i,
+                Inst::FieldStore { base, offset: 8, .. } if *base == cell
+            )),
+            "the message lands in the cell, past the header word"
+        );
+        match func.value_types[cell.0 as usize] {
+            MirType::ValueType { refs, .. } => assert_eq!(
+                refs,
+                lamella_ir::RefWords::at_word(2),
+                "the cell traces the word that holds the message, and only that word"
+            ),
+            other => panic!("the cell is a value-type slot, got {other:?}"),
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ sources = [
     "STM32L0x1 reference manual RM0377 Rev 10 table 1 (memory density) for STM32L011x being a category 1 line at 8 and 16 Kbytes, and section 27.4.1 for DEV_ID 0x457 identifying a category 1 device",
 ]
 notes = [
-    "RAM is 2 Kbytes on EVERY variant of this line -- table 2 states one figure across all ten columns -- so it does not distinguish a part and cannot be used to identify one. Flash and pad count are what differ.",
+    "RAM is 2 Kbytes on EVERY variant of this line -- table 2 states one figure across all ten columns -- so it does not distinguish a part and cannot identify one. Flash and pad count are what differ.",
     "Table 2 gives 512 bytes of data EEPROM in addition to the two figures above. It is a separate non-volatile array, not part of either, and this schema has no field for it.",
     "PB9 IS SHARED WITH BOOT0 and the datasheet spells the pin name itself 'PB9-BOOT0'. RM0377 table 2 states the same from the other side. A design using PB9 as general-purpose I/O is also choosing a boot configuration, and nothing in the chip reports the conflict.",
     "PC14 and PC15 are spelled 'PC14-OSC32_IN' and 'PC15-OSC32_OUT': they are general-purpose I/O and the low-speed oscillator pins, so a board fitting a 32 kHz crystal loses both as I/O.",
@@ -45,9 +45,9 @@ device_id_reg = 0x40015800
 device_id_mask = 0xFFF
 device_id = 0x457
 device_id_identifies = "class"
-identity_source = "Read from a NUCLEO-L011K4, whose fitted part is this row: DBGMCU_IDCODE at the peripheral address 0x40015800, DEV_ID in bits 11:0 (RM0377 27.4.1). IDENTIFIES A CLASS RATHER THAN A PART: 0x457 is ST product category 1, and a category spans lines. The three sibling package rows in this family state nothing here -- they are other order codes and no probe has read one."
+identity_source = "The identity is DBGMCU_IDCODE at the peripheral address 0x40015800, with DEV_ID in bits 11:0 (RM0377 27.4.1). IDENTIFIES A CLASS RATHER THAN A PART: 0x457 is ST product category 1, and a category spans lines. The three sibling package rows in this family state nothing here -- they are other order codes and no probe has read one."
 pins = ["PA0-PA15", "PB0-PB1", "PB3-PB7", "PB9", "PC14-PC15"]
-source = "DS027973 Rev 5 table 13, LQFP32 pin-number column, for the 26-pad set; table 2 column STM32L011K4 for 16 Kbytes flash, 2 Kbytes RAM and the 26-GPIO count on LQFP32; table 76 decoding STM32L011K4T6 as K = 32 pins, 4 = 16 Kbytes, T = LQFP. This is the part on the NUCLEO-L011K4: UM1956 names it STM32L011K4T6 explicitly. PB2 and PB8 are ABSENT from this package and present on the UFQFPN32 below, which is the difference between 26 pads and 28."
+source = "DS027973 Rev 5 table 13, LQFP32 pin-number column, for the 26-pad set; table 2 column STM32L011K4 for 16 Kbytes flash, 2 Kbytes RAM and the 26-GPIO count on LQFP32; table 76 decoding STM32L011K4T6 as K = 32 pins, 4 = 16 Kbytes, T = LQFP. PB2 and PB8 are ABSENT from this package and present on the UFQFPN32 below, which is the difference between 26 pads and 28."
 
 [[parts]]
 part = "stm32l011k4u"

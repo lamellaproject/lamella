@@ -30,7 +30,7 @@ notes = [
     "TWO DATASHEETS, ONE FAMILY. The E and G series are documented apart and their Table 14-1 peripheral maps are IDENTICAL -- same bases, same IRQ lines, same generic-clock ids, same APB-C indices -- which was checked row by row rather than assumed. What differs is the package, the pad set, and which SERCOM the SBC takes.",
     "EACH PIN LIST IS COMPLETE FOR ITS PACKAGE AND IS CHECKED AGAINST AN INDEPENDENTLY PRINTED COUNT. Each series' ch 2 configuration summary carries a 'General Purpose I/O pins (GPIOs)' row: 32 for the G, 19 for the E. The lists below count 32 and 19.",
     "THE E SERIES BONDS NO PB PAD AT ALL. Its 19 pads are every one in group A. The PORT block still has two groups on the die -- the silicon is shared -- so this is a package fact and not a chip one, and it lives here rather than in blocks/port.toml.",
-    "PA00 IS THE XIN32 PAD AND ON THE G BOARDS IT CARRIES THE LED. Table 7-3 gives XOSC32K XIN32 on PA00 and XOUT32 on PA01. No Xplained Pro in this family fits a 32.768 kHz crystal, so nothing is in conflict today -- recorded because a pad list says a pin exists and cannot say what a board did with it.",
+    "PA00 IS THE XIN32 PAD. Table 7-3 gives XOSC32K XIN32 on PA00 and XOUT32 on PA01, so a board that fits a 32.768 kHz crystal loses PA00 and PA01 as I/O.",
     "TCC3 EXISTS ONLY ON THE G17A. Table 7-1's note 4 states it outright, so the F column of several rows is populated on one part of this family and empty on the others. Nothing here binds a TCC.",
 ]
 

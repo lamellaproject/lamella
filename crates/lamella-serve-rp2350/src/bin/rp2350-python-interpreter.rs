@@ -48,7 +48,7 @@
 //!
 //! Board facts: Raspberry Pi Pico 2 W datasheet + the generated `bsp/boards/raspberrypi-pico-2-w` bindings;
 //! chip registers: RP2350 datasheet. The wireless -- the driver on its PIO engine, and the station
-//! that makes it one network device -- is brought up by `pico_wifi.rs`, shared with the C#
+//! that makes it one network device -- is brought up by `lamella-wifi-rp2350`, shared with the C#
 //! interpreter firmware.
 //!
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-python-interpreter --profile flash
@@ -123,11 +123,6 @@ mod systick_clock;
 #[allow(dead_code)]
 #[path = "../../../lamella-serve-core/src/rp2350_clocks.rs"]
 mod rp2350_clocks;
-
-#[cfg(all(target_os = "none", feature = "python-net"))]
-#[allow(dead_code)]
-#[path = "../pico_wifi.rs"]
-mod pico_wifi;
 
 #[cfg(all(target_os = "none", feature = "python-net", not(feature = "python-serve")))]
 #[path = "../rp2350_settings.rs"]
@@ -394,7 +389,7 @@ mod python {
     struct StoredSettings;
 
     #[cfg(feature = "python-net")]
-    impl lamella_wifi_cyw4343x_smoltcp::record::RecordStore for StoredSettings {
+    impl lamella_wifi_rp2350::record::RecordStore for StoredSettings {
         fn read(&self, slot: usize) -> &[u8] {
             crate::rp2350_settings::settings_sector(slot)
         }
@@ -403,49 +398,44 @@ mod python {
             false
         }
 
-        fn program(&mut self, _slot: usize, _offset: usize, _page: &[u8; lamella_wifi_cyw4343x_smoltcp::record::PAGE]) -> bool {
+        fn program(&mut self, _slot: usize, _offset: usize, _page: &[u8; lamella_wifi_rp2350::record::PAGE]) -> bool {
             false
         }
+    }
+
+    /// Starts the TRNG and fills `buffer` from it: the random numbers of the radio and of the network
+    /// stack over it. `false` when the TRNG gave none.
+    #[cfg(feature = "python-net")]
+    fn network_random(buffer: &mut [u8]) -> bool {
+        crate::rp2350_trng::start(
+            &mut Part,
+            chip::RESETS_BASE as usize,
+            chip::RESETS_CLR_BASE as usize,
+            chip::TRNG_RESET_MASK,
+            chip::TRNG_BASE as usize,
+        ) && crate::rp2350_trng::fill(&mut Part, chip::TRNG_BASE as usize, buffer, &mut crate::systick_clock::now_ms)
     }
 
     /// Starts the radio's controller and hands the interpreter a network backend without writing
     /// setup diagnostics to the program's console. The stack reads `now_ms` as its clock.
     #[cfg(feature = "python-net")]
     pub(crate) fn install_net(model: &mut ObjectModel, ticks_per_ms: u32, now_ms: fn() -> u64) {
-        use crate::pico_wifi;
-
         let in_run = ALLOCATOR.to_serve();
-        let settings = alloc::boxed::Box::new(StoredSettings);
-        pico_wifi::start_wifi(ticks_per_ms.saturating_mul(1000), settings);
-        ALLOCATOR.resume(in_run);
-        if !pico_wifi::fitted() {
-            return;
-        }
-        let device = pico_wifi::device();
-        let mut config =
-            lamella_net_smoltcp::NetConfig::new(pico_wifi::mac(), lamella_net_smoltcp::IpSetup::Dhcp);
-        config.tcp_rx_buffer = 2048;
-        config.tcp_tx_buffer = 2048;
-        config.listen_backlog = 1;
-        config.would_block_grace_ms = 0;
-        let mut seed_bytes = [0u8; 8];
-        let from_trng = crate::rp2350_trng::start(
-            &mut Part,
-            chip::RESETS_BASE as usize,
-            chip::RESETS_CLR_BASE as usize,
-            chip::TRNG_RESET_MASK,
-            chip::TRNG_BASE as usize,
-        ) && crate::rp2350_trng::fill(&mut Part, chip::TRNG_BASE as usize, &mut seed_bytes, &mut || {
-            crate::systick_clock::now_ms()
-        });
-        let seed = if from_trng {
-            u64::from_le_bytes(seed_bytes)
-        } else {
-            let mac = pico_wifi::chip_address().unwrap_or([0; 6]);
-            u64::from(u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]])) ^ crate::systick_clock::now_ms()
+        let board = lamella_wifi_rp2350::Board {
+            clk_sys_hz: ticks_per_ms.saturating_mul(1000),
+            now_us: crate::systick_clock::now_us,
+            now_ms,
+            fill_random: network_random,
+            records: alloc::boxed::Box::new(StoredSettings),
         };
-        let net = lamella_net_smoltcp::SmoltcpNet::new(device, config, now_ms, seed).with_wifi(pico_wifi::view);
-        model.set_net_backend(alloc::boxed::Box::new(net));
+        // SAFETY: this firmware runs one program at a time, on one core, and the program before this
+        // one was dropped together with the network it held.
+        unsafe { lamella_wifi_rp2350::program_start(board) };
+        ALLOCATOR.resume(in_run);
+        // SAFETY: as above.
+        if let Some(network) = unsafe { lamella_wifi_rp2350::program_network(0) } {
+            model.set_net_backend(network);
+        }
     }
 
     /// The radio's part of a program's end, once the program's stack has gone: the board leaves the
@@ -455,14 +445,16 @@ mod python {
     #[cfg(feature = "python-net")]
     pub(crate) fn end_net() {
         let in_run = ALLOCATOR.to_serve();
-        crate::pico_wifi::program_end(&mut || {});
+        // SAFETY: this firmware runs one program at a time, on one core, and the program that ended was
+        // dropped together with the network it held.
+        unsafe { lamella_wifi_rp2350::program_end(&mut || {}) };
         ALLOCATOR.resume(in_run);
     }
 
     /// Lowers the radio's power line at once, for a path that resets or stops the board.
     #[cfg(feature = "python-net")]
     pub(crate) fn lower_radio_power_line() {
-        crate::pico_wifi::lower_power_line();
+        lamella_wifi_rp2350::lower_power_line();
     }
 
     /// What the run cost in RAM, measured rather than modeled, and split -- because the split is the
@@ -613,13 +605,12 @@ mod python {
     #[cfg(not(feature = "python-serve"))]
     fn leave_the_bus() {}
 
-    /// A Pico 2 W's image starts with the radio's power line low, for the same reason the serving
-    /// image leaves the bus: a debug probe's reset can be a warm reset of the processors alone (RP2350
-    /// datasheet 13.9), which does not reset the SIO that drives the line (7.4.1, step 10), so the
-    /// line may still be high (`pico_wifi::lower_power_line`).
+    /// A Pico 2 W's image starts with the radio off, for the same reason the serving image leaves the
+    /// bus: a debug probe's reset leaves the radio on
+    /// (`lamella_wifi_rp2350::power_off_at_start`).
     #[cfg(feature = "python-net")]
     fn radio_off_at_boot() {
-        crate::pico_wifi::lower_power_line();
+        lamella_wifi_rp2350::power_off_at_start();
     }
 
     /// An image without the radio has no line to lower.

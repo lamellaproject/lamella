@@ -1,0 +1,34 @@
+# BOARD binding: the Espressif ESP32-S31-Function-CoreBoard-1. Board truth ONLY: its flash and how a
+# host reaches its chip. Chip truth lives in csp/esp32s31/.
+#
+# Two of the board's USB-C ports reach the chip. The "USB Serial/JTAG" port goes to the chip's own USB
+# Serial/JTAG controller, which presents the chip's JTAG and a serial port at once, so a host debugs
+# and writes the chip with no probe. The "USB-to-UART" port goes through an on-board USB-to-UART bridge
+# to the chip's UART0, whose U0TXD (GPIO58) and U0RXD (GPIO59) also reach header J2. Neither UART is
+# bound here: a binding joins with the chip's UART block in csp/esp32s31/, named for that block, as
+# uart0.
+
+[table]
+kind = "board"
+board = "espressif-esp32-s31-function-coreboard-1"
+vendor = "espressif"
+maker = "Espressif"
+product = "ESP32-S31-Function-CoreBoard-1"
+family = "esp32s31"
+part = "esp32s31"
+product_model = 71          # lamella_wire::product_model::ESP32_S31_FUNCTION_COREBOARD_1
+sources = ["ESP32-S31 esp-dev-kits documentation (release master), chapter 1, ESP32-S31-Function-CoreBoard-1: the board is based on the ESP32-S31-WROOM-3 module. Its Key Components table names a USB Serial/JTAG port that can flash firmware to the chip and perform JTAG debugging, a USB Type-C to UART port with an on-board USB-to-UART bridge, a Boot button and a Reset button. Its Header Block table puts U0TXD on GPIO58 and U0RXD on GPIO59 at header J2, and names GPIO61 BOOT."]
+
+[[memory]]                  # the ESP32-S31 has NO flash of its own (chip flash = 0); the flash it
+name = "flash"              # boots and runs from sits in the module the board carries.
+kind = "flash"
+size = 0x1000000
+source = "ESP32-S31 esp-dev-kits documentation (release master), chapter 1, ESP32-S31-Function-CoreBoard-1, Ordering Information: the board carries the ESP32-S31-WROOM-3 module with 16 MB of flash and 16 MB of PSRAM. 16 MB = 0x1000000."
+
+[debug]
+signals = []
+exposure = "unknown"
+fitted = "unknown"
+onboard = "chip-usb-jtag"
+recovery = "mask-rom"
+source = "ESP32-S31-Function-CoreBoard-1 user guide, Key Components: the USB Serial/JTAG port can flash firmware to the ESP32-S31 chip and perform JTAG debugging, so a host reaches the chip's debug interface over the board's own USB connector with no probe and no debug pads in the path. Where the chip's separate GPIO JTAG signals reach on this board is not established by a document held here, so the exposure is recorded as unknown rather than guessed. ESP32-S31 Series Datasheet pre-release v0.6, Table 3-3 Chip Boot Mode Control: GPIO61 low and GPIO60 high at reset select Joint Download Boot mode, which supports USB-Serial-JTAG Download Boot; the user guide's Boot button, held while Reset is pressed, starts that download mode, and its header J2 names GPIO61 BOOT. That mode is selected before any flash contents execute, so writing the flash cannot remove it."

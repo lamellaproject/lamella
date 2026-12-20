@@ -123,7 +123,8 @@ struct Encoder {
     ids: BTreeMap<(u8, Vec<u8>), u32>,
     blobs: Vec<Vec<u8>>,
     stats: Stats,
-    /// Whether the function currently being emitted has named `arguments` yet.
+    /// Whether the function currently being emitted has named `arguments` yet, or `eval`, whose
+    /// direct call runs code that may name it.
     ///
     /// **THE ENCODER IS THE ONLY EXHAUSTIVE WALK OF THE TREE THERE IS, WHICH IS WHY THE ANSWER
     /// IS COMPUTED HERE.** A separate scan would have to visit every node kind, and one it forgot
@@ -513,7 +514,7 @@ impl Encoder {
                 )
             }
             Expression::Identifier { name, span } => {
-                if name == "arguments" {
+                if name == "arguments" || name == "eval" {
                     self.saw_arguments = true;
                 }
                 self.put_span(&mut p, *span);

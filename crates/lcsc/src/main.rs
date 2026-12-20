@@ -392,13 +392,15 @@ fn print_diagnostics(path: &str, text: &str, options: &LexOptions, diagnostics: 
         })
         .collect();
     for diagnostic in diagnostics {
-        let (mut line, column) = lines.position(text, diagnostic.span.start);
-        let mut path = original_path;
+        let (line, column) = lines.position(text, diagnostic.span.start);
         let preceding = mappings.partition_point(|(first, _, _)| *first <= line);
-        if let Some((first, Some(number), file)) = mappings[..preceding].last() {
-            line = number.saturating_add(line - first);
-            path = file.as_deref().unwrap_or(original_path);
-        }
+        let (path, line) = match mappings[..preceding].last() {
+            Some((first, Some(number), file)) => (
+                file.as_deref().unwrap_or(original_path),
+                mapped_line_number(number.slice(text), line - first),
+            ),
+            _ => (original_path, line.to_string()),
+        };
         let severity = if diagnostic.is_error() {
             "error"
         } else {
@@ -411,6 +413,27 @@ fn print_diagnostics(path: &str, text: &str, options: &LexOptions, diagnostics: 
             diagnostic.code,
             diagnostic.message
         );
+    }
+}
+
+/// Adds the physical line offset to the decimal digits from a `#line` directive
+/// (ECMA-334 2nd ed 9.5.7, Line directives).
+fn mapped_line_number(number: &str, offset: u32) -> String {
+    let mut digits = number.as_bytes().to_vec();
+    let mut carry = u64::from(offset);
+    for digit in digits.iter_mut().rev() {
+        if carry == 0 {
+            break;
+        }
+        carry += u64::from(*digit - b'0');
+        *digit = b'0' + (carry % 10) as u8;
+        carry /= 10;
+    }
+    let digits = String::from_utf8(digits).expect("line number consists of decimal digits");
+    if carry == 0 {
+        digits
+    } else {
+        format!("{carry}{digits}")
     }
 }
 

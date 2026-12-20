@@ -3989,6 +3989,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let cint = |v: i64| Inst::ConstInt { ty: i32t, value: v };
         let scalar_store = |base, offset, value| Inst::FieldStore {
@@ -4164,6 +4165,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes = lower_module_with_exports(&[caller, target], &[("main", 0)], &descriptors, None, None)
@@ -4236,6 +4238,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes = lower_module_with_exports(&[caller, target], &[("main", 0)], &descriptors, None, None)
@@ -4296,6 +4299,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
             TypeMeta {
@@ -4308,6 +4312,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                laid_by_owner: false,
                 full_name: None,
             },
         ];
@@ -4384,6 +4389,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            laid_by_owner: false,
             full_name: None,
         }];
         let bytes = lower_module_with_exports(&[caller, target], &[("main", 0)], &descriptors, None, None)
@@ -4695,6 +4701,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let fs = |base, offset, value| Inst::FieldStore {
             base,
@@ -4784,6 +4791,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(7),
             size: 0,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let pass_through = Function {
             params: alloc::vec![opaque],
@@ -4810,6 +4818,7 @@ mod tests {
             handle: lamella_ir::TypeHandle(1),
             size: 8,
             refs: lamella_ir::RefWords::NONE,
+            align: 4,
         };
         let mut args = alloc::vec![ValueId(0)];
         let mut params = alloc::vec![ValueId(2)];

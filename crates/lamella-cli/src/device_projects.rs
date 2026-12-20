@@ -215,7 +215,7 @@ pub(super) struct Listing {
 enum Reach {
     /// The project names the board: the probe's own id.
     Named,
-    /// The board came from the device the person chose: the id they chose, `probe:<serial>/<board>`.
+    /// The board came from the device the person chose: the id they chose, `probe:<serial-number>/<board>`.
     Qualified,
     /// The project names no board: the probe's own id, once, with every board it reaches.
     Unknown,

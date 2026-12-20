@@ -60,6 +60,10 @@ pub enum ErrorKind {
     /// A case-insensitive pattern reaching beyond ASCII, which needs a case-folding table the
     /// shared Unicode home does not ship.
     CaseFoldingUnavailable,
+    /// Groups nested deeper than the stack the caller gave the compile: the parse and the lowering
+    /// recurse once a level of nesting, and ask the caller's check at every level
+    /// ([`parse_within`], [`crate::js::compile_pattern_within`]).
+    OutOfStack,
 }
 
 /// A refusal of surface this grammar does not implement, as opposed to a malformed pattern.
@@ -135,7 +139,8 @@ impl ErrorKind {
             | ErrorKind::InvalidModifiers
             | ErrorKind::InvalidUnicodeEscape
             | ErrorKind::InvalidClassRange
-            | ErrorKind::QuantifiedAssertion => None,
+            | ErrorKind::QuantifiedAssertion
+            | ErrorKind::OutOfStack => None,
         }
     }
 
@@ -200,6 +205,9 @@ impl ErrorKind {
                  and without `u` a cased character beyond ASCII needs a case MAPPING table; \
                  neither is present in this build",
             ),
+            ErrorKind::OutOfStack => {
+                String::from("the pattern's groups nest deeper than the stack this compile has")
+            }
         }
     }
 }
@@ -209,6 +217,17 @@ const ASCII_LIMIT: u32 = 0x80;
 
 /// Parses `source` under `flags`.
 pub fn parse(source: &str, flags: Flags) -> Result<Pattern, Error> {
+    parse_within(source, flags, &|| false)
+}
+
+/// [`parse`], asking `out_of_stack` at every level of the pattern's nesting, since the parse
+/// recurses once a level: when it answers true, the parse ends with [`ErrorKind::OutOfStack`]. A host
+/// whose stack is small passes a check of what is left of it.
+pub fn parse_within(
+    source: &str,
+    flags: Flags,
+    out_of_stack: &dyn Fn() -> bool,
+) -> Result<Pattern, Error> {
     if flags.unicode_sets {
         return Err(Error { kind: ErrorKind::UnicodeSetsUnavailable, at: 0 });
     }
@@ -225,6 +244,7 @@ pub fn parse(source: &str, flags: Flags) -> Result<Pattern, Error> {
         next_group: 0,
         alternative_path: Vec::new(),
         named_here: Vec::new(),
+        out_of_stack,
     };
     let node = parser.disjunction()?;
     if parser.pos < parser.units.len() {
@@ -496,6 +516,8 @@ struct Parser<'a> {
     alternative_path: Vec<u32>,
     /// Every named group, in source order, with the path above recorded where it was opened.
     named_here: Vec<(String, Vec<u32>)>,
+    /// The caller's check of its stack, asked where every level of nesting begins.
+    out_of_stack: &'a dyn Fn() -> bool,
 }
 
 impl<'a> Parser<'a> {
@@ -534,6 +556,9 @@ impl<'a> Parser<'a> {
     }
 
     fn disjunction(&mut self) -> Result<Node, Error> {
+        if (self.out_of_stack)() {
+            return self.error(ErrorKind::OutOfStack);
+        }
         let mut parts = Vec::new();
         self.alternative_path.push(0);
         parts.push(self.alternative()?);

@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.Array
 namespace System
 {
-    public abstract class Array : ICloneable, System.Collections.IEnumerable
+    public abstract class Array : ICloneable, System.Collections.ICollection, System.Collections.IEnumerable, System.Collections.IList
     {
         internal Array() { }
 
@@ -25,6 +25,57 @@ namespace System
         public bool IsSynchronized { get { return false; } }
         public object SyncRoot { get { return this; } }
 
+        // ICollection's count is the array's length, implemented explicitly as .NET implements it:
+        // `Length` is the member a caller holding the array names.
+        int System.Collections.ICollection.Count { get { return Length; } }
+
+        // IList's members, implemented explicitly as .NET implements them. An array is a list of
+        // fixed size: the indexer reads and writes an element as GetValue and SetValue do, IndexOf
+        // and Contains search as Array.IndexOf does, and Clear sets every element to its default;
+        // Add, Insert, Remove and RemoveAt throw NotSupportedException, because an array's length
+        // cannot change. A multi-dimensional array is a list too: its indexer throws
+        // ArgumentException and its searches throw RankException, as GetValue and IndexOf do.
+        object System.Collections.IList.this[int index]
+        {
+            get { return GetValue(index); }
+            set { SetValue(value, index); }
+        }
+
+        int System.Collections.IList.Add(object value)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
+        bool System.Collections.IList.Contains(object value)
+        {
+            return IndexOf(this, value) >= GetLowerBound(0);
+        }
+
+        void System.Collections.IList.Clear()
+        {
+            Clear(this, 0, Length);
+        }
+
+        int System.Collections.IList.IndexOf(object value)
+        {
+            return IndexOf(this, value);
+        }
+
+        void System.Collections.IList.Insert(int index, object value)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
+        void System.Collections.IList.Remove(object value)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
+        void System.Collections.IList.RemoveAt(int index)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
         public object GetValue(int index)
         {
             Lamella.Runtime.ArrayAccess.CheckSingleIndex(this, index);
@@ -46,9 +97,13 @@ namespace System
         // 6th ed IV.5.3, the BCL's System.Array.Clone).
         [Lamella.Runtime.RuntimeProvided] public object Clone() { return null; }
 
+        [Lamella.Runtime.RuntimeProvided] internal static Array CloneRange(Array array, int index, int length) { return null; }
+
         public static int IndexOf(Array array, object value)
         {
             if ((object)array == null) throw new ArgumentNullException("array");
+            // An array of more than one dimension is refused before the search, as in every overload.
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             int n = array.Length;
             for (int i = 0; i < n; i++)
             {
@@ -74,6 +129,7 @@ namespace System
         public static int IndexOf(Array array, object value, int startIndex, int count)
         {
             if ((object)array == null) throw new ArgumentNullException("array");
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             int n = array.Length;
             if (startIndex < 0 || startIndex > n) throw new ArgumentOutOfRangeException("startIndex");
             if (count < 0 || startIndex > n - count) throw new ArgumentOutOfRangeException("count");
@@ -99,6 +155,9 @@ namespace System
             int n = array.Length;
             if (n == 0) return -1;
             if (startIndex < 0 || startIndex >= n) throw new ArgumentOutOfRangeException("startIndex");
+            // An array of more than one dimension is refused after the range checks, in .NET's order,
+            // so the search of an empty one returns -1.
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             for (int i = startIndex; i >= 0; i--)
             {
                 object element = array.GetValue(i);
@@ -120,6 +179,8 @@ namespace System
             if (index < 0) throw new ArgumentOutOfRangeException("index");
             if (length < 0) throw new ArgumentOutOfRangeException("length");
             if (array.Length - index < length) throw new ArgumentException("array");
+            // An array of more than one dimension is refused after the range checks, in .NET's order.
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             int i = index;
             int j = index + length - 1;
             while (i < j)
@@ -212,7 +273,7 @@ namespace System
         public static void Sort(Array array)
         {
             if ((object)array == null) throw new ArgumentNullException("array");
-            if (array.Rank != 1) throw new RankException("Only single dimensional arrays are supported for the requested action.");
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             try
             {
                 InsertionSort(array);
@@ -261,6 +322,8 @@ namespace System
             if (index < 0) throw new ArgumentOutOfRangeException("index");
             if (length < 0) throw new ArgumentOutOfRangeException("length");
             if (index > array.Length - length) throw new ArgumentException("array");
+            // An array of more than one dimension is refused after the range checks, in .NET's order.
+            if (array.Rank != 1) throw new RankException("Only single dimension arrays are supported here.");
             if (comparer == null) comparer = System.Collections.Comparer.Default;
             int lo = index;
             int hi = index + length - 1;

@@ -91,7 +91,7 @@ pub(crate) fn write(
     };
     let serial = serial.unwrap_or_default();
     say(&format!("writing each region through the PICOBOOT interface of the board waiting in BOOTSEL as {serial}..."));
-    let mut report = RegionsReport { image: None, image_held: false, part: None, regions: Vec::new() };
+    let mut report = RegionsReport { image: None, part: None, regions: Vec::new() };
     for span in &ordered {
         match write_through(session.as_mut(), span, FLASH_BASE, say) {
             Ok(outcome) => report.regions.push((span.name.clone(), outcome)),
@@ -165,7 +165,6 @@ fn fallback(
     let copied = bench.copy(&uf2, say)?;
     Ok(RegionsReport {
         image: image.map(|_| copied),
-        image_held: false,
         part: None,
         regions: regions.iter().map(|span| (span.name.clone(), RegionOutcome::Copied { bytes: span.bytes.len() })).collect(),
     })
@@ -345,6 +344,7 @@ mod tests {
                 identity: lamella_flash_backend::PartIdentity { value: u64::from(FAMILY), what: "a UF2 family" },
                 base: FLASH_BASE,
                 bytes: uf2.len(),
+                held: false,
                 verification: lamella_flash_backend::Verification::NotPossible("a drive cannot be read"),
             })
         }

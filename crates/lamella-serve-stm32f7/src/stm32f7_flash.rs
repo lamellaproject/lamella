@@ -27,7 +27,7 @@
 //!   on, so a CPU read of freshly programmed flash sees the new data with no cache maintenance.
 //! - An erase or program operation stalls every read of the array until it completes (section
 //!   3.3.3 of RM0410 and of RM0385). The firmware runs from the sectors below the window, 0 to 7 on
-//!   the F769 and 0 to 5 on the F746, so its next fetch waits for the operation and resumes; nothing
+//!   the F769 and 0 to 6 on the F746, so its next fetch waits for the operation and resumes; nothing
 //!   erases the code that is running.
 
 use core::ptr::{read_volatile, write_volatile};

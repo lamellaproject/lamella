@@ -107,9 +107,9 @@ pub enum ExprKind {
         /// The identifier, without the `@` of a verbatim spelling -- `@nameof` is `nameof` here,
         /// because that is the identifier it denotes (9.4.2) and what it must bind to.
         name: Box<str>,
-        /// Whether the `@` was written. **THE NAME ALONE CANNOT SAY**, and an expression-position
-        /// contextual keyword needs to know: `@nameof(x)` is a call to something called `nameof`
-        /// and never the operator. Ask [`Expr::contextual_keyword`] rather than reading this.
+        /// Whether the spelling forces an ordinary name. This records the verbatim prefix
+        /// and also protects a formatted spelling of `nameof` from being read as the operator
+        /// (ECMA-334 6th ed 11.7.20, Nameof expressions). See [`Expr::contextual_keyword`].
         verbatim: bool,
     },
     /// A predefined type in expression position (14.5.4): the left side of a
@@ -143,7 +143,7 @@ pub enum ExprKind {
         /// The expression whose member is named.
         receiver: Box<Expr>,
         /// The accessed member's name.
-        name: Box<str>,
+        name: Identifier,
     },
     /// A NULL-CONDITIONAL ACCESS `receiver?.name`, `receiver?[index]` and everything chained
     /// after it (C# 6.0): the receiver is evaluated once, and the whole of `access` is skipped
@@ -304,6 +304,21 @@ pub enum ExprKind {
         /// Whether the list was written parenthesized. `x => ...` and `(x) => ...` are the same
         /// lambda; the flag exists because a diagnostic about the list points at different spans.
         parenthesized: bool,
+        /// Whether `async` was written before the parameters (C# 5.0), so the body may `await` and the
+        /// delegate returns `void`, `Task` or `Task<T>` (ECMA-334 7th ed 12.19.1, General, and
+        /// 10.7.1, General).
+        is_async: bool,
+        /// The `=>`. An error about the lambda as a whole, such as a delegate it does not fit, is
+        /// reported here.
+        arrow: Span,
+    },
+    /// An anonymous method (ECMA-334 4th ed 14.5.15, Anonymous methods).
+    AnonymousMethod {
+        /// The written signature. An omitted signature differs from an empty parameter list
+        /// (ECMA-334 4th ed 14.5.15.1, Anonymous method signatures).
+        parameters: Option<Vec<Parameter>>,
+        /// The method's block.
+        body: Box<Stmt>,
     },
     /// A conditional `condition ? when_true : when_false` (14.13).
     Conditional {
@@ -422,6 +437,9 @@ pub enum ExprKind {
         ty: TypeRef,
         /// The variable's name.
         name: Box<str>,
+        /// Where the variable's name is written, which is where a diagnostic about the
+        /// declaration points.
+        name_span: Span,
     },
     /// A SWITCH EXPRESSION, `governing switch { pattern => value, ... }` (C# 8.0).
     ///
@@ -490,6 +508,18 @@ pub enum ExprKind {
     Error,
 }
 
+/// Whether an identifier can denote a discard. In C# 7 through 7.3 the
+/// comparison uses the decoded name without formatting characters (ECMA-334
+/// 7th ed 6.4.3, Identifiers, and 9.2.9.1, Discards). At other levels only
+/// the literal underscore qualifies, including for the version diagnostic.
+/// Its token spans one byte. A prefix, escape or formatting character adds
+/// at least one byte to that span.
+#[must_use]
+pub fn is_discard_identifier(name: &str, span: Span, version: crate::version::LanguageVersion) -> bool {
+    use crate::version::LanguageVersion::{CSharp7, CSharp8};
+    name == "_" && (span.len() == 1 || (CSharp7..CSharp8).contains(&version))
+}
+
 /// A PATTERN (ECMA-334 12.x): what the right side of an `is` names, and what a switch arm matches.
 ///
 ///
@@ -526,6 +556,119 @@ pub enum Pattern {
         /// The name's own span, for the redeclaration diagnostics.
         span: Span,
     },
+    /// A pattern with an operator or component patterns.
+    Composite(Box<CompositePattern>),
+}
+
+/// The whole pattern span includes any designation after its last delimiter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositePattern {
+    /// The extent of the test in the source.
+    pub span: Span,
+    /// The individual operators and their operands.
+    pub form: PatternForm,
+}
+
+/// A delimited group keeps its own extent so that a diagnostic can refer
+/// to an empty group or its opening token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternClause<T> {
+    /// Both delimiters and everything between them.
+    pub span: Span,
+    /// The components in source order.
+    pub elements: Vec<T>,
+}
+
+/// The name before a colon in a positional or property pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternMember {
+    /// The names along a path such as `A.B`, each with its own span.
+    pub path: Vec<Identifier>,
+    /// The colon between the path and the test.
+    pub colon: Span,
+}
+
+/// One subpattern of a positional or property clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatternElement {
+    /// The optional name and colon before the subpattern.
+    pub member: Option<PatternMember>,
+    /// The test for this component.
+    pub pattern: Pattern,
+}
+
+/// A designation keeps names separate from discards, including inside
+/// a parenthesized designation (C# 8.0 proposal, Recursive Pattern Matching,
+/// Var Pattern).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternDesignation {
+    /// A variable and the location of its declaration.
+    Name(Identifier),
+    /// The location of a discard.
+    Discard(Span),
+    /// The designations for the individual components.
+    Tuple(PatternClause<PatternDesignation>),
+}
+
+/// The binary operators that combine patterns (C# 9.0 proposal,
+/// Pattern-matching changes for C# 9.0, Pattern Combinators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternConnective {
+    /// Both tests must succeed.
+    And,
+    /// Either test can succeed.
+    Or,
+}
+
+/// The recursive syntax shared by type tests, case labels and switch arms
+/// (C# 8.0 proposal, Recursive Pattern Matching, Patterns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternForm {
+    /// A comparison with the value of a constant expression.
+    Relational {
+        /// The comparison operator.
+        operator: BinaryOperator,
+        /// The location of the operator.
+        at: Span,
+        /// The expression on the right.
+        value: Box<Expr>,
+    },
+    /// Parentheses around one pattern.
+    Parenthesized(Pattern),
+    /// The `not` operator and the test it negates.
+    Not(Span, Pattern),
+    /// A pair of patterns joined by `and` or `or`.
+    Logical {
+        /// The first test.
+        left: Pattern,
+        /// The operation joining the two tests.
+        connective: PatternConnective,
+        /// The location of the operator.
+        at: Span,
+        /// The second test.
+        right: Pattern,
+    },
+    /// The `var` token and its designation.
+    Var(Span, PatternDesignation),
+    /// The two clauses are independent. An empty clause still has delimiters.
+    Recursive {
+        /// The type before the first clause, if present.
+        ty: Option<TypeRef>,
+        /// The patterns between parentheses.
+        positional: Option<PatternClause<PatternElement>>,
+        /// The patterns between braces.
+        properties: Option<PatternClause<PatternElement>>,
+        /// The name or discard after the last clause.
+        designation: Option<PatternDesignation>,
+    },
+    /// A bracketed list and its optional designation (C# 11.0 proposal,
+    /// List patterns, Detailed design).
+    List(PatternClause<Pattern>, Option<PatternDesignation>),
+    /// The two dots and the optional pattern that tests the slice.
+    Slice(Span, Option<Pattern>),
+    /// A declaration pattern whose designation discards the value
+    /// (ECMA-334 7th ed 11.2.2, Declaration pattern).
+    TypedDiscard(TypeRef),
 }
 
 /// One arm of a [`ExprKind::SwitchExpression`]: `pattern when guard => value`.
@@ -558,20 +701,11 @@ pub struct TypeRef {
     pub kind: TypeRefKind,
     /// The byte range the type covers in the source.
     pub span: Span,
-    /// Whether the type's FIRST name part was written as a verbatim identifier -- the `@var` of
-    /// `@var x = 5;` (9.4.2).
-    ///
-    /// **THE NAME ITSELF CANNOT CARRY IT, WHICH IS WHY IT IS A SEPARATE FIELD.** The lexer
-    /// canonicalizes `@var` to the name `var` -- correctly, since that is the identifier it
-    /// denotes and it must bind to a type actually called `var` -- so by the time a `TypeRef`
-    /// exists the two spellings are indistinguishable by text. What the prefix decides is
-    /// whether the name may be read as a CONTEXTUAL KEYWORD at all, and the answer is no: a
-    /// verbatim `@var` is an ordinary type name, so a program that declares no type called `var`
-    /// gets CS0246 where the keyword would have inferred a type.
-    ///
-    /// Only the first part, and only a NAME: `N.@var` and `@var[]` are ordinary type references
-    /// whose name happens to be spelled verbatim somewhere, and neither could have been the
-    /// keyword under any reading.
+    /// Whether the first part must be read as an ordinary name. The parser records
+    /// a verbatim prefix here. It also records formatting characters when removing
+    /// them would turn a type name into a contextual keyword (ECMA-334 5th ed
+    /// 7.4.4, Keywords). The binder can then look up a type named `var` without
+    /// inferring a type if the lookup fails.
     pub verbatim_name: bool,
 }
 
@@ -586,8 +720,7 @@ impl TypeRef {
         }
     }
 
-    /// This type reference with [`TypeRef::verbatim_name`] set to `verbatim` -- how the parser
-    /// records a `@`-prefixed first name part, which it can see and no later phase can.
+    /// Records the first name part's spelling for [`TypeRef::verbatim_name`].
     #[must_use]
     pub fn with_verbatim_name(mut self, verbatim: bool) -> TypeRef {
         self.verbatim_name = verbatim;
@@ -608,6 +741,30 @@ pub fn alias_qualifier_part(alias: &str) -> Box<str> {
     let mut part = String::from(alias);
     part.push_str("::");
     part.into()
+}
+
+/// Through C# 7.3 the qualifier selects the global namespace if the left
+/// identifier spells `global` after removing the `@` prefix and formatting
+/// characters. From C# 8 we mark either spelling as `@global::` so the
+/// binder looks up the declared alias named `global`.
+///
+/// Each language version uses the following identifier and alias rules.
+/// - ECMA-334 4th ed 9.4.2, Identifiers, and 16.7, Qualified alias member.
+/// - C# 3.0 spec, 2.4.2, Identifiers, and 9.7, Namespace alias qualifiers.
+/// - C# 4.0 spec, 2.4.2, Identifiers, and 9.7, Namespace alias qualifiers.
+/// - ECMA-334 5th ed 7.4.3, Identifiers, and 14.8, Qualified alias member.
+/// - ECMA-334 6th ed 6.4.3, Identifiers, and 13.8, Qualified alias member.
+/// - ECMA-334 7th ed 6.4.3, Identifiers, and 14.8, Qualified alias member.
+pub(crate) fn parsed_alias_qualifier_part(
+    alias: &str,
+    verbatim_or_formatted: bool,
+    version: crate::version::LanguageVersion,
+) -> Box<str> {
+    if verbatim_or_formatted && alias == "global" && version >= crate::version::LanguageVersion::CSharp8 {
+        alias_qualifier_part("@global")
+    } else {
+        alias_qualifier_part(alias)
+    }
 }
 
 /// The alias a name part qualifies by, when the part is an [`alias_qualifier_part`]: `global` for
@@ -654,23 +811,13 @@ pub enum TypeRefKind {
         /// The name's parts in order, each with the type-argument list written on it.
         parts: Vec<TypeNamePart>,
     },
-    /// An UNBOUND generic type -- `List<>`, `Dictionary<,>` -- the generic definition named with a
-    /// `generic-dimension-specifier` in place of a type-argument list (ECMA-334 4th ed 14.5.11).
-    ///
-    /// **THE GRAMMAR ADMITS THIS IN ONE POSITION ONLY: THE OPERAND OF `typeof`.** `unbound-type-name`
-    /// appears in no other production, and 25.5 says so in terms -- *an unbound generic type can
-    /// only be used within a typeof-expression*. So the parser builds this from
-    /// [`Parser::parse_typeof_operand`](crate::parser::Parser) and nowhere else, which is why every
-    /// other type position still refuses `List<>` without having to say so itself.
-    ///
-    /// `arity` is the specifier's comma count PLUS ONE: `<>` is 1, `<,>` is 2. It is never 0 --
-    /// a name carrying no specifier at all is a [`TypeRefKind::Name`], which is 14.5.11's own
-    /// tie-break for a token sequence that satisfies both grammars.
+    /// An unbound generic type names a definition in a `typeof` operand. Each part
+    /// can declare a dimension, as in `Outer<>.Inner<,>`. A name with no dimension
+    /// follows the ordinary type grammar (ECMA-334 4th ed 14.5.11, The typeof operator).
     Unbound {
-        /// The generic definition's name parts in order, as [`TypeRefKind::Name`] carries them.
-        parts: Vec<Box<str>>,
-        /// How many type parameters the definition takes; at least one.
-        arity: usize,
+        /// Each pair gives the name and its number of omitted type arguments.
+        /// A part without angle brackets has zero omitted arguments.
+        parts: Vec<(Box<str>, usize)>,
     },
     /// A NULLABLE VALUE TYPE `T?` (C# 2.0; ECMA-334 4th ed 11.4): the underlying type carrying
     /// the `?` modifier.
@@ -809,6 +956,57 @@ impl Stmt {
     pub fn new(kind: StmtKind, span: Span) -> Stmt {
         Stmt { kind, span }
     }
+
+    /// Finds the first yield statement in this function, even in unreachable code.
+    /// The presence of a yield statement identifies an iterator block
+    /// (ECMA-334 4th ed 26.1, Iterator blocks). A local function or an anonymous
+    /// function in an expression has its own body.
+    #[must_use]
+    pub fn first_yield(&self) -> Option<Span> {
+        self.find_statement(&|stmt| matches!(stmt.kind, StmtKind::YieldReturn(_) | StmtKind::YieldBreak))
+    }
+
+    /// Searches the statements of this body without entering nested functions.
+    pub(crate) fn find_statement(&self, predicate: &impl Fn(&Stmt) -> bool) -> Option<Span> {
+        if predicate(self) {
+            return Some(self.span);
+        }
+        let find = |stmt: &Stmt| stmt.find_statement(predicate);
+        match &self.kind {
+            StmtKind::Block(statements) => statements.iter().find_map(find),
+            StmtKind::If { then_branch, else_branch, .. } => find(then_branch)
+                .or_else(|| else_branch.as_deref().and_then(find)),
+            StmtKind::While { body, .. }
+            | StmtKind::DoWhile { body, .. }
+            | StmtKind::For { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::ForEachDeconstruction { body, .. }
+            | StmtKind::Lock { body, .. }
+            | StmtKind::Using { body, .. }
+            | StmtKind::Fixed { body, .. }
+            | StmtKind::Checked(body)
+            | StmtKind::Unchecked(body)
+            | StmtKind::Labeled { statement: body, .. } => find(body),
+            StmtKind::Switch { sections, .. } => sections.iter()
+                .flat_map(|section| &section.statements)
+                .find_map(find),
+            StmtKind::Try { body, catches, finally_block } => find(body)
+                .or_else(|| catches.iter().find_map(|catch| find(&catch.body)))
+                .or_else(|| finally_block.as_deref().and_then(find)),
+            StmtKind::LocalFunction(_)
+            | StmtKind::YieldReturn(_)
+            | StmtKind::YieldBreak
+            | StmtKind::Empty
+            | StmtKind::Expression(_)
+            | StmtKind::LocalDeclaration { .. }
+            | StmtKind::Return(_)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Throw(_)
+            | StmtKind::Goto(_)
+            | StmtKind::Error => None,
+        }
+    }
 }
 
 /// The kind of a [`Stmt`] (ECMA-334 1st ed, clause 15).
@@ -837,6 +1035,11 @@ pub enum StmtKind {
     },
     /// A `return` statement, with its optional value (15.9.4).
     Return(Option<Expr>),
+    /// `yield return expression;` supplies the next element
+    /// (ECMA-334 4th ed 15.14, The yield statement).
+    YieldReturn(Expr),
+    /// `yield break;` ends the iteration (ECMA-334 4th ed 15.14, The yield statement).
+    YieldBreak,
     /// An `if` statement with an optional `else` branch (15.7.1).
     If {
         /// The condition tested.
@@ -877,6 +1080,9 @@ pub enum StmtKind {
         ty: TypeRef,
         /// The iteration variable's name.
         name: Box<str>,
+        /// Where the iteration variable's name is written, which is where a diagnostic about the
+        /// declaration points.
+        name_span: Span,
         /// The collection iterated over.
         collection: Expr,
         /// The loop body.
@@ -897,6 +1103,8 @@ pub enum StmtKind {
         var_span: Option<Span>,
         /// The targets, in source order; at least two.
         targets: Vec<DeconstructionTarget>,
+        /// The byte range of what the loop declares, `var (a, b)` or `(int a, int b)`, brackets included.
+        targets_span: Span,
         /// The collection iterated over.
         collection: Expr,
         /// The loop body.
@@ -1027,7 +1235,9 @@ pub enum SwitchLabel {
     Pattern {
         /// The pattern the governing value is tested against.
         pattern: Pattern,
-        /// The `when` guard, if written. A guarded label is never a catch-all.
+        /// The source range to underline when an earlier label covers this pattern.
+        pattern_span: Span,
+        /// The condition following `when`, if the label has one.
         guard: Option<Expr>,
         /// The label from its `case` to its `:`.
         span: Span,
@@ -1069,18 +1279,55 @@ pub struct Attribute {
     pub span: Span,
 }
 
-/// An argument to an [`Attribute`] (24.2): positional or named.
+/// An argument to an [`Attribute`] can supply a constructor parameter or set a
+/// member (ECMA-334 2nd ed 24.2, Attribute specification).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributeArgument {
-    /// A positional argument expression.
+    /// A constructor argument without a parameter name.
     Positional(Expr),
-    /// A named argument `name = expression`.
-    Named {
-        /// The parameter or field/property name.
-        name: Box<str>,
+    /// A constructor argument written as `name: expression`
+    /// (C# 4.0 spec, 17.2, Attribute specification).
+    ConstructorNamed {
+        /// The constructor parameter and the location of its name.
+        name: ArgumentName,
         /// The argument value.
         value: Expr,
     },
+    /// A named argument `name = expression`.
+    Named {
+        /// The field or property name.
+        name: ArgumentName,
+        /// The argument value.
+        value: Expr,
+    },
+}
+
+impl AttributeArgument {
+    /// Finds the first unnamed constructor argument after a parameter name.
+    /// The binder needs its location for the order diagnostic.
+    #[must_use]
+    pub fn first_unnamed_after_name(arguments: &[Self]) -> Option<Span> {
+        let mut named = false;
+        for argument in arguments {
+            match argument {
+                Self::ConstructorNamed { .. } => named = true,
+                Self::Positional(value) if named && !matches!(value.kind, ExprKind::Error) => {
+                    return Some(value.span);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Returns the expression passed to the constructor, if any.
+    #[must_use]
+    pub fn constructor_argument(&self) -> Option<&Expr> {
+        match self {
+            Self::Positional(value) | Self::ConstructorNamed { value, .. } => Some(value),
+            Self::Named { .. } => None,
+        }
+    }
 }
 
 /// A whole source file (ECMA-334 1st ed, 16.1): using directives then the
@@ -1116,6 +1363,10 @@ pub struct CompilationUnit {
     /// The byte ranges of the file's `unsafe { ... }` blocks (18.1). The parser lowers each to a
     /// plain block, so this is what is left of the fact that the block is an unsafe context.
     pub unsafe_blocks: Vec<Span>,
+    /// Identifier tokens whose written byte length differs from the length
+    /// of their decoded name, in source order. A diagnostic can use these
+    /// ranges to underline the first identifier in a qualified type name.
+    pub identifier_spans: Vec<Span>,
 }
 
 /// A dotted name such as `System.Collections` (10.8).
@@ -1178,14 +1429,23 @@ pub enum DeconstructionTarget {
         ty: Option<TypeRef>,
         /// The variable's name.
         name: Box<str>,
+        /// The identifier to underline when its type cannot be inferred.
+        name_span: Span,
         /// The byte range the whole target covers, type included.
         span: Span,
     },
     /// An assignable expression -- `a`, `c.F`, `arr[0]`.
     ///
     Expression(Expr),
-    /// `_` under a `var (...)` designation -- the element is computed and dropped.
-    Discard(Span),
+    /// A discard that is written as a declaration: `_` in `var (_, y)`, `var _` in `(var _, var y)`, or
+    /// `int _`, which also says the type its element converts to. It declares no variable (ECMA-334 7th ed
+    /// 9.2.9.1, Discards; 12.17, Declaration expressions).
+    Discard {
+        /// The written type, or `None` where the discard takes the type of its element.
+        ty: Option<TypeRef>,
+        /// The byte range the whole target covers, type included.
+        span: Span,
+    },
     /// A nested target list, `(b, c)`, matching one element of the value.
     Nested {
         /// The nested targets; at least two, by the same rule as the outer list.
@@ -1222,15 +1482,25 @@ impl Argument {
     }
 }
 
-/// The name of a named argument, with the extent its diagnostics point at.
-///
+/// An identifier's decoded text and the extent of its original spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArgumentName {
-    /// The identifier written before the `:`.
+pub struct Identifier {
+    /// The text used for name lookup.
     pub text: Box<str>,
-    /// The byte range the identifier covers, not including the `:`.
+    /// The byte range of the identifier alone.
     pub span: Span,
 }
+
+impl core::ops::Deref for Identifier {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+/// The identifier of a named argument.
+pub type ArgumentName = Identifier;
 
 /// An object or collection initializer following a `new` (C# 3.0).
 ///
@@ -1247,6 +1517,9 @@ pub enum Initializer {
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionElement {
+    /// Even when an element has its own braces, report errors about the
+    /// collection at the initializer's opening brace, as .NET's compilers do.
+    pub initializer_brace: Span,
     /// The arguments, in source order.
     ///
     /// Plain expressions and not [`Argument`]s: a braced element has no named form at any version
@@ -1304,10 +1577,19 @@ pub enum UsingKind {
         /// The alias identifier.
         name: Box<str>,
         /// The aliased namespace or type name.
-        target: QualifiedName,
+        target: UsingAliasTarget,
         /// The alias identifier's byte range, where a second alias of the same name is reported.
         name_span: Span,
     },
+}
+
+/// The name on the right of a using alias directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsingAliasTarget {
+    /// A dotted namespace or type name, with the span of each identifier.
+    Name(QualifiedName),
+    /// A type name with one or more type argument lists.
+    Constructed(TypeRef),
 }
 
 /// A member of a compilation unit or namespace (16.4). Also used for a type
@@ -1644,6 +1926,8 @@ pub enum Member {
     Field {
         /// The member's modifiers.
         modifiers: Vec<Modifier>,
+        /// The `const` keyword, when present, locates a diagnostic about the constant type.
+        const_span: Option<Span>,
         /// The field type.
         ty: TypeRef,
         /// The declared fields.
@@ -1860,6 +2144,8 @@ pub enum Member {
         modifiers: Vec<Modifier>,
         /// The destructor name (the type name).
         name: Box<str>,
+        /// The identifier after the tilde, used to locate a duplicate declaration.
+        name_span: Span,
         /// The destructor body, or `None` for an extern declaration's `;`.
         body: Option<Stmt>,
         /// The member's attributes (24.2), carried to the synthesized `Finalize` row.
@@ -2059,20 +2345,29 @@ fn write_type_ref(text: &mut String, ty: &TypeRef) {
             text.push_str(if *is_readonly { "ref readonly " } else { "ref " });
             write_type_ref(text, referent);
         }
-        TypeRefKind::Unbound { parts, arity } => {
-            for (index, part) in parts.iter().enumerate() {
-                if index > 0 {
-                    text.push('.');
-                }
-                text.push_str(part);
-            }
+        TypeRefKind::Unbound { parts } => write_unbound_type_name(text, parts),
+        TypeRefKind::Error => text.push('?'),
+    }
+}
+
+/// Writes each dimension after its own name and preserves the namespace alias separator.
+pub(crate) fn write_unbound_type_name(text: &mut String, parts: &[(Box<str>, usize)]) {
+    let mut separator = "";
+    for (name, arity) in parts {
+        text.push_str(separator);
+        text.push_str(name);
+        if *arity > 0 {
             text.push('<');
             for _ in 1..*arity {
                 text.push(',');
             }
             text.push('>');
         }
-        TypeRefKind::Error => text.push('?'),
+        separator = if alias_qualifier(name).is_some() {
+            ""
+        } else {
+            "."
+        };
     }
 }
 
@@ -2192,6 +2487,9 @@ pub struct ConstructorInitializer {
     /// The `base`/`this` keyword's span, for a debug build's sequence point on the chain
     /// call (a breakpoint on `: base(...)` / `: this(...)`).
     pub span: Span,
+    /// Diagnostics on the call cover the initializer from the colon through
+    /// the closing parenthesis. An implicit call uses the declaration's span.
+    pub call_span: Span,
 }
 
 /// Which constructor a [`ConstructorInitializer`] chains to (17.10.1).
@@ -2254,6 +2552,8 @@ pub struct Parameter {
     pub ty: TypeRef,
     /// The parameter name.
     pub name: Box<str>,
+    /// Where the parameter's name is written, which is where a diagnostic about the name points.
+    pub name_span: Span,
     /// The DEFAULT ARGUMENT `= expr` that makes this parameter optional (C# 4.0, 15.6.2.13).
     ///
     /// Carried unevaluated, because whether the expression is a constant of the parameter's type
@@ -2276,6 +2576,10 @@ pub struct Parameter {
 /// type named by an identifier the binder happens not to resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LambdaParameter {
+    /// The `ref` or `out` written before an explicit type, or `None`. Only an explicitly typed
+    /// parameter may take one (the C# 3.0 specification's 7.14, Anonymous function expressions), and
+    /// the delegate's parameter must take the same one (6.5, Anonymous function conversions).
+    pub modifier: Option<ParameterModifier>,
     /// The written type, or `None` when the source left it to be inferred.
     pub ty: Option<TypeRef>,
     /// The parameter name.
@@ -2367,6 +2671,8 @@ pub enum ForInitializer {
 pub struct VariableDeclarator {
     /// The variable's name.
     pub name: Box<str>,
+    /// Where the name is written: where csc reports what is wrong with the variable itself.
+    pub name_span: Span,
     /// The initializer expression, if the declarator has one.
     pub initializer: Option<Expr>,
     /// The byte range the declarator covers.
@@ -2556,4 +2862,6 @@ pub enum AssignmentOperator {
     LeftShift,
     /// `>>=`.
     RightShift,
+    /// `??=`.
+    Coalesce,
 }

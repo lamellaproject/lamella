@@ -11,14 +11,14 @@ internal sealed class Samd21GpioDriver : GpioDriver
 
     const int Pins = 64;
 
-    protected override int PinCount { get { return Pins; } }
+    protected internal override int PinCount { get { return Pins; } }
 
-    protected override void OpenPin(int pinNumber)
+    protected internal override void OpenPin(int pinNumber)
     {
         CheckPin(pinNumber);
     }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         CheckPin(pinNumber);
         if (IsArmed(pinNumber))
@@ -39,7 +39,7 @@ internal sealed class Samd21GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), 0);
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         CheckPin(pinNumber);
         uint group = GroupBase(pinNumber);
@@ -74,7 +74,7 @@ internal sealed class Samd21GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), (byte)(Samd21PortLayout.PINCFG0_INEN | muxed));
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         CheckPin(pinNumber);
         if ((Mmio.Read32(GroupBase(pinNumber) + Samd21PortLayout.DIR_OFF) & PinMask(pinNumber)) != 0u)
@@ -90,21 +90,21 @@ internal sealed class Samd21GpioDriver : GpioDriver
         return (level & PinMask(pinNumber)) != 0u ? PinMode.InputPullUp : PinMode.InputPullDown;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         CheckPin(pinNumber);
         return mode == PinMode.Input || mode == PinMode.Output
             || mode == PinMode.InputPullUp || mode == PinMode.InputPullDown;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         CheckPin(pinNumber);
         uint levels = Mmio.Read32(GroupBase(pinNumber) + Samd21PortLayout.IN_OFF);
         return (levels & PinMask(pinNumber)) != 0u ? PinValue.High : PinValue.Low;
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         CheckPin(pinNumber);
         uint offset = (bool)value ? Samd21PortLayout.OUTSET_OFF : Samd21PortLayout.OUTCLR_OFF;
@@ -142,7 +142,7 @@ internal sealed class Samd21GpioDriver : GpioDriver
     /// <exception cref="System.InvalidOperationException">The EIC's generic clock is not running, the
     /// EIC did not finish synchronizing, or another pin already holds the external interrupt line this
     /// pad raises.</exception>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
         CheckPin(pinNumber);
@@ -205,7 +205,7 @@ internal sealed class Samd21GpioDriver : GpioDriver
     /// interrupt line once no callback remains on it.</summary>
     /// <exception cref="System.ArgumentException"><paramref name="pinNumber"/> is not a pin of this
     /// driver.</exception>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
         CheckPin(pinNumber);
         PinEvents.Unregister(pinNumber, callback);

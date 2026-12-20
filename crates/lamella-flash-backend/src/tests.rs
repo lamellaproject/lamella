@@ -9,11 +9,13 @@ struct Recorder {
     identity: Result<u64, ()>,
     /// What a read-back returns: `None` = this mechanism cannot read back at all.
     readable: Option<Vec<u8>>,
+    /// Whether it says that the part held the image already.
+    held: bool,
 }
 
 impl Recorder {
     fn new(readable: Option<Vec<u8>>) -> Self {
-        Recorder { log: Vec::new(), base: 0x0800_0000, identity: Ok(0x2ba0_1477), readable }
+        Recorder { log: Vec::new(), base: 0x0800_0000, identity: Ok(0x2ba0_1477), readable, held: false }
     }
 }
 
@@ -46,6 +48,9 @@ impl FlashBackend for Recorder {
         self.log.push("read_back");
         self.readable.clone().map(Ok)
     }
+    fn held_already(&self) -> bool {
+        self.held
+    }
     fn finish(&mut self) -> Result<(), FlashError> {
         self.log.push("finish");
         Ok(())
@@ -66,6 +71,17 @@ fn the_steps_run_in_the_order_the_contract_promises() {
     assert_eq!(backend.log, ["identify", "erase", "program", "read_back", "finish"]);
     assert_eq!(report.verification, Verification::ReadBack);
     assert_eq!(report.bytes, 4);
+}
+
+/// A mechanism that found the image on the part already is taken at its word, and any other has written.
+#[test]
+fn the_report_says_when_the_part_held_the_image_already() {
+    for held in [false, true] {
+        let mut backend = Recorder::new(Some(BYTES.to_vec()));
+        backend.held = held;
+        let report = flash(&mut backend, &image(), VerifyPolicy::ReadBack, &Allow::Any).expect("a clean write");
+        assert_eq!(report.held, held);
+    }
 }
 
 /// **A PERMISSION IS CHECKED AGAINST THE PART, AND IT IS CHECKED BEFORE THE ERASE.**

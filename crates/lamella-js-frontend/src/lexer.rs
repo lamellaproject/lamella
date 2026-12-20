@@ -38,12 +38,44 @@ pub enum LexErrorKind {
 #[derive(Debug, Clone, Copy)]
 pub struct Lexer<'a> {
     cursor: Cursor<'a>,
+    /// Where the source text holds a U+FFFD in place of a lone surrogate, by byte offset, with the
+    /// unit it stands for: empty unless the text came from a String (`JsString::to_source_text`).
+    lone_surrogates: &'a [(usize, u16)],
 }
 
 impl<'a> Lexer<'a> {
     #[must_use]
     pub fn new(source: &'a str) -> Self {
-        Self { cursor: Cursor::new(source) }
+        Self { cursor: Cursor::new(source), lone_surrogates: &[] }
+    }
+
+    /// A lexer over source text that came from a String, with the table of its lone surrogates.
+    #[cfg(feature = "eval")]
+    #[must_use]
+    pub(crate) fn with_lone_surrogates(
+        source: &'a str,
+        lone_surrogates: &'a [(usize, u16)],
+    ) -> Self {
+        Self { cursor: Cursor::new(source), lone_surrogates }
+    }
+
+    /// The lone surrogate a U+FFFD at `offset` stands for, if the source text came from a String
+    /// that held one there.
+    fn lone_surrogate_at(&self, offset: usize) -> Option<u16> {
+        let table = self.lone_surrogates;
+        table.binary_search_by_key(&offset, |&(at, _)| at).ok().map(|index| table[index].1)
+    }
+
+    /// Appends the source character `ch`, read at `offset`, to a literal's value: the lone
+    /// surrogate a U+FFFD stands for, or the character's own units.
+    fn push_source_char(&self, value: &mut JsString, ch: char, offset: usize) {
+        if ch == '\u{FFFD}' {
+            if let Some(unit) = self.lone_surrogate_at(offset) {
+                value.push_code_unit(unit);
+                return;
+            }
+        }
+        value.push_char(ch);
     }
 
     #[must_use]
@@ -538,7 +570,7 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-            value.push_char(ch);
+            self.push_source_char(&mut value, ch, self.cursor.offset());
             self.cursor.next();
         }
     }
@@ -592,7 +624,7 @@ impl<'a> Lexer<'a> {
             'u' => {
                 self.scan_unicode_escape_units(escape_start, value)?;
             }
-            other => value.push_char(other),
+            other => self.push_source_char(value, other, escape_start),
         }
         Ok(())
     }
@@ -655,10 +687,11 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
+            let offset = self.cursor.offset();
             self.cursor.next();
             raw.push(ch);
             if let Some(text) = &mut cooked {
-                text.push_char(ch);
+                self.push_source_char(text, ch, offset);
             }
         }
     }
@@ -705,7 +738,7 @@ impl<'a> Lexer<'a> {
             }
             self.cursor.next();
         }
-        let body = self.cursor.source()[body_start..self.cursor.offset()].to_string();
+        let body_end = self.cursor.offset();
         self.cursor.next();
         let flags_start = self.cursor.offset();
         while let Some(ch) = self.cursor.peek() {
@@ -715,7 +748,33 @@ impl<'a> Lexer<'a> {
             self.cursor.next();
         }
         let flags = self.cursor.source()[flags_start..self.cursor.offset()].to_string();
+        let body = self.regexp_body(body_start, body_end, &flags);
         Ok((body, flags))
+    }
+
+    /// A RegExp literal's body, between `start` and `end`, as the text its pattern is compiled
+    /// from.
+    ///
+    /// The text is UTF-8, so a lone surrogate in it -- source text that came from a String -- is
+    /// written as an escape that means the same unit under the literal's flags
+    /// (`regexp::pattern_text`). A body that holds none is the source text as it stands.
+    fn regexp_body(&self, start: usize, end: usize, flags: &str) -> String {
+        let text = &self.cursor.source()[start..end];
+        let first = self.lone_surrogates.partition_point(|&(at, _)| at < start);
+        if self.lone_surrogates.get(first).is_none_or(|&(at, _)| at >= end) {
+            return text.to_string();
+        }
+        let mut units = crate::Vec::with_capacity(text.len());
+        let mut buffer = [0u16; 2];
+        for (index, ch) in text.char_indices() {
+            let lone = if ch == '\u{FFFD}' { self.lone_surrogate_at(start + index) } else { None };
+            match lone {
+                Some(unit) => units.push(unit),
+                None => units.extend_from_slice(ch.encode_utf16(&mut buffer)),
+            }
+        }
+        let code_point_mode = flags.contains('u') || flags.contains('v');
+        crate::regexp::pattern_text(&units, code_point_mode)
     }
 
     fn scan_number(&mut self, start: usize) -> Result<TokenKind, LexError> {

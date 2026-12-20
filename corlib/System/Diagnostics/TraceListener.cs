@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.Diagnostics.TraceListener
 namespace System.Diagnostics
 {
-    public abstract class TraceListener
+    public abstract class TraceListener : MarshalByRefObject
     {
         private string _name;
         private int _indentLevel;

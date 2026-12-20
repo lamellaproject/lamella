@@ -51,6 +51,7 @@ impl Spiller<'_> {
                 *statements = self.statements(core::mem::take(statements))?;
             }
             BoundStmtKind::Expression(expr)
+            | BoundStmtKind::Yield(Some(expr), _)
             | BoundStmtKind::Return(Some(expr))
             | BoundStmtKind::Throw(Some(expr))
             | BoundStmtKind::Lock {
@@ -95,7 +96,9 @@ impl Spiller<'_> {
                     refuse_nested(condition)?;
                 }
                 for iterator in iterators.iter() {
-                    refuse_nested(iterator)?;
+                    if let BoundStmtKind::Expression(expr) = &iterator.kind {
+                        refuse_nested(expr)?;
+                    }
                 }
             }
             _ => {}
@@ -117,9 +120,10 @@ impl Spiller<'_> {
                 }
             }
             BoundStmtKind::For {
-                initializer, body, ..
+                initializer, iterators, body, ..
             } => {
                 *initializer = self.statements(core::mem::take(initializer))?;
+                *iterators = self.statements(core::mem::take(iterators))?;
                 self.nested(body)?;
             }
             BoundStmtKind::Using { resource, body } => {
@@ -237,6 +241,7 @@ impl Spiller<'_> {
                 ty,
                 declarators: alloc::vec![BoundDeclarator {
                     name,
+                    name_span: span,
                     initializer: Some(value),
                 }],
             },
@@ -358,6 +363,7 @@ fn spills_as_value(expr: &BoundExpr) -> bool {
         BoundExprKind::Literal(_)
             | BoundExprKind::This
             | BoundExprKind::Base
+            | BoundExprKind::BaseOf(_)
             | BoundExprKind::TypeReference(_)
             | BoundExprKind::Ref { .. }
     )

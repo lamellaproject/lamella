@@ -1,9 +1,13 @@
 //! Bake-time monomorphization: the SUBSTITUTION AND EMISSION half.
 
+mod inherit;
+mod reflect;
+
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 
 use lamella_cil::Opcode;
@@ -121,12 +125,43 @@ pub fn collect_reference_plans<'pe>(
     collect(program, references, Roots::References)
 }
 
-/// Which rows a collection roots in: the program's, or its references'.
+/// [`collect_reference_plans`] for every reference after the FIRST: the plans of references a loader
+/// holds whole beside one it holds member by member. The lazy corlib tier asks this for its
+/// libraries, and [`collect_reference_rows_plan`] for its corlib.
+#[cfg(feature = "generics")]
+pub fn collect_later_reference_plans<'pe>(
+    program: &Assembly<'pe>,
+    references: &[Assembly<'pe>],
+) -> Vec<Instantiation> {
+    collect(program, references, Roots::LaterReferences)
+}
+
+/// The PLAN of some members of the FIRST reference: every closed instantiation that the methods
+/// `methods` (`MethodDef` rows) and the types `types` (`TypeDef` rows) of `references[0]` name,
+/// closed and spelled as [`collect_reference_plans`] closes and spells a whole reference's plan.
+///
+/// The lazy corlib tier holds the corlib member by member, so only what the members it materialized
+/// name has to be lowered beside the program's set. A corlib method that builds a `Span<byte>` puts
+/// `Span<byte>` in this plan when it is one of `methods`, and in none when it is not.
+#[cfg(feature = "generics")]
+pub fn collect_reference_rows_plan<'pe>(
+    program: &Assembly<'pe>,
+    references: &[Assembly<'pe>],
+    methods: &[u32],
+    types: &[u32],
+) -> Vec<Instantiation> {
+    collect(program, references, Roots::FirstReferenceRows { methods, types })
+}
+
+/// Which rows a collection roots in: the program's, its references', the references' after the
+/// first, or some rows of the first.
 #[cfg(feature = "generics")]
 #[derive(Clone, Copy)]
-enum Roots {
+enum Roots<'r> {
     Program,
     References,
+    LaterReferences,
+    FirstReferenceRows { methods: &'r [u32], types: &'r [u32] },
 }
 
 /// The one body behind [`collect_instantiations`] and [`collect_reference_plans`], which differ
@@ -135,7 +170,7 @@ enum Roots {
 fn collect<'pe>(
     program: &Assembly<'pe>,
     references: &[Assembly<'pe>],
-    roots: Roots,
+    roots: Roots<'_>,
 ) -> Vec<Instantiation> {
     let mut assemblies = Vec::with_capacity(1 + references.len());
     assemblies.push(program.clone());
@@ -160,6 +195,10 @@ fn collect<'pe>(
     let walked = match roots {
         Roots::Program => walk.instantiations_from_program_deriving(&derive),
         Roots::References => walk.instantiations_from_references_deriving(&derive),
+        Roots::LaterReferences => walk.instantiations_from_assemblies_deriving(2, &derive),
+        Roots::FirstReferenceRows { methods, types } => {
+            walk.instantiations_from_rows_deriving(1, methods, types, &derive)
+        }
     };
     let Ok(closed) = walked else {
         return Vec::new();
@@ -1288,6 +1327,7 @@ pub(crate) fn monomorphize_with_reference_plans<'pe>(
     materialize: super::CilMaterializer<'pe>,
     requested: &[Instantiation],
     plans: Vec<Instantiation>,
+    session: Option<&mut SessionInstantiations>,
 ) -> Lowering {
     let (_, same_names) = read_declarations(sources.iter().map(|source| &source.assembly).collect());
     let mut lowered = requested.to_vec();
@@ -1305,14 +1345,138 @@ pub(crate) fn monomorphize_with_reference_plans<'pe>(
         field_index,
         materialize,
         &lowered,
+        session,
     );
     lowering.set_apart_reference_plans(requested);
     lowering
 }
 
+/// The closed generic types a REPL session has made, by canonical name, kept between its submissions.
+///
+/// Each submission is an assembly of its own and is lowered when it loads, and what it makes outlives it: a variable
+/// holds the `List<string>` that one submission made, and the next one calls `Add` on it. So an instantiation is made
+/// once in a session, and every later submission that names it is bound to the same type, with the same methods and the
+/// same statics.
+#[derive(Default)]
+pub struct SessionInstantiations {
+    made: BTreeMap<String, MadeInstantiation>,
+    /// The last synthetic row the session's copied bodies use. The tokens they are written with are keyed by the assembly
+    /// that declares the definition, which is the same class library for every submission.
+    last_synthetic_row: u32,
+    /// The types that implement a generic interface's member explicitly, and the call sites that name it, by the closed
+    /// interface and the member's position. One submission can declare the class and another hold the call, in either
+    /// order, and a body copied for one submission calls what a later one declares.
+    explicit: BTreeMap<(TypeId, usize), Vec<(TypeId, MethodId)>>,
+    sites: BTreeMap<(TypeId, usize), Vec<(u8, Token)>>,
+    /// The instantiations made since [`SessionInstantiations::take_fresh`] was last asked.
+    fresh: Vec<String>,
+}
+
+/// What a later submission needs of an instantiation the session made: where its definition is, and the identities and
+/// slots its members were given.
+struct MadeInstantiation {
+    /// The id of the assembly that declares the definition, and the definition's `TypeDef` row there.
+    definition: (u8, u32),
+    type_id: TypeId,
+    own_field_slots: Vec<u32>,
+    own_static_slots: Vec<usize>,
+    methods: Vec<Option<MethodId>>,
+}
+
+impl SessionInstantiations {
+    /// The type the session made for the instantiation spelled `name`, if it made one.
+    #[must_use]
+    pub fn type_named(&self, name: &str) -> Option<TypeId> {
+        self.made.get(name).map(|made| made.type_id)
+    }
+
+    /// Forgets every instantiation that names a type `submission` declares. A submission can declare a class by the name
+    /// of an earlier one, and from then on the name means the new class: `List<Dog>` is then another type, and the lists
+    /// of the earlier `Dog` keep theirs.
+    pub fn forget_redeclared(&mut self, submission: &Assembly<'_>) {
+        if self.made.is_empty() {
+            return;
+        }
+        for type_def in submission.type_defs() {
+            let Some(declared) = definition_key(submission, type_def.token()) else {
+                continue;
+            };
+            self.made
+                .retain(|name, _| !name.split(['[', ']', ',', '*', '&']).any(|part| part == declared));
+        }
+    }
+
+    /// Each instantiation made since this was last asked: its type, where its definition is, and the method made for each
+    /// of the definition's, in order.
+    #[cfg(feature = "generics")]
+    pub(crate) fn take_fresh(&mut self) -> Vec<(TypeId, (u8, u32), Vec<Option<MethodId>>)> {
+        let fresh = core::mem::take(&mut self.fresh);
+        let made = fresh.iter().filter_map(|name| self.made.get(name));
+        made.map(|made| (made.type_id, made.definition, made.methods.clone())).collect()
+    }
+
+    /// Joins `explicit`, what the types of one submission and the class library implement explicitly, with what the
+    /// session holds from the submissions before: a new body answers the earlier call sites of its member, and the
+    /// earlier bodies answer the sites bound from here on.
+    fn join_explicit(&mut self, module: &mut Module, explicit: &mut ExplicitIndex) {
+        explicit.noted = Some(RefCell::default());
+        for (member, bodies) in &explicit.members {
+            let ImplementedMember::Instantiated(interface, position) = *member else {
+                continue;
+            };
+            let known = self.explicit.entry((interface, position)).or_default();
+            for &(implementer, body) in bodies {
+                if known.contains(&(implementer, body)) {
+                    continue;
+                }
+                known.push((implementer, body));
+                for &(asm, site) in self.sites.get(&(interface, position)).into_iter().flatten() {
+                    module.add_explicit_override(asm, implementer, site, body);
+                }
+            }
+        }
+        for (&(interface, position), bodies) in &self.explicit {
+            let joined = explicit.members.entry(ImplementedMember::Instantiated(interface, position)).or_default();
+            for body in bodies {
+                if !joined.contains(body) {
+                    joined.push(*body);
+                }
+            }
+        }
+    }
+
+    /// Keeps the call sites of generic interfaces' members that a lowering bound.
+    fn keep_sites(&mut self, explicit: ExplicitIndex) {
+        for (member, site) in explicit.noted.map(RefCell::into_inner).unwrap_or_default() {
+            let sites = self.sites.entry(member).or_default();
+            if !sites.contains(&site) {
+                sites.push(site);
+            }
+        }
+    }
+
+    /// The RAM this record holds, for [`super::DeltaContext::heap_report`].
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.made
+            .iter()
+            .map(|(name, made)| {
+                name.len()
+                    + 64
+                    + made.own_field_slots.len() * 4
+                    + (made.own_static_slots.len() + made.methods.len()) * core::mem::size_of::<usize>()
+            })
+            .chain(self.explicit.values().map(|bodies| 32 + bodies.len() * 8))
+            .chain(self.sites.values().map(|sites| 32 + sites.len() * 8))
+            .sum()
+    }
+}
+
 /// One instantiation, after its type identity exists but before its bodies do.
 struct Emitted {
     type_id: TypeId,
+    /// Whether an earlier submission of the session made it, so that its layout, bodies and dispatch maps stand and only
+    /// the sites that name it are bound here.
+    made: bool,
     /// Which [`DefinitionSource`] declares the definition -- an index into the caller's list.
     source: usize,
     /// The definition's `TypeDef` row (1-based) within [`source`](Self::source)'s assembly.
@@ -1365,6 +1529,9 @@ struct DefMethod<'pe> {
 ///
 /// Returns what it lowered and what it refused; a refusal leaves the corresponding
 /// `UnloweredGeneric` marks in place, so the bake still refuses.
+///
+/// `session` is the record of a REPL session, whose submissions are lowered one at a time into one module: an
+/// instantiation it holds is not made again, and what is made here is added to it. `None` for a whole program.
 pub(crate) fn monomorphize<'pe>(
     module: &mut Module,
     program: &Assembly<'pe>,
@@ -1374,6 +1541,7 @@ pub(crate) fn monomorphize<'pe>(
     field_index: &FieldNameIndex,
     materialize: super::CilMaterializer<'pe>,
     instantiations: &[Instantiation],
+    mut session: Option<&mut SessionInstantiations>,
 ) -> Lowering {
     let mut lowering = Lowering {
         exception_of_two_meanings: None,
@@ -1403,6 +1571,28 @@ pub(crate) fn monomorphize<'pe>(
             continue;
         }
         let (source, def_row) = same_names.definition_in_world(want, first_declared);
+        let made = session
+            .as_ref()
+            .and_then(|session| session.made.get(&want.name))
+            .filter(|made| made.definition == (sources[source].asm, def_row));
+        if let Some(made) = made {
+            lowering.types.push((want.name.clone(), made.type_id));
+            emitted.push((
+                index,
+                Emitted {
+                    type_id: made.type_id,
+                    made: true,
+                    source,
+                    def_row,
+                    own_field_slots: made.own_field_slots.clone(),
+                    own_static_slots: made.own_static_slots.clone(),
+                    methods: made.methods.clone(),
+                    is_value_type: module.type_is_value_type(made.type_id),
+                    meaning: same_names.of_instantiation(want, (source, def_row)),
+                },
+            ));
+            continue;
+        }
         let type_id = module.add_type(Vec::new());
         module.bind_type_full_name(type_id, want.name.clone());
         lowering.types.push((want.name.clone(), type_id));
@@ -1427,6 +1617,7 @@ pub(crate) fn monomorphize<'pe>(
             index,
             Emitted {
                 type_id,
+                made: false,
                 source,
                 def_row,
                 own_field_slots: Vec::new(),
@@ -1466,13 +1657,18 @@ pub(crate) fn monomorphize<'pe>(
         })
         .collect();
     for (position, (_, entry)) in emitted.iter().enumerate() {
-        module.set_type_base(entry.type_id, base_of[position]);
+        if !entry.made {
+            module.set_type_base(entry.type_id, base_of[position]);
+        }
     }
     lowering.exception_of_two_meanings = exception_of_two_meanings(sources, instantiations, &emitted);
     let order = inheritance_order(&emitted, &base_of);
 
     for position in &order {
         let (index, entry) = &mut emitted[*position];
+        if entry.made {
+            continue;
+        }
         let want = &instantiations[*index];
         let owner_source = entry.source;
         let source = &sources[owner_source];
@@ -1558,7 +1754,7 @@ pub(crate) fn monomorphize<'pe>(
         module.set_type_field_defaults(entry.type_id, defaults);
     }
 
-    for (index, entry) in &emitted {
+    for (index, entry) in emitted.iter().filter(|(_, entry)| !entry.made) {
         let want = &instantiations[*index];
         let source = &sources[entry.source];
         let assembly = &source.assembly;
@@ -1641,12 +1837,16 @@ pub(crate) fn monomorphize<'pe>(
     }
 
     let mut deferred: Vec<DeferredMethodSite> = Vec::new();
-    let mut next_synthetic_row: u32 = 1;
+    let mut next_synthetic_row: u32 = session.as_ref().map_or(0, |session| session.last_synthetic_row) + 1;
 
     let mut plans: Vec<Vec<Vec<OpenSite>>> = Vec::with_capacity(emitted.len());
     for position in 0..emitted.len() {
         let (index, source_index, def_row, type_id) = {
             let (index, entry) = &emitted[position];
+            if entry.made {
+                plans.push(Vec::new());
+                continue;
+            }
             (*index, entry.source, entry.def_row, entry.type_id)
         };
         let assembly = &sources[source_index].assembly;
@@ -1713,7 +1913,7 @@ pub(crate) fn monomorphize<'pe>(
         plans.push(method_plans);
     }
 
-    let explicit = index_explicit_implementations(
+    let mut explicit = index_explicit_implementations(
         module,
         sources,
         instantiations,
@@ -1721,11 +1921,26 @@ pub(crate) fn monomorphize<'pe>(
         &definition_methods,
         &same_names,
     );
+    inherit::Hierarchy {
+        sources,
+        type_index,
+        instantiations,
+        emitted: &emitted,
+        definition_methods: &definition_methods,
+        same_names: &same_names,
+    }
+    .map_interfaces(module, &mut explicit, session.as_ref().map(|session| &session.explicit));
+    if let Some(session) = session.as_mut() {
+        session.join_explicit(module, &mut explicit);
+    }
 
     let mut withdrawn: Vec<(usize, usize, MethodId)> = Vec::new();
     for position in 0..emitted.len() {
         let (index, source_index, def_row, type_id, own_statics, own_instance) = {
             let (index, entry) = &emitted[position];
+            if entry.made {
+                continue;
+            }
             (
                 *index,
                 entry.source,
@@ -1824,7 +2039,7 @@ pub(crate) fn monomorphize<'pe>(
         emitted[position].1.methods[method_position] = None;
         refused_bodies.insert((position, method_position), id);
     }
-    for (_, entry) in &emitted {
+    for (_, entry) in emitted.iter().filter(|(_, entry)| !entry.made) {
         let definition = (sources[entry.source].asm, entry.def_row);
         if !lowering.copied_definitions.contains(&definition) {
             lowering.copied_definitions.push(definition);
@@ -1834,6 +2049,9 @@ pub(crate) fn monomorphize<'pe>(
     for position in &order {
         let entry_position = *position;
         let (index, entry) = &emitted[*position];
+        if entry.made {
+            continue;
+        }
         let want = &instantiations[*index];
         let assembly = &sources[entry.source].assembly;
         let methods = definition_methods
@@ -2020,57 +2238,43 @@ pub(crate) fn monomorphize<'pe>(
     );
     register_named_interface_sites(module, sources, &explicit);
 
-    for (index, entry) in &emitted {
-        let Some(handle) = module.type_handle_of(entry.type_id) else {
-            continue;
-        };
-        let source = &sources[entry.source];
-        let Some(type_def) = source.assembly.type_def(entry.def_row) else {
-            continue;
-        };
-        let namespace = type_def.name().map_or(String::new(), |name| String::from(name.namespace));
-        let full_name = instantiations[*index].name.clone();
-        module.bind_reflect_type(
-            handle,
-            lamella_cil_runtime::module::ReflectType {
-                namespace,
-                full_name,
-                is_enum: false,
-                is_value_type: entry.is_value_type,
-                is_interface: type_def.is_interface(),
-                is_abstract: type_def.is_abstract(),
-                is_public: type_def.is_public(),
-                base_handle: module
-                    .type_base(entry.type_id)
-                    .and_then(|base| module.type_handle_of(base))
-                    .unwrap_or(0),
-                generic_definition: false,
-                constructed_generic: true,
-            },
-        );
+    next_synthetic_row = reflect::ReflectedTypes {
+        sources,
+        instantiations,
+        emitted: &emitted,
+        same_names: &same_names,
         #[cfg(feature = "reflection")]
-        for (method, copy) in type_def.methods().zip(entry.methods.iter()) {
-            let Some(copy) = *copy else {
-                continue;
-            };
-            if method.name() != Some(".ctor") {
+        type_index,
+        #[cfg(feature = "reflection")]
+        definition_methods: &definition_methods,
+        #[cfg(feature = "reflection")]
+        explicit: &explicit,
+        next_row: next_synthetic_row,
+        recorded: alloc::vec![false; emitted.len()],
+        named: Vec::new(),
+    }
+    .record(module);
+
+    if let Some(session) = session.as_mut() {
+        session.last_synthetic_row = next_synthetic_row;
+        session.keep_sites(explicit);
+        for (index, entry) in emitted {
+            if entry.made {
                 continue;
             }
-            let arity = method.signature().map_or(0, |signature| signature.parameters.len());
-            let synthetic = Token::new(SYNTHETIC_TABLE, next_synthetic_row);
-            next_synthetic_row += 1;
-            module.bind_token(source.asm, synthetic, copy);
-            module.bind_type_ctor_overload(
-                handle,
-                lamella_cil_runtime::module::asm_key(source.asm, synthetic.0),
-                arity,
+            session.fresh.push(instantiations[index].name.clone());
+            session.made.insert(
+                instantiations[index].name.clone(),
+                MadeInstantiation {
+                    definition: (sources[entry.source].asm, entry.def_row),
+                    type_id: entry.type_id,
+                    own_field_slots: entry.own_field_slots,
+                    own_static_slots: entry.own_static_slots,
+                    methods: entry.methods,
+                },
             );
-            if arity == 0 && method.flags() & 0x0007 == 0x0006 {
-                module.bind_type_ctor(handle, copy);
-            }
         }
     }
-
     lowering
 }
 
@@ -3367,14 +3571,32 @@ fn instantiation_of_spec<'pe>(
     if token.table() != TYPE_SPEC {
         return None;
     }
+    let open = sources[written_in].assembly.type_spec_signature(token)?;
+    instantiation_of_signature(written_in, sources, world, &open, arguments, instantiations, emitted, same_names)
+        .map(|target| emitted[target].1.type_id)
+}
+
+/// The emitted instantiation that the signature `open`, written in the source `written_in`, names once
+/// `arguments`, written in the source `world`, are in place, as its position in `emitted`.
+#[cfg(feature = "generics")]
+#[allow(clippy::too_many_arguments)]
+fn instantiation_of_signature<'pe>(
+    written_in: usize,
+    sources: &[DefinitionSource<'pe>],
+    world: usize,
+    open: &SigType,
+    arguments: &[SigType],
+    instantiations: &[Instantiation],
+    emitted: &[(usize, Emitted)],
+    same_names: &SameNames<'_, '_>,
+) -> Option<usize> {
     let assembly = &sources[written_in].assembly;
-    let open = assembly.type_spec_signature(token)?;
-    let meaning = same_names.of_site(written_in, world, &open, arguments, &[]);
-    let spelled = spell_instantiation(assembly, &sources[world].assembly, &open, arguments);
+    let meaning = same_names.of_site(written_in, world, open, arguments, &[]);
+    let spelled = spell_instantiation(assembly, &sources[world].assembly, open, arguments);
     let SigType::GenericInst {
         definition,
         arguments: closed,
-    } = substitute(&open, arguments)?
+    } = substitute(open, arguments)?
     else {
         return None;
     };
@@ -3383,7 +3605,7 @@ fn instantiation_of_spec<'pe>(
         _ => return None,
     };
     let name = definition_key(assembly, definition_token)?;
-    let target = find_instantiation_named(
+    find_instantiation_named(
         instantiations,
         emitted,
         &name,
@@ -3392,8 +3614,23 @@ fn instantiation_of_spec<'pe>(
         spelled.as_deref(),
         &meaning,
     )
-    .ok()?;
-    Some(emitted[target].1.type_id)
+    .ok()
+}
+
+/// The capability-off answer: there is no instantiation set, so no signature names one.
+#[cfg(all(not(feature = "generics"), feature = "reflection"))]
+#[allow(clippy::too_many_arguments)]
+fn instantiation_of_signature<'pe>(
+    _written_in: usize,
+    _sources: &[DefinitionSource<'pe>],
+    _world: usize,
+    _open: &SigType,
+    _arguments: &[SigType],
+    _instantiations: &[Instantiation],
+    _emitted: &[(usize, Emitted)],
+    _same_names: &SameNames<'_, '_>,
+) -> Option<usize> {
+    None
 }
 
 /// The capability-off answer: there is no instantiation set, so no `TypeSpec` names one.
@@ -3615,12 +3852,29 @@ fn bind_member_call<'pe>(
         module.bind_call_target(asm, token, key.clone(), count);
     }
     if id.is_none() {
-        let member = ImplementedMember::Instantiated(entry.type_id, position);
-        for &(implementer, body) in explicit.implementers(&member) {
-            module.add_explicit_override(asm, implementer, token, body);
-        }
+        bind_explicit_bodies(module, asm, token, entry, position, explicit);
     }
     id.is_some() || key.is_some()
+}
+
+/// Records, for the site `token` in `asm` that names the interface member at `position` of the instantiation
+/// `entry`, the body of each type that implements that member explicitly, and notes the site for the types a
+/// later submission of the session declares.
+fn bind_explicit_bodies(
+    module: &mut Module,
+    asm: u8,
+    token: Token,
+    entry: &Emitted,
+    position: usize,
+    explicit: &ExplicitIndex,
+) {
+    if let Some(noted) = &explicit.noted {
+        noted.borrow_mut().push(((entry.type_id, position), (asm, token)));
+    }
+    let member = ImplementedMember::Instantiated(entry.type_id, position);
+    for &(implementer, body) in explicit.implementers(&member) {
+        module.add_explicit_override(asm, implementer, token, body);
+    }
 }
 
 /// The interface member an explicit implementation (II.22.27 `MethodImpl`) implements, spelled so
@@ -3650,7 +3904,13 @@ enum ImplementedMember {
 #[derive(Default)]
 struct ExplicitIndex {
     members: BTreeMap<ImplementedMember, Vec<(TypeId, MethodId)>>,
+    /// In a session, the sites bound to a generic interface's member, which a later submission's type can implement
+    /// explicitly ([`SessionInstantiations`]). `None` for a whole program, whose types are all here.
+    noted: Option<RefCell<Vec<MemberSite>>>,
 }
+
+/// A call site, by its assembly and token, of the member at a position of a closed generic interface.
+type MemberSite = ((TypeId, usize), (u8, Token));
 
 impl ExplicitIndex {
     /// The types that explicitly implement `member`, each with its body.
@@ -4153,6 +4413,12 @@ fn interface_definition<'pe>(
         }
         None
     })
+}
+
+/// What `Type.Name` answers for a type made from the definition `definition`, a full name: the definition's own
+/// name with its arity, `` List`1 ``, without its namespace, the types that enclose it and the type arguments.
+fn simple_name(definition: &str) -> String {
+    String::from(definition.rsplit(['.', '+']).next().unwrap_or(definition))
 }
 
 /// Finds the instantiation of `definition` with exactly `arguments`, written in `world`.
@@ -4661,7 +4927,7 @@ fn bind_type_operand<'pe>(
             .map_err(|miss| miss.refusal(owner, definition_name.clone(), instantiations, emitted))?;
             let (target_index, target_entry) = &emitted[target];
             module.bind_type_token(site_asm, synthetic, target_entry.type_id);
-            module.bind_type_name(site_asm, synthetic, instantiations[*target_index].name.clone());
+            module.bind_type_name(site_asm, synthetic, simple_name(&instantiations[*target_index].definition));
             let target = &instantiations[*target_index];
             let target_asm = sources[target.world].asm;
             if let Some(shape) = vector_interface_shape(target_asm, &target.definition, &target.arguments) {
@@ -4885,7 +5151,7 @@ fn bind_closed_type_specs<'pe>(
         };
         let (index, entry) = &emitted[target];
         module.bind_type_token(asm, token, entry.type_id);
-        module.bind_type_name(asm, token, instantiations[*index].name.clone());
+        module.bind_type_name(asm, token, simple_name(&instantiations[*index].definition));
         let shape = match vector_interface_shape(asm, &instantiations[*index].definition, arguments) {
             Some(shape) => shape,
             None => lamella_cil_runtime::CastElem::Named(lamella_cil_runtime::module::asm_key(asm, token.0)),

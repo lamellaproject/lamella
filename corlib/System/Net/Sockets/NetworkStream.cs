@@ -20,13 +20,22 @@ namespace System.Net.Sockets
             set { throw new NotSupportedException(); }
         }
 
+        private static void RequireRange(byte[] buffer, int offset, int count)
+        {
+            if ((object)buffer == null) throw new ArgumentNullException("buffer");
+            if (offset < 0) throw new ArgumentOutOfRangeException("offset");
+            if (count < 0 || count > buffer.Length - offset) throw new ArgumentOutOfRangeException("count");
+        }
+
         public override int Read(byte[] buffer, int offset, int count)
         {
+            RequireRange(buffer, offset, count);
             return _socket.Receive(buffer, offset, count, SocketFlags.None);
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
+            RequireRange(buffer, offset, count);
             _socket.Send(buffer, offset, count, SocketFlags.None);
         }
 

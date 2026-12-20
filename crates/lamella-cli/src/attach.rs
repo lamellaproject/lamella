@@ -5,8 +5,8 @@
 
 use crate::ending::Ended;
 use crate::own_lines::{fail, full_failure, say};
-use lamella_wire::{Capabilities, Negotiated, Transport};
-use lamella_wire_host::on_device::{self, RunEnd, Watch, Wording};
+use lamella_wire::{Negotiated, Transport};
+use lamella_wire_host::on_device::{self, RunEnd, Stored, Watch, Wording};
 use std::io::Write;
 use std::path::Path;
 
@@ -115,10 +115,6 @@ fn run_connected(
         failure(err, &refusal, wording);
         return Ended::Failed;
     }
-    if !session.caps.has(Capabilities::EXEC_NO_RESET) {
-        fail(err, "The board cannot start a stored program.");
-        return Ended::Failed;
-    }
     let answered = lamella_wire_host::boards::board_answering(session.identity.product_model);
     let image = match image_for(answered.as_deref()) {
         Ok(image) => image,
@@ -127,24 +123,27 @@ fn run_connected(
     if wording == Wording::Full {
         say(err, &format!("Built {} B from {}", image.len(), path.display()));
     }
-    let stored = match sent {
-        Sent::Image => on_device::store_image_worded(transport, session, target, &image, err, wording),
+    let placed = match sent {
+        Sent::Image => on_device::place_image_for_run(transport, session, target, &image, err, wording),
         Sent::Bundle(tier) => match crate::bundle_on_device::by_tier(tier) {
-            Some(language) => on_device::store_tagged_bundle_worded(
+            Some(language) => on_device::place_tagged_bundle_for_run(
                 transport, session, target, &image, crate::bundle_on_device::format_of(language), err, wording,
             ),
             None => Err(format!("{program} is no program of a language a board runs as a bundle.")),
         },
     };
-    if let Err(refusal) = stored {
-        failure(err, &refusal, wording);
-        return Ended::Failed;
-    }
-    if wording == Wording::Full { say(err, &forever_warning()); }
+    let placed = match placed {
+        Ok(placed) => placed,
+        Err(refusal) => {
+            failure(err, &refusal, wording);
+            return Ended::Failed;
+        }
+    };
+    if wording == Wording::Full && placed != Stored::Loaded { say(err, &forever_warning()); }
     let _ = watch();
     let watch = Watch { stop: Some(stop), ..Watch::to_the_end() };
     let introduction = first_line(session.identity.product_model);
-    match on_device::start_scheduled_worded(transport, target, err, out, program_err, watch, wording, introduction.as_deref()) {
+    match on_device::start_placed_worded(transport, session, target, placed, err, out, program_err, watch, wording, introduction.as_deref()) {
         Ok(end) => report_end(&end, target, err, wording, sent),
         Err(refusal) => { failure(err, &refusal, wording); Ended::Failed }
     }
@@ -209,7 +208,8 @@ fn cannot_run_on_a_target(path: &Path, what: &crate::deploy::Uncompilable) -> St
     }
 }
 
-/// What to tell somebody before they wait on a program that will not end.
+/// What to tell somebody before they wait on a program that will not end. It is said of a program
+/// stored on the board, never of one loaded into the board's memory, which its next reset clears.
 ///
 /// **STOPPING THIS TOOL MAY LEAVE THE PROGRAM RUNNING**, and saying so up front is the difference
 /// between a known cost and a mysterious board. The recovery is stated rather than implied: the
@@ -228,6 +228,11 @@ pub fn forever_warning() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lamella_wire::Capabilities;
+
+    /// A refusal a test board answers a deploy with, built from the deploy's sequence number, and the
+    /// words a run is expected to say for it.
+    type Refusal = (fn(u8) -> [u8; 2], &'static str);
 
     #[derive(Clone, Default)]
     struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
@@ -245,15 +250,38 @@ mod tests {
     }
 
     /// A protocol peer in memory; it records every request and never opens a carrier.
+    ///
+    /// With `refusing`, it answers every deploy request with that `ERROR` payload; with `loads`, it
+    /// takes a program into its memory by `LOAD_IMAGE` or `LOAD_BUNDLE`; with `holds`, it answers what
+    /// it stores with that checksum, verified. `starts` keeps each `EXEC`'s payload.
     struct Board {
         replies: lamella_wire::MemTransport,
         requests: Vec<u8>,
         exit: Option<i32>,
+        refusing: Option<fn(u8) -> [u8; 2]>,
+        loads: bool,
+        holds: Option<u64>,
+        starts: Vec<Vec<u8>>,
     }
 
     impl Board {
         fn new(exit: Option<i32>) -> Self {
-            Self { replies: lamella_wire::MemTransport::new(), requests: Vec::new(), exit }
+            Self {
+                replies: lamella_wire::MemTransport::new(),
+                requests: Vec::new(),
+                exit,
+                refusing: None,
+                loads: false,
+                holds: None,
+                starts: Vec::new(),
+            }
+        }
+
+        /// A board whose firmware does not store programs, such as a board that has RAM but no flash. It
+        /// refuses every deploy request as a request it does not implement, and for a run it loads the
+        /// program into its RAM.
+        fn keeping_none(exit: Option<i32>) -> Self {
+            Self { refusing: Some(lamella_wire::error::unknown_message_type), loads: true, ..Self::new(exit) }
         }
 
         fn reply(&mut self, kind: u8, seq: u16, payload: &[u8]) {
@@ -264,14 +292,27 @@ mod tests {
     }
 
     impl Transport for Board {
-        fn send(&mut self, kind: u8, seq: u16, _: &[u8]) -> Result<(), lamella_wire::TransportError> {
-            use lamella_wire_host::{debug, deploy, exec};
+        fn send(&mut self, kind: u8, seq: u16, payload: &[u8]) -> Result<(), lamella_wire::TransportError> {
+            use lamella_wire_host::{debug, deploy, exec, load};
             self.requests.push(kind);
             match kind {
                 debug::ABORT => self.reply(exec::EXEC_ACK, seq, &[exec::ack::IDLE]),
-                deploy::DEPLOY_STATUS => self.reply(deploy::DEPLOY_STATUS_RESULT, seq, &[0; 10]),
+                deploy::DEPLOY_STATUS | deploy::DEPLOY_IMAGE | deploy::DEPLOY_BUNDLE if self.refusing.is_some() => {
+                    let refusal = self.refusing.expect("checked")(kind);
+                    self.reply(lamella_wire::msg::ERROR, seq, &refusal);
+                }
+                deploy::DEPLOY_STATUS => {
+                    let mut answer = [0; 10];
+                    if let Some(checksum) = self.holds {
+                        answer[0] = deploy::deploy_state::VERIFIED;
+                        answer[2..].copy_from_slice(&checksum.to_le_bytes());
+                    }
+                    self.reply(deploy::DEPLOY_STATUS_RESULT, seq, &answer);
+                }
                 deploy::DEPLOY_IMAGE | deploy::DEPLOY_BUNDLE => self.reply(deploy::XFER_RESULT, seq, &[deploy::xfer::MATCHED]),
+                load::LOAD_IMAGE | load::LOAD_BUNDLE if self.loads => self.reply(load::XFER_RESULT, seq, &[deploy::xfer::MATCHED]),
                 exec::EXEC => {
+                    self.starts.push(payload.to_vec());
                     self.reply(exec::EXEC_ACK, seq, &[exec::ack::STARTED]);
                     for (stream, text) in [(debug::output::STDOUT, "attach-out-marker\n"), (debug::output::STDERR, "attach-err-marker\n")] {
                         let mut output = vec![stream, 0];
@@ -369,19 +410,150 @@ mod tests {
         assert_eq!(board.requests.iter().filter(|&&kind| kind == lamella_wire_host::debug::ABORT).count(), 1);
     }
 
-    /// A board that cannot start under its scheduler is refused before image preparation or transfer.
+    /// **A STORED PROGRAM ON A BOARD THAT CANNOT START ONE WITHOUT A RESET IS LEFT TO START AT ITS NEXT
+    /// RESET, AND THE RUN SAYS WHY IT DID NOT START IT.** Whether the board stores the program is known
+    /// only once it is sent, since a board that keeps none is sent it to its memory instead and starts it
+    /// from there; so the board's start of a stored program is asked after the store, and nothing is
+    /// started.
     #[test]
-    fn a_run_needs_the_scheduler_before_it_builds_or_sends_anything() {
+    fn a_stored_program_on_a_board_that_cannot_start_one_without_a_reset_is_not_started() {
+        use lamella_wire_host::{deploy, exec};
         let mut board = Board::new(None);
         let mut session = session();
         session.caps = Capabilities(Capabilities::BAKED_IMAGE);
         let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
-        let ended = run_connected(Path::new("App.dll"), "usb", &mut board, &session,
-            |_| panic!("introduced an unsupported run"), |_| panic!("built an unsupported run"),
-            Wording::Brief, Sent::Image, &mut out, &mut err, &mut program_err, &mut || panic!("started a watch"), &|| false);
-        assert_eq!(ended, Ended::Failed);
-        assert_eq!(err, b"The board cannot start a stored program.\n");
-        assert!(board.requests.is_empty() && out.is_empty() && program_err.is_empty());
+        let ended = run_connected(Path::new("App.dll"), "usb", &mut board, &session, |_| None, |_| Ok(an_image()),
+            Wording::Brief, Sent::Image, &mut out, &mut err, &mut program_err, &mut || true, &|| false);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(ended, Ended::Failed, "{err}");
+        assert!(
+            err.ends_with("The program could not start on usb: the board cannot start a stored program without a reset.\n"),
+            "{err}"
+        );
+        assert!(board.requests.contains(&deploy::DEPLOY_IMAGE), "the program is stored: {:?}", board.requests);
+        assert!(!board.requests.contains(&exec::EXEC), "and nothing is started: {:?}", board.requests);
+        assert!(out.is_empty() && program_err.is_empty());
+    }
+
+    /// The session for a board whose firmware does not store programs, such as a board that has RAM but
+    /// no flash. The board runs C#, and it does not say that it can start a stored program without a
+    /// reset, because it stores none.
+    fn keeping_none_session() -> Negotiated {
+        let mut session = session();
+        session.caps = Capabilities(Capabilities::BAKED_IMAGE);
+        session.target_caps = session.caps;
+        session
+    }
+
+    /// **A RUN ON A BOARD THAT KEEPS NO PROGRAM SENT TO IT LOADS THE PROGRAM INTO ITS MEMORY AND STARTS IT
+    /// FROM THERE**: the board refuses the deploy as a request it does not implement, so the run sends the
+    /// same image by `LOAD_IMAGE` and starts it from the board's memory, at the cost of one refused frame.
+    #[test]
+    fn a_run_on_a_board_that_keeps_no_program_loads_it_into_its_memory_and_starts_it_there() {
+        use lamella_wire_host::{deploy, exec, load};
+        let mut board = Board::keeping_none(Some(5));
+        let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
+        let ended = run_connected(Path::new("App.dll"), "usb", &mut board, &keeping_none_session(), |_| None,
+            |_| Ok(an_image()), Wording::Brief, Sent::Image, &mut out, &mut err, &mut program_err, &mut || true, &|| false);
+        let said = String::from_utf8(err).unwrap();
+        assert_eq!(ended, Ended::Program(5), "{said}");
+        assert_eq!(board.requests.iter().filter(|&&kind| kind == deploy::DEPLOY_IMAGE).count(), 1, "one refused frame: {:?}", board.requests);
+        assert!(board.requests.contains(&load::LOAD_IMAGE), "{:?}", board.requests);
+        assert_eq!(board.starts.len(), 1, "{:?}", board.starts);
+        assert_eq!(board.starts[0].first(), Some(&exec::exec_source::LOADED), "started from the board's memory");
+        assert!(said.contains("Loaded the program into the board's RAM. The board's next reset clears it."), "{said}");
+        assert!(!said.contains("Writing flash") && !said.contains("Flash complete"), "nothing is said of flash: {said}");
+        assert_eq!(out, b"attach-out-marker\n");
+    }
+
+    /// **A PYTHON PROGRAM ON SUCH A BOARD IS LOADED BY ITS OWN MESSAGE**: `LOAD_BUNDLE`, after its
+    /// `DEPLOY_BUNDLE` is refused, and never down the image path.
+    #[test]
+    fn a_python_run_on_a_board_that_keeps_no_program_loads_its_bundle() {
+        use lamella_wire_host::{deploy, exec, load};
+        let mut board = Board::keeping_none(Some(3));
+        let mut session = python_session();
+        session.caps = Capabilities(Capabilities::BUNDLE);
+        session.target_caps = session.caps;
+        let mut bundle = vec![0; 300];
+        bundle[..4].copy_from_slice(&lamella_py_bytecode::MAGIC);
+        bundle[4..6].copy_from_slice(&lamella_py_bytecode::BUNDLE_FORMAT_VERSION.to_le_bytes());
+        let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
+        let ended = run_connected(Path::new("app.py"), "usb", &mut board, &session, |_| None, |_| Ok(bundle),
+            Wording::Brief, Sent::Bundle(lamella_wire::msg::tier::PYTHON), &mut out, &mut err, &mut program_err,
+            &mut || true, &|| false);
+        assert_eq!(ended, Ended::Program(3), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(board.requests.iter().filter(|&&kind| kind == deploy::DEPLOY_BUNDLE).count(), 1, "{:?}", board.requests);
+        assert!(board.requests.contains(&load::LOAD_BUNDLE), "{:?}", board.requests);
+        assert!(!board.requests.contains(&load::LOAD_IMAGE) && !board.requests.contains(&deploy::DEPLOY_IMAGE), "{:?}", board.requests);
+        assert_eq!(board.starts[0].first(), Some(&exec::exec_source::LOADED));
+    }
+
+    /// **A RUN THAT LOADED ITS PROGRAM SAYS WHAT IT DID, AND NOTHING IT DID NOT**: on a board that keeps
+    /// no program sent to it, the deploy is refused and the program is loaded into the board's memory,
+    /// which its next reset clears. So the run says the load's own lines, and neither that a deploy is
+    /// under way nor that the program stays on the board and runs at every reset.
+    #[test]
+    fn a_run_that_loaded_its_program_says_no_deploy_and_no_stored_program() {
+        let mut board = Board::keeping_none(Some(0));
+        let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
+        let ended = run_connected(Path::new("App.cs"), "usb", &mut board, &keeping_none_session(), |_| None,
+            |_| Ok(an_image()), Wording::Full, Sent::Image, &mut out, &mut err, &mut program_err, &mut || true, &|| false);
+        let said = String::from_utf8(err).unwrap();
+        assert_eq!(ended, Ended::Program(0), "{said}");
+        assert!(
+            said.contains("does not support storing programs, so this run loads the image into the board's RAM."),
+            "{said}"
+        );
+        assert!(said.contains(&format!("Loaded {} B to usb in ", an_image().len())), "{said}");
+        assert!(!said.contains("Deploying"), "the board took no deploy: {said}");
+        let flat = said.replace('\n', " ");
+        assert!(!flat.contains("stays there") && !flat.contains("runs it at every reset"), "nothing was stored: {said}");
+    }
+
+    /// **A RUN THAT STORED ITS PROGRAM SAYS SO, AS BEFORE**: the deploy, once the board has taken its first
+    /// chunk, and the warning that the program stays on the board; and on a board that already stores the
+    /// program, which is sent nothing, the warning too.
+    #[test]
+    fn a_run_that_stored_its_program_says_the_deploy_and_that_the_program_stays() {
+        let mut warning = Vec::new();
+        say(&mut warning, &forever_warning());
+        let warning = String::from_utf8(warning).unwrap();
+        let checksum = lamella_wire_host::baked_image_checksum(&an_image());
+        assert!(checksum.is_some(), "the fixture's checksum");
+        let deployed = format!("Deploying {} B to usb, ", an_image().len());
+        for (holds, first) in [(None, deployed.as_str()), (checksum, "already stores this program, so nothing was sent.")] {
+            let mut board = Board { holds, ..Board::new(Some(0)) };
+            let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
+            let ended = run_connected(Path::new("App.cs"), "usb", &mut board, &session(), |_| None,
+                |_| Ok(an_image()), Wording::Full, Sent::Image, &mut out, &mut err, &mut program_err, &mut || true, &|| false);
+            let said = String::from_utf8(err).unwrap();
+            assert_eq!(ended, Ended::Program(0), "{said}");
+            assert!(said.contains(first), "{said}");
+            assert!(said.contains(&warning), "{said}");
+        }
+    }
+
+    /// **ANY OTHER REFUSAL OF THE DEPLOY IS SAID AS IT WAS, AND NOTHING IS LOADED**: a board whose debug
+    /// session another connection holds, and one that refuses the deploy as a request it does not
+    /// implement while naming another message, are each the board's own answer.
+    #[test]
+    fn a_deploy_refused_for_any_other_reason_is_said_and_nothing_is_loaded() {
+        use lamella_wire_host::{deploy, load};
+        let other_reasons: [Refusal; 2] = [
+            (|_| lamella_wire::error::session_held(2), "another connection already holds the board's debug session"),
+            (|_| lamella_wire::error::unknown_message_type(deploy::DEPLOY_STATUS), "does not support this request"),
+        ];
+        for (refusal, said) in other_reasons {
+            let mut board = Board { refusing: Some(refusal), loads: true, ..Board::new(Some(0)) };
+            let (mut out, mut err, mut program_err) = (Vec::new(), Vec::new(), Vec::new());
+            let ended = run_connected(Path::new("App.dll"), "usb", &mut board, &session(), |_| None,
+                |_| Ok(an_image()), Wording::Full, Sent::Image, &mut out, &mut err, &mut program_err, &mut || true, &|| false);
+            let err = String::from_utf8(err).unwrap();
+            assert_eq!(ended, Ended::Failed, "{err}");
+            assert!(err.contains("Usb refused the deploy: ") && err.contains(said), "{err}");
+            assert!(!board.requests.contains(&load::LOAD_IMAGE) && board.starts.is_empty(), "{:?}", board.requests);
+        }
     }
 
     /// A direct run keeps the full diagnostic body from compilation.

@@ -21,7 +21,7 @@ part = "stm32f746ng"
 package = "216-pin TFBGA"
 flash = 0x100000
 ram = 0x3C000
-source = "DS10916 Rev 5 ordering information (N = 216 pins, G = 1024 Kbytes flash, H = TFBGA) + RM0385 Rev 9 memory map (SRAM1 240 KB). The pin list is the package's complete GPIO set, every pad DS10916 Rev 5 figure 18 (the STM32F74xNx TFBGA216 ballout) draws: ports A to J whole and PK0 to PK7, 168 pads, as many as the datasheet's features list gives the line at most ('up to 168 I/O ports with interrupt capability'). UM1907 Table 6 assigns pads of ports A, B, C, F, G, H and I to the board's Arduino connectors, each among the pads listed here."
+source = "DS10916 Rev 5 ordering information (N = 216 pins, G = 1024 Kbytes flash, H = TFBGA) + RM0385 Rev 9 memory map (SRAM1 240 KB). The pin list is the package's complete GPIO set, every pad DS10916 Rev 5 figure 18 (the STM32F74xNx TFBGA216 ballout) draws: ports A to J whole and PK0 to PK7, 168 pads, as many as the datasheet's features list gives the line at most ('up to 168 I/O ports with interrupt capability')."
 # The package's WHOLE general-purpose I/O set: every pad figure 18 draws, so a pin missing here is
 # missing from the part.
 pins = [

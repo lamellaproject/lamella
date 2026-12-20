@@ -565,6 +565,39 @@ namespace System
             return Format(this, pattern, dtfi);
         }
 
+
+        /// <summary>Formats this value as a long date, in the current culture's long date pattern, the
+        /// "D" format: under the invariant culture, "dddd, dd MMMM yyyy".</summary>
+        /// <returns>The text.</returns>
+        public string ToLongDateString()
+        {
+            return ToString("D", System.Globalization.DateTimeFormatInfo.CurrentInfo);
+        }
+
+        /// <summary>Formats this value as a long time, in the current culture's long time pattern, the
+        /// "T" format: under the invariant culture, "HH:mm:ss".</summary>
+        /// <returns>The text.</returns>
+        public string ToLongTimeString()
+        {
+            return ToString("T", System.Globalization.DateTimeFormatInfo.CurrentInfo);
+        }
+
+        /// <summary>Formats this value as a short date, in the current culture's short date pattern,
+        /// the "d" format: under the invariant culture, "MM/dd/yyyy".</summary>
+        /// <returns>The text.</returns>
+        public string ToShortDateString()
+        {
+            return ToString("d", System.Globalization.DateTimeFormatInfo.CurrentInfo);
+        }
+
+        /// <summary>Formats this value as a short time, in the current culture's short time pattern,
+        /// the "t" format: under the invariant culture, "HH:mm".</summary>
+        /// <returns>The text.</returns>
+        public string ToShortTimeString()
+        {
+            return ToString("t", System.Globalization.DateTimeFormatInfo.CurrentInfo);
+        }
+
         private static System.Globalization.DateTimeFormatInfo GetFormatInfo(IFormatProvider provider)
         {
             if (provider != null)

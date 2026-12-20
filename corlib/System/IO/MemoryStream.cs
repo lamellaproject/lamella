@@ -77,7 +77,7 @@ namespace System.IO
             if (!_writable) throw new NotSupportedException("Stream does not support writing.");
         }
 
-        public int Capacity
+        public virtual int Capacity
         {
             get
             {
@@ -136,11 +136,9 @@ namespace System.IO
             if (newCapacity < 256) newCapacity = 256;
             int doubled = (_buffer.Length - _origin) * 2;
             if (newCapacity < doubled) newCapacity = doubled;
-            int oldOrigin = _origin;
-            byte[] grown = new byte[newCapacity];
-            if (_length > 0) Buffer.BlockCopy(_buffer, oldOrigin, grown, 0, _length);
-            _buffer = grown;
-            _origin = 0;
+            // The buffer grows through Capacity's setter, so a derived class that overrides Capacity
+            // sees each growth, as on .NET.
+            Capacity = newCapacity;
             return true;
         }
 
@@ -266,20 +264,20 @@ namespace System.IO
             if (_position > newLength) _position = newLength;
         }
 
-        public byte[] ToArray()
+        public virtual byte[] ToArray()
         {
             byte[] copy = new byte[_length];
             if (_length > 0) Buffer.BlockCopy(_buffer, _origin, copy, 0, _length);
             return copy;
         }
 
-        public byte[] GetBuffer()
+        public virtual byte[] GetBuffer()
         {
             if (!_exposable) throw new UnauthorizedAccessException("MemoryStream's internal buffer cannot be accessed.");
             return _buffer;
         }
 
-        public void WriteTo(Stream stream)
+        public virtual void WriteTo(Stream stream)
         {
             EnsureOpen();
             if ((object)stream == null) throw new ArgumentNullException("stream");

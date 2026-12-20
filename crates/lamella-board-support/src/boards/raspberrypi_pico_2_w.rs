@@ -29,5 +29,11 @@ pub const BOARD: rp2350::Board = rp2350::Board {
         pll_usb_prim: bindings::PLL_USB_PRIM_PLL_150_48,
     },
     psram: None,
+    psram_select: None,
+    radio_power: Some(bindings::CYW43439_WL_REG_ON_PIN as u8),
 }
 .checked();
+
+/// Where the board stores the network it joins.
+pub const STORED_SETTINGS: rp2350::StoredSettings =
+    rp2350::StoredSettings::at_the_end_of(bindings::MEMORY_FLASH_SIZE);

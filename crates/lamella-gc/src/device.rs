@@ -554,6 +554,36 @@ fn critical_section<R>(body: impl FnOnce() -> R) -> R {
     body()
 }
 
+/// Runs the collection the embedder installed ([`set_device_collect_hook`]) NOW, on a heap that has
+/// not run out, and answers whether one ran: `false` before a heap is installed, with no hook
+/// installed, or when the hook declined.
+///
+/// **This is what a stress build runs before every allocation.** Otherwise a collection runs only
+/// when an allocation does not fit, so a reference that no root walk reports survives every program
+/// that never fills its heap. With a collection at each allocation, that reference goes wrong at the
+/// first allocation it is held across.
+///
+/// It runs in the same critical section an allocation does. The hook must not call it.
+#[cfg(feature = "gc-collect")]
+pub fn lamella_gc_device_collect_now() -> bool {
+    critical_section(|| unsafe {
+        let Some(heap) = (*DEVICE_GC.heap.get()).as_mut() else {
+            return false;
+        };
+        let Some(hook) = *DEVICE_GC.collect.get() else {
+            return false;
+        };
+        #[cfg(not(feature = "second-segment"))]
+        {
+            hook(heap)
+        }
+        #[cfg(feature = "second-segment")]
+        {
+            hook(heap, (*SECOND_SEGMENT.0.get()).as_mut())
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,5 +962,49 @@ mod device_abi_tests {
         let reused = unsafe { lamella_gc_alloc_impl(4, leaf, 0, 0) };
         assert_eq!(reused, unsafe { base.add((ALIGN + HEADER_SIZE) as usize) });
         with_device_heap(|heap| assert_eq!(heap.top(), ALIGN + HEADER_SIZE + 4));
+    }
+
+    #[cfg(all(feature = "gc-collect", not(feature = "second-segment")))]
+    #[test]
+    fn a_collection_asked_for_now_runs_the_installed_hook_once_and_answers_for_it() {
+        let _guard = SERIALIZE.lock().unwrap_or_else(|p| p.into_inner());
+        use core::sync::atomic::Ordering::SeqCst;
+        unsafe {
+            *DEVICE_GC.heap.get() = None;
+            *DEVICE_GC.collect.get() = None;
+        }
+        ASKED.store(0, SeqCst);
+        set_device_collect_hook(answer_as_told);
+        assert!(!lamella_gc_device_collect_now(), "with no heap installed, nothing is collected");
+        assert_eq!(ASKED.load(SeqCst), 0, "with no heap installed, the hook is not asked");
+
+        let (base, len) = device_region(64);
+        unsafe { lamella_gc_init_device_heap(base, len) };
+        unsafe { *DEVICE_GC.collect.get() = None };
+        assert!(!lamella_gc_device_collect_now(), "with no hook installed, nothing is collected");
+
+        set_device_collect_hook(answer_as_told);
+        ANSWER.store(true, SeqCst);
+        assert!(lamella_gc_device_collect_now(), "the hook ran, and its answer is the answer");
+        assert_eq!(ASKED.load(SeqCst), 1, "one ask runs one collection");
+        ANSWER.store(false, SeqCst);
+        assert!(!lamella_gc_device_collect_now(), "a hook that declines collected nothing");
+        assert_eq!(ASKED.load(SeqCst), 2, "one ask runs one collection");
+        with_device_heap(|heap| assert_eq!(heap.top(), ALIGN));
+    }
+
+    /// How many times [`answer_as_told`] has run since the last reset.
+    #[cfg(all(feature = "gc-collect", not(feature = "second-segment")))]
+    static ASKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// What [`answer_as_told`] answers.
+    #[cfg(all(feature = "gc-collect", not(feature = "second-segment")))]
+    static ANSWER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// A collection hook that collects nothing, counts how often it ran, and answers [`ANSWER`].
+    #[cfg(all(feature = "gc-collect", not(feature = "second-segment")))]
+    fn answer_as_told(_heap: &mut DeviceHeap) -> bool {
+        ASKED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        ANSWER.load(core::sync::atomic::Ordering::SeqCst)
     }
 }

@@ -51,20 +51,20 @@ fn ask(candidates: &[String]) -> Result<String, String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(format!(
             "more than one board of this family is attached and none was named:\n{}\n\n\
-             Name one with --probe <serial>, or set LAMELLA_PROBE_SERIAL. This is not being \
+             Name one with --probe <serial-number>, or set LAMELLA_PROBE_SERIAL. This is not being \
              guessed at:\na write to the wrong board succeeds and reports nothing.",
             list_of(candidates)
         ));
     }
     println!("\nmore than one board of this family is attached:");
     println!("{}", list_of(candidates));
-    println!("\nwhich one should be written? (a number, or the serial; anything else cancels)");
+    println!("\nwhich one should be written? (a number, or the serial number; anything else cancels)");
     print!("> ");
     let _ = std::io::stdout().flush();
 
     let mut answer = String::new();
     if std::io::stdin().read_line(&mut answer).is_err() {
-        return Err("could not read an answer; name the board with --probe <serial>".to_owned());
+        return Err("could not read an answer; name the board with --probe <serial-number>".to_owned());
     }
     let answer = answer.trim();
     if let Ok(index) = answer.parse::<usize>()
@@ -78,7 +78,7 @@ fn ask(candidates: &[String]) -> Result<String, String> {
     }
     Err(format!(
         "{answer:?} is not one of the boards listed, so nothing was written. \
-         Name one with --probe <serial>."
+         Name one with --probe <serial-number>."
     ))
 }
 
@@ -508,22 +508,14 @@ fn route_line(programmer: Programmer, has_image: bool) -> Option<String> {
     Some(format!("writing over {}...", programmer.description()))
 }
 
-/// What the closing says of the image `report` holds: the part's answer and how the write ended,
-/// with nothing claimed written when the flash already held the image; or, when the write had no
-/// image, the part's answer where the route asked it, and that the board was started again.
+/// What the closing says of the image `report` holds: the part's answer and how the write ended; or,
+/// when the write had no image, the part's answer where the route asked it, and that the board was
+/// started again.
 fn image_closing(programmer: Programmer, report: &lamella_flash_routes::region::RegionsReport) -> Vec<String> {
     match &report.image {
         Some(written) => vec![
             format!("  the part answered {:#x} -- {}", written.identity.value, written.identity.what),
-            if report.image_held {
-                format!(
-                    "Nothing was written: the board already held these {} B, as read back. The board is now running \
-                     the program.",
-                    written.bytes
-                )
-            } else {
-                completion_line(programmer, written)
-            },
+            completion_line(programmer, written),
         ],
         None => report
             .part
@@ -588,9 +580,18 @@ fn placement_line(placement: &Placement) -> Option<String> {
 /// bootloader gone and nothing reporting whether its jump to the image ran. That route says the
 /// start was asked for, and what to do when the board does not run the image.
 ///
+/// **AN IMAGE THAT THE PART HELD BEFORE THE WRITE IS NOT SAID TO BE WRITTEN.** A route that reads the
+/// flash before it writes finds it there and erases nothing, and the line says so.
+///
 /// A pure function so the wording is testable without a board.
 fn completion_line(programmer: Programmer, report: &lamella_flash_backend::Report) -> String {
     let bytes = report.bytes;
+    if report.held {
+        return format!(
+            "Nothing was written: the board already held these {bytes} B, as read back. The board is now running the \
+             program."
+        );
+    }
     match report.verification {
         lamella_flash_backend::Verification::ReadBack => match programmer {
             Programmer::StDfu { .. } => format!(
@@ -640,6 +641,10 @@ fn not_verified(programmer: Programmer) -> &'static str {
     match programmer {
         Programmer::Uf2Volume { .. } => {
             "Not verified: this route cannot read the flash back. The bootloader accepted the UF2 file."
+        }
+        Programmer::EspRomSerial { .. } => {
+            "Not read back: the chip's ROM cannot return its flash. It hashed the flash it wrote, and the MD5 \
+             matched the image's."
         }
         _ => "Not verified: this route cannot read the flash back.",
     }
@@ -896,6 +901,7 @@ pub fn deploy_to_chip(
 fn deploy_placement(row: &Programming, route: Programmer) -> Result<Placement, String> {
     let placement = placement_for(row, route, BootloaderChoice::Keep)?;
     if let Some(bootloader) = placement.kept() {
+        let base = route.flash_base()?;
         return Err(format!(
             "{} keeps the {} at {:#010x}-{:#010x}, and this deploy links an image to run from \
              {:#010x},\nwhere the bootloader is. Nothing was written.",
@@ -903,7 +909,7 @@ fn deploy_placement(row: &Programming, route: Programmer) -> Result<Placement, S
             bootloader.name,
             bootloader.base,
             bootloader.end() - 1,
-            route.flash_base()
+            base
         ));
     }
     Ok(placement)
@@ -934,6 +940,7 @@ pub fn image_for_board(
 ) -> Result<(Vec<u8>, u32), String> {
     let aot_target = target_to_build_for(board_id)?;
     let row = programmer_for(board_id)?;
+    let base = declared_base(row)?;
     let image = if is_project(path) {
         let project = crate::project::Project::read_file(path, "build")?;
         build_project_image(&project, board_id, aot_target, tier, "build", path, folders, kind)?
@@ -941,7 +948,15 @@ pub fn image_for_board(
         build_image(path, source, board_id, aot_target, unsafe_code, tier, libraries, "build", folders, kind)?
     };
     refuse_unless_it_fits("build", board_id, &image)?;
-    Ok((image, row.programmer.flash_base()))
+    Ok((image, base))
+}
+
+/// Where `lamella build --format` declares `row`'s image to go: the address its route writes from.
+///
+/// # Errors
+/// A route that cannot say where an image goes, in the route's own words.
+fn declared_base(row: &Programming) -> Result<u32, String> {
+    row.programmer.flash_base()
 }
 
 /// Refuse `image` for `board_id` when it is larger than the board's flash, naming both sizes --
@@ -1777,6 +1792,11 @@ pub(crate) fn links_native_image(board_id: &str) -> bool {
     aot_target_for(board_id).is_ok_and(links_class_library)
 }
 
+/// [`links_native_image`], read from the board's programming row `row`.
+pub(crate) fn row_links_native_image(row: &lamella_flash_routes::Programming) -> bool {
+    row.aot_target.is_some_and(links_class_library)
+}
+
 /// Why the flat tier did not build this program, and -- where it applies -- which tier would.
 ///
 /// **A LIMIT STATED WITH NO WAY OUT OF IT READS AS A LIMIT OF THE PROJECT.** This message said that
@@ -1955,8 +1975,8 @@ const MSBUILD_REGIONS: &str = "--msbuild-regions";
 
 const USAGE: &str = "\
 Usage:
-  lamella flash <image> [--board <board>] [--via probe|volume]
-  lamella flash [<image>] --region <file>... [--board <board>] [--via probe|volume]
+  lamella flash <image> [--board <board>] [--via probe|volume|serial-port]
+  lamella flash [<image>] --region <file>... [--board <board>] [--via probe|volume|serial-port]
 
 Write an already-built image file to a board.
 
@@ -1965,19 +1985,22 @@ Arguments:
            Optional when --region names a region to write alone.
 
 Options:
-  --board <board>       The board ID, as `lamella boards` lists it. Optional when the image has a
-                        sidecar, or a region written alone has a record, which names its board.
-  --via probe|volume    How the chip is written. Default: the board's own debugger if it has one,
-                        and otherwise its bootloader drive, unless --probe names a probe.
-  --probe <serial>      Write over this probe. Naming one takes the probe route. Without it, the
-                        probe route takes LAMELLA_PROBE_SERIAL, then the only probe attached.
-  --volume <name>       Which bootloader drive, on the volume route. Default: the only one.
-  --dfu <serial>        Which USB DFU bootloader, on a DFU route. Default: the only one.
-  --region <file>       A flash region to write beside the image, or alone: a file a board
-                        package carries for a fixed place in the board's flash, with its record
-                        beside it. Give it once for each region.
-  --replace-bootloader  Write the image over the bootloader a board's product ships in flash,
-                        not behind it.
+  --board <board>          The board ID, as `lamella boards` lists it. Optional when the image
+                           has a sidecar, or a region written alone has a record, which names its
+                           board.
+  --via <route>            How the chip is written: probe, volume or serial-port. Default: the
+                           board's own debugger if it has one, and otherwise its bootloader drive,
+                           unless --probe names a probe.
+  --probe <serial-number>  Write over this probe. Naming one takes the probe route. Without it,
+                           the probe route takes LAMELLA_PROBE_SERIAL, then the only probe
+                           attached.
+  --volume <name>          Which bootloader drive, on the volume route. Default: the only one.
+  --dfu <serial-number>    Which USB DFU bootloader, on a DFU route. Default: the only one.
+  --region <file>          A flash region to write beside the image, or alone: a file a board
+                           package carries for a fixed place in the board's flash, with its
+                           record beside it. Give it once for each region.
+  --replace-bootloader     Write the image over the bootloader a board's product ships in flash,
+                           not behind it.
 
 What happens:
   The image is written to the board's chip, and the board then runs it. This does not compile
@@ -1989,21 +2012,28 @@ What happens:
 Examples:
   lamella flash Program.uf2 --board raspberrypi-pico-2
   lamella flash Program.elf --board raspberrypi-pico-2 --via probe
-  lamella flash Program.elf --board raspberrypi-pico-2 --probe <serial>
+  lamella flash Program.elf --board raspberrypi-pico-2 --probe <serial-number>
 
 Details:
   A linked .elf is flattened by physical address, as `objcopy -O binary` does, so an image another
-  toolchain produced needs no conversion step. For a bootloader-volume board, any image but a .uf2
-  is wrapped into one here. An image larger than the board's flash is refused before anything is
-  opened.
+  toolchain produced needs no conversion step; for an Espressif chip it is laid out instead as the
+  image the chip's ROM boots. For a bootloader-volume board, any image but a .uf2 is wrapped into
+  one here. An image larger than the board's flash is refused before anything is opened.
 
   The volume route copies the image to the bootloader drive. It cannot read the flash back; it can
   only tell you whether the board rebooted, which is the bootloader's sign that it took the image.
   The probe route uses an external SWD probe and reads every byte back to check it. It takes .bin,
   .hex, .elf and .s19 images, and from a .uf2 the image its blocks for the board's chip family
   hold, laid out by address. A .uf2 for another chip, or with blocks missing, is refused before
-  anything is opened. Naming the probe with --probe <serial> takes the probe route, and so does
-  --via probe. LAMELLA_PROBE_SERIAL says which probe to open, and it does not choose the route.
+  anything is opened. Naming the probe with --probe <serial-number> takes the probe route, and so
+  does --via probe. LAMELLA_PROBE_SERIAL says which probe to open, and it does not choose the
+  route.
+
+  On an ESP32-C6 board both routes go through the USB connector that reaches the chip's own
+  USB-Serial-JTAG controller, so neither needs a probe. The default writes over the chip's own JTAG
+  and reads every byte back. --via serial-port writes through the chip's ROM over the controller's
+  serial port, and compares the MD5 the ROM reports of what it wrote. --probe <serial-number> names
+  the controller on either route, by its USB serial number, which is the chip's MAC address.
 
   When several probes, drives or bootloaders could be the one, the write is refused with every
   candidate named. A write to the wrong board succeeds and reports nothing, so it is never guessed.
@@ -2033,8 +2063,8 @@ Details:
   is included here. An image linked for the other layout is refused, naming the option it needs.
 
 Advanced:
-  lamella flash --board <board> --clear-bootprot [--dry-run] [--probe <serial>]
-  lamella flash --board <board> --restore-user-row <file> [--dry-run] [--probe <serial>]
+  lamella flash --board <board> --clear-bootprot [--dry-run] [--probe <serial-number>]
+  lamella flash --board <board> --restore-user-row <file> [--dry-run] [--probe <serial-number>]
 
   --clear-bootprot writes no image. On a SAM D21 board, it clears the BOOTPROT field of the part's
   NVM user row, which a write at address 0 needs. It prints every field of the row as it is and as
@@ -2240,6 +2270,7 @@ mod tests {
             identity: lamella_flash_backend::PartIdentity { value: 0, what: "test" },
             base: 0,
             bytes,
+            held: false,
             verification,
         }
     }
@@ -2338,9 +2369,9 @@ mod tests {
     #[test]
     fn an_image_the_flash_already_held_is_not_said_to_be_written() {
         let probe = Programmer::Rp2350Probe { base: RP2_XIP_BASE, block_erase: true };
+        let image = report(2_097_152, lamella_flash_backend::Verification::ReadBack);
         let mut written = lamella_flash_routes::region::RegionsReport {
-            image: Some(report(2_097_152, lamella_flash_backend::Verification::ReadBack)),
-            image_held: true,
+            image: Some(lamella_flash_backend::Report { held: true, ..image.clone() }),
             part: None,
             regions: Vec::new(),
         };
@@ -2349,10 +2380,26 @@ mod tests {
             "Nothing was written: the board already held these 2097152 B, as read back. The board is now running the \
              program."
         );
-        written.image_held = false;
+        written.image = Some(image);
         assert_eq!(image_closing(probe, &written)[1], "Wrote and verified 2097152 B. The board is now running the program.");
         written.image = None;
         assert_eq!(image_closing(probe, &written), ["The board was started again."]);
+    }
+
+    /// **SO DOES THE CLOSING OF A WRITE WITH NO REGION**, through the probe or by any verb that writes an
+    /// image: the same sentence, whichever way the image went.
+    #[test]
+    fn a_plain_image_the_flash_already_held_is_not_said_to_be_written() {
+        let probe = Programmer::Rp2350Probe { base: RP2_XIP_BASE, block_erase: true };
+        let held = lamella_flash_backend::Report {
+            held: true,
+            ..report(65_536, lamella_flash_backend::Verification::ReadBack)
+        };
+        assert_eq!(
+            completion_line(probe, &held),
+            "Nothing was written: the board already held these 65536 B, as read back. The board is now running the \
+             program."
+        );
     }
 
     /// **A REGION WRITTEN ALONE SAYS WHICH PART IT WROTE**, as an image's closing does, before it says
@@ -2362,7 +2409,6 @@ mod tests {
         let probe = Programmer::Rp2350Probe { base: RP2_XIP_BASE, block_erase: true };
         let mut alone = lamella_flash_routes::region::RegionsReport {
             image: None,
-            image_held: false,
             part: Some(lamella_flash_backend::PartIdentity { value: 0x5566_7788_1122_3344, what: "an RP2350" }),
             regions: Vec::new(),
         };
@@ -2386,6 +2432,22 @@ mod tests {
             "Wrote 4096 B. The board is now running the program.\n\
              Not verified: this route cannot read the flash back. The bootloader accepted the UF2 file.",
             "this route verifies nothing, says so, and credits the check that did run"
+        );
+    }
+
+    /// **A WRITE THROUGH A CHIP's ROM SAYS THAT NOTHING WAS READ BACK AND THAT THE ROM's DIGEST OF THE
+    /// FLASH MATCHED**: the check that ran is of the flash, and it is not a read-back.
+    #[test]
+    fn a_write_through_a_chips_rom_credits_its_digest_and_claims_no_read_back() {
+        let c6 = lamella_flash_routes::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        let rom = c6.alternate.expect("the C6 is written by its ROM too");
+        assert!(matches!(rom, Programmer::EspRomSerial { .. }), "{rom:?}");
+        let line = completion_line(rom, &report(4096, lamella_flash_backend::Verification::NotPossible("the ROM")));
+        assert_eq!(
+            line,
+            "Wrote 4096 B. The board is now running the program.\n\
+             Not read back: the chip's ROM cannot return its flash. It hashed the flash it wrote, and the MD5 \
+             matched the image's."
         );
     }
 
@@ -2618,7 +2680,13 @@ mod tests {
     fn the_coverage_column_agrees_with_the_table() {
         assert!(can_flash("bbc-micro-bit-v1"));
         assert!(can_flash("raspberrypi-pico-2"));
-        assert!(!can_flash("st-nucleo-f429zi"), "no mechanism is stated for the ST boards yet");
+        assert!(can_flash("st-nucleo-f429zi"), "the F4 boards are written through their own ST-LINK");
+        let unrouted = lamella_catalog::BOARDS
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| !lamella_flash_routes::PROGRAMMING.iter().any(|row| row.board == *id))
+            .expect("some catalogued board has no programming row");
+        assert!(!can_flash(unrouted), "{unrouted} has no row");
         assert!(!can_flash("no-such-board"));
     }
 
@@ -2784,6 +2852,30 @@ mod tests {
         assert_eq!(placement_line(&start), None);
     }
 
+    /// **`lamella build --format` ASKS THE BOARD's ROUTE WHERE THE IMAGE GOES**, so a route whose
+    /// chip's row does not say where its ROM boots an image from is refused in a reader's words. The row
+    /// here is the ESP32-S31's without its boot group.
+    #[test]
+    fn a_build_for_a_route_whose_chip_does_not_say_where_its_rom_boots_is_refused() {
+        const NO_BOOT: lamella_esp_chip::EspChip = lamella_esp_chip::EspChip { boot: None, ..lamella_esp_chip::ESP32_S31 };
+        let c6 = lamella_flash_routes::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        let flash = c6.programmer.esp_flash().expect("the C6's flash");
+        let row = Programming {
+            board: "espressif-esp32-c6-devkitc-1",
+            aot_target: None,
+            programmer: Programmer::EspUsbJtag { chip: &NO_BOOT, flash },
+            alternate: None,
+        };
+        assert_eq!(
+            declared_base(&row),
+            Err(String::from(
+                "the chip table does not say where the ESP32-S31's ROM boots an image from, so lamella cannot place an image for it"
+            ))
+        );
+        let c6 = programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        assert_eq!(declared_base(c6), Ok(0));
+    }
+
     /// `deploy --board` links an image to run where its route writes, so a board that keeps its
     /// bootloader there is refused rather than written behind the bootloader or over it.
     #[test]
@@ -2795,7 +2887,7 @@ mod tests {
         let xpro = programmer_for("microchip-sam-d21-xplained-pro").expect("the XPro is routed");
         assert_eq!(
             deploy_placement(xpro, xpro.programmer),
-            Ok(Placement::Start { base: xpro.programmer.flash_base() })
+            Ok(Placement::Start { base: xpro.programmer.flash_base().unwrap() })
         );
     }
 

@@ -32,6 +32,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(array_clear_range),
     entry!(array_copy_range),
     entry!(array_clone),
+    entry!(array_clone_range),
     entry!(array_create_instance),
     entry!(array_empty),
     entry!(array_get_value),
@@ -162,6 +163,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(enum_has_flag),
     entry!(enum_is_defined),
     entry!(enum_parse),
+    entry!(enum_to_object_core),
     entry!(enum_to_string_format),
     entry!(environment_get_variable),
     entry!(environment_processor_count),
@@ -340,6 +342,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "reflection")]
     entry!(method_get_parameter_row),
     #[cfg(feature = "reflection")]
+    entry!(method_first_misfit),
+    #[cfg(feature = "reflection")]
     entry!(method_is_public),
     #[cfg(feature = "reflection")]
     entry!(method_is_static),
@@ -353,6 +357,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(method_parameter_name),
     #[cfg(feature = "reflection")]
     entry!(method_parameter_type),
+    #[cfg(feature = "reflection")]
+    entry!(method_parameters_are),
     #[cfg(feature = "reflection")]
     entry!(module_get_assembly),
     entry!(monitor_enter),
@@ -377,6 +383,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(object_ctor),
     entry!(object_get_type),
     entry!(object_get_hash_code),
+    entry!(object_memberwise_clone),
     entry!(object_reference_equals),
     entry!(object_to_string),
     #[cfg(feature = "collections")]
@@ -519,6 +526,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(type_contains_generic_parameters),
     entry!(type_from_handle),
     #[cfg(feature = "reflection")]
+    entry!(type_get_accessors),
+    #[cfg(feature = "reflection")]
     entry!(type_get_assembly),
     entry!(type_get_base_type),
     #[cfg(feature = "reflection")]
@@ -635,6 +644,106 @@ pub const fn intrinsic_id(name: &str) -> u32 {
     hash
 }
 
+/// The intrinsics that answer an assembly value, by registry id: `Type.Assembly`, `Module.Assembly` and
+/// the application domain's assemblies. An assembly value dispatches as the class library's internal
+/// `System.Reflection.RuntimeAssembly`, which no code names, so a module that holds one of these holds
+/// that class too: the lazily loaded class library materializes it with them, and the bake-time trim
+/// keeps it once one of them is kept.
+pub const ASSEMBLY_VALUE_PRODUCERS: [u32; 3] = [
+    intrinsic_id("type_get_assembly"),
+    intrinsic_id("module_get_assembly"),
+    intrinsic_id("app_domain_assemblies"),
+];
+
+/// The intrinsic that answers a module value, `Type.Module`, by registry id. The value is an instance of
+/// `System.Reflection.Module`, which a program can hold and name nowhere but in a signature, so the class comes
+/// with the intrinsic as `RuntimeAssembly` does with [`ASSEMBLY_VALUE_PRODUCERS`].
+pub const MODULE_VALUE_PRODUCERS: [u32; 1] = [intrinsic_id("type_get_module")];
+
+/// The kinds of members that a type's lookups hand to managed code. Each intrinsic that looks members up finds
+/// one kind of them, so a module that holds none of these intrinsics hands out no member, and in one that holds
+/// some, nothing reads what is recorded of the other kinds and no `Invoke` runs their bodies.
+///
+/// The lazily loaded class library brings in the members of its own types by this, and the bake-time trim keeps
+/// members by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberLookups(u8);
+
+impl MemberLookups {
+    /// No lookup.
+    pub const NONE: MemberLookups = MemberLookups(0);
+    /// Every lookup there is.
+    pub const ALL: MemberLookups = MemberLookups(0b1_1111);
+    /// The lookups that find fields.
+    pub const FIELDS: MemberLookups = MemberLookups(0b1);
+    /// The lookups that find methods, the accessors of properties and events among them.
+    const METHODS: MemberLookups = MemberLookups(0b10);
+    /// The lookup that finds the accessors alone, for `Type.GetProperties` and its like.
+    const ACCESSORS: MemberLookups = MemberLookups(0b100);
+    /// The lookup that finds constructors.
+    pub const CONSTRUCTORS: MemberLookups = MemberLookups(0b1000);
+    /// The lookups that find the metadata rows of properties and events, which their attributes are read through.
+    pub const ROWS: MemberLookups = MemberLookups(0b1_0000);
+
+    /// The lookups that find the method or constructor called `name`. An accessor is known by the beginning of
+    /// its name, as the lookup of accessors knows it.
+    #[must_use]
+    pub fn of_method(name: &str) -> MemberLookups {
+        if name == ".ctor" {
+            return MemberLookups::CONSTRUCTORS;
+        }
+        if ["get_", "set_", "add_", "remove_"].iter().any(|prefix| name.starts_with(prefix)) {
+            return MemberLookups(MemberLookups::METHODS.0 | MemberLookups::ACCESSORS.0);
+        }
+        MemberLookups::METHODS
+    }
+
+    /// These lookups, and the intrinsic `id` where it is one.
+    #[must_use]
+    pub fn with(self, id: u32) -> MemberLookups {
+        const KINDS: [(u32, MemberLookups); 9] = [
+            (intrinsic_id("type_get_field"), MemberLookups::FIELDS),
+            (intrinsic_id("type_get_fields"), MemberLookups::FIELDS),
+            (intrinsic_id("type_get_method"), MemberLookups::METHODS),
+            (intrinsic_id("type_get_methods"), MemberLookups::METHODS),
+            (intrinsic_id("type_get_accessors"), MemberLookups(0b1_0100)),
+            (intrinsic_id("type_get_constructor"), MemberLookups::CONSTRUCTORS),
+            (intrinsic_id("type_get_property"), MemberLookups::ROWS),
+            (intrinsic_id("type_get_property_row"), MemberLookups::ROWS),
+            (intrinsic_id("type_get_event_row"), MemberLookups::ROWS),
+        ];
+        KINDS.iter().find(|(lookup, _)| *lookup == id).map_or(self, |&(_, kind)| self.and(kind))
+    }
+
+    /// These lookups and `others`.
+    #[must_use]
+    pub fn and(self, others: MemberLookups) -> MemberLookups {
+        MemberLookups(self.0 | others.0)
+    }
+
+    /// Whether any of `others` is among these.
+    #[must_use]
+    pub fn any_of(self, others: MemberLookups) -> bool {
+        self.0 & others.0 != 0
+    }
+
+    /// Whether there is none.
+    #[must_use]
+    pub fn is_none(self) -> bool {
+        self == MemberLookups::NONE
+    }
+
+    /// Whether one of these finds the method or constructor called `name`.
+    #[must_use]
+    pub fn find_method(self, name: &str) -> bool {
+        self.any_of(MemberLookups::of_method(name))
+    }
+}
+
+/// The intrinsic that answers the program's entry point as a member, by registry id: the one member that managed
+/// code is handed without a lookup on its type ([`MemberLookups`]).
+pub const ENTRY_POINT_MEMBER: u32 = intrinsic_id("assembly_entry_point");
+
 /// The stable id of `func`, for the bake (`None` if it is not a registered intrinsic).
 #[allow(unpredictable_function_pointer_comparisons)]
 #[must_use]
@@ -739,5 +848,37 @@ mod tests {
         assert_eq!(intrinsic_id("mmio_write8"), 0xA004_2EBD);
         assert_eq!(intrinsic_id("mmio_read16"), 0x75B6_1213);
         assert_eq!(intrinsic_id("mmio_write16"), 0x5F7F_622C);
+    }
+
+    /// Each lookup finds its own kind of member. The table of [`MemberLookups::with`] names the lookups, and a name
+    /// misspelled there would be an id that no module holds: a board would then bring in no member for that lookup.
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn each_lookup_finds_its_own_kind_of_member() {
+        let found_by = |lookup: &str| {
+            let id = intrinsic_id(lookup);
+            assert!(intrinsic_by_id(id).is_some(), "{lookup} is no registered intrinsic");
+            MemberLookups::NONE.with(id)
+        };
+        for lookup in ["type_get_method", "type_get_methods"] {
+            let methods = found_by(lookup);
+            assert!(methods.find_method("Step") && methods.find_method("get_Count"), "{lookup}");
+            assert!(!methods.find_method(".ctor") && !methods.any_of(MemberLookups::FIELDS), "{lookup}");
+        }
+        let accessors = found_by("type_get_accessors");
+        for accessor in ["get_Count", "set_Count", "add_Changed", "remove_Changed"] {
+            assert!(accessors.find_method(accessor), "{accessor}");
+        }
+        assert!(!accessors.find_method("Step") && !accessors.find_method("Get") && !accessors.find_method(".ctor"));
+        assert!(accessors.any_of(MemberLookups::ROWS), "the row of the property tells its accessor from another method");
+        let constructors = found_by("type_get_constructor");
+        assert!(constructors.find_method(".ctor") && !constructors.find_method("Step"));
+        for lookup in ["type_get_field", "type_get_fields"] {
+            assert_eq!(found_by(lookup), MemberLookups::FIELDS, "{lookup}");
+        }
+        for lookup in ["type_get_property", "type_get_property_row", "type_get_event_row"] {
+            assert_eq!(found_by(lookup), MemberLookups::ROWS, "{lookup}");
+        }
+        assert!(found_by("object_ctor").is_none(), "an intrinsic that looks no member up");
     }
 }

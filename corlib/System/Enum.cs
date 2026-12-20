@@ -100,5 +100,169 @@ namespace System
         [Lamella.Runtime.RuntimeProvided] public static string[] GetNames(Type enumType) { return null; }
         [Lamella.Runtime.RuntimeProvided] public static Array GetValues(Type enumType) { return null; }
         [Lamella.Runtime.RuntimeProvided] public static string Format(Type enumType, object value, string format) { return null; }
+
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, sbyte value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, short value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, int value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, byte value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, ushort value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, uint value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, long value)
+        {
+            return Box(CheckEnumType(enumType), value);
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>, keeping only the bits that fit the enum's underlying
+        /// type, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, ulong value)
+        {
+            return Box(CheckEnumType(enumType), unchecked((long)value));
+        }
+
+        /// <summary>Returns the value of the enum type <paramref name="enumType"/> whose underlying
+        /// value is <paramref name="value"/>: a boxed value of any integral type, a char (its code), a
+        /// bool (1 or 0) or a value of any enum (its underlying value). Only the bits that fit the
+        /// enum's underlying type are kept, as a cast keeps them.</summary>
+        /// <param name="enumType">The enum type.</param>
+        /// <param name="value">The underlying value, boxed.</param>
+        /// <returns>The enum value, boxed.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="value"/> is null, or
+        /// <paramref name="enumType"/> is null.</exception>
+        /// <exception cref="ArgumentException"><paramref name="value"/> is of another kind, or
+        /// <paramref name="enumType"/> is not an enum type.</exception>
+        public static object ToObject(Type enumType, object value)
+        {
+            if (value == null) throw new ArgumentNullException("value");
+            long underlying;
+            if (value is int) underlying = (int)value;
+            else if (value is sbyte) underlying = (sbyte)value;
+            else if (value is short) underlying = (short)value;
+            else if (value is long) underlying = (long)value;
+            else if (value is uint) underlying = (uint)value;
+            else if (value is byte) underlying = (byte)value;
+            else if (value is ushort) underlying = (ushort)value;
+            else if (value is ulong) underlying = unchecked((long)(ulong)value);
+            else if (value is char) underlying = (char)value;
+            else if (value is bool) underlying = (bool)value ? 1 : 0;
+            else if (value is Enum) underlying = UnderlyingValue(value);
+            else throw new ArgumentException("The value passed in must be an enum base or an underlying type for an enum, such as an Int32.", "value");
+            return Box(CheckEnumType(enumType), underlying);
+        }
+
+        private static Type CheckEnumType(Type enumType)
+        {
+            if ((object)enumType == null) throw new ArgumentNullException("enumType");
+            if (!enumType.IsEnum) throw new ArgumentException("Type provided must be an Enum.", "enumType");
+            return enumType;
+        }
+
+        private static long UnderlyingValue(object value)
+        {
+            try { return (int)value; } catch (InvalidCastException) { }
+            try { return (byte)value; } catch (InvalidCastException) { }
+            try { return (sbyte)value; } catch (InvalidCastException) { }
+            try { return (short)value; } catch (InvalidCastException) { }
+            try { return (ushort)value; } catch (InvalidCastException) { }
+            try { return (uint)value; } catch (InvalidCastException) { }
+            try { return (long)value; } catch (InvalidCastException) { }
+            try { return unchecked((long)(ulong)value); } catch (InvalidCastException) { }
+            throw new NotSupportedException();
+        }
+
+        private static object Box(Type enumType, long value)
+        {
+            object boxed = ToObjectCore(enumType, value);
+            if (boxed == null) throw new NotSupportedException("Enum.ToObject is not available on this tier.");
+            return boxed;
+        }
+
+        [Lamella.Runtime.RuntimeProvided] private static object ToObjectCore(Type enumType, long value) { return null; }
     }
 }

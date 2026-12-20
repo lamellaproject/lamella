@@ -63,15 +63,6 @@ pub struct FieldSymbol {
     pub name: Box<str>,
     /// The field's type.
     pub ty: TypeSymbol,
-    /// The TUPLE ELEMENT NAMES of the field's type, when it is a tuple that named any of them.
-    ///
-    ///
-    /// **NAMES ARE NOT PART OF THE TYPE, WHICH IS WHY THEY ARE HERE AND NOT ON `TypeSymbol`.**
-    /// `(int a, int b)` and `(int c, int d)` are ONE type -- each converts to the other by the
-    /// identity conversion -- so a type carrying names would make two types where C# has one, and
-    /// every derived comparison in the binder would part them. Names belong to the DECLARATION,
-    /// which is where `TupleElementNamesAttribute` puts them in metadata for the same reason.
-    pub tuple_names: Vec<Option<Box<str>>>,
     /// Whether the field is `static`.
     pub is_static: bool,
     /// Whether the field is `readonly` (assignable only in a constructor or initializer).
@@ -101,15 +92,6 @@ pub struct PropertySymbol {
     pub name: Box<str>,
     /// The property's type.
     pub ty: TypeSymbol,
-    /// The TUPLE ELEMENT NAMES of the property's type, when it is a tuple that named any of them.
-    ///
-    ///
-    /// **NAMES ARE NOT PART OF THE TYPE, WHICH IS WHY THEY ARE HERE AND NOT ON `TypeSymbol`.**
-    /// `(int a, int b)` and `(int c, int d)` are ONE type -- each converts to the other by the
-    /// identity conversion -- so a type carrying names would make two types where C# has one, and
-    /// every derived comparison in the binder would part them. Names belong to the DECLARATION,
-    /// which is where `TupleElementNamesAttribute` puts them in metadata for the same reason.
-    pub tuple_names: Vec<Option<Box<str>>>,
     /// Whether the property is `static`.
     pub is_static: bool,
     /// The property's accessibility.
@@ -228,6 +210,9 @@ pub enum ParameterMode {
 /// `ref` or `out`, and the default argument that makes it optional.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParameterInfo {
+    /// Other declarations in the same type can limit expansion (ECMA-334 2nd ed
+    /// 17.5.1.4, Parameter arrays).
+    pub(crate) expansion: Option<Box<ParameterArrayExpansion>>,
     /// The declared name. Empty when the source of this method could not supply one.
     pub name: Box<str>,
     /// `ref` / `out` / by value.
@@ -251,6 +236,7 @@ impl ParameterInfo {
     #[must_use]
     pub fn required(name: Box<str>, mode: ParameterMode) -> ParameterInfo {
         ParameterInfo {
+            expansion: None,
             name,
             mode,
             default: None,
@@ -294,15 +280,6 @@ pub struct MethodSymbol {
     /// is why this is a separate vector rather than fields on the type list. A consumer must treat
     /// empty as absence of information, never as "no parameters": see [`MethodSymbol::parameter_name`].
     pub parameter_info: Vec<ParameterInfo>,
-    /// The TUPLE ELEMENT NAMES of the RETURN type, when it is a tuple that named any of them.
-    ///
-    ///
-    /// **NAMES ARE NOT PART OF THE TYPE, WHICH IS WHY THEY ARE HERE AND NOT ON `TypeSymbol`.**
-    /// `(int a, int b)` and `(int c, int d)` are ONE type -- each converts to the other by the
-    /// identity conversion -- so a type carrying names would make two types where C# has one, and
-    /// every derived comparison in the binder would part them. Names belong to the DECLARATION,
-    /// which is where `TupleElementNamesAttribute` puts them in metadata for the same reason.
-    pub return_tuple_names: Vec<Option<Box<str>>>,
     /// Whether the method is `static`.
     pub is_static: bool,
     /// Whether the last parameter is a `params` array (a variable-length trailing
@@ -342,8 +319,8 @@ pub struct MethodSymbol {
     pub sets_required_members: bool,
     /// The method's own type parameters in declaration order.
     pub type_parameters: Vec<TypeParameterSymbol>,
-    /// Parameter types before this method's own type parameters were substituted by
-    /// [`MethodSymbol::instantiate`]. `None` for a method that has not been instantiated.
+    /// The original parameters when the declaring type or the method
+    /// has supplied type arguments that can hide an overload's identity.
     ///
     /// The original signature preserves generic specificity and distinguishes definitions that
     /// close to identical parameter types. Applicability can therefore be checked before ranking
@@ -384,6 +361,16 @@ pub struct OpenMethodParameters {
     pub type_parameters: Vec<TypeParameterSymbol>,
     /// The parameter types after substituting any arguments of the declaring type.
     pub parameters: Vec<TypeSymbol>,
+    /// The types in the declaration, if closing the declaring type changed them.
+    pub declaring_parameters: Option<Vec<TypeSymbol>>,
+}
+
+/// A declaration identifies where to find overloads. An invocation can record the
+/// result on its own copy once it knows the receiver and arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParameterArrayExpansion {
+    DeclaredIn(TypeSymbol),
+    Unavailable,
 }
 
 pub(crate) fn same_parameter_list(
@@ -395,6 +382,14 @@ pub(crate) fn same_parameter_list(
     left_slots.len() == right_slots.len()
         && left.len() == right.len()
         && left.iter().zip(right).all(|(a, b)| a.same_signature_type(b, left_slots, right_slots))
+}
+
+pub(crate) fn overload_name(name: &str, accessor: bool) -> (bool, &str) {
+    if accessor && let Some(property) = name.strip_prefix("get_").or_else(|| name.strip_prefix("set_")) {
+        (true, property)
+    } else {
+        (false, name)
+    }
 }
 
 impl MethodSymbol {
@@ -442,7 +437,17 @@ impl MethodSymbol {
     /// Whether this method was declared generic, open or already closed over type arguments.
     #[must_use]
     pub fn is_generic(&self) -> bool {
-        self.uninstantiated_parameters.is_some() || !self.type_parameters.is_empty()
+        !self.type_parameters.is_empty()
+            || self.uninstantiated_parameters.as_ref().is_some_and(|open| !open.type_parameters.is_empty())
+    }
+
+    /// Compare specificity using the declared parameter types before substitution
+    /// (ECMA-334 4th ed 14.4.2.2, Better function member).
+    pub(crate) fn declaration_parameters(&self) -> &[TypeSymbol] {
+        match &self.uninstantiated_parameters {
+            Some(open) => open.declaring_parameters.as_deref().unwrap_or(&open.parameters),
+            None => &self.parameters,
+        }
     }
 
     /// The declared name of parameter `index`, or `None` when this method carries no parameter
@@ -464,9 +469,14 @@ impl MethodSymbol {
     /// How parameter `index` is passed, or `None` when this method carries no parameter facts.
     /// `None` is NOT `Value`: an unknown mode must not be reported as by-value, or CS1620 would
     /// fire on a method we simply could not read.
+    ///
+    /// A referenced method marks `out` with a flag, and `ref` with the by-reference type alone
+    /// (ECMA-335 3rd ed II.23.1.13, Flags for params).
     #[must_use]
     pub fn parameter_mode(&self, index: usize) -> Option<ParameterMode> {
-        self.parameter_info.get(index).map(|info| info.mode)
+        let mode = self.parameter_info.get(index)?.mode;
+        let by_reference = matches!(self.parameters.get(index), Some(TypeSymbol::ByRef(_)));
+        Some(if by_reference && mode == ParameterMode::Value { ParameterMode::Ref } else { mode })
     }
 
     /// Resolves each formal parameter's passing mode from its type and parameter metadata.
@@ -606,9 +616,11 @@ impl MethodSymbol {
         }
         let close = |ty: &TypeSymbol| substitute(ty, &self.type_parameters, arguments);
         let mut closed = self.clone();
-        closed.uninstantiated_parameters = Some(OpenMethodParameters {
-            type_parameters: core::mem::take(&mut closed.type_parameters),
+        let type_parameters = core::mem::take(&mut closed.type_parameters);
+        closed.uninstantiated_parameters.get_or_insert_with(|| OpenMethodParameters {
+            type_parameters,
             parameters: self.parameters.clone(),
+            declaring_parameters: None,
         });
         closed.return_type = close(&self.return_type);
         for parameter in &mut closed.parameters {
@@ -629,6 +641,53 @@ pub enum Variance {
     Contravariant,
 }
 
+/// Both restrictions come from the same application of `AttributeUsage`
+/// (ECMA-334 2nd ed 24.1.1, Attribute usage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttributeUsage {
+    pub targets: u32,
+    pub allow_multiple: bool,
+}
+
+/// Declarations on a class that govern applications of that class as an attribute.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttributeClassMetadata {
+    /// The nearest declaration in the base class chain supplies both restrictions.
+    pub usage: Option<AttributeUsage>,
+    /// Conditional compilation symbols declared on this class (ECMA-334 4th ed
+    /// 24.4.2.2, Conditional attribute classes).
+    pub conditions: Vec<Box<str>>,
+}
+
+/// The error flag determines the severity independently of the message
+/// (ECMA-334 2nd ed 24.4.3, The Obsolete attribute).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObsoleteUse {
+    pub message: Option<Box<str>>,
+    pub error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObsoleteMember {
+    Field,
+    Property,
+    Getter,
+    Setter,
+    Event,
+    Adder,
+    Remover,
+}
+
+/// Method and constructor indices refer to the declaring type's separate
+/// lists. Instantiation substitutes types without changing either order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ObsoleteTarget {
+    Type,
+    Method(usize),
+    Constructor(usize),
+    Named(ObsoleteMember, Box<str>),
+}
+
 /// A named type with its members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -642,12 +701,18 @@ pub struct TypeInfo {
     pub base: Option<TypeSymbol>,
     /// Every type listed after `:` (the base class and/or interfaces), as written.
     pub bases: Vec<TypeSymbol>,
+    pub(crate) attribute_class: AttributeClassMetadata,
+    pub(crate) obsolete: Vec<(ObsoleteTarget, ObsoleteUse)>,
     /// The type's fields.
     pub fields: Vec<FieldSymbol>,
     /// The type's properties.
     pub properties: Vec<PropertySymbol>,
     /// The type's methods.
     pub methods: Vec<MethodSymbol>,
+    /// Signatures omitted from ordinary metadata lookup that share a parameter array's name.
+    pub(crate) hidden_parameter_overloads: Vec<MethodSymbol>,
+    /// Indices in `methods` of public static conversion operator declarations.
+    conversion_methods: Vec<usize>,
     /// Names of members this build read the type's metadata for but could NOT decode, so they are
     /// absent from `methods` above.
     ///
@@ -755,6 +820,16 @@ pub struct TypeInfo {
     /// them too: a struct is unmanaged only when every instance field is, private ones included,
     /// which is why a reference assembly keeps its structs' private fields at all.
     pub hidden_instance_field_types: Vec<TypeSymbol>,
+    /// Whether any source declaration of this class specifies `static`.
+    pub(crate) declared_static: bool,
+    /// Slots for source members whose return type includes the readonly modifier.
+    readonly_returns: Vec<ReadonlyReturn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadonlyReturn {
+    Method(usize),
+    Property(usize),
 }
 
 /// The resolved constraints on ONE type parameter (ECMA-334 4th ed 25.7).
@@ -989,7 +1064,7 @@ pub fn same_type_definition(a: &TypeSymbol, b: &TypeSymbol) -> bool {
 }
 
 /// Replaces each bound parameter with the corresponding argument throughout a type.
-fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], arguments: &[TypeSymbol]) -> TypeSymbol {
+pub(crate) fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], arguments: &[TypeSymbol]) -> TypeSymbol {
     let close = |ty: &TypeSymbol| substitute(ty, parameters, arguments);
     match ty {
         TypeSymbol::Parameter(parameter) => parameters.iter()
@@ -1002,10 +1077,7 @@ fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], arguments: &[
             arguments,
         } => TypeSymbol::Instantiation {
             definition: definition.clone(),
-            arguments: arguments
-                .iter()
-                .map(close)
-                .collect(),
+            arguments: arguments.map(close),
         },
         TypeSymbol::Array { element, rank } => close(element).into_array(*rank),
         TypeSymbol::Pointer(element) => {
@@ -1017,6 +1089,34 @@ fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], arguments: &[
 }
 
 impl TypeInfo {
+    fn link_parameter_arrays(&mut self, arguments: &[TypeSymbol]) {
+        for method in self.methods.iter_mut().chain(&mut self.constructors)
+            .chain(&mut self.hidden_parameter_overloads).filter(|m| m.is_params)
+        {
+            let setter = method.is_accessor && method.name.starts_with("set_");
+            let Some(index) = method.parameters.len().checked_sub(if setter { 2 } else { 1 }) else {
+                continue;
+            };
+            if method.parameter_info.is_empty() {
+                method.parameter_info.resize_with(method.parameters.len(), || {
+                    ParameterInfo::required("".into(), ParameterMode::Value)
+                });
+            }
+            let owner = if arguments.is_empty() {
+                symbol_from_key(&self.namespace, &self.name)
+            } else {
+                let TypeSymbol::Named(definition) =
+                    symbol_from_key(&self.namespace, &unmangled_type_name(&self.name))
+                else { unreachable!() };
+                TypeSymbol::Instantiation {
+                    definition,
+                    arguments: arguments.into(),
+                }
+            };
+            method.parameter_info[index].expansion = Some(Box::new(ParameterArrayExpansion::DeclaredIn(owner)));
+        }
+    }
+
     /// A type with no members yet, ready for fields and methods to be added.
     #[must_use]
     pub fn new(namespace: &str, name: &str, kind: TypeKind) -> TypeInfo {
@@ -1026,9 +1126,13 @@ impl TypeInfo {
             kind,
             base: None,
             bases: Vec::new(),
+            attribute_class: AttributeClassMetadata::default(),
+            obsolete: Vec::new(),
             fields: Vec::new(),
             properties: Vec::new(),
             methods: Vec::new(),
+            hidden_parameter_overloads: Vec::new(),
+            conversion_methods: Vec::new(),
             undecodable_members: Vec::new(),
             events: Vec::new(),
             constructors: Vec::new(),
@@ -1048,7 +1152,68 @@ impl TypeInfo {
             is_by_ref_like: false,
             enum_underlying: None,
             hidden_instance_field_types: Vec::new(),
+            declared_static: false,
+            readonly_returns: Vec::new(),
         }
+    }
+
+    /// Pair each declaration with its slot in this part of the type. Overloads keep
+    /// distinct slots even when substitution gives them identical parameter types
+    /// (ECMA-334 4th ed 25.1.7, Overloading in generic classes).
+    pub(crate) fn record_readonly_returns(
+        &mut self,
+        declaration: &lamella_syntax::ast::TypeDecl,
+        members: &DeclaredMembers,
+    ) {
+        use lamella_syntax::ast::{Member, TypeRefKind};
+        let mut methods = members.methods.clone().filter(|&i| {
+            let method = &self.methods[i];
+            !method.is_accessor && !method.is_operator
+        });
+        let mut getters = members.methods.clone().filter(|&i| {
+            let method = &self.methods[i];
+            method.is_accessor && !method.return_type.is_void()
+        });
+        let mut properties = members.properties.clone();
+        for member in &declaration.members {
+            let (ty, slot) = match member {
+                Member::Method { return_type, .. } => {
+                    (return_type, methods.next().map(ReadonlyReturn::Method))
+                }
+                Member::Indexer { ty, getter: Some(_), .. } => {
+                    (ty, getters.next().map(ReadonlyReturn::Method))
+                }
+                Member::Property { ty, .. } => (ty, properties.next().map(ReadonlyReturn::Property)),
+                _ => continue,
+            };
+            if matches!(ty.kind, TypeRefKind::ByRef { is_readonly: true, .. })
+                && let Some(slot) = slot
+                && !self.readonly_returns.contains(&slot)
+            {
+                self.readonly_returns.push(slot);
+            }
+        }
+    }
+
+    pub(crate) fn method_returns_readonly_ref(
+        &self, name: &str, arity: usize, parameters: &[TypeSymbol],
+    ) -> bool {
+        let Some(index) = self.declared_method_index(name, arity, parameters) else {
+            return false;
+        };
+        if self.is_external {
+            return self.methods[index].return_required_modifiers
+                .contains(&symbol_from_key("System.Runtime.InteropServices", "InAttribute"));
+        }
+        self.readonly_returns.contains(&ReadonlyReturn::Method(index))
+    }
+
+    pub(crate) fn property_returns_readonly_ref(&self, name: &str) -> bool {
+        if self.is_external {
+            return self.method_returns_readonly_ref(&alloc::format!("get_{name}"), 0, &[]);
+        }
+        self.properties.iter().position(|p| &*p.name == name && p.explicit_interface.is_none())
+            .is_some_and(|i| self.readonly_returns.contains(&ReadonlyReturn::Property(i)))
     }
 
     /// Joins another part's constructors, then re-applies 17.10.4 to the MERGED list: a class has
@@ -1104,6 +1269,8 @@ impl TypeInfo {
         }
         self.fields.extend(part.fields);
         self.properties.extend(part.properties);
+        let method_offset = self.methods.len();
+        self.conversion_methods.extend(part.conversion_methods.iter().map(|i| method_offset + i));
         self.methods.extend(part.methods);
         self.undecodable_members.extend(part.undecodable_members);
         self.events.extend(part.events);
@@ -1185,12 +1352,21 @@ impl TypeInfo {
             .methods
             .iter_mut()
             .chain(closed.constructors.iter_mut())
+            .chain(&mut closed.hidden_parameter_overloads)
         {
             method.return_type = close(&method.return_type);
             method.explicit_interface = method.explicit_interface.as_ref()
                 .map(|interface| close(interface));
-            for parameter in &mut method.parameters {
-                *parameter = close(parameter);
+            let parameters: Vec<_> = method.parameters.iter().map(close).collect();
+            if parameters != method.parameters {
+                let original = core::mem::replace(&mut method.parameters, parameters);
+                if !method.is_accessor && !method.is_operator && &*method.name != ".ctor" {
+                    method.uninstantiated_parameters = Some(OpenMethodParameters {
+                        type_parameters: method.type_parameters.clone(),
+                        parameters: method.parameters.clone(),
+                        declaring_parameters: Some(original),
+                    });
+                }
             }
             for constraints in &mut method.type_parameter_constraints {
                 for ty in &mut constraints.types {
@@ -1198,11 +1374,17 @@ impl TypeInfo {
                 }
             }
         }
+        closed.link_parameter_arrays(arguments);
         for base in &mut closed.bases {
             *base = close(base);
         }
         closed.base = closed.base.as_ref().map(|base| close(base));
         Some(closed)
+    }
+
+    pub(crate) fn push_conversion(&mut self, method: MethodSymbol) {
+        self.conversion_methods.push(self.methods.len());
+        self.methods.push(method);
     }
 
     /// The field with the given name declared directly on this type (no
@@ -1276,7 +1458,7 @@ impl TypeInfo {
         members.get_mut(index)
     }
 
-    fn declared_method_index(
+    pub(crate) fn declared_method_index(
         &self,
         name: &str,
         type_parameter_count: usize,
@@ -1307,6 +1489,17 @@ impl TypeInfo {
                 .collect(),
         )
     }
+}
+
+/// A source constant's namespace, declaring type, and member name.
+pub(crate) type ConstantKey = (String, String, String);
+
+/// An open declaration [`Model::matching_open_members`] found, with its declaring type's
+/// parameters and whether it is a conversion operator.
+pub(crate) struct OpenMethod<'a> {
+    pub type_parameters: Vec<TypeParameterSymbol>,
+    pub method: &'a MethodSymbol,
+    pub is_conversion: bool,
 }
 
 pub(crate) fn merge_part_bases(bases: &mut Vec<TypeSymbol>, part: Vec<TypeSymbol>) {
@@ -1349,13 +1542,43 @@ pub(crate) struct SourcePart {
     pub bases: Vec<TypeSymbol>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NestedTypeKind {
+    kind: lamella_syntax::ast::TypeKind,
+    is_record: bool,
+}
+
+impl NestedTypeKind {
+    pub(crate) fn of(ty: &lamella_syntax::ast::TypeDecl) -> Self {
+        Self { kind: ty.kind, is_record: ty.record.is_some() }
+    }
+}
+
 /// Every type in scope, keyed by namespace and name. The binder's reference world
 /// for member lookup.
 #[derive(Debug, Default, Clone)]
 pub struct Model {
     types: BTreeMap<(String, String), TypeInfo>,
+    /// Source constants without a value, keyed by namespace, declaring type, and
+    /// member name. Constant resolution rebuilds this set for the current units.
+    pub(crate) unresolved_constants: BTreeSet<ConstantKey>,
+    /// Source constants whose initializers are invalid or depend on an invalid
+    /// initializer. Unresolved cycles alone do not establish an initializer failure.
+    pub(crate) failed_constants: BTreeSet<ConstantKey>,
+    /// Resolved member dependencies of constants that have no value. The graph
+    /// spans the compilation, including qualified references and source files.
+    pub(crate) constant_dependencies: BTreeMap<ConstantKey, Vec<ConstantKey>>,
     /// Source declarations indexed by type, file and position. Each part binds its own names.
     pub(crate) source_parts: BTreeMap<(String, String), BTreeMap<(usize, u32), SourcePart>>,
+    /// The constructor checks nested fields by the qualified name of each
+    /// declaring struct, including events from every part of that struct.
+    pub(crate) struct_events_without_fields: BTreeMap<String, BTreeSet<Box<str>>>,
+    /// Instance fields initialized at their declarations, collected across
+    /// all parts of each struct before binding its constructors.
+    pub(crate) struct_field_initializers: BTreeMap<String, BTreeSet<Box<str>>>,
+    /// The kinds declared partial under each full nested name. A single
+    /// merged symbol cannot distinguish conflicting declarations.
+    pub(crate) nested_partial_kinds: BTreeMap<String, Vec<NestedTypeKind>>,
     /// The referenced System.Array and its bases. Each owner is filled in when its assembly loads.
     pub(crate) array_base_types: Vec<(TypeSymbol, Option<Box<str>>)>,
     /// Number of source units collected into this model.
@@ -1382,7 +1605,6 @@ fn implicit_constructor() -> MethodSymbol {
     MethodSymbol {
         is_accessor: false,
         is_operator: false,
-        return_tuple_names: Vec::new(),
         return_required_modifiers: Vec::new(),
         explicit_interface: None,
         name: ".ctor".into(),
@@ -1441,6 +1663,22 @@ impl Model {
         }
     }
 
+    /// The identity of a source constant that has no resolved value.
+    /// Const declarations and enum members declare constants (ECMA-334 2nd ed
+    /// 17.3 and 21.3; 4th ed 17.3 and 21.3). For recovery, this model retains that
+    /// identity when an initializer is invalid.
+    pub(crate) fn unresolved_constant(&self, declaring: &TypeSymbol, name: &str) -> Option<ConstantKey> {
+        if self.unresolved_constants.is_empty() {
+            return None;
+        }
+        let info = self.get_by_symbol(declaring)?;
+        let key = (
+            String::from(&*info.namespace),
+            String::from(&*info.name),
+            String::from(name),
+        );
+        self.unresolved_constants.contains(&key).then_some(key)
+    }
 
     /// Records `directives`, one unit's `global using` directives (C# 10), as the compilation's.
     pub fn add_global_usings(&mut self, directives: &[lamella_syntax::ast::UsingDirective]) {
@@ -1462,7 +1700,8 @@ impl Model {
     }
 
     /// Adds a type, replacing any earlier one with the same namespace and name.
-    pub fn insert(&mut self, info: TypeInfo) {
+    pub fn insert(&mut self, mut info: TypeInfo) {
+        info.link_parameter_arrays(&[]);
         let key = (String::from(&*info.namespace), String::from(&*info.name));
         self.source_parts.remove(&key);
         self.types.insert(key, info);
@@ -1482,7 +1721,8 @@ impl Model {
         self.insert_type_part(info, None);
     }
 
-    pub(crate) fn insert_type_part(&mut self, info: TypeInfo, origin: Option<(usize, u32)>) {
+    pub(crate) fn insert_type_part(&mut self, mut info: TypeInfo, origin: Option<(usize, u32)>) {
+        info.link_parameter_arrays(&[]);
         let key = (String::from(&*info.namespace), String::from(&*info.name));
         let previous = self.types.get_mut(&key).filter(|existing| {
             !existing.is_external && !info.is_external && (existing.is_partial || info.is_partial)
@@ -1584,6 +1824,42 @@ impl Model {
         }
     }
 
+    /// The bases that the declaration of `ty` lists, with the type arguments of `ty` in place of
+    /// its type parameters: the `bases` that [`Model::get_by_symbol`] answers, without its members.
+    pub(crate) fn listed_bases(&self, ty: &TypeSymbol) -> Vec<TypeSymbol> {
+        let TypeSymbol::Instantiation { definition, arguments } = ty else {
+            return self.get_by_symbol(ty).map_or_else(Vec::new, |info| info.bases.clone());
+        };
+        let (namespace, _) = split_named(definition);
+        match self.get(&namespace, &definition_metadata_name(definition, arguments.len())) {
+            Some(info) if info.type_parameters.len() == arguments.len() => info
+                .bases
+                .iter()
+                .map(|base| substitute(base, &info.type_parameters, arguments))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// An enum's underlying integral type. Source declarations default to `int`
+    /// when no base is written (ECMA-334 2nd ed 21.1; 4th ed 21.1).
+    /// An imported enum's single instance field has its underlying type
+    /// (ECMA-335 1st ed II.13.3; 4th ed II.14.3). This model reads `value__`
+    /// when no underlying type is recorded and falls back to `int` if it is absent.
+    /// Returns `None` for a type that is not an enum.
+    pub(crate) fn enum_underlying(&self, ty: &TypeSymbol) -> Option<SpecialType> {
+        let info = self.get_by_symbol(ty)?;
+        if info.kind != TypeKind::Enum {
+            return None;
+        }
+        Some(info.enum_underlying.unwrap_or_else(|| {
+            match info.find_field("value__").map(|field| &field.ty) {
+                Some(TypeSymbol::Special(special)) => *special,
+                _ => SpecialType::Int32,
+            }
+        }))
+    }
+
     /// `ty`'s base-class chain, `ty` itself first -- see [`BaseClassChain`].
     pub(crate) fn base_class_chain(&self, ty: &TypeSymbol) -> BaseClassChain<'_> {
         BaseClassChain {
@@ -1604,7 +1880,7 @@ impl Model {
     /// ordinary type -- and refusing here is silent, because every caller reads `None` as "not
     /// reached through an instantiation" and falls back to the definition's open signature.
     ///
-    fn open_declaration<'model>(
+    pub(crate) fn open_declaration<'model>(
         &'model self,
         declaring: &TypeSymbol,
     ) -> Option<(&'model TypeInfo, Vec<TypeParameterSymbol>)> {
@@ -1699,6 +1975,41 @@ impl Model {
         Some((type_parameters, member.clone()))
     }
 
+    /// The non-generic members of a constructed type's open declaration whose substituted
+    /// parameter types are `parameters`, and whose substituted return type is `result` when one is
+    /// given. Each comes with its declaring type's parameters and whether it is a conversion
+    /// operator. Matched by substituting, as [`Self::open_member`] matches.
+    pub(crate) fn matching_open_members<'a>(
+        &'a self,
+        declaring: &'a TypeSymbol,
+        name: &'a str,
+        parameters: &'a [TypeSymbol],
+        result: Option<&'a TypeSymbol>,
+    ) -> Option<impl Iterator<Item = OpenMethod<'a>> + 'a> {
+        let TypeSymbol::Instantiation { arguments, .. } = declaring else {
+            return None;
+        };
+        let (open, type_parameters) = self.open_declaration(declaring)?;
+        let candidates = if name == ".ctor" {
+            &open.constructors
+        } else {
+            &open.methods
+        };
+        Some(candidates.iter().enumerate().filter_map(move |(index, candidate)| {
+            let close = |ty: &TypeSymbol| substitute(ty, &type_parameters, arguments);
+            let matches = &*candidate.name == name
+                && candidate.type_parameters.is_empty()
+                && candidate.parameters.len() == parameters.len()
+                && candidate.parameters.iter().zip(parameters).all(|(open_ty, closed)| close(open_ty) == *closed)
+                && result.is_none_or(|ty| close(&candidate.return_type) == *ty);
+            matches.then(|| OpenMethod {
+                type_parameters: type_parameters.clone(),
+                method: candidate,
+                is_conversion: name != ".ctor" && open.conversion_methods.contains(&index),
+            })
+        }))
+    }
+
     /// [`Model::open_member`] for a PROPERTY ACCESSOR, which is not in `methods` to be found.
     ///
     /// **A SOURCE-DECLARED PROPERTY CONTRIBUTES A `PropertySymbol` AND NO ACCESSOR METHODS**, so
@@ -1722,7 +2033,7 @@ impl Model {
         let open_ty = declared.ty.clone();
         Some(if want_setter {
             (
-                type_parameters.clone(),
+                type_parameters,
                 alloc::vec![open_ty],
                 TypeSymbol::Special(SpecialType::Void),
             )
@@ -1822,8 +2133,8 @@ impl Model {
         base: &TypeSymbol,
         wanted: impl Fn(&TypeInfo) -> bool,
     ) -> Option<TypeSymbol> {
-        if self.get_by_symbol(base).is_some_and(|info| wanted(&info)) {
-            return Some(base.clone());
+        if let Some(info) = self.get_by_symbol(base) {
+            return wanted(&info).then(|| base.clone());
         }
         let TypeSymbol::Named(parts) = base else {
             return None;
@@ -1923,6 +2234,18 @@ impl Model {
         self.types
             .keys()
             .map(|(namespace, name)| (namespace.as_ref(), name.as_ref()))
+    }
+
+    /// Returns the simple names declared directly inside this source type.
+    /// All parts contribute nested types. A collision with a non-type member
+    /// depends only on the name (ECMA-334 4th ed 17.2, Class members).
+    pub(crate) fn source_nested_type_names(&self, enclosing: &str) -> BTreeSet<Box<str>> {
+        self.types
+            .range((String::from(enclosing), String::new())..)
+            .take_while(|((scope, _), _)| scope == enclosing)
+            .filter(|(_, ty)| !ty.is_external && ty.enclosing.as_deref() == Some(enclosing))
+            .map(|((_, name), _)| unmangled_type_name(name))
+            .collect()
     }
 
     /// The type `(namespace, name)`, mutably -- for the signature-qualification pass, which
@@ -2217,15 +2540,11 @@ impl SignatureCanon {
                 definition,
                 arguments,
             } => {
-                let canonical_arguments: Vec<TypeSymbol> = arguments
-                    .iter()
-                    .map(|argument| self.canonicalize(argument))
-                    .collect();
                 TypeSymbol::Instantiation {
                     definition: canonical_definition(definition, arguments.len(), |mangled| {
                         self.map.get(mangled).cloned().flatten()
                     }),
-                    arguments: canonical_arguments.into(),
+                    arguments: arguments.map(|argument| self.canonicalize(argument)),
                 }
             }
             other => other.clone(),
@@ -2399,7 +2718,6 @@ mod tests {
     fn widget() -> TypeInfo {
         let mut info = TypeInfo::new("Shapes", "Widget", TypeKind::Class);
         info.fields.push(FieldSymbol {
-            tuple_names: Vec::new(),
             name: "count".into(),
             ty: TypeSymbol::Special(SpecialType::Int32),
             is_static: false,
@@ -2412,7 +2730,6 @@ mod tests {
         info.methods.push(MethodSymbol {
             is_accessor: false,
             is_operator: false,
-            return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
             name: "Area".into(),
@@ -2436,7 +2753,6 @@ mod tests {
         info.methods.push(MethodSymbol {
             is_accessor: false,
             is_operator: false,
-            return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
             name: "Scale".into(),
@@ -2460,7 +2776,6 @@ mod tests {
         info.methods.push(MethodSymbol {
             is_accessor: false,
             is_operator: false,
-            return_tuple_names: Vec::new(),
             return_required_modifiers: Vec::new(),
             explicit_interface: None,
             name: "Scale".into(),

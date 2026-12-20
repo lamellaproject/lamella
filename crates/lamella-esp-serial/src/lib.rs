@@ -209,20 +209,26 @@ pub enum ResetInto {
 
 /// The control-signal sequence that resets the part, for the connector in use.
 ///
-/// # For [`Connector::ChipUsbSerial`] this is transcribed from the part's manual, INCLUDING steps that
-/// look redundant
+/// # For [`Connector::ChipUsbSerial`] this is the part's manual's two step tables, each step written so that
+/// either kind of host driver sends it, INCLUDING writes that look redundant
 ///
 /// The manual gives both sequences as step tables with an "internal state" column, and some steps do
 /// not change that state: a step clears a signal that is already clear, or sets one already set. They
 /// are not mistakes and they must not be optimized away. The manual's own note on those rows says
-/// "Propagate DTR", and its prose says why: "some drivers (e.g., the standard CDC-ACM driver on
-/// Windows) do not set DTR until RTS is set and the user needs to explicitly set RTS in order to
-/// 'propagate' the DTR value."
+/// "Propagate DTR", and its prose says why: "some drivers [...] do not set DTR until RTS is set and the
+/// user needs to explicitly set RTS in order to 'propagate' the DTR value."
 ///
-/// So a redundant-looking write exists to make a HOST DRIVER flush a change it is sitting on. Anyone
-/// deduplicating this sequence by its resulting state would remove exactly the steps that make it work
-/// on the most common desktop platform, and the failure would appear as an intermittent inability to
-/// enter download mode on one operating system only.
+/// Windows's in-box CDC-ACM driver does the reverse: a write of RTS alone sends the device nothing, and
+/// a write of DTR sends both signals. So every RTS write here is followed by a write of the DTR its step
+/// holds, and the device receives the manual's states in the manual's order whichever kind of driver
+/// carries them. The reset is a pulse: the chip resets on the write that asks for it and begins its
+/// boot at once, so the wait after that write does not hold the chip in reset, and nothing after it
+/// depends on the chip being held. The wait gives the ROM time to start before the sequence goes on.
+///
+/// So a redundant-looking write exists to make a HOST DRIVER send a change it would otherwise sit on.
+/// Anyone deduplicating this sequence by its resulting state would remove exactly the writes that make
+/// it work with one kind of driver, and the failure is silent: the boot-from-flash reset never reaches
+/// the chip, so a write the part's ROM verified is followed by a chip that never leaves its loader.
 ///
 /// # For [`Connector::UartBridge`] the download-mode sequence is MEASURED, and the obvious derivation
 /// from the wiring is WRONG
@@ -263,18 +269,29 @@ pub fn reset_sequence(connector: Connector, into: ResetInto) -> Vec<Action> {
         (Connector::ChipUsbSerial, ResetInto::DownloadMode) => alloc::vec![
             Action::SetDtr(false),
             Action::SetRts(false),
+            Action::SetDtr(false),
             Action::SetDtr(true),
             Action::SetRts(false),
+            Action::SetDtr(true),
             Action::SetRts(true),
+            Action::SetDtr(true),
             Action::SetDtr(false),
             Action::SetRts(true),
+            Action::SetDtr(false),
+            Action::Delay(100),
             Action::SetRts(false),
+            Action::SetDtr(false),
         ],
         (Connector::ChipUsbSerial, ResetInto::Flash) => alloc::vec![
             Action::SetDtr(false),
             Action::SetRts(false),
+            Action::SetDtr(false),
+            Action::Delay(100),
             Action::SetRts(true),
+            Action::SetDtr(false),
+            Action::Delay(100),
             Action::SetRts(false),
+            Action::SetDtr(false),
         ],
         (Connector::UartBridge, ResetInto::DownloadMode) => alloc::vec![
             Action::SetDtr(false),
@@ -306,10 +323,14 @@ pub enum Command {
     FlashBegin = 0x02,
     /// One block of flash data. Carries a meaningful checksum.
     FlashData = 0x03,
-    /// End the flash write, and choose whether the target reboots or stays in the loader.
+    /// End a flash write: its word 0 reboots the chip, and 1 runs its user code. To stay in the loader
+    /// it is not sent at all (the Serial Protocol document), and [`Session`](crate::Session) does not
+    /// send it: it stays in the loader and resets the chip itself.
     FlashEnd = 0x04,
     /// Establish the byte stream. The only command whose payload is a fixed pattern.
     Sync = 0x08,
+    /// Read the 32-bit word at an address. The answer's value word holds it.
+    ReadReg = 0x0A,
     /// Describe the attached flash chip's geometry to the loader.
     SpiSetParams = 0x0B,
     /// Attach the flash chip to the loader's SPI controller.
@@ -320,7 +341,8 @@ pub enum Command {
     FlashDeflBegin = 0x10,
     /// One block of compressed flash data. Carries a meaningful checksum.
     FlashDeflData = 0x11,
-    /// End a compressed flash write.
+    /// End a compressed flash write, with [`FlashEnd`](Command::FlashEnd)'s word; not sent by
+    /// [`Session`](crate::Session) either.
     FlashDeflEnd = 0x12,
     /// Ask the target for a digest of a flash range, to verify what was written.
     SpiFlashMd5 = 0x13,
@@ -333,6 +355,89 @@ impl Command {
     #[must_use]
     pub const fn carries_data(self) -> bool {
         matches!(self, Command::FlashData | Command::FlashDeflData)
+    }
+
+    /// The command `opcode` names, or `None` for an opcode this crate does not use.
+    #[must_use]
+    pub const fn from_opcode(opcode: u8) -> Option<Command> {
+        Some(match opcode {
+            0x02 => Command::FlashBegin,
+            0x03 => Command::FlashData,
+            0x04 => Command::FlashEnd,
+            0x08 => Command::Sync,
+            0x0A => Command::ReadReg,
+            0x0B => Command::SpiSetParams,
+            0x0D => Command::SpiAttach,
+            0x0F => Command::ChangeBaudRate,
+            0x10 => Command::FlashDeflBegin,
+            0x11 => Command::FlashDeflData,
+            0x12 => Command::FlashDeflEnd,
+            0x13 => Command::SpiFlashMd5,
+            _ => return None,
+        })
+    }
+
+    /// The command's name in the serial protocol's specification.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Command::FlashBegin => "FLASH_BEGIN",
+            Command::FlashData => "FLASH_DATA",
+            Command::FlashEnd => "FLASH_END",
+            Command::Sync => "SYNC",
+            Command::ReadReg => "READ_REG",
+            Command::SpiSetParams => "SPI_SET_PARAMS",
+            Command::SpiAttach => "SPI_ATTACH",
+            Command::ChangeBaudRate => "CHANGE_BAUDRATE",
+            Command::FlashDeflBegin => "FLASH_DEFL_BEGIN",
+            Command::FlashDeflData => "FLASH_DEFL_DATA",
+            Command::FlashDeflEnd => "FLASH_DEFL_END",
+            Command::SpiFlashMd5 => "SPI_FLASH_MD5",
+        }
+    }
+}
+
+/// `opcode` as a report names it: the command's name and its opcode, or the opcode alone where this
+/// crate uses no command by it.
+pub(crate) struct Opcode(pub(crate) u8);
+
+impl core::fmt::Display for Opcode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match Command::from_opcode(self.0) {
+            Some(command) => write!(f, "{} ({:#04x})", command.name(), self.0),
+            None => write!(f, "opcode {:#04x}", self.0),
+        }
+    }
+}
+
+/// What the ROM loader's error byte means, in its own words.
+///
+/// Worth translating rather than printing raw, because **this error space is the compressed path's
+/// only diagnostic and three of its codes are about compression specifically.** A stream whose
+/// wrapper is wrong and a stream whose contents are wrong are told apart here and nowhere else.
+///
+/// Only the ROM loader's codes: this crate speaks to no other loader, and the RAM loader's codes are
+/// a disjoint space, so printing a name from the wrong table would be worse than printing the byte.
+#[must_use]
+pub const fn rom_error(code: u8) -> &'static str {
+    match code {
+        0x00 => "undefined error",
+        0x01 => "the input parameter is invalid",
+        0x02 => "failed to allocate memory",
+        0x03 => "failed to send a message",
+        0x04 => "failed to receive a message",
+        0x05 => "the received message's format is invalid -- often an argument COUNT",
+        0x06 => "the message was understood and the result was wrong",
+        0x07 => "checksum error",
+        0x08 => "flash write error -- the target read back what it wrote and disagreed",
+        0x09 => "flash read error",
+        0x0A => "flash read length error",
+        0x0B => "the compressed stream could not be inflated",
+        0x0C => "the compressed stream's checksum failed -- the wrapper's trailer",
+        0x0D => "a compression parameter is invalid -- the wrapper's header",
+        0x0E => "invalid RAM binary size",
+        0x0F => "invalid RAM binary address",
+        _ => "not a code this loader documents",
     }
 }
 
@@ -430,6 +535,16 @@ pub enum ResponseError {
     NotAResponse,
     /// The header's declared data length disagrees with the bytes present.
     LengthMismatch,
+}
+
+impl core::fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ResponseError::Truncated => "it is shorter than a response's header and status bytes",
+            ResponseError::NotAResponse => "its direction byte is not a response's",
+            ResponseError::LengthMismatch => "the length its header declares disagrees with its bytes",
+        })
+    }
 }
 
 /// Decodes one response packet's contents (a frame body, already unescaped).
@@ -666,10 +781,121 @@ mod reset_tests {
         out
     }
 
+    /// How a host's serial driver turns signal writes into the line-state requests the chip's USB
+    /// serial device receives. A driver may hold a change to one signal until the other is written.
+    #[derive(Debug, Clone, Copy)]
+    enum Driver {
+        /// Every write sends both signals.
+        EveryWrite,
+        /// Only an RTS write sends, carrying the DTR written last: the driver the manual's note
+        /// describes, which holds DTR until RTS is written.
+        RtsWritesSend,
+        /// Only a DTR write sends, carrying the RTS written last: Windows's in-box CDC-ACM driver.
+        DtrWritesSend,
+    }
+
+    /// The `(rts, dtr)` of each request the device receives when `driver` carries `actions`, both
+    /// signals clear before the first.
+    fn requests(actions: &[Action], driver: Driver) -> Vec<(bool, bool)> {
+        let (mut rts, mut dtr) = (false, false);
+        let mut sent = Vec::new();
+        for action in actions {
+            let sends = match action {
+                Action::SetDtr(value) => {
+                    dtr = *value;
+                    matches!(driver, Driver::EveryWrite | Driver::DtrWritesSend)
+                }
+                Action::SetRts(value) => {
+                    rts = *value;
+                    matches!(driver, Driver::EveryWrite | Driver::RtsWritesSend)
+                }
+                _ => false,
+            };
+            if sends {
+                sent.push((rts, dtr));
+            }
+        }
+        sent
+    }
+
+    /// What the chip's USB serial controller makes of `requests`, as the manual's table of its
+    /// line states gives it: RTS 0 with DTR 1 sets the download-mode flag, RTS 0 with DTR 0 clears it,
+    /// and entering RTS 1 with DTR 0 resets the chip, which then boots its serial loader if the flag
+    /// is set and its flash if not. Returns each boot in order, and whether the flag is set after.
+    fn boots(requests: &[(bool, bool)]) -> (Vec<ResetInto>, bool) {
+        let (mut flag, mut state, mut booted) = (false, (false, false), Vec::new());
+        for &request in requests {
+            match request {
+                (false, true) => flag = true,
+                (false, false) => flag = false,
+                (true, false) if state != (true, false) => {
+                    booted.push(if flag { ResetInto::DownloadMode } else { ResetInto::Flash });
+                }
+                _ => {}
+            }
+            state = request;
+        }
+        (booted, flag)
+    }
+
+    /// **Each reset reaches the chip whichever signal the host's driver sends on**, and leaves the
+    /// download-mode flag clear. A driver that sends only on an RTS write needs the manual's
+    /// propagating RTS writes; one that sends only on a DTR write needs a DTR write after every RTS
+    /// write. A sequence missing either kind of write verifies the image it writes and then leaves
+    /// the chip in its loader, with nothing to say so.
+    #[test]
+    fn each_reset_reaches_the_chip_whichever_signal_its_driver_sends_on() {
+        for driver in [Driver::EveryWrite, Driver::RtsWritesSend, Driver::DtrWritesSend] {
+            let loader = requests(&reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode), driver);
+            assert_eq!(boots(&loader), (vec![ResetInto::DownloadMode], false), "{driver:?}: into the loader, the flag cleared after");
+            let flash = requests(&reset_sequence(Connector::ChipUsbSerial, ResetInto::Flash), driver);
+            assert_eq!(boots(&flash), (vec![ResetInto::Flash], false), "{driver:?}: into the flash");
+        }
+    }
+
+    /// The manual's own writes of `actions`: each signal write, without the DTR write that directly
+    /// follows an RTS write to carry it, and without the waits.
+    fn manual_writes(actions: &[Action]) -> Vec<Action> {
+        let mut kept = Vec::new();
+        let mut after_rts = false;
+        for action in actions {
+            match action {
+                Action::SetDtr(_) if after_rts => after_rts = false,
+                Action::SetRts(_) => {
+                    after_rts = true;
+                    kept.push(action.clone());
+                }
+                Action::SetDtr(_) => kept.push(action.clone()),
+                _ => after_rts = false,
+            }
+        }
+        kept
+    }
+
+    /// **Every RTS write is carried:** the write directly after it is a DTR write of the DTR its step
+    /// holds, so a driver that sends only on a DTR write sends the step, and with the state the manual
+    /// gives it.
+    #[test]
+    fn every_rts_write_is_carried_by_the_dtr_its_step_holds() {
+        for into in [ResetInto::DownloadMode, ResetInto::Flash] {
+            let actions = reset_sequence(Connector::ChipUsbSerial, into);
+            let mut dtr = false;
+            for (at, action) in actions.iter().enumerate() {
+                match action {
+                    Action::SetDtr(value) => dtr = *value,
+                    Action::SetRts(_) => {
+                        assert_eq!(actions.get(at + 1), Some(&Action::SetDtr(dtr)), "{into:?}: the RTS write at {at} is carried");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// The download-mode sequence reproduces the manual's internal-state column exactly.
     #[test]
     fn the_download_mode_sequence_matches_the_published_state_table() {
-        let actions = reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode);
+        let actions = manual_writes(&reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode));
         assert_eq!(
             states(&actions),
             [
@@ -688,21 +914,22 @@ mod reset_tests {
     /// The boot-from-flash sequence likewise.
     #[test]
     fn the_boot_from_flash_sequence_matches_the_published_state_table() {
-        let actions = reset_sequence(Connector::ChipUsbSerial, ResetInto::Flash);
+        let actions = manual_writes(&reset_sequence(Connector::ChipUsbSerial, ResetInto::Flash));
         assert_eq!(
             states(&actions),
             [(false, false), (false, false), (false, true), (false, false)]
         );
     }
 
-    /// **The property that stops a future reader from "cleaning up" this sequence.** Two of the eight
-    /// steps leave the signal state unchanged -- they exist to make a host driver flush a DTR change it
-    /// is holding, per the manual's own note. Deduplicating by resulting state would delete exactly
-    /// those two, and the sequence would then fail on the most common desktop platform only. So the
-    /// redundancy is asserted as a REQUIREMENT rather than tolerated.
+    /// **The property that stops a future reader from "cleaning up" this sequence.** Two of the manual's
+    /// eight steps leave the signal state unchanged -- they exist to make a host driver send a DTR change
+    /// it is holding, per the manual's own note. Deduplicating by resulting state would delete exactly
+    /// those two, and the sequence would then fail with that kind of driver only. So the redundancy is
+    /// asserted as a REQUIREMENT rather than tolerated; the DTR writes that carry each RTS write are
+    /// asserted by `every_rts_write_is_carried_by_the_dtr_its_step_holds`.
     #[test]
     fn the_sequence_keeps_its_no_op_propagate_steps() {
-        let actions = reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode);
+        let actions = manual_writes(&reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode));
         let seen = states(&actions);
         let mut no_ops = 0;
         for pair in seen.windows(2) {
@@ -819,15 +1046,38 @@ mod reset_tests {
         );
     }
 
-    /// The bridge's sequences carry delays and the chip's own do not -- because one drives a real reset
-    /// line with a rise time and the other sets a flag the chip reads. Pinned so the distinction is not
-    /// lost in a later tidy-up.
+    /// **Every reset is held before it is released**, on both connectors: the bridge's drives a real
+    /// reset line with a rise time, and the chip's own is a core reset its USB serial controller makes,
+    /// held as the sequence measured working was. A reset starts where RTS is set with DTR clear, and
+    /// ends at the next RTS clear. Pinned so a later tidy-up does not drop a wait nobody has measured the
+    /// sequence without.
     #[test]
-    fn only_the_bridge_sequences_need_delays() {
-        let chip = reset_sequence(Connector::ChipUsbSerial, ResetInto::DownloadMode);
-        assert!(!chip.iter().any(|a| matches!(a, Action::Delay(_))));
-        let bridge = reset_sequence(Connector::UartBridge, ResetInto::DownloadMode);
-        assert!(bridge.iter().any(|a| matches!(a, Action::Delay(_))));
+    fn every_reset_is_held_before_it_is_released() {
+        for connector in [Connector::ChipUsbSerial, Connector::UartBridge] {
+            for into in [ResetInto::DownloadMode, ResetInto::Flash] {
+                let actions = reset_sequence(connector, into);
+                let (mut dtr, mut rts, mut held, mut waited) = (false, false, false, false);
+                for action in &actions {
+                    match action {
+                        Action::SetDtr(value) => dtr = *value,
+                        Action::SetRts(value) => {
+                            if held && !*value {
+                                assert!(waited, "{connector:?}/{into:?}: the reset is released with no wait while it is held");
+                                held = false;
+                            }
+                            rts = *value;
+                        }
+                        Action::Delay(_) => waited = held,
+                        Action::Write(_) | Action::Reopen { .. } => {}
+                    }
+                    if rts && !dtr && !held {
+                        held = true;
+                        waited = false;
+                    }
+                }
+                assert!(!held, "{connector:?}/{into:?}: a reset is never released");
+            }
+        }
     }
 }
 

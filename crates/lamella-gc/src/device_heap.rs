@@ -110,8 +110,23 @@ pub const ELEMENT_KIND_REFERENCE: u32 = 0;
 /// one whose `element_desc@16` is absent.
 pub const ELEMENT_KIND_OPAQUE: u32 = 0xFF;
 
+/// Element kind for a `Nullable<T>` element. To the collector it is a struct element like any
+/// other: it carries no width, and the array is strided and scanned through the element type's own
+/// descriptor in `element_desc@16`. It has a kind of its own because boxing one gives its value or a
+/// null reference, not the element itself (ECMA-335 6th ed III.4.1), so the untyped element readers
+/// must tell it apart from an element they may box as it is.
+pub const ELEMENT_KIND_NULLABLE: u32 = 0xFD;
+
 /// String storage with a trailing zero code unit beyond the managed length.
 pub const ELEMENT_KIND_UTF16_STRING: u32 = 0xFE;
+
+/// Whether an array of `element_kind` holds STRUCT elements, which the collector strides and scans
+/// through the element type's descriptor rather than by a width the kind carries: a struct, and a
+/// `Nullable<T>`, which is stored as a struct.
+#[cfg_attr(not(feature = "gc-collect"), allow(dead_code))]
+fn is_struct_element(element_kind: u32) -> bool {
+    matches!(element_kind, ELEMENT_KIND_OPAQUE | ELEMENT_KIND_NULLABLE)
+}
 
 /// A descriptor's `(rank, element_kind)` when word 0 marks it an ARRAY, else `None` (a class).
 #[cfg_attr(not(feature = "gc-collect"), allow(dead_code))]
@@ -291,7 +306,9 @@ impl TypeResolver for PtrResolver {
     fn payload_size(&self, header_word: u32, leading: &[u32]) -> u32 {
         let desc = header_word as *const DeviceTypeDesc;
         let (word0, word1) = unsafe { DeviceTypeDesc::header_words(desc) };
-        if let Some((rank, ELEMENT_KIND_OPAQUE)) = array_shape(word0, word1) {
+        if let Some((rank, kind)) = array_shape(word0, word1)
+            && is_struct_element(kind)
+        {
             if let Some((stride, _)) = unsafe { struct_element(desc) } {
                 return array_extent(rank, stride, leading);
             }
@@ -303,7 +320,7 @@ impl TypeResolver for PtrResolver {
         let desc = header_word as *const DeviceTypeDesc;
         let (word0, word1) = unsafe { DeviceTypeDesc::header_words(desc) };
         if let Some((rank, element_kind)) = array_shape(word0, word1) {
-            if element_kind == ELEMENT_KIND_OPAQUE {
+            if is_struct_element(element_kind) {
                 if let Some((stride, element)) = unsafe { struct_element(desc) } {
                     let (_, nrefs) = unsafe { DeviceTypeDesc::header_words(element) };
                     let ref_at = |r: u32| unsafe { DeviceTypeDesc::ref_offset(element, r) };
@@ -679,6 +696,7 @@ impl DeviceHeap {
             base: self.base,
             top: self.top,
             index: scratch.index,
+            last_is_empty: false,
         };
         match second {
             None => {
@@ -707,6 +725,7 @@ impl DeviceHeap {
                         base: second.base,
                         top: second.top,
                         index: second_scratch.index,
+                        last_is_empty: false,
                     },
                 ];
                 if !mark_compact_segments(
@@ -1010,6 +1029,27 @@ mod tests {
         for (kind, width) in widths {
             assert_eq!(element_width(kind), width, "element kind {kind}");
         }
+    }
+
+    /// A `Nullable<T>` array is strided and scanned exactly as a struct array is: through its element
+    /// type's descriptor, never by a width of its own kind.
+    #[test]
+    fn a_nullable_element_is_strided_and_scanned_as_a_struct() {
+        assert!(is_struct_element(ELEMENT_KIND_OPAQUE));
+        assert!(
+            is_struct_element(ELEMENT_KIND_NULLABLE),
+            "a Nullable<T> element is a struct element"
+        );
+        assert!(!is_struct_element(ELEMENT_KIND_REFERENCE));
+        assert!(!is_struct_element(ELEMENT_KIND_UTF16_STRING));
+        for kind in 1..=8u32 {
+            assert!(!is_struct_element(kind), "primitive element kind {kind}");
+        }
+        assert_eq!(element_width(ELEMENT_KIND_NULLABLE), None);
+        assert!(!(1..=8).contains(&ELEMENT_KIND_NULLABLE));
+        assert_ne!(ELEMENT_KIND_NULLABLE, ELEMENT_KIND_OPAQUE);
+        assert_ne!(ELEMENT_KIND_NULLABLE, ELEMENT_KIND_UTF16_STRING);
+        assert_eq!(ELEMENT_KIND_NULLABLE, 0xFD);
     }
 
     #[test]

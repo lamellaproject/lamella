@@ -95,6 +95,11 @@ pub struct BoundLocalFunction {
     pub body_scope: Option<ScopeId>,
     /// Whether it was declared `static`, so it captures nothing (C# 8.0).
     pub is_static: bool,
+    /// Whether it was declared `async`, so its body runs as a state machine and it returns before
+    /// the body ends (ECMA-334 7th ed 15.15, Async Functions).
+    pub is_async: bool,
+    /// Whether the binder found a yield in this function's own body.
+    pub is_iterator: bool,
 }
 
 /// A local function as the block that declares it sees it: the signature its calls bind against.
@@ -113,6 +118,7 @@ pub(crate) struct LocalFunctionSymbol {
     /// Each parameter as the body reads it.
     pub(crate) parameters: Vec<(Box<str>, TypeSymbol)>,
     pub(crate) is_static: bool,
+    pub(crate) is_async: bool,
     /// Whether anything refers to it -- itself included, measured (`CS8321`).
     pub(crate) used: bool,
 }
@@ -143,6 +149,33 @@ fn block_local_functions<'a>(statements: &'a [Stmt], found: &mut Vec<(&'a LocalF
     }
 }
 
+/// Every `const` local declaration written directly in the block whose statements these are, with its statement's span,
+/// in source order. A using declaration's body is part of its block, as it is for [`block_local_functions`].
+fn block_constants<'a>(
+    statements: &'a [Stmt],
+    found: &mut Vec<(&'a lamella_syntax::ast::TypeRef, &'a [lamella_syntax::ast::VariableDeclarator], Span)>,
+) {
+    for statement in statements {
+        match &statement.kind {
+            StmtKind::LocalDeclaration {
+                ty,
+                declarators,
+                is_const: true,
+            } => found.push((ty, declarators.as_slice(), statement.span)),
+            StmtKind::Using {
+                body,
+                declaration: true,
+                ..
+            } => {
+                if let StmtKind::Block(rest) = &body.kind {
+                    block_constants(rest, found);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Binder {
     /// Declares every local function written directly in the block whose statements these are, in
     /// the scope the block has just opened (13.6.4: in scope throughout the block).
@@ -153,6 +186,8 @@ impl Binder {
         let Some(scope) = self.innermost_scope_id() else {
             return;
         };
+        let mut constants = Vec::new();
+        block_constants(statements, &mut constants);
         for (function, declaration) in found {
             if self
                 .local_functions
@@ -169,6 +204,19 @@ impl Binder {
                 self.duplicate_local_functions.push(declaration);
                 continue;
             }
+            let preceding: Vec<(&lamella_syntax::ast::TypeRef, &[lamella_syntax::ast::VariableDeclarator])> =
+                if function.parameters.iter().any(|parameter| parameter.default_value.is_some()) {
+                    constants
+                        .iter()
+                        .filter(|(_, _, at)| at.end <= declaration.start)
+                        .map(|&(ty, declarators, _)| (ty, declarators))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if !preceding.is_empty() {
+                self.declare_scratch_constants(&preceding);
+            }
             let symbol = if function.modifiers.contains(&Modifier::Unsafe) {
                 self.with_unsafe_region(declaration, |binder| {
                     binder.local_function_symbol(function, declaration, scope)
@@ -176,8 +224,36 @@ impl Binder {
             } else {
                 self.local_function_symbol(function, declaration, scope)
             };
+            if !preceding.is_empty() {
+                self.exit_scope();
+            }
             self.local_functions.push(symbol);
         }
+    }
+
+    /// Opens a scope that declares `constants`, `const` locals of the block a local function is declared in, each with
+    /// the value its initializer folds to, in order. A local function's signature is resolved when its block opens,
+    /// before the block declares any of its locals, so without them a default value that names a constant written
+    /// before the function could not bind (ECMA-334 7th ed 7.7, Scopes). Their diagnostics are dropped, since the block
+    /// reports them when it reaches their statements. The caller closes the scope, which evicts the constants.
+    fn declare_scratch_constants(
+        &mut self,
+        constants: &[(&lamella_syntax::ast::TypeRef, &[lamella_syntax::ast::VariableDeclarator])],
+    ) {
+        let mark = self.diagnostic_count();
+        self.enter_scope();
+        for &(ty, declarators) in constants {
+            let declared = self.resolve_type_ref(ty);
+            for declarator in declarators {
+                let value = declarator.initializer.as_ref().and_then(|initializer| {
+                    let bound = self.bind_expression(initializer);
+                    let converted = self.convert(bound, &declared);
+                    self.constant_value(&converted)
+                });
+                self.declare_const_local(&declarator.name, value, declared.clone());
+            }
+        }
+        self.truncate_diagnostics(mark);
     }
 
     /// The signature of `function`, resolved in the scope that declares it.
@@ -195,6 +271,7 @@ impl Binder {
         let mut signature = Vec::new();
         let mut parameter_info = Vec::new();
         let mut parameters = Vec::new();
+        let mut seen_optional = false;
         for parameter in &function.parameters {
             let ty = self.resolve_type_ref(&parameter.ty);
             let mode = match parameter.modifier {
@@ -202,15 +279,27 @@ impl Binder {
                 Some(ParameterModifier::Out) => ParameterMode::Out,
                 _ => ParameterMode::Value,
             };
+            let judged = crate::program::check_default_shape(self, parameter, &mut seen_optional);
             let default = parameter.default_value.as_ref().and_then(|value| {
-                let (bound, _) = self.bind_parameter_default(&enclosing, &ty, value);
-                self.parameter_default_value(&bound, &ty)
+                let mark = self.diagnostic_count();
+                let (bound, failed) = self.bind_parameter_default(&enclosing, &ty, value);
+                if !failed && judged.is_some() {
+                    crate::program::check_default_value(self, parameter, value, &bound, &ty);
+                }
+                let refused = judged.is_some()
+                    && self.diagnostics()[mark..].iter().any(|diagnostic| {
+                        diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                    });
+                self.parameter_default_value(&bound, &ty).or_else(|| {
+                    refused.then(|| crate::declaration::default_value_literal(&parameter.ty))
+                })
             });
             signature.push(match mode {
                 ParameterMode::Value => ty.clone(),
                 ParameterMode::In | ParameterMode::Ref | ParameterMode::Out => TypeSymbol::ByRef(Box::new(ty.clone())),
             });
             parameter_info.push(ParameterInfo {
+                expansion: None,
                 name: parameter.name.clone(),
                 mode,
                 default,
@@ -236,7 +325,6 @@ impl Binder {
                 return_required_modifiers: Vec::new(),
                 parameters: signature,
                 parameter_info,
-                return_tuple_names: crate::bind::tuple_element_names(&function.return_type),
                 is_static: true,
                 is_params,
                 is_vararg: false,
@@ -254,8 +342,16 @@ impl Binder {
             },
             parameters,
             is_static: function.modifiers.contains(&Modifier::Static),
+            is_async: function.modifiers.contains(&Modifier::Async),
             used: false,
         }
+    }
+
+    /// Whether the block being bound, or one around it, declares a local function. One can read and write the locals of
+    /// the blocks around it, those that are declared after the code being bound too.
+    pub(crate) fn local_functions_are_in_scope(&self) -> bool {
+        let open = self.open_scope_id_list();
+        self.local_functions.iter().any(|function| open.contains(&function.scope))
     }
 
     /// The local function `name` resolves to here, with the depth of the scope that declares it,
@@ -334,13 +430,18 @@ impl Binder {
         } else if self.has_type_parameters_in_scope() {
             self.gate_feature(Feature::LocalFunctionInGenericScope, function.name_span);
         }
-        if function.modifiers.contains(&Modifier::Async) {
+        if symbol.is_async {
             self.gate_feature(Feature::AsyncLocalFunction, function.name_span);
+            self.check_async_local_function_signature(function, &symbol);
         }
         if function.modifiers.contains(&Modifier::Extern) {
             self.gate_feature(Feature::ExternLocalFunction, function.name_span);
         }
-        if matches!(function.return_type.kind, TypeRefKind::ByRef { is_readonly: true, .. }) {
+        // A yield in a ref body gets CS8154 from the signature check
+        // (ECMA-334 7th ed 13.15, The yield statement).
+        if matches!(function.return_type.kind, TypeRefKind::ByRef { is_readonly: true, .. })
+            && (symbol.is_async || !function.body.as_ref().is_some_and(|body| body.first_yield().is_some()))
+        {
             self.gate_feature(Feature::ReadOnlyRefLocalFunction, function.name_span);
         }
         if function.modifiers.contains(&Modifier::Unsafe) && self.unsafe_option_missing() {
@@ -376,19 +477,32 @@ impl Binder {
             self.mark_function_scope(scope);
         }
         self.push_function_frame(Some(symbol.id), symbol.is_static);
-        for (name, ty) in &symbol.parameters {
+        for ((name, ty), parameter) in symbol.parameters.iter().zip(&function.parameters) {
+            self.check_nested_parameter_name(name, parameter.name_span);
             self.declare_local(name, ty.clone());
         }
         let outer = self.enter_local_function_body(function, &symbol);
-        let bound = self.bind_statement(body);
+        if !symbol.is_async && !function.parameters.is_empty() && body.first_yield().is_some() {
+            self.check_iterator_parameters(&function.parameters, body);
+        }
+        let (bound, is_iterator) = self.bind_possible_iterator(&function.name, body);
         self.exit_local_function_body(outer);
+        if is_iterator && !symbol.is_async {
+            self.check_iterator_signature(
+                &symbol.method.return_type, self.local_function_signature(&symbol), function.name_span,
+                &function.modifiers,
+            );
+        }
         let frame = self.pop_function_frame();
         self.exit_scope();
         self.exit_type_parameters(entered);
-        let returns_value = !symbol.method.return_type.is_void()
-            && !symbol.method.return_type.is_error()
-            && !function.modifiers.contains(&Modifier::Async);
-        if returns_value && !crate::flow::method_body_always_exits(&bound, self.model()) {
+        let return_type = &symbol.method.return_type;
+        let returns_value = if symbol.is_async {
+            crate::bound::is_system_task_of_t(return_type)
+        } else {
+            !return_type.is_void() && !return_type.is_error()
+        };
+        if returns_value && !is_iterator && !crate::flow::method_body_always_exits(&bound, self.model()) {
             self.report(Diagnostic::new(
                 DiagnosticKind::NotAllPathsReturn {
                     method: self.local_function_signature(&symbol),
@@ -426,6 +540,8 @@ impl Binder {
             declared_in,
             body_scope,
             is_static: symbol.is_static,
+            is_async: symbol.is_async,
+            is_iterator,
         };
         self.method_local_functions.push(function.clone());
         BoundStmtKind::LocalFunction(Box::new(function))
@@ -453,6 +569,41 @@ impl Binder {
             declared_in: self.innermost_scope_id(),
             body_scope: None,
             is_static: symbol.is_static,
+            is_async: symbol.is_async,
+            is_iterator: false,
+        }
+    }
+
+    /// Checks an async local function's return type and parameters, as an async method's are
+    /// checked (ECMA-334 7th ed 15.15.1, General): it returns `void`, `Task` or `Task<T>`, and it
+    /// has no `ref`, `out` or `in` parameter and no parameter of a ref struct type, because its
+    /// body keeps the parameters after it has returned to its caller.
+    fn check_async_local_function_signature(&mut self, function: &LocalFunction, symbol: &LocalFunctionSymbol) {
+        let return_type = &symbol.method.return_type;
+        if function.body.as_ref().is_some_and(|body| body.first_yield().is_some()) {
+            self.check_async_iterator(return_type, self.local_function_signature(symbol), function.name_span);
+            return;
+        }
+        let returns_a_task = return_type.is_void()
+            || crate::bound::is_system_task(return_type)
+            || crate::bound::is_system_task_of_t(return_type);
+        if !returns_a_task && self.names_a_known_type(return_type) {
+            self.report(Diagnostic::new(DiagnosticKind::AsyncReturnType, function.name_span));
+        }
+        for (parameter, (_, ty)) in function.parameters.iter().zip(&symbol.parameters) {
+            let by_reference = matches!(
+                parameter.modifier,
+                Some(ParameterModifier::Ref | ParameterModifier::Out)
+            );
+            if by_reference {
+                self.report(Diagnostic::new(DiagnosticKind::AsyncByRefParameter, parameter.name_span));
+            }
+            if crate::conversion::is_by_ref_like(self.model(), ty) {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::AsyncByRefLikeParameter { ty: ty.to_string().into() },
+                    parameter.name_span,
+                ));
+            }
         }
     }
 
@@ -480,29 +631,26 @@ impl Binder {
         text.into()
     }
 
-    /// Refuses, by name, each local function declared since `first` that this build cannot lower:
-    /// one converted to a delegate, or reached from a lambda, that captures a local declared
-    /// anywhere but the method body's own scope -- itself, or through the local functions it
-    /// refers to. Those captures need a display CLASS in a nested scope, chained to the enclosing
-    /// one, which is lambdas' unbuilt shape too ([`Feature::LambdaCapturingNestedScope`]).
+    /// Check whether a delegate, a lambda or a state machine needs a display
+    /// class in a nested scope. Follow calls to other local functions because
+    /// the caller also needs access to the variables they capture.
     ///
     /// Run once the method is bound, because a conversion may follow the declaration.
     pub(crate) fn gate_local_function_closures(&mut self, first: u32) {
         let converted = self.converted_local_functions.borrow().clone();
+        let functions = &self.method_local_functions;
         let mut refused = Vec::new();
-        for symbol in self.local_functions.iter().filter(|f| f.id.0 >= first) {
-            if !converted.contains(&symbol.id)
-                && !self.lambda_captured_local_functions.contains(&symbol.id)
-            {
+        for root in functions.iter().filter(|f| f.id.0 >= first) {
+            let async_or_delegate = root.is_async
+                || converted.contains(&root.id)
+                || self.lambda_captured_local_functions.contains(&root.id);
+            if !async_or_delegate && !root.is_iterator {
                 continue;
             }
-            let mut seen = alloc::vec![symbol.id];
-            let mut pending = alloc::vec![symbol.id];
+            let mut seen = alloc::vec![root.id];
+            let mut pending = alloc::vec![root];
             let mut nested = false;
-            while let Some(id) = pending.pop() {
-                let Some(function) = self.method_local_functions.iter().find(|f| f.id == id) else {
-                    continue;
-                };
+            while let Some(function) = pending.pop() {
                 if function
                     .captures
                     .iter()
@@ -514,16 +662,27 @@ impl Binder {
                 for callee in &function.captured_functions {
                     if !seen.contains(callee) {
                         seen.push(*callee);
-                        pending.push(*callee);
+                        if let Some(target) = functions.iter().find(|f| f.id == *callee) {
+                            pending.push(target);
+                        }
                     }
                 }
             }
             if nested {
-                refused.push(symbol.name_span);
+                refused.push((root.id, root.name_span, async_or_delegate));
             }
         }
-        for span in refused {
-            self.gate_feature(Feature::LocalFunctionDelegateNestedCapture, span);
+        // A nested function finishes binding before its enclosing function.
+        // Report the diagnostics in declaration order.
+        refused.sort_unstable_by_key(|&(id, ..)| id);
+        for (_, span, async_or_delegate) in refused {
+            if async_or_delegate {
+                self.gate_feature(Feature::LocalFunctionDelegateNestedCapture, span);
+            } else {
+                self.iterator_refusal(
+                    span, "iterator local function capturing a variable from a nested scope",
+                );
+            }
         }
     }
 

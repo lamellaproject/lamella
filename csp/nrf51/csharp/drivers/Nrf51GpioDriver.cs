@@ -29,11 +29,11 @@ internal sealed class Nrf51GpioDriver : GpioDriver
         _reserved = reserved;
     }
 
-    protected override int PinCount { get { return 32; } }
+    protected internal override int PinCount { get { return 32; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         // A reserved pin is left exactly as it is. SetPinMode refuses one, but a pin can be opened
         // and closed without a mode ever being set, and disposing a GpioController closes every pin
@@ -49,7 +49,7 @@ internal sealed class Nrf51GpioDriver : GpioDriver
     }
 
     /// <exception cref="System.ArgumentException">The pin is reserved by the board.</exception>
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         if (IsReserved(pinNumber))
         {
@@ -79,7 +79,7 @@ internal sealed class Nrf51GpioDriver : GpioDriver
         Mmio.Write32(PinCnfAddress(pinNumber), config);
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         // Read from the hardware rather than from a record of what was set, so a pin configured by
         // other code is reported as it stands.
@@ -94,19 +94,19 @@ internal sealed class Nrf51GpioDriver : GpioDriver
         return PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         return mode == PinMode.Input || mode == PinMode.Output
             || mode == PinMode.InputPullUp || mode == PinMode.InputPullDown;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         uint levels = Mmio.Read32(Nrf51Instances.PORT0_BASE + Nrf51GpioLayout.IN_OFF);
         return (levels & PinMask(pinNumber)) != 0u ? PinValue.High : PinValue.Low;
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         uint offset = (bool)value ? Nrf51GpioLayout.OUTSET_OFF : Nrf51GpioLayout.OUTCLR_OFF;
         Mmio.Write32(Nrf51Instances.PORT0_BASE + offset, PinMask(pinNumber));
@@ -114,7 +114,7 @@ internal sealed class Nrf51GpioDriver : GpioDriver
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
     /// <exception cref="System.NotSupportedException">Always.</exception>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
         Unsupported("nRF51 pin-change events are not implemented");
@@ -122,7 +122,7 @@ internal sealed class Nrf51GpioDriver : GpioDriver
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
     /// <exception cref="System.NotSupportedException">Always.</exception>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
         Unsupported("nRF51 pin-change events are not implemented");
     }

@@ -9,12 +9,13 @@ namespace System.Reflection
         private MethodInfo _remove;
         private Type _declaringType;
 
-        internal EventInfo(string name, MethodInfo add, MethodInfo remove, Type declaringType)
+        internal EventInfo(MethodInfo add, MethodInfo remove)
         {
-            _name = name;
+            MethodInfo accessor = (object)add != null ? add : remove;
+            _name = accessor.Name.Substring((object)add != null ? 4 : 7);
             _add = add;
             _remove = remove;
-            _declaringType = declaringType;
+            _declaringType = accessor.DeclaringType;
         }
 
         public override string Name { get { return _name; } }
@@ -30,8 +31,8 @@ namespace System.Reflection
             }
         }
 
-        public MethodInfo GetAddMethod() { return _add; }
-        public MethodInfo GetRemoveMethod() { return _remove; }
+        public MethodInfo GetAddMethod() { return PropertyInfo.PublicOne(_add); }
+        public MethodInfo GetRemoveMethod() { return PropertyInfo.PublicOne(_remove); }
 
         public void AddEventHandler(object target, Delegate handler)
         {

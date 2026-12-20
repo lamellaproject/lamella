@@ -7,6 +7,7 @@ pub mod bootsel;
 mod bootsel_regions;
 pub mod contracts;
 pub mod dfu;
+pub mod esp;
 pub mod external;
 pub mod identity;
 pub mod manifest;
@@ -42,8 +43,10 @@ pub struct Programming {
     pub aot_target: Option<&'static str>,
     /// The route this board takes when nobody asks for another: its own mechanism.
     pub programmer: Programmer,
-    /// The route `--via probe` selects, where the board has a second one. Naming a probe with
-    /// `--probe <serial>` selects it too, where this is a probe route ([`route_for_request`]).
+    /// The board's second route, where it has one: the route `--via probe` selects when this is a
+    /// probe route, and `--via serial-port` when it is a chip ROM's route over a serial port
+    /// ([`route_for`]). Naming a probe with `--probe <serial-number>` selects it too, where this is a
+    /// probe route ([`route_for_request`]).
     ///
     /// **THE DEFAULT IS WHATEVER NEEDS NO HARDWARE THE OWNER DOES NOT ALREADY HAVE**, which is one
     /// rule covering every board rather than a preference stated per family:
@@ -51,6 +54,9 @@ pub struct Programming {
     /// - a micro:bit has a DAPLink soldered to it, so its default is that probe
     /// - a NUCLEO has an ST-LINK soldered to it, so its default would be that
     /// - a Pico has no debug hardware at all, so its default is the bootloader drive
+    /// - an ESP32-C6 board's USB connector reaches the chip's own USB-Serial-JTAG controller, which
+    ///   carries both of its routes, so neither needs more than a cable, and the default is the one
+    ///   that reads every byte back: the chip's own JTAG
     ///
     /// An external probe is therefore never a default anywhere -- not because probes are worse
     /// (the Pico's probe route is the only one that can verify) but because reaching for hardware
@@ -84,7 +90,7 @@ pub enum Programmer {
     ///
     /// **NEVER A DEFAULT AND ALWAYS ASKED FOR.** A person who owns no probe has to be able to
     /// flash these boards, so the volume stays the route a board takes when nobody says otherwise.
-    /// This is what `--via probe` selects, and what naming a probe with `--probe <serial>` selects,
+    /// This is what `--via probe` selects, and what naming a probe with `--probe <serial-number>` selects,
     /// and it offers the one thing the volume cannot: every byte read back and compared.
     Rp2350Probe {
         /// Where the image belongs in the chip's address space.
@@ -188,6 +194,43 @@ pub enum Programmer {
         /// Which family's plan the addresses come from. Its parts' bootloader is
         /// [`StFamily::system_bootloader`].
         family: StFamily,
+    },
+    /// An Espressif chip's own ROM, over the serial port of the chip's USB-Serial-JTAG controller.
+    ///
+    /// **IT NEEDS NO PROBE AND READS NOTHING BACK.** The ROM erases what a write declares, inflates
+    /// the compressed image as it writes it, and answers the MD5 of the flash it wrote, which the
+    /// write compares with the image's; it has no command that returns the flash's bytes. The
+    /// controller's USB serial number is the chip's MAC address, so the port is found by that
+    /// address, and the ROM reads the same address from the chip's eFuses before anything is erased.
+    ///
+    /// It answers `None` for [`Programmer::usb_identity`]: no probe is involved, and the port is
+    /// chosen among the attached ones by [`esp::serial_port_among`].
+    EspRomSerial {
+        /// The chip, whose row of the chip table gives its identity eFuses and, where the table holds
+        /// them, how its ROM boots an image and speaks the serial protocol. A chip whose row lacks
+        /// either is refused before anything is opened ([`esp::serial_route_facts`]).
+        chip: &'static lamella_esp_chip::EspChip,
+        /// The board's flash: its size, which a write describes to the ROM, and the mode and clock
+        /// that the header of an image the ROM loads asks the ROM for.
+        flash: lamella_esp_image::FlashSettings,
+    },
+    /// An Espressif chip's own JTAG, through its USB-Serial-JTAG controller.
+    ///
+    /// **THE CHIP's OWN PROBE, SO IT NEEDS NONE.** The controller that presents the chip's serial
+    /// port also presents a JTAG interface to the chip's RISC-V Debug Module, reached through the
+    /// board's USB connector. Routines run from the chip's RAM drive the SPI flash beside it, and
+    /// every byte written is read back. The controller's USB serial number is the chip's MAC address,
+    /// so the controller is found by that address, and the chip reads the same address from its
+    /// eFuses before anything is erased.
+    EspUsbJtag {
+        /// The chip, whose row of the chip table gives its identity eFuses and, where the table holds
+        /// them, how its ROM boots an image and what reaches its flash: its flash pins and the RAM its
+        /// routines are staged in. A chip whose row lacks either is refused before anything is opened
+        /// ([`esp::jtag_route_facts`]).
+        chip: &'static lamella_esp_chip::EspChip,
+        /// The board's flash: its size, which an image must fit, and the mode and clock that the
+        /// header of an image the ROM loads asks the ROM for.
+        flash: lamella_esp_image::FlashSettings,
     },
 }
 
@@ -397,6 +440,20 @@ pub enum StFamily {
     /// 32-bit word, one lock. The sector map is read from the part, and an F76x in dual-bank mode is
     /// refused.
     F7,
+    /// STM32F0 (RM0091), the F07x and the F09x: 2 KB pages, a 16-bit half-word, one lock.
+    ///
+    /// **THE PAGE SIZE IS THE GROUP's, NOT THE FAMILY's.** RM0091 gives the F03x, F04x and F05x pages
+    /// of 1 KB, so a part answering one of their `DEV_ID`s is refused at its identity rather than
+    /// erased at the F07x's stride.
+    F0,
+    /// STM32F4 (RM0090), the F42x and the F43x: sectors of 16, 64 and 128 KB, a 32-bit word, one lock,
+    /// and on a 2 MB part two banks. The sector map is read from the part.
+    ///
+    /// **BANK 2's SECTORS ARE NOT COMMANDED BY THEIR NUMBERS.** RM0090 3.9.8 gives sector 12 the
+    /// `SNB` value `0b10000`, so an erase writes the value the manual gives each sector. A 1 MB part
+    /// whose `DB1M` option splits it into two banks is refused, and so is any part answering another
+    /// `DEV_ID`: the F405 and F407 answer `0x413`.
+    F4,
 }
 
 impl StFamily {
@@ -409,6 +466,8 @@ impl StFamily {
             StFamily::H7 => "STM32H7",
             StFamily::U5 => "STM32U5",
             StFamily::F7 => "STM32F7",
+            StFamily::F0 => "STM32F07x/F09x",
+            StFamily::F4 => "STM32F42x/F43x",
         }
     }
 }
@@ -433,6 +492,10 @@ impl Programmer {
                 "an external SWD probe, by the part's own flash controller"
             }
             Programmer::StDfu { .. } => "the part's system bootloader, over USB DFU",
+            Programmer::EspRomSerial { .. } => {
+                "the chip's ROM, over the serial port of its USB-Serial-JTAG controller"
+            }
+            Programmer::EspUsbJtag { .. } => "the chip's own JTAG, over its USB-Serial-JTAG controller",
         }
     }
 
@@ -447,6 +510,8 @@ impl Programmer {
         match self {
             Programmer::Uf2Volume { .. } => false,
             Programmer::StDfu { .. } => false,
+            Programmer::EspRomSerial { .. } => false,
+            Programmer::EspUsbJtag { .. } => true,
             Programmer::MicrobitV1Daplink
             | Programmer::MicrobitV2Daplink
             | Programmer::Rp2350Probe { .. }
@@ -462,6 +527,33 @@ impl Programmer {
     /// RP2350's probe route, and its drive route, whose boot ROM also answers PICOBOOT.
     pub fn writes_regions(self) -> bool {
         matches!(self, Programmer::Rp2350Probe { .. } | Programmer::Uf2Volume { family: RP2350_UF2_FAMILY, .. })
+    }
+
+    /// The board's flash on an Espressif route, which a linked program is laid out for
+    /// ([`prepare_image`]); `None` for a route to any other part.
+    pub fn esp_flash(self) -> Option<lamella_esp_image::FlashSettings> {
+        match self {
+            Programmer::EspRomSerial { flash, .. } | Programmer::EspUsbJtag { flash, .. } => Some(flash),
+            _ => None,
+        }
+    }
+
+    /// The Espressif chip this route writes, whose ROM boots the image a linked program is laid out
+    /// as ([`prepare_image`]); `None` for a route to any other part.
+    pub fn esp_chip(self) -> Option<&'static lamella_esp_chip::EspChip> {
+        match self {
+            Programmer::EspRomSerial { chip, .. } | Programmer::EspUsbJtag { chip, .. } => Some(chip),
+            Programmer::MicrobitV1Daplink
+            | Programmer::MicrobitV2Daplink
+            | Programmer::Uf2Volume { .. }
+            | Programmer::Rp2350Probe { .. }
+            | Programmer::Rp2040Probe { .. }
+            | Programmer::StlinkOnboard { .. }
+            | Programmer::EdbgOnboard { .. }
+            | Programmer::SamExternalProbe { .. }
+            | Programmer::StExternalProbe { .. }
+            | Programmer::StDfu { .. } => None,
+        }
     }
 
     /// The attach under reset a write over this route runs before it touches flash, or `None` for a
@@ -484,7 +576,9 @@ impl Programmer {
             | Programmer::Rp2040Probe { .. }
             | Programmer::EdbgOnboard { .. }
             | Programmer::SamExternalProbe { .. }
-            | Programmer::StDfu { .. } => None,
+            | Programmer::StDfu { .. }
+            | Programmer::EspRomSerial { .. }
+            | Programmer::EspUsbJtag { .. } => None,
         }
     }
 
@@ -505,7 +599,9 @@ impl Programmer {
             | Programmer::EdbgOnboard { .. }
             | Programmer::SamExternalProbe { .. }
             | Programmer::StExternalProbe { .. }
-            | Programmer::StDfu { .. } => false,
+            | Programmer::StDfu { .. }
+            | Programmer::EspRomSerial { .. }
+            | Programmer::EspUsbJtag { .. } => false,
         }
     }
 
@@ -515,8 +611,12 @@ impl Programmer {
     /// write actually uses.** A file that said one thing while the writer did another would be
     /// wrong in the way nothing catches: it would flash correctly here and be rejected, or
     /// misplaced, by somebody else's programmer.
-    pub fn flash_base(self) -> u32 {
-        match self {
+    ///
+    /// # Errors
+    /// An Espressif route whose chip's row of the chip table does not say where its ROM boots an
+    /// image from: no image can be placed for it.
+    pub fn flash_base(self) -> Result<u32, String> {
+        Ok(match self {
             Programmer::MicrobitV1Daplink | Programmer::MicrobitV2Daplink => 0,
             Programmer::Uf2Volume { base, .. } => base,
             Programmer::Rp2350Probe { base, .. } | Programmer::Rp2040Probe { base } => base,
@@ -525,7 +625,17 @@ impl Programmer {
             | Programmer::StDfu { family } => family.plan().flash_base,
             Programmer::EdbgOnboard { family, .. } => family.flash_base(),
             Programmer::SamExternalProbe { family } => family.flash_base(),
-        }
+            Programmer::EspRomSerial { chip, .. } | Programmer::EspUsbJtag { chip, .. } => match chip.boot {
+                Some(boot) => boot.flash_offset,
+                None => {
+                    return Err(format!(
+                        "the chip table does not say where the {}'s ROM boots an image from, so lamella cannot place \
+                         an image for it",
+                        chip.name
+                    ))
+                }
+            },
+        })
     }
 
     /// The format an image must be written in to reach this mechanism, where the mechanism decides
@@ -538,6 +648,7 @@ impl Programmer {
             Programmer::StlinkOnboard { .. } | Programmer::StExternalProbe { .. } => None,
             Programmer::StDfu { .. } => None,
             Programmer::EdbgOnboard { .. } | Programmer::SamExternalProbe { .. } => None,
+            Programmer::EspRomSerial { .. } | Programmer::EspUsbJtag { .. } => None,
         }
     }
 
@@ -565,6 +676,8 @@ impl Programmer {
             Programmer::EdbgOnboard { .. } | Programmer::SamExternalProbe { .. } => {
                 format!("{} words", bytes.div_ceil(4))
             }
+            Programmer::EspRomSerial { .. } => format!("{} sectors", bytes.div_ceil(4096)),
+            Programmer::EspUsbJtag { .. } => format!("{} sectors", bytes.div_ceil(4096)),
         }
     }
 
@@ -593,6 +706,10 @@ impl Programmer {
                 Some((lamella_cmsis_dap_sam::EDBG_VENDOR_ID, probe_id))
             }
             Programmer::SamExternalProbe { .. } | Programmer::StExternalProbe { .. } => None,
+            Programmer::EspRomSerial { .. } => None,
+            Programmer::EspUsbJtag { .. } => {
+                Some((lamella_esp_chip::ESPRESSIF_VID, lamella_esp_chip::USB_SERIAL_JTAG_PID))
+            }
         }
     }
 }
@@ -799,6 +916,51 @@ pub const PROGRAMMING: &[Programming] = &[
         alternate: None,
     },
     Programming {
+        board: "st-nucleo-f091rc",
+        aot_target: None,
+        programmer: Programmer::StlinkOnboard {
+            family: StFamily::F0,
+            probe_id: lamella_stlink::product_id::V2_1,
+        },
+        alternate: None,
+    },
+    Programming {
+        board: "st-stm32072b-eval",
+        aot_target: None,
+        programmer: Programmer::StlinkOnboard {
+            family: StFamily::F0,
+            probe_id: lamella_stlink::product_id::V2,
+        },
+        alternate: None,
+    },
+    Programming {
+        board: "st-nucleo-f429zi",
+        aot_target: None,
+        programmer: Programmer::StlinkOnboard {
+            family: StFamily::F4,
+            probe_id: lamella_stlink::product_id::V2_1,
+        },
+        alternate: None,
+    },
+    Programming {
+        board: "st-nucleo-f439zi",
+        aot_target: None,
+        programmer: Programmer::StlinkOnboard {
+            family: StFamily::F4,
+            probe_id: lamella_stlink::product_id::V2_1,
+        },
+        alternate: None,
+    },
+    Programming {
+        board: "st-stm32f429i-disco",
+        aot_target: None,
+        programmer: Programmer::StlinkOnboard {
+            family: StFamily::F4,
+            probe_id: lamella_stlink::product_id::V2_1,
+        },
+        alternate: None,
+    },
+    Programming {
         board: "microchip-sam-d21-xplained-pro",
         aot_target: None,
         programmer: Programmer::EdbgOnboard {
@@ -941,7 +1103,40 @@ pub const PROGRAMMING: &[Programming] = &[
         },
         alternate: None,
     },
+    Programming {
+        board: "espressif-esp32-c6-devkitc-1",
+        aot_target: None,
+        programmer: Programmer::EspUsbJtag { chip: &lamella_esp_chip::ESP32_C6, flash: ESP32_C6_DEVKITC_1_FLASH },
+        alternate: Some(Programmer::EspRomSerial { chip: &lamella_esp_chip::ESP32_C6, flash: ESP32_C6_DEVKITC_1_FLASH }),
+    },
+    Programming {
+        board: "espressif-esp32-s31-function-coreboard-1",
+        aot_target: None,
+        programmer: Programmer::EspUsbJtag { chip: &lamella_esp_chip::ESP32_S31, flash: ESP32_S31_FUNCTION_COREBOARD_1_FLASH },
+        alternate: Some(Programmer::EspRomSerial { chip: &lamella_esp_chip::ESP32_S31, flash: ESP32_S31_FUNCTION_COREBOARD_1_FLASH }),
+    },
 ];
+
+/// The ESP32-C6-DevKitC-1's flash: 8 MB, the board's `[[memory]]` flash region, in DIO at 40 MHz.
+///
+/// The board's documents name the size alone. The chip's ROM starts a program in place by its direct
+/// boot, which reads no image header, so the mode and the clock change no byte of an image for this
+/// board.
+const ESP32_C6_DEVKITC_1_FLASH: lamella_esp_image::FlashSettings = lamella_esp_image::FlashSettings {
+    mode: lamella_esp_image::SpiMode::Dio,
+    size: lamella_esp_image::FlashSize::Mb8,
+    frequency_mhz: 40,
+};
+
+/// The ESP32-S31-Function-CoreBoard-1's flash: 16 MB, the board's `[[memory]]` flash region, in DIO at
+/// 80 MHz, as the headers of the board's factory image ask the chip's ROM for it.
+///
+/// The first stage's header carries the mode and the clock, and the first stage maps the 16 MB.
+const ESP32_S31_FUNCTION_COREBOARD_1_FLASH: lamella_esp_image::FlashSettings = lamella_esp_image::FlashSettings {
+    mode: lamella_esp_image::SpiMode::Dio,
+    size: lamella_esp_image::FlashSize::Mb16,
+    frequency_mhz: 80,
+};
 /// Whether `lamella flash` can write `board`, for the `boards` listing's coverage column.
 #[must_use]
 pub fn can_flash(board: &str) -> bool {
@@ -1026,6 +1221,10 @@ pub fn selector_for(
                 "--dfu was given no serial number. A system bootloader over USB DFU is named by its USB serial \
                  number."
             }
+            Programmer::EspRomSerial { .. } | Programmer::EspUsbJtag { .. } => {
+                "--probe was given no serial number. The chip's USB-Serial-JTAG controller is named by its USB \
+                 serial number, which is the chip's MAC address."
+            }
             _ => "--probe was given no serial number. A probe is named by its USB serial number, as `lamella \
                   devices` lists it.",
         }
@@ -1061,29 +1260,45 @@ Name the drive with --volume <name>."
             (Some(_), _) => Err(
                 "--probe names a debug probe, and --via volume sends this write to the part's \
 system bootloader over USB DFU.\n\n\
-Name the bootloader with --dfu <serial> when several are attached, or leave out --via volume to \
+Name the bootloader with --dfu <serial-number> when several are attached, or leave out --via volume to \
 write over the probe."
                     .to_owned(),
             ),
             (None, Some(_)) => Err(
                 "--volume names a bootloader drive, and this write goes to the part's system bootloader \
 over USB DFU, which presents none.\n\n\
-Name the bootloader with --dfu <serial> when several are attached, or ask for the probe route \
+Name the bootloader with --dfu <serial-number> when several are attached, or ask for the probe route \
 with --via probe."
                     .to_owned(),
             ),
             (None, None) => Ok(device.map(str::to_owned)),
         },
+        Programmer::EspRomSerial { .. } | Programmer::EspUsbJtag { .. } => {
+            let other = match (volume, device) {
+                (Some(_), _) => Some(("--volume", "a bootloader drive")),
+                (None, Some(_)) => Some(("--dfu", "a system bootloader over USB DFU")),
+                (None, None) => None,
+            };
+            match other {
+                Some((option, names)) => Err(format!(
+                    "{option} names {names}, and this write goes over the chip's own USB-Serial-JTAG \
+controller, which presents none.\n\n\
+Leave out {option}. Name the controller with --probe <serial-number> when several are attached: its USB \
+serial number is the chip's MAC address."
+                )),
+                None => Ok(probe.map(str::to_owned)),
+            }
+        }
         _ => match (volume, device) {
             (Some(_), _) => Err(
                 "--volume names a bootloader drive, and this write goes over a PROBE.\n\n\
-Leave out --volume to write over the probe, naming it with --probe <serial> when several are \
+Leave out --volume to write over the probe, naming it with --probe <serial-number> when several are \
 attached. On a board that has a bootloader drive, --via volume asks for the drive."
                     .to_owned(),
             ),
             (None, Some(_)) => Err(
                 "--dfu names a system bootloader over USB DFU, and this write goes over a PROBE.\n\n\
-Name the probe with --probe <serial>."
+Name the probe with --probe <serial-number>."
                     .to_owned(),
             ),
             (None, None) => Ok(probe.map(str::to_owned)),
@@ -1097,53 +1312,95 @@ Name the probe with --probe <serial>."
 /// in BOOTSEL -- and there is nothing readable that says otherwise. Choosing for the reader in
 /// that state is the same mistake as picking between two mounted volumes, and its wrong outcome is
 /// the same: somebody else's board takes the program and every layer reports success. The one
-/// other way to the probe route is a probe named by its serial, which [`route_for_request`] takes.
+/// other way to the probe route is a probe named by its serial number, which [`route_for_request`]
+/// takes.
+///
+/// `--via` names the route to take: `volume` the board's bootloader drive, or its system bootloader
+/// over USB DFU; `probe` its probe route, which may be its own; and `serial-port` a chip ROM's route
+/// over a serial port. A board without the route named refuses it, naming the routes it has. A board
+/// whose one route is a probe refuses `--via probe` too, saying there is nothing to choose between.
 ///
 /// # Errors
-/// An unknown value, or `probe` on a board with no probe route -- worded apart, because "you typed
+/// An unknown value, or a route the board does not have -- worded apart, because "you typed
 /// something I do not know" and "this board cannot do that" send a reader to different places.
 pub fn route_for(row: &Programming, via: Option<&str>) -> Result<Programmer, String> {
     match via.map(str::trim) {
         None | Some("") => Ok(row.programmer),
-        Some("volume") => Ok(row.programmer),
-        Some("probe") => row.alternate.ok_or_else(|| {
-            if row.programmer.writes_over_a_probe() {
-                return format!(
-                    "{} has exactly one route and it is ALREADY a probe:\n{}.\n\n\
---via chooses between two routes and this board has one, so there is nothing to select.\n\
-Omit it and the write goes over a probe either way.",
+        Some("volume") => match std::iter::once(row.programmer)
+            .chain(row.alternate)
+            .find(|route| matches!(route, Programmer::Uf2Volume { .. } | Programmer::StDfu { .. }))
+        {
+            Some(drive) => Ok(drive),
+            None => Err(match row.alternate {
+                Some(alternate) => format!(
+                    "{} has no bootloader drive, so --via volume cannot be honored.\n\n\
+It is written by {}, and with --via {} by {}.",
+                    row.board,
+                    row.programmer.description(),
+                    selecting_word(alternate),
+                    alternate.description()
+                ),
+                None => format!(
+                    "{} has no bootloader drive, so --via volume cannot be honored.\n\n\
+Its one route is {}. Leave out --via, and the write goes that way.",
                     row.board,
                     row.programmer.description()
-                );
-            }
-            format!(
-                "{} has no probe route in this build, so --via probe cannot be honored.\n\n\
-It is written by {}. A route that does not exist is refused here rather than attempted,\n\
-because a probe attached to this board would connect and then fail at the chip.",
+                ),
+            }),
+        },
+        Some("serial-port") => std::iter::once(row.programmer)
+            .chain(row.alternate)
+            .find(|route| matches!(route, Programmer::EspRomSerial { .. }))
+            .ok_or_else(|| {
+                format!(
+                    "{} has no route through a serial port in this build, so --via serial-port cannot be honored.\n\n\
+It is written by {}. --via serial-port writes through an Espressif chip's ROM, over the serial port\n\
+of the chip's own USB-Serial-JTAG controller.",
+                    row.board,
+                    row.programmer.description()
+                )
+            }),
+        Some("probe") => match row.alternate {
+            Some(alternate) if alternate.writes_over_a_probe() => Ok(alternate),
+            Some(_) if row.programmer.writes_over_a_probe() => Ok(row.programmer),
+            Some(_) => Err(no_probe_route(row)),
+            None if row.programmer.writes_over_a_probe() => Err(format!(
+                "{} has exactly one route and it is ALREADY a probe:\n{}.\n\n\
+--via chooses between two routes and this board has one, so there is nothing to select.\n\
+Omit it and the write goes over a probe either way.",
                 row.board,
                 row.programmer.description()
-            )
-        }),
+            )),
+            None => Err(no_probe_route(row)),
+        },
         Some(other) => {
             let mut message = format!(
-                "--via takes `probe` or `volume`, not `{other}`.
+                "--via takes `probe`, `volume` or `serial-port`, not `{other}`.
 
 "
             );
             message.push_str(
-                "  volume   copy the image to the bootloader drive. Needs no probe, and
+                "  volume       copy the image to the bootloader drive. Needs no probe, and
 ",
             );
             message.push_str(
-                "           CANNOT read the flash back to check it.
+                "               CANNOT read the flash back to check it.
 ",
             );
             message.push_str(
-                "  probe    write over an attached SWD probe, which reads every byte back
+                "  probe        write over a debug probe, which reads every byte back and
 ",
             );
             message.push_str(
-                "           and compares it.
+                "               compares it.
+",
+            );
+            message.push_str(
+                "  serial-port  write through the chip's ROM over its own USB serial port.
+",
+            );
+            message.push_str(
+                "               Needs no probe, and compares the ROM's MD5 of what it wrote.
 
 ",
             );
@@ -1153,18 +1410,50 @@ because a probe attached to this board would connect and then fail at the chip."
     }
 }
 
+/// The refusal of `--via probe` on `row`, a board none of whose routes is a probe.
+fn no_probe_route(row: &Programming) -> String {
+    format!(
+        "{} has no probe route in this build, so --via probe cannot be honored.\n\n\
+It is written by {}. A route that does not exist is refused here rather than attempted,\n\
+because a probe attached to this board would connect and then fail at the chip.",
+        row.board,
+        row.programmer.description()
+    )
+}
+
+/// The `--via` value that selects `route` on a board that has it as one of two.
+fn selecting_word(route: Programmer) -> &'static str {
+    match route {
+        Programmer::Uf2Volume { .. } | Programmer::StDfu { .. } => "volume",
+        Programmer::EspRomSerial { .. } => "serial-port",
+        Programmer::MicrobitV1Daplink
+        | Programmer::MicrobitV2Daplink
+        | Programmer::Rp2350Probe { .. }
+        | Programmer::Rp2040Probe { .. }
+        | Programmer::StlinkOnboard { .. }
+        | Programmer::EdbgOnboard { .. }
+        | Programmer::SamExternalProbe { .. }
+        | Programmer::StExternalProbe { .. }
+        | Programmer::EspUsbJtag { .. } => "probe",
+    }
+}
+
 /// Which route to write by, from everything a write names: `--via`, and the probe (`--probe`),
 /// drive (`--volume`) or system bootloader (`--dfu`) it names.
 ///
-/// **A PROBE NAMED BY ITS SERIAL SELECTS THE PROBE ROUTE, AND NOTHING ELSE DOES WITHOUT `--via`.**
-/// [`route_for`] keeps the probe route out of every default because a board in its bootloader and
-/// a board wired to a probe may be two different boards. A serial settles that: it names the
-/// probe, and so the board wired to it. So on a board whose own route is its bootloader drive,
-/// `--probe <serial>` alone writes over that probe. `LAMELLA_PROBE_SERIAL` does not select it: the
-/// variable says which probe to open whenever one is opened, and it says nothing about whether
-/// this write goes over a probe. `--via volume` still sends a write to the drive.
+/// **A PROBE NAMED BY ITS SERIAL NUMBER SELECTS THE PROBE ROUTE, AND NOTHING ELSE DOES WITHOUT
+/// `--via`.** [`route_for`] keeps the probe route out of every default because a board in its
+/// bootloader and a board wired to a probe may be two different boards. A serial number settles
+/// that: it names the probe, and so the board wired to it. So on a board whose own route is its
+/// bootloader drive, `--probe <serial-number>` alone writes over that probe. `LAMELLA_PROBE_SERIAL`
+/// does not select it: the variable says which probe to open whenever one is opened, and it says
+/// nothing about whether this write goes over a probe. `--via volume` still sends a write to the
+/// drive.
 ///
-/// A board whose own route is already a probe takes it, and the serial says which probe.
+/// A board whose own route is already a probe takes it, and the serial number says which probe. On
+/// an Espressif board both routes go through the chip's own USB-Serial-JTAG controller, and
+/// `--probe` names that controller on either: alone it takes the chip's JTAG, and with
+/// `--via serial-port` the chip's ROM.
 ///
 /// # Errors
 /// Whatever [`route_for`] refuses for `via`; a probe named on a board with no probe route; and a
@@ -1407,6 +1696,12 @@ pub fn prepare_image(
             return Ok(Prepared { bytes, read, wrapped: None, window: None, regions: Vec::new() });
         }
     }
+    if let Some(chip) = route.esp_chip()
+        && let Some(flash) = route.esp_flash()
+        && extension.as_deref() == Some("elf")
+    {
+        return esp_boot_image(path, row, chip, flash, placement);
+    }
     let external = external_flash_for(row, route);
     let (artifact, window) = match external {
         _ if extension.as_deref() == Some("uf2") => (uf2_image(path, row, placement)?, None),
@@ -1448,6 +1743,41 @@ pub fn prepare_image(
     })
 }
 
+/// The linked program at `path`, laid out to run in place from `flash`, the flash of `row`'s board,
+/// as `chip` starts such a program: by its ROM's direct boot, or behind the first stage its row
+/// holds. It is written at the flash offset `placement` gives.
+///
+/// # Errors
+/// A file that cannot be read, a program that breaks a rule of the image (each refusal names the
+/// rule), an image the ROM would boot from another offset, and one larger than the board's flash.
+fn esp_boot_image(
+    path: &std::path::Path,
+    row: &Programming,
+    chip: &'static lamella_esp_chip::EspChip,
+    flash: lamella_esp_image::FlashSettings,
+    placement: &placement::Placement,
+) -> Result<Prepared, String> {
+    let elf = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let image = lamella_esp_image::build(chip, &elf, lamella_esp_image::Form::InPlace(flash))
+        .map_err(|why| format!("{} does not lay out as an image the {} boots: {why}", path.display(), chip.name))?;
+    if image.flash_offset != placement.base() {
+        return Err(format!(
+            "the {} boots its image from flash offset {:#x}, and this write puts an image at {:#x}.",
+            chip.name,
+            image.flash_offset,
+            placement.base()
+        ));
+    }
+    refuse_unless_it_fits(row.board, &image.bytes, placement)?;
+    let behind_a_first_stage = chip.boot.is_some_and(|boot| boot.direct_boot.is_none() && boot.first_stage.is_some());
+    let read = if behind_a_first_stage {
+        format!("{} B of ELF, laid out behind the {}'s first stage", image.bytes.len(), chip.name)
+    } else {
+        format!("{} B of ELF, laid out as the {}'s direct-boot image", image.bytes.len(), chip.name)
+    };
+    Ok(Prepared { bytes: image.bytes, read, wrapped: None, window: None, regions: Vec::new() })
+}
+
 /// The region files `files`, read for a write through `route` to `row`'s board beside `image`, the
 /// image [`prepare_image`] read for the same write when there is one: each checked against its record
 /// and placed where the board's facts keep a flash region, in order of address. Nothing is opened.
@@ -1473,9 +1803,10 @@ pub fn prepare_regions(
             route.description()
         ));
     }
+    let base = route.flash_base()?;
     let mut read = files
         .iter()
-        .map(|file| region::read_region(file, row.board, route.flash_base()))
+        .map(|file| region::read_region(file, row.board, base))
         .collect::<Result<Vec<_>, _>>()?;
     read.sort_by_key(|file| file.span.base);
     let end_of = |span: &region::RegionSpan| u64::from(span.base) + span.bytes.len() as u64;
@@ -1605,13 +1936,12 @@ fn window_half(
 ///
 #[must_use]
 pub fn wrap_for_route(route: Programmer, image: &[u8]) -> Option<(Vec<u8>, String)> {
-    let Some(crate::artifact::Format::Uf2 { family }) = route.required_format() else {
+    let Programmer::Uf2Volume { family, base } = route else {
         return None;
     };
     if is_uf2(image) {
         return None;
     }
-    let base = route.flash_base();
     let wrapped = crate::artifact::Format::Uf2 { family }.render(image, base);
     let line = format!("wrapped {} B as UF2 at {base:#010x} (family {family:#010x})", image.len());
     Some((wrapped, line))
@@ -1795,11 +2125,11 @@ fn write_with(
                 base,
             };
             return crate::backends::write_rp2350(
-                |clock_hz, d8h, say| {
+                |clock_hz, earlier, say| {
                     let (dap, idcode) = open_rp2350(&selector, probe, programmer, clock_hz)?;
                     let mut backend = crate::backends::Rp2350Probe::new(dap, idcode, RP2350_SETTLES)
                         .erasing(erase)
-                        .remembering(*d8h)
+                        .remembering(earlier.clone())
                         .saying(&mut *say);
                     let written = lamella_flash_backend::flash(
                         &mut backend,
@@ -1807,7 +2137,7 @@ fn write_with(
                         lamella_flash_backend::VerifyPolicy::ReadBack,
                         allow,
                     );
-                    *d8h = backend.remembered();
+                    *earlier = backend.remembered();
                     written.map_err(|why| crate::backends::rp2350_failure(why, clock_hz))
                 },
                 say,
@@ -1898,6 +2228,43 @@ fn write_with(
             }
             let dfu = crate::dfu::DfuSe::new(pipe, functional.transfer_size);
             let mut backend = crate::backends::StDfu::new(dfu, family.plan(), bootloader);
+            return lamella_flash_backend::flash(
+                &mut backend,
+                &image,
+                lamella_flash_backend::VerifyPolicy::ReadBack,
+                allow,
+            )
+            .map_err(|why| why.to_string());
+        }
+        Programmer::EspRomSerial { chip, flash: board_flash } => {
+            let facts = crate::esp::serial_route_facts(chip).map_err(nothing_written)?;
+            let (port, mac) = crate::esp::open_serial_port(probe)?;
+            let mut backend = crate::esp::EspRomSerial::new(
+                port,
+                chip,
+                facts,
+                lamella_esp_serial::Connector::ChipUsbSerial,
+                lamella_esp_serial::FlashParams::serial_nor(board_flash.size.bytes()),
+                Some(mac),
+            );
+            let written = lamella_flash_backend::flash(
+                &mut backend,
+                &image,
+                lamella_flash_backend::VerifyPolicy::ReadBack,
+                allow,
+            );
+            if let Some(took) = backend.declaration_answered_in() {
+                say(&format!(
+                    "the ROM answered the write's declaration in {} ms",
+                    took.as_millis()
+                ));
+            }
+            return written.map_err(|why| why.to_string());
+        }
+        Programmer::EspUsbJtag { chip, flash: board_flash } => {
+            let (boot, flash) = crate::esp::jtag_route_facts(chip).map_err(nothing_written)?;
+            let (target, mac) = crate::esp::open_usb_jtag(probe, chip, flash)?;
+            let mut backend = crate::esp::EspJtag::new(target, boot, board_flash.size.bytes(), Some(mac));
             return lamella_flash_backend::flash(
                 &mut backend,
                 &image,
@@ -2072,7 +2439,7 @@ pub fn write_regions(
     match (image, regions) {
         (Some(image), []) => {
             let report = write_scoped(programmer, placement, image, probe, allow, say)?;
-            Ok(region::RegionsReport { image: Some(report), image_held: false, part: None, regions: Vec::new() })
+            Ok(region::RegionsReport { image: Some(report), part: None, regions: Vec::new() })
         }
         (None, []) => Err(String::from("there is nothing to write: no image and no region.")),
         (_, [_, ..]) if matches!(programmer, Programmer::Uf2Volume { family: RP2350_UF2_FAMILY, .. }) => {
@@ -2220,14 +2587,14 @@ fn write_rp2350_regions(
     let erase = if route.block_erase { Erase::Blocks } else { Erase::Sectors };
     let selector = lamella_probe::Selector::named_or_environment(probe);
     let (identity, mechanism, written) = crate::backends::write_rp2350_for(
-        |clock_hz, d8h, say| {
+        |clock_hz, earlier, say| {
             let (dap, idcode) = open_rp2350(&selector, probe, route.programmer, clock_hz)?;
             let mut backend = crate::backends::Rp2350Probe::new(dap, idcode, RP2350_SETTLES)
                 .erasing(erase)
-                .remembering(*d8h)
+                .remembering(earlier.clone())
                 .saying(&mut *say);
             let written = backend.write_spans(&spans, &keep, allow);
-            *d8h = backend.remembered();
+            *earlier = backend.remembered();
             let mechanism = lamella_flash_backend::FlashBackend::mechanism(&backend);
             written
                 .map(|(identity, written)| (identity, mechanism, written))
@@ -2252,8 +2619,7 @@ fn rp2350_report(
     order: &[Piece],
     written: &[lamella_cmsis_dap_rp2350::SpanWrite],
 ) -> Result<region::RegionsReport, String> {
-    let mut report =
-        region::RegionsReport { image: None, image_held: false, part: Some(identity.clone()), regions: Vec::new() };
+    let mut report = region::RegionsReport { image: None, part: Some(identity.clone()), regions: Vec::new() };
     for (piece, write) in order.iter().zip(written) {
         match *piece {
             Piece::Image => {
@@ -2262,9 +2628,9 @@ fn rp2350_report(
                     identity: identity.clone(),
                     base,
                     bytes: image.map_or(0, <[u8]>::len),
+                    held: write.held(),
                     verification: lamella_flash_backend::Verification::ReadBack,
                 });
-                report.image_held = write.sectors_erased == 0 && write.bytes_programmed == 0;
             }
             Piece::Region(index) => {
                 let region = &regions[index];
@@ -2281,7 +2647,7 @@ fn rp2350_report(
                         hex_of(&region.sha256)
                     ));
                 }
-                let outcome = if write.sectors_erased == 0 && write.bytes_programmed == 0 {
+                let outcome = if write.held() {
                     region::RegionOutcome::Held
                 } else {
                     region::RegionOutcome::Written { sectors: write.sectors_erased, bytes: write.bytes_programmed }
@@ -2480,7 +2846,7 @@ pub fn external_probe_for(serial: &str, devices: &[UsbDevice]) -> Result<Externa
         }
         [device] if device.speaks_cmsis_dap => Ok(ExternalProbe::CmsisDap),
         [device] => {
-            let mut message = format!("the device reporting the serial `{serial}` is ");
+            let mut message = format!("the device reporting the serial number `{serial}` is ");
             message.push_str(&describe_usb_device(device));
             message.push_str(", which is neither an ST-LINK nor a CMSIS-DAP probe, so this route ");
             message.push_str("cannot drive it.");
@@ -2488,7 +2854,7 @@ pub fn external_probe_for(serial: &str, devices: &[UsbDevice]) -> Result<Externa
         }
         several => {
             let mut message = format!(
-                "the serial `{serial}` is reported by {} devices, so it names none of them:\n",
+                "the serial number `{serial}` is reported by {} devices, so it names none of them:\n",
                 several.len()
             );
             for device in several {
@@ -2573,7 +2939,7 @@ fn describe_stlink_choice(error: lamella_probe_core::ProbeError) -> String {
             }
             message.push_str(
                 "
-Name one with --probe <serial>, or set LAMELLA_PROBE_SERIAL.
+Name one with --probe <serial-number>, or set LAMELLA_PROBE_SERIAL.
 ",
             );
             message.push_str(
@@ -2631,7 +2997,7 @@ pub fn describe_probe_choice(
             }
             message.push_str(
                 "
-Name one with --probe <serial>, or set LAMELLA_PROBE_SERIAL.
+Name one with --probe <serial-number>, or set LAMELLA_PROBE_SERIAL.
 ",
             );
             message.push_str(
@@ -2647,11 +3013,11 @@ Name one with --probe <serial>, or set LAMELLA_PROBE_SERIAL.
             let given_serial = named.map(|given| lamella_probe_core::selection::serial_named(given.trim()));
             let mut message = match selector.serial.as_deref() {
                 Some(serial) if given_serial.is_some_and(|given| given.eq_ignore_ascii_case(serial)) => {
-                    format!("no attached probe has the serial `{serial}`, which --probe named.
+                    format!("no attached probe has the serial number `{serial}`, which --probe named.
 ")
                 }
                 Some(serial) => {
-                    let mut message = format!("no attached probe has the serial `{serial}`, which ");
+                    let mut message = format!("no attached probe has the serial number `{serial}`, which ");
                     message.push_str(lamella_probe::PROBE_SERIAL_ENV);
                     message.push_str(" names.
 Correct or unset it, or name the probe with --probe.
@@ -2665,10 +3031,10 @@ Correct or unset it, or name the probe with --probe.
                     message
                 }
             };
-            message.push_str("`lamella devices` lists every attached probe with its serial.");
+            message.push_str("`lamella devices` lists every attached probe with its serial number.");
             let st_route = matches!(programmer, Programmer::StExternalProbe { .. });
             if st_route && selector.serial.is_none() {
-                message.push_str("\nAn ST-LINK is used only when its serial is named.");
+                message.push_str("\nAn ST-LINK is used only when its serial number is named.");
             }
             if programmer.has_bootloader_volume_route() {
                 message.push_str("
@@ -2775,6 +3141,13 @@ pub fn cannot_write(board: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lamella_esp_image::{FlashSettings, FlashSize, SpiMode};
+
+    /// The ESP32-C6-DevKitC-1's flash, as its row gives it: 8 MB, in DIO at 40 MHz.
+    const C6_DEVKITC_1_FLASH: FlashSettings = FlashSettings { mode: SpiMode::Dio, size: FlashSize::Mb8, frequency_mhz: 40 };
+
+    /// The ESP32-S31-Function-CoreBoard-1's flash, as its row gives it: 16 MB, in DIO at 80 MHz.
+    const S31_COREBOARD_1_FLASH: FlashSettings = FlashSettings { mode: SpiMode::Dio, size: FlashSize::Mb16, frequency_mhz: 80 };
 
     /// A write stopped partway leaves the probe holding a reply nobody read, and the next open's
     /// first command times out while the one after that works -- measured on a 32F746GDISCOVERY's
@@ -3098,7 +3471,7 @@ mod tests {
         );
     }
 
-    /// **A PROBE NAMED BY ITS ID, `probe:<serial>`, IS REFUSED AS THE `--probe` THAT NAMED IT**, in
+    /// **A PROBE NAMED BY ITS ID, `probe:<serial-number>`, IS REFUSED AS THE `--probe` THAT NAMED IT**, in
     /// either case: the id is what a device list prints, and a refusal that blamed
     /// `LAMELLA_PROBE_SERIAL` sent the reader to correct a variable nobody set.
     #[test]
@@ -3230,7 +3603,7 @@ mod tests {
         let onboard = Programmer::StlinkOnboard { family: StFamily::H7, probe_id: 0x374e };
         assert!(route.writes_over_a_probe(), "a probe route, so --via probe is already answered");
         assert_eq!(route.usb_identity(), None, "nothing is soldered on, so there is nothing to filter");
-        assert_eq!(route.flash_base(), StFamily::H7.plan().flash_base);
+        assert_eq!(route.flash_base(), Ok(StFamily::H7.plan().flash_base));
         assert_eq!(route.required_format(), None, "a probe takes raw bytes");
         assert_eq!(route.units(64), onboard.units(64), "the same plan counts the same granule");
         assert!(route.description().contains("external"), "{}", route.description());
@@ -3284,6 +3657,62 @@ mod tests {
                 "{name}: and a UF2 is never wrapped a second time"
             );
         }
+    }
+
+    /// A linked RV32 program, entered at `entry`, with one `PT_LOAD` at each `(address, bytes)`.
+    fn riscv_elf(entry: u32, segments: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut elf = linked_elf(segments);
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        elf[24..28].copy_from_slice(&entry.to_le_bytes());
+        elf
+    }
+
+    /// **AN ELF FOR AN ESPRESSIF CHIP IS LAID OUT AS THE IMAGE ITS ROM BOOTS**: the direct-boot word
+    /// twice, then the program at its place in the flash, written from offset 0. A `.bin` is written
+    /// as it is, and a program the ROM could not boot is refused, naming the rule it breaks.
+    #[test]
+    fn an_elf_for_an_espressif_chip_is_laid_out_as_the_image_its_rom_boots() {
+        let route = Programmer::EspRomSerial { chip: &lamella_esp_chip::ESP32_C6, flash: C6_DEVKITC_1_FLASH };
+        let row = Programming { board: "espressif-esp32-c6-devkitc-1", aot_target: None, programmer: route, alternate: None };
+        let placement = placed(&row, route);
+        assert_eq!(placement.base(), 0);
+        let jump: &[u8] = &[0x6F, 0, 0, 0];
+        let path = image_file("esp-elf", "program.elf", &riscv_elf(0x4200_0008, &[(0x4200_0008, jump)]));
+        let prepared = prepare_image(&path, &row, route, &placement).expect("a direct-boot program is taken");
+        assert_eq!(prepared.bytes, [0x1D, 0x04, 0xDB, 0xAE, 0x1D, 0x04, 0xDB, 0xAE, 0x6F, 0, 0, 0]);
+        assert_eq!(prepared.read, "12 B of ELF, laid out as the ESP32-C6's direct-boot image");
+        let raw = image_file("esp-bin", "image.bin", &[1, 2, 3, 4]);
+        assert_eq!(prepare_image(&raw, &row, route, &placement).expect("a .bin is taken").bytes, [1, 2, 3, 4]);
+        let three = jump.repeat(3);
+        let elsewhere = image_file("esp-entry", "program.elf", &riscv_elf(0x4200_0010, &[(0x4200_0008, &three)]));
+        let refused = prepare_image(&elsewhere, &row, route, &placement).unwrap_err();
+        assert!(refused.contains("0x42000010") && refused.contains("ESP32-C6"), "{refused}");
+    }
+
+    /// **AN ELF FOR THE ESP32-S31-Function-CoreBoard-1 IS LAID OUT BEHIND THE CHIP's FIRST STAGE**, as
+    /// one image from flash offset `0x2000`, exactly as the image builder lays it out for the board's
+    /// flash. The image starts with the first stage, an image the ROM loads, whose header carries the
+    /// board's flash: DIO, 16 MB and the code `0xF` for 80 MHz. The direct-boot word twice and then
+    /// the program follow from flash offset `0x3000`.
+    #[test]
+    fn an_elf_for_the_s31_coreboard_is_laid_out_behind_its_first_stage() {
+        let row = programmer_for("espressif-esp32-s31-function-coreboard-1").expect("the S31 CoreBoard is routed");
+        let route = row.programmer;
+        let placement = placed(row, route);
+        assert_eq!(placement.base(), 0x2000);
+        let jump: &[u8] = &[0x6F, 0, 0, 0];
+        let elf = riscv_elf(0x4000_3008, &[(0x4000_3008, jump)]);
+        let path = image_file("esp-s31-elf", "program.elf", &elf);
+        let prepared = prepare_image(&path, row, route, &placement).expect("a program in place is taken");
+        let form = lamella_esp_image::Form::InPlace(S31_COREBOARD_1_FLASH);
+        let built = lamella_esp_image::build(&lamella_esp_chip::ESP32_S31, &elf, form).expect("the builder lays it out");
+        assert_eq!(prepared.bytes, built.bytes);
+        assert_eq!(&prepared.bytes[..4], &[0xE9, 0x01, 0x02, 0x4F]);
+        assert_eq!(&prepared.bytes[0x1000..0x100C], &[0x1D, 0x04, 0xDB, 0xAE, 0x1D, 0x04, 0xDB, 0xAE, 0x6F, 0, 0, 0]);
+        assert_eq!(
+            prepared.read,
+            format!("{} B of ELF, laid out behind the ESP32-S31's first stage", prepared.bytes.len())
+        );
     }
 
     /// Over the probe route an ELF is its flat image, because a probe takes raw bytes.
@@ -3650,6 +4079,35 @@ mod tests {
         );
     }
 
+    /// **EVERY BOARD TAKES THE REQUESTS ITS WRITERS MAKE.** A write that names nothing takes the
+    /// board's own route. A write that names a probe by its serial, as the debugger's writer and
+    /// reader, a run's image and `lamella flash --probe` do, takes the board's route over a probe:
+    /// its own, or the one it offers beside a drive or a system bootloader; a board with none refuses
+    /// it. And the word that selects a board's second route selects that route.
+    #[test]
+    fn every_board_takes_the_requests_its_writers_make() {
+        for row in PROGRAMMING {
+            assert_eq!(route_for(row, None), Ok(row.programmer), "{}: nothing named", row.board);
+            let over_a_probe = std::iter::once(row.programmer)
+                .chain(row.alternate)
+                .find(|route| route.writes_over_a_probe());
+            let named = route_for_request(row, None, Some("E6640000000000A1"), None, None);
+            match over_a_probe {
+                Some(route) => assert_eq!(named, Ok(route), "{}: a probe named", row.board),
+                None => assert!(named.is_err(), "{}: a probe named on a board with no route over one", row.board),
+            }
+            if let Some(alternate) = row.alternate {
+                assert_eq!(
+                    route_for(row, Some(selecting_word(alternate))),
+                    Ok(alternate),
+                    "{}: --via {}",
+                    row.board,
+                    selecting_word(alternate)
+                );
+            }
+        }
+    }
+
     /// **A PROBE NAMED BY ITS SERIAL TAKES THE PROBE ROUTE ON A BOARD WHOSE OWN ROUTE IS ITS
     /// BOOTLOADER DRIVE, AND NOTHING ELSE TAKES IT WITHOUT `--via`.** The serial names the probe,
     /// and so the board wired to it. `--via probe` still takes it, and `--via volume` with a probe
@@ -3704,6 +4162,46 @@ mod tests {
         assert_eq!(ask(None, Some("SERIAL01")), Ok(giga.programmer));
     }
 
+    /// **THE STM32F0 BOARDS ARE WRITTEN THROUGH THEIR OWN ST-LINK, BY THE F0 PLAN**, the write the
+    /// debugger takes for them too. Each row names the ST-LINK generation its board's file states: a
+    /// V2-1 on the NUCLEO-F091RC, and a V2 on the STM32072B-EVAL (UM1714).
+    #[test]
+    fn the_f0_boards_are_written_through_their_own_st_link_by_the_f0_plan() {
+        for (board, probe_id) in [
+            ("st-nucleo-f091rc", lamella_stlink::product_id::V2_1),
+            ("st-stm32072b-eval", lamella_stlink::product_id::V2),
+        ] {
+            let row = programmer_for(board).unwrap_or_else(|_| panic!("{board} has no row"));
+            assert_eq!(
+                row.programmer,
+                Programmer::StlinkOnboard { family: StFamily::F0, probe_id },
+                "{board}"
+            );
+            assert_eq!(row.alternate, None, "{board} has one route");
+        }
+    }
+
+    /// **THE STM32F4 BOARDS ARE WRITTEN THROUGH THEIR OWN ST-LINK, BY THE F4 PLAN**, the write the
+    /// debugger takes for them too. All three boards carry an ST-LINK that enumerates as the V2-1
+    /// (`0483:374b`): the two Nucleo-144 boards' V2-1 (UM1974), and the Discovery's V2-B, a V2-1 by
+    /// its USB identity.
+    #[test]
+    fn the_f4_boards_are_written_through_their_own_st_link_by_the_f4_plan() {
+        for board in ["st-nucleo-f429zi", "st-nucleo-f439zi", "st-stm32f429i-disco"] {
+            let row = programmer_for(board).unwrap_or_else(|_| panic!("{board} has no row"));
+            assert_eq!(
+                row.programmer,
+                Programmer::StlinkOnboard {
+                    family: StFamily::F4,
+                    probe_id: lamella_stlink::product_id::V2_1,
+                },
+                "{board}"
+            );
+            assert_eq!(row.alternate, None, "{board} has one route");
+            assert_eq!(row.aot_target, None, "{board}");
+        }
+    }
+
     /// **A PROBE NAMED WITH A DRIVE OR A BOOTLOADER ASKS FOR TWO ROUTES**, and a probe named for a
     /// board with no probe route cannot write it; both are refused before anything is opened, each
     /// saying what to leave out.
@@ -3747,8 +4245,8 @@ mod tests {
 
     /// **`--probe` WITH `--via volume` IS REFUSED ON EVERY BOARD, EACH SAYING WHAT TO LEAVE OUT**:
     /// `--via volume` asks for the board's drive or bootloader and `--probe` for a probe. On a
-    /// board whose own route is a probe, `--via volume` alone selects that probe; with `--probe` the
-    /// pair is refused, saying the board has no drive and to leave out `--via volume`. A `--volume`
+    /// board whose own route is a probe, `--via volume` is refused alone, and with `--probe` the
+    /// pair is refused saying the board has no drive and to leave out `--via volume`. A `--volume`
     /// drive named for such a board is refused the same way, and on a board whose bootloader is DFU
     /// the refusal says where `--via volume` sends the write and which option to leave out.
     #[test]
@@ -3795,6 +4293,43 @@ mod tests {
         }
     }
 
+    /// **`--via volume` ASKS FOR THE BOARD's DRIVE, OR ITS SYSTEM BOOTLOADER OVER USB DFU**, and a board
+    /// that has neither refuses it, naming the routes it has, whether it has one route or two: a
+    /// write the reader sent to a drive never goes over a probe instead.
+    #[test]
+    fn via_volume_is_refused_on_every_board_without_a_drive_naming_the_routes_it_has() {
+        let (mut taken, mut refused) = (0, 0);
+        for row in PROGRAMMING {
+            let routes: Vec<Programmer> = std::iter::once(row.programmer).chain(row.alternate).collect();
+            let drive = routes.iter().copied().find(|route| matches!(route, Programmer::Uf2Volume { .. } | Programmer::StDfu { .. }));
+            match (drive, route_for(row, Some("volume"))) {
+                (Some(drive), Ok(route)) => {
+                    assert_eq!(route, drive, "{}", row.board);
+                    taken += 1;
+                }
+                (None, Err(error)) => {
+                    let opening = format!("{} has no bootloader drive, so --via volume cannot be honored.\n\n", row.board);
+                    assert!(error.starts_with(&opening), "{error}");
+                    for route in &routes {
+                        assert!(error.contains(route.description()), "{}: names {route:?}: {error}", row.board);
+                    }
+                    refused += 1;
+                }
+                (drive, answer) => panic!("{}: a drive {drive:?}, and --via volume answered {answer:?}", row.board),
+            }
+        }
+        assert!(taken > 0 && refused > 0, "{taken} boards took the drive and {refused} refused it");
+        let microbit = programmer_for("bbc-micro-bit-v2").expect("the micro:bit v2");
+        assert_eq!(
+            route_for(microbit, Some("volume")),
+            Err(String::from(
+                "bbc-micro-bit-v2 has no bootloader drive, so --via volume cannot be honored.\n\n\
+                 Its one route is the board's on-board DAPLink probe, over SWD. Leave out --via, and the write \
+                 goes that way."
+            ))
+        );
+    }
+
     /// A system bootloader over DFU is neither a probe nor a drive, so neither of their options can
     /// name one, and each refusal names the option that can; `--dfu` names it, and names nothing
     /// on any other route.
@@ -3804,10 +4339,10 @@ mod tests {
 
         let error =
             selector_for(dfu, Some("SERIAL00"), None, None).expect_err("a bootloader is not a probe");
-        assert!(error.contains("--dfu <serial>"), "and it names the option that IS right: {error}");
+        assert!(error.contains("--dfu <serial-number>"), "and it names the option that IS right: {error}");
 
         let error = selector_for(dfu, None, Some("D:"), None).expect_err("a bootloader is not a drive");
-        assert!(error.contains("--dfu <serial>"), "and it names the option that IS right: {error}");
+        assert!(error.contains("--dfu <serial-number>"), "and it names the option that IS right: {error}");
         assert!(!error.contains("--probe"), "a probe's option names no bootloader: {error}");
 
         assert_eq!(
@@ -3819,7 +4354,7 @@ mod tests {
         let probe = Programmer::Rp2350Probe { base: RP2_XIP_BASE, block_erase: true };
         let error =
             selector_for(probe, None, None, Some("SERIAL00")).expect_err("a probe is not a bootloader");
-        assert!(error.contains("--probe <serial>"), "and it names the option that IS right: {error}");
+        assert!(error.contains("--probe <serial-number>"), "and it names the option that IS right: {error}");
 
         let volume = Programmer::Uf2Volume {
             family: RP2350_UF2_FAMILY,
@@ -4152,20 +4687,184 @@ mod tests {
         }
     }
 
+    /// **BOTH OF THE ESP32-C6 DevKitC-1's ROUTES GO THROUGH THE USB CONNECTOR THAT REACHES THE CHIP's
+    /// OWN USB-SERIAL-JTAG CONTROLLER**, so neither needs hardware the owner lacks, and its default is
+    /// the one that reads every byte back: the chip's own JTAG. `--via serial-port` takes the chip's
+    /// ROM over the same controller's serial port, `--via probe` takes the default, which is already
+    /// the probe route, and `--via volume` is refused, because the board has no drive. A controller
+    /// named with `--probe` takes the JTAG route, and with `--via serial-port` the ROM's. The word
+    /// `serial` alone names no route: it would name a serial port and a USB serial number alike.
     #[test]
-    fn an_unknown_route_explains_the_two_that_exist() {
+    fn the_esp32_c6_is_written_over_its_own_jtag_and_by_its_rom_with_via_serial_port() {
+        let c6 = programmer_for("espressif-esp32-c6-devkitc-1").expect("the ESP32-C6 DevKitC-1 is routed");
+        let chip = &lamella_esp_chip::ESP32_C6;
+        let jtag = Programmer::EspUsbJtag { chip, flash: C6_DEVKITC_1_FLASH };
+        let serial = Programmer::EspRomSerial { chip, flash: C6_DEVKITC_1_FLASH };
+        assert_eq!((c6.programmer, c6.alternate, c6.aot_target), (jtag, Some(serial), None));
+        assert_eq!(route_for(c6, None), Ok(jtag), "the default");
+        assert_eq!(route_for(c6, Some("probe")), Ok(jtag), "the default is the probe route");
+        assert_eq!(route_for(c6, Some("serial-port")), Ok(serial));
+        assert_eq!(route_for(c6, Some(" serial-port ")), Ok(serial), "trimmed, as every value is");
+        let bare = route_for(c6, Some("serial")).expect_err("the word alone is no route");
+        assert!(bare.starts_with("--via takes `probe`, `volume` or `serial-port`, not `serial`."), "{bare}");
+        assert_eq!(
+            route_for(c6, Some("volume")),
+            Err(String::from(
+                "espressif-esp32-c6-devkitc-1 has no bootloader drive, so --via volume cannot be honored.\n\n\
+                 It is written by the chip's own JTAG, over its USB-Serial-JTAG controller, and with --via \
+                 serial-port by the chip's ROM, over the serial port of its USB-Serial-JTAG controller."
+            ))
+        );
+        let mac = Some("9C:CC:01:43:DD:C8");
+        let ask = |via, probe| route_for_request(c6, via, probe, None, None);
+        assert_eq!(ask(None, mac), Ok(jtag), "the controller named: its JTAG");
+        assert_eq!(ask(Some("serial-port"), mac), Ok(serial), "and with --via serial-port, its ROM");
+        assert_eq!(ask(Some("probe"), mac), Ok(jtag));
+        let error = ask(Some("volume"), mac).expect_err("--probe with --via volume");
+        assert!(error.contains("which espressif-esp32-c6-devkitc-1 does not have"), "{error}");
+    }
+
+    /// **`--via serial-port` IS REFUSED BY NAME ON A BOARD THAT HAS NO ROUTE THROUGH A SERIAL PORT**,
+    /// rather than taken as its own route: a bootloader drive, a system bootloader and a debugger are
+    /// not a chip ROM's serial port.
+    #[test]
+    fn a_serial_route_that_does_not_exist_is_refused_rather_than_ignored() {
+        let mut refused = 0;
+        for row in PROGRAMMING {
+            let serial = std::iter::once(row.programmer)
+                .chain(row.alternate)
+                .any(|route| matches!(route, Programmer::EspRomSerial { .. }));
+            if serial {
+                continue;
+            }
+            let error = route_for(row, Some("serial-port")).expect_err("no route through a serial port on this board");
+            let opening =
+                format!("{} has no route through a serial port in this build, so --via serial-port cannot be honored.", row.board);
+            assert!(error.starts_with(&opening), "{error}");
+            assert!(error.contains(row.programmer.description()), "and says how it is written: {error}");
+            refused += 1;
+        }
+        assert!(refused > 0, "no board without a route through a serial port was asked");
+    }
+
+    /// **AN ESPRESSIF ROUTE CARRIES ITS BOARD's FLASH, AND THE BOARD's FACTS STATE ITS SIZE TOO**: the
+    /// serial route tells the ROM the size, the JTAG route bounds an image by it, and an image's header
+    /// asks the ROM for the flash's mode and clock, while every other check reads the board's
+    /// `[[memory]]` flash region. So the size is held equal to that region, and the clock to one the
+    /// chip's row gives a header code for.
+    #[test]
+    fn an_espressif_routes_flash_is_its_boards_flash_region_at_a_clock_its_chip_lists() {
+        let mut checked = 0;
+        for row in PROGRAMMING {
+            for route in std::iter::once(row.programmer).chain(row.alternate) {
+                let (Programmer::EspRomSerial { chip, flash } | Programmer::EspUsbJtag { chip, flash }) = route else {
+                    continue;
+                };
+                let (table, _) = catalog::resolve(row.board).expect("every routed board resolves");
+                assert_eq!(i64::from(flash.size.bytes()), table.xip_flash(), "{}: {route:?}", row.board);
+                let boot = chip.boot.expect("the row of every chip a board names says how its ROM boots");
+                assert!(
+                    boot.flash_frequencies.iter().any(|clock| clock.mhz == flash.frequency_mhz),
+                    "{}: {route:?}: the {}'s row gives no header code for {} MHz",
+                    row.board,
+                    chip.name,
+                    flash.frequency_mhz
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "only {checked} Espressif routes were checked");
+    }
+
+    /// **THE ESP32-S31-Function-CoreBoard-1 IS WRITTEN OVER ITS CHIP's OWN JTAG, OR THROUGH ITS ROM
+    /// OVER ITS SERIAL PORT**, with the board's flash as the headers of its factory image give it:
+    /// 16 MB, in DIO at 80 MHz. The JTAG route is its default and the route through the ROM its
+    /// alternate, as on the ESP32-C6-DevKitC-1, and both place an image at flash offset `0x2000`, where
+    /// the chip's ROM boots one. `--via serial-port` chooses the alternate.
+    #[test]
+    fn the_s31_coreboard_is_written_over_its_own_jtag_or_through_its_rom_over_its_serial_port() {
+        let s31 = programmer_for("espressif-esp32-s31-function-coreboard-1").expect("the S31 CoreBoard is routed");
+        let flash = FlashSettings { mode: SpiMode::Dio, size: FlashSize::Mb16, frequency_mhz: 80 };
+        let jtag = Programmer::EspUsbJtag { chip: &lamella_esp_chip::ESP32_S31, flash };
+        let serial = Programmer::EspRomSerial { chip: &lamella_esp_chip::ESP32_S31, flash };
+        assert_eq!((s31.programmer, s31.alternate, s31.aot_target), (jtag, Some(serial), None));
+        assert_eq!(route_for(s31, None), Ok(jtag), "the default");
+        assert_eq!(route_for(s31, Some("probe")), Ok(jtag), "the default is the probe route");
+        assert_eq!(route_for(s31, Some("serial-port")), Ok(serial), "the alternate");
+        let mac = Some("1C:29:04:D0:C4:58");
+        let ask = |via, probe| route_for_request(s31, via, probe, None, None);
+        assert_eq!(ask(None, mac), Ok(jtag), "the controller named: its JTAG");
+        assert_eq!(ask(Some("serial-port"), mac), Ok(serial), "and with --via serial-port, its ROM");
+        assert_eq!(jtag.flash_base(), Ok(0x2000));
+        assert_eq!(serial.flash_base(), Ok(0x2000));
+    }
+
+    /// **ON AN ESPRESSIF ROUTE THE WRITE GOES OVER THE CHIP's OWN USB-SERIAL-JTAG CONTROLLER**, which
+    /// presents neither a bootloader drive nor a DFU bootloader, so `--volume` and `--dfu` are refused
+    /// saying so, on both routes. The controller is named with `--probe`, by its USB serial number,
+    /// which is the chip's MAC address.
+    #[test]
+    fn on_an_espressif_route_a_drive_or_a_bootloader_is_refused_naming_the_controller() {
+        let chip = &lamella_esp_chip::ESP32_C6;
+        let mac = "9C:CC:01:43:DD:C8";
+        for route in [
+            Programmer::EspUsbJtag { chip, flash: C6_DEVKITC_1_FLASH },
+            Programmer::EspRomSerial { chip, flash: C6_DEVKITC_1_FLASH },
+        ] {
+            assert_eq!(
+                selector_for(route, None, Some("D:"), None),
+                Err(String::from(
+                    "--volume names a bootloader drive, and this write goes over the chip's own \
+                     USB-Serial-JTAG controller, which presents none.\n\n\
+                     Leave out --volume. Name the controller with --probe <serial-number> when several are \
+                     attached: its USB serial number is the chip's MAC address."
+                )),
+                "{route:?}"
+            );
+            assert_eq!(
+                selector_for(route, None, None, Some("SERIAL01")),
+                Err(String::from(
+                    "--dfu names a system bootloader over USB DFU, and this write goes over the chip's \
+                     own USB-Serial-JTAG controller, which presents none.\n\n\
+                     Leave out --dfu. Name the controller with --probe <serial-number> when several are \
+                     attached: its USB serial number is the chip's MAC address."
+                )),
+                "{route:?}"
+            );
+            assert_eq!(selector_for(route, Some(mac), None, None), Ok(Some(mac.to_owned())), "{route:?}");
+            assert_eq!(
+                selector_for(route, Some(" "), None, None),
+                Err(String::from(
+                    "--probe was given no serial number. The chip's USB-Serial-JTAG controller is named \
+                     by its USB serial number, which is the chip's MAC address."
+                )),
+                "{route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_route_explains_the_three_that_exist() {
         let row = PROGRAMMING
             .iter()
             .find(|r| r.board == "raspberrypi-pico-2")
             .expect("listed");
         let error = route_for(row, Some("swd")).expect_err("not a route");
         assert!(
-            error.contains("probe") && error.contains("volume"),
-            "both named: {error}"
+            error.starts_with("--via takes `probe`, `volume` or `serial-port`, not `swd`."),
+            "all three named: {error}"
         );
         assert!(
             error.contains("CANNOT read the flash back"),
             "and the difference that matters is stated, unmangled: {error}"
+        );
+        assert!(
+            error.contains("\n  serial-port  write through the chip's ROM"),
+            "the serial-port route, in the column the other two are in: {error}"
+        );
+        assert!(
+            error.contains("\n  volume       copy the image") && error.contains("\n  probe        write over a debug probe"),
+            "the other two, in the column the longest name sets: {error}"
         );
     }
 
@@ -4358,6 +5057,7 @@ mod tests {
                 | Programmer::StExternalProbe { .. } => "none",
                 Programmer::StDfu { .. } => "none",
                 Programmer::Uf2Volume { .. } => continue,
+                Programmer::EspRomSerial { .. } | Programmer::EspUsbJtag { .. } => "chip-usb-jtag",
             };
             assert_eq!(
                 onboard,
@@ -4580,6 +5280,109 @@ mod tests {
                 "a refused {step} left the line asserted: driven {:?}",
                 probe.driven
             );
+        }
+    }
+
+    /// A chip the table names whose row holds none of the groups a route needs: the ESP32-S31's row,
+    /// with every group stated empty.
+    const NAMED_ONLY: lamella_esp_chip::EspChip =
+        lamella_esp_chip::EspChip { flash: None, boot: None, rom_serial: None, ..lamella_esp_chip::ESP32_S31 };
+
+    /// A chip whose row gives what reaches its flash and not where its ROM boots an image from: the
+    /// ESP32-S31's row with its flash group alone.
+    const FLASH_ONLY: lamella_esp_chip::EspChip =
+        lamella_esp_chip::EspChip { boot: None, rom_serial: None, ..lamella_esp_chip::ESP32_S31 };
+
+    /// **AN ESP32-S31 ROUTE PLACES AN IMAGE AT FLASH OFFSET `0x2000`**, where the chip's ROM boots one,
+    /// on either route.
+    #[test]
+    fn an_s31_route_places_an_image_at_0x2000() {
+        for route in [
+            Programmer::EspUsbJtag { chip: &lamella_esp_chip::ESP32_S31, flash: S31_COREBOARD_1_FLASH },
+            Programmer::EspRomSerial { chip: &lamella_esp_chip::ESP32_S31, flash: S31_COREBOARD_1_FLASH },
+        ] {
+            assert_eq!(route.flash_base(), Ok(0x2000));
+        }
+    }
+
+    /// **AN ESPRESSIF ROUTE WHOSE CHIP's ROW DOES NOT SAY WHERE ITS ROM BOOTS AN IMAGE FROM HAS NO
+    /// FLASH BASE**: asked where an image goes, either route to the ESP32-S31 refuses in a reader's
+    /// words, which every verb that asks passes on.
+    #[test]
+    fn an_espressif_route_whose_chip_does_not_say_where_its_rom_boots_has_no_flash_base() {
+        assert_eq!(NAMED_ONLY.boot, None);
+        for route in [
+            Programmer::EspUsbJtag { chip: &NAMED_ONLY, flash: S31_COREBOARD_1_FLASH },
+            Programmer::EspRomSerial { chip: &NAMED_ONLY, flash: S31_COREBOARD_1_FLASH },
+        ] {
+            assert_eq!(route.flash_base(), Err(String::from("the chip table does not say where the ESP32-S31's ROM boots an image from, so lamella cannot place an image for it")));
+        }
+    }
+
+    /// **EACH ESPRESSIF ROUTE REFUSES A CHIP WHOSE ROW LACKS WHAT IT NEEDS BEFORE IT OPENS ANYTHING**,
+    /// naming every fact the table does not give. The write names a serial number no device carries,
+    /// so a route that went on to open its port or its controller would be refused in other words.
+    #[test]
+    fn each_espressif_route_refuses_a_chip_whose_row_lacks_what_it_needs_before_it_opens_anything() {
+        let placement = placement::Placement::Start { base: 0 };
+        let nobody = Some("00:00:00:00:00:00");
+        let jtag = Programmer::EspUsbJtag { chip: &NAMED_ONLY, flash: S31_COREBOARD_1_FLASH };
+        assert_eq!(
+            write(jtag, &placement, &[0; 4], nobody, &mut |_| {}).map(|_| ()),
+            Err(String::from(
+                "the chip table does not say where the ESP32-S31's ROM boots an image from, and gives the ESP32-S31 no flash pins or routine RAM, so lamella flash cannot write it over JTAG\n\nNothing was written."
+            ))
+        );
+        let flash_only = Programmer::EspUsbJtag { chip: &FLASH_ONLY, flash: S31_COREBOARD_1_FLASH };
+        assert_eq!(
+            write(flash_only, &placement, &[0; 4], nobody, &mut |_| {}).map(|_| ()),
+            Err(String::from(
+                "the chip table does not say where the ESP32-S31's ROM boots an image from, so lamella flash cannot write it over JTAG\n\nNothing was written."
+            ))
+        );
+        let serial = Programmer::EspRomSerial { chip: &NAMED_ONLY, flash: S31_COREBOARD_1_FLASH };
+        assert_eq!(
+            write(serial, &placement, &[0; 4], nobody, &mut |_| {}).map(|_| ()),
+            Err(String::from(
+                "the chip table does not say where the ESP32-S31's ROM boots an image from or how it speaks the serial download protocol, so lamella flash cannot write it through its ROM\n\nNothing was written."
+            ))
+        );
+    }
+
+    /// **A FLASH REGION IS WRITTEN ONLY THROUGH AN RP2350's ROUTES, SO AN ESPRESSIF ROUTE IS REFUSED
+    /// THAT BEFORE IT IS ASKED WHERE AN IMAGE GOES**: a route whose chip's row lacks the boot facts gets
+    /// the regions' refusal, and no file is read.
+    #[test]
+    fn regions_refuse_an_espressif_route_before_it_is_asked_where_an_image_goes() {
+        let row = programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        let route = Programmer::EspUsbJtag { chip: &NAMED_ONLY, flash: S31_COREBOARD_1_FLASH };
+        let missing = [std::path::PathBuf::from("no-such-region-file.bin")];
+        let why = prepare_regions(&missing, row, route, &placement::Placement::Start { base: 0 }, None).unwrap_err();
+        assert!(why.starts_with("a flash region is written only through an RP2350's probe or its BOOTSEL drive"), "{why}");
+    }
+
+    /// **EVERY ROUTE A BOARD ROW NAMES IS WHOLE**: each Espressif route finds every fact it needs in
+    /// its chip's row of the chip table, so no board names a chip its routes would refuse; and each
+    /// route wraps a flat image as a UF2 exactly when the format it requires is a UF2.
+    #[test]
+    fn every_route_a_board_row_names_is_whole() {
+        let flat = [0x13, 0, 0, 0];
+        for row in PROGRAMMING {
+            for route in std::iter::once(row.programmer).chain(row.alternate) {
+                match route {
+                    Programmer::EspRomSerial { chip, .. } => {
+                        let facts = crate::esp::serial_route_facts(chip);
+                        assert!(facts.is_ok(), "{}: {route:?}: {facts:?}", row.board);
+                    }
+                    Programmer::EspUsbJtag { chip, .. } => {
+                        let facts = crate::esp::jtag_route_facts(chip);
+                        assert!(facts.is_ok(), "{}: {route:?}: {facts:?}", row.board);
+                    }
+                    _ => {}
+                }
+                let takes_uf2 = matches!(route.required_format(), Some(crate::artifact::Format::Uf2 { .. }));
+                assert_eq!(wrap_for_route(route, &flat).is_some(), takes_uf2, "{}: {route:?}", row.board);
+            }
         }
     }
 }

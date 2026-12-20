@@ -107,6 +107,8 @@ pub(crate) mod early_errors;
 /// `eval` COMPILES SOURCE AT RUN TIME, so it references the parser. Behind a feature because a
 /// run-time check would keep that reference in every image -- see the module docs.
 #[cfg(feature = "eval")]
+pub(crate) mod dynamic_function;
+#[cfg(feature = "eval")]
 pub(crate) mod eval;
 pub(crate) mod generator;
 pub(crate) mod generator_transform;

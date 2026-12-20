@@ -174,6 +174,7 @@ spelled_enum! {
         "++" => PlusPlus,
         "--" => MinusMinus,
         "??" => QuestionQuestion,
+        "??=" => QuestionQuestionEquals,
         "&&" => AmpersandAmpersand,
         "||" => BarBar,
         "<<" => LessThanLessThan,
@@ -406,12 +407,23 @@ pub struct Token {
     /// parser can see this flag where the text alone reads as the keyword (ECMA-334 5th ed,
     /// 12.8.8.1).
     pub verbatim: bool,
+    /// Whether the identifier's decoded spelling contains formatting characters
+    /// before comparison (ECMA-334 2nd ed 9.4.2, Identifiers).
+    pub has_format_characters: bool,
     /// Whether an integer token uses decimal digits rather than a hexadecimal or binary prefix.
     /// False for other tokens and for tokens synthesized without source spelling.
     pub decimal_integer: bool,
 }
 
 impl Token {
+    /// The early grammar gives specific identifiers a special meaning
+    /// (ECMA-334 2nd ed 9.4.3, Keywords). From ECMA-334 5th ed 7.4.4,
+    /// Keywords, a contextual keyword needs its literal spelling. Removing
+    /// formatting characters for name lookup cannot supply that spelling.
+    pub(crate) fn formatting_precludes_keyword(&self, version: crate::version::LanguageVersion) -> bool {
+        self.has_format_characters && version >= crate::version::LanguageVersion::CSharp5
+    }
+
     /// Creates a token of `kind` covering `span`.
     #[must_use]
     pub fn new(kind: TokenKind, span: Span) -> Token {
@@ -419,6 +431,7 @@ impl Token {
             kind,
             span,
             verbatim: false,
+            has_format_characters: false,
             decimal_integer: false,
         }
     }
@@ -431,6 +444,7 @@ impl Token {
             kind,
             span,
             verbatim,
+            has_format_characters: false,
             decimal_integer: false,
         }
     }
@@ -483,13 +497,11 @@ mod tests {
         }
     }
 
-    /// The table's size, pinned so a stray addition or a lost row is loud. It is NOT the C# 1.0
-    /// operator set alone: `??` is C# 2.0's and the LEXER is what keeps it out of a C# 1 dialect
-    /// (`try_gate_post_1_0_operator`), not its absence from this table, and `::` is C# 2.0's and
-    /// the BINDER gates it. 45 -> 46 when `??` landed, 47 with `=>`, 48 with `::`.
+    /// Count the spellings across all language versions, including those gated by the parser.
     #[test]
-    fn there_are_forty_eight_operators_and_punctuators() {
-        assert_eq!(Punctuator::all().len(), 48);
+    fn the_operator_inventory_includes_coalescing_assignment() {
+        assert_eq!(Punctuator::all().len(), 49);
+        assert_eq!(Punctuator::QuestionQuestionEquals.as_str(), "??=");
     }
 
     #[test]

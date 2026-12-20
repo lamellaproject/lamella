@@ -42,6 +42,9 @@ fn parts(
     interpreter: &mut Interpreter,
     id: ObjectId,
 ) -> Result<(ObjectId, ObjectId), Completion> {
+    if interpreter.stack_is_exhausted() {
+        return Err(interpreter.stack_exhausted());
+    }
     let data = interpreter
         .object(id)
         .proxy
@@ -752,10 +755,9 @@ pub(crate) fn target_of(
     Ok(target)
 }
 
-/// Whether a proxy is a constructor: whether its TARGET is, decided when the proxy was made.
-pub(crate) fn is_constructor(interpreter: &Interpreter, id: ObjectId) -> bool {
-    let Some(data) = interpreter.object(id).proxy.as_ref() else { return false };
-    let Some(target) = data.target else { return false };
-    interpreter.is_constructor(target)
+/// The object whose answer a proxy gives when asked whether it is a constructor: its TARGET.
+/// `None` for a revoked proxy, which has none and is not one.
+pub(crate) fn constructor_target(interpreter: &Interpreter, id: ObjectId) -> Option<ObjectId> {
+    interpreter.object(id).proxy.as_ref().and_then(|data| data.target)
 }
 

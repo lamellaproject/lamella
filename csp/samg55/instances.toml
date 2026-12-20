@@ -6,8 +6,8 @@
 # -- one number, so one field. -1 marks a row with no id, or an id this document does not settle;
 # where it is the second, the row says so.
 #
-# This datasheet contradicts itself about which FLEXCOM carries which peripheral id, and the
-# contradiction is the reason every USART row below carries pid = -1.
+# This datasheet contradicts itself about which FLEXCOM carries which peripheral id, so every
+# USART row below carries pid = -1.
 #
 #     Table 9-1 (Peripheral Identifiers)   id 8 = USART0    id 21 = USART5    id 14 = USART2
 #     Figure 6-1 (Product Mapping)         id 8 = USART5    id 21 = USART2    id 14 = USART3
@@ -114,9 +114,8 @@ block = "flexcom"
 base = 0x40008000
 pid = -1
 
-# The one the SAM G55 Xplained Pro wires its virtual COM port to, and the reason that board binds
-# no UART. Table 9-4 puts TXD6 on PB0 and RXD6 on PB1, both on Peripheral B, so the pads are not
-# in doubt; the id is.
+# Table 9-4 puts TXD6 on PB0 and RXD6 on PB1, both on Peripheral B, so this instance's pads are
+# not in doubt; its peripheral id is.
 [[instances]]
 name = "flexcom6"
 block = "flexcom"

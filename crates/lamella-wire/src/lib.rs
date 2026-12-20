@@ -1589,6 +1589,10 @@ pub mod product_model {
     /// SparkFun IoT RedBoard - RP2350 (RP2350B in the QFN-80 package, 16 MB flash, 8 MB PSRAM, a
     /// Raspberry Pi RM2 radio module), in the Arduino R4 format.
     pub const IOT_REDBOARD_RP2350: u16 = 70;
+    /// Espressif ESP32-S31-Function-CoreBoard-1 (an ESP32-S31-WROOM-3 module: the ESP32-S31, a RISC-V
+    /// chip, with 16 MB of flash beside it). The chip's own USB Serial/JTAG controller presents its
+    /// JTAG and a serial port over one of the board's USB connectors.
+    pub const ESP32_S31_FUNCTION_COREBOARD_1: u16 = 71;
 
     /// The display name for a `product_model` wire value, or `None` for an unrecognized code. This is the one
     /// canonical value -> name map: every surface that displays a board name derives from it rather than
@@ -1669,6 +1673,7 @@ pub mod product_model {
             METRO_RP2350 => "Adafruit Metro RP2350",
             METRO_RP2350_PSRAM => "Adafruit Metro RP2350 with PSRAM",
             IOT_REDBOARD_RP2350 => "SparkFun IoT RedBoard - RP2350",
+            ESP32_S31_FUNCTION_COREBOARD_1 => "Espressif ESP32-S31-Function-CoreBoard-1",
             _ => return None,
         })
     }

@@ -17,37 +17,35 @@ namespace System.Globalization
         private string _longTimePattern;
         private string _fullDateTimePattern;
 
-        private DateTimeFormatInfo() { }
+        // A new instance holds the invariant culture's names, designators, separators and patterns,
+        // as .NET's does; InvariantInfo is one such instance.
+        public DateTimeFormatInfo()
+        {
+            _monthNames = new string[] {
+                "January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December", "" };
+            _abbreviatedMonthNames = new string[] {
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+                "Sep", "Oct", "Nov", "Dec", "" };
+            _dayNames = new string[] {
+                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+            _abbreviatedDayNames = new string[] {
+                "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+            _amDesignator = "AM";
+            _pmDesignator = "PM";
+            _dateSeparator = "/";
+            _timeSeparator = ":";
+            _shortDatePattern = "MM/dd/yyyy";
+            _longDatePattern = "dddd, dd MMMM yyyy";
+            _shortTimePattern = "HH:mm";
+            _longTimePattern = "HH:mm:ss";
+            _fullDateTimePattern = "dddd, dd MMMM yyyy HH:mm:ss";
+        }
 
-        private static readonly DateTimeFormatInfo invariant = CreateInvariant();
+        private static readonly DateTimeFormatInfo invariant = new DateTimeFormatInfo();
 
         public static DateTimeFormatInfo InvariantInfo { get { return invariant; } }
         public static DateTimeFormatInfo CurrentInfo { get { return invariant; } }
-
-        private static DateTimeFormatInfo CreateInvariant()
-        {
-            DateTimeFormatInfo info = new DateTimeFormatInfo();
-            info._monthNames = new string[] {
-                "January", "February", "March", "April", "May", "June", "July", "August",
-                "September", "October", "November", "December", "" };
-            info._abbreviatedMonthNames = new string[] {
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
-                "Sep", "Oct", "Nov", "Dec", "" };
-            info._dayNames = new string[] {
-                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-            info._abbreviatedDayNames = new string[] {
-                "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-            info._amDesignator = "AM";
-            info._pmDesignator = "PM";
-            info._dateSeparator = "/";
-            info._timeSeparator = ":";
-            info._shortDatePattern = "MM/dd/yyyy";
-            info._longDatePattern = "dddd, dd MMMM yyyy";
-            info._shortTimePattern = "HH:mm";
-            info._longTimePattern = "HH:mm:ss";
-            info._fullDateTimePattern = "dddd, dd MMMM yyyy HH:mm:ss";
-            return info;
-        }
 
         public string[] MonthNames { get { return _monthNames; } }
         public string[] AbbreviatedMonthNames { get { return _abbreviatedMonthNames; } }

@@ -1,0 +1,26 @@
+[package]
+name = "lamella-wifi-rp2350"
+version.workspace = true
+edition.workspace = true
+# The radio's driver declares 1.96, so this crate cannot build on the workspace's older floor.
+rust-version = "1.96"
+license.workspace = true
+authors.workspace = true
+description = "The Wi-Fi of an RP2350 board whose CYW43439 radio is on GPIO 23, 24, 25 and 29 (the Raspberry Pi Pico 2 W, the Pimoroni Pico Plus 2 W and Pico LiPo 2 XL W): the radio's driver on the RP2350's PIO, its firmware images and a TCP/IP stack over it, for an interpreter firmware or for a program compiled ahead of time."
+publish = false
+
+[dependencies]
+# The radio's driver, with the RP2350's PIO as the bus it talks to the radio over.
+lamella-wifi-cyw4343x = { path = "../lamella-wifi-cyw4343x", features = ["rp2350-pio"] }
+# The station that makes the driver one network device, and the controller that joins networks with it.
+lamella-wifi-cyw4343x-smoltcp = { path = "../lamella-wifi-cyw4343x-smoltcp" }
+# The TCP/IP stack over the radio, and the two seams a language runtime reaches them through.
+lamella-net-smoltcp = { path = "../lamella-net-smoltcp" }
+lamella-net-core = { path = "../lamella-net-core" }
+
+[build-dependencies]
+# The radio's firmware images, downloaded at a pinned commit and checked against pinned hashes.
+lamella-wifi-images = { path = "../lamella-wifi-images" }
+
+[lints]
+workspace = true

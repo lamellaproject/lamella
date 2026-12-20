@@ -24,6 +24,9 @@ pub mod shared;
 /// A board's radio, as a language runtime reaches it through the backend that carries its frames.
 pub mod wifi;
 
+/// The local ports that a stack chooses by itself, for a connection and for a socket bound to port 0.
+pub mod local_ports;
+
 /// A socket the backend hands out: an index into the backend's own table, opaque to the caller
 /// (which just passes the handle back to identify the socket). Kept distinct from a raw fd so the
 /// seam stays host-agnostic.
@@ -36,6 +39,29 @@ pub enum Interest {
     Read,
     /// Writable -- a pending `connect` has completed, or a full send buffer has drained.
     Write,
+}
+
+/// What the parked threads of a program wait for on one socket. One thread can wait for data while another waits for room
+/// to send, so a backend keeps both for a socket and not the latest of the two.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Interests {
+    read: bool,
+    write: bool,
+}
+
+impl Interests {
+    /// Adds `interest` to what is waited for.
+    pub fn add(&mut self, interest: Interest) {
+        match interest {
+            Interest::Read => self.read = true,
+            Interest::Write => self.write = true,
+        }
+    }
+
+    /// Whether one of the waits has what it waits for, which `is_ready` answers for each.
+    pub fn any(self, mut is_ready: impl FnMut(Interest) -> bool) -> bool {
+        (self.read && is_ready(Interest::Read)) || (self.write && is_ready(Interest::Write))
+    }
 }
 
 /// The outcome of a non-blocking socket operation.
@@ -110,17 +136,24 @@ pub trait NetBackend: core::fmt::Debug {
     fn local_port(&mut self, socket: SocketHandle) -> Option<u16>;
 
     /// Closes a socket or listener and releases its handle.
+    ///
+    /// A thread that waits on the socket has to hear of it. So while the handle is still registered, [`poll`] reports it,
+    /// and what the woken thread then tries again answers [`NetResult::Error`].
+    ///
+    /// [`poll`]: NetBackend::poll
     fn close(&mut self, socket: SocketHandle);
 
-    /// Registers (or updates) the interest a parked thread is waiting on, so the next [`poll`] watches
-    /// `socket` for `interest`. Called by the scheduler when a socket op parks a thread. Re-registers a
-    /// socket that was [`deregister`](NetBackend::deregister)ed after a prior wake.
+    /// Registers the interest a parked thread is waiting on, so the next [`poll`] watches `socket` for
+    /// `interest`. Called by the scheduler when a socket op parks a thread. An interest is added to the
+    /// ones that the socket has already, because another thread may be waiting on it for the other one
+    /// ([`Interests`]). Re-registers a socket that was [`deregister`](NetBackend::deregister)ed after a
+    /// prior wake.
     ///
     /// [`poll`]: NetBackend::poll
     fn register(&mut self, socket: SocketHandle, interest: Interest);
 
-    /// Drops `socket` from the poll-set once the thread parked on it has been woken (the scheduler
-    /// calls this in its reactor wake step). Keeps the poll-set to only sockets with a currently-parked
+    /// Drops `socket` from the poll-set, with all that was waited for on it, once every thread parked on
+    /// it has been woken (the scheduler calls this in its reactor wake step). Keeps the poll-set to only sockets with a currently-parked
     /// waiter, so a stale registration never produces a spurious wake; a later [`register`] re-arms it.
     /// A no-op if the socket is not currently in the poll-set.
     ///

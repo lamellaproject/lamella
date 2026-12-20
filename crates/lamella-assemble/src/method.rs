@@ -5,8 +5,9 @@ use crate::expr::{EmitError, emit_expression, emit_local, emit_ref_argument};
 use crate::frame::{Frame, Slot};
 use crate::tokens::Tokens;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use lamella_binder::bound::OmittedCall;
 use lamella_binder::{
     BoundCatch, BoundExpr, BoundExprKind, BoundLabel, BoundStmt, BoundStmtKind, BoundSwitchLabel, SpecialType,
     TypeSymbol, always_exits, is_const_true,
@@ -91,12 +92,9 @@ struct Labels<'a> {
     source: Option<&'a [u8]>,
 }
 
-/// A `switch` being emitted: each case value's section label (integral and string),
-/// and the default's, so a `goto case`/`goto default` in any section can branch to it.
+/// Holds the instruction label for each section of the switch being emitted.
 struct SwitchContext {
-    cases: Vec<(i64, usize)>,
-    string_cases: Vec<(Box<[u16]>, usize)>,
-    default: Option<usize>,
+    sections: Vec<usize>,
     /// The protected-region depth where the switch was entered, for the same reason
     /// [`LoopContext`] carries one: a `goto case` from inside a `try` leaves it.
     region_depth: usize,
@@ -551,9 +549,7 @@ fn completes_normally(stmt: &BoundStmt) -> bool {
         | Kind::Break
         | Kind::Continue
         | Kind::Goto(_)
-        | Kind::GotoCase(_)
-        | Kind::GotoCaseString(_)
-        | Kind::GotoDefault => false,
+        | Kind::GotoSwitch(_) => false,
         Kind::Block(statements) => statements.iter().all(completes_normally),
         Kind::If {
             then_branch,
@@ -584,6 +580,31 @@ fn completes_normally(stmt: &BoundStmt) -> bool {
     }
 }
 
+/// Whether `block` is one statement of the source that the binder lowered to several, as it lowers a deconstruction.
+/// Each of those has a position and no length, so none has a sequence point, and the debugger takes one step for the
+/// whole statement.
+fn is_one_written_statement(block: &BoundStmt) -> bool {
+    let BoundStmtKind::Block(statements) = &block.kind else {
+        return false;
+    };
+    !block.span.is_empty()
+        && statements.first().is_some_and(|first| first.span.is_empty() && !first.span.is_hidden())
+}
+
+/// A block that spills the receiver of a conditional call or a lock,
+/// like the steps of a deconstruction, belongs to the enclosing scope.
+fn is_lowered_statement(block: &BoundStmt) -> bool {
+    let BoundStmtKind::Block(statements) = &block.kind else {
+        return false;
+    };
+    is_one_written_statement(block) || matches!(
+        statements.first().map(|stmt| &stmt.kind),
+        Some(BoundStmtKind::Local { declarators, .. })
+            if declarators.first().is_some_and(|local|
+                local.name.starts_with("<cond>") || local.name.starts_with("<lock>"))
+    )
+}
+
 fn emit_statement(
     stmt: &BoundStmt,
     frame: &mut Frame,
@@ -591,7 +612,24 @@ fn emit_statement(
     labels: &mut Labels<'_>,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if !matches!(stmt.kind, BoundStmtKind::Block(_) | BoundStmtKind::Empty) {
+    let previous_site = frame.declaration_site.replace(stmt.span);
+    let local_scope = match stmt.kind {
+        BoundStmtKind::Block(_) => !is_lowered_statement(stmt),
+        BoundStmtKind::For { .. }
+        | BoundStmtKind::ForEach { .. }
+        | BoundStmtKind::While { .. }
+        | BoundStmtKind::DoWhile { .. }
+        | BoundStmtKind::Fixed { .. } => true,
+        _ => false,
+    };
+    if local_scope {
+        frame.open_local_scope();
+    }
+    if !matches!(
+        stmt.kind,
+        BoundStmtKind::Block(_) | BoundStmtKind::Empty
+            | BoundStmtKind::Expression(BoundExpr { kind: BoundExprKind::OmittedCall(_), .. })
+    ) {
         let point = if labels.hidden_region || stmt.span.is_hidden() {
             None
         } else {
@@ -609,6 +647,8 @@ fn emit_statement(
                 let point = (!labels.hidden_region).then(|| open_brace_span(stmt));
                 labels.points.push((out.len() as u32, point));
                 out.push(Instruction::simple(Opcode::Nop));
+            } else if is_one_written_statement(stmt) && !labels.hidden_region {
+                labels.points.push((out.len() as u32, Some(stmt.span)));
             }
             for statement in statements {
                 emit_statement(statement, frame, tokens, labels, out)?;
@@ -829,7 +869,7 @@ fn emit_statement(
                 if rank <= 1 {
                     out.push(Instruction::new(Opcode::LdcI4, Operand::Int32(0)));
                     let element_token = tokens
-                        .instruction_type_token(element)
+                        .instruction_type_token(fixed_array_element(&init.ty, element))
                         .ok_or(EmitError::Unsupported("fixed element type has no token"))?;
                     out.push(Instruction::new(Opcode::Ldelema, Operand::Token(element_token)));
                 } else {
@@ -884,10 +924,7 @@ fn emit_statement(
         } => {
             let temp = match subject {
                 Some(name) => {
-                    let slot = match frame.slot(name) {
-                        Some(slot) => slot,
-                        None => frame.declare_expression_local(name, &expression.ty),
-                    };
+                    let slot = frame.declare_expression_local(name, &expression.ty);
                     emit_expression(expression, frame, tokens, out)?;
                     out.push(slot.store());
                     None
@@ -903,9 +940,24 @@ fn emit_statement(
                 || temp.ok_or(EmitError::Unsupported("a constant case label in a pattern switch"));
 
             let section_labels: Vec<usize> = sections.iter().map(|_| labels.label()).collect();
+            let mut section_slots: Vec<_> = sections.iter()
+                .map(|section| Frame::section_slots(&section.label_variables))
+                .collect();
             let end = labels.label();
             let mut default_label = None;
 
+            frame.open_local_scope();
+            if sections.iter().flat_map(|s| &s.labels)
+                .any(|label| matches!(label, BoundSwitchLabel::Pattern { guard: Some(_), .. }))
+            {
+                for (section, slots) in sections.iter().zip(&mut section_slots) {
+                    frame.in_switch_section(slots, |frame| {
+                        for statement in &section.statements {
+                            reserve_switch_locals(statement, frame);
+                        }
+                    });
+                }
+            }
             for (index, section) in sections.iter().enumerate() {
                 for label in &section.labels {
                     match label {
@@ -937,10 +989,13 @@ fn emit_statement(
                         }
                         BoundSwitchLabel::Pattern { test, guard, .. } => {
                             let next = labels.label();
-                            for part in test.iter().chain(guard) {
-                                emit_expression(part, frame, tokens, out)?;
-                                labels.branch(Opcode::Brfalse, next, out);
-                            }
+                            frame.in_switch_section(&mut section_slots[index], |frame| {
+                                for part in test.iter().chain(guard) {
+                                    emit_expression(part, frame, tokens, out)?;
+                                    labels.branch(Opcode::Brfalse, next, out);
+                                }
+                                Ok::<(), EmitError>(())
+                            })?;
                             labels.branch(Opcode::Br, section_labels[index], out);
                             labels.place(next, out);
                         }
@@ -950,27 +1005,8 @@ fn emit_statement(
             }
             labels.branch(Opcode::Br, default_label.unwrap_or(end), out);
 
-            let mut switch_cases: Vec<(i64, usize)> = Vec::new();
-            let mut switch_string_cases: Vec<(Box<[u16]>, usize)> = Vec::new();
-            for (index, section) in sections.iter().enumerate() {
-                for label in &section.labels {
-                    match label {
-                        BoundSwitchLabel::Case(value) => {
-                            switch_cases.push((*value, section_labels[index]));
-                        }
-                        BoundSwitchLabel::CaseString(text) => {
-                            switch_string_cases.push((text.clone(), section_labels[index]));
-                        }
-                        BoundSwitchLabel::CaseNull
-                        | BoundSwitchLabel::Pattern { .. }
-                        | BoundSwitchLabel::Default => {}
-                    }
-                }
-            }
             labels.switches.push(SwitchContext {
-                cases: switch_cases,
-                string_cases: switch_string_cases,
-                default: default_label,
+                sections: section_labels,
                 region_depth: labels.region_depth,
             });
             labels.loops.push(LoopContext {
@@ -985,19 +1021,23 @@ fn emit_statement(
                 &tokens.constant_model,
             );
             for (index, section) in sections.iter().enumerate() {
-                labels.place(section_labels[index], out);
+                let label = labels.switches.last().expect("active switch").sections[index];
+                labels.place(label, out);
                 let unreachable = reachability
                     .as_ref()
                     .is_some_and(|reachable| !reachable[index]);
                 let saved_hidden = labels.hidden_region;
                 labels.hidden_region |= unreachable;
-                for statement in &section.statements {
-                    emit_statement(statement, frame, tokens, labels, out)?;
-                }
+                frame.in_switch_section(&mut section_slots[index], |frame| {
+                    section.statements.iter().try_for_each(|statement| {
+                        emit_statement(statement, frame, tokens, labels, out)
+                    })
+                })?;
                 labels.hidden_region = saved_hidden;
             }
             labels.loops.pop();
             labels.switches.pop();
+            frame.close_local_scope();
             labels.place(end, out);
         }
         BoundStmtKind::ForEach {
@@ -1093,58 +1133,23 @@ fn emit_statement(
             let id = labels.named_label(label);
             labels.statement_branch(id, 0, out);
         }
-        BoundStmtKind::GotoCase(value) => {
-            let target = labels.switches.last().and_then(|switch| {
-                switch
-                    .cases
-                    .iter()
-                    .find(|(case, _)| case == value)
-                    .map(|(_, label)| (*label, switch.region_depth))
-            });
-            match target {
-                Some((label, depth)) => labels.statement_branch(label, depth, out),
-                None => {
-                    return Err(EmitError::Unsupported(
-                        "goto case with no matching case in the enclosing switch",
-                    ));
-                }
-            }
+        BoundStmtKind::GotoSwitch(section) => {
+            let switch = labels.switches.last()
+                .ok_or(EmitError::Unsupported("a switch jump outside a switch"))?;
+            let label = *switch.sections.get(*section)
+                .ok_or(EmitError::Unsupported("a switch jump without a target section"))?;
+            labels.statement_branch(label, switch.region_depth, out);
         }
-        BoundStmtKind::GotoCaseString(text) => {
-            let target = labels.switches.last().and_then(|switch| {
-                switch
-                    .string_cases
-                    .iter()
-                    .find(|(case, _)| case == text)
-                    .map(|(_, label)| (*label, switch.region_depth))
-            });
-            match target {
-                Some((label, depth)) => labels.statement_branch(label, depth, out),
-                None => {
-                    return Err(EmitError::Unsupported(
-                        "goto case with no matching string case in the enclosing switch",
-                    ));
-                }
-            }
-        }
-        BoundStmtKind::GotoDefault => match labels
-            .switches
-            .last()
-            .and_then(|switch| switch.default.map(|label| (label, switch.region_depth)))
-        {
-            Some((label, depth)) => labels.statement_branch(label, depth, out),
-            None => {
-                return Err(EmitError::Unsupported(
-                    "goto default with no default section in the enclosing switch",
-                ));
-            }
-        },
         _ => {
             return Err(EmitError::Unsupported(
                 "this statement form is not lowered yet",
             ));
         }
     }
+    if local_scope {
+        frame.close_local_scope();
+    }
+    frame.declaration_site = previous_site;
     Ok(())
 }
 
@@ -1171,6 +1176,8 @@ fn emit_try(
     };
 
     for catch in catches {
+        let previous_site = frame.declaration_site.replace(catch.span);
+        frame.open_local_scope();
         let filter_start = catch.filter.as_ref().map(|condition| {
             let start = out.len() as u32;
             let done = labels.label();
@@ -1228,6 +1235,8 @@ fn emit_try(
             out.push(Instruction::simple(Opcode::Pop));
         }
         emit_protected(&catch.body, end, frame, tokens, labels, out)?;
+        frame.close_local_scope();
+        frame.declaration_site = previous_site;
         let kind = match filter_start {
             Some(filter_start) => EhKind::Filter { filter_start },
             None => {
@@ -1352,7 +1361,7 @@ fn emit_if(
 fn emit_for(
     initializer: &[BoundStmt],
     condition: Option<&BoundExpr>,
-    iterators: &[BoundExpr],
+    iterators: &[BoundStmt],
     body: &BoundStmt,
     frame: &mut Frame,
     tokens: &Tokens,
@@ -1379,7 +1388,13 @@ fn emit_for(
     labels.loops.pop();
     labels.place(step, out);
     for iterator in iterators {
-        emit_statement_expression(iterator, frame, tokens, out)?;
+        // Keep the loop's sequence point for a simple expression. A guarded
+        // call needs its own branches and may have a receiver to store.
+        if let BoundStmtKind::Expression(expr) = &iterator.kind {
+            emit_statement_expression(expr, frame, tokens, out)?;
+        } else {
+            emit_statement(iterator, frame, tokens, labels, out)?;
+        }
     }
     labels.branch(Opcode::Br, start, out);
     labels.place(end, out);
@@ -1410,6 +1425,16 @@ fn emit_loop_test(
     Ok(true)
 }
 
+/// The type that addresses the first element of the array a `fixed` statement pins: the array's own element type. The declared
+/// pointer can be a `void*`, to which the element's pointer converts (ECMA-334 2nd ed 25.6, The fixed statement), and `void` is
+/// the type of no element.
+pub(crate) fn fixed_array_element<'a>(source: &'a TypeSymbol, pointed_to: &'a TypeSymbol) -> &'a TypeSymbol {
+    match source {
+        TypeSymbol::Array { element, .. } => element,
+        _ => pointed_to,
+    }
+}
+
 fn loop_target(
     labels: &Labels,
     skip_switch: bool,
@@ -1424,15 +1449,107 @@ fn loop_target(
         .ok_or(EmitError::Unsupported("break/continue outside a loop"))
 }
 
+/// Guards run before any section body. A guard can assign a local declared
+/// directly in an earlier section (ECMA-334 7th ed 7.3, Declarations).
+/// Bind those slots here and leave the initializers in the body.
+fn reserve_switch_locals(stmt: &BoundStmt, frame: &mut Frame) {
+    let previous_site = frame.declaration_site.replace(stmt.span);
+    match &stmt.kind {
+        BoundStmtKind::Block(statements) if is_lowered_statement(stmt) => {
+            for statement in statements {
+                reserve_switch_locals(statement, frame);
+            }
+        }
+        BoundStmtKind::If { condition, then_branch, .. } => {
+            reserve_expression_locals(condition, frame);
+            // A conditional invocation puts the call at the same source
+            // position as its null test. Both can introduce variables.
+            if then_branch.span.start == stmt.span.start {
+                reserve_switch_locals(then_branch, frame);
+            }
+        }
+        BoundStmtKind::Local { declarators, .. } => {
+            for local in declarators {
+                frame.rebind_decl(stmt.span, &local.name);
+                if let Some(expr) = &local.initializer {
+                    reserve_expression_locals(expr, frame);
+                }
+            }
+        }
+        BoundStmtKind::Expression(expr)
+        | BoundStmtKind::Return(Some(expr))
+        | BoundStmtKind::Throw(Some(expr))
+        | BoundStmtKind::Switch { expression: expr, .. }
+        | BoundStmtKind::Lock { expression: expr, .. }
+        | BoundStmtKind::Fixed { init: expr, .. } => reserve_expression_locals(expr, frame),
+        BoundStmtKind::Labeled { body, .. } => reserve_switch_locals(body, frame),
+        _ => {}
+    }
+    frame.declaration_site = previous_site;
+}
+
+fn reserve_expression_locals(expr: &BoundExpr, frame: &Frame) {
+    let mut nested = BTreeSet::new();
+    crate::awaitlower::visit_expr(expr, &mut |part| reserve_declaration(part, frame, &mut nested));
+}
+
+/// A switch expression's arms have their own variables. Only the
+/// governing expression can introduce a name in the enclosing scope
+/// (C# 8.0 proposal, Recursive Pattern Matching, Switch Expression).
+fn reserve_declaration(expr: &BoundExpr, frame: &Frame, nested: &mut BTreeSet<Box<str>>) {
+    match &expr.kind {
+        BoundExprKind::SwitchExpression { arms, .. } => {
+            for scope in arms.iter().filter_map(|arm| arm.arm_scope()) {
+                nested.extend(scope.names.iter().cloned());
+            }
+        }
+        BoundExprKind::PatternTest(test) => {
+            for slot in &test.slots {
+                if !nested.contains(&slot.name) {
+                    frame.declare_expression_local(&slot.name, &slot.ty);
+                }
+            }
+        }
+        BoundExprKind::TypeTest { declares: Some(name), target, .. } if !nested.contains(name) => {
+            frame.declare_expression_local(name, target);
+        }
+        BoundExprKind::Ref { out: true, operand } => {
+            if let BoundExprKind::Local(name) = &operand.kind && !nested.contains(name) {
+                frame.reserve_out_local(name, &operand.ty);
+            }
+        }
+        BoundExprKind::OmittedCall(inner) => reserve_omitted_locals(inner, frame),
+        _ => {}
+    }
+}
+
+/// Reserve storage for declarations without emitting the skipped expressions.
+/// A pattern or an out variable can introduce a name in the enclosing block
+/// (ECMA-334 7th ed 7.3, Declarations, and 12.17, Declaration expressions).
+fn reserve_omitted_locals(call: &OmittedCall, frame: &Frame) {
+    match call {
+        OmittedCall::Guarded(expr) => reserve_expression_locals(expr, frame),
+        OmittedCall::NullTests(tests) => {
+            let mut nested = BTreeSet::new();
+            crate::awaitlower::visit_stmt_exprs(tests, &mut |part| reserve_declaration(part, frame, &mut nested));
+        }
+        OmittedCall::Direct(_) => {}
+    }
+}
+
 /// Lowers an expression used as a statement: an assignment or `++`/`--` to a local
 /// stores in place; any other value is computed and discarded.
-fn emit_statement_expression(
+pub(crate) fn emit_statement_expression(
     expr: &BoundExpr,
     frame: &Frame,
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     match &expr.kind {
+        BoundExprKind::OmittedCall(call) => {
+            reserve_omitted_locals(call, frame);
+            return Ok(());
+        }
         BoundExprKind::Assignment {
             operator: AssignmentOperator::Assign,
             target,
@@ -1618,15 +1735,14 @@ fn conversion_token(method: &lamella_binder::MethodReference, tokens: &Tokens) -
         .or_else(|| tokens.method(&method.declaring_type, &method.name, &method.parameters))
 }
 
-/// Whether a read-modify-write leaves its value on the stack (an expression `++`/`--`) and,
-/// if so, which: the value BEFORE the step (postfix) or AFTER it (prefix).
+/// Selects which value a read-modify-write leaves on the evaluation stack.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Leave {
     /// Statement position: store and leave nothing.
     Discard,
     /// Postfix `x++`/`x--`: leave the pre-step value.
     Old,
-    /// Prefix `++x`/`--x`: leave the post-step value.
+    /// Keep the newly assigned value for a prefix step or compound assignment.
     New,
 }
 
@@ -1634,9 +1750,9 @@ pub(crate) enum Leave {
 /// read the target, apply the modification, and store it back. The modification is a user
 /// `op_Increment`/`op_Decrement` call when `user_step` is `Some` (a `++`/`--` on a user
 /// type), else combining the right-hand value via `binary`. The receiver/index is evaluated
-/// once. `leave` keeps the expression value on the stack for a non-local `++`/`--` -- through
-/// a temp local, since 1st-edition CIL has no `dup_x1` to reorder it past the store's
-/// receiver/index operands. Lowers to 1st-edition CIL only.
+/// once. For a value-producing expression, `leave` selects the old or new value.
+/// A store through a receiver, index or address saves that value in a temporary
+/// until the store has consumed its operands.
 pub(crate) fn emit_compound(
     target: &BoundExpr,
     binary: BinaryOperator,
@@ -1649,7 +1765,9 @@ pub(crate) fn emit_compound(
     out: &mut Vec<Instruction>,
     leave: Leave,
 ) -> Result<(), EmitError> {
-    let kept = if leave == Leave::Discard {
+    let kept = if leave == Leave::Discard
+        || matches!(&target.kind, BoundExprKind::Local(name) if frame.byref(name).is_none())
+    {
         None
     } else {
         Some(frame.reserve_local(&target.ty))
@@ -1675,7 +1793,13 @@ pub(crate) fn emit_compound(
                 return Ok(());
             }
             emit_local(name, frame, tokens, out)?;
+            if leave == Leave::Old {
+                out.push(Instruction::simple(Opcode::Dup));
+            }
             emit_modify(user_step, result_conversion, binary, &target.ty, rhs, checked, frame, tokens, out)?;
+            if leave == Leave::New {
+                out.push(Instruction::simple(Opcode::Dup));
+            }
             store_to(frame, name, out)
         }
         BoundExprKind::FieldAccess {
@@ -1960,12 +2084,13 @@ fn emit_combine(
     match rhs {
         Some(value) => {
             emit_expression(value, frame, tokens, out)?;
-            // Binary numeric promotion (ECMA-334 14.2.6.2): a target wider than `int` on the stack
-            // (`long`, `ulong`, `float`, `double`) widens a narrower value to its own type, so the
-            // operation and the store are well typed. The VALUE's type picks the instruction, as it
-            // does for every implicit numeric conversion: `long l; l += 4000000000u` zero-extends
-            // through `conv.u8`, and `double d; d += u` reads `u` as unsigned through `conv.r.un`.
-            // A target of `int` width or narrower shares `int`'s stack type and needs no conversion.
+            // Binary numeric promotion determines the operand type (ECMA-334 2nd ed
+            // 14.2.6.2, 4th ed 14.2.6.2, C# 3.0 spec, 7.2.6.2, C# 4.0 spec, 7.3.6.2,
+            // ECMA-334 5th ed 12.4.7.3, 6th ed 11.4.7.3, and 7th ed 12.4.7.3).
+            // Short integers load as int32 on the evaluation stack. When a uint must
+            // widen, conv.u8 zero-extends it to 64 bits and conv.r.un interprets it
+            // as unsigned when converting to floating point (ECMA-335 1st ed III.1.1,
+            // III.1.5 and III.3.27, and 4th ed III.1.1, III.1.5 and III.3.27).
             if value.ty != *operand_ty
                 && matches!(
                     operand_ty,
@@ -1989,9 +2114,12 @@ fn emit_combine(
     Ok(())
 }
 
-/// Narrows a compound-assignment result back to a sub-int target: `conv.*` in an unchecked
-/// context, `conv.ovf.*` (throwing on overflow) in a checked one (14.14.2 / 14.5.12). Targets of
-/// int width or wider share int's stack representation and need no narrowing.
+/// Converts a promoted compound-assignment result back to its narrow integral
+/// destination. Checked conversion throws on overflow, and unchecked conversion
+/// retains the destination's low bits (ECMA-334 2nd ed 14.13.2 and 14.5.12,
+/// 4th ed 14.14.2 and 14.5.13, C# 3.0 spec, 7.16.2 and 7.5.12, C# 4.0 spec,
+/// 7.17.2 and 7.6.12, ECMA-334 5th ed 12.18.3 and 12.7.14, 6th ed 11.18.3
+/// and 11.7.18, and 7th ed 12.21.4 and 12.8.19).
 fn narrow_compound_result(operand_ty: &TypeSymbol, checked: bool, out: &mut Vec<Instruction>) {
     let TypeSymbol::Special(special) = operand_ty else {
         return;
@@ -2009,13 +2137,12 @@ fn narrow_compound_result(operand_ty: &TypeSymbol, checked: bool, out: &mut Vec<
     }
 }
 
-/// The binary operator a compound assignment (`op=`) applies, or `None` for simple
-/// `=` (which the dedicated branch handles).
-fn compound_binary_operator(operator: AssignmentOperator) -> Option<BinaryOperator> {
+/// Returns the operator for a binary update. The binder lowers `??=` to a conditional store.
+pub(crate) fn compound_binary_operator(operator: AssignmentOperator) -> Option<BinaryOperator> {
     use AssignmentOperator as A;
     use BinaryOperator as B;
     Some(match operator {
-        A::Assign => return None,
+        A::Assign | A::Coalesce => return None,
         A::Add => B::Add,
         A::Subtract => B::Subtract,
         A::Multiply => B::Multiply,
@@ -2058,9 +2185,9 @@ mod tests {
 
     fn emit(parameter_names: &[&str], body_source: &str) -> Vec<Instruction> {
         let body = parse_statement(body_source).statement;
-        let params: Vec<(Box<str>, TypeSymbol, Vec<Option<Box<str>>>)> = parameter_names
+        let params: Vec<(Box<str>, TypeSymbol)> = parameter_names
             .iter()
-            .map(|name| ((*name).into(), int(), Vec::new()))
+            .map(|name| ((*name).into(), int()))
             .collect();
         let bound = Binder::new().bind_method(None, "M", int(), &params, &[], false, false, &body);
         let names: Vec<Box<str>> = parameter_names.iter().map(|name| (*name).into()).collect();

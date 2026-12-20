@@ -2,7 +2,10 @@
 
 use lamella_js_bytecode::{Artifact, Node, Tag};
 
-use super::{new_scope, new_with_scope, Binding, Completion, Interpreter, Mutability, Scope};
+use super::{
+    new_scope, new_with_scope, Binding, Completion, Interpreter, Mutability, Scope, StackExhausted,
+    StackGuard,
+};
 use crate::abstract_ops as ops;
 use crate::bytecode::decode;
 use crate::value::JsValue;
@@ -163,10 +166,19 @@ impl Interpreter {
         program: impl Into<super::ProgramBytes>,
         coverage: &mut Coverage,
     ) -> Completion {
+        if self.take_stack_base() {
+            let completion = self.run_program(program.into(), coverage);
+            self.stack_base = None;
+            return completion;
+        }
+        self.run_program(program.into(), coverage)
+    }
+
+    /// [`Interpreter::run_artifact_measured`], with the stack's base taken.
+    fn run_program(&mut self, program: super::ProgramBytes, coverage: &mut Coverage) -> Completion {
         if self.terminating {
             return Completion::Throw(JsValue::Undefined);
         }
-        let program = program.into();
         self.programs.push(program.clone());
         let outermost = self.depth == 0;
         let index = (self.programs.len() - 1) as u32;
@@ -186,19 +198,28 @@ impl Interpreter {
         let (Ok(_span), Ok(strict)) = (fields.span(), fields.bool()) else {
             return self.host_error("the artifact's Program header is unreadable");
         };
-        self.strict = strict;
+        let caller_strict = core::mem::replace(&mut self.strict, strict);
 
         let Ok(body) = collect_body(&mut fields) else {
+            self.strict = caller_strict;
             return self.host_error("the artifact's Program body is unreadable");
         };
         let scope = Rc::clone(&self.global);
-        let (lexical, vars, functions) = top_level_declared_names(artifact, &body);
+        let Ok((lexical, vars, functions)) =
+            top_level_declared_names(artifact, &body, self.stack_guard())
+        else {
+            self.current_program = outer_program;
+            self.strict = caller_strict;
+            return self.stack_exhausted();
+        };
         if let Err(abrupt) = self.global_declaration_refusals(&lexical, &vars, &functions) {
             self.current_program = outer_program;
+            self.strict = caller_strict;
             return abrupt;
         }
         if let Err(abrupt) = self.instantiate_global_declarations(artifact, &body, &scope) {
             self.current_program = outer_program;
+            self.strict = caller_strict;
             return abrupt;
         }
         let completion = self.statement_nodes(artifact, &body, &scope, coverage);
@@ -208,7 +229,10 @@ impl Interpreter {
             coverage.by_tag[index] += count;
         }
         self.current_program = outer_program;
-        self.drain_jobs();
+        if outermost {
+            self.drain_jobs();
+        }
+        self.strict = caller_strict;
         if self.terminating {
             return Completion::Throw(JsValue::Undefined);
         }
@@ -220,6 +244,288 @@ impl Interpreter {
             }
         }
         completion
+    }
+
+    /// Runs INDIRECT eval code, over a program the caller compiled: PerformEval's steps 12 to 33
+    /// for an indirect call (ECMA-262 17th ed, 19.2.1.1), whose `strictCaller` is false (19.2.1
+    /// step 1), so the code is strict only when its own source says so (steps 12 and 13).
+    ///
+    /// # EVAL CODE IS NOT A SCRIPT
+    ///
+    /// Its `let`, `const` and `class` go to a new declarative environment over the global one (step
+    /// 17.a), so they are the eval's and not the realm's; its `var`s and functions go to the global
+    /// environment (step 17.b), or to that new environment too when the code is strict (step 18);
+    /// and a sloppy eval's globals can be deleted where a script's cannot
+    /// ([`Self::eval_declaration_instantiation`]). [`Self::run_artifact`] is a script's path,
+    /// GlobalDeclarationInstantiation's (16.1.7), and running eval code through it did all three as a
+    /// script does.
+    ///
+    /// A nested run, like a nested [`Self::run_artifact`]: it drains no job, and it leaves the
+    /// caller's mode as it found it.
+    #[cfg(feature = "eval")]
+    pub(crate) fn run_indirect_eval(&mut self, program: impl Into<super::ProgramBytes>) -> Completion {
+        self.run_eval_code(program.into(), None)
+    }
+
+    /// Runs DIRECT eval code, over a program the caller compiled as strict when the caller is:
+    /// PerformEval's steps 12 to 33 with `direct` true (ECMA-262 17th ed, 19.2.1.1), where `caller`
+    /// is the LexicalEnvironment of the code that called `eval`.
+    ///
+    /// # THE CALLER's ENVIRONMENTS AND THE CALLER's FRAME
+    ///
+    /// The code's `let`, `const` and `class` go to a new declarative environment over `caller`
+    /// (step 16.a); a sloppy eval's `var`s and functions go to the caller's variable environment
+    /// (step 16.b), the nearest [`super::EnvironmentKind::Variable`] one, or the global one; a strict
+    /// eval's stay in its new environment (step 18). No frame is pushed: the code's `this`, its
+    /// `new.target`, its home object and a derived constructor's `this` are the caller's, since
+    /// GetThisEnvironment finds the caller's through the new environment (9.4.3).
+    ///
+    /// A nested run, like an indirect eval's: it drains no job, and it leaves the caller's mode as
+    /// it found it.
+    #[cfg(feature = "eval")]
+    pub(crate) fn run_direct_eval(
+        &mut self,
+        program: impl Into<super::ProgramBytes>,
+        caller: &Scope,
+    ) -> Completion {
+        self.run_eval_code(program.into(), Some(caller))
+    }
+
+    /// Eval code over `program`: an indirect eval's when `caller` is `None`, a direct eval's in
+    /// `caller`'s environments otherwise.
+    #[cfg(feature = "eval")]
+    fn run_eval_code(&mut self, program: super::ProgramBytes, caller: Option<&Scope>) -> Completion {
+        if self.terminating {
+            return Completion::Throw(JsValue::Undefined);
+        }
+        self.programs.push(program.clone());
+        let index = (self.programs.len() - 1) as u32;
+        let outer_program = core::mem::replace(&mut self.current_program, index);
+        let caller_strict = self.strict;
+        let completion = self.eval_code_body(&program, caller);
+        self.strict = caller_strict;
+        self.current_program = outer_program;
+        completion
+    }
+
+    #[cfg(feature = "eval")]
+    fn eval_code_body(&mut self, program: &super::ProgramBytes, caller: Option<&Scope>) -> Completion {
+        let artifact = match Artifact::open(program) {
+            Ok(artifact) => artifact,
+            Err(error) => return self.host_error(&crate::format!("unreadable artifact: {error}")),
+        };
+        let artifact = &artifact;
+        let Ok(root) = artifact.root() else {
+            return self.host_error("the artifact's root node is unreadable");
+        };
+        if root.expect(Tag::Program, "Program").is_err() {
+            return self.host_error("the artifact's root is not a Program");
+        }
+        let mut fields = root.fields();
+        let (Ok(_span), Ok(strict)) = (fields.span(), fields.bool()) else {
+            return self.host_error("the artifact's Program header is unreadable");
+        };
+        let Ok(body) = collect_body(&mut fields) else {
+            return self.host_error("the artifact's Program body is unreadable");
+        };
+        self.strict = strict;
+        let outer = caller.map_or_else(|| Rc::clone(&self.global), Rc::clone);
+        let lexical_scope = new_scope(Some(Rc::clone(&outer)));
+        let var_scope = if strict {
+            lexical_scope.borrow_mut().kind = super::EnvironmentKind::Variable;
+            Rc::clone(&lexical_scope)
+        } else if caller.is_some() {
+            super::variable_environment(&outer)
+        } else {
+            Rc::clone(&self.global)
+        };
+        if caller.is_none() {
+            self.push_global_code_frame();
+        }
+        let completion = match self.eval_declaration_instantiation(
+            artifact,
+            &body,
+            &var_scope,
+            &lexical_scope,
+            strict,
+        ) {
+            Ok(()) => {
+                let mut coverage = Coverage::default();
+                let completion = self.statement_nodes(artifact, &body, &lexical_scope, &mut coverage);
+                self.nested_walked += coverage.walked;
+                self.nested_refused += coverage.refused;
+                for (index, count) in coverage.by_tag.iter().enumerate() {
+                    self.nested_by_tag[index] += count;
+                }
+                completion
+            }
+            Err(abrupt) => abrupt,
+        };
+        if caller.is_none() {
+            self.pop_frame();
+        }
+        completion
+    }
+
+    /// EvalDeclarationInstantiation (ECMA-262 17th ed, 19.2.1.3): every refusal first, then the
+    /// eval code's lexical declarations in `lexical_scope`, not yet initialized (step 16), its
+    /// functions (step 17) and its `var`s (step 18) in `var_scope`.
+    ///
+    /// # EVERY REFUSAL BEFORE ANYTHING IS MADE
+    ///
+    /// A sloppy eval's `var` or function that a lexical declaration would shadow -- a global one, or
+    /// one in an environment between the eval's own and its variable environment -- is a SyntaxError
+    /// (steps 3.a.i.1 and 3.d), and one the global object cannot take is a TypeError (steps
+    /// 10.a.iv.1.b and 12.a.i.1.a.ii). All of them are asked before step 14, after which nothing
+    /// refuses but a heap that cannot give the room, whose `RangeError` ends the declarations as it
+    /// ends a script's.
+    ///
+    /// # A SLOPPY EVAL's GLOBALS CAN BE DELETED
+    ///
+    /// Where the variable environment is the global one, the functions and `var`s are made with the
+    /// standard's `D` true (steps 17.c.i and 18.a.i), so `delete` removes them; a script's are made
+    /// with it false and stay.
+    #[cfg(feature = "eval")]
+    fn eval_declaration_instantiation(
+        &mut self,
+        artifact: &Artifact<'_>,
+        body: &[Node<'_>],
+        var_scope: &Scope,
+        lexical_scope: &Scope,
+        strict: bool,
+    ) -> Result<(), Completion> {
+        let Ok((_, var_names, function_names)) =
+            top_level_declared_names(artifact, body, self.stack_guard())
+        else {
+            return Err(self.stack_exhausted());
+        };
+        let global = self.is_global_scope(var_scope);
+        if !strict {
+            if global {
+                for name in var_names.iter().chain(&function_names) {
+                    if self.has_lexical_declaration(name) {
+                        let message =
+                            crate::format!("`{name}` has already been declared in this scope");
+                        return Err(self.throw("SyntaxError", &message));
+                    }
+                }
+            }
+            let mut current = Some(Rc::clone(lexical_scope));
+            while let Some(environment) = current {
+                if Rc::ptr_eq(&environment, var_scope) {
+                    if !global {
+                        let shadowed = {
+                            let borrowed = environment.borrow();
+                            var_names
+                                .iter()
+                                .chain(&function_names)
+                                .find(|name| {
+                                    borrowed
+                                        .bindings
+                                        .get(name.as_str())
+                                        .is_some_and(|binding| binding.lexical)
+                                })
+                                .cloned()
+                        };
+                        if let Some(name) = shadowed {
+                            let message =
+                                crate::format!("`{name}` has already been declared in this scope");
+                            return Err(self.throw("SyntaxError", &message));
+                        }
+                    }
+                    break;
+                }
+                let shadowed = {
+                    let borrowed = environment.borrow();
+                    if borrowed.with_object().is_some() {
+                        None
+                    } else {
+                        var_names
+                            .iter()
+                            .chain(&function_names)
+                            .find(|name| borrowed.bindings.contains_key(name.as_str()))
+                            .cloned()
+                    }
+                };
+                if let Some(name) = shadowed {
+                    let message = crate::format!("`{name}` has already been declared in this scope");
+                    return Err(self.throw("SyntaxError", &message));
+                }
+                current = environment.borrow().parent.clone();
+            }
+        }
+        let mut declared: Vec<(usize, &str)> = Vec::new();
+        for (index, node) in body.iter().enumerate() {
+            if let Some(name) = function_declaration_name(artifact, &peel_labels(node)) {
+                declared.push((index, name));
+            }
+        }
+        let functions: Vec<(usize, &str)> = declared
+            .iter()
+            .enumerate()
+            .filter(|(position, (_, name))| {
+                !declared[position + 1..].iter().any(|(_, later)| later == name)
+            })
+            .map(|(_, entry)| *entry)
+            .collect();
+        if global {
+            for (_, name) in functions.iter().rev() {
+                if !self.can_declare_global_function(name) {
+                    let message =
+                        crate::format!("`{name}` cannot be declared on the global object");
+                    return Err(self.type_error(&message));
+                }
+            }
+        }
+        let mut declared_vars: Vec<String> = Vec::new();
+        for name in var_names {
+            if functions.iter().any(|(_, function)| *function == name.as_str()) {
+                continue;
+            }
+            if global && !self.can_declare_global_var(&name) {
+                let message = crate::format!("`{name}` cannot be declared on the global object");
+                return Err(self.type_error(&message));
+            }
+            if !declared_vars.contains(&name) {
+                declared_vars.push(name);
+            }
+        }
+        for node in body {
+            let node = &peel_labels(node);
+            if node.tag() != Tag::StmtFunction {
+                self.hoist_lexical_node(artifact, node, lexical_scope)?;
+            }
+        }
+        for (index, name) in &functions {
+            let node = peel_labels(&body[*index]);
+            let Ok(function) = node.fields().child() else { continue };
+            if global {
+                self.make_room_for_global_function(name)?;
+            }
+            let value = self.make_closure_node(artifact, &function, lexical_scope)?;
+            if global {
+                self.create_global_function_binding(name, value.clone(), true)?;
+                var_scope.borrow_mut().bindings.insert((*name).to_string(), Binding::var(value));
+                continue;
+            }
+            let mut borrowed = var_scope.borrow_mut();
+            match borrowed.bindings.get_mut(*name) {
+                Some(binding) => binding.value = value,
+                None => {
+                    borrowed.bindings.insert((*name).to_string(), Binding::deletable(value));
+                }
+            }
+        }
+        for name in declared_vars {
+            let made = if global {
+                self.create_global_var_binding(&name, true)?;
+                Binding::var(JsValue::Undefined)
+            } else {
+                Binding::deletable(JsValue::Undefined)
+            };
+            var_scope.borrow_mut().bindings.entry(name).or_insert(made);
+        }
+        Ok(())
     }
 
     /// Evaluates a run of statements, threading completion values the way `statements` does.
@@ -254,6 +560,9 @@ impl Interpreter {
         scope: &Scope,
         coverage: &mut Coverage,
     ) -> Completion {
+        if self.stack_is_exhausted() {
+            return self.stack_exhausted();
+        }
         match node.tag() {
             Tag::StmtEmpty | Tag::StmtDebugger | Tag::StmtFunction => {
                 coverage.walked += 1;
@@ -599,8 +908,15 @@ impl Interpreter {
                 match f.option_child() {
                     Ok(Some(init)) => match init.tag() {
                         Tag::ForInitDeclaration => {
-                            self.hoist_declaration_node(artifact, &init, &outer);
-                            per_iteration = per_iteration_names(artifact, &init);
+                            if let Err(abrupt) = self.hoist_declaration_node(artifact, &init, &outer)
+                            {
+                                return abrupt;
+                            }
+                            per_iteration =
+                                match per_iteration_names(artifact, &init, self.stack_guard()) {
+                                    Ok(names) => names,
+                                    Err(StackExhausted) => return self.stack_exhausted(),
+                                };
                             let completion =
                                 self.declaration_node(artifact, &init, &outer, coverage);
                             if completion.is_abrupt() {
@@ -658,7 +974,10 @@ impl Interpreter {
                 else {
                     return self.host_error("unreadable for-in");
                 };
-                let head = self.iteration_head_dead_zone(artifact, &left, scope);
+                let head = match self.iteration_head_dead_zone(artifact, &left, scope) {
+                    Ok(head) => head,
+                    Err(abrupt) => return abrupt,
+                };
                 let subject = normal!(self.expression_node(artifact, &right, &head, coverage));
                 if matches!(subject, JsValue::Undefined | JsValue::Null) {
                     return Completion::Normal(JsValue::Undefined);
@@ -727,7 +1046,10 @@ impl Interpreter {
                 else {
                     return self.host_error("unreadable for-of");
                 };
-                let head = self.iteration_head_dead_zone(artifact, &left, scope);
+                let head = match self.iteration_head_dead_zone(artifact, &left, scope) {
+                    Ok(head) => head,
+                    Err(abrupt) => return abrupt,
+                };
                 let subject = normal!(self.expression_node(artifact, &right, &head, coverage));
                 let mut record = match crate::iterator::get_iterator(self, &subject) {
                     Ok(record) => record,
@@ -762,6 +1084,84 @@ impl Interpreter {
         }
     }
 
+    /// A chain of binary and logical operators nested on the left -- `a + b + c`, `a || b || c`, or a
+    /// mix of the two -- applied in a loop.
+    ///
+    /// # A LEFT-ASSOCIATIVE CHAIN IS A TREE AS DEEP AS IT IS LONG
+    ///
+    /// `1 + 1 + 1` is `(1 + 1) + 1`, so evaluating a chain by recursion takes a level of this walker
+    /// for every operator, and one line of a program can run a small stack out. Here the innermost
+    /// operand is evaluated first and each level is then applied in turn, outward, so a chain of any
+    /// length takes the stack of one level. The order is the recursion's: a level's left operand
+    /// before its right, and a logical level's right operand only when its left does not decide it.
+    ///
+    /// The artifact keeps no link from a node to its parent, so the way back out is read from the
+    /// root down: the levels are applied [`CHAIN_SEGMENT`] at a time, each group read into a fixed
+    /// array by walking down to it from the root. A long chain's nodes are each read about
+    /// `levels / (2 * CHAIN_SEGMENT)` times, and nothing is asked of the heap.
+    #[inline(never)]
+    fn operator_chain(
+        &mut self,
+        artifact: &Artifact<'_>,
+        root: &Node<'_>,
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Completion {
+        let mut levels = 0usize;
+        let mut innermost = *root;
+        loop {
+            match chain_level(&innermost) {
+                Ok(Some((_, left))) => {
+                    levels += 1;
+                    innermost = left;
+                }
+                Ok(None) => break,
+                Err(why) => return self.host_error(why),
+            }
+        }
+        let mut value = normal!(self.expression_node(artifact, &innermost, scope, coverage));
+        let mut applied = 0;
+        while applied < levels {
+            let count = (levels - applied).min(CHAIN_SEGMENT);
+            let mut node = *root;
+            for _ in 0..levels - applied - count {
+                match chain_level(&node) {
+                    Ok(Some((_, left))) => node = left,
+                    _ => return self.internal_defect("an operator chain read differently a second time"),
+                }
+            }
+            let mut steps = [None; CHAIN_SEGMENT];
+            for step in steps.iter_mut().take(count) {
+                match chain_level(&node) {
+                    Ok(Some((level, left))) => {
+                        *step = Some(level);
+                        node = left;
+                    }
+                    _ => return self.internal_defect("an operator chain read differently a second time"),
+                }
+            }
+            for step in steps[..count].iter().rev().flatten() {
+                coverage.walked += 1;
+                value = match step.operator {
+                    ChainOperator::Binary(operator) => {
+                        let right =
+                            normal!(self.expression_node(artifact, &step.right, scope, coverage));
+                        normal!(self.binary(operator, &value, &right))
+                    }
+                    ChainOperator::Logical(operator) => {
+                        if logical_takes_right(operator, &value) {
+                            normal!(self.expression_node(artifact, &step.right, scope, coverage))
+                        } else {
+                            value
+                        }
+                    }
+                };
+            }
+            applied += count;
+        }
+        Completion::Normal(value)
+    }
+
     fn expression_node(
         &mut self,
         artifact: &Artifact<'_>,
@@ -769,6 +1169,9 @@ impl Interpreter {
         scope: &Scope,
         coverage: &mut Coverage,
     ) -> Completion {
+        if self.stack_is_exhausted() {
+            return self.stack_exhausted();
+        }
         let mut f = node.fields();
         match node.tag() {
             Tag::ExprNumberSmall => {
@@ -854,12 +1257,15 @@ impl Interpreter {
                 self.expression_node(artifact, &taken, scope, coverage)
             }
             Tag::ExprBinary => {
-                coverage.walked += 1;
                 let (Ok(_span), Ok(byte), Ok(left), Ok(right)) =
                     (f.span(), f.byte(), f.child(), f.child())
                 else {
                     return self.host_error("unreadable binary expression");
                 };
+                if heads_a_chain(&left) {
+                    return self.operator_chain(artifact, node, scope, coverage);
+                }
+                coverage.walked += 1;
                 let Ok(operator) = decode::binary_operator(byte, node.offset()) else {
                     return self.host_error("unknown binary operator");
                 };
@@ -972,25 +1378,20 @@ impl Interpreter {
                 self.construct(id, values)
             }
             Tag::ExprLogical => {
-                coverage.walked += 1;
                 let (Ok(_span), Ok(byte), Ok(left), Ok(right)) =
                     (f.span(), f.byte(), f.child(), f.child())
                 else {
                     return self.host_error("unreadable logical expression");
                 };
+                if heads_a_chain(&left) {
+                    return self.operator_chain(artifact, node, scope, coverage);
+                }
+                coverage.walked += 1;
                 let Ok(operator) = decode::logical_operator(byte, node.offset()) else {
                     return self.host_error("unknown logical operator");
                 };
                 let left_value = normal!(self.expression_node(artifact, &left, scope, coverage));
-                use crate::ast::LogicalOperator as Logical;
-                let take_right = match operator {
-                    Logical::And => ops::to_boolean(&left_value),
-                    Logical::Or => !ops::to_boolean(&left_value),
-                    Logical::NullishCoalescing => {
-                        matches!(left_value, JsValue::Null | JsValue::Undefined)
-                    }
-                };
-                if take_right {
+                if logical_takes_right(operator, &left_value) {
                     self.expression_node(artifact, &right, scope, coverage)
                 } else {
                     Completion::Normal(left_value)
@@ -1118,7 +1519,7 @@ impl Interpreter {
                             let assigned =
                                 normal!(self.expression_node(artifact, &value, scope, coverage));
                             if !parenthesized {
-                                self.name_if_anonymous(artifact, &value, &assigned, &name);
+                                self.name_if_anonymous(&value, &assigned, &name);
                             }
                             assigned
                         } else if let Some(logical) = super::logical_assignment(operator) {
@@ -1129,7 +1530,7 @@ impl Interpreter {
                             let assigned =
                                 normal!(self.expression_node(artifact, &value, scope, coverage));
                             if !parenthesized {
-                                self.name_if_anonymous(artifact, &value, &assigned, &name);
+                                self.name_if_anonymous(&value, &assigned, &name);
                             }
                             assigned
                         } else {
@@ -1334,6 +1735,7 @@ impl Interpreter {
                         mutability: Mutability::ImmutableSelfName,
                         initialized: true,
                         lexical: false,
+                        deletable: false,
                     },
                 );
                 Completion::Normal(value)
@@ -1399,7 +1801,7 @@ impl Interpreter {
                                     }
                                 }
                             };
-                            self.name_if_anonymous(artifact, &value_node, &value, &name);
+                            self.name_if_anonymous(&value_node, &value, &name);
                             if let Err(abrupt) = self.create_data_property(id, key, value) {
                                 return abrupt;
                             }
@@ -1682,6 +2084,7 @@ impl Interpreter {
                     mutability: Mutability::Immutable,
                     initialized: false,
                     lexical: false,
+                    deletable: false,
                 },
             );
         }
@@ -1797,6 +2200,7 @@ impl Interpreter {
                     mutability: Mutability::Immutable,
                     initialized: true,
                     lexical: false,
+                    deletable: false,
                 },
             );
         }
@@ -1882,7 +2286,7 @@ impl Interpreter {
                 {
                     let reference = ok_or_abrupt!(self.resolve_binding(scope, name));
                     let value = normal!(self.expression_node(artifact, &init, scope, coverage));
-                    self.name_if_anonymous(artifact, &init, &value, name);
+                    self.name_if_anonymous(&init, &value, name);
                     if let Err(abrupt) = self.put_value(&reference, name, value) {
                         return abrupt;
                     }
@@ -1893,7 +2297,7 @@ impl Interpreter {
                 Ok(Some(init)) => {
                     let value = normal!(self.expression_node(artifact, &init, scope, coverage));
                     if let Some(name) = read_identifier_name(artifact, &target) {
-                        self.name_if_anonymous(artifact, &init, &value, name);
+                        self.name_if_anonymous(&init, &value, name);
                     }
                     value
                 }
@@ -1922,16 +2326,23 @@ impl Interpreter {
     /// to answer a question about its targets rebuilds most of the subtree on every block entry.
     /// That is the RAM this tier exists to stop spending, being spent by the bookkeeping rather
     /// than by the program.
-    fn hoist_declaration_node(&mut self, artifact: &Artifact<'_>, node: &Node<'_>, scope: &Scope) {
+    ///
+    /// A pattern nested past the stack's budget is the program's `RangeError`.
+    fn hoist_declaration_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Result<(), Completion> {
         let mut f = node.fields();
         let (Ok(_span), Ok(kind), Ok(count)) = (f.span(), f.byte(), f.count()) else {
-            return;
+            return Ok(());
         };
         let Ok(kind) = decode::declaration_kind(kind, node.offset()) else {
-            return;
+            return Ok(());
         };
         if kind == crate::ast::DeclarationKind::Var {
-            return;
+            return Ok(());
         }
         let mutability = if kind == crate::ast::DeclarationKind::Const {
             Mutability::Immutable
@@ -1939,11 +2350,13 @@ impl Interpreter {
             Mutability::Mutable
         };
         for _ in 0..count {
-            let Ok(declarator) = f.child() else { return };
+            let Ok(declarator) = f.child() else { return Ok(()) };
             let mut d = declarator.fields();
-            let (Ok(_span), Ok(target)) = (d.span(), d.child()) else { return };
+            let (Ok(_span), Ok(target)) = (d.span(), d.child()) else { return Ok(()) };
             let mut names = Vec::new();
-            pattern_names_node(artifact, &target, &mut names);
+            if pattern_names_node(artifact, &target, &mut names, self.stack_guard()).is_err() {
+                return Err(self.stack_exhausted());
+            }
             for name in names {
                 scope.borrow_mut().bindings.insert(
                     name,
@@ -1952,10 +2365,12 @@ impl Interpreter {
                         mutability,
                         initialized: false,
                         lexical: true,
+                        deletable: false,
                     },
                 );
             }
         }
+        Ok(())
     }
 
     /// `ForIn/OfHeadEvaluation` step 2: the environment the SUBJECT of a `for-in`/`for-of` is
@@ -1981,22 +2396,24 @@ impl Interpreter {
     ///
     /// A `var` HEAD AND AN ASSIGNMENT HEAD GET NOTHING, which is the spec's empty-`TDZnames` case
     /// rather than a shortcut: `for (var x in { x })` reads the hoisted `x`, and must.
+    ///
+    /// A head's pattern nested past the stack's budget is the program's `RangeError`.
     fn iteration_head_dead_zone(
         &mut self,
         artifact: &Artifact<'_>,
         left: &Node<'_>,
         scope: &Scope,
-    ) -> Scope {
+    ) -> Result<Scope, Completion> {
         if left.tag() != Tag::ForInitDeclaration {
-            return Rc::clone(scope);
+            return Ok(Rc::clone(scope));
         }
         let dead_zone = new_scope(Some(Rc::clone(scope)));
-        self.hoist_declaration_node(artifact, left, &dead_zone);
+        self.hoist_declaration_node(artifact, left, &dead_zone)?;
         let empty = dead_zone.borrow().bindings.is_empty();
         if empty {
-            Rc::clone(scope)
+            Ok(Rc::clone(scope))
         } else {
-            dead_zone
+            Ok(dead_zone)
         }
     }
 
@@ -2039,7 +2456,9 @@ impl Interpreter {
                     return Some(self.host_error("unreadable iterating head target"));
                 };
                 if kind != crate::ast::DeclarationKind::Var {
-                    self.hoist_declaration_node(artifact, left, inner);
+                    if let Err(abrupt) = self.hoist_declaration_node(artifact, left, inner) {
+                        return Some(abrupt);
+                    }
                 }
                 self.destructure_node(artifact, &target, value, inner, super::Binds::Var, coverage)
                     .err()
@@ -2077,12 +2496,11 @@ impl Interpreter {
     /// It is also why this takes the source NODE and not just the value.
     fn name_if_anonymous(
         &mut self,
-        artifact: &Artifact<'_>,
         source: &Node<'_>,
         value: &JsValue,
         name: &str,
     ) {
-        if !is_anonymous_function_definition(artifact, source) {
+        if !is_anonymous_function_definition(source) {
             return;
         }
         let JsValue::Object(id) = value else { return };
@@ -2159,6 +2577,9 @@ impl Interpreter {
         binds: super::Binds,
         coverage: &mut Coverage,
     ) -> Result<(), Completion> {
+        if self.stack_is_exhausted() {
+            return Err(self.stack_exhausted());
+        }
         coverage.walked += 1;
         let mut f = pattern.fields();
         match pattern.tag() {
@@ -2208,7 +2629,7 @@ impl Interpreter {
                         abrupt => return Err(abrupt),
                     };
                     if let Some(name) = read_identifier_name(artifact, &target) {
-                        self.name_if_anonymous(artifact, &default, &produced, name);
+                        self.name_if_anonymous(&default, &produced, name);
                     }
                     produced
                 } else {
@@ -2557,12 +2978,21 @@ impl Interpreter {
         }
         self.adopt_parameter_map(names.as_deref());
         let simple = names.is_some();
+        #[cfg(feature = "eval")]
+        if !simple && !self.strict {
+            let mut parameters = scope.borrow_mut();
+            let own = super::new_scope_of(parameters.parent.take(), parameters.kind.and_variable());
+            parameters.parent = Some(own);
+            parameters.kind = super::EnvironmentKind::Declarative;
+        }
         {
             let mut declare = *fields;
             let mut declared = crate::Vec::new();
             for _ in 0..count {
                 let Ok(param) = declare.child() else { break };
-                pattern_names_node(artifact, &param, &mut declared);
+                if pattern_names_node(artifact, &param, &mut declared, self.stack_guard()).is_err() {
+                    return Err(self.stack_exhausted());
+                }
             }
             let mut borrowed = scope.borrow_mut();
             for name in declared {
@@ -2573,6 +3003,7 @@ impl Interpreter {
                         mutability: Mutability::Mutable,
                         initialized: false,
                         lexical: false,
+                        deletable: false,
                     },
                 );
             }
@@ -2752,6 +3183,9 @@ impl Interpreter {
         scope: &Scope,
         coverage: &mut Coverage,
     ) -> Result<Chain, Completion> {
+        if self.stack_is_exhausted() {
+            return Err(self.stack_exhausted());
+        }
         match node.tag() {
             Tag::ExprMember => self.member_node(artifact, node, scope, coverage),
             Tag::ExprCall => self.call_node(artifact, node, scope, coverage),
@@ -2838,15 +3272,33 @@ impl Interpreter {
                 Callee::Reference(function, receiver) => (function, receiver),
                 Callee::ShortCircuit => return Ok(Chain::ShortCircuit),
             };
+        #[cfg(feature = "eval")]
+        if !optional
+            && matches!(callee_value, JsValue::Object(id) if id == self.intrinsics.eval)
+            && names_eval(artifact, &callee)
+        {
+            let values = self.argument_list_node(artifact, &mut f, scope, coverage)?;
+            let Some(source) = values.into_iter().next() else {
+                return Ok(Chain::Value(JsValue::Undefined));
+            };
+            let in_function = super::in_function(scope);
+            let caller = crate::parser::EvalCaller {
+                strict: self.strict,
+                in_function,
+                in_method: in_function && self.home_stack.last().copied().flatten().is_some(),
+                in_derived_constructor: in_function && self.frame_is_derived(),
+            };
+            return match crate::eval::direct_eval(self, source, scope, caller) {
+                Completion::Normal(value) => Ok(Chain::Value(value)),
+                abrupt => Err(abrupt),
+            };
+        }
         if optional && matches!(callee_value, JsValue::Undefined | JsValue::Null) {
             return Ok(Chain::ShortCircuit);
         }
         let values = self.argument_list_node(artifact, &mut f, scope, coverage)?;
         if !self.is_callable(&callee_value) {
-            let named = match decode::expression(artifact, &callee) {
-                Ok(expression) => super::callee_name(&expression),
-                Err(_) => String::from("an expression"),
-            };
+            let named = callee_name_node(artifact, &callee);
             return Err(self.type_error(&crate::format!("{named} is not a function")));
         }
         match self.call_value(&callee_value, receiver, values) {
@@ -3300,7 +3752,11 @@ impl Interpreter {
                             let Ok(inner) = b.child() else {
                                 break 'body self.host_error("unreadable arrow expression body");
                             };
-                            self.expression_node(&artifact, &inner, scope, &mut coverage)
+                            #[cfg(feature = "eval")]
+                            let body_scope = &body_environment(scope, simple);
+                            #[cfg(not(feature = "eval"))]
+                            let body_scope = scope;
+                            self.expression_node(&artifact, &inner, body_scope, &mut coverage)
                         }
                         Tag::ArrowBodyBlock => {
                             let Ok(statements) = collect_body(&mut b) else {
@@ -3453,7 +3909,7 @@ impl Interpreter {
             if node.tag() == Tag::StmtFunction {
                 self.hoist_function_node(artifact, node, scope)?;
             } else {
-                self.hoist_lexical_node(artifact, node, scope);
+                self.hoist_lexical_node(artifact, node, scope)?;
             }
         }
         Ok(())
@@ -3470,8 +3926,9 @@ impl Interpreter {
     /// first of each name it meets. A `var` of a function's name adds nothing (step 10.a.i.1),
     /// and the `var`s come in the order the script first declares each one (step 10).
     ///
-    /// Indirect `eval` code is run as a script is, and EvalDeclarationInstantiation makes its
-    /// functions and its `var`s in the same order (19.2.1.3 steps 17 and 18).
+    /// Eval code is not a script and does not come here: [`Self::eval_declaration_instantiation`]
+    /// makes its declarations, its functions and its `var`s in the same order (19.2.1.3 steps 17 and
+    /// 18).
     ///
     /// A function or a `var` is also a property of the global object, whose room the heap can
     /// refuse; the declarations then end with the program's `RangeError`, as the standard's
@@ -3487,7 +3944,7 @@ impl Interpreter {
         for node in body {
             let node = &peel_labels(node);
             if node.tag() != Tag::StmtFunction {
-                self.hoist_lexical_node(artifact, node, scope);
+                self.hoist_lexical_node(artifact, node, scope)?;
             }
         }
         let mut functions: Vec<(usize, &str)> = Vec::new();
@@ -3532,7 +3989,7 @@ impl Interpreter {
         let Ok(value) = self.make_closure_node(artifact, &function, scope) else { return Ok(()) };
         if let Some(name) = name {
             if self.is_global_scope(scope) {
-                self.create_global_function_binding(&name, value.clone())?;
+                self.create_global_function_binding(&name, value.clone(), false)?;
             }
             scope.borrow_mut().bindings.insert(name, Binding::var(value));
         }
@@ -3540,16 +3997,22 @@ impl Interpreter {
     }
 
     /// The binding a `let`, a `const` or a class declaration makes, before the body that holds it
-    /// runs. Anything else makes none here.
-    fn hoist_lexical_node(&mut self, artifact: &Artifact<'_>, node: &Node<'_>, scope: &Scope) {
+    /// runs. Anything else makes none here. A pattern nested past the stack's budget is the
+    /// program's `RangeError`.
+    fn hoist_lexical_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Result<(), Completion> {
         match node.tag() {
             Tag::StmtDeclaration => self.hoist_declaration_node(artifact, node, scope),
             Tag::StmtClass => {
-                let Ok(class) = node.fields().child() else { return };
+                let Ok(class) = node.fields().child() else { return Ok(()) };
                 let mut c = class.fields();
                 let (Ok(_span), Ok(Some(name))) = (c.span(), read_optional_str(artifact, &mut c))
                 else {
-                    return;
+                    return Ok(());
                 };
                 scope.borrow_mut().bindings.insert(
                     name,
@@ -3558,10 +4021,12 @@ impl Interpreter {
                         mutability: Mutability::Mutable,
                         initialized: false,
                         lexical: true,
+                        deletable: false,
                     },
                 );
+                Ok(())
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
 
@@ -3584,7 +4049,9 @@ impl Interpreter {
     ) -> Result<(), Completion> {
         let mut names = Vec::new();
         for node in body {
-            collect_var_names_node(artifact, node, &mut names);
+            if collect_var_names_node(artifact, node, &mut names, self.stack_guard()).is_err() {
+                return Err(self.stack_exhausted());
+            }
         }
         for name in names {
             let seed = if simple {
@@ -3598,7 +4065,7 @@ impl Interpreter {
                     .unwrap_or(JsValue::Undefined)
             };
             if self.is_global_scope(scope) {
-                self.create_global_var_binding(&name)?;
+                self.create_global_var_binding(&name, false)?;
             }
             scope.borrow_mut().bindings.entry(name).or_insert(Binding::var(seed));
         }
@@ -3623,11 +4090,16 @@ impl Interpreter {
 /// `({x})`. Those have no closures in the parameter list to see anything, and a `var` sharing a
 /// parameter's name is seeded from it either way, so the extra environment is not observable. It
 /// is stated rather than left to be rediscovered.
+///
+/// Either way the environment returned is the function's VARIABLE environment (10.2.11 steps 29.d
+/// and 30.b), and is marked so: a direct eval in the body declares its sloppy `var`s there.
 pub(crate) fn body_environment(parameters: &Scope, simple: bool) -> Scope {
     if simple {
+        let kind = parameters.borrow().kind.and_variable();
+        parameters.borrow_mut().kind = kind;
         Rc::clone(parameters)
     } else {
-        new_scope(Some(Rc::clone(parameters)))
+        super::new_scope_of(Some(Rc::clone(parameters)), super::EnvironmentKind::Variable)
     }
 }
 
@@ -3807,16 +4279,15 @@ fn read_identifier_name<'a>(artifact: &Artifact<'a>, target: &Node<'a>) -> Optio
 /// A PARENTHESIZED form still counts -- `(function () {})` and `(() => {})` are function
 /// definitions through the cover grammar, and the conformance tests exercise that case by name.
 /// Stopping at the parenthesis would silently drop a quarter of them.
-fn is_anonymous_function_definition(artifact: &Artifact<'_>, node: &Node<'_>) -> bool {
+fn is_anonymous_function_definition(node: &Node<'_>) -> bool {
+    let mut node = *node;
+    while node.tag() == Tag::ExprParenthesized {
+        let mut f = node.fields();
+        let (Ok(_), Ok(inner)) = (f.span(), f.child()) else { return false };
+        node = inner;
+    }
     match node.tag() {
         Tag::ExprArrow => true,
-        Tag::ExprParenthesized => {
-            let mut f = node.fields();
-            match (f.span(), f.child()) {
-                (Ok(_), Ok(inner)) => is_anonymous_function_definition(artifact, &inner),
-                _ => false,
-            }
-        }
         Tag::ExprFunction | Tag::ExprClass => {
             let mut f = node.fields();
             let Ok(inner) = f.child() else { return false };
@@ -3852,6 +4323,138 @@ fn read_template_cooked(
     Ok(Some(crate::string_value::JsString::from_units(&units)))
 }
 
+/// How many levels of an operator chain are applied from one walk down its spine: see
+/// [`Interpreter::operator_chain`]. The array that holds them is on the stack, once.
+const CHAIN_SEGMENT: usize = 32;
+
+/// A binary or logical operator, as a level of an operator chain applies it.
+#[derive(Clone, Copy)]
+enum ChainOperator {
+    Binary(crate::ast::BinaryOperator),
+    Logical(crate::ast::LogicalOperator),
+}
+
+/// One level of an operator chain: its operator and its right operand.
+#[derive(Clone, Copy)]
+struct ChainStep<'a> {
+    operator: ChainOperator,
+    right: Node<'a>,
+}
+
+/// `node` read as a level of an operator chain: its step and its left operand; `None` for a node that
+/// is neither binary nor logical; what is unreadable, named, for one that does not read.
+fn chain_level<'a>(node: &Node<'a>) -> Result<Option<(ChainStep<'a>, Node<'a>)>, &'static str> {
+    let binary = match node.tag() {
+        Tag::ExprBinary => true,
+        Tag::ExprLogical => false,
+        _ => return Ok(None),
+    };
+    let mut f = node.fields();
+    let (Ok(_span), Ok(byte), Ok(left), Ok(right)) = (f.span(), f.byte(), f.child(), f.child()) else {
+        return Err(if binary { "unreadable binary expression" } else { "unreadable logical expression" });
+    };
+    let operator = if binary {
+        let Ok(operator) = decode::binary_operator(byte, node.offset()) else {
+            return Err("unknown binary operator");
+        };
+        ChainOperator::Binary(operator)
+    } else {
+        let Ok(operator) = decode::logical_operator(byte, node.offset()) else {
+            return Err("unknown logical operator");
+        };
+        ChainOperator::Logical(operator)
+    };
+    Ok(Some((ChainStep { operator, right }, left)))
+}
+
+/// Whether a binary or logical node whose left operand is `left` heads a chain: `left` is one too.
+fn heads_a_chain(left: &Node<'_>) -> bool {
+    matches!(left.tag(), Tag::ExprBinary | Tag::ExprLogical)
+}
+
+/// How a call expression's callee is written, for the TypeError of a call to a value that is not a
+/// function.
+///
+/// It reconstructs only the shapes a reader would recognise -- a name, `this`, a member, a call,
+/// parentheses -- and says `an expression` for the rest. A half-rendered expression in an error
+/// message is worse than an honest placeholder, because the reader takes it for the source text and
+/// looks for something that is not there.
+///
+/// Only the callee's spine is read from the artifact, in a loop: a member's object, a call's callee,
+/// the expression in parentheses. Nothing else of the callee is read, so a callee of any depth is
+/// named with the stack of one level.
+fn callee_name_node(artifact: &Artifact<'_>, callee: &Node<'_>) -> String {
+    let unnamed = || String::from("an expression");
+    let text = |fields: &mut lamella_js_bytecode::Fields<'_>| {
+        fields.str_id().ok().and_then(|id| artifact.str_utf8(id).ok()).map(String::from)
+    };
+    let mut suffixes: Vec<String> = Vec::new();
+    let mut node = *callee;
+    let mut name = loop {
+        let mut f = node.fields();
+        if f.span().is_err() {
+            return unnamed();
+        }
+        match node.tag() {
+            Tag::ExprIdentifier => match text(&mut f) {
+                Some(name) => break name,
+                None => return unnamed(),
+            },
+            Tag::ExprThis => break String::from("this"),
+            Tag::ExprParenthesized => match f.child() {
+                Ok(inner) => node = inner,
+                Err(_) => return unnamed(),
+            },
+            Tag::ExprCall => match f.child() {
+                Ok(inner) => {
+                    suffixes.push(String::from("(...)"));
+                    node = inner;
+                }
+                Err(_) => return unnamed(),
+            },
+            Tag::ExprMember => {
+                let (Ok(object), Ok(property)) = (f.child(), f.child()) else { return unnamed() };
+                let mut p = property.fields();
+                if p.span().is_err() {
+                    return unnamed();
+                }
+                let suffix = match property.tag() {
+                    Tag::MemberIdentifier => match text(&mut p) {
+                        Some(key) => crate::format!(".{key}"),
+                        None => return unnamed(),
+                    },
+                    Tag::MemberPrivate => match text(&mut p) {
+                        Some(key) => crate::format!(".#{key}"),
+                        None => return unnamed(),
+                    },
+                    Tag::MemberComputed => String::from("[...]"),
+                    _ => return unnamed(),
+                };
+                suffixes.push(suffix);
+                node = object;
+            }
+            _ => return unnamed(),
+        }
+    };
+    for suffix in suffixes.iter().rev() {
+        name.push_str(suffix);
+    }
+    name
+}
+
+/// Whether a logical operator whose left operand is `left` evaluates its right operand.
+///
+/// SHORT-CIRCUIT, and the result is the OPERAND, not a boolean. `0 || "a"` is `"a"`, not `true`. An
+/// engine returning a boolean here is a different language.
+fn logical_takes_right(operator: crate::ast::LogicalOperator, left: &JsValue) -> bool {
+    use crate::ast::LogicalOperator as Logical;
+    match operator {
+        Logical::And => ops::to_boolean(left),
+        Logical::Or => !ops::to_boolean(left),
+        Logical::NullishCoalescing => matches!(left, JsValue::Null | JsValue::Undefined),
+    }
+}
+
 /// Peels `( ... )` off a node until something else is underneath.
 ///
 /// IT LOOPS RATHER THAN UNWRAPPING ONCE: `((o.m))()` is two layers and still a method call, and a
@@ -3869,6 +4472,27 @@ fn strip_parenthesized<'a>(node: &Node<'a>, coverage: &mut Coverage) -> Node<'a>
         current = inner;
     }
     current
+}
+
+/// Whether a callee is the plain name `eval`, inside any number of parentheses: a call through it
+/// is a direct eval when its value is %eval% (ECMA-262 17th ed, 13.3.6.1 step 6). A parenthesized
+/// expression is the same reference (13.2.9.2), so `(eval)(s)` is one too.
+///
+/// It counts no node: the callee's walk already did.
+#[cfg(feature = "eval")]
+fn names_eval(artifact: &Artifact<'_>, callee: &Node<'_>) -> bool {
+    let mut current = *callee;
+    while current.tag() == Tag::ExprParenthesized {
+        let mut f = current.fields();
+        let (Ok(_span), Ok(inner)) = (f.span(), f.child()) else { return false };
+        current = inner;
+    }
+    if current.tag() != Tag::ExprIdentifier {
+        return false;
+    }
+    let mut i = current.fields();
+    let (Ok(_span), Ok(id)) = (i.span(), i.str_id()) else { return false };
+    artifact.str_utf8(id).is_ok_and(|name| name == "eval")
 }
 
 /// The five tags that carry a label into themselves rather than having one wrapped around them.
@@ -3947,15 +4571,19 @@ fn peel_labels<'a>(node: &Node<'a>) -> Node<'a> {
 /// returned separately rather than folded into either list.
 ///
 /// Through any number of labels, exactly as `hoist_nodes` is: `lbl: function f() {}` declares `f`.
+///
+/// [`StackExhausted`] when the host stack passes its budget on the way down, as a script nested
+/// deeply enough makes it.
 fn top_level_declared_names(
     artifact: &Artifact<'_>,
     body: &[Node<'_>],
-) -> (Vec<String>, Vec<String>, Vec<String>) {
+    guard: StackGuard,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), StackExhausted> {
     let mut lexical = Vec::new();
     let mut vars = Vec::new();
     let mut functions = Vec::new();
     for node in body {
-        collect_var_names_node(artifact, node, &mut vars);
+        collect_var_names_node(artifact, node, &mut vars, guard)?;
         let node = peel_labels(node);
         match node.tag() {
             Tag::StmtFunction => {
@@ -3991,13 +4619,13 @@ fn top_level_declared_names(
                     let Ok(declarator) = f.child() else { break };
                     let mut d = declarator.fields();
                     let (Ok(_span), Ok(target)) = (d.span(), d.child()) else { break };
-                    pattern_names_node(artifact, &target, &mut lexical);
+                    pattern_names_node(artifact, &target, &mut lexical, guard)?;
                 }
             }
             _ => {}
         }
     }
-    (lexical, vars, functions)
+    Ok((lexical, vars, functions))
 }
 
 /// The node-walking twin of `collect_var_names`, arm for arm.
@@ -4005,130 +4633,155 @@ fn top_level_declared_names(
 /// A nested FUNCTION is a boundary: its `var`s are its own, so there is deliberately no arm for
 /// one. That silence is the rule, not an omission -- the AST version says the same thing with the
 /// same `_ => {}`.
-fn collect_var_names_node(artifact: &Artifact<'_>, node: &Node<'_>, out: &mut Vec<String>) {
+///
+/// A level of a body is a level of this walk, and it runs before any statement of the body does, so
+/// it asks the stack's budget at every level: [`StackExhausted`] past it.
+fn collect_var_names_node(
+    artifact: &Artifact<'_>,
+    node: &Node<'_>,
+    out: &mut Vec<String>,
+    guard: StackGuard,
+) -> Result<(), StackExhausted> {
+    if guard.exhausted() {
+        return Err(StackExhausted);
+    }
     let mut f = node.fields();
     match node.tag() {
         Tag::StmtDeclaration => {
-            let (Ok(_span), Ok(kind)) = (f.span(), f.byte()) else { return };
+            let (Ok(_span), Ok(kind)) = (f.span(), f.byte()) else { return Ok(()) };
             if kind != 0 {
-                return;
+                return Ok(());
             }
-            declarator_names(artifact, &mut f, out);
+            declarator_names(artifact, &mut f, out, guard)
         }
         Tag::StmtBlock => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
-            for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out));
+            for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out, guard))
         }
         Tag::StmtIf => {
             let (Ok(_span), Ok(_test), Ok(consequent)) = (f.span(), f.child(), f.child()) else {
-                return;
+                return Ok(());
             };
-            collect_var_names_node(artifact, &consequent, out);
+            collect_var_names_node(artifact, &consequent, out, guard)?;
             if let Ok(Some(alternate)) = f.option_child() {
-                collect_var_names_node(artifact, &alternate, out);
+                collect_var_names_node(artifact, &alternate, out, guard)?;
             }
+            Ok(())
         }
         Tag::StmtWhile => {
-            let (Ok(_span), Ok(_test), Ok(body)) = (f.span(), f.child(), f.child()) else { return };
-            collect_var_names_node(artifact, &body, out);
+            let (Ok(_span), Ok(_test), Ok(body)) = (f.span(), f.child(), f.child()) else {
+                return Ok(());
+            };
+            collect_var_names_node(artifact, &body, out, guard)
         }
         Tag::StmtDoWhile => {
-            let (Ok(_span), Ok(body)) = (f.span(), f.child()) else { return };
-            collect_var_names_node(artifact, &body, out);
+            let (Ok(_span), Ok(body)) = (f.span(), f.child()) else { return Ok(()) };
+            collect_var_names_node(artifact, &body, out, guard)
         }
         Tag::StmtLabeled => {
             let (Ok(_span), Ok(_label), Ok(body)) = (f.span(), f.str_id(), f.child()) else {
-                return;
+                return Ok(());
             };
-            collect_var_names_node(artifact, &body, out);
+            collect_var_names_node(artifact, &body, out, guard)
         }
         Tag::StmtWith => {
             let (Ok(_span), Ok(_object), Ok(body)) = (f.span(), f.child(), f.child()) else {
-                return;
+                return Ok(());
             };
-            collect_var_names_node(artifact, &body, out);
+            collect_var_names_node(artifact, &body, out, guard)
         }
         Tag::StmtFor => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
             if let Ok(Some(init)) = f.option_child() {
-                for_init_var_names(artifact, &init, out);
+                for_init_var_names(artifact, &init, out, guard)?;
             }
-            let (Ok(_test), Ok(_update)) = (f.option_child(), f.option_child()) else { return };
+            let (Ok(_test), Ok(_update)) = (f.option_child(), f.option_child()) else {
+                return Ok(());
+            };
             if let Ok(body) = f.child() {
-                collect_var_names_node(artifact, &body, out);
+                collect_var_names_node(artifact, &body, out, guard)?;
             }
+            Ok(())
         }
         Tag::StmtForIn | Tag::StmtForOf => {
             let (Ok(_span), Ok(left), Ok(_right), Ok(body)) =
                 (f.span(), f.child(), f.child(), f.child())
             else {
-                return;
+                return Ok(());
             };
-            for_init_var_names(artifact, &left, out);
-            collect_var_names_node(artifact, &body, out);
+            for_init_var_names(artifact, &left, out, guard)?;
+            collect_var_names_node(artifact, &body, out, guard)
         }
         Tag::StmtTry => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
-            for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out));
+            for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out, guard))?;
             if let Ok(Some(handler)) = f.option_child() {
                 let mut h = handler.fields();
                 if h.span().is_ok() {
                     let _ = h.option_child();
-                    for_each_child(&mut h, |child| collect_var_names_node(artifact, child, out));
+                    for_each_child(&mut h, |child| collect_var_names_node(artifact, child, out, guard))?;
                 }
             }
             if let Ok(true) = f.bool() {
-                for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out));
+                for_each_child(&mut f, |child| collect_var_names_node(artifact, child, out, guard))?;
             }
+            Ok(())
         }
         Tag::StmtSwitch => {
-            let (Ok(_span), Ok(_discriminant)) = (f.span(), f.child()) else { return };
+            let (Ok(_span), Ok(_discriminant)) = (f.span(), f.child()) else { return Ok(()) };
             for_each_child(&mut f, |case| {
                 let mut c = case.fields();
                 if c.span().is_err() {
-                    return;
+                    return Ok(());
                 }
                 let _ = c.option_child();
-                for_each_child(&mut c, |child| collect_var_names_node(artifact, child, out));
-            });
+                for_each_child(&mut c, |child| collect_var_names_node(artifact, child, out, guard))
+            })
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
 /// The `var` names a `for` header's init clause introduces, if it is one.
-fn for_init_var_names(artifact: &Artifact<'_>, node: &Node<'_>, out: &mut Vec<String>) {
+fn for_init_var_names(
+    artifact: &Artifact<'_>,
+    node: &Node<'_>,
+    out: &mut Vec<String>,
+    guard: StackGuard,
+) -> Result<(), StackExhausted> {
     if node.tag() != Tag::ForInitDeclaration {
-        return;
+        return Ok(());
     }
     let mut f = node.fields();
-    let (Ok(_span), Ok(kind)) = (f.span(), f.byte()) else { return };
+    let (Ok(_span), Ok(kind)) = (f.span(), f.byte()) else { return Ok(()) };
     if kind != 0 {
-        return;
+        return Ok(());
     }
-    declarator_names(artifact, &mut f, out);
+    declarator_names(artifact, &mut f, out, guard)
 }
 
 fn declarator_names(
     artifact: &Artifact<'_>,
     fields: &mut lamella_js_bytecode::Fields<'_>,
     out: &mut Vec<String>,
-) {
+    guard: StackGuard,
+) -> Result<(), StackExhausted> {
     for_each_child(fields, |declarator| {
         let mut d = declarator.fields();
         if d.span().is_err() {
-            return;
+            return Ok(());
         }
         if let Ok(target) = d.child() {
-            pattern_names_node(artifact, &target, out);
+            pattern_names_node(artifact, &target, out, guard)?;
         }
-    });
+        Ok(())
+    })
 }
 
 /// The names a `for` head declares that each iteration needs its own copy of: a `let` head's
@@ -4136,20 +4789,24 @@ fn declarator_names(
 ///
 /// A `var` head has ONE binding for the whole loop by definition, and a `const` head cannot be
 /// updated -- so both give an empty list and the loop keeps a single environment.
-fn per_iteration_names(artifact: &Artifact<'_>, init: &Node<'_>) -> Vec<String> {
+fn per_iteration_names(
+    artifact: &Artifact<'_>,
+    init: &Node<'_>,
+    guard: StackGuard,
+) -> Result<Vec<String>, StackExhausted> {
     let mut out = Vec::new();
     let mut f = init.fields();
-    let (Ok(_span), Ok(kind), Ok(count)) = (f.span(), f.byte(), f.count()) else { return out };
+    let (Ok(_span), Ok(kind), Ok(count)) = (f.span(), f.byte(), f.count()) else { return Ok(out) };
     if kind != 1 {
-        return out;
+        return Ok(out);
     }
     for _ in 0..count {
-        let Ok(declarator) = f.child() else { return out };
+        let Ok(declarator) = f.child() else { return Ok(out) };
         let mut d = declarator.fields();
-        let (Ok(_span), Ok(target)) = (d.span(), d.child()) else { return out };
-        pattern_names_node(artifact, &target, &mut out);
+        let (Ok(_span), Ok(target)) = (d.span(), d.child()) else { return Ok(out) };
+        pattern_names_node(artifact, &target, &mut out, guard)?;
     }
-    out
+    Ok(out)
 }
 
 /// Every name a binding pattern introduces.
@@ -4162,7 +4819,18 @@ fn per_iteration_names(artifact: &Artifact<'_>, init: &Node<'_>) -> Vec<String> 
 /// A pure read -- no scope, no `&mut self` -- because hoisting must not be able to run a program.
 /// A computed key inside a pattern (`var { [f()]: a } = o`) is skipped here for that reason; `f`
 /// runs when the pattern is EVALUATED, not when its names are collected.
-fn pattern_names_node(artifact: &Artifact<'_>, node: &Node<'_>, out: &mut Vec<String>) {
+///
+/// A pattern nests as deep as its source does, and its names are collected before it is
+/// destructured, so this walk asks the stack's budget at every level: [`StackExhausted`] past it.
+fn pattern_names_node(
+    artifact: &Artifact<'_>,
+    node: &Node<'_>,
+    out: &mut Vec<String>,
+    guard: StackGuard,
+) -> Result<(), StackExhausted> {
+    if guard.exhausted() {
+        return Err(StackExhausted);
+    }
     let mut f = node.fields();
     match node.tag() {
         Tag::PatIdentifier => {
@@ -4174,58 +4842,60 @@ fn pattern_names_node(artifact: &Artifact<'_>, node: &Node<'_>, out: &mut Vec<St
         }
         Tag::PatDefault | Tag::PatRest => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
             if let Ok(target) = f.child() {
-                pattern_names_node(artifact, &target, out);
+                pattern_names_node(artifact, &target, out, guard)?;
             }
         }
         Tag::PatArray => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
-            let Ok(count) = f.count() else { return };
+            let Ok(count) = f.count() else { return Ok(()) };
             for _ in 0..count {
                 match f.option_child() {
                     Ok(None) => {}
-                    Ok(Some(element)) => pattern_names_node(artifact, &element, out),
-                    Err(_) => return,
+                    Ok(Some(element)) => pattern_names_node(artifact, &element, out, guard)?,
+                    Err(_) => return Ok(()),
                 }
             }
             if let Ok(Some(rest)) = f.option_child() {
-                pattern_names_node(artifact, &rest, out);
+                pattern_names_node(artifact, &rest, out, guard)?;
             }
         }
         Tag::PatObject => {
             if f.span().is_err() {
-                return;
+                return Ok(());
             }
-            let Ok(count) = f.count() else { return };
+            let Ok(count) = f.count() else { return Ok(()) };
             for _ in 0..count {
-                let Ok(property) = f.child() else { return };
+                let Ok(property) = f.child() else { return Ok(()) };
                 let mut p = property.fields();
-                let (Ok(_span), Ok(_key)) = (p.span(), p.child()) else { return };
-                let Ok(target) = p.child() else { return };
-                pattern_names_node(artifact, &target, out);
+                let (Ok(_span), Ok(_key)) = (p.span(), p.child()) else { return Ok(()) };
+                let Ok(target) = p.child() else { return Ok(()) };
+                pattern_names_node(artifact, &target, out, guard)?;
             }
             if let Ok(Some(rest)) = f.option_child() {
-                pattern_names_node(artifact, &rest, out);
+                pattern_names_node(artifact, &rest, out, guard)?;
             }
         }
         Tag::PatMember => {}
         _ => {}
     }
+    Ok(())
 }
 
-/// Runs `visit` over a `count`-prefixed run of children.
-fn for_each_child<'a>(
+/// Runs `visit` over a `count`-prefixed run of children, until one of them fails.
+fn for_each_child<'a, E>(
     fields: &mut lamella_js_bytecode::Fields<'a>,
-    mut visit: impl FnMut(&Node<'a>),
-) {
-    let Ok(count) = fields.count() else { return };
+    mut visit: impl FnMut(&Node<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    let Ok(count) = fields.count() else { return Ok(()) };
     for _ in 0..count {
-        let Ok(child) = fields.child() else { return };
-        visit(&child);
+        let Ok(child) = fields.child() else { return Ok(()) };
+        visit(&child)?;
     }
+    Ok(())
 }
 

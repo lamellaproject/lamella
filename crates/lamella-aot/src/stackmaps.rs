@@ -66,11 +66,13 @@ pub(crate) const REF_CELL_HANDLE: lamella_ir::TypeHandle = lamella_ir::TypeHandl
 /// size-and-offset-based.
 ///
 /// **IT IS DELIBERATELY NOT `REF_CELL_HANDLE`, and the difference is the whole point of a second
-/// sentinel.** A ref cell's word is enumerated as an `ObjectRef` root because it holds a reference the
-/// collector must trace and relocate. This cell's words are a DESCRIPTOR ADDRESS and zeroed fields --
-/// neither is a heap reference, and a mark-compact collector REWRITES what it accepts as a root, so
-/// enumerating them would corrupt the header. A plain value-type cell is invisible to the type-keyed
-/// root walk, which is exactly the treatment this one needs.
+/// sentinel.** A ref cell's word 0 is enumerated as an `ObjectRef` root because it holds a reference the
+/// collector must trace and relocate. This cell's word 0 is a DESCRIPTOR ADDRESS, not a heap reference,
+/// and a mark-compact collector REWRITES what it accepts as a root, so enumerating it would corrupt the
+/// header. Its fields are zero but one: the word that holds the message the throw put in flight, which
+/// is a heap string whenever the message was made at run time. Its trace map names that word alone, so
+/// the root walk visits the message and moves the cell's copy with the string, and leaves the header
+/// untouched.
 pub(crate) const EXCEPTION_CELL_HANDLE: lamella_ir::TypeHandle =
     lamella_ir::TypeHandle(0xFFFF_FFFE);
 
@@ -118,7 +120,7 @@ pub(crate) fn is_ref_cell(ty: MirType) -> bool {
 /// A VALUE-TYPE cell contributes one root per reference word of its trace map, which is what makes a
 /// reference inside a struct local a root at all -- see [`MirType::ValueType`]'s `refs`. Both
 /// sentinel cells fall out of the same rule rather than needing an arm: a ref cell's map is word 0,
-/// an exception cell's is empty.
+/// an exception cell's is the word that holds its message, or empty when none is stored.
 pub(crate) fn slot_roots(ty: MirType, pinned: bool) -> impl Iterator<Item = (u32, u16)> {
     let scalar = match ty {
         MirType::ObjectRef | MirType::ManagedPtr if pinned => Some(STACKMAP_KIND_PINNED),
@@ -145,8 +147,8 @@ pub(crate) fn slot_roots(ty: MirType, pinned: bool) -> impl Iterator<Item = (u32
 /// inside): the ANCHOR-writing externs. A frame that passes a `RefToInt`-derived raw pointer into
 /// one of these can be parked there arbitrarily long, so the source ObjectRef's slot is emitted
 /// [`STACKMAP_KIND_PINNED`]. This list mirrors the anchor shims in `tools/runtime/runtime-support` (and
-/// their `tools/runtime/runtime-support-riscv` twins -- the seam NAMES are target-independent); the two
-/// sides are welded by the walk contract, not by code -- keep them in step.
+/// their `tools/runtime/runtime-support-riscv` twins -- the seam NAMES are target-independent). A shim this
+/// list does not name is a call a thread can wait in while the collector moves the arrays it was given.
 pub(crate) const ANCHOR_SEAM_EXTERNS: &[&str] = &[
     "lamella_thread_yield",
     "lamella_thread_join",
@@ -155,6 +157,8 @@ pub(crate) const ANCHOR_SEAM_EXTERNS: &[&str] = &[
     "lamella_thread_accept_poll",
     "lamella_thread_send_poll",
     "lamella_thread_recv_poll",
+    "lamella_thread_udp_send_to",
+    "lamella_thread_udp_receive_from",
     "lamella_gc_alloc",
     "lamella_monitor_enter",
     "lamella_monitor_wait",
@@ -278,4 +282,34 @@ pub(crate) fn pinned_values(func: &Function, externs: &[alloc::string::String]) 
         }
     }
     pinned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The functions that a runtime's source gives an anchor shim, in order of name.
+    fn shims(source: &'static str) -> Vec<&'static str> {
+        let mut names: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("anchor_seam_shim!(\"")?.strip_suffix("\");"))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// [`ANCHOR_SEAM_EXTERNS`] AND THE RUNTIMES' SHIMS ARE ONE LIST. With a shim missing here, a thread that waits in
+    /// that function holds the address of an array the collector is free to move, and what it then writes goes to where
+    /// the array was. With a name here that no runtime shims, the collector has no anchor to walk that thread from.
+    #[test]
+    fn every_function_a_thread_can_wait_in_is_on_the_list() {
+        let arm = shims(include_str!("../../../tools/runtime/runtime-support/src/lib.rs"));
+        let riscv = shims(include_str!("../../../tools/runtime/runtime-support-riscv/src/lib.rs"));
+        let mut listed = ANCHOR_SEAM_EXTERNS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(arm, listed, "the ARM runtime's shims, and the list");
+        assert!(!riscv.is_empty(), "the RISC-V runtime's shims are read at all");
+        let unlisted: Vec<_> = riscv.iter().filter(|&name| !listed.contains(name)).collect();
+        assert!(unlisted.is_empty(), "the RISC-V runtime shims functions the list does not name: {unlisted:?}");
+    }
 }

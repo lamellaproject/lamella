@@ -19,6 +19,8 @@ use lamella_cil::{EhClause, read_body_layout, write_method_body};
 use lamella_cil::read_method_body;
 use lamella_token::Token;
 
+use crate::intrinsic_registry::MemberLookups;
+
 #[cfg(all(feature = "code-preload", feature = "code-in-place"))]
 compile_error!(
     "code_loading picks ONE representation: enable at most one of `code-preload` and `code-in-place`"
@@ -29,6 +31,15 @@ pub type MethodId = u32;
 
 /// An index identifying a declared reference type within a [`Module`].
 pub type TypeId = u32;
+
+/// Which members' values the code that the trim keeps can have reflection make a box of: what a field holds, and what
+/// an invoked method returns.
+#[cfg(feature = "code-in-place")]
+#[derive(Clone, Copy, Default)]
+struct BoxedByReflection {
+    fields: bool,
+    results: bool,
+}
 
 /// A type whose instances this runtime represents STRUCTURALLY -- a heap string, an array -- so
 /// they are not field-carrying instances, carry no per-object type id, and can only name their
@@ -59,13 +70,22 @@ pub enum IntrinsicType {
     /// virtual members dispatches through this type's vtable, which holds the runtime's bodies, and
     /// `typeof(int).GetType()` answers it.
     RuntimeType,
+    /// `System.Exception`: what an exception the runtime raises by itself dispatches as. Such an
+    /// exception has no fields, and the class library's Exception is written to answer for one that has
+    /// none: its message, its inner exception and its text come from what the runtime recorded. The
+    /// exception's own class is recorded beside it, for `GetType()` and `catch`.
+    Exception,
 }
 
 impl IntrinsicType {
     /// Every position. A caller that must consider all of them iterates this rather than listing
     /// the variants itself, so adding one reaches that caller.
-    pub const ALL: [IntrinsicType; 3] =
-        [IntrinsicType::String, IntrinsicType::Array, IntrinsicType::RuntimeType];
+    pub const ALL: [IntrinsicType; 4] = [
+        IntrinsicType::String,
+        IntrinsicType::Array,
+        IntrinsicType::RuntimeType,
+        IntrinsicType::Exception,
+    ];
 
     /// The stable key this position is recorded under inside a baked image.
     ///
@@ -75,6 +95,7 @@ impl IntrinsicType {
             IntrinsicType::String => 0,
             IntrinsicType::Array => 1,
             IntrinsicType::RuntimeType => 2,
+            IntrinsicType::Exception => 3,
         }
     }
 
@@ -86,6 +107,7 @@ impl IntrinsicType {
             IntrinsicType::String => ("System", "String"),
             IntrinsicType::Array => ("System", "Array"),
             IntrinsicType::RuntimeType => ("System", "RuntimeType"),
+            IntrinsicType::Exception => ("System", "Exception"),
         }
     }
 
@@ -106,6 +128,7 @@ impl IntrinsicType {
             IntrinsicType::String => true,
             IntrinsicType::Array => false,
             IntrinsicType::RuntimeType => true,
+            IntrinsicType::Exception => false,
         }
     }
 }
@@ -524,7 +547,7 @@ pub struct ReflectType {
 }
 
 /// One field of a type, for `Type.GetFields` enumeration: the field's asm-folded handle plus the
-/// visibility / static bits `BindingFlags` filters on.
+/// `FieldAttributes` a member lookup and `FieldInfo` read (ECMA-335 6th ed II.23.1.5).
 #[derive(Clone, Copy)]
 pub struct ReflectField {
     /// The field's asm-folded `Field` token (the `FieldInfo` handle).
@@ -533,6 +556,32 @@ pub struct ReflectField {
     pub is_static: bool,
     /// Whether the field is public (`FieldAttributes` access == `Public`).
     pub is_public: bool,
+    /// Whether the field is private (`FieldAttributes` access == `Private`), so that reflection on a
+    /// derived type does not find it.
+    pub is_private: bool,
+    /// Whether the field is a constant (`FieldAttributes.Literal`).
+    pub is_literal: bool,
+}
+
+impl ReflectField {
+    /// The record's flags as a frozen module keeps them, beside the handle.
+    fn flags(&self) -> u32 {
+        u32::from(self.is_static)
+            | (u32::from(self.is_public) << 1)
+            | (u32::from(self.is_private) << 2)
+            | (u32::from(self.is_literal) << 3)
+    }
+
+    /// The record [`Self::flags`] wrote for the field `handle`.
+    fn from_flags(handle: u64, flags: u32) -> ReflectField {
+        ReflectField {
+            handle,
+            is_static: flags & 1 != 0,
+            is_public: flags & 2 != 0,
+            is_private: flags & 4 != 0,
+            is_literal: flags & 8 != 0,
+        }
+    }
 }
 
 /// One method of a type, for `Type.GetMethods` enumeration: the method's asm-folded handle plus the
@@ -1629,6 +1678,13 @@ pub struct Module {
     /// A method's `MethodAttributes` flags, keyed by the method's asm-folded handle, for the
     /// `MethodBase.Is*` predicates. The `NETMFv4_4` reflection tier only.
     method_attrs: BTreeMap<u64, u32>,
+    /// The fields and methods whose signatures name a constructed type that did not exist yet when they were
+    /// recorded ([`Module::note_unresolved_member_type`]); empty once the loader has made those types.
+    unresolved_member_types: Vec<u64>,
+    /// The type tokens that a `typeof` names, and whether one that names it can ask the type for its members
+    /// ([`Module::note_typeof`]). Read by the trim and by nothing else.
+    #[cfg(feature = "code-in-place")]
+    typeofs: BTreeMap<u64, bool>,
 }
 
 /// Folds the assembly id into a token key: the assembly in the HIGH 32 bits, the metadata token
@@ -1640,6 +1696,24 @@ pub struct Module {
 #[must_use]
 pub fn asm_key(asm: u8, token: u32) -> u64 {
     ((asm as u64) << 32) | (token as u64)
+}
+
+/// The bit that marks the token of a member of a constructed type (`List<int>`), set in its table number.
+///
+/// Such a member has no metadata row: the row of its generic definition's member stands for that member of
+/// every type made from the definition. So the loader gives it a token of its own, whose table is the one
+/// the definition's member is in -- MethodDef, Field, Property or Event (ECMA-335 6th ed II.22.26, II.22.15,
+/// II.22.34, II.22.13) -- with this bit set, which makes a number that no metadata table has.
+pub const CONSTRUCTED_MEMBER: u8 = 0x40;
+
+/// The metadata table that says what kind of member `token` is: the token's own, or for a member of a
+/// constructed type ([`CONSTRUCTED_MEMBER`]) the one its generic definition's member is in.
+#[must_use]
+pub fn member_table(token: Token) -> u8 {
+    match token.table() {
+        table @ (0x44 | 0x46 | 0x54 | 0x57) => table & !CONSTRUCTED_MEMBER,
+        table => table,
+    }
 }
 
 /// The synthetic attribute-store key for one of a method's `Param` rows (II.22.33): the
@@ -3126,16 +3200,16 @@ impl SortedWideTable {
     }
 
     fn entries_of(&self, arena: &TableArena) -> Vec<(u64, u32, u32)> {
-        (0..self.entries)
-            .filter_map(|entry| {
-                let at = self.offset + entry * SortedWideTable::RECORD;
-                Some((
-                    arena.read_u64(at)?,
-                    arena.read_u32(at + 8)?,
-                    arena.read_u32(at + 12)?,
-                ))
-            })
-            .collect()
+        self.records(arena).collect()
+    }
+
+    /// The records in key order, read from the arena one at a time.
+    fn records<'a>(&self, arena: &'a TableArena) -> impl Iterator<Item = (u64, u32, u32)> + 'a {
+        let (offset, entries) = (self.offset, self.entries);
+        (0..entries).filter_map(move |entry| {
+            let at = offset + entry * SortedWideTable::RECORD;
+            Some((arena.read_u64(at)?, arena.read_u32(at + 8)?, arena.read_u32(at + 12)?))
+        })
     }
 
     fn write(arena: &mut TableArena, mut records: Vec<(u64, u32, u32)>) -> SortedWideTable {
@@ -3164,10 +3238,12 @@ impl SortedWideTable {
 ///   front-to-back yields the names in INCREASING value order (`RW, Exec`).
 /// - A member of value 0 is never used as a flag part (only as the zero name above).
 /// - If any bit is left over with no covering member -- or no member matched at all -- the whole
-///   value renders as its underlying DECIMAL number, matching .NET.
+///   value renders as its underlying DECIMAL number, matching .NET: unsigned when `unsigned_wide`,
+///   for a `ulong` enum, whose values above `long.MaxValue` are held by their bit pattern.
 ///
-/// `constants` is the enum's `value -> name` map (ascending by value, a `BTreeMap`).
-fn format_flag_names(constants: &[(i64, String)], value: i64) -> String {
+/// `constants` is the enum's members in .NET's order, by each binary value read as unsigned, so the
+/// walk from the end starts at the largest unsigned member.
+fn format_flag_names(constants: &[(i64, String)], value: i64, unsigned_wide: bool) -> String {
     if value == 0 {
         return match constants
             .iter()
@@ -3191,7 +3267,7 @@ fn format_flag_names(constants: &[(i64, String)], value: i64) -> String {
         }
     }
     if remaining != 0 || names.is_empty() {
-        return value.to_string();
+        return if unsigned_wide { (value as u64).to_string() } else { value.to_string() };
     }
     names.reverse();
     names.join(", ")
@@ -3814,15 +3890,7 @@ impl Module {
             .map(|(key, fields)| {
                 (
                     key,
-                    fields
-                        .into_iter()
-                        .map(|field| {
-                            (
-                                field.handle,
-                                u32::from(field.is_static) | (u32::from(field.is_public) << 1),
-                            )
-                        })
-                        .collect(),
+                    fields.into_iter().map(|field| (field.handle, field.flags())).collect(),
                 )
             })
             .collect();
@@ -5181,10 +5249,30 @@ impl Module {
     /// Marks the methods and types the program can actually reach, for the bake-time trim:
     /// a worklist from `entry` and every static constructor, decoding each reached body and
     /// following its tokens. Reachable TYPES pull their vtable targets, signature-dispatch
-    /// targets, and finalizer (runtime dispatch is type-driven); a type named by `ldtoken`
-    /// (C# `typeof`) is a REFLECTION ROOT keeping every member, so `Type.GetMethod` +
-    /// `Invoke` over it still work after the trim. Runs on a LIVE (pre-freeze) module, where
-    /// every binding is still in its builder.
+    /// targets, and finalizer (runtime dispatch is type-driven). Runs on a LIVE (pre-freeze) module,
+    /// where every binding is still in its builder.
+    ///
+    /// A type that a lookup of members can be asked about is a REFLECTION ROOT: one named by `ldtoken`
+    /// (C# `typeof`), and the base classes of each. A root keeps the members that the lookups reached
+    /// hand out ([`crate::intrinsic_registry::MemberLookups`]), so that `Type.GetMethod` and `Invoke`
+    /// over it work after the trim. Where the program's code or a library's calls `Object.GetType` and a
+    /// lookup, itself or through what it calls of the class library, each kept type that the program or a
+    /// library declares is a root of that lookup too. A `typeof` that only asks which type it is, as in
+    /// `type == typeof(string)`, makes no root of a class library's type ([`Self::note_typeof`]). The
+    /// types that the members handed out name in their signatures are kept too, by their records; one
+    /// that reflection makes a box of, a field's type or a result's, with what dispatches on the box.
+    /// Where the walk reaches `Activator.CreateInstance`, each type that a `typeof` names keeps its public
+    /// constructor without parameters, and where that code calls it, each that the program or a library
+    /// declares.
+    ///
+    /// A class whose values the runtime makes and no code names -- `System.RuntimeType`, the class
+    /// a `Type` value dispatches as, `System.Reflection.RuntimeAssembly`, an assembly value's, and
+    /// `System.Array`, every array's -- is kept by its call sites instead: once the module can hold such
+    /// a value, each reached virtual call site keeps the body that value dispatches to there. An
+    /// exception the runtime raises by itself is one more case. It dispatches as `System.Exception`,
+    /// which is kept so from the first handler the walk reaches; and once the program can ask an object
+    /// its type, the records of the raised exceptions' own classes are kept too, without a body, because
+    /// no call reaches one through such an exception.
     ///
     /// The returned sets are `(methods, types, ldstr string keys)` to keep.
     #[cfg(feature = "code-in-place")]
@@ -5204,6 +5292,48 @@ impl Module {
                 }
             }
         };
+        let keep_members = |root: TypeId, lookups: MemberLookups, keep: &mut Vec<bool>, queue: &mut Vec<MethodId>| {
+            let Some(handle) = self.type_handles.get(&root) else {
+                return;
+            };
+            for member in self.listed_methods(*handle) {
+                if lookups.find_method(self.member_name(member)) {
+                    if let Some(id) = self.resolve_by_handle(member) {
+                        push(id, keep, queue);
+                    }
+                }
+            }
+        };
+        let mut roots: Vec<TypeId> = Vec::new();
+        let mut lookups = MemberLookups::NONE;
+        const CREATE_INSTANCE: u32 = crate::intrinsic_registry::intrinsic_id("activator_create_instance");
+        let mut makes_instances = false;
+        let mut made: Vec<MethodId> = Vec::new();
+        const FIELD_READERS: [u32; 2] = [
+            crate::intrinsic_registry::intrinsic_id("field_get_value"),
+            crate::intrinsic_registry::intrinsic_id("field_get_raw_constant"),
+        ];
+        const METHOD_INVOKE: u32 = crate::intrinsic_registry::intrinsic_id("method_invoke");
+        let mut boxes = BoxedByReflection::default();
+        let declared = |type_id: TypeId| {
+            self.type_handles.get(&type_id).is_some_and(|handle| {
+                handle >> 32 != 0 && !self.reflect_types.get(handle).is_some_and(|known| known.constructed_generic)
+            })
+        };
+        let mut asked = alloc::vec![false; self.methods.len()];
+        let ask = |method: MethodId, asked: &mut Vec<bool>, keep: &[bool], queue: &mut Vec<MethodId>| {
+            if let Some(slot) = asked.get_mut(method as usize) {
+                if !core::mem::replace(slot, true) && keep.get(method as usize) == Some(&true) {
+                    queue.push(method);
+                }
+            }
+        };
+        let mut asked_lookups = MemberLookups::NONE;
+        let mut asks_objects = false;
+        let mut asked_instances = false;
+        let mut made_of_objects: Vec<MethodId> = Vec::new();
+        let mut object_roots: BTreeSet<TypeId> = BTreeSet::new();
+        let mut object_queue: Vec<TypeId> = Vec::new();
         if let Some(entry) = entry {
             push(entry, &mut keep_method, &mut queue);
         }
@@ -5237,7 +5367,90 @@ impl Module {
         let mut reached_keys: BTreeSet<u32> = BTreeSet::new();
         let mut refused_by_key: BTreeMap<u32, Vec<MethodId>> = BTreeMap::new();
 
-        while !queue.is_empty() || !type_queue.is_empty() {
+        const TYPE_VALUE_PRODUCERS: [u32; 7] = [
+            crate::intrinsic_registry::intrinsic_id("object_get_type"),
+            crate::intrinsic_registry::intrinsic_id("type_from_handle"),
+            crate::intrinsic_registry::intrinsic_id("member_get_type"),
+            crate::intrinsic_registry::intrinsic_id("member_declaring_type"),
+            crate::intrinsic_registry::intrinsic_id("method_parameter_type"),
+            crate::intrinsic_registry::intrinsic_id("assembly_get_type"),
+            crate::intrinsic_registry::intrinsic_id("assembly_get_types"),
+        ];
+        struct RuntimeClass {
+            class: TypeId,
+            base: Option<TypeId>,
+            producers: &'static [u32],
+            /// Whether a handler makes a value of it reachable: an exception the runtime raised.
+            caught: bool,
+            live: bool,
+        }
+        let mut runtime_classes: Vec<RuntimeClass> = self
+            .intrinsic_type_id(IntrinsicType::RuntimeType)
+            .map(|class| RuntimeClass {
+                class,
+                base: self.type_base(class),
+                producers: &TYPE_VALUE_PRODUCERS,
+                caught: false,
+                live: false,
+            })
+            .into_iter()
+            .collect();
+        for (name, producers, with_base) in [
+            ("System.Reflection.RuntimeAssembly", &crate::intrinsic_registry::ASSEMBLY_VALUE_PRODUCERS[..], true),
+            ("System.Reflection.Module", &crate::intrinsic_registry::MODULE_VALUE_PRODUCERS[..], false),
+        ] {
+            if let Some(class) = self.type_handle_by_name(name).and_then(|handle| self.type_id_by_handle(handle)) {
+                runtime_classes.push(RuntimeClass {
+                    class,
+                    base: if with_base { self.type_base(class) } else { None },
+                    producers,
+                    caught: false,
+                    live: false,
+                });
+            }
+        }
+        if let Some(class) = self.intrinsic_type_id(IntrinsicType::Exception) {
+            runtime_classes.push(RuntimeClass { class, base: None, producers: &[], caught: true, live: false });
+        }
+        let mut records: BTreeSet<TypeId> = BTreeSet::new();
+        if let Some(class) = array_type {
+            runtime_classes.push(RuntimeClass { class, base: None, producers: &[], caught: false, live: true });
+            records.insert(class);
+        }
+        const OBJECT_GET_TYPE: u32 = crate::intrinsic_registry::intrinsic_id("object_get_type");
+        let mut raised_classes_kept = false;
+        let mut virtual_sites: Vec<(u8, Token)> = Vec::new();
+        let wake = |runtime: &mut RuntimeClass,
+                    records: &mut BTreeSet<TypeId>,
+                    keep_method: &mut Vec<bool>,
+                    queue: &mut Vec<MethodId>,
+                    sites: &[(u8, Token)]| {
+            runtime.live = true;
+            let mut class = Some(runtime.class);
+            while let Some(type_id) = class.filter(|&type_id| records.insert(type_id)) {
+                class = self.type_base(type_id);
+            }
+            for &(asm, token) in sites {
+                if let Some(body) = self.dispatch_target_for(runtime.class, asm, token) {
+                    push(body, keep_method, queue);
+                }
+            }
+        };
+
+        loop {
+            while let Some(type_id) = object_queue.pop() {
+                if object_roots.insert(type_id) {
+                    type_queue.push((type_id, false));
+                    keep_members(type_id, asked_lookups, &mut keep_method, &mut queue);
+                    object_queue.extend(self.type_base(type_id));
+                }
+            }
+            if queue.is_empty() && type_queue.is_empty() {
+                self.add_signature_types(lookups, boxes, &keep_method, &keep_type, &mut records, &mut type_queue);
+                if type_queue.is_empty() {
+                    break;
+                }
+            }
             while let Some((type_id, as_reflection_root)) = type_queue.pop() {
                 let index = type_id as usize;
                 let first_visit = matches!(keep_type.get(index), Some(false));
@@ -5252,6 +5465,20 @@ impl Module {
                 if promote {
                     if let Some(slot) = reflected.get_mut(index) {
                         *slot = true;
+                    }
+                }
+                if first_visit && declared(type_id) {
+                    let ctor = self.type_handles.get(&type_id).and_then(|handle| self.type_ctors.get(handle));
+                    made_of_objects.extend(ctor.copied());
+                    if asks_objects && !asked_lookups.is_none() {
+                        object_queue.push(type_id);
+                    }
+                }
+                if first_visit {
+                    for runtime in runtime_classes.iter_mut() {
+                        if !runtime.live && runtime.base == Some(type_id) {
+                            wake(runtime, &mut records, &mut keep_method, &mut queue, &virtual_sites);
+                        }
                     }
                 }
                 if let Some(info) = self.types.get(index) {
@@ -5291,32 +5518,75 @@ impl Module {
                         }
                     }
                 }
-                if promote || (first_visit && as_reflection_root) {
-                    if let Some(handle) = self.type_handles.get(&type_id).copied() {
-                        for list in [self.type_methods.get(&handle)] {
-                            for method in list.into_iter().flatten() {
-                                if let Some(id) = self.resolve_by_handle(method.handle) {
-                                    push(id, &mut keep_method, &mut queue);
-                                }
-                            }
-                        }
-                        for ctors in [self.type_ctors_list.get(&handle)] {
-                            for (ctor_handle, _) in ctors.into_iter().flatten() {
-                                if let Some(id) = self.resolve_by_handle(*ctor_handle) {
-                                    push(id, &mut keep_method, &mut queue);
-                                }
-                            }
-                        }
-                        if let Some(ctor) = self.type_ctors.get(&handle).copied() {
-                            push(ctor, &mut keep_method, &mut queue);
+                if promote {
+                    if !first_visit {
+                        if let Some(base) = self.types.get(index).and_then(|info| info.base) {
+                            type_queue.push((base, true));
                         }
                     }
+                    roots.push(type_id);
+                    keep_members(type_id, lookups, &mut keep_method, &mut queue);
                 }
             }
 
+            for (constructors, kept) in [(&mut made, makes_instances), (&mut made_of_objects, asked_instances)] {
+                if kept {
+                    for ctor in constructors.drain(..) {
+                        push(ctor, &mut keep_method, &mut queue);
+                    }
+                }
+            }
             let Some(method) = queue.pop() else { continue };
+            let asks = self.method_asm(method) != 0 || asked.get(method as usize) == Some(&true);
             if let Some(type_id) = self.method_type.get(&method).copied() {
                 type_queue.push((type_id, false));
+            }
+            if let Some(Method::Intrinsic { id, .. }) = self.methods.get(method as usize) {
+                let reached = lookups.with(*id);
+                if reached != lookups {
+                    lookups = reached;
+                    for &root in &roots {
+                        keep_members(root, lookups, &mut keep_method, &mut queue);
+                    }
+                }
+                makes_instances |= *id == CREATE_INSTANCE;
+                if asks {
+                    asked_instances |= *id == CREATE_INSTANCE;
+                    asks_objects |= *id == OBJECT_GET_TYPE;
+                    let wanted = asked_lookups.with(*id);
+                    if wanted != asked_lookups {
+                        asked_lookups = wanted;
+                        for &root in &object_roots {
+                            keep_members(root, asked_lookups, &mut keep_method, &mut queue);
+                        }
+                    }
+                    if asks_objects && !asked_lookups.is_none() {
+                        let kept = (0..).zip(keep_type.iter()).filter(|(_, kept)| **kept).map(|(type_id, _)| type_id);
+                        object_queue.extend(kept.filter(|type_id| declared(*type_id)));
+                    }
+                }
+                boxes.fields |= FIELD_READERS.contains(id);
+                boxes.results |= *id == METHOD_INVOKE;
+                for runtime in runtime_classes.iter_mut() {
+                    if !runtime.live && runtime.producers.contains(id) {
+                        wake(runtime, &mut records, &mut keep_method, &mut queue, &virtual_sites);
+                    }
+                }
+                if *id == OBJECT_GET_TYPE && !raised_classes_kept {
+                    raised_classes_kept = true;
+                    for chain in crate::RAISED_EXCEPTIONS {
+                        let mut class = chain
+                            .first()
+                            .and_then(|name| self.type_handle_by_name(name))
+                            .and_then(|handle| self.type_id_by_handle(handle));
+                        while let Some(type_id) = class {
+                            if !records.insert(type_id) {
+                                break;
+                            }
+                            class = self.type_base(type_id);
+                        }
+                    }
+                }
             }
             if let Some((args, locals)) = self.method_slot_kinds(method) {
                 let (args, locals) = (args.len(), locals.len());
@@ -5344,6 +5614,11 @@ impl Module {
                         type_queue.push((type_id, false));
                     }
                 }
+                if matches!(clause.kind, lamella_cil::EhKind::Catch(_) | lamella_cil::EhKind::Filter { .. }) {
+                    for runtime in runtime_classes.iter_mut().filter(|runtime| runtime.caught && !runtime.live) {
+                        wake(runtime, &mut records, &mut keep_method, &mut queue, &virtual_sites);
+                    }
+                }
             }
             for instruction in &code {
                 let lamella_cil::Operand::Token(token) = instruction.operand else {
@@ -5357,6 +5632,15 @@ impl Module {
                     | Opcode::Jmp
                     | Opcode::Ldftn
                     | Opcode::Ldvirtftn => {
+                        if asks {
+                            let target = self.resolve(asm, token);
+                            let by_class = matches!(instruction.opcode, Opcode::Callvirt | Opcode::Ldvirtftn);
+                            let classes = runtime_classes.iter().filter(|_| by_class);
+                            let bodies = classes.filter_map(|each| self.dispatch_target_for(each.class, asm, token));
+                            for body in target.into_iter().chain(bodies) {
+                                ask(body, &mut asked, &keep_method, &mut queue);
+                            }
+                        }
                         if let Some(target) = self.resolve(asm, token) {
                             push(target, &mut keep_method, &mut queue);
                         }
@@ -5391,6 +5675,12 @@ impl Module {
                                     }
                                 }
                             }
+                            virtual_sites.push((asm, token));
+                            for runtime in runtime_classes.iter().filter(|runtime| runtime.live) {
+                                if let Some(body) = self.dispatch_target_for(runtime.class, asm, token) {
+                                    push(body, &mut keep_method, &mut queue);
+                                }
+                            }
                         }
                     }
                     Opcode::Ldstr => {
@@ -5398,12 +5688,18 @@ impl Module {
                     }
                     Opcode::Ldtoken => {
                         if let Some(type_id) = self.type_id_of(asm, token) {
-                            type_queue.push((type_id, true));
+                            let handle = self.type_handles.get(&type_id);
+                            let only_named = self.typeofs.get(&asm_key(asm, token.0)) == Some(&false)
+                                && handle.is_some_and(|handle| handle >> 32 == 0);
+                            type_queue.push((type_id, !only_named));
+                            made.extend(handle.and_then(|handle| self.type_ctors.get(handle)).copied());
                         }
-                        if let Some(type_id) = self.cast_elem(asm_key(asm, token.0))
-                            .and_then(|shape| self.array_shape_element(&shape))
-                        {
+                        let shape = self.cast_elem(asm_key(asm, token.0));
+                        if let Some(type_id) = shape.as_ref().and_then(|shape| self.array_shape_element(shape)) {
                             type_queue.push((type_id, false));
+                        }
+                        if let Some(type_id) = shape.as_ref().and_then(|shape| self.shape_leaf_type(shape)) {
+                            records.insert(type_id);
                         }
                     }
                     Opcode::Ldfld
@@ -5447,7 +5743,87 @@ impl Module {
                 }
             }
         }
+        for type_id in records {
+            if let Some(slot) = keep_type.get_mut(type_id as usize) {
+                *slot = true;
+            }
+        }
         (keep_method, keep_type, strings)
+    }
+
+    /// Adds the types that the signatures of the members handed out name ([`Self::reachable_set`]): those of the
+    /// fields, if `lookups` find fields, and of the kept methods that they find, of each kept type. A value type that
+    /// reflection makes a box of, by `boxes`, goes to `type_queue`, for what dispatches on the box has to be kept
+    /// with it; any other goes to `records` with its base classes, unless it is kept already.
+    #[cfg(feature = "code-in-place")]
+    fn add_signature_types(
+        &self,
+        lookups: MemberLookups,
+        boxes: BoxedByReflection,
+        keep_method: &[bool],
+        keep_type: &[bool],
+        records: &mut BTreeSet<TypeId>,
+        type_queue: &mut Vec<(TypeId, bool)>,
+    ) {
+        if lookups.is_none() {
+            return;
+        }
+        let kept = |type_id: TypeId| keep_type.get(type_id as usize).copied().unwrap_or(false);
+        let mut pending: Vec<TypeId> = (0..self.types.len() as TypeId).filter(|type_id| kept(*type_id)).collect();
+        pending.extend(records.iter().filter(|type_id| !kept(**type_id)));
+        while let Some(type_id) = pending.pop() {
+            let Some(handle) = self.type_handles.get(&type_id) else {
+                continue;
+            };
+            let fields = self.type_fields.get(handle).into_iter().flatten().map(|field| (field.handle, boxes.fields));
+            let fields = fields.filter(|_| lookups.any_of(MemberLookups::FIELDS));
+            let methods = self.listed_methods(*handle).filter(|&member| {
+                lookups.find_method(self.member_name(member))
+                    && self.resolve_by_handle(member).is_none_or(|id| keep_method.get(id as usize) == Some(&true))
+            });
+            for (member, boxed) in fields.chain(methods.map(|member| (member, boxes.results))) {
+                let own = self.member_type_handle.get(&member).map(|named| (*named, boxed));
+                let parameters = self.method_params.get(&member).into_iter().flatten();
+                for (named, boxed) in own.into_iter().chain(parameters.map(|each| (each.type_handle, false))) {
+                    let Some(named) = self.type_id_by_handle(named).filter(|named| !kept(*named)) else {
+                        continue;
+                    };
+                    if boxed && self.type_is_value_type(named) {
+                        type_queue.push((named, false));
+                        continue;
+                    }
+                    let mut class = Some(named);
+                    while let Some(type_id) = class.filter(|&type_id| !kept(type_id) && records.insert(type_id)) {
+                        pending.push(type_id);
+                        class = self.type_base(type_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The handles of the methods and the constructors that are recorded for reflection of the type whose handle
+    /// is `type_handle`.
+    #[cfg(feature = "code-in-place")]
+    fn listed_methods(&self, type_handle: u64) -> impl Iterator<Item = u64> + '_ {
+        let methods = self.type_methods.get(&type_handle).into_iter().flatten().map(|method| method.handle);
+        methods.chain(self.type_ctors_list.get(&type_handle).into_iter().flatten().map(|&(member, _)| member))
+    }
+
+    /// The name that is recorded of the method whose handle is `member`, empty where none is.
+    #[cfg(feature = "code-in-place")]
+    fn member_name(&self, member: u64) -> &str {
+        self.type_names.get(&member).map_or("", String::as_str)
+    }
+
+    /// The method a `callvirt` of `token`, in the code of assembly `asm`, dispatches to when its receiver is
+    /// an instance of `class`, by the rule the interpreter dispatches with.
+    #[cfg(feature = "code-in-place")]
+    fn dispatch_target_for(&self, class: TypeId, asm: u8, token: Token) -> Option<MethodId> {
+        let static_method = self.resolve(asm, token);
+        let sig_key = self.call_target(asm, token).map(|(key, _)| key);
+        let explicit_override = self.explicit_override(asm, class, token);
+        crate::interp::resolve_callvirt(self, static_method, sig_key, Some(class), explicit_override)
     }
 
     /// Whether `method` is nothing but a call through a token the loader marked as unlowered, which is
@@ -5480,6 +5856,21 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The type an array, pointer or vector-interface shape ends in, the class library's definition of one
+    /// where the shape names it without a token.
+    #[cfg(feature = "code-in-place")]
+    fn shape_leaf_type(&self, shape: &CastElem) -> Option<TypeId> {
+        let mut leaf = shape;
+        while let CastElem::Array(element)
+        | CastElem::MdArray { element, .. }
+        | CastElem::VectorInterface(element)
+        | CastElem::Pointer(element) = leaf
+        {
+            leaf = element;
+        }
+        crate::intrinsics::element_handle(self, leaf).and_then(|handle| self.type_id_by_handle(handle))
     }
 
     /// Checks every kept managed body against THIS build's capability profile (the baking
@@ -5598,6 +5989,7 @@ impl Module {
     /// demands only the intrinsics kept code can reach -- the boot-time registry check then
     /// gates on the app's real surface, not the whole corlib's), an unreachable type loses its
     /// shape and reflection records, and the ldstr pool keeps only the strings kept code loads.
+    /// What is recorded of a member is dropped where no kept lookup can hand the member out.
     #[cfg(feature = "code-in-place")]
     pub fn retain_reachable(
         &mut self,
@@ -5606,6 +5998,19 @@ impl Module {
         strings: &BTreeSet<u64>,
     ) {
         let type_kept = |type_id: &TypeId| keep_type.get(*type_id as usize).copied().unwrap_or(false);
+        let mut lookups = MemberLookups::NONE;
+        let mut makes_instances = false;
+        for (method, _) in self.methods.iter().zip(keep_method).filter(|(_, kept)| **kept) {
+            if let Method::Intrinsic { id, .. } = method {
+                lookups = lookups.with(*id);
+                if *id == crate::intrinsic_registry::ENTRY_POINT_MEMBER {
+                    lookups = MemberLookups::ALL;
+                }
+                makes_instances |= *id == crate::intrinsic_registry::intrinsic_id("activator_create_instance");
+            }
+        }
+        let names = self.type_names.clone();
+        let read = |member: u64| lookups.find_method(names.get(&member).map_or("", String::as_str));
         let handle_of_kept_type: BTreeSet<u64> = self
             .type_handles
             .iter()
@@ -5667,42 +6072,74 @@ impl Module {
         self.vtable_slot_keys.retain(|id, _| type_kept(id));
         self.finalizers.retain(|id, _| type_kept(id));
         let by_token = core::mem::take(&mut self.by_token);
+        let fields_read = lookups.any_of(MemberLookups::FIELDS);
+        let rows_read = lookups.any_of(MemberLookups::ROWS);
         self.type_fields
-            .retain(|handle, _| handle_of_kept_type.contains(handle));
-        self.type_methods.retain(|handle, fields| {
+            .retain(|handle, _| fields_read && handle_of_kept_type.contains(handle));
+        self.type_methods.retain(|handle, methods| {
             if !handle_of_kept_type.contains(handle) {
                 return false;
             }
-            fields.retain(|method| kept_method(&by_token, method.handle));
-            true
+            methods.retain(|method| read(method.handle) && kept_method(&by_token, method.handle));
+            !methods.is_empty()
         });
         self.type_ctors_list.retain(|handle, ctors| {
             if !handle_of_kept_type.contains(handle) {
                 return false;
             }
-            ctors.retain(|(ctor, _)| kept_method(&by_token, *ctor));
-            true
+            let has_public = self.type_ctors.contains_key(handle);
+            ctors.retain(|&(ctor, parameters)| {
+                (read(ctor) && kept_method(&by_token, ctor)) || (makes_instances && parameters == 0 && !has_public)
+            });
+            !ctors.is_empty()
         });
         self.type_ctors
             .retain(|handle, id| handle_of_kept_type.contains(handle) && method_keep(id));
         self.type_fields_by_name
-            .retain(|(handle, _), _| handle_of_kept_type.contains(handle));
+            .retain(|(handle, _), _| fields_read && handle_of_kept_type.contains(handle));
         self.type_methods_by_name.retain(|(handle, _), member| {
-            handle_of_kept_type.contains(handle) && kept_method(&by_token, *member)
+            handle_of_kept_type.contains(handle) && read(*member) && kept_method(&by_token, *member)
         });
         self.type_properties_by_name
-            .retain(|(handle, _), _| handle_of_kept_type.contains(handle));
+            .retain(|(handle, _), _| rows_read && handle_of_kept_type.contains(handle));
         self.type_events_by_name
-            .retain(|(handle, _), _| handle_of_kept_type.contains(handle));
+            .retain(|(handle, _), _| rows_read && handle_of_kept_type.contains(handle));
         let kept_events: BTreeSet<u64> = self.type_events_by_name.values().copied().collect();
         self.reflect_types
             .retain(|handle, _| handle_of_kept_type.contains(handle));
+        self.name_to_handle
+            .retain(|_, handle| handle_of_kept_type.contains(handle));
+        for handles in self.assembly_types.values_mut() {
+            handles.retain(|handle| handle_of_kept_type.contains(handle));
+        }
+        let listed: BTreeSet<u64> = self
+            .type_fields
+            .values()
+            .flatten()
+            .map(|field| field.handle)
+            .chain(self.type_methods.values().flatten().map(|method| method.handle))
+            .chain(self.type_ctors_list.values().flatten().map(|&(member, _)| member))
+            .collect();
         self.method_params
-            .retain(|handle, _| kept_method(&by_token, *handle));
+            .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
         self.method_attrs
-            .retain(|handle, _| kept_method(&by_token, *handle));
+            .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
         self.abstract_method_sigs
-            .retain(|handle, _| kept_method(&by_token, *handle));
+            .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
+        self.member_type_handle
+            .retain(|handle, _| listed.contains(handle) || (read(*handle) && kept_method(&by_token, *handle)));
+        let bound = |handle: u64| {
+            let token = Token(handle as u32);
+            member_table(token) == token.table() || listed.contains(&handle)
+        };
+        let mut by_token = by_token;
+        by_token.retain(|handle, _| bound(*handle));
+        self.field_slots.retain(|handle, _| bound(*handle));
+        self.field_types.retain(|handle, _| bound(*handle));
+        self.static_fields.retain(|handle, _| bound(*handle));
+        self.call_targets.retain(|handle, _| bound(*handle));
+        self.explicit_overrides
+            .retain(|(type_id, site), body| type_kept(type_id) && method_keep(body) && bound(*site));
         self.custom_attributes.retain(|handle, _| {
             handle_of_kept_type.contains(handle) || kept_method(&by_token, *handle)
                 || kept_events.contains(handle)
@@ -5714,7 +6151,7 @@ impl Module {
             .retain(|handle, _| handle_of_kept_type.contains(handle));
         let by_token_after = core::mem::take(&mut self.by_token);
         self.type_names.retain(|handle, _| {
-            handle_of_kept_type.contains(handle) || kept_method(&by_token_after, *handle)
+            handle_of_kept_type.contains(handle) || (read(*handle) && kept_method(&by_token_after, *handle))
         });
         self.by_token = by_token_after;
         self.type_handles.retain(|id, _| type_kept(id));
@@ -6794,6 +7231,36 @@ impl Module {
         })
     }
 
+    /// `value`, a value of the enum named by `handle` as a box or the evaluation stack holds it,
+    /// read with the sign of the enum's declared underlying type: an unsigned type's bits
+    /// zero-extended, so a `uint` enum's 0xFFFFFFFF is 4294967295, the value its member is recorded
+    /// under, and a signed type's bits sign-extended. An eight-byte type, or a handle that names no
+    /// enum, leaves it as it is.
+    #[must_use]
+    pub fn enum_value_declared(&self, handle: u64, value: i64) -> i64 {
+        match self.enum_underlying_prim_by_handle(handle) {
+            Some(CastPrim::I1) => i64::from(value as i8),
+            Some(CastPrim::U1) => i64::from(value as u8),
+            Some(CastPrim::I2) => i64::from(value as i16),
+            Some(CastPrim::U2) => i64::from(value as u16),
+            Some(CastPrim::I4) => i64::from(value as i32),
+            Some(CastPrim::U4) => i64::from(value as u32),
+            _ => value,
+        }
+    }
+
+    /// A value of the enum named by `handle` as .NET prints it when no member names it: in
+    /// decimal, and unsigned for a `ulong` enum, whose values above `long.MaxValue` are held by
+    /// their bit pattern.
+    #[must_use]
+    pub fn enum_value_text(&self, handle: u64, value: i64) -> String {
+        if matches!(self.enum_underlying_prim_by_handle(handle), Some(CastPrim::U8)) {
+            (value as u64).to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
     /// The underlying byte width of the enum named by `handle` (resolving across assemblies),
     /// defaulting to 4 (`int`) when unknown -- the width `Enum.Format`'s "X" zero-pads to.
     #[must_use]
@@ -6830,12 +7297,24 @@ impl Module {
         self.frozen.enum_wide.contains(&self.arena, handle) || self.enum_wide.contains(&handle)
     }
 
-    /// The enum's members as `(value, name)` pairs ordered ascending by value -- the order
-    /// `Enum.GetNames` and `Enum.GetValues` report. Resolves across assemblies; `None` if the
-    /// handle names no known enum.
+    /// The enum's members as `(value, name)` pairs in the order `Enum.GetNames` and
+    /// `Enum.GetValues` report: by each member's binary value read as unsigned at the enum's width.
+    /// Resolves across assemblies; `None` if the handle names no known enum.
     #[must_use]
     pub fn enum_members_by_handle(&self, handle: u64) -> Option<Vec<(i64, String)>> {
-        self.enum_members_resolved(handle)
+        self.enum_members_in_order(handle)
+    }
+
+    /// The enum's members in .NET's order: by each member's binary value read as unsigned at the
+    /// enum's own width. So a signed enum's negative members come after its positive ones (an
+    /// `sbyte` enum's -5 is 251), and a `ulong` enum's members, recorded by their bit pattern, are
+    /// ordered by the unsigned value.
+    fn enum_members_in_order(&self, handle: u64) -> Option<Vec<(i64, String)>> {
+        let mut members = self.enum_members_resolved(handle)?;
+        let width = u32::from(self.enum_width_by_handle(handle).clamp(1, 8));
+        let mask = u64::MAX >> (64 - width * 8);
+        members.sort_by_key(|(value, _)| (*value as u64) & mask);
+        Some(members)
     }
 
     /// Renders `value` as `Enum.ToString` / the "G" format does: for a `[Flags]` enum, the
@@ -6845,9 +7324,10 @@ impl Module {
     /// regardless of the attribute (the "F" format).
     #[must_use]
     pub fn enum_name_or_flags(&self, handle: u64, value: i64, flags: bool) -> Option<String> {
-        let constants = self.enum_members_resolved(handle)?;
+        let constants = self.enum_members_in_order(handle)?;
         if flags || self.enum_is_flags_by_handle(handle) {
-            Some(format_flag_names(&constants, value))
+            let unsigned_wide = matches!(self.enum_underlying_prim_by_handle(handle), Some(CastPrim::U8));
+            Some(format_flag_names(&constants, value, unsigned_wide))
         } else {
             constants
                 .iter()
@@ -7090,7 +7570,8 @@ impl Module {
 
     /// The `index`th direct interface of `type_id` (frozen run first, builder during load),
     /// `None` past the end -- the allocation-free iteration the subtype walks use.
-    fn type_interface_at(&self, type_id: TypeId, index: usize) -> Option<TypeId> {
+    #[must_use]
+    pub fn type_interface_at(&self, type_id: TypeId, index: usize) -> Option<TypeId> {
         if let Some(packed) = self.frozen.interface_runs.get(&self.arena, type_id) {
             let offset = ((packed >> 32) as usize).checked_sub(1)?;
             let count = (packed & 0xFFFF_FFFF) as usize;
@@ -8023,10 +8504,49 @@ impl Module {
         self.field_meta.insert(field_handle, (is_literal, is_static));
     }
 
-    /// The `(is_literal, is_static)` flags recorded for a field handle, if any.
+    /// The `(is_literal, is_static)` flags recorded for a field handle, if any: as
+    /// [`Self::bind_field_meta`] recorded them, or from the field's entry in its type's field list,
+    /// which a baked image carries.
     #[must_use]
     pub fn field_meta(&self, field_handle: u64) -> Option<(bool, bool)> {
-        self.field_meta.get(&field_handle).copied()
+        self.field_meta.get(&field_handle).copied().or_else(|| {
+            let (_, field) = self.listed_member(field_handle)?;
+            let field = ReflectField::from_flags(field_handle, field);
+            Some((field.is_literal, field.is_static))
+        })
+    }
+
+    /// The handle of the type whose field or method list ([`Self::bind_type_fields`],
+    /// [`Self::bind_type_methods`]) holds the member whose asm-folded token is `member`: the type that
+    /// declares it. `None` for a member no list holds, a constructor among them.
+    #[must_use]
+    pub fn member_list_owner(&self, member: u64) -> Option<u64> {
+        if let Some((owner, _)) = self.listed_member(member) {
+            return Some(owner);
+        }
+        let assembly = asm_key((member >> 32) as u8, 0)..=asm_key((member >> 32) as u8, u32::MAX);
+        self.type_fields
+            .range(assembly.clone())
+            .find(|(_, fields)| fields.iter().any(|field| field.handle == member))
+            .map(|(&owner, _)| owner)
+            .or_else(|| {
+                self.type_methods
+                    .range(assembly)
+                    .find(|(_, methods)| methods.iter().any(|method| method.handle == member))
+                    .map(|(&owner, _)| owner)
+            })
+    }
+
+    /// The frozen half of [`Self::member_list_owner`], with the flags beside the member's handle.
+    fn listed_member(&self, member: u64) -> Option<(u64, u32)> {
+        [self.frozen.type_fields, self.frozen.type_methods].into_iter().find_map(|table| {
+            table.records(&self.arena).find_map(|(owner, offset, count)| {
+                (0..count as usize)
+                    .map(|index| offset as usize + index * 16)
+                    .find(|&at| self.arena.read_u64(at) == Some(member))
+                    .and_then(|at| Some((owner, self.arena.read_u32(at + 8)?)))
+            })
+        })
     }
 
     /// Records a `literal` field's decoded Constant-row value (see [`FieldConstant`]).
@@ -8059,22 +8579,23 @@ impl Module {
         self.type_events_by_name.insert((type_handle, name.to_string()), event_handle);
     }
 
-    /// The declaring type's handle and the name of the property or event whose asm-folded token is
-    /// `row`, read back from what [`Self::bind_type_property_name`] and
-    /// [`Self::bind_type_event_name`] recorded -- from the frozen tables, where a frozen module keeps
-    /// them, and from the builder maps; `None` for a row they did not record.
+    /// The declaring type's handle and the name of the field, property or event whose asm-folded token
+    /// is `row`, read back from what [`Self::bind_type_field_name`], [`Self::bind_type_property_name`]
+    /// and [`Self::bind_type_event_name`] recorded -- from the frozen tables, where a frozen module
+    /// keeps them, and from the builder maps; `None` for a row they did not record.
     #[must_use]
     pub fn member_row_owner(&self, row: u64) -> Option<(u64, &str)> {
-        for table in [self.frozen.properties_by_name, self.frozen.events_by_name] {
-            for (key, high, low) in table.entries_of(&self.arena) {
+        for table in [self.frozen.fields_by_name, self.frozen.properties_by_name, self.frozen.events_by_name] {
+            for (key, high, low) in table.records(&self.arena) {
                 if (u64::from(high) << 32) | u64::from(low) == row {
                     let name = self.frozen.name_pool.str_at(&self.arena, (key & 0xFF_FFFF) as u32)?;
                     return Some((key >> 24, name));
                 }
             }
         }
-        self.type_properties_by_name
+        self.type_fields_by_name
             .iter()
+            .chain(self.type_properties_by_name.iter())
             .chain(self.type_events_by_name.iter())
             .find(|&(_, &handle)| handle == row)
             .map(|((type_handle, name), _)| (*type_handle, name.as_str()))
@@ -8258,12 +8779,7 @@ impl Module {
             return (0..count as usize)
                 .filter_map(|index| {
                     let at = offset as usize + index * 16;
-                    let flags = self.arena.read_u32(at + 8)?;
-                    Some(ReflectField {
-                        handle: self.arena.read_u64(at)?,
-                        is_static: flags & 1 != 0,
-                        is_public: flags & 2 != 0,
-                    })
+                    Some(ReflectField::from_flags(self.arena.read_u64(at)?, self.arena.read_u32(at + 8)?))
                 })
                 .collect();
         }
@@ -8333,6 +8849,48 @@ impl Module {
             .get(&type_handle)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Takes back what [`Self::bind_type_ctor_overload`] recorded for the type whose asm-folded handle is
+    /// `type_handle`, for a loader that records its constructors anew, with their parameters.
+    pub fn forget_type_ctor_overloads(&mut self, type_handle: u64) {
+        self.type_ctors_list.remove(&type_handle);
+    }
+
+    /// Whether the method list of the type whose asm-folded handle is `type_handle` was recorded
+    /// ([`Self::bind_type_methods`]), an empty one included: whether reflection can read its members.
+    #[must_use]
+    pub fn has_type_methods(&self, type_handle: u64) -> bool {
+        self.type_methods.contains_key(&type_handle)
+            || self.frozen.type_methods.get(&self.arena, type_handle).is_some()
+    }
+
+    /// The lookups of members that the module holds.
+    #[must_use]
+    pub fn member_lookups(&self) -> MemberLookups {
+        self.methods.iter().fold(MemberLookups::NONE, |found, method| match method {
+            Method::Intrinsic { id, .. } => found.with(*id),
+            Method::Managed { .. } => found,
+        })
+    }
+
+    /// Notes that a `typeof` in assembly `asm` names the type `token`, and whether its use `asks`: whether it can look
+    /// the type's members up. `type == typeof(string)` cannot.
+    #[cfg(feature = "code-in-place")]
+    pub fn note_typeof(&mut self, asm: u8, token: Token, asks: bool) {
+        *self.typeofs.entry(asm_key(asm, token.0)).or_default() |= asks;
+    }
+
+    /// Notes that a type the field or method `member` names in its signature is a constructed one, which the
+    /// loader makes only after it has recorded the member: [`Self::take_unresolved_member_types`] hands the
+    /// members back once the constructed types exist.
+    pub fn note_unresolved_member_type(&mut self, member: u64) {
+        self.unresolved_member_types.push(member);
+    }
+
+    /// The members noted since this was last asked ([`Self::note_unresolved_member_type`]).
+    pub fn take_unresolved_member_types(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.unresolved_member_types)
     }
 
     /// Records the method list (for `Type.GetMethods`, constructors excluded) of the type whose
@@ -8647,28 +9205,51 @@ mod tests {
 
     /// The trim keeps an abstract method's dispatch signature with the type that declares it and drops it
     /// with that type, as it does the method's other reflection records, and the heap report counts it.
-    #[cfg(feature = "code-in-place")]
+    /// Where no lookup that finds methods is kept, nothing reads the signature and it is dropped as well.
+    #[cfg(all(feature = "code-in-place", feature = "reflection"))]
     #[test]
     fn a_trim_keeps_an_abstract_methods_signature_only_with_its_type() {
-        let mut module = Module::new();
-        let kept = module.add_type(Vec::new());
-        let dropped = module.add_type(Vec::new());
-        module.bind_type_token(0, Token(0x0200_0001), kept);
-        module.bind_type_token(0, Token(0x0200_0002), dropped);
-        let keep_method = asm_key(0, 0x0600_0001);
-        let drop_method = asm_key(0, 0x0600_0002);
-        let method = |handle| ReflectMethod { handle, is_static: false, is_public: true };
-        module.bind_type_methods(asm_key(0, 0x0200_0001), alloc::vec![method(keep_method)]);
-        module.bind_type_methods(asm_key(0, 0x0200_0002), alloc::vec![method(drop_method)]);
-        module.bind_abstract_method_sig(keep_method, "R|SzArray(Class(N.Left.Item)),");
-        module.bind_abstract_method_sig(drop_method, "R|SzArray(Class(N.Right.Item)),");
-        assert!(module.heap_report().iter().any(|&(name, size)| name == "abstract_method_sigs" && size > 0));
-        module.retain_reachable(&[], &[true, false], &BTreeSet::new());
-        assert!(module.abstract_method_sig(keep_method).is_some());
-        assert_eq!(module.abstract_method_sig(drop_method), None);
+        for lookup in ["type_get_methods", "type_get_fields"] {
+            let mut module = Module::new();
+            let id = crate::intrinsic_registry::intrinsic_id(lookup);
+            let func = crate::intrinsic_registry::intrinsic_by_id(id).expect("a registered lookup");
+            module.add_intrinsic(0, func, id, 2);
+            let kept = module.add_type(Vec::new());
+            let dropped = module.add_type(Vec::new());
+            module.bind_type_token(0, Token(0x0200_0001), kept);
+            module.bind_type_token(0, Token(0x0200_0002), dropped);
+            let keep_method = asm_key(0, 0x0600_0001);
+            let drop_method = asm_key(0, 0x0600_0002);
+            let method = |handle| ReflectMethod { handle, is_static: false, is_public: true };
+            module.bind_type_methods(asm_key(0, 0x0200_0001), alloc::vec![method(keep_method)]);
+            module.bind_type_methods(asm_key(0, 0x0200_0002), alloc::vec![method(drop_method)]);
+            module.bind_abstract_method_sig(keep_method, "R|SzArray(Class(N.Left.Item)),");
+            module.bind_abstract_method_sig(drop_method, "R|SzArray(Class(N.Right.Item)),");
+            assert!(module.heap_report().iter().any(|&(name, size)| name == "abstract_method_sigs" && size > 0));
+            module.retain_reachable(&[true], &[true, false], &BTreeSet::new());
+            assert_eq!(module.abstract_method_sig(keep_method).is_some(), lookup == "type_get_methods", "{lookup}");
+            assert_eq!(module.abstract_method_sig(drop_method), None, "{lookup}");
+        }
     }
 
-    #[cfg(feature = "code-in-place")]
+    /// Where no lookup that finds events is kept, the trim drops their names, and the attributes on them.
+    #[cfg(all(feature = "code-in-place", feature = "reflection"))]
+    #[test]
+    fn a_trim_without_a_lookup_of_events_drops_their_names_and_attributes() {
+        let mut module = Module::new();
+        let declaring = module.add_type(Vec::new());
+        module.bind_type_token(0, Token(0x0200_0001), declaring);
+        let (handle, event) = (asm_key(0, 0x0200_0001), asm_key(0, 0x1400_0001));
+        module.bind_type_event_name(handle, "Signal", event);
+        let ctor = module.add_method(0, one_ret_raw(), 1);
+        let attribute = LoadedAttribute { ctor, type_id: declaring, positional: Vec::new(), named: Vec::new() };
+        module.add_custom_attribute(event, attribute);
+        module.retain_reachable(&[true], &[true], &BTreeSet::new());
+        assert_eq!(module.type_event_handle(handle, "Signal"), None);
+        assert!(module.custom_attributes_of(event).is_empty());
+    }
+
+    #[cfg(all(feature = "code-in-place", feature = "reflection"))]
     #[test]
     fn event_attributes_keep_their_event_index_through_trimming_and_baking() {
         let mut module = Module::new();
@@ -8690,7 +9271,10 @@ mod tests {
                 named: Vec::new(),
             });
         }
-        module.retain_reachable(&[true], &[true, false], &BTreeSet::new());
+        let lookup = crate::intrinsic_registry::intrinsic_id("type_get_event_row");
+        let func = crate::intrinsic_registry::intrinsic_by_id(lookup).expect("a registered lookup");
+        module.add_intrinsic(0, func, lookup, 2);
+        module.retain_reachable(&[true, true], &[true, false], &BTreeSet::new());
         assert_eq!(module.custom_attributes_of(keep_event).len(), 1);
         assert!(module.custom_attributes_of(drop_event).is_empty());
         assert_eq!(module.type_event_handle(drop_handle, "Signal"), None);
@@ -9229,10 +9813,12 @@ mod tests {
         let array_type = module.add_type(Vec::new());
         let delegate_type = module.add_type(Vec::new());
         let runtime_type = module.add_type(Vec::new());
+        let exception_type = module.add_type(Vec::new());
 
         module.set_intrinsic_type_id(IntrinsicType::String, string_type);
         module.set_intrinsic_type_id(IntrinsicType::Array, array_type);
         module.set_intrinsic_type_id(IntrinsicType::RuntimeType, runtime_type);
+        module.set_intrinsic_type_id(IntrinsicType::Exception, exception_type);
         module.mark_delegate_ctor(0, Token::new(METHOD_DEF, 7), Some(delegate_type));
         module.mark_delegate_ctor(0, Token::new(METHOD_DEF, 9), None);
 
@@ -9250,6 +9836,7 @@ mod tests {
         assert_eq!(baked.intrinsic_type_id(IntrinsicType::String), Some(string_type));
         assert_eq!(baked.intrinsic_type_id(IntrinsicType::Array), Some(array_type));
         assert_eq!(baked.intrinsic_type_id(IntrinsicType::RuntimeType), Some(runtime_type));
+        assert_eq!(baked.intrinsic_type_id(IntrinsicType::Exception), Some(exception_type));
         assert_eq!(
             baked.delegate_ctor_type(0, Token::new(METHOD_DEF, 7)),
             Some(delegate_type),

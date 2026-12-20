@@ -32,10 +32,10 @@ a program ends.
 The board is reached through a debug probe wired to it, or through its own USB
 port while it waits in BOOTSEL, which it does when it is plugged in with its
 BOOTSEL button held:
-  --device probe:<serial>/<board>
-  --device bootsel:<serial>/<board>
-<serial> is the probe's serial number, or the board's while it waits in
-BOOTSEL, as `lamella devices` lists it, and <board> is the board, as
+  --device probe:<serial-number>/<board>
+  --device bootsel:<serial-number>/<board>
+<serial-number> is the probe's USB serial number, or the board's while it
+waits in BOOTSEL, as `lamella devices` lists it, and <board> is the board, as
 `lamella boards` lists it. Through a probe, each command stops the board's
 program while it works; either way, the board starts again after.
 
@@ -769,8 +769,8 @@ fn parse_set(words: &[String]) -> Result<SetRequest, String> {
 }
 
 /// What a command that names no `--device` is told.
-const NO_DEVICE: &str = "names no --device: the debug probe wired to the board, as --device probe:<serial>/<board>, or the \
-                         board waiting in BOOTSEL, as --device bootsel:<serial>/<board>";
+const NO_DEVICE: &str = "names no --device: the debug probe wired to the board, as --device probe:<serial-number>/<board>, or the \
+                         board waiting in BOOTSEL, as --device bootsel:<serial-number>/<board>";
 
 /// The board `clear` or `show` reaches, and how, from `words`, or the refusal to print.
 fn parse_device(command: &str, words: &[String], spec: &Spec) -> Result<Reach, String> {
@@ -791,8 +791,8 @@ fn parse_reach(command: &str, device: &str) -> Result<Reach, String> {
             &verb,
             &format!(
                 "--device \"{device}\" is neither a debug probe nor a board waiting in BOOTSEL. A board's stored \
-                 settings are written through a debug probe wired to it, --device probe:<serial>/<board>, or through \
-                 the board's own USB port while it waits in BOOTSEL, --device bootsel:<serial>/<board>"
+                 settings are written through a debug probe wired to it, --device probe:<serial-number>/<board>, or through \
+                 the board's own USB port while it waits in BOOTSEL, --device bootsel:<serial-number>/<board>"
             ),
             "lamella devices",
         ));
@@ -1027,7 +1027,7 @@ mod tests {
         let unknown = parse_reach("clear", "bootsel:9B1F2A3C4D5E6F70/no-such-board").expect_err("refused");
         assert!(unknown.contains("no-such-board"), "{unknown}");
         let port = parse_reach("set", "COM8").expect_err("refused");
-        for form in ["--device probe:<serial>/<board>", "--device bootsel:<serial>/<board>"] {
+        for form in ["--device probe:<serial-number>/<board>", "--device bootsel:<serial-number>/<board>"] {
             assert!(port.contains(form), "{port}");
         }
     }
@@ -1054,7 +1054,7 @@ mod tests {
     /// family, and the way follows the device given and the board's facts.
     #[test]
     fn the_usage_names_both_ways_to_a_board_and_no_chip() {
-        for form in ["--device probe:<serial>/<board>", "--device bootsel:<serial>/<board>"] {
+        for form in ["--device probe:<serial-number>/<board>", "--device bootsel:<serial-number>/<board>"] {
             assert!(WIFI_USAGE.contains(form), "{form}");
         }
         for chip in ["RP2350", "RP2040", "rp2350", "rp2040"] {

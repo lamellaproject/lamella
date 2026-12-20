@@ -1,7 +1,7 @@
 // Lamella managed corlib (from scratch). -- System.IO.Stream
 namespace System.IO
 {
-    public abstract class Stream : IDisposable
+    public abstract class Stream : MarshalByRefObject, IDisposable
     {
         public abstract bool CanRead { get; }
         public abstract bool CanWrite { get; }

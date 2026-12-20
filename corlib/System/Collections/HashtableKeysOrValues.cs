@@ -12,13 +12,15 @@ namespace System.Collections
             this.kind = kind;
         }
 
-        public int Count { get { return table.Count; } }
+        // A view counts the entries itself, and asks the table whether it is synchronized and for
+        // its root, so a derived table's overrides of those two answer for its views, as on .NET.
+        public int Count { get { return table.EntryCount; } }
 
         public IEnumerator GetEnumerator() { return new HashtableEnumerator(table, kind); }
 
         public void CopyTo(System.Array array, int index) { table.CopyTo(array, index, kind); }
 
-        public bool IsSynchronized { get { return false; } }
-        public object SyncRoot { get { return table; } }
+        public bool IsSynchronized { get { return table.IsSynchronized; } }
+        public object SyncRoot { get { return table.SyncRoot; } }
     }
 }

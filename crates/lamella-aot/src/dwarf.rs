@@ -120,6 +120,53 @@ pub struct GeneratedSection {
     pub section_relocs: Vec<(u32, &'static str)>,
 }
 
+/// The machine whose code a generated section describes. It decides which DWARF register numbers
+/// name the stack pointer and the return address, and the size that every instruction's length is
+/// a multiple of.
+///
+/// The same value goes to [`compilation_unit`] and to [`frame_section`], so the frame base that a
+/// subprogram declares and the registers that its call-frame rules use name one machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Arm Thumb code. The stack pointer is r13, the return address arrives in the link register
+    /// r14, and every instruction is a whole number of halfwords.
+    ArmThumb,
+    /// 32-bit RISC-V code. The RISC-V ELF psABI numbers the registers x0 to x31 as DWARF registers 0
+    /// to 31, so the stack pointer is x2 and the return address arrives in `ra`, x1. Every
+    /// instruction this back end emits is four bytes long, because it emits no compressed
+    /// instructions.
+    Riscv32,
+}
+
+impl Target {
+    /// The DWARF number of the stack pointer, which this back end's frame base and frame-slot
+    /// locations are measured from.
+    const fn stack_pointer(self) -> u8 {
+        match self {
+            Target::ArmThumb => 13,
+            Target::Riscv32 => 2,
+        }
+    }
+
+    /// The DWARF number of the register a return address arrives in.
+    const fn return_address(self) -> u8 {
+        match self {
+            Target::ArmThumb => 14,
+            Target::Riscv32 => 1,
+        }
+    }
+
+    /// The size, in bytes, that every instruction's length is a multiple of. It is the
+    /// `.debug_frame` code alignment factor, so every `advance_loc` operand counts these: the
+    /// one-byte form reaches 126 bytes of Thumb code and 252 bytes of RISC-V code.
+    const fn code_alignment(self) -> u32 {
+        match self {
+            Target::ArmThumb => 2,
+            Target::Riscv32 => 4,
+        }
+    }
+}
+
 
 const DW_LNS_COPY: u8 = 0x01;
 const DW_LNS_ADVANCE_PC: u8 = 0x02;
@@ -495,11 +542,11 @@ const DW_AT_EXTERNAL: u64 = 0x3f;
 /// `DW_AT_frame_base` -- the expression a `DW_OP_fbreg` location in this subprogram would be
 /// measured from, and the base a debugger reports as the frame's own address.
 ///
-/// THIS BACKEND'S OWN LOCATIONS DO NOT GO THROUGH IT. They are written as `DW_OP_breg13` with an
-/// offset, which names the register directly; see [`DW_OP_BREG13`] for why. What this attribute is
-/// still for is everything that asks where the FRAME is rather than where a variable is -- and
-/// third-party DWARF in the same image (the runtime-support archive) does use `DW_OP_fbreg`, so a
-/// consumer needs both paths regardless of which one this backend emits.
+/// THIS BACKEND'S OWN LOCATIONS DO NOT GO THROUGH IT. They are written as the stack pointer's
+/// `DW_OP_breg<n>` with an offset, which names the register directly; see [`DW_OP_BREG0`] for why.
+/// What this attribute is still for is everything that asks where the FRAME is rather than where a
+/// variable is -- and third-party DWARF in the same image (the runtime-support archive) does use
+/// `DW_OP_fbreg`, so a consumer needs both paths regardless of which one this backend emits.
 const DW_AT_FRAME_BASE: u64 = 0x40;
 /// `DW_AT_location` -- where the object described by this entry lives. Written as a
 /// `DW_FORM_sec_offset` into `.debug_loclists`, never as an inline expression: a local's home is a
@@ -512,17 +559,19 @@ const DW_AT_LOCATION: u64 = 0x02;
 const DW_LLE_START_LENGTH: u8 = 0x08;
 /// `DW_LLE_end_of_list` -- the terminator every location list needs.
 const DW_LLE_END_OF_LIST: u8 = 0x00;
-/// `DW_OP_breg13` -- "the address in r13, plus this signed offset". A frame slot, addressed from
-/// the stack pointer directly.
+/// `DW_OP_breg0` -- "the address in register 0, plus this signed offset". `DW_OP_breg<n>` is this
+/// operator plus `n`, for the registers 0 to 31 (DWARF 5 table 7.9), so a frame slot is addressed
+/// from the stack pointer directly with this operator plus the target's stack-pointer number:
+/// `DW_OP_breg13` on Arm, `DW_OP_breg2` on RISC-V.
 ///
 /// # WHY NOT `DW_OP_fbreg`, WHICH THE `DW_AT_frame_base` ABOVE WOULD ALLOW
 ///
 /// `DW_OP_fbreg` measures from whatever `DW_AT_frame_base` evaluates to, so every local in the
 /// function inherits any mistake in that one attribute -- and it is the attribute a future change
-/// (a real frame pointer, a `DW_OP_call_frame_cfa`) is most likely to move. `DW_OP_breg13` names
+/// (a real frame pointer, a `DW_OP_call_frame_cfa`) is most likely to move. `DW_OP_breg<n>` names
 /// the register it means, so a location stays correct however the frame base is later spelled.
-/// It is also what LLVM emits for a plain stack slot on this target, measured on its own output.
-const DW_OP_BREG13: u8 = 0x7d;
+/// It is also what LLVM emits for a plain stack slot on Arm, measured on its own output.
+const DW_OP_BREG0: u8 = 0x70;
 /// `DW_OP_lit0` -- pushes the constant 0 (DWARF 5 table 7.9).
 const DW_OP_LIT0: u8 = 0x30;
 /// `DW_OP_stack_value` -- the value is the number on top of the expression stack rather than the
@@ -530,7 +579,10 @@ const DW_OP_LIT0: u8 = 0x30;
 const DW_OP_STACK_VALUE: u8 = 0x9f;
 /// `DW_FORM_exprloc` -- a ULEB128 length followed by that many bytes of DWARF expression.
 const DW_FORM_EXPRLOC: u64 = 0x18;
-/// `DW_OP_reg13`, the ARM stack pointer: the whole of this back end's frame-base expression.
+/// `DW_OP_reg0` -- "the value is in register 0". `DW_OP_reg<n>` is this operator plus `n`, for the
+/// registers 0 to 31 (DWARF 5 table 7.9). This operator plus the target's stack-pointer number is
+/// the whole of this back end's frame-base expression: `DW_OP_reg13` on Arm, `DW_OP_reg2` on
+/// RISC-V.
 ///
 /// # WHY NOT `DW_OP_call_frame_cfa`, WHICH IS WHAT A HOST COMPILER USUALLY EMITS
 ///
@@ -540,10 +592,10 @@ const DW_FORM_EXPRLOC: u64 = 0x18;
 /// a local with one register read, and the coupling to the unwinder is one value per outer frame
 /// instead of a dependency.
 ///
-/// It also matches what the other producer this tree reads is doing -- measured across sixteen
-/// images, every subprogram in all of them emits this operator and nothing else -- so the consumer
-/// side needs no second path.
-const DW_OP_REG13: u8 = 0x5d;
+/// On Arm it also matches what the other producer this tree reads is doing -- in every image
+/// measured, every subprogram emits `DW_OP_reg13` and nothing else -- so the consumer side needs no
+/// second path.
+const DW_OP_REG0: u8 = 0x50;
 
 const DW_FORM_ADDR: u64 = 0x01;
 const DW_FORM_DATA2: u64 = 0x05;
@@ -609,6 +661,7 @@ const DW_LANG_C_SHARP: u64 = 0x0032;
 /// functions, and the third is empty when no local's home could be placed.
 #[must_use]
 pub fn compilation_unit(
+    target: Target,
     name: &str,
     producer: &str,
     code_span: Option<u32>,
@@ -640,7 +693,7 @@ pub fn compilation_unit(
             },
         );
     }
-    let (loclists, list_at) = location_lists(functions);
+    let (loclists, list_at) = location_lists(target, functions);
     let files = file_table(name, functions);
     let directories = directory_table(&files);
 
@@ -830,7 +883,7 @@ pub fn compilation_unit(
         info.extend_from_slice(&0u32.to_le_bytes());
         info.extend_from_slice(&func.code_size.to_le_bytes());
         uleb128(&mut info, 1);
-        info.push(DW_OP_REG13);
+        info.push(DW_OP_REG0 + target.stack_pointer());
 
         for (is_param, entries) in [(true, func.params), (false, func.locals)] {
         for local in entries {
@@ -902,7 +955,10 @@ pub fn compilation_unit(
 /// has a load address. So each one is emitted as a zero word plus a relocation against its
 /// function's symbol, with the range's function-relative start left in the field as the addend --
 /// the same shape `DW_AT_low_pc` uses, and the reason this module never decides where code lands.
-fn location_lists(functions: &[FunctionLines]) -> (GeneratedSection, Vec<(usize, bool, u16, u32)>) {
+fn location_lists(
+    target: Target,
+    functions: &[FunctionLines],
+) -> (GeneratedSection, Vec<(usize, bool, u16, u32)>) {
     let mut data = Vec::new();
     let mut code_relocs = Vec::new();
     let mut list_at: Vec<(usize, bool, u16, u32)> = Vec::new();
@@ -947,7 +1003,7 @@ fn location_lists(functions: &[FunctionLines]) -> (GeneratedSection, Vec<(usize,
                 let mut expression = Vec::new();
                 match range.place {
                     LocalPlace::Frame(offset) => {
-                        expression.push(DW_OP_BREG13);
+                        expression.push(DW_OP_BREG0 + target.stack_pointer());
                         sleb128(&mut expression, i64::from(offset));
                     }
                     LocalPlace::Zero => expression.extend_from_slice(&[DW_OP_LIT0, DW_OP_STACK_VALUE]),
@@ -996,21 +1052,18 @@ pub fn owned(s: &str) -> String {
 const DW_CFA_ADVANCE_LOC: u8 = 0x40;
 /// `DW_CFA_offset` -- the register in the low six bits, the factored offset a ULEB128 after it.
 const DW_CFA_OFFSET: u8 = 0x80;
+/// `DW_CFA_restore` -- the register in the low six bits. Its rule becomes the one the common
+/// information entry's initial instructions gave it, and they give none, so the register holds its
+/// own value again.
+const DW_CFA_RESTORE: u8 = 0xc0;
 const DW_CFA_ADVANCE_LOC1: u8 = 0x02;
 const DW_CFA_ADVANCE_LOC2: u8 = 0x03;
 const DW_CFA_ADVANCE_LOC4: u8 = 0x04;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 
-/// The DWARF register numbers this back end's ARM targets use for the stack and link registers.
-const ARM_SP: u64 = 13;
-const ARM_LR: u64 = 14;
-
-/// Thumb instructions are two-byte aligned, so every `advance_loc` operand is a HALFWORD count and
-/// the one-byte form reaches 126 bytes rather than 63.
-const CODE_ALIGNMENT: u64 = 2;
-/// The stack grows down and every saved register occupies a word, so a factored offset of `n` means
-/// `-4n` bytes and the rules a prologue produces encode in a single byte.
+/// On both targets the stack grows down and every saved register occupies a word, so a factored
+/// offset of `n` means `-4n` bytes and the rules a prologue produces encode in a single byte.
 const DATA_ALIGNMENT: i64 = -4;
 
 /// One function's frame, as the emitter needs it: enough to say where the caller's stack pointer
@@ -1037,9 +1090,66 @@ pub struct FunctionFrame {
     /// return address read through it comes out of a word belonging to somebody else. Nothing about
     /// that word says so, so the walk reports a caller the program never had instead of stopping.
     pub transitions: Vec<(u32, u32)>,
-    /// The registers the prologue pushed, ASCENDING, in DWARF numbering with 14 for the link
+    /// The registers an Arm prologue pushed, ASCENDING, in DWARF numbering with 14 for the link
     /// register -- which is the order a push stores them in and therefore the order of their slots.
+    ///
+    /// One push moves the stack pointer and stores every register at once, so these are stated
+    /// together, at the first transition that builds a frame, as one block directly below the
+    /// caller's stack pointer. Empty where `rules` states each save on its own.
     pub saved: Vec<u8>,
+    /// Each register save and restore, stated where it takes effect: `(offset within the function,
+    /// change)`, ascending by offset. A change at the same offset as a transition applies with it.
+    ///
+    /// For a prologue whose stores are separate instructions, as on RISC-V. The stack pointer moves
+    /// first and `ra` is stored one instruction later, so until the store the return address is
+    /// still in its register; and the slot is wherever the store put it, which is not always just
+    /// below the caller's stack pointer. Each epilogue frees the frame before its `ret`, and a slot
+    /// below the stack pointer is not part of any frame a walk may read, so the saves are undone
+    /// there; the code after a `ret` belongs to another path, which states the saves again.
+    pub rules: Vec<(u32, RegisterChange)>,
+}
+
+/// A change to where a function keeps one of its caller's registers, from one code offset on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterChange {
+    /// The caller's value of `register` is in the frame, `offset` bytes from the caller's stack
+    /// pointer: a negative multiple of four, because the slot lies below it.
+    Saved {
+        /// The register, in the target's DWARF numbering.
+        register: u8,
+        /// The slot's distance from the caller's stack pointer, in bytes.
+        offset: i32,
+    },
+    /// `register` holds the caller's value again, so its rule returns to the one a function starts
+    /// with.
+    Restored {
+        /// The register, in the target's DWARF numbering.
+        register: u8,
+    },
+}
+
+/// A frame row at an offset that is not a multiple of the target's instruction size, which
+/// [`frame_section`] refuses. A row is placed by counting whole instructions, so such an offset
+/// cannot be expressed, and rounding it would move the row onto a different instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MisalignedFrameRow {
+    /// The function's position in the list [`frame_section`] was given.
+    pub function: usize,
+    /// The row's offset within that function, in bytes.
+    pub offset: u32,
+    /// The size, in bytes, that every instruction's length on the target is a multiple of.
+    pub alignment: u32,
+}
+
+impl core::fmt::Display for MisalignedFrameRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the frame description of function {} has a row at byte {}, which is not a multiple \
+             of the {}-byte instruction size, so the row cannot be placed on an instruction",
+            self.function, self.offset, self.alignment,
+        )
+    }
 }
 
 /// Builds the `.debug_frame` section: one common information entry, and one frame description per
@@ -1063,17 +1173,24 @@ pub struct FunctionFrame {
 ///
 /// Returns an empty section for an empty list: a common entry describing no functions is a
 /// well-formed way of saying nothing.
-#[must_use]
-pub fn frame_section(functions: &[FunctionFrame]) -> GeneratedSection {
+///
+/// # Errors
+///
+/// [`MisalignedFrameRow`] for a transition or a rule, inside its function, at an offset that is not
+/// a multiple of the target's instruction size.
+pub fn frame_section(
+    target: Target,
+    functions: &[FunctionFrame],
+) -> Result<GeneratedSection, MisalignedFrameRow> {
     let mut data = Vec::new();
     let mut code_relocs = Vec::new();
     if functions.is_empty() {
-        return GeneratedSection {
+        return Ok(GeneratedSection {
             name: ".debug_frame",
             data,
             code_relocs,
             section_relocs: Vec::new(),
-        };
+        });
     }
 
     let cie_start = data.len();
@@ -1083,11 +1200,12 @@ pub fn frame_section(functions: &[FunctionFrame]) -> GeneratedSection {
     data.push(0);
     data.push(4);
     data.push(0);
-    uleb128(&mut data, CODE_ALIGNMENT);
+    let alignment = target.code_alignment();
+    uleb128(&mut data, u64::from(alignment));
     sleb128(&mut data, DATA_ALIGNMENT);
-    uleb128(&mut data, ARM_LR);
+    uleb128(&mut data, u64::from(target.return_address()));
     data.push(DW_CFA_DEF_CFA);
-    uleb128(&mut data, ARM_SP);
+    uleb128(&mut data, u64::from(target.stack_pointer()));
     uleb128(&mut data, 0);
     pad_to_word(&mut data);
     let length = (data.len() - cie_start - 4) as u32;
@@ -1101,30 +1219,36 @@ pub fn frame_section(functions: &[FunctionFrame]) -> GeneratedSection {
         data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&function.code_size.to_le_bytes());
 
+        let rows = frame_rows(function);
+        if let Some(&(offset, _)) = rows
+            .iter()
+            .find(|&&(offset, _)| offset < function.code_size && offset % alignment != 0)
+        {
+            return Err(MisalignedFrameRow {
+                function: index,
+                offset,
+                alignment,
+            });
+        }
         let mut at = 0u32;
-        let mut stated = 0u32;
-        let mut rules_emitted = false;
-        for &(offset, cfa) in &function.transitions {
-            if offset >= function.code_size || (cfa == stated && offset > 0) {
-                continue;
-            }
-            if offset > at {
-                advance_loc(&mut data, offset - at);
-                at = offset;
-            }
-            if cfa != stated {
-                data.push(DW_CFA_DEF_CFA_OFFSET);
-                uleb128(&mut data, u64::from(cfa));
-                stated = cfa;
-            }
-            if !rules_emitted && cfa > 0 {
-                let saved_bytes = 4 * function.saved.len() as i64;
-                for (slot, register) in function.saved.iter().enumerate() {
-                    let offset = -saved_bytes + 4 * slot as i64;
-                    data.push(DW_CFA_OFFSET | (register & 0x3f));
-                    uleb128(&mut data, (offset / DATA_ALIGNMENT) as u64);
+        let mut cfa = 0u32;
+        let mut held: Vec<(u8, i32)> = Vec::new();
+        let mut next = 0;
+        while next < rows.len() {
+            let offset = rows[next].0;
+            let mut instructions = Vec::new();
+            while next < rows.len() && rows[next].0 == offset {
+                if offset < function.code_size {
+                    state_row(&mut instructions, rows[next].1, &mut cfa, &mut held);
                 }
-                rules_emitted = true;
+                next += 1;
+            }
+            if !instructions.is_empty() {
+                if offset > at {
+                    advance_loc(&mut data, (offset - at) / alignment);
+                    at = offset;
+                }
+                data.extend_from_slice(&instructions);
             }
         }
         pad_to_word(&mut data);
@@ -1132,22 +1256,93 @@ pub fn frame_section(functions: &[FunctionFrame]) -> GeneratedSection {
         data[fde_start..fde_start + 4].copy_from_slice(&length.to_le_bytes());
     }
 
-    GeneratedSection {
+    Ok(GeneratedSection {
         name: ".debug_frame",
         data,
         code_relocs,
         section_relocs: Vec::new(),
+    })
+}
+
+/// One change a function's frame description states, in the order [`frame_section`] encodes them.
+#[derive(Debug, Clone, Copy)]
+enum FrameRow {
+    /// The caller's stack pointer is this many bytes above the function's own.
+    Cfa(u32),
+    /// A register is saved or restored.
+    Rule(RegisterChange),
+}
+
+/// `function`'s changes in encoding order, each with the offset it takes effect at: every
+/// transition, each followed by the rules at its offset, and every other rule between the
+/// transitions around it. Arm's push block follows the first transition that builds a frame.
+fn frame_rows(function: &FunctionFrame) -> Vec<(u32, FrameRow)> {
+    let mut rows = Vec::new();
+    let mut rules = function.rules.iter().peekable();
+    let mut pushed = false;
+    for &(offset, cfa) in &function.transitions {
+        while let Some(&(at, change)) = rules.next_if(|&&(at, _)| at < offset) {
+            rows.push((at, FrameRow::Rule(change)));
+        }
+        rows.push((offset, FrameRow::Cfa(cfa)));
+        if !pushed && cfa > 0 {
+            pushed = true;
+            let saved_bytes = 4 * function.saved.len() as i32;
+            for (slot, &register) in function.saved.iter().enumerate() {
+                let saved = RegisterChange::Saved {
+                    register,
+                    offset: -saved_bytes + 4 * slot as i32,
+                };
+                rows.push((offset, FrameRow::Rule(saved)));
+            }
+        }
+        while let Some(&(at, change)) = rules.next_if(|&&(at, _)| at == offset) {
+            rows.push((at, FrameRow::Rule(change)));
+        }
+    }
+    rows.extend(rules.map(|&(at, change)| (at, FrameRow::Rule(change))));
+    rows
+}
+
+/// Appends the call-frame instruction for `row` to `out`, unless the row already holds: `cfa` and
+/// `held` are the frame and the saves stated so far, and are brought up to date.
+fn state_row(out: &mut Vec<u8>, row: FrameRow, cfa: &mut u32, held: &mut Vec<(u8, i32)>) {
+    match row {
+        FrameRow::Cfa(bytes) => {
+            if bytes != *cfa {
+                out.push(DW_CFA_DEF_CFA_OFFSET);
+                uleb128(out, u64::from(bytes));
+                *cfa = bytes;
+            }
+        }
+        FrameRow::Rule(RegisterChange::Saved { register, offset }) => {
+            let current = held.iter().position(|&(saved, _)| saved == register);
+            if current.map(|i| held[i].1) != Some(offset) {
+                debug_assert!(
+                    offset < 0 && offset % 4 == 0,
+                    "a saved register's slot is a word below the caller's stack pointer"
+                );
+                out.push(DW_CFA_OFFSET | (register & 0x3f));
+                uleb128(out, (i64::from(offset) / DATA_ALIGNMENT) as u64);
+                match current {
+                    Some(i) => held[i].1 = offset,
+                    None => held.push((register, offset)),
+                }
+            }
+        }
+        FrameRow::Rule(RegisterChange::Restored { register }) => {
+            if let Some(i) = held.iter().position(|&(saved, _)| saved == register) {
+                out.push(DW_CFA_RESTORE | (register & 0x3f));
+                held.remove(i);
+            }
+        }
     }
 }
 
-/// Appends an advance of `bytes` in the smallest encoding that holds it.
-///
-/// The operand is in code-alignment units, so an odd byte count cannot be expressed -- and cannot
-/// arise, because every instruction on this target occupies a whole number of halfwords. One that
-/// somehow was odd rounds DOWN here, which places the row early: the prologue's rules cover an
-/// instruction that has not run yet, rather than the entry row covering one that has.
-fn advance_loc(out: &mut Vec<u8>, bytes: u32) {
-    let units = u64::from(bytes) / CODE_ALIGNMENT;
+/// Appends an advance of `units` code-alignment units in the smallest encoding that holds it.
+/// [`frame_section`] refuses a row that is not a whole number of units from the function's start,
+/// so the byte distance it divides to get here is exact.
+fn advance_loc(out: &mut Vec<u8>, units: u32) {
     if units <= 0x3f {
         out.push(DW_CFA_ADVANCE_LOC | units as u8);
     } else if units <= 0xff {
@@ -1158,7 +1353,7 @@ fn advance_loc(out: &mut Vec<u8>, bytes: u32) {
         out.extend_from_slice(&(units as u16).to_le_bytes());
     } else {
         out.push(DW_CFA_ADVANCE_LOC4);
-        out.extend_from_slice(&(units as u32).to_le_bytes());
+        out.extend_from_slice(&units.to_le_bytes());
     }
 }
 
@@ -1597,7 +1792,7 @@ mod tests {
         let mut f = func("f", "p.cs", &rows, 0x40);
         f.locals = &locals;
         f.locations = &locations;
-        let (_, _, loclists) = compilation_unit("p.cs", "t", None, &[f]);
+        let (_, _, loclists) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         let list = &loclists.data[12..];
         assert_eq!(list[0], 0x08, "DW_LLE_start_length");
         assert_eq!(list[5], 0x0c, "length: 0x10 - 4");
@@ -1624,7 +1819,7 @@ mod tests {
         let mut f = func("f", "p.cs", &rows, 0x40);
         f.locals = &locals;
         f.locations = &locations;
-        let (info, _, loclists) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, _, loclists) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
 
         assert_eq!(&loclists.data[4..12], &[5, 0, 4, 0, 0, 0, 0, 0]);
 
@@ -1661,7 +1856,7 @@ mod tests {
         let mut f = func("f", "p.cs", &rows, 0x40);
         f.locals = &locals;
         f.locations = &locations;
-        let (info, _, loclists) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, _, loclists) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         assert!(loclists.data.is_empty(), "no lists means no section, not an empty unit");
         assert!(
             !info.section_relocs.iter().any(|&(_, target)| target == ".debug_loclists"),
@@ -1681,7 +1876,7 @@ mod tests {
         let mut f = func("f", "p.cs", &rows, 0x40);
         f.locals = &locals;
         f.locations = &locations;
-        let (info, _, _) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, _, _) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         let at = |needle: &str| {
             info.data
                 .windows(needle.len() + 1)
@@ -1704,7 +1899,7 @@ mod tests {
         ];
         let mut f = func("f", "p.cs", &rows, 4);
         f.locals = &locals;
-        let (info, ..) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         let base_type_abbrevs = info
             .data
             .windows(2)
@@ -1731,7 +1926,7 @@ mod tests {
         let locals = [local(0, "w", Some(wide))];
         let mut f = func("f", "p.cs", &rows, 4);
         f.locals = &locals;
-        let (info, ..) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         let at = info
             .data
             .windows(2)
@@ -1757,7 +1952,7 @@ mod tests {
         let locals = [local(0, "thing", None)];
         let mut f = func("f", "p.cs", &rows, 4);
         f.locals = &locals;
-        let (info, ..) = compilation_unit("p.cs", "t", None, &[f]);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[f]);
         let at = info
             .data
             .windows(6)
@@ -1769,7 +1964,7 @@ mod tests {
     #[test]
     fn the_unit_header_is_the_dwarf_5_field_order() {
         let rows = [row(0, 3, 0)];
-        let (info, abbrev, _) = compilation_unit("p.cs", "test", None, &[func("f", "p.cs", &rows, 4)]);
+        let (info, abbrev, _) = compilation_unit(Target::ArmThumb, "p.cs", "test", None, &[func("f", "p.cs", &rows, 4)]);
         let d = &info.data;
         assert_eq!(
             u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize,
@@ -1795,6 +1990,7 @@ mod tests {
         let a = [row(0, 3, 0)];
         let b = [row(0, 9, 0)];
         let (info, ..) = compilation_unit(
+            Target::ArmThumb,
             "p.cs",
             "test",
             None,
@@ -1823,7 +2019,7 @@ mod tests {
     #[test]
     fn stmt_list_points_at_the_line_program_section_relative() {
         let rows = [row(0, 3, 0)];
-        let (info, ..) = compilation_unit("p.cs", "test", None, &[func("f", "p.cs", &rows, 4)]);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "p.cs", "test", None, &[func("f", "p.cs", &rows, 4)]);
         let line_ref: Vec<_> = info
             .section_relocs
             .iter()
@@ -1842,8 +2038,8 @@ mod tests {
     #[test]
     fn a_unit_range_is_emitted_only_when_the_span_is_known() {
         let rows = [row(0, 3, 0)];
-        let rangeless = compilation_unit("p.cs", "t", None, &[func("f", "p.cs", &rows, 4)]);
-        let ranged = compilation_unit("p.cs", "t", Some(64), &[func("f", "p.cs", &rows, 4)]);
+        let rangeless = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[func("f", "p.cs", &rows, 4)]);
+        let ranged = compilation_unit(Target::ArmThumb, "p.cs", "t", Some(64), &[func("f", "p.cs", &rows, 4)]);
         assert_eq!(rangeless.0.code_relocs.len(), 1, "the subprogram's low_pc only");
         assert_eq!(ranged.0.code_relocs.len(), 2, "plus the unit's own low_pc");
         assert!(
@@ -1861,7 +2057,7 @@ mod tests {
             func("second", "two.cs", &b, 4),
         ];
         let line = line_program("one.cs", &functions);
-        let (info, ..) = compilation_unit("one.cs", "t", None, &functions);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "one.cs", "t", None, &functions);
         let pos_one = line
             .data
             .windows(7)
@@ -1892,7 +2088,7 @@ mod tests {
 
     #[test]
     fn no_functions_produces_no_unit() {
-        let (info, abbrev, _) = compilation_unit("p.cs", "t", None, &[]);
+        let (info, abbrev, _) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &[]);
         assert!(info.data.is_empty());
         assert!(abbrev.data.is_empty());
     }
@@ -1928,7 +2124,7 @@ mod tests {
     fn the_units_comp_dir_is_the_line_tables_directory_zero() {
         let rows = [row(0, 3, 0)];
         let functions = [func("Program.Main", "Q:\\w\\hello.cs", &rows, 8)];
-        let (info, ..) = compilation_unit("Q:\\w\\hello.cs", "t", None, &functions);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "Q:\\w\\hello.cs", "t", None, &functions);
         let line = line_program("Q:\\w\\hello.cs", &functions);
         let has = |data: &[u8], needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
         assert!(
@@ -2139,7 +2335,7 @@ mod tests {
         let functions = [func("f", "p.cs", &rows, 4)];
         let files = file_table("p.cs", &functions);
         assert_eq!(directory_table(&files), ["."]);
-        let (info, ..) = compilation_unit("p.cs", "t", None, &functions);
+        let (info, ..) = compilation_unit(Target::ArmThumb, "p.cs", "t", None, &functions);
         let has = |needle: &[u8]| info.data.windows(needle.len()).any(|w| w == needle);
         assert!(has(b"p.cs\0.\0"), "DW_AT_name, then the \".\" DW_AT_comp_dir");
     }
@@ -2161,7 +2357,9 @@ mod tests {
     /// A function's frame description is relocated, so in an unlinked section every entry begins at
     /// zero. Tests place one function at a time for that reason.
     fn one(frame: FunctionFrame) -> Vec<u8> {
-        frame_section(&[frame]).data
+        frame_section(Target::ArmThumb, &[frame])
+            .expect("an Arm frame's rows sit on its instructions")
+            .data
     }
 
     #[test]
@@ -2170,6 +2368,7 @@ mod tests {
             code_size: 8,
             transitions: vec![(0, 0), (0, 0)],
             saved: Vec::new(),
+            rules: Vec::new(),
         });
         let row = unwind_at(&section, 0);
         assert_eq!(
@@ -2195,6 +2394,7 @@ mod tests {
             code_size: 0x40,
             transitions: vec![(0, 0), (2, 12)],
             saved: vec![4, 5, 14],
+            rules: Vec::new(),
         });
         let row = unwind_at(&section, 2);
         assert_eq!(
@@ -2215,6 +2415,7 @@ mod tests {
             code_size: 0x40,
             transitions: vec![(0, 0), (4, 12)],
             saved: vec![4, 5, 14],
+            rules: Vec::new(),
         });
         let entry = unwind_at(&section, 0);
         assert_eq!(
@@ -2243,6 +2444,7 @@ mod tests {
             code_size: 0x600,
             transitions: vec![(0, 0), (8, 1144+8)],
             saved: vec![7, 14],
+            rules: Vec::new(),
         });
         let row = unwind_at(&section, 8);
         assert_eq!(
@@ -2263,6 +2465,7 @@ mod tests {
                 code_size: 0x2_0000,
                 transitions: vec![(0, 0), (prologue_end, 8)],
                 saved: vec![14],
+                rules: Vec::new(),
             });
             let before = unwind_at(&section, u64::from(prologue_end) - 2);
             assert_eq!(
@@ -2287,18 +2490,21 @@ mod tests {
 
     #[test]
     fn every_function_gets_its_own_description_and_its_own_relocation() {
-        let section = frame_section(&[
+        let section = frame_section(Target::ArmThumb, &[
             FunctionFrame {
                 code_size: 0x10,
                 transitions: vec![(0, 0), (2, 8)],
                 saved: vec![14],
+                rules: Vec::new(),
             },
             FunctionFrame {
                 code_size: 0x20,
                 transitions: vec![(0, 0), (2, 12)],
                 saved: vec![4, 14],
+                rules: Vec::new(),
             },
-        ]);
+        ])
+        .expect("every row sits on an instruction");
         assert_eq!(
             section.code_relocs.iter().map(|&(_, i)| i).collect::<Vec<_>>(),
             vec![0, 1],
@@ -2320,7 +2526,7 @@ mod tests {
 
     #[test]
     fn an_empty_list_emits_no_section_rather_than_a_common_entry_describing_nothing() {
-        let section = frame_section(&[]);
+        let section = frame_section(Target::ArmThumb, &[]).expect("an empty list has no rows");
         assert!(section.data.is_empty());
         assert!(section.code_relocs.is_empty());
     }
@@ -2332,9 +2538,10 @@ mod tests {
                 code_size: 0x10,
                 transitions: vec![(0, 0), (2, 8)],
                 saved: if i == 1 { vec![4, 14] } else { vec![14] },
+                rules: Vec::new(),
             })
             .collect();
-        let section = frame_section(&frames);
+        let section = frame_section(Target::ArmThumb, &frames).expect("every row sits on an instruction");
         assert_eq!(section.data.len() % 4, 0);
         let sections = lamella_dwarf::Sections {
             debug_frame: &section.data,
@@ -2350,6 +2557,7 @@ mod tests {
             code_size: 0x40,
             transitions: vec![(0, 0), (2, 12)],
             saved: vec![4, 5, 14],
+            rules: Vec::new(),
         });
         let sections = lamella_dwarf::Sections {
             debug_frame: &section,
@@ -2376,6 +2584,7 @@ mod tests {
             code_size: 0x2a,
             transitions: vec![(0, 0), (2, 4), (4, 24), (0x26, 4)],
             saved: vec![14],
+            rules: Vec::new(),
         });
         let body = unwind_at(&section, 0x10);
         assert_eq!(
@@ -2411,6 +2620,7 @@ mod tests {
             code_size: 0x40,
             transitions: vec![(0, 0), (2, 24), (0x10, 4), (0x12, 24), (0x30, 4)],
             saved: vec![14],
+            rules: Vec::new(),
         });
         for (address, want) in [(0x08, 24), (0x10, 4), (0x12, 24), (0x20, 24), (0x30, 4)] {
             let row = unwind_at(&section, address);
@@ -2431,18 +2641,237 @@ mod tests {
             code_size: 0x40,
             transitions: vec![(0, 0), (2, 4), (2, 12), (2, 12), (2, 12)],
             saved: vec![4, 5, 14],
+            rules: Vec::new(),
         });
         let sparse = one(FunctionFrame {
             code_size: 0x40,
             transitions: vec![(0, 0), (2, 12)],
             saved: vec![4, 5, 14],
+            rules: Vec::new(),
         });
         assert_eq!(dense.len(), sparse.len(), "a repeated frame states nothing new");
+    }
+
+
+    /// [`one`] for RISC-V.
+    fn rv32(frame: FunctionFrame) -> Vec<u8> {
+        frame_section(Target::Riscv32, &[frame])
+            .expect("a RISC-V frame's rows sit on its instructions")
+            .data
+    }
+
+    /// A frame whose saves are stated one by one, as a RISC-V lowering records them.
+    fn stated(
+        code_size: u32,
+        transitions: Vec<(u32, u32)>,
+        rules: Vec<(u32, RegisterChange)>,
+    ) -> FunctionFrame {
+        FunctionFrame {
+            code_size,
+            transitions,
+            saved: Vec::new(),
+            rules,
+        }
+    }
+
+    fn saved(register: u8, offset: i32) -> RegisterChange {
+        RegisterChange::Saved { register, offset }
+    }
+
+    fn restored(register: u8) -> RegisterChange {
+        RegisterChange::Restored { register }
+    }
+
+    /// A frame address `offset` bytes above x2, RISC-V's stack pointer.
+    fn above_x2(offset: i64) -> lamella_dwarf::CfaRule<'static> {
+        lamella_dwarf::CfaRule::RegisterOffset {
+            register: 2,
+            offset,
+        }
+    }
+
+    #[test]
+    fn a_risc_v_common_entry_names_x2_and_ra_and_counts_four_byte_instructions() {
+        let section = rv32(stated(0x40, vec![(0, 0), (4, 16)], vec![(8, saved(1, -16))]));
+        let sections = lamella_dwarf::Sections {
+            debug_frame: &section,
+            ..lamella_dwarf::Sections::default()
+        };
+        let table = lamella_dwarf::FrameTable::parse(&sections).expect("parses");
+        let common = table.cies()[0];
+        assert_eq!(common.code_alignment, 4, "every instruction is four bytes");
+        assert_eq!(common.data_alignment, -4);
+        assert_eq!(common.return_address_register, 1, "ra is x1");
+        assert_eq!(
+            unwind_at(&section, 0).cfa,
+            above_x2(0),
+            "at the entry the caller's stack pointer is x2 itself"
+        );
+        assert_eq!(section.len(), 20 + 24, "the common entry, then one description");
+    }
+
+    #[test]
+    fn a_risc_v_return_address_is_in_ra_until_its_store_and_in_the_frame_after_it() {
+        use lamella_dwarf::RegisterRule::{Offset, Undefined};
+        let section = rv32(stated(
+            0x40,
+            vec![(0, 0), (4, 16)],
+            vec![(8, saved(1, -16)), (12, saved(8, -12))],
+        ));
+        let at = |address| unwind_at(&section, address);
+        assert_eq!((at(0).cfa, at(0).return_address()), (above_x2(0), Undefined));
+        assert_eq!(at(4).cfa, above_x2(16), "the frame is built before ra is stored");
+        assert_eq!(at(4).return_address(), Undefined, "and ra is still in its register");
+        assert_eq!(at(8).return_address(), Offset(-16), "then it is in the slot the store wrote");
+        assert_eq!(at(8).register(8), Undefined, "s0 is not stored yet");
+        assert_eq!(at(12).register(8), Offset(-12));
+        assert_eq!((at(0x20).cfa, at(0x20).return_address()), (above_x2(16), Offset(-16)));
+    }
+
+    #[test]
+    fn a_spilled_frame_s_return_address_is_where_its_store_put_it_not_just_below_the_frame_address() {
+        use lamella_dwarf::RegisterRule::Offset;
+        let section = rv32(stated(
+            0x40,
+            vec![(0, 0), (4, 16)],
+            vec![(8, saved(1, -8)), (12, saved(9, -4))],
+        ));
+        let body = unwind_at(&section, 0x10);
+        assert_eq!(body.cfa, above_x2(16));
+        assert_eq!(body.return_address(), Offset(-8));
+        assert_eq!(body.register(9), Offset(-4));
+    }
+
+    #[test]
+    fn once_an_epilogue_frees_the_frame_each_saved_register_is_its_own_again_until_the_next_path() {
+        use lamella_dwarf::RegisterRule::{Offset, Undefined};
+        let rules = vec![
+            (8, saved(1, -16)),
+            (12, saved(8, -12)),
+            (0x24, restored(1)),
+            (0x24, restored(8)),
+            (0x28, saved(1, -16)),
+            (0x28, saved(8, -12)),
+        ];
+        let section = rv32(stated(0x40, vec![(0, 0), (4, 16), (0x24, 0), (0x28, 16)], rules));
+        let at = |address| unwind_at(&section, address);
+        assert_eq!(at(0x20).cfa, above_x2(16), "the reloads leave the frame and its slots alone");
+        assert_eq!((at(0x20).return_address(), at(0x20).register(8)), (Offset(-16), Offset(-12)));
+        assert_eq!(at(0x24).cfa, above_x2(0), "on the ret, the frame is freed");
+        assert_eq!(
+            (at(0x24).return_address(), at(0x24).register(8)),
+            (Undefined, Undefined),
+            "and each register holds its own value again"
+        );
+        assert!(at(0x24).describes_a_possible_frame(2), "so the row is one a walk may read");
+        assert_eq!(at(0x28).cfa, above_x2(16), "the next path has the frame");
+        assert_eq!((at(0x28).return_address(), at(0x28).register(8)), (Offset(-16), Offset(-12)));
+        let sections = lamella_dwarf::Sections {
+            debug_frame: &section,
+            ..lamella_dwarf::Sections::default()
+        };
+        let rows = lamella_dwarf::FrameTable::parse(&sections).unwrap().rows().unwrap();
+        assert!(rows.iter().all(|row| row.describes_a_possible_frame(2)), "{rows:?}");
+    }
+
+    #[test]
+    fn a_frame_too_large_for_one_addi_is_one_frame_and_its_far_ra_store_is_stated_where_it_lands() {
+        use lamella_dwarf::RegisterRule::{Offset, Undefined};
+        let section = rv32(stated(0x100, vec![(0, 0), (12, 4096)], vec![(28, saved(1, -16))]));
+        for address in [0, 4, 8] {
+            assert_eq!(unwind_at(&section, address).cfa, above_x2(0), "at {address}");
+        }
+        for address in [12, 16, 20, 24] {
+            let row = unwind_at(&section, address);
+            assert_eq!(row.cfa, above_x2(4096), "at {address}");
+            assert_eq!(row.return_address(), Undefined, "ra is not stored before 28, at {address}");
+        }
+        assert_eq!(unwind_at(&section, 28).return_address(), Offset(-16));
+    }
+
+    #[test]
+    fn a_risc_v_prologue_past_the_one_byte_advance_reach_still_lands_on_its_own_instruction() {
+        use lamella_dwarf::RegisterRule::{Offset, Undefined};
+        for row in [252u32, 256, 1020, 1024, 0x4_0000, 0x4_0004] {
+            let section = rv32(stated(
+                0x10_0000,
+                vec![(0, 0), (row, 16)],
+                vec![(row + 4, saved(1, -16))],
+            ));
+            let at = |address: u32| unwind_at(&section, u64::from(address));
+            assert_eq!(at(row - 4).cfa, above_x2(0), "one instruction before {row}");
+            assert_eq!(at(row).cfa, above_x2(16), "exactly at {row}");
+            assert_eq!(at(row).return_address(), Undefined, "at {row}");
+            assert_eq!(at(row + 4).return_address(), Offset(-16), "one instruction after {row}");
+        }
+    }
+
+    #[test]
+    fn a_row_between_two_instructions_is_refused_rather_than_rounded_onto_one() {
+        let aligned = stated(0x40, vec![(0, 0), (4, 16)], vec![(8, saved(1, -16))]);
+        let transition = stated(0x40, vec![(0, 0), (6, 16)], Vec::new());
+        assert_eq!(
+            frame_section(Target::Riscv32, &[aligned, transition]).err(),
+            Some(MisalignedFrameRow {
+                function: 1,
+                offset: 6,
+                alignment: 4
+            })
+        );
+        let rule = stated(0x40, vec![(0, 0), (4, 16)], vec![(10, saved(1, -16))]);
+        assert_eq!(
+            frame_section(Target::Riscv32, &[rule]).err(),
+            Some(MisalignedFrameRow {
+                function: 0,
+                offset: 10,
+                alignment: 4
+            })
+        );
+        let arm = FunctionFrame {
+            code_size: 0x40,
+            transitions: vec![(0, 0), (3, 8)],
+            saved: vec![14],
+            rules: Vec::new(),
+        };
+        assert_eq!(
+            frame_section(Target::ArmThumb, &[arm]).err(),
+            Some(MisalignedFrameRow {
+                function: 0,
+                offset: 3,
+                alignment: 2
+            })
+        );
+        let past = stated(0x10, vec![(0, 0), (4, 16), (0x12, 0)], Vec::new());
+        assert!(frame_section(Target::Riscv32, &[past]).is_ok());
+    }
+
+    #[test]
+    fn a_rule_that_states_nothing_new_costs_no_bytes() {
+        let plain = rv32(stated(0x40, vec![(0, 0), (4, 16)], vec![(8, saved(1, -16))]));
+        let noisy = rv32(stated(
+            0x40,
+            vec![(0, 0), (4, 16), (0x10, 16)],
+            vec![(4, restored(1)), (8, saved(1, -16)), (0x0c, saved(1, -16))],
+        ));
+        assert_eq!(plain, noisy);
+    }
+
+    #[test]
+    fn a_save_restated_at_another_slot_moves_its_rule() {
+        use lamella_dwarf::RegisterRule::Offset;
+        let section = rv32(stated(
+            0x40,
+            vec![(0, 0), (4, 16)],
+            vec![(8, saved(1, -16)), (12, saved(1, -8))],
+        ));
+        assert_eq!(unwind_at(&section, 8).return_address(), Offset(-16));
+        assert_eq!(unwind_at(&section, 12).return_address(), Offset(-8));
     }
 
     #[test]
     fn every_subprogram_carries_a_frame_base_and_it_is_the_stack_pointer() {
         let (info, abbrev, _) = compilation_unit(
+            Target::ArmThumb,
             "a.cs",
             "lamella",
             Some(0x40),
@@ -2491,12 +2920,50 @@ mod tests {
                 param_locations: &[],
                 })
                 .collect();
-            let (info, ..) = compilation_unit("a.cs", "lamella", None, &funcs);
+            let (info, ..) = compilation_unit(Target::ArmThumb, "a.cs", "lamella", None, &funcs);
             let blocks = info.data.windows(2).filter(|w| *w == [1, 0x5d]).count();
             assert_eq!(
                 blocks, count,
                 "one frame base per subprogram, not one per unit and not one per attribute"
             );
         }
+    }
+
+    #[test]
+    fn a_risc_v_subprogram_measures_its_frame_from_x2_which_is_the_stack_pointer_there() {
+        let rows = [row(0, 7, 1)];
+        let funcs: Vec<FunctionLines> = ["M", "N", "O"]
+            .iter()
+            .map(|name| func(name, "a.cs", &rows, 0x20))
+            .collect();
+        let (rv32, ..) = compilation_unit(Target::Riscv32, "a.cs", "lamella", None, &funcs);
+        let count = |info: &GeneratedSection, block: [u8; 2]| {
+            info.data.windows(2).filter(|w| *w == block).count()
+        };
+        assert_eq!(count(&rv32, [1, 0x52]), 3, "DW_OP_reg2 once per subprogram");
+        assert_eq!(count(&rv32, [1, 0x5d]), 0, "and never Arm's DW_OP_reg13, which names a3 here");
+        let (arm, ..) = compilation_unit(Target::ArmThumb, "a.cs", "lamella", None, &funcs);
+        assert_eq!(count(&arm, [1, 0x5d]), 3, "Arm's subprograms keep DW_OP_reg13");
+        assert_eq!(count(&arm, [1, 0x52]), 0);
+    }
+
+    #[test]
+    fn a_risc_v_frame_slot_is_addressed_from_x2() {
+        let rows = [row(0, 3, 0)];
+        let int = crate::debugmap::base_type_of(&lamella_metadata::SigType::I4).unwrap();
+        let locals = [local(0, "n", Some(int))];
+        let locations = [LocalLocation {
+            slot: 0,
+            ranges: alloc::vec![LocalRange { start: 4, end: 0x40, place: LocalPlace::Frame(8) }],
+        }];
+        let mut f = func("f", "p.cs", &rows, 0x40);
+        f.locals = &locals;
+        f.locations = &locations;
+        let expression = |target: Target| {
+            let (_, _, loclists) = compilation_unit(target, "p.cs", "t", None, &[f.clone()]);
+            loclists.data[12 + 6..12 + 9].to_vec()
+        };
+        assert_eq!(expression(Target::Riscv32), [2, 0x72, 8], "DW_OP_breg2, +8");
+        assert_eq!(expression(Target::ArmThumb), [2, 0x7d, 8], "DW_OP_breg13, +8, as before");
     }
 }

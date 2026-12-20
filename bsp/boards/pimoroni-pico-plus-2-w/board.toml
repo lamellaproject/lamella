@@ -73,7 +73,7 @@ base = 0x11000000
 size = 0x800000             # 8 MB: the whole part, the same one the plain Plus 2 fits.
 controller = "qmi"
 optional = true             # the board boots and runs from its flash and the chip's SRAM without it.
-source = "Schematic sheet 2: the part 'PSRAM 8MB APS6404L-3SQR-ZR' shares QSPI_SCLK and QSPI_SD0 to QSPI_SD3 with the flash, and its CS pin is the net PSRAM_CS, which sheet 1 lands on GPIO47/ADC7 (ball 58). The APS6404L-3SQR datasheet (APM_PSRAM_E3_QSPI v2.7), Features: 'Organization: 64Mb, 8M x 8bits', so 8 MB = 0x800000. RP2350 datasheet 4.4.1: the lower half of the XIP address space holds two 16 MB windows, one for each QMI chip select, read cached at 0x10... and uncached at 0x14...; and the XIP_CTRL register's WRITABLE_M1 bit names window 1 as 0x11000000 through 0x11ffffff, which must be made writable 'if a RAM device is attached on QSPI chip select 1'."
+source = "Schematic sheet 2: the part 'PSRAM 8MB APS6404L-3SQR-ZR' shares QSPI_SCLK and QSPI_SD0 to QSPI_SD3 with the flash, and its CS pin is the net PSRAM_CS, held at 3V3 by R12 (100k), which sheet 1 lands on GPIO47/ADC7 (ball 58). The APS6404L-3SQR datasheet (APM_PSRAM_E3_QSPI v2.7), Features: 'Organization: 64Mb, 8M x 8bits', so 8 MB = 0x800000. RP2350 datasheet 4.4.1: the lower half of the XIP address space holds two 16 MB windows, one for each QMI chip select, read cached at 0x10... and uncached at 0x14...; and the XIP_CTRL register's WRITABLE_M1 bit names window 1 as 0x11000000 through 0x11ffffff, which must be made writable 'if a RAM device is attached on QSPI chip select 1'."
 
 [memory.psram.device]
 part = "APS6404L-3SQR-ZR"
@@ -249,7 +249,7 @@ kind = "gpio-out"
 pin = "GP47"
 active = "low"
 reserved = true
-source = "Schematic sheet 1: the net PSRAM_CS lands on GPIO47/ADC7 (ball 58); sheet 2 carries it to the chip select of an 8MB APS6404L-3SQR-ZR and notes that PSRAM_CS can be GP0, GP8, GP19 or GP47, of which this board fits GP47. The level is the chip's own: the APMemory APS6404L-3SQR datasheet (APM_PSRAM_E3_QSPI v2.7), section 6, Table 2 'Signals Table', gives CE# as an input, 'Chip select, active low. When CE#=1, chip is in standby state'."
+source = "Schematic sheet 1: the net PSRAM_CS lands on GPIO47/ADC7 (ball 58); sheet 2 carries it to the chip select of an 8MB APS6404L-3SQR-ZR, held at 3V3 by R12 (100k), and notes that PSRAM_CS can be GP0, GP8, GP19 or GP47, of which this board fits GP47. The level is the chip's own: the APMemory APS6404L-3SQR datasheet (APM_PSRAM_E3_QSPI v2.7), section 6, Table 2 'Signals Table', gives CE# as an input, 'Chip select, active low. When CE#=1, chip is in standby state'."
 
 [[devices]]
 name = "adc0-header-26"

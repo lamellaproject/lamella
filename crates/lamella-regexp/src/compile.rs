@@ -68,6 +68,30 @@ pub struct Options {
 /// Compiles a tree into a program with `groups` capturing groups.
 #[must_use]
 pub fn compile(node: &Node, groups: u32, options: Options) -> Program {
+    let (program, _) = build(node, groups, options, &|| false);
+    program
+}
+
+/// [`compile`], asking `out_of_stack` at every level of the tree, since the lowering recurses once a
+/// level: `None` when it answered true.
+#[must_use]
+pub fn compile_within(
+    node: &Node,
+    groups: u32,
+    options: Options,
+    out_of_stack: &dyn Fn() -> bool,
+) -> Option<Program> {
+    let (program, exhausted) = build(node, groups, options, out_of_stack);
+    (!exhausted).then_some(program)
+}
+
+/// The program, and whether the lowering stopped because `out_of_stack` answered true.
+fn build(
+    node: &Node,
+    groups: u32,
+    options: Options,
+    out_of_stack: &dyn Fn() -> bool,
+) -> (Program, bool) {
     let mut builder = Builder {
         instructions: Vec::new(),
         classes: Vec::new(),
@@ -76,6 +100,8 @@ pub fn compile(node: &Node, groups: u32, options: Options) -> Program {
         registers: 0,
         fold: options.fold,
         options,
+        out_of_stack,
+        exhausted: false,
     };
 
     builder.emit(Instruction::Save { slot: 0 });
@@ -83,17 +109,18 @@ pub fn compile(node: &Node, groups: u32, options: Options) -> Program {
     builder.emit(Instruction::Save { slot: 1 });
     builder.emit(Instruction::Match);
 
-    Program {
+    let program = Program {
         instructions: builder.instructions,
         classes: builder.classes,
         groups: builder.groups,
         slots: (groups as usize + 1) * 2,
         counters: builder.counters,
         registers: builder.registers,
-    }
+    };
+    (program, builder.exhausted)
 }
 
-struct Builder {
+struct Builder<'a> {
     instructions: Vec<Instruction>,
     classes: Vec<ClassEntry>,
     groups: Vec<u32>,
@@ -108,9 +135,13 @@ struct Builder {
     /// scopes folding sets this over its subexpression and restores it after.
     fold: Fold,
     options: Options,
+    /// The caller's check of its stack, asked where every level of the tree is lowered.
+    out_of_stack: &'a dyn Fn() -> bool,
+    /// Whether that check answered true, which ends the lowering; the program is then discarded.
+    exhausted: bool,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn here(&self) -> u32 {
         self.instructions.len() as u32
     }
@@ -136,6 +167,10 @@ impl Builder {
     }
 
     fn node(&mut self, node: &Node, direction: Direction) {
+        if self.exhausted || (self.out_of_stack)() {
+            self.exhausted = true;
+            return;
+        }
         match node {
             Node::Empty => {}
 

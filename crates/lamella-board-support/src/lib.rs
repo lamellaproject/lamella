@@ -6,8 +6,9 @@
 //! library defines them for it:
 //!
 //! - `lamella_board_init`, once at reset, after RAM is cleared and before the program's first
-//!   instruction, applies the board's default clock plan and starts the millisecond clock, then
-//!   brings up the PSRAM the board fits, if it fits one, and proves and wipes it;
+//!   instruction, drives the select of a fitted PSRAM high, applies the board's default clock plan
+//!   and starts the millisecond clock, then brings up the PSRAM the board fits, if it fits one, and
+//!   proves and wipes it;
 //! - `lamella_board_console_putc` writes one console byte to the board's serial port, bringing the
 //!   port up on the first byte, so a program that never prints never takes its pin;
 //! - `lamella_board_now_ms` reads the clock in milliseconds, counted from 1 at the startup, or 0
@@ -20,6 +21,9 @@
 //! `psram_window`, a Rust function, answers the PSRAM's window for the image's heap to take: its
 //! base and size in bytes once the startup has brought it up, or `None` on a board without one, or
 //! when the part did not come up.
+//!
+//! `network`, a Rust module that the feature `wifi` adds on a board with a radio, starts the board's
+//! Wi-Fi for a program that uses it and ends it after the program.
 //!
 //! Every register address and value comes from the generated chip and board facts under `csp/` and
 //! `bsp/`, except those the chip facts do not describe, each cited to the datasheet where it is
@@ -34,6 +38,8 @@
 #![no_std]
 
 pub mod boards;
+#[cfg(all(target_os = "none", feature = "wifi"))]
+pub mod network;
 #[cfg(any(feature = "rp2350", not(target_os = "none")))]
 pub mod psram_flash;
 pub mod registers;
@@ -139,8 +145,8 @@ mod seams {
         }
     }
 
-    /// Applies the board's default clock plan and starts the millisecond clock, then brings up the
-    /// PSRAM the board fits, if it fits one.
+    /// Drives the select of a fitted PSRAM high, applies the board's default clock plan and starts the
+    /// millisecond clock, then brings up the PSRAM the board fits, if it fits one.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn lamella_board_init() {

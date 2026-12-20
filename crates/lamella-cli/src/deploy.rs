@@ -332,10 +332,10 @@ Options:
   --erase                         With --device alone: stop and erase the stored program.
   --via probe|volume              With --board: how the chip is written. Default: the route the
                                   board takes without extra hardware, or the probe --probe names.
-  --probe <serial>                With --board: write over this probe. Needed when several are
+  --probe <serial-number>         With --board: write over this probe. Needed when several are
                                   attached and LAMELLA_PROBE_SERIAL names none.
   --volume <name>                 With --board: which bootloader drive, when several are attached.
-  --dfu <serial>                  With --board: which USB DFU bootloader, when several are attached.
+  --dfu <serial-number>           With --board: which USB DFU bootloader, when several are attached.
   --nostdlib                      With --board: build the flat tier, the program alone.
   --debug                         With --board: build a Debug image, for a debugger. Default: a
                                   Release image.
@@ -385,8 +385,8 @@ Details:
 
   With --board, the volume route copies the image to the bootloader drive and needs no probe; the
   probe route writes over an attached SWD probe and reads every byte back to check it. Naming a
-  probe with --probe <serial> takes the probe route; LAMELLA_PROBE_SERIAL alone does not, and
-  --probe with --via volume is refused. With more than one probe attached, the probe route is
+  probe with --probe <serial-number> takes the probe route; LAMELLA_PROBE_SERIAL alone does not,
+  and --probe with --via volume is refused. With more than one probe attached, the probe route is
   refused until --probe or LAMELLA_PROBE_SERIAL names one. The last line says whether the image
   was read back.
 
@@ -419,7 +419,7 @@ fn send_payload(path: &Path, target: &str, after: AfterDeploy) -> ExitCode {
         }
     };
     println!("read {} B from {} -- sending it as it stands", image.len(), path.display());
-    send_image(&image, target, after, None)
+    send_image(path, &image, target, after, None)
 }
 
 /// What a source file is, when it is not something the ahead-of-time paths can compile.
@@ -511,7 +511,7 @@ fn to_running_firmware(path: &Path, target: &str, after: AfterDeploy, folders: &
         }
     };
     println!("built {} B from {}", image.len(), path.display());
-    deliver(&mut transport, &session, target, &image, after)
+    deliver(&mut transport, &session, target, path, &image, after)
 }
 
 /// Open `target` and complete a HELLO offering `caps`, or say why not and answer `None`.
@@ -630,6 +630,37 @@ fn port_open_refusal(target: &str, port: &str, kind: std::io::ErrorKind, cause: 
 }
 
 #[cfg(test)]
+mod not_stored_tests {
+    use lamella_wire_host::on_device::NotStored;
+    use std::path::Path;
+
+    /// **A DEPLOY TO A BOARD WHOSE FIRMWARE DOES NOT STORE PROGRAMS NAMES THE RUN THAT WORKS THERE**: the
+    /// store's sentence, then the command that runs the same program from the board's RAM, on a line of
+    /// its own.
+    #[test]
+    fn a_board_that_keeps_no_program_is_answered_with_the_run_that_works_there() {
+        let refusal = NotStored::KeepsNone(
+            "The firmware on the board does not support storing programs, so nothing was stored.".to_owned(),
+        );
+        assert_eq!(
+            super::not_stored(&refusal, Path::new("App.cs"), "COM13"),
+            "lamella deploy: The firmware on the board does not support storing programs, so nothing was stored.\n\
+             To run it from the board's RAM until the board resets:\n    lamella run App.cs --device COM13"
+        );
+    }
+
+    /// Any other refusal is the store's sentence alone.
+    #[test]
+    fn any_other_refusal_is_the_stores_sentence_alone() {
+        let refusal = NotStored::Failed("COM13 refused the deploy: it is busy".to_owned());
+        assert_eq!(
+            super::not_stored(&refusal, Path::new("App.cs"), "COM13"),
+            "lamella deploy: COM13 refused the deploy: it is busy"
+        );
+    }
+}
+
+#[cfg(test)]
 mod port_refusal_tests {
     use super::cannot_open_port;
     use lamella_serial_port::Error;
@@ -674,13 +705,18 @@ mod port_refusal_tests {
     }
 }
 
-/// Opens the serial port `name`. With `raise` false, DTR and RTS are deasserted, so that no edge on
-/// either reaches a board's reset: on Windows they stay low from the open on, and on Linux and macOS
-/// the open itself raises them first. With `raise` true, both are asserted.
+/// Opens the serial port `name`. With `raise` false, DTR and RTS are deasserted, RTS first, so that no
+/// edge on either reaches a board's reset: on Windows they stay low from the open on, and on Linux and
+/// macOS the open itself raises them first ([`lamella_wire_host::clear_control_lines`] says why the
+/// order matters). With `raise` true, both are asserted.
 fn open_quietly(name: &str, raise: bool) -> Result<AnyTransport, lamella_serial_port::Error> {
     let mut port = lamella_serial_port::Port::open(name, &lamella_serial_port::Settings::new(BAUD))?;
-    port.set_dtr(raise).ok();
-    port.set_rts(raise).ok();
+    if raise {
+        port.set_dtr(true).ok();
+        port.set_rts(true).ok();
+    } else {
+        lamella_wire_host::clear_control_lines(&mut port);
+    }
     Ok(AnyTransport::Serial(lamella_wire_host::SerialTransport::from_port(Box::new(port))))
 }
 
@@ -709,6 +745,7 @@ fn hello_failure(verb: &str, target: &str, error: lamella_wire::TransportError) 
 /// every message a reader sees are the same either way. The firmware cannot tell where the bytes
 /// came from and neither should the output. `board` is the project's own board, when it names one.
 fn send_image(
+    path: &Path,
     image: &[u8],
     target: &str,
     after: AfterDeploy,
@@ -721,27 +758,29 @@ fn send_image(
         eprintln!("{refusal}");
         return ExitCode::FAILURE;
     }
-    deliver(&mut transport, &session, target, image, after)
+    deliver(&mut transport, &session, target, path, image, after)
 }
 
-/// Store `image` on the board at the other end of `transport`, whose HELLO `session` is, then do
-/// what `after` says.
+/// Store `image`, read or built from `path`, on the board at the other end of `transport`, whose
+/// HELLO `session` is, then do what `after` says.
 fn deliver(
     transport: &mut AnyTransport,
     session: &lamella_wire::Negotiated,
     target: &str,
+    path: &Path,
     image: &[u8],
     after: AfterDeploy,
 ) -> ExitCode {
-    deliver_with(transport, session, target, image, after, &on_device::store_image, on_device::start_deployed)
+    deliver_with(transport, session, target, path, image, after, &on_device::keep_image, on_device::start_deployed)
 }
 
-/// [`deliver`] for a bundle of the runtime and format `format` names, stored by
-/// [`on_device::store_tagged_bundle`].
+/// [`deliver`] for a bundle of the runtime and format `format` names, read or built from `path`, stored
+/// by [`on_device::keep_tagged_bundle`].
 pub(crate) fn deliver_bundle(
     transport: &mut AnyTransport,
     session: &lamella_wire::Negotiated,
     target: &str,
+    path: &Path,
     bundle: &[u8],
     format: on_device::BundleFormat,
     after: AfterDeploy,
@@ -751,17 +790,19 @@ pub(crate) fn deliver_bundle(
                  target: &str,
                  bundle: &[u8],
                  out: &mut dyn std::io::Write| {
-        on_device::store_tagged_bundle(transport, session, target, bundle, format, out)
+        on_device::keep_tagged_bundle(transport, session, target, bundle, format, out)
     };
-    deliver_with(transport, session, target, bundle, after, &store, on_device::start_deployed_program)
+    deliver_with(transport, session, target, path, bundle, after, &store, on_device::start_deployed_program)
 }
 
-/// Store `program` with `store`, then do what `after` says, starting it with `start`, whose
-/// sentences name what was stored.
+/// Store `program`, read or built from `path`, with `store`, then do what `after` says, starting it
+/// with `start`, whose sentences name what was stored.
+#[allow(clippy::too_many_arguments)]
 fn deliver_with(
     transport: &mut AnyTransport,
     session: &lamella_wire::Negotiated,
     target: &str,
+    path: &Path,
     program: &[u8],
     after: AfterDeploy,
     store: &dyn Fn(
@@ -770,11 +811,11 @@ fn deliver_with(
         &str,
         &[u8],
         &mut dyn std::io::Write,
-    ) -> Result<on_device::Stored, String>,
+    ) -> Result<on_device::Stored, on_device::NotStored>,
     start: fn(&mut AnyTransport, Duration) -> Result<&'static str, String>,
 ) -> ExitCode {
     if let Err(refusal) = store(transport, session, target, program, &mut std::io::stdout()) {
-        eprintln!("lamella deploy: {refusal}");
+        eprintln!("{}", not_stored(&refusal, path, target));
         return ExitCode::FAILURE;
     }
     if after == AfterDeploy::Store {
@@ -790,6 +831,20 @@ fn deliver_with(
             eprintln!("lamella deploy: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What `lamella deploy` says when the program from `path` was not stored on the board at `target`:
+/// the store's sentence, and, when the board's firmware does not store programs, the command that runs
+/// the program from the board's RAM instead.
+fn not_stored(refusal: &on_device::NotStored, path: &Path, target: &str) -> String {
+    match refusal {
+        on_device::NotStored::KeepsNone(sentence) => format!(
+            "lamella deploy: {sentence}\nTo run it from the board's RAM until the board resets:\n\
+             \x20   lamella run {} --device {target}",
+            path.display()
+        ),
+        on_device::NotStored::Failed(sentence) => format!("lamella deploy: {sentence}"),
     }
 }
 

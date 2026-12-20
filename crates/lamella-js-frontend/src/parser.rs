@@ -4,6 +4,7 @@ use crate::{format, vec, Box, String, ToString, Vec};
 use crate::ast::*;
 use crate::context::Context;
 use crate::diagnostic::{Diagnostic, DiagnosticKind, Diagnostics, Phase};
+use crate::interpreter::StackGuard;
 use crate::lexer::Lexer;
 use crate::source::Span;
 use crate::string_value::JsString;
@@ -16,12 +17,16 @@ pub struct Parsed {
     /// Cascades dropped. Reported so an over-aggressive suppression rule is visible rather than
     /// silently hiding findings.
     pub suppressed: usize,
+    /// The parse of a source compiled at run time stopped where the stack had no room for more of
+    /// the tree, so the program is incomplete and gets `RangeError: maximum call stack size
+    /// exceeded`. A parse with no run under way never stops for the stack.
+    pub out_of_stack: bool,
 }
 
 impl Parsed {
     #[must_use]
     pub fn has_errors(&self) -> bool {
-        self.diagnostics.iter().any(Diagnostic::is_error)
+        self.out_of_stack || self.diagnostics.iter().any(Diagnostic::is_error)
     }
 
     /// The phase of the first error, which is what a `negative` test asserts.
@@ -33,13 +38,70 @@ impl Parsed {
 
 /// Parses a whole script.
 pub fn parse_script(source: &str) -> Parsed {
-    let mut parser = Parser::new(source);
-    let program = parser.parse_program(Context::script());
-    crate::early_errors::check(&program, &mut parser.diagnostics);
+    script(Parser::new(source))
+}
+
+/// Parses a whole script whose source text is a String's -- `eval`'s argument -- so a literal
+/// that holds a lone surrogate of it holds that unit. `guard` is the stack budget of the run that
+/// compiles it.
+#[cfg(feature = "eval")]
+pub(crate) fn parse_script_string(source: &JsString, guard: StackGuard) -> Parsed {
+    let (text, lone_surrogates) = source.to_source_text();
+    script(Parser::over(Lexer::with_lone_surrogates(&text, &lone_surrogates), &text).within(guard))
+}
+
+/// What a direct `eval`'s code is allowed because of where it is called (ECMA-262 17th ed,
+/// 19.2.1.1 steps 6 to 12).
+#[cfg(feature = "eval")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvalCaller {
+    /// The calling code is strict, so the eval code is strict from its first token (step 12; 11.2.2).
+    pub strict: bool,
+    /// The caller's this-environment is a function's, so `new.target` is allowed (step 11.e).
+    pub in_function: bool,
+    /// That function has a home object, so `super.x` is allowed (step 11.f).
+    pub in_method: bool,
+    /// That function is a derived class's constructor, so `super()` is allowed (step 11.g).
+    pub in_derived_constructor: bool,
+}
+
+/// Parses a direct `eval`'s code: as a script, its source the String's code points as
+/// [`parse_script_string`] reads them, in the mode `caller` gives it and allowed what `caller`'s
+/// position allows, bounded by `guard` as that function's parse is.
+#[cfg(feature = "eval")]
+pub(crate) fn parse_eval_string(source: &JsString, caller: EvalCaller, guard: StackGuard) -> Parsed {
+    let (text, lone_surrogates) = source.to_source_text();
+    let context = if caller.strict { Context::script().strict() } else { Context::script() };
+    let allowed = crate::early_errors::Allowances {
+        new_target: caller.in_function,
+        super_property: caller.in_method,
+        super_call: caller.in_derived_constructor,
+    };
+    script_in(
+        Parser::over(Lexer::with_lone_surrogates(&text, &lone_surrogates), &text).within(guard),
+        context,
+        allowed,
+    )
+}
+
+fn script(parser: Parser<'_>) -> Parsed {
+    script_in(parser, Context::script(), crate::early_errors::Allowances::default())
+}
+
+fn script_in(
+    mut parser: Parser<'_>,
+    context: Context,
+    allowed: crate::early_errors::Allowances,
+) -> Parsed {
+    let program = parser.parse_program(context);
+    if !parser.out_of_stack {
+        crate::early_errors::check_allowing(&program, &mut parser.diagnostics, allowed);
+    }
     Parsed {
         program,
         suppressed: parser.diagnostics.suppressed(),
         diagnostics: parser.diagnostics.into_items(),
+        out_of_stack: parser.out_of_stack,
     }
 }
 
@@ -48,6 +110,70 @@ pub fn parse_script(source: &str) -> Parsed {
 struct Snapshot<'a> {
     lexer: Lexer<'a>,
     current: usize,
+}
+
+/// The stack one level of the finished tree may take in a pass that walks it after it is built:
+/// early errors, the encoder, the copy of a generator's body before its rewrite, the rewrite's
+/// lighter walks, and the tree's drop. The parser counts each level it builds at this price.
+#[cfg(target_pointer_width = "32")]
+const LEVEL_BYTES: usize = 320;
+/// The same, for a 64-bit host, whose frames are larger.
+#[cfg(not(target_pointer_width = "32"))]
+const LEVEL_BYTES: usize = 640;
+
+/// What a pass over the finished tree takes before its first level: the encoder's own frame, the
+/// largest of them.
+#[cfg(target_pointer_width = "32")]
+const WALK_BASE_BYTES: usize = 4608;
+/// The same, for a 64-bit host.
+#[cfg(not(target_pointer_width = "32"))]
+const WALK_BASE_BYTES: usize = 5120;
+
+/// How many levels a generator's rewrite may add above the statements of its body: the machine
+/// wraps them in its loop, a block, a `try`, its dispatch and a case, and a spilled value sits under
+/// an assignment.
+const REWRITE_LEVELS: usize = 8;
+
+/// The words an async function or async generator, declaration or expression, an async arrow, and an
+/// async method in an object literal are refused with.
+const ASYNC_FUNCTIONS_ABSENT: &str = "async functions are not in this profile";
+
+/// The words a private class member is refused with.
+const PRIVATE_MEMBERS_ABSENT: &str = "private class members are not in this profile";
+
+/// The words for a private name that names an object literal's property, and for one that names an
+/// object literal's method. Each is the standard's own SyntaxError, not a refusal of this profile's.
+const OBJECT_PROPERTY_NOT_PRIVATE: &str = "a private name may not name an object literal's property";
+const OBJECT_METHOD_NOT_PRIVATE: &str = "a private name may not name an object literal's method";
+
+/// A class member of a kind this profile does not have, told by the member's first tokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbsentMember {
+    /// `#x = 1;` or `#m() {}`: a private class member.
+    Private,
+    /// `async m() {}`: an async method.
+    Async,
+    /// `static { ... }`: a class static block.
+    StaticBlock,
+}
+
+impl AbsentMember {
+    /// The published absence's words.
+    fn refusal(self) -> &'static str {
+        match self {
+            AbsentMember::Private => PRIVATE_MEMBERS_ABSENT,
+            AbsentMember::Async => "async methods are not in this profile",
+            AbsentMember::StaticBlock => "class static blocks are not in this profile",
+        }
+    }
+}
+
+/// A level of the tree the parser opened for a node: how deep the node sits, and the deepest level the
+/// open level around it had reached before it.
+#[derive(Clone, Copy)]
+struct Level {
+    depth: usize,
+    reach: usize,
 }
 
 pub struct Parser<'a> {
@@ -89,14 +215,39 @@ pub struct Parser<'a> {
     /// into the statements nested inside it -- `if (a) { let x = 1; }` is a StatementList again the
     /// moment the block opens.
     only_a_statement: bool,
+    /// The stack budget of the run that compiles this source, when a run compiles it.
+    ///
+    /// # TWO CHECKS, BECAUSE TWO KINDS OF WALK RECURSE
+    ///
+    /// The parser recurses once for each level it opens, and what a level costs it differs by
+    /// construct by more than twenty times, so the guard is asked at each level it opens rather than
+    /// priced. The passes that walk the finished tree recurse once for each level of the tree, chains
+    /// the parser builds in a loop included, and cost about the same at every level, so the parser
+    /// counts the tree's height as it builds it and asks, at each node it finishes, whether the stack
+    /// left there holds those passes at [`LEVEL_BYTES`] a level. Either way, past what the stack
+    /// holds, the parse stops and the program gets the RangeError a call past the budget gets.
+    ///
+    /// A parse with no run under way has no budget to ask, and nothing stops it.
+    guard: StackGuard,
+    /// How deep the node being parsed sits, in the levels the parser has opened.
+    depth: usize,
+    /// The deepest level reached so far under the innermost open level.
+    reach: usize,
+    /// The parse stopped because the stack had no room for more of the tree.
+    out_of_stack: bool,
 }
 
 impl<'a> Parser<'a> {
     #[must_use]
     pub fn new(source: &'a str) -> Self {
+        Self::over(Lexer::new(source), source)
+    }
+
+    /// A parser reading `lexer`, which scans `source` from its start.
+    fn over(lexer: Lexer<'a>, source: &'a str) -> Self {
         let mut parser = Self {
             source,
-            lexer: Lexer::new(source),
+            lexer,
             token: Token {
                 kind: TokenKind::EndOfFile,
                 span: Span::new(0, 0),
@@ -107,9 +258,20 @@ impl<'a> Parser<'a> {
             diagnostics: Diagnostics::new(),
             parked_cover_errors: Vec::new(),
             only_a_statement: false,
+            guard: StackGuard::UNBOUNDED,
+            depth: 0,
+            reach: 0,
+            out_of_stack: false,
         };
         parser.advance(Goal::RegExp);
         parser
+    }
+
+    /// This parser, bounded by the stack budget of the run that compiles its source.
+    #[cfg(feature = "eval")]
+    fn within(mut self, guard: StackGuard) -> Self {
+        self.guard = guard;
+        self
     }
 
 
@@ -183,6 +345,9 @@ impl<'a> Parser<'a> {
     }
 
     fn restore(&mut self, snapshot: Snapshot<'a>, goal: Goal) {
+        if self.out_of_stack {
+            return;
+        }
         self.lexer = snapshot.lexer;
         self.lexer.reset_to(snapshot.current);
         self.advance(goal);
@@ -228,11 +393,15 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&mut self, kind: DiagnosticKind, message: impl Into<String>) {
-        self.diagnostics.error(Phase::Syntactic, kind, self.token.span, message);
+        if !self.out_of_stack {
+            self.diagnostics.error(Phase::Syntactic, kind, self.token.span, message);
+        }
     }
 
     fn early_error(&mut self, span: Span, message: impl Into<String>) {
-        self.diagnostics.error(Phase::Early, DiagnosticKind::EarlyError, span, message);
+        if !self.out_of_stack {
+            self.diagnostics.error(Phase::Early, DiagnosticKind::EarlyError, span, message);
+        }
     }
 
     /// The early errors on a `RegularExpressionLiteral`: the body must parse and the flags must be
@@ -271,6 +440,88 @@ impl<'a> Parser<'a> {
 
     fn span_from(&self, start: usize) -> Span {
         Span::new(start, self.token_start.max(start))
+    }
+
+
+    /// Opens a level of the tree for the node about to be parsed, after asking the stack guard,
+    /// since the parser recurses once for each level it opens. `None` once the parse has stopped, or
+    /// when it stops here.
+    fn open_level(&mut self) -> Option<Level> {
+        if self.out_of_stack {
+            return None;
+        }
+        if self.guard.exhausted() {
+            self.stop();
+            return None;
+        }
+        self.depth += 1;
+        Some(Level { depth: self.depth, reach: core::mem::replace(&mut self.reach, self.depth) })
+    }
+
+    /// Closes `level` once its node is built, asking whether the subtree below it fits.
+    fn close_level(&mut self, level: Level) {
+        self.fits(level.depth);
+        self.depth -= 1;
+        self.reach = self.reach.max(level.reach);
+    }
+
+    /// Whether the stack left here holds the passes that walk the subtree whose node sits at `depth`:
+    /// [`WALK_BASE_BYTES`], and [`LEVEL_BYTES`] for each level from that node down to the deepest
+    /// one reached. A pass over the subtree starts no deeper than this frame, the one that built its
+    /// node: one over the whole tree starts where the compile began, and one the parse runs itself,
+    /// a generator's rewrite or a speculative reading's drop, starts here or above. When the stack
+    /// does not hold it, the parse stops.
+    fn fits(&mut self, depth: usize) -> bool {
+        if self.out_of_stack {
+            return false;
+        }
+        let height = (self.reach + 1).saturating_sub(depth);
+        let needed = height.saturating_mul(LEVEL_BYTES).saturating_add(WALK_BASE_BYTES);
+        if needed > self.guard.left() {
+            self.stop();
+            return false;
+        }
+        true
+    }
+
+    /// One link of a chain the parser builds in a loop rather than by recursing: the node it makes
+    /// puts every node of the chain before it, and the operand just read, one level lower.
+    fn link(&mut self) {
+        self.reach += 1;
+        self.fits(self.depth + 1);
+    }
+
+    /// Stops the parse because the stack has no room for more of the tree. The rest of the source is
+    /// skipped, so every production on the way out meets its end and returns at once.
+    fn stop(&mut self) {
+        self.out_of_stack = true;
+        let end = self.source.len();
+        self.lexer.reset_to(end);
+        self.token_start = end;
+        self.token = Token {
+            kind: TokenKind::EndOfFile,
+            span: Span::new(end, end),
+            preceded_by_line_terminator: false,
+            had_escape: false,
+        };
+    }
+
+    /// Rewrites a generator's body into its state machine once the function is parsed.
+    ///
+    /// The rewrite copies the body and walks it from this frame, so the function's subtree has to
+    /// fit here first. Its two heaviest walks, the lowering of statements and the spill of
+    /// expressions, cost far more a level than the rest and ask the stack guard at each level
+    /// themselves. The rewritten body sits up to [`REWRITE_LEVELS`] deeper than the one written.
+    fn rewrite_generator(&mut self, function: &mut Function) {
+        if !function.is_generator || !self.fits(self.depth) {
+            return;
+        }
+        if crate::generator_transform::rewrite(function, &mut self.diagnostics, self.guard).is_err() {
+            self.stop();
+            return;
+        }
+        self.reach += REWRITE_LEVELS;
+        self.fits(self.depth);
     }
 
 
@@ -357,6 +608,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self, context: Context) -> Statement {
+        let Some(level) = self.open_level() else {
+            return Statement::Empty { span: self.token.span };
+        };
+        let statement = self.parse_statement_inner(context);
+        self.close_level(level);
+        statement
+    }
+
+    /// [`Self::parse_statement`], inside the level it opened.
+    fn parse_statement_inner(&mut self, context: Context) -> Statement {
         let start = self.token.span.start;
         let only_a_statement = core::mem::take(&mut self.only_a_statement);
 
@@ -388,6 +649,10 @@ impl<'a> Parser<'a> {
                 "switch" => return self.parse_switch(context, start),
                 "function" => {
                     let function = self.parse_function(context, start, false, false);
+                    return Statement::Function(Box::new(function));
+                }
+                "async" if self.async_function_follows() => {
+                    let function = self.parse_refused_async_function(context, start, false);
                     return Statement::Function(Box::new(function));
                 }
                 "debugger" => {
@@ -626,6 +891,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binding_target(&mut self, context: Context) -> Pattern {
+        let Some(level) = self.open_level() else {
+            return Pattern::Identifier { name: String::new(), span: self.token.span };
+        };
+        let pattern = self.parse_binding_target_inner(context);
+        self.close_level(level);
+        pattern
+    }
+
+    /// [`Self::parse_binding_target`], inside the level it opened.
+    fn parse_binding_target_inner(&mut self, context: Context) -> Pattern {
         let start = self.token.span.start;
         if self.at(Punctuator::OpenBracket) || self.at(Punctuator::OpenBrace) {
             let literal = self.parse_primary(context);
@@ -675,6 +950,16 @@ impl<'a> Parser<'a> {
     /// non-computed, non-static spelling counts. `class C { ["constructor"]() {} }` defines an
     /// ordinary method, and `static constructor() {}` is a static method named `constructor`.
     fn parse_class(&mut self, context: Context) -> Class {
+        let Some(level) = self.open_level() else {
+            return Class { name: None, heritage: None, members: Vec::new(), span: self.token.span };
+        };
+        let class = self.parse_class_inner(context);
+        self.close_level(level);
+        class
+    }
+
+    /// [`Self::parse_class`], inside the level it opened.
+    fn parse_class_inner(&mut self, context: Context) -> Class {
         let start = self.token.span.start;
         self.advance(Goal::Div);
         let context = context.strict();
@@ -694,23 +979,34 @@ impl<'a> Parser<'a> {
         };
         self.expect(Punctuator::OpenBrace, Goal::RegExp);
         let mut members = Vec::new();
+        let mut last_member_start = None;
         while !self.at(Punctuator::CloseBrace) && !self.at_end() {
             if self.eat(Punctuator::Semicolon, Goal::RegExp) {
                 continue;
             }
+            if last_member_start == Some(self.token_start) {
+                self.advance(Goal::RegExp);
+                continue;
+            }
+            last_member_start = Some(self.token_start);
             let member_start = self.token.span.start;
             let is_static = self.at_keyword("static") && !self.next_is_member_terminator();
             if is_static {
                 self.advance(Goal::Div);
             }
-            if let Some(missing) = self.unsupported_class_member() {
-                self.error(
-                    DiagnosticKind::NotInProfile,
-                    format!("{missing} are not in this profile"),
-                );
-                self.skip_class_member();
+            let absent = self.unsupported_class_member();
+            if let Some(absent) = absent {
+                self.error(DiagnosticKind::NotInProfile, absent.refusal());
+            }
+            if absent == Some(AbsentMember::StaticBlock) {
+                self.parse_refused_static_block(context);
                 continue;
             }
+            let is_async = absent == Some(AbsentMember::Async);
+            if is_async {
+                self.advance(Goal::Div);
+            }
+            let mut refused = absent.is_some();
             let is_generator = self.eat(Punctuator::Star, Goal::Div);
             let (kind, key, computed) = if !is_generator && self.accessor_here().is_some() {
                 let kind = self.accessor_here().unwrap_or(MethodKind::Normal);
@@ -721,12 +1017,20 @@ impl<'a> Parser<'a> {
                 let (key, computed) = self.parse_property_key(context);
                 (MethodKind::Normal, key, computed)
             };
+            if let PropertyKey::Private { span, .. } = &key {
+                if absent != Some(AbsentMember::Private) {
+                    self.refuse_at(*span, PRIVATE_MEMBERS_ABSENT);
+                    refused = true;
+                }
+            }
             if !self.at(Punctuator::OpenParen) {
-                self.error(DiagnosticKind::NotInProfile, "class fields are not in this profile");
-                self.skip_class_member();
+                if !refused {
+                    self.error(DiagnosticKind::NotInProfile, "class fields are not in this profile");
+                }
+                self.parse_refused_field(context);
                 continue;
             }
-            let body_context = context.function_body(is_generator, false);
+            let body_context = context.function_body(is_generator, is_async);
             let params_start = self.token.span.start;
             let params = self.parse_parameter_list(body_context, true);
             let params_span = self.span_from(params_start);
@@ -748,11 +1052,13 @@ impl<'a> Parser<'a> {
                 params,
                 body,
                 is_generator,
-                is_async: false,
+                is_async,
                 strict: true,
                 span: self.span_from(member_start),
             };
-            crate::generator_transform::rewrite(&mut function, &mut self.diagnostics);
+            if !refused {
+                self.rewrite_generator(&mut function);
+            }
             members.push(ClassMember {
                 key,
                 kind,
@@ -766,61 +1072,42 @@ impl<'a> Parser<'a> {
         Class { name, heritage, members, span: self.span_from(start) }
     }
 
-    /// Which absent class feature the member about to be parsed uses, if any.
+    /// Which absent class feature the member about to be parsed begins with, if any.
     ///
     /// A FIELD IS TOLD FROM A METHOD BY WHAT FOLLOWS THE NAME, not by the name -- `x = 1` and
-    /// `x;` are fields and `x() {}` is a method, so the lookahead has to reach past the key.
-    fn unsupported_class_member(&self) -> Option<&'static str> {
+    /// `x;` are fields and `x() {}` is a method, so the lookahead has to reach past the key, and a
+    /// field is refused after it.
+    fn unsupported_class_member(&self) -> Option<AbsentMember> {
         if matches!(&self.token.kind, TokenKind::PrivateName(_)) {
-            return Some("private class members");
+            return Some(AbsentMember::Private);
         }
         if self.at_keyword("async") && !self.next_is_member_terminator() {
-            return Some("async methods");
+            return Some(AbsentMember::Async);
         }
         if self.at(Punctuator::OpenBrace) {
-            return Some("class static blocks");
+            return Some(AbsentMember::StaticBlock);
         }
         None
     }
 
-    /// Steps over a refused class member, so one absence produces one diagnostic.
-    ///
-    /// **A MEMBER ENDS AT A `;` OR AFTER ITS BALANCED BODY, and stopping at the parameter list
-    /// leaves the body behind.** Returning when the `(...)` closes, the skip after a refused
-    /// `async g() {}` leaves its `{ }` to be met as a fresh member -- reporting a static block that
-    /// nobody wrote. One absence, two diagnostics, and the second one names a feature the source does
-    /// not contain.
-    fn skip_class_member(&mut self) {
-        let mut depth = 0usize;
-        loop {
-            match &self.token.kind {
-                TokenKind::EndOfFile => return,
-                TokenKind::Punctuator(
-                    Punctuator::OpenBrace | Punctuator::OpenParen | Punctuator::OpenBracket,
-                ) => depth += 1,
-                TokenKind::Punctuator(Punctuator::CloseBrace) if depth == 0 => return,
-                TokenKind::Punctuator(
-                    Punctuator::CloseBrace | Punctuator::CloseParen | Punctuator::CloseBracket,
-                ) => {
-                    depth -= 1;
-                    if depth == 0
-                        && matches!(
-                            self.token.kind,
-                            TokenKind::Punctuator(Punctuator::CloseBrace)
-                        )
-                    {
-                        self.advance(Goal::Div);
-                        return;
-                    }
-                }
-                TokenKind::Punctuator(Punctuator::Semicolon) if depth == 0 => {
-                    self.advance(Goal::RegExp);
-                    return;
-                }
-                _ => {}
-            }
-            self.advance(Goal::Div);
+    /// A class static block refused as absent surface, its statements parsed and dropped: parsing
+    /// them is what consumes the block exactly. Its statements are parsed as the standard's
+    /// `ClassStaticBlockStatementList` is, with `await` reserved and no `return` or `yield`.
+    fn parse_refused_static_block(&mut self, context: Context) {
+        let block_context =
+            Context { allow_yield: false, allow_await: true, allow_return: false, ..context };
+        self.advance(Goal::RegExp);
+        let _ = self.parse_statement_list(block_context, Punctuator::CloseBrace);
+        self.expect(Punctuator::CloseBrace, Goal::Div);
+    }
+
+    /// The rest of a class field refused as absent surface -- its initializer, if it has one, and
+    /// the `;` or line break that ends it -- parsed and dropped.
+    fn parse_refused_field(&mut self, context: Context) {
+        if self.eat(Punctuator::Equals, Goal::RegExp) {
+            let _ = self.parse_assignment(context.with_in());
         }
+        self.consume_semicolon();
     }
 
     /// Whether the token after `static` shows that `static` was itself the member's NAME.
@@ -837,29 +1124,6 @@ impl<'a> Parser<'a> {
                 | Ok(TokenKind::Punctuator(Punctuator::Semicolon))
                 | Ok(TokenKind::Punctuator(Punctuator::CloseBrace))
         )
-    }
-
-    /// Consumes a `{ ... }` region, counting nesting. Used only to step over refused surface.
-    fn skip_balanced_braces(&mut self) {
-        if !self.at(Punctuator::OpenBrace) {
-            return;
-        }
-        let mut depth = 0usize;
-        loop {
-            if self.at_end() {
-                return;
-            }
-            if self.at(Punctuator::OpenBrace) {
-                depth += 1;
-            } else if self.at(Punctuator::CloseBrace) {
-                depth -= 1;
-                if depth == 0 {
-                    self.advance(Goal::Div);
-                    return;
-                }
-            }
-            self.advance(Goal::RegExp);
-        }
     }
 
     /// `with (expr) statement`.
@@ -1169,6 +1433,27 @@ impl<'a> Parser<'a> {
         Statement::Switch { discriminant, cases, span: self.span_from(start) }
     }
 
+    /// An async function or async generator, declaration or expression, refused at its `async` as the
+    /// absence this profile publishes, and then parsed whole.
+    ///
+    /// # THE REFUSAL COMES FIRST, AND THE FUNCTION IS PARSED RATHER THAN SKIPPED
+    ///
+    /// The refusal is reported before anything inside the function, so it is the first thing a reader
+    /// of the diagnostics meets. The function is then read by the parser itself, so a body is
+    /// consumed exactly: stepping over its tokens by counting braces cannot tell a template
+    /// substitution's `}` from a block's, and stops inside the body. A refused function never runs,
+    /// so its tree is built only to leave the parser where the function ends.
+    fn parse_refused_async_function(
+        &mut self,
+        context: Context,
+        start: usize,
+        is_expression: bool,
+    ) -> Function {
+        self.error(DiagnosticKind::NotInProfile, ASYNC_FUNCTIONS_ABSENT);
+        self.advance(Goal::Div);
+        self.parse_function(context, start, true, is_expression)
+    }
+
     fn parse_function(
         &mut self,
         context: Context,
@@ -1217,7 +1502,9 @@ impl<'a> Parser<'a> {
         }
         let mut function =
             Function { name, params, body, is_generator, is_async, strict, span: self.span_from(start) };
-        crate::generator_transform::rewrite(&mut function, &mut self.diagnostics);
+        if !is_async {
+            self.rewrite_generator(&mut function);
+        }
         function
     }
 
@@ -1367,6 +1654,16 @@ impl<'a> Parser<'a> {
     /// assignment operator follows -- that is the whole cover-grammar mechanism, and it is why
     /// `[a, {b}] = c` can be an array literal right up until the `=` arrives.
     pub fn parse_assignment(&mut self, context: Context) -> Expression {
+        let Some(level) = self.open_level() else {
+            return Expression::Null { span: self.token.span };
+        };
+        let expression = self.parse_assignment_inner(context);
+        self.close_level(level);
+        expression
+    }
+
+    /// [`Self::parse_assignment`], inside the level it opened.
+    fn parse_assignment_inner(&mut self, context: Context) -> Expression {
         let start = self.token.span.start;
 
         if context.allow_yield && self.at_keyword("yield") {
@@ -1491,6 +1788,7 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
                 span: self.span_from(start),
             };
+            self.link();
         }
         left
     }
@@ -1507,6 +1805,7 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
                 span: self.span_from(start),
             };
+            self.link();
         }
         left
     }
@@ -1523,6 +1822,7 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
                 span: self.span_from(start),
             };
+            self.link();
         }
         left
     }
@@ -1551,6 +1851,7 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
                 span: self.span_from(start),
             };
+            self.link();
         }
         left
     }
@@ -1595,6 +1896,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self, context: Context) -> Expression {
+        let Some(level) = self.open_level() else {
+            return Expression::Null { span: self.token.span };
+        };
+        let expression = self.parse_unary_inner(context);
+        self.close_level(level);
+        expression
+    }
+
+    /// [`Self::parse_unary`], inside the level it opened.
+    fn parse_unary_inner(&mut self, context: Context) -> Expression {
         let start = self.token.span.start;
 
         let unary_operator = if let Some(keyword) = self.token.keyword_text() {
@@ -1721,6 +2032,7 @@ impl<'a> Parser<'a> {
                     optional: false,
                     span: self.span_from(start),
                 };
+                self.link();
                 continue;
             }
             if self.at(Punctuator::QuestionDot) {
@@ -1752,6 +2064,7 @@ impl<'a> Parser<'a> {
                         span: self.span_from(start),
                     };
                 }
+                self.link();
                 continue;
             }
             if self.eat(Punctuator::OpenBracket, Goal::RegExp) {
@@ -1764,6 +2077,7 @@ impl<'a> Parser<'a> {
                     optional: false,
                     span: self.span_from(start),
                 };
+                self.link();
                 continue;
             }
             if self.at(Punctuator::OpenParen) {
@@ -1774,6 +2088,7 @@ impl<'a> Parser<'a> {
                     optional: false,
                     span: self.span_from(start),
                 };
+                self.link();
                 continue;
             }
             if matches!(self.token.kind, TokenKind::Template(_)) {
@@ -1787,6 +2102,7 @@ impl<'a> Parser<'a> {
                     quasi: Box::new(quasi),
                     span: self.span_from(start),
                 };
+                self.link();
                 continue;
             }
             return expression;
@@ -1801,6 +2117,7 @@ impl<'a> Parser<'a> {
                 MemberProperty::Identifier { name, span: self.span_from(start) }
             }
             TokenKind::PrivateName(name) => {
+                self.error(DiagnosticKind::NotInProfile, PRIVATE_MEMBERS_ABSENT);
                 self.advance(Goal::Div);
                 MemberProperty::Private { name, span: self.span_from(start) }
             }
@@ -1812,6 +2129,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_new(&mut self, context: Context, start: usize) -> Expression {
+        let Some(level) = self.open_level() else {
+            return Expression::Null { span: self.token.span };
+        };
+        let expression = self.parse_new_inner(context, start);
+        self.close_level(level);
+        expression
+    }
+
+    /// [`Self::parse_new`], inside the level it opened.
+    fn parse_new_inner(&mut self, context: Context, start: usize) -> Expression {
         self.advance(Goal::Div);
         if self.at(Punctuator::Dot) {
             self.advance(Goal::Div);
@@ -1915,6 +2242,7 @@ impl<'a> Parser<'a> {
                 Expression::RegExp { body, flags, span }
             }
             TokenKind::PrivateName(name) => {
+                self.error(DiagnosticKind::NotInProfile, PRIVATE_MEMBERS_ABSENT);
                 self.advance(Goal::Div);
                 Expression::Identifier { name: format!("#{name}"), span: self.span_from(start) }
             }
@@ -1944,8 +2272,7 @@ impl<'a> Parser<'a> {
                     Expression::Super { span: self.span_from(start) }
                 }
                 "async" if !self.token.had_escape && self.async_function_follows() => {
-                    self.advance(Goal::Div);
-                    let function = self.parse_function(context, start, true, true);
+                    let function = self.parse_refused_async_function(context, start, true);
                     Expression::Function(Box::new(function))
                 }
                 _ => {
@@ -2097,16 +2424,16 @@ impl<'a> Parser<'a> {
                     span: self.span_from(property_start),
                 });
             } else if self.async_method_here() {
-                self.error(DiagnosticKind::NotInProfile, "async functions are not in this profile");
+                self.error(DiagnosticKind::NotInProfile, ASYNC_FUNCTIONS_ABSENT);
                 self.advance(Goal::Div);
-                let _ = self.eat(Punctuator::Star, Goal::Div);
-                let _ = self.parse_property_key(context);
-                let body_context = context.function_body(false, true);
-                let _ = self.parse_parameter_list(body_context, true);
-                self.skip_balanced_braces();
+                let is_generator = self.eat(Punctuator::Star, Goal::Div);
+                let (key, _) = self.parse_property_key(context);
+                self.reject_private_object_key(&key, true);
+                self.parse_refused_method(context, is_generator);
             } else if self.at(Punctuator::Star) {
                 self.advance(Goal::Div);
                 let (key, computed) = self.parse_property_key(context);
+                self.reject_private_object_key(&key, true);
                 let body_context = context.function_body(true, false);
                 let params_start = self.token.span.start;
                 let params = self.parse_parameter_list(body_context, true);
@@ -2125,7 +2452,7 @@ impl<'a> Parser<'a> {
                     strict,
                     span: self.span_from(property_start),
                 };
-                crate::generator_transform::rewrite(&mut function, &mut self.diagnostics);
+                self.rewrite_generator(&mut function);
                 properties.push(ObjectProperty::Method {
                     key,
                     function: Box::new(function),
@@ -2136,6 +2463,7 @@ impl<'a> Parser<'a> {
             } else if let Some(kind) = self.accessor_here() {
                 self.advance(Goal::Div);
                 let (key, computed) = self.parse_property_key(context);
+                self.reject_private_object_key(&key, true);
                 let body_context = context.function_body(false, false);
                 let params_start = self.token.span.start;
                 let params = self.parse_parameter_list(body_context, true);
@@ -2170,6 +2498,9 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 let (key, computed) = self.parse_property_key(context);
+                let private = matches!(key, PropertyKey::Private { .. });
+                let is_method = self.at(Punctuator::OpenParen);
+                self.reject_private_object_key(&key, is_method);
                 if self.eat(Punctuator::Colon, Goal::RegExp) {
                     let value = self.parse_assignment(context.with_in());
                     properties.push(ObjectProperty::Property {
@@ -2225,7 +2556,9 @@ impl<'a> Parser<'a> {
                     let (name, span) = match &key {
                         PropertyKey::Identifier { name, span } => (name.clone(), *span),
                         _ => {
-                            self.error(DiagnosticKind::UnexpectedToken, "expected `:` after a property name");
+                            if !private {
+                                self.error(DiagnosticKind::UnexpectedToken, "expected `:` after a property name");
+                            }
                             (String::new(), self.token.span)
                         }
                     };
@@ -2282,7 +2615,8 @@ impl<'a> Parser<'a> {
     ///
     /// `async` is contextual: `{async: 1}` is a property and `{async m() {}}` is a method, told
     /// apart only by what follows -- and `{async}` is a shorthand, so the check must not fire on a
-    /// bare `async` either.
+    /// bare `async` either. A private name after it begins an async method too, one whose name is
+    /// then rejected.
     fn async_method_here(&self) -> bool {
         if self.token.keyword_text() != Some("async") {
             return false;
@@ -2294,7 +2628,10 @@ impl<'a> Parser<'a> {
                 !next.preceded_by_line_terminator
                     && (matches!(
                         next.kind,
-                        TokenKind::Identifier(_) | TokenKind::String(_) | TokenKind::Number(_)
+                        TokenKind::Identifier(_)
+                            | TokenKind::String(_)
+                            | TokenKind::Number(_)
+                            | TokenKind::PrivateName(_)
                     ) || next.is_punctuator(Punctuator::Star)
                         || next.is_punctuator(Punctuator::OpenBracket))
             }
@@ -2363,6 +2700,30 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Rejects a private name that names an object literal's property or method.
+    ///
+    /// A private name names an element of a class and nothing else (ECMA-262 17th ed, 13.2.5). No
+    /// property name is one, so a property named by one does not parse. A method's name is read by
+    /// the grammar a class element shares, where a private name is allowed, so for a method of an
+    /// object literal an early error forbids it instead. Either way it is the standard's own
+    /// SyntaxError, which a conforming engine gives whatever it supports, so it is never reported as
+    /// this profile's refusal of private class members.
+    fn reject_private_object_key(&mut self, key: &PropertyKey, is_method: bool) {
+        let PropertyKey::Private { span, .. } = key else {
+            return;
+        };
+        if is_method {
+            self.early_error(*span, OBJECT_METHOD_NOT_PRIVATE);
+        } else if !self.out_of_stack {
+            self.diagnostics.error(
+                Phase::Syntactic,
+                DiagnosticKind::UnexpectedToken,
+                *span,
+                OBJECT_PROPERTY_NOT_PRIVATE,
+            );
+        }
+    }
+
 
     /// Tries to parse an arrow function from here, returning `None` if this is not one.
     ///
@@ -2387,6 +2748,7 @@ impl<'a> Parser<'a> {
                         || matches!(next.kind, TokenKind::Identifier(_))))
         };
         let param_context = if is_async { context.function_body(false, true) } else { context };
+        let async_span = self.token.span;
         if is_async {
             self.advance(Goal::Div);
         }
@@ -2396,6 +2758,9 @@ impl<'a> Parser<'a> {
             self.advance(Goal::Div);
             if self.at(Punctuator::Arrow) && !self.token.preceded_by_line_terminator {
                 self.advance(Goal::RegExp);
+                if is_async {
+                    self.refuse_async_arrow(async_span);
+                }
                 if reserved_in(&name, param_context) {
                     self.early_error(
                         param_span,
@@ -2426,7 +2791,40 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.advance(Goal::RegExp);
+        if is_async {
+            self.refuse_async_arrow(async_span);
+        }
         Some(self.finish_arrow(context, params, is_async, start))
+    }
+
+    /// The parameters and body of an async method refused as absent surface, parsed and dropped: the
+    /// method never runs, and parsing it is what consumes it exactly, as it does a refused async
+    /// function.
+    fn parse_refused_method(&mut self, context: Context, is_generator: bool) {
+        let body_context = context.function_body(is_generator, true);
+        let params_start = self.token.span.start;
+        let params = self.parse_parameter_list(body_context, true);
+        let params_span = self.span_from(params_start);
+        self.expect(Punctuator::OpenBrace, Goal::RegExp);
+        let (_, strict, declared_strict) =
+            self.parse_directive_prologue_and_body(body_context, Some(Punctuator::CloseBrace));
+        self.expect(Punctuator::CloseBrace, Goal::Div);
+        self.recheck_parameters_after_body(&params, params_span, strict, declared_strict);
+    }
+
+    /// An async arrow, refused at its `async` as the absence this profile publishes, once its `=>`
+    /// has shown it is an arrow and not a call of a function named `async`. The arrow is then parsed
+    /// whole, as a refused async function is, so its body is consumed exactly.
+    fn refuse_async_arrow(&mut self, at: Span) {
+        self.refuse_at(at, ASYNC_FUNCTIONS_ABSENT);
+    }
+
+    /// Reports a published absence's `words` at `at` rather than at the token in hand: for a
+    /// construct known for what it is only once the parser has read past where it begins.
+    fn refuse_at(&mut self, at: Span, words: &'static str) {
+        if !self.out_of_stack {
+            self.diagnostics.error(Phase::Syntactic, DiagnosticKind::NotInProfile, at, words);
+        }
     }
 
     fn finish_arrow(

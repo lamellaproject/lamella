@@ -104,6 +104,32 @@ namespace System.Text
             return Encode(null, chars, charIndex, charCount, bytes, byteIndex);
         }
 
+        /// <summary>Encodes a range of a string as UTF-8 into a byte array. A surrogate with no partner
+        /// inside the range encodes as U+FFFD.</summary>
+        /// <param name="s">The string holding the characters to encode.</param>
+        /// <param name="charIndex">The position of the first character to encode.</param>
+        /// <param name="charCount">How many characters to encode.</param>
+        /// <param name="bytes">The array the bytes are written into.</param>
+        /// <param name="byteIndex">The position in <paramref name="bytes"/> the first byte is written at.</param>
+        /// <returns>The number of bytes written.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="s"/> or <paramref name="bytes"/> is
+        /// null.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">An index or count is negative, the range does
+        /// not lie within <paramref name="s"/>, or <paramref name="byteIndex"/> is past the end of
+        /// <paramref name="bytes"/>.</exception>
+        /// <exception cref="ArgumentException"><paramref name="bytes"/> has too little room after
+        /// <paramref name="byteIndex"/>.</exception>
+        public override int GetBytes(string s, int charIndex, int charCount, byte[] bytes, int byteIndex)
+        {
+            RequireArray(s, "s");
+            RequireArray(bytes, "bytes");
+            RequireNonNegative(charIndex, "charIndex", charCount, "charCount");
+            RequireStringRange(s, charIndex, charCount, "s");
+            RequireDestinationIndex(byteIndex, bytes.Length, "byteIndex");
+            RequireByteRoom(Encode(s, null, charIndex, charCount, null, 0), bytes, byteIndex, "65001");
+            return Encode(s, null, charIndex, charCount, bytes, byteIndex);
+        }
+
         private static int Decode(byte[] bytes, int index, int count, char[] chars, int charIndex)
         {
             int at = charIndex;
@@ -203,6 +229,33 @@ namespace System.Text
             RequireDestinationIndex(charIndex, chars.Length, "charIndex");
             RequireCharRoom(Decode(bytes, byteIndex, byteCount, null, 0), chars, charIndex, "65001");
             return Decode(bytes, byteIndex, byteCount, chars, charIndex);
+        }
+
+
+        /// <summary>Gives the largest number of bytes that encoding a given number of characters as
+        /// UTF-8 can produce: three for each character, and three more.</summary>
+        /// <param name="charCount">How many characters are to be encoded.</param>
+        /// <returns>The largest number of bytes those characters can encode to.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="charCount"/> is negative, or
+        /// the result does not fit in an <see cref="int"/>.</exception>
+        public override int GetMaxByteCount(int charCount)
+        {
+            if (charCount < 0) throw new ArgumentOutOfRangeException("charCount", "Non-negative number required.");
+            if (charCount > int.MaxValue / 3 - 1) throw TooManyCharacters();
+            return (charCount + 1) * 3;
+        }
+
+        /// <summary>Gives the largest number of characters that decoding a given number of UTF-8 bytes
+        /// can produce: one for each byte, and one more.</summary>
+        /// <param name="byteCount">How many bytes are to be decoded.</param>
+        /// <returns>The largest number of characters those bytes can decode to.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="byteCount"/> is negative, or
+        /// the result does not fit in an <see cref="int"/>.</exception>
+        public override int GetMaxCharCount(int byteCount)
+        {
+            if (byteCount < 0) throw new ArgumentOutOfRangeException("byteCount", "Non-negative number required.");
+            if (byteCount == int.MaxValue) throw TooManyBytes();
+            return byteCount + 1;
         }
 
         /// <summary>Decodes a range of UTF-8 bytes into a string. A byte sequence that is not well-formed

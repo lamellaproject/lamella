@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use lamella_binder::{BoundStmt, BoundStmtKind, SpecialType, TypeSymbol};
 use lamella_cil::{Instruction, Opcode, Operand};
 use lamella_syntax::span::Span;
@@ -41,20 +41,19 @@ impl Slot {
     }
 }
 
+/// Each entry names a variable declared by a switch label or guard. The slot is filled when
+/// the declaration is emitted. The section keeps it for subsequent labels and its statements.
+pub(crate) type SectionSlots = BTreeMap<Box<str>, Cell<Option<Slot>>>;
+
 /// A method's variable slots, keyed by name, with the local types in slot order.
 #[derive(Debug, Default)]
 pub struct Frame {
     slots: BTreeMap<Box<str>, Slot>,
-    /// Locals DECLARED INSIDE AN EXPRESSION -- an `out` variable declaration, `M(out int a)` --
-    /// which [`Frame::collect_locals`] cannot see because it walks STATEMENTS and these have no
-    /// statement. Reserved when emission reaches the declaration instead, which is why this is
-    /// behind a `RefCell` where [`Frame::slots`] is not.
-    ///
-    /// **THE ORDER IS SAFE AND DEFINITE ASSIGNMENT IS WHAT MAKES IT SO.** A read of the variable
-    /// before the call that declares it is `CS0165`, so a body that emits at all cannot reach a
-    /// use before the reservation. There is no second chance to get this right: an unreserved
-    /// name reaches `emit_local_address` as "a name with no frame slot", which is a refusal and
-    /// not a wrong answer.
+    section_slots: Vec<SectionSlots>,
+    /// The bindings visible to expressions in the current scope. Statement
+    /// declarations bind a slot reserved by [`Frame::collect_locals`]. An
+    /// expression can also declare a local while it holds a shared reference
+    /// to the frame.
     expression_locals: RefCell<BTreeMap<Box<str>, Slot>>,
     /// The local-variable types in slot order. Behind a `RefCell` so a compiler
     /// temporary (e.g. spilling a value-type rvalue receiver) can be reserved during
@@ -91,6 +90,16 @@ pub struct Frame {
     /// the same reason `local_types` is: emission holds the frame by shared reference.
     temp_scopes: RefCell<Vec<Vec<u16>>>,
     constructor_of: Option<(TypeSymbol, bool)>,
+    arm_slots: RefCell<Vec<SectionSlots>>,
+    /// The bound tree keeps the span of the statement or catch clause
+    /// containing a designation. Within it, only one declaration can
+    /// introduce that name in the same scope (ECMA-334 7th ed 7.3,
+    /// Declarations). Each arm and section has its own cells.
+    expression_slots: RefCell<BTreeMap<(Span, Box<str>), Slot>>,
+    pub(crate) declaration_site: Option<Span>,
+    /// Names introduced in enclosing scopes are still available to an
+    /// `out` argument. A declaration in a sibling scope is not.
+    enclosing_locals: Vec<BTreeMap<Box<str>, Slot>>,
 }
 
 impl Frame {
@@ -147,40 +156,118 @@ impl Frame {
             .map(|(owner, is_static)| (owner, *is_static))
     }
 
+    pub(crate) fn section_slots(names: &BTreeSet<Box<str>>) -> SectionSlots {
+        names.iter().cloned().map(|name| (name, Cell::new(None))).collect()
+    }
+
+    /// Makes the same variables visible while emitting a label and later while emitting its
+    /// section's statements. A nested switch can still read variables from an enclosing section.
+    pub(crate) fn in_switch_section<T>(
+        &mut self,
+        slots: &mut SectionSlots,
+        emit: impl FnOnce(&mut Frame) -> T,
+    ) -> T {
+        if slots.is_empty() {
+            return emit(self);
+        }
+        self.section_slots.push(core::mem::take(slots));
+        let result = emit(self);
+        *slots = self.section_slots.pop().expect("the active switch section");
+        result
+    }
+
+    fn section_variable(&self, name: &str) -> Option<&Cell<Option<Slot>>> {
+        self.section_slots.iter().rev().find_map(|section| section.get(name))
+    }
+
+    /// Keep each arm's slots through its guard and result (C# 8.0 proposal, Recursive
+    /// Pattern Matching, Switch Expression). An inner switch can also read variables
+    /// declared by an enclosing arm.
+    pub(crate) fn in_pattern_arm<T>(
+        &self,
+        arm: &lamella_binder::BoundSwitchArm,
+        emit: impl FnOnce() -> T,
+    ) -> T {
+        let Some(scope) = arm.arm_scope() else {
+            return emit();
+        };
+        self.arm_slots.borrow_mut().push(Self::section_slots(&scope.names));
+        let result = emit();
+        self.arm_slots.borrow_mut().pop();
+        result
+    }
+
+    pub(crate) fn open_local_scope(&mut self) {
+        self.enclosing_locals.push(core::mem::take(self.expression_locals.get_mut()));
+    }
+
+    pub(crate) fn close_local_scope(&mut self) {
+        *self.expression_locals.get_mut() = self.enclosing_locals.pop().expect("open local scope");
+    }
+
+    fn lookup_slot(&self, name: &str, include_pending: bool) -> Option<Slot> {
+        if let Some(variable) = self.arm_slots.borrow().iter().rev().find_map(|arm| arm.get(name)) {
+            return variable.get();
+        }
+        if let Some(variable) = self.section_variable(name) {
+            return variable.get();
+        }
+        self.expression_locals
+            .borrow()
+            .get(name)
+            .copied()
+            .or_else(|| self.enclosing_locals.iter().rev().find_map(|scope| scope.get(name).copied()))
+            .or_else(|| {
+                self.slots.get(name).copied().filter(|s| include_pending || matches!(s, Slot::Argument(_)))
+            })
+    }
+
     /// The slot a name occupies, if any.
     #[must_use]
     pub fn slot(&self, name: &str) -> Option<Slot> {
-        self.slots
-            .get(name)
-            .copied()
-            .or_else(|| self.expression_locals.borrow().get(name).copied())
+        self.lookup_slot(name, true)
     }
 
-    /// Reserves and names the slot for a local declared INSIDE an expression, and returns it.
-    /// Idempotent: a variable declared in a loop body is reached once per emission of that body
-    /// and must keep one slot.
+    /// Both `out v` and `out int v` have a local as their bound operand.
+    /// Only the former already has a binding in an open scope. Exclude
+    /// the slots collected ahead of time for sibling declarations
+    /// (ECMA-334 7th ed 7.3, Declarations, and 12.17, Declaration expressions).
+    pub(crate) fn reserve_out_local(&self, name: &str, ty: &TypeSymbol) {
+        if self.lookup_slot(name, false).is_none() {
+            self.declare_expression_local(name, ty);
+        }
+    }
+
+    /// Reserve a slot once per declaration and bind the name at that site.
     pub fn declare_expression_local(&self, name: &str, ty: &TypeSymbol) -> Slot {
-        if let Some(&slot) = self.expression_locals.borrow().get(name) {
+        let allocate = || {
+            let index = self.reserve_local(ty);
+            self.name_local(index, name);
+            Slot::Local(index)
+        };
+        let arms = self.arm_slots.borrow();
+        if let Some(variable) = arms.iter().rev().find_map(|arm| arm.get(name))
+            .or_else(|| self.section_variable(name))
+        {
+            let slot = variable.get().unwrap_or_else(allocate);
+            variable.set(Some(slot));
             return slot;
         }
-        let slot = Slot::Local(self.reserve_local(ty));
-        if let Slot::Local(index) = slot {
-            self.name_local(index, name);
-        }
+        let site = self.declaration_site.unwrap_or(Span::HIDDEN);
+        let slot = *self.expression_slots
+            .borrow_mut()
+            .entry((site, name.into()))
+            .or_insert_with(allocate);
         self.expression_locals.borrow_mut().insert(name.into(), slot);
         slot
     }
 
-    /// Points `name` at the local slot reserved for the declaration at `span` (a no-op if none is
-    /// recorded there). Emission calls this at each declaration so a name reused across disjoint
-    /// scopes -- two `catch (E e)`, a local redeclared in a sibling block, two `foreach` variables
-    /// -- resolves to THAT declaration's slot, not a same-named sibling's last-declared one. No
-    /// restore is needed: a use always follows its declaration and precedes any sibling
-    /// redeclaration (C# scoping forbids shadowing an enclosing local and makes sibling scopes
-    /// disjoint), so the binding is correct wherever the name is legally read.
+    /// Make the slot reserved at `span` visible in the current scope.
+    /// A switch guard can refer to a local before the emitter reaches its initializer.
     pub fn rebind_decl(&mut self, span: Span, name: &str) {
         if let Some(&slot) = self.decl_slots.get(&(span.start, span.end, Box::from(name))) {
             self.slots.insert(name.into(), Slot::Local(slot));
+            self.expression_locals.get_mut().insert(name.into(), Slot::Local(slot));
         }
     }
 
@@ -200,7 +287,7 @@ impl Frame {
     /// in the method and there is no slot type to read.
     #[must_use]
     pub fn byref(&self, name: &str) -> Option<(Slot, TypeSymbol)> {
-        match *self.slots.get(name)? {
+        match self.slot(name)? {
             Slot::Argument(index) => {
                 let ty = self.byref_types.get(name)?;
                 Some((Slot::Argument(index), ty.clone()))
@@ -340,9 +427,9 @@ impl Frame {
                 self.collect_locals(body);
             }
             BoundStmtKind::For {
-                initializer, body, ..
+                initializer, iterators, body, ..
             } => {
-                for statement in initializer {
+                for statement in initializer.iter().chain(iterators) {
                     self.collect_locals(statement);
                 }
                 self.collect_locals(body);

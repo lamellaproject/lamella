@@ -10,6 +10,12 @@ namespace System
         protected virtual void Finalize() { }
         [Lamella.Runtime.RuntimeProvided] public Type GetType() { return null; }
 
+        // A shallow copy: a new object of this object's exact runtime type whose instance fields hold
+        // this object's values, a reference field's value being the reference (ECMA-335 6th ed IV.5.3,
+        // the BCL's System.Object). Protected and not virtual: a class copies itself with it, as in
+        // `return MemberwiseClone();`, and no class overrides it.
+        [Lamella.Runtime.RuntimeProvided] protected object MemberwiseClone() { return null; }
+
         [Lamella.Runtime.RuntimeProvided] public static bool ReferenceEquals(object objA, object objB) { return false; }
 
         public static bool Equals(object objA, object objB)

@@ -15,21 +15,19 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use lamella_net_core::local_ports::LocalPorts;
 use lamella_net_core::wifi::{WifiControl, WifiLink};
 use lamella_net_core::{
-    IfaceKind, Interest, InterfaceInfo, NetBackend, NetResult, OperStatus, SocketHandle,
+    IfaceKind, Interest, InterfaceInfo, Interests, NetBackend, NetResult, OperStatus, SocketHandle,
 };
 use smoltcp::iface::{Config, Interface, SocketHandle as SmolHandle, SocketSet};
 use smoltcp::phy::Device;
-use smoltcp::socket::{dhcpv4, dns, tcp, udp};
+use smoltcp::socket::{Socket, dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
-    IpListenEndpoint, Ipv4Address,
+    DnsQueryType, EthernetAddress, HardwareAddress, IPV4_HEADER_LEN, IpAddress, IpCidr, IpEndpoint,
+    IpListenEndpoint, Ipv4Address, UDP_HEADER_LEN,
 };
-
-/// The first local port handed out for connects and port-0 binds (the IANA dynamic range).
-const EPHEMERAL_FIRST: u16 = 49152;
 
 /// How long [`NetBackend::resolve`] drives the DNS query before giving up, in milliseconds.
 const DNS_TIMEOUT_MS: u64 = 5_000;
@@ -38,6 +36,26 @@ const DNS_TIMEOUT_MS: u64 = 5_000;
 /// completed but have not been `accept`ed yet. At the cap, top-up pauses (a further
 /// connection attempt is refused with RST until an accept drains the pool).
 const LISTENER_PENDING_CAP: usize = 8;
+
+/// How many closed connections may stay in the stack when all they do is wait for their peers' end.
+///
+/// The peer of such a connection has everything that the program sent. The connection waits until the
+/// peer has closed its side too (FIN-WAIT-2), or until a late copy of the peer's last segment is out of
+/// the question (TIME-WAIT). It keeps the two buffers of its socket meanwhile, and a board may have
+/// 64 KB for all of its network. So only the latest ones wait. Whatever the peer of an older one still
+/// sends, the stack answers with a reset, as for every connection that it does not know (RFC 9293,
+/// section 3.5.2).
+const CLOSED_KEPT: usize = 2;
+
+/// How long a closed connection may stay in the stack, whatever its peer does.
+///
+/// The peer may have vanished, may never take what the program sent last, or may never close its side.
+/// RFC 9293 asks a stack to try for at least 100 seconds before it gives a connection up (section 3.8.3).
+const CLOSING_LIMIT: Duration = Duration::from_secs(100);
+
+/// How long a call that opens a socket waits for the memory of a connection that is closing, in
+/// milliseconds. The peer's answer to the close takes one round trip, which is less on any usual link.
+const MEMORY_WAIT_MS: u64 = 1_000;
 
 /// How the interface obtains its IPv4 address.
 #[derive(Clone, Debug)]
@@ -126,6 +144,13 @@ enum Entry {
     Udp(SmolHandle),
 }
 
+/// A TCP socket that the program has closed and that the stack still needs.
+struct Closing {
+    socket: SmolHandle,
+    /// When the stack takes it out, whatever its peer has done by then.
+    until: Instant,
+}
+
 /// The `smoltcp`-backed [`NetBackend`]: an interface + socket set over the MAC driver `D`,
 /// a handle table, and the poll-set of sockets a parked green thread is waiting on.
 pub struct SmoltcpNet<D: Device> {
@@ -136,11 +161,13 @@ pub struct SmoltcpNet<D: Device> {
     now_ms: fn() -> u64,
     config: NetConfig,
     table: BTreeMap<SocketHandle, Entry>,
-    /// Handles with a currently-parked waiter and the interest awaited -- only these are
-    /// reported ready by [`NetBackend::poll`].
-    armed: BTreeMap<SocketHandle, Interest>,
-    /// Closed-by-us TCP sockets still draining their FIN handshake; reaped once CLOSED.
-    closing: Vec<SmolHandle>,
+    /// Handles with a currently-parked waiter and what is awaited on each -- only these are
+    /// reported ready by [`NetBackend::poll`]. A handle that is closed meanwhile stays until its
+    /// waiter is woken.
+    armed: BTreeMap<SocketHandle, Interests>,
+    /// The connections that the program has closed and that have not ended yet, the longest closed first
+    /// ([`SmoltcpNet::reap_closed`]).
+    closing: Vec<Closing>,
     dhcp: Option<SmolHandle>,
     dns: SmolHandle,
     dns_servers: Vec<IpAddress>,
@@ -149,7 +176,8 @@ pub struct SmoltcpNet<D: Device> {
     /// back out. `None` = none configured.
     gateway: Option<[u8; 4]>,
     next_handle: SocketHandle,
-    next_port: u16,
+    /// The local ports of connections and of sockets bound to port 0.
+    local_ports: LocalPorts,
     /// How to reach the radio inside the device, for a device that is a Wi-Fi radio.
     wifi: Option<fn(&mut D) -> &mut dyn WifiControl>,
     /// Whether the radio's link was up at the last pass; `None` before the first, and without a radio.
@@ -176,6 +204,64 @@ fn ip_from_bytes(addr: &[u8]) -> Option<IpAddress> {
     Some(IpAddress::Ipv4(Ipv4Address::from(octets)))
 }
 
+/// A buffer of `length` times `value`, or `None` without the memory for it.
+fn buffer<T: Clone>(value: T, length: usize) -> Option<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(length).ok()?;
+    buffer.resize(length, value);
+    Some(buffer)
+}
+
+/// A TCP socket with the configured buffers, or `None` without the memory for them.
+fn tcp_socket(config: &NetConfig) -> Option<tcp::Socket<'static>> {
+    let received = buffer(0u8, config.tcp_rx_buffer)?;
+    let to_send = buffer(0u8, config.tcp_tx_buffer)?;
+    Some(tcp::Socket::new(tcp::SocketBuffer::new(received), tcp::SocketBuffer::new(to_send)))
+}
+
+/// A UDP socket with the configured buffers, or `None` without the memory for them.
+fn udp_socket(config: &NetConfig) -> Option<udp::Socket<'static>> {
+    let datagrams = || {
+        let slots = buffer(udp::PacketMetadata::EMPTY, config.udp_slots)?;
+        Some(udp::PacketBuffer::new(slots, buffer(0u8, config.udp_buffer)?))
+    };
+    Some(udp::Socket::new(datagrams()?, datagrams()?))
+}
+
+/// Whether a closed connection does nothing but wait for its peer's end: the peer has everything that
+/// was sent.
+fn only_waits(sockets: &SocketSet<'static>, socket: SmolHandle) -> bool {
+    let state = sockets.get::<tcp::Socket>(socket).state();
+    matches!(state, tcp::State::FinWait2 | tcp::State::TimeWait)
+}
+
+/// Takes the closed connections out of the stack that only wait for their peers' end, the longest closed
+/// first, until `kept` of them are left.
+fn forget_waiting(sockets: &mut SocketSet<'static>, closing: &mut Vec<Closing>, kept: usize) {
+    let mut waiting = closing.iter().filter(|closed| only_waits(sockets, closed.socket)).count();
+    closing.retain(|closed| {
+        let stays = waiting <= kept || !only_waits(sockets, closed.socket);
+        if !stays {
+            sockets.remove(closed.socket);
+            waiting -= 1;
+        }
+        stays
+    });
+}
+
+/// What `make` makes, which is `None` without the memory for it. In that case the closed connections that
+/// only wait give up theirs, and `make` is asked once more.
+fn with_memory<T>(
+    sockets: &mut SocketSet<'static>,
+    closing: &mut Vec<Closing>,
+    make: impl Fn() -> Option<T>,
+) -> Option<T> {
+    make().or_else(|| {
+        forget_waiting(sockets, closing, 0);
+        make()
+    })
+}
+
 /// The network-order address bytes of an `IpAddress`.
 fn addr_bytes(ip: &IpAddress) -> Vec<u8> {
     match ip {
@@ -196,8 +282,18 @@ fn prefix_to_mask(prefix: u8) -> [u8; 4] {
 impl<D: Device> SmoltcpNet<D> {
     /// Creates the backend over the MAC driver: builds the interface, applies the
     /// addressing mode, and readies the DNS/DHCP sockets. `now_ms` is the monotonic
-    /// millisecond clock; `random_seed` feeds `smoltcp`'s sequence-number/port
-    /// randomization (a device stirs in its unique id; tests pass a constant).
+    /// millisecond clock.
+    ///
+    /// `random_seed` chooses the first local port, every TCP connection's first sequence number, and
+    /// every DNS query's identifier and source port. Give every stack a different seed, also after a
+    /// reset of the board, and take it from the chip's random number generator where the chip has
+    /// one. Two things go wrong when a seed comes again:
+    ///
+    /// - A connection can have the same two addresses and the same two ports as one that the server's
+    ///   computer still remembers. That computer may then not answer it for some minutes (see
+    ///   [`LocalPorts`]).
+    /// - Somebody who knows the seed can work out the identifiers and the ports of the DNS queries,
+    ///   and can send the board a forged answer.
     pub fn new(mut device: D, config: NetConfig, now_ms: fn() -> u64, random_seed: u64) -> Self {
         let mut iface_config = Config::new(HardwareAddress::Ethernet(EthernetAddress(config.mac)));
         iface_config.random_seed = random_seed;
@@ -244,7 +340,7 @@ impl<D: Device> SmoltcpNet<D> {
             dns_servers,
             gateway: gateway_addr,
             next_handle: 1,
-            next_port: EPHEMERAL_FIRST,
+            local_ports: LocalPorts::new(random_seed),
             wifi: None,
             link_up: None,
             seen: Seen::default(),
@@ -283,23 +379,37 @@ impl<D: Device> SmoltcpNet<D> {
         handle
     }
 
-    /// The next local port for a connect or a port-0 bind.
-    fn ephemeral_port(&mut self) -> u16 {
-        let port = self.next_port;
-        self.next_port = if self.next_port == u16::MAX { EPHEMERAL_FIRST } else { self.next_port + 1 };
-        port
+    /// The next local port for a connection or for a socket bound to port 0; `None` when every port
+    /// of the dynamic range is in use. A connection that is still closing uses its port too.
+    fn free_port(&mut self) -> Option<u16> {
+        let sockets = &self.sockets;
+        self.local_ports.take(|port| {
+            sockets.iter().any(|(_, socket)| match socket {
+                Socket::Tcp(tcp) => {
+                    tcp.listen_endpoint().port == port
+                        || tcp.local_endpoint().is_some_and(|local| local.port == port)
+                }
+                Socket::Udp(udp) => udp.endpoint().port == port,
+                _ => false,
+            })
+        })
+    }
+
+    /// The port that a socket is bound to: the one the program names, or a free one when it names 0.
+    fn bound_port(&mut self, port: u16) -> Option<u16> {
+        if port == 0 { self.free_port() } else { Some(port) }
     }
 
     /// One full progress pass: move frames through the interface, apply any DHCP event,
-    /// keep listener pools stocked, reap FIN-drained sockets. Every seam operation runs
+    /// take out closed connections, keep listener pools stocked. Every seam operation runs
     /// this so the stack advances even when the caller never parks (see the module docs).
     fn drive(&mut self) {
         let timestamp = self.now();
         let _ = self.iface.poll(timestamp, &mut self.device, &mut self.sockets);
         self.follow_link();
         self.service_dhcp();
+        self.reap_closed(timestamp);
         self.top_up_listeners();
-        self.reap_closed();
         self.count_changes();
     }
 
@@ -394,8 +504,8 @@ impl<D: Device> SmoltcpNet<D> {
                 Entry::Udp(_) => {}
             }
         }
-        for &smol in closing.iter() {
-            sockets.get_mut::<tcp::Socket>(smol).abort();
+        for closed in closing.iter() {
+            sockets.get_mut::<tcp::Socket>(closed.socket).abort();
         }
     }
 
@@ -432,10 +542,9 @@ impl<D: Device> SmoltcpNet<D> {
     }
 
     /// Keeps each listener pool holding `listen_backlog` sockets in LISTEN (up to the
-    /// pending cap) and drops pool sockets that died before an accept (e.g. reset).
+    /// pending cap) and drops pool sockets that died before an accept (e.g. reset). Without the memory
+    /// for a new one the pool stays short, and a later pass fills it.
     fn top_up_listeners(&mut self) {
-        let rx_bytes = self.config.tcp_rx_buffer;
-        let tx_bytes = self.config.tcp_tx_buffer;
         let target = self.config.listen_backlog.max(1);
         for entry in self.table.values_mut() {
             let Entry::Listener { endpoint, pool } = entry else { continue };
@@ -457,9 +566,8 @@ impl<D: Device> SmoltcpNet<D> {
                 if pool.len() >= cap {
                     break;
                 }
-                let rx = tcp::SocketBuffer::new(vec![0u8; rx_bytes]);
-                let tx = tcp::SocketBuffer::new(vec![0u8; tx_bytes]);
-                let mut socket = tcp::Socket::new(rx, tx);
+                let socket = with_memory(&mut self.sockets, &mut self.closing, || tcp_socket(&self.config));
+                let Some(mut socket) = socket else { break };
                 if socket.listen(*endpoint).is_ok() {
                     pool.push(self.sockets.add(socket));
                 }
@@ -467,18 +575,42 @@ impl<D: Device> SmoltcpNet<D> {
         }
     }
 
-    /// Removes closed-by-us TCP sockets whose FIN handshake has fully drained.
-    fn reap_closed(&mut self) {
-        let mut index = 0;
-        while index < self.closing.len() {
-            let smol = self.closing[index];
-            if self.sockets.get::<tcp::Socket>(smol).state() == tcp::State::Closed {
-                self.sockets.remove(smol);
-                self.closing.swap_remove(index);
-            } else {
-                index += 1;
+    /// Takes the closed connections out of the stack that it need not keep, with their buffers: those that
+    /// have ended, those whose [`CLOSING_LIMIT`] is over, and of those that only wait for their peers' end
+    /// all but the latest [`CLOSED_KEPT`]. A connection that still has something to send stays.
+    fn reap_closed(&mut self, now: Instant) {
+        let SmoltcpNet { sockets, closing, .. } = self;
+        closing.retain(|closed| {
+            let ended = sockets.get::<tcp::Socket>(closed.socket).state() == tcp::State::Closed;
+            let stays = !ended && now < closed.until;
+            if !stays {
+                sockets.remove(closed.socket);
             }
+            stays
+        });
+        forget_waiting(sockets, closing, CLOSED_KEPT);
+    }
+
+    /// [`with_memory`] for a call that opens a socket. A program often closes one connection and opens the
+    /// next right behind it, and the closed one keeps its memory until its peer has answered. So without
+    /// enough memory the stack works on while a connection is closing, for [`MEMORY_WAIT_MS`] at most.
+    fn open_with_memory<T>(&mut self, make: fn(&NetConfig) -> Option<T>) -> Option<T> {
+        let start = (self.now_ms)();
+        loop {
+            let made = with_memory(&mut self.sockets, &mut self.closing, || make(&self.config));
+            let over = (self.now_ms)().saturating_sub(start) >= MEMORY_WAIT_MS;
+            if made.is_some() || self.closing.is_empty() || over {
+                return made;
+            }
+            self.drive();
         }
+    }
+
+    /// Closes a TCP socket as a computer does in the background: what the program sent goes out, then the
+    /// end of the stream. The socket stays in the stack until then ([`SmoltcpNet::reap_closed`]).
+    fn close_tcp(&mut self, socket: SmolHandle) {
+        self.sockets.get_mut::<tcp::Socket>(socket).close();
+        self.closing.push(Closing { socket, until: self.now() + CLOSING_LIMIT });
     }
 
     /// Whether a pool socket has completed a handshake and is ready to be `accept`ed
@@ -518,17 +650,27 @@ impl<D: Device> SmoltcpNet<D> {
         }
     }
 
-    /// The armed handles currently ready for their interest.
+    /// The armed handles currently ready for something that is awaited on them, and those that
+    /// were closed under their waiter.
     fn ready_armed(&self) -> Vec<SocketHandle> {
         let mut ready = Vec::new();
-        for (&handle, &interest) in &self.armed {
-            if let Some(entry) = self.table.get(&handle) {
-                if self.is_ready(entry, interest) {
-                    ready.push(handle);
-                }
+        for (&handle, waits) in &self.armed {
+            let over = match self.table.get(&handle) {
+                Some(entry) => waits.any(|interest| self.is_ready(entry, interest)),
+                None => true,
+            };
+            if over {
+                ready.push(handle);
             }
         }
         ready
+    }
+
+    /// The largest datagram that a socket can send: what its send buffer holds, and no more than one
+    /// frame of the link carries.
+    fn largest_datagram(&self) -> usize {
+        let packet = self.device.capabilities().ip_mtu();
+        self.config.udp_buffer.min(packet.saturating_sub(IPV4_HEADER_LEN + UDP_HEADER_LEN))
     }
 
     /// Runs `operation` until it stops reporting `None` ("would block") or the configured
@@ -606,10 +748,12 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
         let Some(remote) = ip_from_bytes(addr) else {
             return NetResult::Error;
         };
-        let rx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_rx_buffer]);
-        let tx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_tx_buffer]);
-        let mut socket = tcp::Socket::new(rx, tx);
-        let local_port = self.ephemeral_port();
+        let Some(mut socket) = self.open_with_memory(tcp_socket) else {
+            return NetResult::Error;
+        };
+        let Some(local_port) = self.free_port() else {
+            return NetResult::Error;
+        };
         if socket
             .connect(self.iface.context(), IpEndpoint::new(remote, port), local_port)
             .is_err()
@@ -642,14 +786,16 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
         let Some(bind_addr) = ip_from_bytes(addr) else {
             return NetResult::Error;
         };
-        let port = if port == 0 { self.ephemeral_port() } else { port };
+        let Some(port) = self.bound_port(port) else {
+            return NetResult::Error;
+        };
         let endpoint = IpListenEndpoint {
             addr: Some(bind_addr).filter(|ip| !ip.is_unspecified()),
             port,
         };
-        let rx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_rx_buffer]);
-        let tx = tcp::SocketBuffer::new(vec![0u8; self.config.tcp_tx_buffer]);
-        let mut first = tcp::Socket::new(rx, tx);
+        let Some(mut first) = self.open_with_memory(tcp_socket) else {
+            return NetResult::Error;
+        };
         if first.listen(endpoint).is_err() {
             return NetResult::Error;
         }
@@ -722,16 +868,12 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
         let Some(bind_addr) = ip_from_bytes(addr) else {
             return NetResult::Error;
         };
-        let port = if port == 0 { self.ephemeral_port() } else { port };
-        let rx = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; self.config.udp_slots],
-            vec![0u8; self.config.udp_buffer],
-        );
-        let tx = udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; self.config.udp_slots],
-            vec![0u8; self.config.udp_buffer],
-        );
-        let mut socket = udp::Socket::new(rx, tx);
+        let Some(port) = self.bound_port(port) else {
+            return NetResult::Error;
+        };
+        let Some(mut socket) = self.open_with_memory(udp_socket) else {
+            return NetResult::Error;
+        };
         let endpoint = IpListenEndpoint {
             addr: Some(bind_addr).filter(|ip| !ip.is_unspecified()),
             port,
@@ -755,6 +897,9 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
         let Some(remote) = ip_from_bytes(addr) else {
             return NetResult::Error;
         };
+        if buf.len() > self.largest_datagram() {
+            return NetResult::Error;
+        }
         let Some(Entry::Udp(smol)) = self.table.get(&socket) else {
             return NetResult::Error;
         };
@@ -818,17 +963,12 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
     }
 
     fn close(&mut self, socket: SocketHandle) {
-        self.armed.remove(&socket);
         let Some(entry) = self.table.remove(&socket) else { return };
         match entry {
-            Entry::Tcp(smol) => {
-                self.sockets.get_mut::<tcp::Socket>(smol).close();
-                self.closing.push(smol);
-            }
+            Entry::Tcp(smol) => self.close_tcp(smol),
             Entry::Listener { pool, .. } => {
                 for smol in pool {
-                    self.sockets.get_mut::<tcp::Socket>(smol).close();
-                    self.closing.push(smol);
+                    self.close_tcp(smol);
                 }
             }
             Entry::Udp(smol) => {
@@ -840,7 +980,7 @@ impl<D: Device> NetBackend for SmoltcpNet<D> {
     }
 
     fn register(&mut self, socket: SocketHandle, interest: Interest) {
-        self.armed.insert(socket, interest);
+        self.armed.entry(socket).or_default().add(interest);
     }
 
     fn deregister(&mut self, socket: SocketHandle) {

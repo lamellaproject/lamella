@@ -45,19 +45,19 @@ internal sealed class Stm32GpioDriver : GpioDriver
         _inputOnly = inputOnly;
     }
 
-    protected override int PinCount
+    protected internal override int PinCount
     {
         get { return _pads.Length * PinsPerPort; }
     }
 
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
-    protected override void OpenPin(int pinNumber)
+    protected internal override void OpenPin(int pinNumber)
     {
         CheckPad(pinNumber);
     }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         if (!IsPad(pinNumber) || IsKept(pinNumber)) return;
 
@@ -86,7 +86,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
     /// <exception cref="System.ArgumentException">The board keeps the pin.</exception>
     /// <exception cref="System.InvalidOperationException"><paramref name="mode"/> is an output, and the board
     /// holds the pin to input.</exception>
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         CheckPad(pinNumber);
         CheckNotKept(pinNumber);
@@ -115,7 +115,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
 
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         CheckPad(pinNumber);
         int port = pinNumber / PinsPerPort;
@@ -130,14 +130,14 @@ internal sealed class Stm32GpioDriver : GpioDriver
     /// <summary>Whether a program can set the pin to <paramref name="mode"/>: every mode, on a pad the
     /// part's package bonds and the board does not keep, but an output on a pad the board holds to
     /// input.</summary>
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         return IsPad(pinNumber) && !IsKept(pinNumber) && !(mode == PinMode.Output && IsInputOnly(pinNumber));
     }
 
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         CheckPad(pinNumber);
         uint idr = Mmio.Read32(_ports.Bases[pinNumber / PinsPerPort] + _ports.Idr);
@@ -146,7 +146,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
 
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         CheckPad(pinNumber);
         int index = pinNumber % PinsPerPort;
@@ -165,7 +165,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
     /// <exception cref="System.InvalidOperationException">A pin of the same index on another port holds the
     /// line: one line serves that index on every port, and one pin at a time. The message names both
     /// pins, and nothing is changed.</exception>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
         CheckPad(pinNumber);
@@ -196,7 +196,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
     /// disarms the pin's line once no callback remains on it.</summary>
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
         CheckPad(pinNumber);
         PinEvents.Unregister(pinNumber, callback);

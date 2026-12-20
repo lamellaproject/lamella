@@ -4,9 +4,14 @@
 //!
 //! An image may divide the heap in two. The serve tier's region holds what the serve tier keeps from
 //! boot on. A run's region is what the engine allocates from while a program runs, and it is made
-//! whole again when the run is over and nothing in it is live. The allocator never merges its size
-//! classes, so without that a program that filled one class would leave the next program a heap with
-//! its free bytes in that class; with it, every run starts from the heap the first run had.
+//! whole again as a run begins and when it is over, whenever nothing in it is live. The allocator
+//! never merges its size classes, so without that a program that filled one class would leave the
+//! next program a heap with its free bytes in that class, and a request of the serve tier's that its
+//! own region had no room for, served from the runs' region between two runs, would leave the next
+//! run free blocks that only requests of that size can use; with it, every run starts from the heap
+//! the first run had. A block of the serve tier's still live in the runs' region as a run begins
+//! leaves that region as it is: the run begins there, and every byte carved in it before the run
+//! counts as in use to the run's probe.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,6 +38,10 @@ pub(crate) struct BoardHeap {
     serve_len: AtomicUsize,
     in_run: AtomicBool,
     failed: AtomicUsize,
+    /// The bytes carved in the run's region when the run under way began in a region that could not
+    /// be made whole, which its probe counts as in use; 0 when the run began in a whole region, and
+    /// between runs.
+    carved_before_run: AtomicUsize,
 }
 
 impl BoardHeap {
@@ -46,6 +55,7 @@ impl BoardHeap {
             serve_len: AtomicUsize::new(0),
             in_run: AtomicBool::new(false),
             failed: AtomicUsize::new(0),
+            carved_before_run: AtomicUsize::new(0),
         }
     }
 
@@ -69,11 +79,25 @@ impl BoardHeap {
         unsafe { self.run.init(base, size) };
         self.run_base.store(base as usize, Ordering::Relaxed);
         self.run_len.store(size, Ordering::Relaxed);
+        self.carved_before_run.store(0, Ordering::Relaxed);
     }
 
-    /// Sends requests to the run's region, when the heap has one, until [`BoardHeap::end_run`].
+    /// Begins a run: requests go to the run's region, when the heap has one, until
+    /// [`BoardHeap::end_run`], and that region is made whole first when nothing in it is live, so that
+    /// nothing the serve tier asked of it since the last run is still carved there.
+    ///
+    /// A block of the serve tier's still live there -- one it keeps, served from the runs' region
+    /// while its own region was full -- leaves the region as it is: making it whole would hand the
+    /// run bytes the serve tier still uses. The run then begins in the region as it is, and its probe
+    /// counts every byte carved there before the run as in use, the live block's included, and goes
+    /// on counting the block's bytes once the serve tier frees it, even when the run's own requests
+    /// take them: the run has less room than the first run had, and its probe reports no more free
+    /// bytes than the allocator has. The run's end finds the block live, unless the serve tier has
+    /// let it go by then.
     pub(crate) fn begin_run(&self) {
         if self.run_len.load(Ordering::Relaxed) != 0 {
+            let carved_before = if self.make_run_region_whole() { 0 } else { self.run.carved_lockfree() };
+            self.carved_before_run.store(carved_before, Ordering::Relaxed);
             self.in_run.store(true, Ordering::Relaxed);
         }
     }
@@ -83,15 +107,18 @@ impl BoardHeap {
     /// as it is, and the image has to start the next run some other way.
     pub(crate) fn end_run(&self) -> bool {
         self.in_run.store(false, Ordering::Relaxed);
-        let len = self.run_len.load(Ordering::Relaxed);
-        if len == 0 {
-            return true;
-        }
+        self.carved_before_run.store(0, Ordering::Relaxed);
+        self.run_len.load(Ordering::Relaxed) == 0 || self.make_run_region_whole()
+    }
+
+    /// Makes the run's region whole when nothing in it is live, and says whether it did.
+    fn make_run_region_whole(&self) -> bool {
         if self.run.live_lockfree() != 0 {
             return false;
         }
+        let (base, len) = (self.run_base.load(Ordering::Relaxed), self.run_len.load(Ordering::Relaxed));
         // SAFETY: the region is the one `init_run_region` was given, and no block of it is live.
-        unsafe { self.run.init(self.run_base.load(Ordering::Relaxed) as *mut u8, len) };
+        unsafe { self.run.init(base as *mut u8, len) };
         true
     }
 
@@ -115,11 +142,13 @@ impl BoardHeap {
     }
 
     /// What a run's engine reads at its safe points: the bytes in use in the run's region, in whole
-    /// blocks, and the region's size; the whole heap's when it has no run's region.
+    /// blocks, and the region's size; the whole heap's when it has no run's region. A run that began
+    /// in a region that could not be made whole counts as in use, as well, every byte carved there
+    /// before it began ([`BoardHeap::begin_run`]).
     pub(crate) fn run_probe(&self, heap_bytes: usize) -> (usize, usize) {
         match self.run_len.load(Ordering::Relaxed) {
             0 => (self.in_use(), heap_bytes),
-            len => (self.run.live_lockfree(), len),
+            len => (self.run.live_lockfree() + self.carved_before_run.load(Ordering::Relaxed), len),
         }
     }
 

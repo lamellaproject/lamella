@@ -28,5 +28,7 @@ pub const BOARD: rp2350::Board = rp2350::Board {
         pll_usb_prim: bindings::PLL_USB_PRIM_PLL_150_48,
     },
     psram: None,
+    psram_select: None,
+    radio_power: None,
 }
 .checked();

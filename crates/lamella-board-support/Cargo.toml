@@ -35,8 +35,13 @@ board-sparkfun-iot-redboard-rp2350 = ["rp2350"]
 board-st-nucleo-u5a5zj-q = ["stm32u5"]
 board-st-stm32f746g-disco = ["stm32f7"]
 board-st-stm32f769i-disco = ["stm32f7"]
+# The Wi-Fi of a compiled program, on a board with a radio: the Pico 2 W, the Pico Plus 2 W or the Pico LiPo 2 XL W. The
+# library then holds the radio's firmware, which its license lets a product carry only together with the license's text.
+wifi = ["dep:lamella-wifi-rp2350"]
 
 [dependencies]
+# The radio of those boards, with a TCP/IP stack over it.
+lamella-wifi-rp2350 = { path = "../lamella-wifi-rp2350", optional = true }
 # The bring-up of a QSPI PSRAM a board fits: the part's facts, the window's timing, the RP2350's
 # QSPI memory interface as the host, and the read-back proof.
 lamella-psram-qspi = { path = "../lamella-psram-qspi", features = ["rp2350-qmi"] }

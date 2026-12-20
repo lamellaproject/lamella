@@ -3,17 +3,17 @@
 
 use crate::expr::EmitError;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use lamella_binder::{
-    Accessibility, Binder, BoundCatch, BoundDeclarator, BoundExpr, BoundExprKind, BoundLabel, BoundStmt,
-    BoundStmtKind, BoundSwitchArm, FieldReference, MethodReference, SpecialType,
-    TypeInstantiation, TypeSymbol,
+    Accessibility, Binder, BoundCatch, BoundDeclarator, BoundExpr, BoundExprKind, BoundInitializer,
+    BoundInitializerTarget, BoundLabel, BoundMemberInitializer, BoundMemberInitializerValue, BoundStmt, BoundStmtKind, BoundSwitchArm, BoundSwitchLabel, BoundSwitchSection,
+    FieldReference, MethodReference, SpecialType, TypeInstantiation, TypeSymbol,
 };
-use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, Literal, UnaryOperator};
+use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, Literal, TypeTestOperation, UnaryOperator};
 use lamella_syntax::token::IntegerSuffix;
 use lamella_syntax::span::Span;
 
@@ -40,6 +40,9 @@ const ACTION: &str = "<>t__action";
 const THIS_FIELD: &str = "<>4__this";
 const DONE_LABEL: &str = "<>a__done";
 const RESULT_LOCAL: &str = "<>a__result";
+/// The local that tells one run of `MoveNext` where it stands: the state it was entered with, -1 once it runs the
+/// method's code, and the awaited site again when it has suspended.
+const STATE_LOCAL: &str = "<>a__state";
 
 /// What an async method returns (15.15.1), which decides its builder, what a `return` hands
 /// that builder, and what the stub returns.
@@ -90,38 +93,37 @@ pub fn lower_async_method(
         AsyncReturn::Void | AsyncReturn::Task => None,
     };
 
-    let mut hoisted: BTreeMap<Box<str>, TypeSymbol> = BTreeMap::new();
-    for (name, ty) in parameters {
-        hoisted.insert(name.clone(), ty.clone());
-    }
-    collect_hoisted_locals(bound_body, &mut hoisted)?;
-
     let mut rewriter = Rewriter {
         machine: machine_symbol.clone(),
+        enclosing: enclosing.clone(),
         builder,
+        binder,
         result_ty: result_ty.clone(),
         is_static,
-        hoisted,
+        hoisted: BTreeMap::new(),
+        scopes: vec![BTreeMap::new()],
+        latest: BTreeMap::new(),
         awaiters: Vec::new(),
+        awaiter_locals: Vec::new(),
         temp_count: 0,
         try_count: 0,
+        label_count: 0,
     };
+    for (name, ty) in parameters {
+        rewriter.declare(name, ty);
+    }
     let body = rewriter.statement(bound_body)?;
 
     let span = bound_body.span;
     let mut move_next: Vec<BoundStmt> = Vec::new();
     if let Some(result_ty) = &result_ty {
-        move_next.push(stmt(
-            BoundStmtKind::Local {
-                ty: result_ty.clone(),
-                declarators: vec![BoundDeclarator {
-                    name: Box::from(RESULT_LOCAL),
-                    initializer: None,
-                }],
-            },
-            span,
-        ));
+        move_next.push(declare_local(RESULT_LOCAL, result_ty, None, span));
     }
+    for (index, awaiter_ty) in rewriter.awaiter_locals.iter().enumerate() {
+        move_next.push(declare_local(&awaiter_local_name(index), awaiter_ty, None, span));
+    }
+    let int = TypeSymbol::Special(SpecialType::Int32);
+    move_next.push(declare_local(STATE_LOCAL, &int, Some(rewriter.state_field()), span));
     let exception_name: Box<str> = Box::from("<>a__ex");
     let mut protected: Vec<BoundStmt> = body
         .routes
@@ -131,7 +133,7 @@ pub fn lower_async_method(
     protected.extend(body.statements);
     protected.push(stmt(BoundStmtKind::Goto(BoundLabel::generated(DONE_LABEL)), span));
     let catch_body = vec![
-        rewriter.set_state(-2, span),
+        assign(rewriter.state_field(), int_expr(-2), span),
         rewriter.builder_call(
             &rewriter.builder.set_exception,
             vec![BoundExpr {
@@ -163,7 +165,7 @@ pub fn lower_async_method(
         },
         span,
     ));
-    move_next.push(rewriter.set_state(-2, span));
+    move_next.push(assign(rewriter.state_field(), int_expr(-2), span));
     let result_arguments = match &result_ty {
         Some(result_ty) => vec![result_local(result_ty)],
         None => Vec::new(),
@@ -226,6 +228,7 @@ fn build_stub(
             ty: machine.clone(),
             declarators: vec![lamella_binder::BoundDeclarator {
                 name: sm.clone(),
+                name_span: span,
                 initializer: Some(BoundExpr {
                     kind: BoundExprKind::ObjectCreation {
                         arguments: Vec::new(),
@@ -285,6 +288,7 @@ fn build_stub(
                 ty: task.ty.clone(),
                 declarators: vec![BoundDeclarator {
                     name: task_local.clone(),
+                    name_span: span,
                     initializer: Some(BoundExpr {
                         kind: BoundExprKind::PropertyAccess {
                             receiver: Box::new(field_access(machine, sm_local(), BUILDER, builder_ty)),
@@ -407,6 +411,33 @@ fn result_local(result_ty: &TypeSymbol) -> BoundExpr {
     }
 }
 
+/// MoveNext's own copy of the machine's state.
+fn state_local() -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Local(Box::from(STATE_LOCAL)),
+        ty: TypeSymbol::Special(SpecialType::Int32),
+    }
+}
+
+fn awaiter_local_name(index: usize) -> String {
+    format!("<>a__awaiter{index}")
+}
+
+/// A declaration of one local of MoveNext.
+fn declare_local(name: &str, ty: &TypeSymbol, initializer: Option<BoundExpr>, span: Span) -> BoundStmt {
+    stmt(
+        BoundStmtKind::Local {
+            ty: ty.clone(),
+            declarators: vec![BoundDeclarator {
+                name: Box::from(name),
+                name_span: span,
+                initializer,
+            }],
+        },
+        span,
+    )
+}
+
 fn stmt(kind: BoundStmtKind, span: Span) -> BoundStmt {
     BoundStmt { kind, span }
 }
@@ -513,6 +544,41 @@ fn field_access(
     }
 }
 
+/// `if (!condition) then;`
+fn unless(condition: BoundExpr, then: BoundStmtKind, span: Span) -> BoundStmt {
+    stmt(
+        BoundStmtKind::If {
+            condition: not(condition),
+            then_branch: Box::new(stmt(then, span)),
+            else_branch: None,
+        },
+        span,
+    )
+}
+
+/// `!operand`
+fn not(operand: BoundExpr) -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Unary {
+            operator: UnaryOperator::Not,
+            operand: Box::new(operand),
+            checked: false,
+        },
+        ty: TypeSymbol::Special(SpecialType::Boolean),
+    }
+}
+
+/// An empty statement that carries `label`.
+fn labeled(label: BoundLabel, span: Span) -> BoundStmt {
+    stmt(
+        BoundStmtKind::Labeled {
+            label,
+            body: Box::new(stmt(BoundStmtKind::Empty, span)),
+        },
+        span,
+    )
+}
+
 fn assign(target: BoundExpr, value: BoundExpr, span: Span) -> BoundStmt {
     let ty = target.ty.clone();
     stmt(
@@ -615,27 +681,15 @@ fn stmt_contains_await(statement: &BoundStmt) -> bool {
 /// Depth-first over an expression and every child expression.
 pub(crate) fn visit_expr(expr: &BoundExpr, f: &mut dyn FnMut(&BoundExpr)) {
     f(expr);
+    for child in children(expr) {
+        visit_expr(child, f);
+    }
+}
+
+/// The expressions directly under `expr`, in the order they are evaluated.
+fn children(expr: &BoundExpr) -> Vec<&BoundExpr> {
     match &expr.kind {
-        BoundExprKind::SwitchExpression {
-            governing,
-            arms,
-            fallback,
-            ..
-        } => {
-            visit_expr(governing, f);
-            for arm in arms {
-                if let Some(test) = &arm.test {
-                    visit_expr(test, f);
-                }
-                if let Some(guard) = &arm.guard {
-                    visit_expr(guard, f);
-                }
-                visit_expr(&arm.value, f);
-            }
-            if let Some(fallback) = fallback {
-                visit_expr(fallback, f);
-            }
-        }
+        BoundExprKind::PatternTest(test) => test.children().collect(),
         BoundExprKind::Ref { operand, .. }
         | BoundExprKind::Unary { operand, .. }
         | BoundExprKind::Postfix { operand, .. }
@@ -644,91 +698,164 @@ pub(crate) fn visit_expr(expr: &BoundExpr, f: &mut dyn FnMut(&BoundExpr)) {
         | BoundExprKind::TypeTest { operand, .. }
         | BoundExprKind::MakeRef(operand)
         | BoundExprKind::RefType(operand)
+        | BoundExprKind::RefValue {
+            reference: operand, ..
+        }
         | BoundExprKind::Checked(operand)
         | BoundExprKind::Unchecked(operand)
-        | BoundExprKind::Await { operand, .. } => visit_expr(operand, f),
+        | BoundExprKind::Throw(operand)
+        | BoundExprKind::Dereference { operand }
+        | BoundExprKind::AddressOf { operand }
+        | BoundExprKind::BaseOf(operand)
+        | BoundExprKind::Await { operand, .. } => vec![&**operand],
         BoundExprKind::FieldAccess { receiver, .. }
         | BoundExprKind::PropertyAccess { receiver, .. }
-        | BoundExprKind::MethodGroup { receiver, .. } => visit_expr(receiver, f),
+        | BoundExprKind::MethodGroup { receiver, .. } => vec![&**receiver],
         BoundExprKind::Call {
-            callee, arguments, ..
+            callee: first,
+            arguments: rest,
+            ..
+        }
+        | BoundExprKind::ElementAccess {
+            receiver: first,
+            indices: rest,
+        }
+        | BoundExprKind::IndexerAccess {
+            receiver: first,
+            indices: rest,
+            ..
+        }
+        | BoundExprKind::StackAlloc {
+            count: first,
+            initializer: rest,
+            ..
+        } => core::iter::once(&**first).chain(rest).collect(),
+        BoundExprKind::ArrayCreation { lengths, elements } => lengths.iter().chain(elements).collect(),
+        BoundExprKind::ObjectCreation {
+            arguments,
+            initializer,
+            ..
         } => {
-            visit_expr(callee, f);
-            for argument in arguments {
-                visit_expr(argument, f);
+            let mut found: Vec<&BoundExpr> = arguments.iter().collect();
+            if let Some(initializer) = initializer {
+                initializer_values(initializer, &mut found);
             }
+            found
         }
-        BoundExprKind::ElementAccess {
-            receiver,
-            indices: arguments,
+        BoundExprKind::Initialize {
+            target,
+            initializer,
         } => {
-            visit_expr(receiver, f);
-            for argument in arguments {
-                visit_expr(argument, f);
-            }
+            let mut found = vec![&**target];
+            initializer_values(initializer, &mut found);
+            found
         }
-        BoundExprKind::IndexerAccess {
-            receiver, indices, ..
-        } => {
-            visit_expr(receiver, f);
-            for index in indices {
-                visit_expr(index, f);
-            }
+        BoundExprKind::DelegateCreation { receiver, .. } => receiver.iter().map(|receiver| &**receiver).collect(),
+        BoundExprKind::Binary { left, right, .. } | BoundExprKind::NullCoalescing { left, right } => {
+            vec![&**left, &**right]
         }
-        BoundExprKind::ArrayCreation { lengths, elements } => {
-            for length in lengths {
-                visit_expr(length, f);
-            }
-            for element in elements {
-                visit_expr(element, f);
-            }
-        }
-        BoundExprKind::StackAlloc {
-            count, initializer, ..
-        } => {
-            visit_expr(count, f);
-            for value in initializer {
-                visit_expr(value, f);
-            }
-        }
-        BoundExprKind::ObjectCreation { arguments, .. } => {
-            for argument in arguments {
-                visit_expr(argument, f);
-            }
-        }
-        BoundExprKind::DelegateCreation { receiver, .. } => {
-            if let Some(receiver) = receiver {
-                visit_expr(receiver, f);
-            }
-        }
-        BoundExprKind::Binary { left, right, .. } => {
-            visit_expr(left, f);
-            visit_expr(right, f);
-        }
-        BoundExprKind::Assignment { target, value, .. } => {
-            visit_expr(target, f);
-            visit_expr(value, f);
-        }
+        BoundExprKind::Assignment { target, value, .. } => vec![&**target, &**value],
         BoundExprKind::Conditional {
             condition,
             when_true,
             when_false,
+        } => vec![&**condition, &**when_true, &**when_false],
+        BoundExprKind::Sequence { spilled, value } => spilled.iter().chain(core::iter::once(&**value)).collect(),
+        BoundExprKind::SwitchExpression {
+            governing,
+            arms,
+            fallback,
+            ..
         } => {
-            visit_expr(condition, f);
-            visit_expr(when_true, f);
-            visit_expr(when_false, f);
-        }
-        BoundExprKind::NullCoalescing { left, right } => {
-            visit_expr(left, f);
-            visit_expr(right, f);
-        }
-        BoundExprKind::Sequence { spilled, value } => {
-            for operand in spilled {
-                visit_expr(operand, f);
+            let mut found = vec![&**governing];
+            for arm in arms {
+                found.extend(arm.test.iter().chain(&arm.guard).chain(core::iter::once(&arm.value)));
             }
-            visit_expr(value, f);
+            found.extend(fallback.iter().map(|fallback| &**fallback));
+            found
         }
+        BoundExprKind::ArgListLiteral(elements) => elements.iter().collect(),
+        BoundExprKind::Literal(_)
+        | BoundExprKind::Temp(_)
+        | BoundExprKind::Lambda { .. }
+        | BoundExprKind::CachedDelegate { .. }
+        | BoundExprKind::Local(_)
+        | BoundExprKind::This
+        | BoundExprKind::Base
+        | BoundExprKind::TypeReference(_)
+        | BoundExprKind::NamespaceReference(_)
+        | BoundExprKind::TypeOf(_)
+        | BoundExprKind::SizeOf(_)
+        | BoundExprKind::DefaultValue(_)
+        | BoundExprKind::ArgListValue
+        | BoundExprKind::OmittedCall(_)
+        | BoundExprKind::Error => Vec::new(),
+    }
+}
+
+/// The values an object or collection initializer stores, in order.
+fn initializer_values<'a>(initializer: &'a BoundInitializer, found: &mut Vec<&'a BoundExpr>) {
+    match initializer {
+        BoundInitializer::Object(members) => {
+            for member in members {
+                match &member.value {
+                    BoundMemberInitializerValue::Expression(value) => found.push(value),
+                    BoundMemberInitializerValue::Nested(nested) => initializer_values(nested, found),
+                }
+            }
+        }
+        BoundInitializer::Collection(elements) => {
+            found.extend(elements.iter().flat_map(|element| &element.arguments));
+        }
+    }
+}
+
+/// The expressions `statement` holds itself; a statement inside it holds its own, and a `for` opens its scope first.
+fn own_expressions(statement: &BoundStmt) -> Vec<&BoundExpr> {
+    match &statement.kind {
+        BoundStmtKind::Local { declarators, .. } => declarators
+            .iter()
+            .filter_map(|declarator| declarator.initializer.as_ref())
+            .collect(),
+        BoundStmtKind::Expression(expr)
+        | BoundStmtKind::Yield(Some(expr), _)
+        | BoundStmtKind::Return(Some(expr))
+        | BoundStmtKind::Throw(Some(expr))
+        | BoundStmtKind::If { condition: expr, .. }
+        | BoundStmtKind::While { condition: expr, .. }
+        | BoundStmtKind::DoWhile { condition: expr, .. }
+        | BoundStmtKind::ForEach { collection: expr, .. }
+        | BoundStmtKind::Switch { expression: expr, .. }
+        | BoundStmtKind::Lock { expression: expr, .. }
+        | BoundStmtKind::Fixed { init: expr, .. } => vec![expr],
+        _ => Vec::new(),
+    }
+}
+
+/// The variables `expr` declares: a declaration pattern's (`x is T n`), and, with `true`, an `out` argument's, which
+/// may also name a variable declared before. A switch expression's arm scopes its own, so they are left out.
+fn expression_variables(expr: &BoundExpr, f: &mut dyn FnMut(&Box<str>, &TypeSymbol, bool)) {
+    match &expr.kind {
+        BoundExprKind::PatternTest(test) => {
+            for slot in &test.slots {
+                f(&slot.name, &slot.ty, false);
+            }
+        }
+        BoundExprKind::TypeTest {
+            target,
+            declares: Some(name),
+            ..
+        } => f(name, target, false),
+        BoundExprKind::Ref { out: true, operand } => {
+            if let BoundExprKind::Local(name) = &operand.kind {
+                f(name, &operand.ty, true);
+            }
+        }
+        BoundExprKind::SwitchExpression { governing, .. } => return expression_variables(governing, f),
         _ => {}
+    }
+    for child in children(expr) {
+        expression_variables(child, f);
     }
 }
 
@@ -749,6 +876,7 @@ pub(crate) fn visit_stmt_exprs(statement: &BoundStmt, f: &mut dyn FnMut(&BoundEx
         }
         BoundStmtKind::Expression(expr) | BoundStmtKind::Throw(Some(expr)) => visit_expr(expr, f),
         BoundStmtKind::Return(Some(expr)) => visit_expr(expr, f),
+        BoundStmtKind::Yield(Some(expr), _) => visit_expr(expr, f),
         BoundStmtKind::If {
             condition,
             then_branch,
@@ -777,7 +905,7 @@ pub(crate) fn visit_stmt_exprs(statement: &BoundStmt, f: &mut dyn FnMut(&BoundEx
                 visit_expr(condition, f);
             }
             for iterator in iterators {
-                visit_expr(iterator, f);
+                visit_stmt_exprs(iterator, f);
             }
             visit_stmt_exprs(body, f);
         }
@@ -838,100 +966,6 @@ pub(crate) fn visit_stmt_exprs(statement: &BoundStmt, f: &mut dyn FnMut(&BoundEx
     }
 }
 
-/// Walks the body collecting every `Local` declaration into the hoisted map, refusing the one
-/// shape a shared field cannot carry: the same name at two different types.
-fn collect_hoisted_locals(
-    body: &BoundStmt,
-    hoisted: &mut BTreeMap<Box<str>, TypeSymbol>,
-) -> Result<(), EmitError> {
-    let mut error = None;
-    visit_locals(body, &mut |ty, name| {
-        if let Some(existing) = hoisted.get(name) {
-            if existing != ty && error.is_none() {
-                error = Some(EmitError::Unsupported(
-                    "two same-named locals of different types in an async method are not lowered \
-                     yet (they cannot share a hoisted field)",
-                ));
-            }
-        } else {
-            hoisted.insert(Box::from(&**name), ty.clone());
-        }
-    });
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-/// Every `Local` declaration under `body`, in order.
-fn visit_locals(body: &BoundStmt, f: &mut dyn FnMut(&TypeSymbol, &Box<str>)) {
-    match &body.kind {
-        BoundStmtKind::Local { ty, declarators } => {
-            for declarator in declarators {
-                f(ty, &declarator.name);
-            }
-        }
-        BoundStmtKind::Block(statements) => {
-            for inner in statements {
-                visit_locals(inner, f);
-            }
-        }
-        BoundStmtKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            visit_locals(then_branch, f);
-            if let Some(else_branch) = else_branch {
-                visit_locals(else_branch, f);
-            }
-        }
-        BoundStmtKind::While { body, .. }
-        | BoundStmtKind::DoWhile { body, .. }
-        | BoundStmtKind::ForEach { body, .. }
-        | BoundStmtKind::Lock { body, .. }
-        | BoundStmtKind::Fixed { body, .. }
-        | BoundStmtKind::Checked(body)
-        | BoundStmtKind::Unchecked(body)
-        | BoundStmtKind::Labeled { body, .. } => visit_locals(body, f),
-        BoundStmtKind::For {
-            initializer, body, ..
-        } => {
-            for inner in initializer {
-                visit_locals(inner, f);
-            }
-            visit_locals(body, f);
-        }
-        BoundStmtKind::Using { resource, body } => {
-            for inner in resource {
-                visit_locals(inner, f);
-            }
-            visit_locals(body, f);
-        }
-        BoundStmtKind::Try {
-            body,
-            catches,
-            finally,
-        } => {
-            visit_locals(body, f);
-            for catch in catches {
-                visit_locals(&catch.body, f);
-            }
-            if let Some(finally) = finally {
-                visit_locals(finally, f);
-            }
-        }
-        BoundStmtKind::Switch { sections, .. } => {
-            for section in sections {
-                for inner in &section.statements {
-                    visit_locals(inner, f);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// One await site's route from an enclosing region's dispatch: the state value and the label
 /// THIS level branches to for it -- the resume label itself, or the label before a nested `try`
 /// (fall in; its own dispatch continues).
@@ -948,22 +982,111 @@ struct Rewritten {
     routes: Vec<AwaitRoute>,
 }
 
-struct Rewriter {
+struct Rewriter<'a> {
     machine: TypeSymbol,
+    /// The type that declares the method, whose object `<>4__this` holds.
+    enclosing: TypeSymbol,
     builder: Builder,
+    binder: &'a Binder,
     /// The task's result type `T` of a `Task<T>` method, whose `return e;` stores into
     /// [`RESULT_LOCAL`]; `None` for `void` and `Task`.
     result_ty: Option<TypeSymbol>,
     is_static: bool,
     /// Name -> type of every field-backed variable (parameters, user locals, spill temps).
     hoisted: BTreeMap<Box<str>, TypeSymbol>,
+    /// The variables in scope, the innermost scope last: the field that keeps each one, or `None` for a variable that
+    /// stays in an IL slot because no `await` runs while it lives (a `catch` variable, say).
+    scopes: Vec<BTreeMap<Box<str>, Option<Box<str>>>>,
+    /// The field each name was given last, in scope or not.
+    latest: BTreeMap<Box<str>, Box<str>>,
     /// One entry per await site, in state order: that site's awaiter type.
     awaiters: Vec<TypeSymbol>,
+    /// The types of MoveNext's awaiter locals. Sites with the same awaiter type share one local, because no two
+    /// registrations run at the same time in one call of MoveNext.
+    awaiter_locals: Vec<TypeSymbol>,
     temp_count: usize,
     try_count: usize,
+    label_count: usize,
 }
 
-impl Rewriter {
+impl Rewriter<'_> {
+    /// Gives a variable declared in the innermost scope a field, and answers the field's name: the variable's own, or
+    /// `<name>5__1` and so on when another type has it.
+    fn declare(&mut self, name: &Box<str>, ty: &TypeSymbol) -> Box<str> {
+        let mut field = name.clone();
+        let mut count = 0;
+        while self.hoisted.get(&field).is_some_and(|other| other != ty) {
+            count += 1;
+            field = format!("<{name}>5__{count}").into();
+        }
+        self.hoisted.insert(field.clone(), ty.clone());
+        self.bind_name(name, Some(field.clone()));
+        self.latest.insert(name.clone(), field.clone());
+        field
+    }
+
+    /// Records where the innermost scope keeps `name`.
+    fn bind_name(&mut self, name: &Box<str>, home: Option<Box<str>>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.clone(), home);
+        }
+    }
+
+    /// The field that keeps the variable `name` means here, if one does.
+    fn field_of(&self, name: &str) -> Option<&Box<str>> {
+        match self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
+            Some(home) => home.as_ref(),
+            None => self.latest.get(name),
+        }
+    }
+
+    /// The field of a variable at its declaration: the one its block declared ahead, or a new one.
+    fn declared_field(&mut self, name: &Box<str>, ty: &TypeSymbol) -> Box<str> {
+        match self.field_of(name) {
+            Some(field) if self.hoisted.get(field) == Some(ty) => field.clone(),
+            _ => self.declare(name, ty),
+        }
+    }
+
+    /// Opens the scope of a statement list, declaring the list's variables ahead: a switch section may use one that an
+    /// earlier section declares.
+    fn open_scope<'s>(&mut self, statements: impl Iterator<Item = &'s BoundStmt>) {
+        self.scopes.push(BTreeMap::new());
+        for statement in statements {
+            let mut inner = statement;
+            while let BoundStmtKind::Labeled { body, .. } = &inner.kind {
+                inner = body;
+            }
+            if let BoundStmtKind::Local { ty, declarators } = &inner.kind {
+                for declarator in declarators {
+                    if !self.scopes.last().is_some_and(|scope| scope.contains_key(&declarator.name)) {
+                        self.declare(&declarator.name, ty);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives the variables that `exprs` declare their fields.
+    fn declare_expression_variables<'s>(&mut self, exprs: impl IntoIterator<Item = &'s BoundExpr>) {
+        let mut found: Vec<(Box<str>, TypeSymbol, bool)> = Vec::new();
+        for expr in exprs {
+            expression_variables(expr, &mut |name, ty, is_out| found.push((name.clone(), ty.clone(), is_out)));
+        }
+        for (name, ty, is_out) in found {
+            let in_a_slot = self.scopes.iter().rev().find_map(|scope| scope.get(&name)).is_some_and(Option::is_none);
+            if !(is_out && in_a_slot) {
+                self.declared_field(&name, &ty);
+            }
+        }
+    }
+
+    /// A label no other statement of the body has.
+    fn fresh_label(&mut self) -> BoundLabel {
+        self.label_count += 1;
+        BoundLabel::generated(&*format!("<>a__end_{}", self.label_count))
+    }
+
     fn machine_this(&self) -> BoundExpr {
         BoundExpr {
             kind: BoundExprKind::This,
@@ -980,8 +1103,34 @@ impl Rewriter {
         )
     }
 
-    fn set_state(&self, value: i64, span: Span) -> BoundStmt {
-        assign(self.state_field(), int_expr(value), span)
+    /// `this.<>1__state = state = -1;`: this run executes the method's code from here.
+    fn set_running(&self, span: Span) -> BoundStmt {
+        let int = TypeSymbol::Special(SpecialType::Int32);
+        let running = BoundExpr {
+            kind: BoundExprKind::Assignment {
+                operator: AssignmentOperator::Assign,
+                target: Box::new(state_local()),
+                value: Box::new(int_expr(-1)),
+                checked: false,
+            },
+            ty: int,
+        };
+        assign(self.state_field(), running, span)
+    }
+
+    /// The local that a registration with an awaiter of type `ty` runs on.
+    fn awaiter_local(&mut self, ty: &TypeSymbol) -> BoundExpr {
+        let index = match self.awaiter_locals.iter().position(|other| other == ty) {
+            Some(index) => index,
+            None => {
+                self.awaiter_locals.push(ty.clone());
+                self.awaiter_locals.len() - 1
+            }
+        };
+        BoundExpr {
+            kind: BoundExprKind::Local(awaiter_local_name(index).into()),
+            ty: ty.clone(),
+        }
     }
 
     /// `this.<>t__builder.M(arguments);` for one of [`Builder`]'s instance members.
@@ -993,14 +1142,14 @@ impl Rewriter {
         )
     }
 
-    /// `if (<>1__state == index) goto target;`
+    /// `if (state == index) goto target;`
     fn dispatch_arm(&self, route: &AwaitRoute, span: Span) -> BoundStmt {
         stmt(
             BoundStmtKind::If {
                 condition: BoundExpr {
                     kind: BoundExprKind::Binary {
                         operator: BinaryOperator::Equal,
-                        left: Box::new(self.state_field()),
+                        left: Box::new(state_local()),
                         right: Box::new(int_expr(route.index as i64)),
                         checked: false,
                     },
@@ -1020,7 +1169,15 @@ impl Rewriter {
         let name: Box<str> = format!("<>s__{}", self.temp_count).into();
         self.temp_count += 1;
         self.hoisted.insert(name.clone(), ty.clone());
+        if let Some(scope) = self.scopes.first_mut() {
+            scope.insert(name.clone(), Some(name.clone()));
+        }
         name
+    }
+
+    /// A read of the object `this` means in the source.
+    fn enclosing_instance(&self) -> BoundExpr {
+        field_access(&self.machine, self.machine_this(), THIS_FIELD, &self.enclosing)
     }
 
     fn temp_field(&self, name: &Box<str>) -> BoundExpr {
@@ -1035,37 +1192,41 @@ impl Rewriter {
             statements: Vec::new(),
             routes: Vec::new(),
         };
+        self.declare_expression_variables(own_expressions(statement));
         match &statement.kind {
             BoundStmtKind::Block(statements) => {
+                self.open_scope(statements.iter());
                 for inner in statements {
                     let mut rewritten = self.statement(inner)?;
                     out.statements.append(&mut rewritten.statements);
                     out.routes.append(&mut rewritten.routes);
                 }
+                self.scopes.pop();
             }
             BoundStmtKind::LocalFunction(_) => {
                 return Err(EmitError::Unsupported(
                     "a local function reached the async lowering before the closure lowering",
                 ));
             }
-            BoundStmtKind::Local { declarators, .. } => {
+            BoundStmtKind::Local { ty, declarators } => {
                 for declarator in declarators {
+                    let field = self.declared_field(&declarator.name, ty);
                     if let Some(initializer) = &declarator.initializer {
                         let value =
                             self.expression(initializer, &mut out.statements, &mut out.routes)?;
-                        let target = self.temp_field(&declarator.name);
+                        let target = self.temp_field(&field);
                         out.statements.push(assign(target, value, span));
                     }
                 }
             }
             BoundStmtKind::Expression(expr) => {
-                if let BoundExprKind::Await { .. } = &expr.kind {
-                    self.expand_await_statement(expr, &mut out.statements, &mut out.routes, span)?;
-                } else {
-                    let rewritten =
-                        self.expression(expr, &mut out.statements, &mut out.routes)?;
-                    out.statements.push(stmt(BoundStmtKind::Expression(rewritten), span));
-                }
+                self.effect(expr, &mut out.statements, &mut out.routes, span)?;
+            }
+            BoundStmtKind::Yield(value, operand) => {
+                let value = value.as_ref()
+                    .map(|expr| self.expression(expr, &mut out.statements, &mut out.routes))
+                    .transpose()?;
+                out.statements.push(stmt(BoundStmtKind::Yield(value, *operand), span));
             }
             BoundStmtKind::Return(None) => {
                 out.statements
@@ -1149,7 +1310,7 @@ impl Rewriter {
                         span,
                     ));
                 } else {
-                    let condition = self.map_variables(condition)?;
+                    let condition = self.map_variables(condition);
                     let mut body = self.statement(body)?;
                     out.routes.append(&mut body.routes);
                     out.statements.push(stmt(
@@ -1163,11 +1324,25 @@ impl Rewriter {
             }
             BoundStmtKind::DoWhile { body, condition } => {
                 if expr_contains_await(condition) {
-                    return Err(EmitError::Unsupported(
-                        "an await in a do-while condition is not lowered yet",
+                    let mut body = self.statement(body)?;
+                    out.routes.append(&mut body.routes);
+                    let mut test: Vec<BoundStmt> = Vec::new();
+                    let condition = self.expression(condition, &mut test, &mut out.routes)?;
+                    let end = self.fresh_label();
+                    test.push(unless(condition, BoundStmtKind::Goto(end.clone()), span));
+                    out.statements.push(stmt(
+                        BoundStmtKind::For {
+                            initializer: Vec::new(),
+                            condition: None,
+                            iterators: test,
+                            body: Box::new(stmt(BoundStmtKind::Block(body.statements), span)),
+                        },
+                        span,
                     ));
+                    out.statements.push(labeled(end, span));
+                    return Ok(out);
                 }
-                let condition = self.map_variables(condition)?;
+                let condition = self.map_variables(condition);
                 let mut body = self.statement(body)?;
                 out.routes.append(&mut body.routes);
                 out.statements.push(stmt(
@@ -1184,13 +1359,8 @@ impl Rewriter {
                 iterators,
                 body,
             } => {
-                if condition.as_ref().is_some_and(expr_contains_await)
-                    || iterators.iter().any(expr_contains_await)
-                {
-                    return Err(EmitError::Unsupported(
-                        "an await in a for condition or iterator is not lowered yet",
-                    ));
-                }
+                self.open_scope(initializer.iter());
+                self.declare_expression_variables(condition);
                 let mut rewritten_init: Vec<BoundStmt> = Vec::new();
                 for inner in initializer {
                     let mut rewritten = self.statement(inner)?;
@@ -1198,25 +1368,35 @@ impl Rewriter {
                     out.routes.append(&mut rewritten.routes);
                 }
                 out.statements.append(&mut rewritten_init);
+                let mut head: Vec<BoundStmt> = Vec::new();
                 let condition = match condition {
-                    Some(condition) => Some(self.map_variables(condition)?),
+                    Some(condition) if expr_contains_await(condition) => {
+                        let condition = self.expression(condition, &mut head, &mut out.routes)?;
+                        head.push(unless(condition, BoundStmtKind::Break, span));
+                        None
+                    }
+                    Some(condition) => Some(self.map_variables(condition)),
                     None => None,
                 };
-                let iterators = iterators
-                    .iter()
-                    .map(|iterator| self.map_variables(iterator))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut rewritten_iterators = Vec::with_capacity(iterators.len());
+                for iterator in iterators {
+                    let mut rewritten = self.statement(iterator)?;
+                    rewritten_iterators.append(&mut rewritten.statements);
+                    out.routes.append(&mut rewritten.routes);
+                }
                 let mut body = self.statement(body)?;
                 out.routes.append(&mut body.routes);
+                head.append(&mut body.statements);
                 out.statements.push(stmt(
                     BoundStmtKind::For {
                         initializer: Vec::new(),
                         condition,
-                        iterators,
-                        body: Box::new(stmt(BoundStmtKind::Block(body.statements), span)),
+                        iterators: rewritten_iterators,
+                        body: Box::new(stmt(BoundStmtKind::Block(head), span)),
                     },
                     span,
                 ));
+                self.scopes.pop();
             }
             BoundStmtKind::ForEach {
                 name,
@@ -1225,21 +1405,25 @@ impl Rewriter {
                 element_conversion,
                 body,
             } => {
-                if stmt_contains_await(body) {
-                    return Err(EmitError::Unsupported(
-                        "an await inside a foreach body is not lowered yet (the enumerator lives \
-                         in an IL slot that would die at the suspension)",
-                    ));
-                }
-                if self.hoisted.contains_key(name) {
-                    return Err(EmitError::Unsupported(
-                        "a foreach variable sharing a hoisted local's name in an async method is \
-                         not lowered yet",
-                    ));
-                }
                 let collection =
                     self.expression(collection, &mut out.statements, &mut out.routes)?;
+                self.scopes.push(BTreeMap::new());
+                if stmt_contains_await(body) {
+                    self.foreach_over_fields(
+                        name,
+                        element_type,
+                        collection,
+                        element_conversion.as_deref(),
+                        body,
+                        &mut out,
+                        span,
+                    )?;
+                    self.scopes.pop();
+                    return Ok(out);
+                }
+                self.bind_name(name, None);
                 let mut body = self.statement(body)?;
+                self.scopes.pop();
                 out.routes.append(&mut body.routes);
                 out.statements.push(stmt(
                     BoundStmtKind::ForEach {
@@ -1273,22 +1457,19 @@ impl Rewriter {
                             "an await inside a catch clause survived binding",
                         ));
                     }
-                    if catch
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| self.hoisted.contains_key(name))
-                    {
-                        return Err(EmitError::Unsupported(
-                            "a catch variable sharing a hoisted local's name in an async method \
-                             is not lowered yet",
-                        ));
+                    self.scopes.push(BTreeMap::new());
+                    if let Some(name) = &catch.name {
+                        self.bind_name(name, None);
                     }
+                    self.declare_expression_variables(&catch.filter);
+                    let filter = catch.filter.as_ref().map(|filter| self.map_variables(filter));
                     let mut rewritten = self.statement(&catch.body)?;
+                    self.scopes.pop();
                     out.routes.append(&mut rewritten.routes);
                     rewritten_catches.push(BoundCatch {
                         exception_type: catch.exception_type.clone(),
                         name: catch.name.clone(),
-                        filter: catch.filter.clone(),
+                        filter,
                         body: Box::new(stmt(BoundStmtKind::Block(rewritten.statements), span)),
                         span: catch.span,
                     });
@@ -1307,7 +1488,7 @@ impl Rewriter {
                                 condition: BoundExpr {
                                     kind: BoundExprKind::Binary {
                                         operator: BinaryOperator::LessThan,
-                                        left: Box::new(self.state_field()),
+                                        left: Box::new(state_local()),
                                         right: Box::new(int_expr(0)),
                                         checked: false,
                                     },
@@ -1365,18 +1546,44 @@ impl Rewriter {
                 let expression =
                     self.expression(expression, &mut out.statements, &mut out.routes)?;
                 let mut rewritten_sections = Vec::new();
+                self.open_scope(sections.iter().flat_map(|section| &section.statements));
                 for section in sections {
+                    self.scopes.push(BTreeMap::new());
+                    let mut labels = Vec::with_capacity(section.labels.len());
+                    for label in &section.labels {
+                        labels.push(match label {
+                            BoundSwitchLabel::Pattern {
+                                test,
+                                guard,
+                                ..
+                            } => {
+                                self.declare_expression_variables(test.iter().chain(guard));
+                                let mut label = label.clone();
+                                if let BoundSwitchLabel::Pattern { test, guard, .. } = &mut label {
+                                    for part in test.iter_mut().chain(guard) {
+                                        *part = self.map_variables(part);
+                                    }
+                                }
+                                label
+                            }
+                            _ => label.clone(),
+                        });
+                    }
                     let mut statements = Vec::new();
                     for inner in &section.statements {
                         let mut rewritten = self.statement(inner)?;
                         statements.append(&mut rewritten.statements);
                         out.routes.append(&mut rewritten.routes);
                     }
-                    rewritten_sections.push(lamella_binder::BoundSwitchSection {
-                        labels: section.labels.clone(),
+                    self.scopes.pop();
+                    rewritten_sections.push(BoundSwitchSection {
+                        labels,
+                        label_variables: Default::default(),
+                        has_incoming_jump: section.has_incoming_jump,
                         statements,
                     });
                 }
+                self.scopes.pop();
                 out.statements.push(stmt(
                     BoundStmtKind::Switch {
                         expression,
@@ -1426,12 +1633,14 @@ impl Rewriter {
             }
             BoundStmtKind::Using { resource, body } => {
                 let mut rewritten_resource: Vec<BoundStmt> = Vec::new();
+                self.open_scope(resource.iter());
                 for inner in resource {
                     let mut rewritten = self.statement(inner)?;
                     rewritten_resource.append(&mut rewritten.statements);
                     out.routes.append(&mut rewritten.routes);
                 }
                 let mut body = self.statement(body)?;
+                self.scopes.pop();
                 out.routes.append(&mut body.routes);
                 out.statements.push(stmt(
                     BoundStmtKind::Using {
@@ -1467,7 +1676,10 @@ impl Rewriter {
                     ));
                 }
                 let init = self.expression(init, &mut out.statements, &mut out.routes)?;
+                self.scopes.push(BTreeMap::new());
+                self.bind_name(name, None);
                 let mut body = self.statement(body)?;
+                self.scopes.pop();
                 out.routes.append(&mut body.routes);
                 out.statements.push(stmt(
                     BoundStmtKind::Fixed {
@@ -1484,9 +1696,7 @@ impl Rewriter {
             | BoundStmtKind::Continue
             | BoundStmtKind::Throw(None)
             | BoundStmtKind::Goto(_)
-            | BoundStmtKind::GotoCase(_)
-            | BoundStmtKind::GotoCaseString(_)
-            | BoundStmtKind::GotoDefault
+            | BoundStmtKind::GotoSwitch(_)
             | BoundStmtKind::Error => {
                 out.statements.push(statement.clone());
             }
@@ -1494,100 +1704,181 @@ impl Rewriter {
         Ok(out)
     }
 
-    /// Rewrites an expression, expanding awaits into `pre` and mapping every hoisted variable to
-    /// its machine field. Order is preserved by SPILLING: when a later sibling contains an
-    /// await, every earlier sibling's value is materialized into a temp field first.
+    /// A `foreach` over an array whose body awaits: the array and the index live in fields, and the loop is the `for`
+    /// the statement stands for (ECMA-334 7th ed 13.9.5, The foreach statement).
+    #[allow(clippy::too_many_arguments)]
+    fn foreach_over_fields(
+        &mut self,
+        name: &Box<str>,
+        element_type: &TypeSymbol,
+        collection: BoundExpr,
+        element_conversion: Option<&BoundExpr>,
+        body: &BoundStmt,
+        out: &mut Rewritten,
+        span: Span,
+    ) -> Result<(), EmitError> {
+        let TypeSymbol::Array { element, .. } = &collection.ty else {
+            return Err(EmitError::Unsupported(
+                "foreach over a non-array collection is not lowered yet",
+            ));
+        };
+        let element = (**element).clone();
+        let int = TypeSymbol::Special(SpecialType::Int32);
+        let array = self.fresh_temp(&collection.ty);
+        let index = self.fresh_temp(&int);
+        out.statements.push(assign(self.temp_field(&array), collection, span));
+        out.statements.push(assign(self.temp_field(&index), int_expr(0), span));
+        let current = BoundExpr {
+            kind: BoundExprKind::ElementAccess {
+                receiver: Box::new(self.temp_field(&array)),
+                indices: vec![self.temp_field(&index)],
+            },
+            ty: element,
+        };
+        let current = match element_conversion {
+            Some(conversion) => BoundExpr {
+                kind: BoundExprKind::Sequence {
+                    spilled: vec![current],
+                    value: Box::new(conversion.clone()),
+                },
+                ty: element_type.clone(),
+            },
+            None => current,
+        };
+        let variable = self.declare(name, element_type);
+        let mut statements = vec![assign(self.temp_field(&variable), current, span)];
+        let mut body = self.statement(body)?;
+        out.routes.append(&mut body.routes);
+        statements.append(&mut body.statements);
+        let array_type = TypeSymbol::Named([Box::from("System"), Box::from("Array")].into());
+        let length = BoundExpr {
+            kind: BoundExprKind::PropertyAccess {
+                receiver: Box::new(self.temp_field(&array)),
+                declaring_type: array_type.clone(),
+                setter_declaring_type: array_type,
+                getter_instantiation: None,
+                setter_instantiation: None,
+                name: Box::from("Length"),
+            },
+            ty: int.clone(),
+        };
+        let binary = |operator, left, right, ty| BoundExpr {
+            kind: BoundExprKind::Binary {
+                operator,
+                left: Box::new(left),
+                right: Box::new(right),
+                checked: false,
+            },
+            ty,
+        };
+        let boolean = TypeSymbol::Special(SpecialType::Boolean);
+        let more = binary(BinaryOperator::LessThan, self.temp_field(&index), length, boolean);
+        let next = binary(BinaryOperator::Add, self.temp_field(&index), int_expr(1), int);
+        out.statements.push(stmt(
+            BoundStmtKind::For {
+                initializer: Vec::new(),
+                condition: Some(more),
+                iterators: vec![assign(self.temp_field(&index), next, span)],
+                body: Box::new(stmt(BoundStmtKind::Block(statements), span)),
+            },
+            span,
+        ));
+        Ok(())
+    }
+
+    /// Rewrites an expression whose value nobody uses, an expression statement's.
+    fn effect(
+        &mut self,
+        expr: &BoundExpr,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+        span: Span,
+    ) -> Result<(), EmitError> {
+        match &expr.kind {
+            BoundExprKind::Await { .. } => self.expand_await_statement(expr, pre, routes, span),
+            BoundExprKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } if expr_contains_await(when_true) || expr_contains_await(when_false) => {
+                let condition = self.expression(condition, pre, routes)?;
+                let mut branches = Vec::with_capacity(2);
+                for value in [when_true, when_false] {
+                    let mut branch = Vec::new();
+                    self.effect(value, &mut branch, routes, span)?;
+                    branches.push(Box::new(stmt(BoundStmtKind::Block(branch), span)));
+                }
+                let else_branch = branches.pop();
+                let Some(then_branch) = branches.pop() else {
+                    return Err(EmitError::Unsupported("a conditional without its branches"));
+                };
+                pre.push(stmt(
+                    BoundStmtKind::If {
+                        condition,
+                        then_branch,
+                        else_branch,
+                    },
+                    span,
+                ));
+                Ok(())
+            }
+            BoundExprKind::Sequence { spilled, value } if expr_contains_await(expr) => {
+                let value = self.open_sequence(spilled, value, pre, routes)?;
+                self.effect(&value, pre, routes, span)
+            }
+            BoundExprKind::Literal(_) | BoundExprKind::DefaultValue(_) => Ok(()),
+            _ => {
+                let rewritten = self.expression(expr, pre, routes)?;
+                pre.push(stmt(BoundStmtKind::Expression(rewritten), span));
+                Ok(())
+            }
+        }
+    }
+
+    /// Rewrites an expression whose value is used. Its awaits expand into `pre`, its variables read from their fields,
+    /// and the expression returned is evaluated after `pre` ran. So whatever the source evaluates before an await is in
+    /// `pre` as well.
     fn expression(
         &mut self,
         expr: &BoundExpr,
         pre: &mut Vec<BoundStmt>,
         routes: &mut Vec<AwaitRoute>,
     ) -> Result<BoundExpr, EmitError> {
+        if !expr_contains_await(expr) {
+            return Ok(self.map_variables(expr));
+        }
         let ty = expr.ty.clone();
         let span = Span::empty_at(0);
-        let rewritten = match &expr.kind {
-            BoundExprKind::Await { .. } => {
-                let result = self.expand_await_value(expr, pre, routes)?;
-                return Ok(result);
-            }
-            BoundExprKind::Local(name) => {
-                if self.hoisted.contains_key(name) {
-                    let field_ty = self.hoisted.get(name).cloned().unwrap_or(TypeSymbol::Error);
-                    field_access(&self.machine, self.machine_this(), name, &field_ty)
-                } else {
-                    expr.clone()
-                }
-            }
-            BoundExprKind::This => {
-                if self.is_static {
-                    return Err(EmitError::Unsupported(
-                        "`this` in a static async method survived binding",
-                    ));
-                }
-                let enclosing_ty = ty.clone();
-                field_access(&self.machine, self.machine_this(), THIS_FIELD, &enclosing_ty)
-            }
-            BoundExprKind::Base => {
-                return Err(EmitError::Unsupported(
-                    "a base access in an async method is not lowered yet",
-                ));
-            }
-            _ if !expr_contains_await(expr) => {
-                self.map_variables(expr)?
-            }
+        let kind = match &expr.kind {
+            BoundExprKind::PatternTest(test) => BoundExprKind::PatternTest(Box::new(
+                test.try_map_children(|part| self.expression(part, pre, routes))?,
+            )),
+            BoundExprKind::Await { .. } => return self.expand_await_value(expr, pre, routes),
             BoundExprKind::Call {
                 callee,
                 arguments,
                 method,
             } => {
-                let (receiver, name, receiver_is_explicit) = match &callee.kind {
-                    BoundExprKind::MethodGroup { receiver, name, receiver_is_explicit } => {
-                        (receiver, name.clone(), *receiver_is_explicit)
-                    }
-                    _ => {
-                        return Err(EmitError::Unsupported(
-                            "an await under this call shape is not lowered yet",
-                        ))
-                    }
-                };
-                if arguments.iter().any(|argument| {
-                    matches!(argument.kind, BoundExprKind::Ref { .. })
-                }) {
-                    return Err(EmitError::Unsupported(
-                        "a call mixing ref/out arguments with an await is not lowered yet (an \
-                         address cannot be spilled across a suspension)",
-                    ));
-                }
-                let receiver = if expr_contains_await(receiver) {
-                    return Err(EmitError::Unsupported(
-                        "an await inside a call receiver is not lowered yet",
-                    ));
-                } else if arguments.iter().any(expr_contains_await)
-                    && !matches!(
-                        receiver.kind,
-                        BoundExprKind::TypeReference(_) | BoundExprKind::NamespaceReference(_)
-                    )
-                {
-                    let mapped = self.map_variables(receiver)?;
-                    self.spill(mapped, pre, span)?
-                } else {
-                    self.map_variables(receiver)?
-                };
-                let arguments = self.rewrite_arguments(arguments, pre, routes, span)?;
-                BoundExpr {
-                    kind: BoundExprKind::Call {
-                        callee: Box::new(BoundExpr {
-                            kind: BoundExprKind::MethodGroup {
-                                receiver_is_explicit,
-                                receiver: Box::new(receiver),
-                                name,
-                            },
-                            ty: callee.ty.clone(),
-                        }),
-                        arguments,
-                        method: method.clone(),
+                let keep = arguments.iter().any(expr_contains_await);
+                let callee = match &callee.kind {
+                    BoundExprKind::MethodGroup {
+                        receiver,
+                        name,
+                        receiver_is_explicit,
+                    } => BoundExpr {
+                        kind: BoundExprKind::MethodGroup {
+                            receiver: Box::new(self.receiver(receiver, keep, pre, routes)?),
+                            name: name.clone(),
+                            receiver_is_explicit: *receiver_is_explicit,
+                        },
+                        ty: callee.ty.clone(),
                     },
-                    ty,
+                    _ => self.map_variables(callee),
+                };
+                BoundExprKind::Call {
+                    callee: Box::new(callee),
+                    arguments: self.operands(arguments, false, pre, routes)?,
+                    method: method.clone(),
                 }
             }
             BoundExprKind::ObjectCreation {
@@ -1595,27 +1886,64 @@ impl Rewriter {
                 constructor,
                 initializer,
             } => {
-                if initializer.is_some() {
-                    return Err(EmitError::Unsupported(
-                        "an await inside an object initializer is not lowered yet",
-                    ));
+                let arguments = self.operands(arguments, false, pre, routes)?;
+                let awaits = initializer.as_ref().is_some_and(|initializer| {
+                    let mut values = Vec::new();
+                    initializer_values(initializer, &mut values);
+                    values.into_iter().any(expr_contains_await)
+                });
+                if let (true, Some(initializer)) = (awaits, initializer) {
+                    let object = self.fresh_temp(&ty);
+                    let created = if constructor.is_none() && arguments.is_empty() && self.binder.is_value_type(&ty) {
+                        BoundExprKind::DefaultValue(ty.clone())
+                    } else {
+                        BoundExprKind::ObjectCreation {
+                            arguments,
+                            constructor: constructor.clone(),
+                            initializer: None,
+                        }
+                    };
+                    pre.push(assign(self.temp_field(&object), BoundExpr { kind: created, ty }, span));
+                    self.initialize(&object, initializer, &|one| one, pre, routes)?;
+                    return Ok(self.temp_field(&object));
                 }
-                if arguments.iter().any(|argument| {
-                    matches!(argument.kind, BoundExprKind::Ref { .. })
-                }) {
-                    return Err(EmitError::Unsupported(
-                        "a constructor call mixing ref/out arguments with an await is not \
-                         lowered yet",
-                    ));
+                BoundExprKind::ObjectCreation {
+                    arguments,
+                    constructor: constructor.clone(),
+                    initializer: initializer.as_ref().map(|initializer| {
+                        let mut mapped = initializer.clone();
+                        for_each_value(&mut mapped, &mut |value| *value = self.map_variables(value));
+                        mapped
+                    }),
                 }
-                let arguments = self.rewrite_arguments(arguments, pre, routes, span)?;
-                BoundExpr {
-                    kind: BoundExprKind::ObjectCreation {
-                        arguments,
-                        constructor: constructor.clone(),
-                        initializer: None,
-                    },
-                    ty,
+            }
+            BoundExprKind::Binary {
+                operator: operator @ (BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr),
+                left,
+                right,
+                checked,
+            } => {
+                let left = self.expression(left, pre, routes)?;
+                if expr_contains_await(right) {
+                    let result = self.fresh_temp(&ty);
+                    pre.push(assign(self.temp_field(&result), left, span));
+                    let decided = self.temp_field(&result);
+                    let branch = self.branch(right, &result, routes, span)?;
+                    pre.push(stmt(
+                        BoundStmtKind::If {
+                            condition: if *operator == BinaryOperator::LogicalAnd { decided } else { not(decided) },
+                            then_branch: Box::new(stmt(BoundStmtKind::Block(branch), span)),
+                            else_branch: None,
+                        },
+                        span,
+                    ));
+                    return Ok(self.temp_field(&result));
+                }
+                BoundExprKind::Binary {
+                    operator: *operator,
+                    left: Box::new(left),
+                    right: Box::new(self.map_variables(right)),
+                    checked: *checked,
                 }
             }
             BoundExprKind::Binary {
@@ -1623,47 +1951,105 @@ impl Rewriter {
                 left,
                 right,
                 checked,
+            } => BoundExprKind::Binary {
+                operator: *operator,
+                left: Box::new(self.operand(left, expr_contains_await(right), pre, routes)?),
+                right: Box::new(self.expression(right, pre, routes)?),
+                checked: *checked,
+            },
+            BoundExprKind::Conditional {
+                condition,
+                when_true,
+                when_false,
             } => {
-                if matches!(operator, BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr) {
-                    return Err(EmitError::Unsupported(
-                        "an await under && or || is not lowered yet (the short-circuit branch \
-                         rewrite is not built)",
+                let condition = self.expression(condition, pre, routes)?;
+                if expr_contains_await(when_true) || expr_contains_await(when_false) {
+                    let result = self.fresh_temp(&ty);
+                    let then_branch = self.branch(when_true, &result, routes, span)?;
+                    let else_branch = self.branch(when_false, &result, routes, span)?;
+                    pre.push(stmt(
+                        BoundStmtKind::If {
+                            condition,
+                            then_branch: Box::new(stmt(BoundStmtKind::Block(then_branch), span)),
+                            else_branch: Some(Box::new(stmt(BoundStmtKind::Block(else_branch), span))),
+                        },
+                        span,
                     ));
+                    return Ok(self.temp_field(&result));
                 }
-                let left = if expr_contains_await(right) {
-                    let left = self.expression(left, pre, routes)?;
-                    self.spill(left, pre, span)?
-                } else {
-                    self.expression(left, pre, routes)?
+                BoundExprKind::Conditional {
+                    condition: Box::new(condition),
+                    when_true: Box::new(self.map_variables(when_true)),
+                    when_false: Box::new(self.map_variables(when_false)),
+                }
+            }
+            BoundExprKind::NullCoalescing { left, right } => {
+                let left = self.expression(left, pre, routes)?;
+                if expr_contains_await(right) {
+                    if self.binder.is_value_type(&ty) {
+                        return Err(EmitError::Unsupported(
+                            "an await under ?? with a value type on its left is not lowered yet",
+                        ));
+                    }
+                    let result = self.fresh_temp(&ty);
+                    pre.push(assign(self.temp_field(&result), left, span));
+                    let branch = self.branch(right, &result, routes, span)?;
+                    pre.push(stmt(
+                        BoundStmtKind::If {
+                            condition: is_null(self.temp_field(&result)),
+                            then_branch: Box::new(stmt(BoundStmtKind::Block(branch), span)),
+                            else_branch: None,
+                        },
+                        span,
+                    ));
+                    return Ok(self.temp_field(&result));
+                }
+                BoundExprKind::NullCoalescing {
+                    left: Box::new(left),
+                    right: Box::new(self.map_variables(right)),
+                }
+            }
+            BoundExprKind::Sequence { spilled, value } => {
+                let value = self.open_sequence(spilled, value, pre, routes)?;
+                return self.expression(&value, pre, routes);
+            }
+            BoundExprKind::SwitchExpression {
+                governing,
+                subject,
+                arms,
+                fallback,
+            } => {
+                let governing = self.expression(governing, pre, routes)?;
+                let arm_awaits = |arm: &BoundSwitchArm| {
+                    arm.test.iter().chain(&arm.guard).chain(core::iter::once(&arm.value)).any(expr_contains_await)
                 };
-                let right = self.expression(right, pre, routes)?;
-                BoundExpr {
-                    kind: BoundExprKind::Binary {
-                        operator: *operator,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                        checked: *checked,
-                    },
-                    ty,
+                if arms.iter().any(arm_awaits) {
+                    return self.switch_expression(governing, subject, arms, fallback.as_deref(), &ty, pre, routes);
                 }
-            }
-            BoundExprKind::Conditional { .. } => {
-                return Err(EmitError::Unsupported(
-                    "an await under a conditional (?:) is not lowered yet (the branch rewrite is \
-                     not built)",
-                ));
-            }
-            BoundExprKind::NullCoalescing { .. } => {
-                return Err(EmitError::Unsupported(
-                    "an await under a null-coalescing operator (??) is not lowered yet (the \
-                     branch rewrite is not built)",
-                ));
-            }
-            BoundExprKind::Sequence { .. } => {
-                return Err(EmitError::Unsupported(
-                    "an await under a lifted operator is not lowered yet (its operands spill to \
-                     locals, which do not survive a suspension)",
-                ));
+                let mapped = self.map_variables(&BoundExpr {
+                    kind: BoundExprKind::SwitchExpression {
+                        governing: Box::new(int_expr(0)),
+                        subject: subject.clone(),
+                        arms: arms.clone(),
+                        fallback: fallback.clone(),
+                    },
+                    ty: ty.clone(),
+                });
+                let BoundExprKind::SwitchExpression {
+                    subject,
+                    arms,
+                    fallback,
+                    ..
+                } = mapped.kind
+                else {
+                    return Err(EmitError::Unsupported("a switch expression that did not map to one"));
+                };
+                BoundExprKind::SwitchExpression {
+                    governing: Box::new(governing),
+                    subject,
+                    arms,
+                    fallback,
+                }
             }
             BoundExprKind::Assignment {
                 operator,
@@ -1671,126 +2057,444 @@ impl Rewriter {
                 value,
                 checked,
             } => {
-                if *operator != AssignmentOperator::Assign {
-                    return Err(EmitError::Unsupported(
-                        "an await on the right of a compound assignment is not lowered yet",
+                let keep = expr_contains_await(value);
+                let target = self.variable(target, keep, pre, routes)?;
+                if keep && *operator != AssignmentOperator::Assign {
+                    let copy = self.fresh_temp(&target.ty);
+                    pre.push(assign(self.temp_field(&copy), target.clone(), span));
+                    let value = self.expression(value, pre, routes)?;
+                    pre.push(stmt(
+                        BoundStmtKind::Expression(BoundExpr {
+                            kind: BoundExprKind::Assignment {
+                                operator: *operator,
+                                target: Box::new(self.temp_field(&copy)),
+                                value: Box::new(value),
+                                checked: *checked,
+                            },
+                            ty: ty.clone(),
+                        }),
+                        span,
                     ));
-                }
-                let target_ok = match &target.kind {
-                    BoundExprKind::Local(_) => true,
-                    BoundExprKind::FieldAccess { receiver, .. } => {
-                        matches!(receiver.kind, BoundExprKind::This)
+                    BoundExprKind::Assignment {
+                        operator: AssignmentOperator::Assign,
+                        target: Box::new(target),
+                        value: Box::new(self.temp_field(&copy)),
+                        checked: *checked,
                     }
-                    _ => false,
-                };
-                if !target_ok {
-                    return Err(EmitError::Unsupported(
-                        "an await on the right of this assignment target is not lowered yet",
-                    ));
-                }
-                let value = self.expression(value, pre, routes)?;
-                let target = self.expression(target, pre, routes)?;
-                BoundExpr {
-                    kind: BoundExprKind::Assignment {
+                } else {
+                    BoundExprKind::Assignment {
                         operator: *operator,
                         target: Box::new(target),
-                        value: Box::new(value),
+                        value: Box::new(self.expression(value, pre, routes)?),
                         checked: *checked,
-                    },
-                    ty,
+                    }
                 }
             }
             BoundExprKind::Conversion {
                 operand,
                 conversion,
+            } => BoundExprKind::Conversion {
+                operand: Box::new(self.expression(operand, pre, routes)?),
+                conversion: conversion.clone(),
+            },
+            BoundExprKind::Cast { operand, checked } => BoundExprKind::Cast {
+                operand: Box::new(self.expression(operand, pre, routes)?),
+                checked: *checked,
+            },
+            BoundExprKind::Checked(operand) => BoundExprKind::Checked(Box::new(self.expression(operand, pre, routes)?)),
+            BoundExprKind::Unchecked(operand) => {
+                BoundExprKind::Unchecked(Box::new(self.expression(operand, pre, routes)?))
+            }
+            BoundExprKind::Throw(operand) => BoundExprKind::Throw(Box::new(self.expression(operand, pre, routes)?)),
+            BoundExprKind::TypeTest {
+                operation,
+                operand,
+                target,
+                declares,
             } => {
                 let operand = self.expression(operand, pre, routes)?;
-                BoundExpr {
-                    kind: BoundExprKind::Conversion {
-                        operand: Box::new(operand),
-                        conversion: conversion.clone(),
-                    },
-                    ty,
-                }
-            }
-            BoundExprKind::Cast { operand, checked } => {
-                let operand = self.expression(operand, pre, routes)?;
-                BoundExpr {
-                    kind: BoundExprKind::Cast {
-                        operand: Box::new(operand),
-                        checked: *checked,
-                    },
-                    ty,
-                }
+                return Ok(self.type_test(*operation, operand, target, declares.as_ref(), &ty));
             }
             BoundExprKind::Unary {
                 operator,
                 operand,
                 checked,
-            } => {
-                let operand = self.expression(operand, pre, routes)?;
-                BoundExpr {
-                    kind: BoundExprKind::Unary {
-                        operator: *operator,
-                        operand: Box::new(operand),
-                        checked: *checked,
-                    },
-                    ty,
-                }
-            }
-            BoundExprKind::ElementAccess { receiver, indices } => {
-                let receiver = if indices.iter().any(expr_contains_await) {
-                    let receiver = self.expression(receiver, pre, routes)?;
-                    self.spill(receiver, pre, span)?
-                } else {
-                    self.expression(receiver, pre, routes)?
-                };
-                let indices = self.rewrite_arguments(indices, pre, routes, span)?;
-                BoundExpr {
-                    kind: BoundExprKind::ElementAccess {
-                        receiver: Box::new(receiver),
-                        indices,
-                    },
-                    ty,
-                }
-            }
+            } => BoundExprKind::Unary {
+                operator: *operator,
+                operand: Box::new(match operator {
+                    UnaryOperator::PreIncrement | UnaryOperator::PreDecrement => {
+                        self.variable(operand, false, pre, routes)?
+                    }
+                    _ => self.expression(operand, pre, routes)?,
+                }),
+                checked: *checked,
+            },
+            BoundExprKind::Postfix {
+                operator,
+                operand,
+                step,
+                checked,
+            } => BoundExprKind::Postfix {
+                operator: *operator,
+                operand: Box::new(self.variable(operand, false, pre, routes)?),
+                step: step.clone(),
+                checked: *checked,
+            },
+            BoundExprKind::FieldAccess { .. }
+            | BoundExprKind::PropertyAccess { .. }
+            | BoundExprKind::ElementAccess { .. } => return self.variable(expr, false, pre, routes),
             BoundExprKind::ArrayCreation { lengths, elements } => {
-                let lengths = self.rewrite_arguments(lengths, pre, routes, span)?;
-                let elements = self.rewrite_arguments(elements, pre, routes, span)?;
-                BoundExpr {
-                    kind: BoundExprKind::ArrayCreation { lengths, elements },
-                    ty,
+                let keep = elements.iter().any(expr_contains_await);
+                BoundExprKind::ArrayCreation {
+                    lengths: self.operands(lengths, keep, pre, routes)?,
+                    elements: self.operands(elements, false, pre, routes)?,
                 }
             }
+            BoundExprKind::DelegateCreation {
+                delegate_type,
+                target,
+                receiver,
+                virtual_slot,
+            } => BoundExprKind::DelegateCreation {
+                delegate_type: delegate_type.clone(),
+                target: target.clone(),
+                receiver: match receiver {
+                    Some(receiver) => Some(Box::new(self.expression(receiver, pre, routes)?)),
+                    None => None,
+                },
+                virtual_slot: *virtual_slot,
+            },
             _ => {
                 return Err(EmitError::Unsupported(
                     "an await under this expression form is not lowered yet",
                 ));
             }
         };
-        Ok(rewritten)
+        Ok(BoundExpr { kind, ty })
     }
 
-    /// Rewrites an argument list with order-preserving spills: an argument BEFORE one that
-    /// contains an await is materialized into a temp field first.
-    fn rewrite_arguments(
+    /// Rewrites an expression that names a variable: an assignment's target, a `ref` argument, the receiver of a value
+    /// type's member. With `keep` an await follows, so what leads to the variable is evaluated into fields now -- an
+    /// array and its indices, the object that holds a field -- and the variable is reached through them afterwards.
+    fn variable(
         &mut self,
-        arguments: &[BoundExpr],
+        expr: &BoundExpr,
+        keep: bool,
         pre: &mut Vec<BoundStmt>,
         routes: &mut Vec<AwaitRoute>,
-        span: Span,
+    ) -> Result<BoundExpr, EmitError> {
+        let kind = match &expr.kind {
+            BoundExprKind::Local(_) | BoundExprKind::This => return Ok(self.map_variables(expr)),
+            BoundExprKind::FieldAccess {
+                receiver,
+                name,
+                field,
+            } => BoundExprKind::FieldAccess {
+                receiver: Box::new(self.receiver(receiver, keep, pre, routes)?),
+                name: name.clone(),
+                field: field.clone(),
+            },
+            BoundExprKind::PropertyAccess {
+                receiver,
+                declaring_type,
+                setter_declaring_type,
+                getter_instantiation,
+                setter_instantiation,
+                name,
+            } => BoundExprKind::PropertyAccess {
+                receiver: Box::new(self.receiver(receiver, keep, pre, routes)?),
+                declaring_type: declaring_type.clone(),
+                setter_declaring_type: setter_declaring_type.clone(),
+                getter_instantiation: getter_instantiation.clone(),
+                setter_instantiation: setter_instantiation.clone(),
+                name: name.clone(),
+            },
+            BoundExprKind::ElementAccess { receiver, indices } => {
+                let keep_receiver = keep || indices.iter().any(expr_contains_await);
+                BoundExprKind::ElementAccess {
+                    receiver: Box::new(self.operand(receiver, keep_receiver, pre, routes)?),
+                    indices: self.operands(indices, keep, pre, routes)?,
+                }
+            }
+            BoundExprKind::IndexerAccess {
+                receiver,
+                indices,
+                setter,
+            } => {
+                let keep_receiver = keep || indices.iter().any(expr_contains_await);
+                BoundExprKind::IndexerAccess {
+                    receiver: Box::new(self.receiver(receiver, keep_receiver, pre, routes)?),
+                    indices: self.operands(indices, keep, pre, routes)?,
+                    setter: setter.clone(),
+                }
+            }
+            _ => return self.operand(expr, keep, pre, routes),
+        };
+        Ok(BoundExpr {
+            kind,
+            ty: expr.ty.clone(),
+        })
+    }
+
+    /// Rewrites the receiver of a member. A value type's member works on the variable itself, not on a copy of its
+    /// value, so that receiver stays a variable.
+    fn receiver(
+        &mut self,
+        receiver: &BoundExpr,
+        keep: bool,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+    ) -> Result<BoundExpr, EmitError> {
+        match &receiver.kind {
+            BoundExprKind::TypeReference(_) | BoundExprKind::NamespaceReference(_) | BoundExprKind::Base => {
+                Ok(self.map_variables(receiver))
+            }
+            _ if self.binder.is_value_type(&receiver.ty) => self.variable(receiver, keep, pre, routes),
+            _ => self.operand(receiver, keep, pre, routes),
+        }
+    }
+
+    /// Rewrites an operand, and with `keep` evaluates it into a field now, because an await follows it.
+    fn operand(
+        &mut self,
+        expr: &BoundExpr,
+        keep: bool,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+    ) -> Result<BoundExpr, EmitError> {
+        let value = self.expression(expr, pre, routes)?;
+        if keep {
+            self.spill(value, pre, Span::empty_at(0))
+        } else {
+            Ok(value)
+        }
+    }
+
+    /// Rewrites operands that are evaluated left to right, keeping each one that an await follows: one in a later
+    /// operand, or with `keep_all` one after them all. A `ref` or `out` argument keeps what names its variable.
+    fn operands(
+        &mut self,
+        operands: &[BoundExpr],
+        keep_all: bool,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
     ) -> Result<Vec<BoundExpr>, EmitError> {
-        let mut rewritten = Vec::with_capacity(arguments.len());
-        for (index, argument) in arguments.iter().enumerate() {
-            let later_awaits = arguments[index + 1..].iter().any(expr_contains_await);
-            let value = self.expression(argument, pre, routes)?;
-            rewritten.push(if later_awaits {
-                self.spill(value, pre, span)?
-            } else {
-                value
+        let mut rewritten = Vec::with_capacity(operands.len());
+        for (index, operand) in operands.iter().enumerate() {
+            let keep = keep_all || operands[index + 1..].iter().any(expr_contains_await);
+            rewritten.push(match &operand.kind {
+                BoundExprKind::Ref {
+                    out,
+                    operand: variable,
+                } => BoundExpr {
+                    kind: BoundExprKind::Ref {
+                        out: *out,
+                        operand: Box::new(self.variable(variable, keep, pre, routes)?),
+                    },
+                    ty: operand.ty.clone(),
+                },
+                _ => self.operand(operand, keep, pre, routes)?,
             });
         }
         Ok(rewritten)
+    }
+
+    /// The statements that evaluate `value` and store it in the field `result`. A throw expression stores nothing.
+    fn branch(
+        &mut self,
+        value: &BoundExpr,
+        result: &Box<str>,
+        routes: &mut Vec<AwaitRoute>,
+        span: Span,
+    ) -> Result<Vec<BoundStmt>, EmitError> {
+        let mut branch = Vec::new();
+        if let BoundExprKind::Throw(exception) = &value.kind {
+            let exception = self.expression(exception, &mut branch, routes)?;
+            branch.push(stmt(BoundStmtKind::Throw(Some(exception)), span));
+        } else {
+            let value = self.expression(value, &mut branch, routes)?;
+            branch.push(assign(self.temp_field(result), value, span));
+        }
+        Ok(branch)
+    }
+
+    /// Keeps a sequence's operands in fields, in order, and answers its value with each one read from there. The value
+    /// is not rewritten yet.
+    fn open_sequence(
+        &mut self,
+        spilled: &[BoundExpr],
+        value: &BoundExpr,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+    ) -> Result<BoundExpr, EmitError> {
+        let mut temps = Vec::with_capacity(spilled.len());
+        for operand in spilled {
+            if matches!(operand.kind, BoundExprKind::Ref { .. }) {
+                return Err(EmitError::Unsupported(
+                    "an await beside an address the compiler holds is not lowered yet",
+                ));
+            }
+            let kept = self.operand(operand, true, pre, routes)?;
+            temps.push(match kept.kind {
+                BoundExprKind::FieldAccess { name, .. } => BoundExprKind::Local(name),
+                kind => kind,
+            });
+        }
+        Ok(with_temps(value, &temps))
+    }
+
+    /// A switch expression with an await in an arm: each arm is an `if` around its own awaits, and the one that runs
+    /// stores the value and leaves.
+    #[allow(clippy::too_many_arguments)]
+    fn switch_expression(
+        &mut self,
+        governing: BoundExpr,
+        subject: &Box<str>,
+        arms: &[BoundSwitchArm],
+        fallback: Option<&BoundExpr>,
+        ty: &TypeSymbol,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+    ) -> Result<BoundExpr, EmitError> {
+        let span = Span::empty_at(0);
+        let result = self.fresh_temp(ty);
+        let end = self.fresh_label();
+        self.scopes.push(BTreeMap::new());
+        let governed = self.fresh_temp(&governing.ty);
+        self.bind_name(subject, Some(governed.clone()));
+        pre.push(assign(self.temp_field(&governed), governing, span));
+        for arm in arms {
+            self.scopes.push(BTreeMap::new());
+            self.declare_expression_variables(arm.test.iter().chain(&arm.guard).chain(core::iter::once(&arm.value)));
+            let mut tested = Vec::new();
+            let mut guarded = Vec::new();
+            let test = match &arm.test {
+                Some(test) => Some(self.expression(test, pre, routes)?),
+                None => None,
+            };
+            let guard = match &arm.guard {
+                Some(guard) => Some(self.expression(guard, &mut tested, routes)?),
+                None => None,
+            };
+            guarded.append(&mut self.branch(&arm.value, &result, routes, span)?);
+            guarded.push(stmt(BoundStmtKind::Goto(end.clone()), span));
+            let when = |condition: Option<BoundExpr>, then: Vec<BoundStmt>| match condition {
+                Some(condition) => vec![stmt(
+                    BoundStmtKind::If {
+                        condition,
+                        then_branch: Box::new(stmt(BoundStmtKind::Block(then), span)),
+                        else_branch: None,
+                    },
+                    span,
+                )],
+                None => then,
+            };
+            tested.append(&mut when(guard, guarded));
+            pre.append(&mut when(test, tested));
+            self.scopes.pop();
+        }
+        if let Some(fallback) = fallback {
+            pre.append(&mut self.branch(fallback, &result, routes, span)?);
+        }
+        pre.push(labeled(end, span));
+        self.scopes.pop();
+        Ok(self.temp_field(&result))
+    }
+
+    /// Stores the values of an initializer that holds an await into the object in the field `object`, each by a
+    /// statement of its own. `under` puts one member's initializer back below the value-type members that lead to it.
+    fn initialize(
+        &mut self,
+        object: &Box<str>,
+        initializer: &BoundInitializer,
+        under: &dyn Fn(BoundInitializer) -> BoundInitializer,
+        pre: &mut Vec<BoundStmt>,
+        routes: &mut Vec<AwaitRoute>,
+    ) -> Result<(), EmitError> {
+        let span = Span::empty_at(0);
+        let mut stores: Vec<BoundInitializer> = Vec::new();
+        let count = match initializer {
+            BoundInitializer::Object(members) => members.len(),
+            BoundInitializer::Collection(elements) => elements.len(),
+        };
+        for index in 0..count {
+            match initializer {
+                BoundInitializer::Object(members) => {
+                    let mut member = members[index].clone();
+                    match &members[index].value {
+                        BoundMemberInitializerValue::Expression(value) => {
+                            let value = self.expression(value, pre, routes)?;
+                            member.value = BoundMemberInitializerValue::Expression(value);
+                            stores.push(BoundInitializer::Object(vec![member]));
+                        }
+                        BoundMemberInitializerValue::Nested(nested) => {
+                            if let Some(read) = self.read_member(object, &member) {
+                                let inner = self.fresh_temp(&read.ty);
+                                pre.push(assign(self.temp_field(&inner), read, span));
+                                self.initialize(&inner, nested, &|one| one, pre, routes)?;
+                            } else {
+                                let below = |one: BoundInitializer| {
+                                    let mut member = member.clone();
+                                    member.value = BoundMemberInitializerValue::Nested(one);
+                                    under(BoundInitializer::Object(vec![member]))
+                                };
+                                self.initialize(object, nested, &below, pre, routes)?;
+                            }
+                        }
+                    }
+                }
+                BoundInitializer::Collection(elements) => {
+                    let mut element = elements[index].clone();
+                    element.arguments = self.operands(&elements[index].arguments, false, pre, routes)?;
+                    stores.push(BoundInitializer::Collection(vec![element]));
+                }
+            }
+            for one in stores.drain(..) {
+                pre.push(stmt(
+                    BoundStmtKind::Expression(BoundExpr {
+                        kind: BoundExprKind::Initialize {
+                            target: Box::new(self.temp_field(object)),
+                            initializer: under(one),
+                        },
+                        ty: TypeSymbol::Special(SpecialType::Void),
+                    }),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A read of a member that a nested initializer stores into, when the member holds an object. `None` for a field of
+    /// a value type, whose own storage the nested initializer writes.
+    fn read_member(&self, object: &Box<str>, member: &BoundMemberInitializer) -> Option<BoundExpr> {
+        let receiver = Box::new(self.temp_field(object));
+        match &member.target {
+            BoundInitializerTarget::Field(field) if !self.binder.is_value_type(&field.ty) => Some(BoundExpr {
+                kind: BoundExprKind::FieldAccess {
+                    receiver,
+                    name: field.name.clone(),
+                    field: Some(field.clone()),
+                },
+                ty: field.ty.clone(),
+            }),
+            BoundInitializerTarget::Property {
+                setter_declaring_type,
+                ty,
+                instantiation,
+            } => Some(BoundExpr {
+                kind: BoundExprKind::PropertyAccess {
+                    receiver,
+                    declaring_type: setter_declaring_type.clone(),
+                    setter_declaring_type: setter_declaring_type.clone(),
+                    getter_instantiation: instantiation.clone(),
+                    setter_instantiation: None,
+                    name: member.name.clone(),
+                },
+                ty: ty.clone(),
+            }),
+            _ => None,
+        }
     }
 
     /// Materializes `value` into a fresh hoisted temp, returning the field read. A literal is
@@ -1808,6 +2512,11 @@ impl Rewriter {
         if ty.is_void() || ty.is_error() {
             return Err(EmitError::Unsupported(
                 "a valueless operand beside an await is not lowered yet",
+            ));
+        }
+        if matches!(ty, TypeSymbol::ByRef(_)) || self.binder.type_is_by_ref_like(&ty) {
+            return Err(EmitError::Unsupported(
+                "a value of a ref struct type, such as a span, cannot be kept across an await",
             ));
         }
         let name = self.fresh_temp(&ty);
@@ -1963,11 +2672,15 @@ impl Rewriter {
             },
             span,
         );
+        // The standard evaluates `((a) as INotifyCompletion).OnCompleted(r)`, which registers a copy of a struct
+        // awaiter, and `(a).GetResult()` on the awaiter itself (ECMA-334 5th ed 12.8.8.4, Run-time evaluation of await
+        // expressions). The resumed run clears the awaiter's field while `OnCompleted` may still be running.
+        let copy = self.awaiter_local(&awaiter_ty);
         let register = stmt(
             BoundStmtKind::Expression(call(
-                awaiter_field(),
+                copy.clone(),
                 on_completed.clone(),
-                vec![action_field()],
+                vec![field_access(&self.machine, self.machine_this(), ACTION, &action_symbol())],
             )),
             span,
         );
@@ -1983,9 +2696,13 @@ impl Rewriter {
                 },
                 then_branch: Box::new(stmt(
                     BoundStmtKind::Block(vec![
-                        self.set_state(index as i64, span),
+                        assign(self.state_field(), int_expr(index as i64), span),
                         ensure_action,
+                        assign(copy, awaiter_field(), span),
                         register,
+                        // The method is suspended only when its registration has returned: an exception from
+                        // `OnCompleted` leaves through the method's own handlers.
+                        assign(state_local(), int_expr(index as i64), span),
                         stmt(BoundStmtKind::Return(None), span),
                     ]),
                     span,
@@ -2002,7 +2719,7 @@ impl Rewriter {
             },
             span,
         ));
-        pre.push(self.set_state(-1, span));
+        pre.push(self.set_running(span));
         routes.push(AwaitRoute {
             index,
             target: resume_label(index),
@@ -2011,34 +2728,175 @@ impl Rewriter {
         Ok(call(awaiter_field(), get_result.clone(), Vec::new()))
     }
 
-    /// Maps every `Local`/`This` leaf of an await-free expression to its machine field,
-    /// rebuilding nothing else. `Base` refuses -- the machine has no base to reach through.
-    fn map_variables(&mut self, expr: &BoundExpr) -> Result<BoundExpr, EmitError> {
-        let mut error: Option<EmitError> = None;
-        let rewritten = map_expr(expr, &mut |leaf| match &leaf.kind {
-            BoundExprKind::Local(name) if self.hoisted.contains_key(name) => {
-                let ty = self.hoisted.get(name).cloned().unwrap_or(TypeSymbol::Error);
-                Some(field_access(&self.machine, self.machine_this(), name, &ty))
+    /// Rewrites an expression without an await: each variable is read from its field, and `this` and `base` from the
+    /// field that holds the method's object.
+    fn map_variables(&self, expr: &BoundExpr) -> BoundExpr {
+        self.map_unless(expr, &BTreeSet::new())
+    }
+
+    /// [`Rewriter::map_variables`], leaving alone the variables in `slots`, which a switch expression's arm declares
+    /// and which live in IL slots because the whole switch expression runs without an await.
+    fn map_unless(&self, expr: &BoundExpr, slots: &BTreeSet<Box<str>>) -> BoundExpr {
+        map_expr(expr, &mut |node| match &node.kind {
+            BoundExprKind::Local(name) if !slots.contains(name) => {
+                Some(self.temp_field(self.field_of(name)?))
             }
-            BoundExprKind::This if !self.is_static => Some(field_access(
-                &self.machine,
-                self.machine_this(),
-                THIS_FIELD,
-                &leaf.ty,
-            )),
-            BoundExprKind::Base => {
-                if error.is_none() {
-                    error = Some(EmitError::Unsupported(
-                        "a base access in an async method is not lowered yet",
-                    ));
-                }
-                None
+            BoundExprKind::This if !self.is_static => Some(self.enclosing_instance()),
+            BoundExprKind::Base if !self.is_static => Some(BoundExpr {
+                kind: BoundExprKind::BaseOf(Box::new(self.enclosing_instance())),
+                ty: node.ty.clone(),
+            }),
+            BoundExprKind::TypeTest {
+                operation,
+                operand,
+                target,
+                declares: Some(name),
+            } if !slots.contains(name) => {
+                let operand = self.map_unless(operand, slots);
+                Some(self.type_test(*operation, operand, target, Some(name), &node.ty))
+            }
+            BoundExprKind::SwitchExpression {
+                governing,
+                subject,
+                arms,
+                fallback,
+            } => {
+                let arms = arms
+                    .iter()
+                    .map(|arm| {
+                        let mut slots = slots.clone();
+                        for part in arm.test.iter().chain(&arm.guard).chain(core::iter::once(&arm.value)) {
+                            expression_variables(part, &mut |name, ty, is_out| {
+                                let hoisted = self.field_of(name).and_then(|field| self.hoisted.get(field));
+                                if !is_out || hoisted != Some(ty) {
+                                    slots.insert(name.clone());
+                                }
+                            });
+                        }
+                        BoundSwitchArm {
+                            test: arm.test.as_ref().map(|test| self.map_unless(test, &slots)),
+                            guard: arm.guard.as_ref().map(|guard| self.map_unless(guard, &slots)),
+                            value: self.map_unless(&arm.value, &slots),
+                        }
+                    })
+                    .collect();
+                Some(BoundExpr {
+                    kind: BoundExprKind::SwitchExpression {
+                        governing: Box::new(self.map_unless(governing, slots)),
+                        subject: subject.clone(),
+                        arms,
+                        fallback: fallback.as_ref().map(|fallback| Box::new(self.map_unless(fallback, slots))),
+                    },
+                    ty: node.ty.clone(),
+                })
             }
             _ => None,
-        });
-        match error {
-            Some(error) => Err(error),
-            None => Ok(rewritten),
+        })
+    }
+
+    /// Test the rewritten operand and copy the slot to the state machine
+    /// field on a match.
+    fn type_test(
+        &self,
+        operation: TypeTestOperation,
+        operand: BoundExpr,
+        target: &TypeSymbol,
+        declares: Option<&Box<str>>,
+        ty: &TypeSymbol,
+    ) -> BoundExpr {
+        let field = declares.and_then(|name| self.field_of(name));
+        let slot: Option<Box<str>> = match field {
+            Some(field) => Some(format!("<>p__{field}").into()),
+            None => declares.cloned(),
+        };
+        let test = BoundExpr {
+            kind: BoundExprKind::TypeTest {
+                operation,
+                operand: Box::new(operand),
+                target: target.clone(),
+                declares: slot.clone(),
+            },
+            ty: ty.clone(),
+        };
+        let (Some(field), Some(slot)) = (field, slot) else {
+            return test;
+        };
+        let store = BoundExpr {
+            kind: BoundExprKind::Assignment {
+                operator: AssignmentOperator::Assign,
+                target: Box::new(self.temp_field(field)),
+                value: Box::new(BoundExpr {
+                    kind: BoundExprKind::Local(slot),
+                    ty: target.clone(),
+                }),
+                checked: false,
+            },
+            ty: target.clone(),
+        };
+        crate::lambdalower::store_pattern_on_match(test, store)
+    }
+}
+
+/// `value == null`
+fn is_null(value: BoundExpr) -> BoundExpr {
+    BoundExpr {
+        kind: BoundExprKind::Binary {
+            operator: BinaryOperator::Equal,
+            left: Box::new(value),
+            right: Box::new(BoundExpr {
+                kind: BoundExprKind::Literal(Literal::Null),
+                ty: TypeSymbol::Special(SpecialType::Null),
+            }),
+            checked: false,
+        },
+        ty: TypeSymbol::Special(SpecialType::Boolean),
+    }
+}
+
+/// A sequence's `value` with each of its temporaries replaced by the expression in `temps` that keeps it. A nested
+/// sequence's operands may name them too; its value names its own.
+fn with_temps(value: &BoundExpr, temps: &[BoundExprKind]) -> BoundExpr {
+    map_expr(value, &mut |node| match &node.kind {
+        BoundExprKind::Temp(index) => temps.get(*index as usize).map(|kept| BoundExpr {
+            kind: kept.clone(),
+            ty: node.ty.clone(),
+        }),
+        BoundExprKind::Sequence { spilled, value } => Some(BoundExpr {
+            kind: BoundExprKind::Sequence {
+                spilled: spilled.iter().map(|operand| with_temps(operand, temps)).collect(),
+                value: value.clone(),
+            },
+            ty: node.ty.clone(),
+        }),
+        _ => None,
+    })
+}
+
+/// [`map_expr`] over the values of an object or collection initializer.
+fn map_initializer(
+    initializer: &BoundInitializer,
+    replace: &mut dyn FnMut(&BoundExpr) -> Option<BoundExpr>,
+) -> BoundInitializer {
+    let mut mapped = initializer.clone();
+    for_each_value(&mut mapped, &mut |value| *value = map_expr(value, replace));
+    mapped
+}
+
+/// Calls `f` on each value an initializer stores, in order.
+fn for_each_value(initializer: &mut BoundInitializer, f: &mut dyn FnMut(&mut BoundExpr)) {
+    match initializer {
+        BoundInitializer::Object(members) => {
+            for member in members {
+                match &mut member.value {
+                    BoundMemberInitializerValue::Expression(value) => f(value),
+                    BoundMemberInitializerValue::Nested(nested) => for_each_value(nested, f),
+                }
+            }
+        }
+        BoundInitializer::Collection(elements) => {
+            for argument in elements.iter_mut().flat_map(|element| &mut element.arguments) {
+                f(argument);
+            }
         }
     }
 }
@@ -2051,6 +2909,9 @@ pub(crate) fn map_expr(expr: &BoundExpr, replace: &mut dyn FnMut(&BoundExpr) -> 
     }
     let ty = expr.ty.clone();
     let kind = match &expr.kind {
+        BoundExprKind::PatternTest(test) => BoundExprKind::PatternTest(Box::new(
+            test.map_children(|part| map_expr(part, replace)),
+        )),
         BoundExprKind::Ref { out, operand } => BoundExprKind::Ref {
             out: *out,
             operand: Box::new(map_expr(operand, replace)),
@@ -2181,8 +3042,18 @@ pub(crate) fn map_expr(expr: &BoundExpr, replace: &mut dyn FnMut(&BoundExpr) -> 
                 .map(|argument| map_expr(argument, replace))
                 .collect(),
             constructor: constructor.clone(),
-            initializer: initializer.clone(),
+            initializer: initializer
+                .as_ref()
+                .map(|initializer| map_initializer(initializer, replace)),
         },
+        BoundExprKind::Initialize {
+            target,
+            initializer,
+        } => BoundExprKind::Initialize {
+            target: Box::new(map_expr(target, replace)),
+            initializer: map_initializer(initializer, replace),
+        },
+        BoundExprKind::BaseOf(instance) => BoundExprKind::BaseOf(Box::new(map_expr(instance, replace))),
         BoundExprKind::DelegateCreation {
             delegate_type,
             target,
@@ -2307,6 +3178,7 @@ pub(crate) fn map_expr(expr: &BoundExpr, replace: &mut dyn FnMut(&BoundExpr) -> 
         | BoundExprKind::SizeOf(_)
         | BoundExprKind::DefaultValue(_)
         | BoundExprKind::ArgListValue
+        | BoundExprKind::OmittedCall(_)
         | BoundExprKind::Error => expr.kind.clone(),
     };
     BoundExpr { kind, ty }

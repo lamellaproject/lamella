@@ -8,7 +8,6 @@ family = "same54"
 sources = [
     "SAM D5x/E5x Family Data Sheet DS60001507F Table 6-1 (Multiplexed Peripheral Signals), whose column letters A to N are the function selection and whose cells name the instance and signal each reaches",
     "DS60001507F Table 6-8 (SERCOM I2C Pinout), which lists the pads with I2C support per package -- used as corroboration for the I2C rows below, never as their source",
-    "SAM E54 Xplained Pro user guide DS70005321A Table 5-1, which names the peripheral behind each extension-header position -- used as corroboration for the rows below, never as their source",
 ]
 
 # The function letter is a column of Table 6-1 and the columns are not interchangeable. Column C
@@ -59,7 +58,7 @@ instance = "adc1"
 signal = "ain6"
 source = "DS60001507F Table 6-1 (Multiplexed Peripheral Signals), the PB04 row: the function B cell is ADC1/AIN[6]."
 
-# ---- SERCOM5 IOSET 1: the pads the SAM E51 Curiosity Nano wires its debugger UART to -------------
+# ---- SERCOM5 IOSET 1, on PB16 and PB17 -----------------------------------------------------------
 #
 # The same instance this table already reaches by another route. SERCOM5 is already here on PA22 and
 # PA23 in column D, which is Table 6-15's IOSET 2. These two rows are IOSET 1 of the same instance,

@@ -1,9 +1,16 @@
 //! The realm as constant data: 464 objects and their properties, read where they lie.
+//!
+//! This file is generated. To change the realm, change its installers, then run this crate's
+//! tests with `LAMELLA_JS_REALM_REWRITE` set to write this file again. Without that variable,
+//! the tests build an object from every descriptor here and compare it, field by field, with
+//! the object the installers build. Each of the 367 strings below is stored once, however many
+//! keys and values in the realm use it.
 
 use crate::object::{Callable, Property, PropertyKey, PropertyKind, ResidentObject};
 use crate::string_value::JsString;
 use crate::value::{JsValue, ObjectId, SymbolId};
 
+// Every string key and string value in the realm, each stored once.
 
 static T0_HASOWNPROPERTY: [u16; 14] = [0x0068, 0x0061, 0x0073, 0x004F, 0x0077, 0x006E, 0x0050, 0x0072, 0x006F, 0x0070, 0x0065, 0x0072, 0x0074, 0x0079];
 static T1_PROPERTYISENUMERABLE: [u16; 20] = [0x0070, 0x0072, 0x006F, 0x0070, 0x0065, 0x0072, 0x0074, 0x0079, 0x0049, 0x0073, 0x0045, 0x006E, 0x0075, 0x006D, 0x0065, 0x0072, 0x0061, 0x0062, 0x006C, 0x0065];
@@ -373,6 +380,7 @@ static T364_GLOBALTHIS: [u16; 10] = [0x0067, 0x006C, 0x006F, 0x0062, 0x0061, 0x0
 static T365_UNDEFINED: [u16; 9] = [0x0075, 0x006E, 0x0064, 0x0065, 0x0066, 0x0069, 0x006E, 0x0065, 0x0064];
 static T366_INFINITY: [u16; 8] = [0x0049, 0x006E, 0x0066, 0x0069, 0x006E, 0x0069, 0x0074, 0x0079];
 
+// One property table for each object that has properties.
 
 static NAMED_0: [(PropertyKey, Property); 12] = [
     (PropertyKey::from_static_units(&T0_HASOWNPROPERTY), Property { kind: PropertyKind::Data { value: JsValue::Object(ObjectId(9)), writable: true }, enumerable: false, configurable: true }),
@@ -1436,14 +1444,14 @@ static NAMED_208: [(PropertyKey, Property); 2] = [
 ];
 static NAMED_209: [(PropertyKey, Property); 45] = [
     (PropertyKey::Symbol(SymbolId(1)), Property { kind: PropertyKind::Data { value: JsValue::String(JsString::from_static_units(&T197_MATH)), writable: false }, enumerable: false, configurable: true }),
-    (PropertyKey::from_static_units(&T198_PI), Property { kind: PropertyKind::Data { value: JsValue::Number(3.141592653589793), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T199_E), Property { kind: PropertyKind::Data { value: JsValue::Number(2.718281828459045), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T200_LN2), Property { kind: PropertyKind::Data { value: JsValue::Number(0.6931471805599453), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T201_LN10), Property { kind: PropertyKind::Data { value: JsValue::Number(2.302585092994046), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T202_LOG2E), Property { kind: PropertyKind::Data { value: JsValue::Number(1.4426950408889634), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T203_LOG10E), Property { kind: PropertyKind::Data { value: JsValue::Number(0.4342944819032518), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T204_SQRT2), Property { kind: PropertyKind::Data { value: JsValue::Number(1.4142135623730951), writable: false }, enumerable: false, configurable: false }),
-    (PropertyKey::from_static_units(&T205_SQRT1_2), Property { kind: PropertyKind::Data { value: JsValue::Number(0.7071067811865476), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T198_PI), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::PI), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T199_E), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::E), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T200_LN2), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::LN_2), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T201_LN10), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::LN_10), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T202_LOG2E), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::LOG2_E), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T203_LOG10E), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::LOG10_E), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T204_SQRT2), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::SQRT_2), writable: false }, enumerable: false, configurable: false }),
+    (PropertyKey::from_static_units(&T205_SQRT1_2), Property { kind: PropertyKind::Data { value: JsValue::Number(core::f64::consts::FRAC_1_SQRT_2), writable: false }, enumerable: false, configurable: false }),
     (PropertyKey::from_static_units(&T206_POW), Property { kind: PropertyKind::Data { value: JsValue::Object(ObjectId(210)), writable: true }, enumerable: false, configurable: true }),
     (PropertyKey::from_static_units(&T207_MAX), Property { kind: PropertyKind::Data { value: JsValue::Object(ObjectId(211)), writable: true }, enumerable: false, configurable: true }),
     (PropertyKey::from_static_units(&T208_MIN), Property { kind: PropertyKind::Data { value: JsValue::Object(ObjectId(212)), writable: true }, enumerable: false, configurable: true }),
@@ -2738,6 +2746,7 @@ static NAMED_463: [(PropertyKey, Property); 50] = [
     (PropertyKey::from_static_units(&T366_INFINITY), Property { kind: PropertyKind::Data { value: JsValue::Number(f64::INFINITY), writable: false }, enumerable: false, configurable: false }),
 ];
 
+// The object descriptors, in `ObjectId` order.
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) static REALM: [ResidentObject; 464] = [

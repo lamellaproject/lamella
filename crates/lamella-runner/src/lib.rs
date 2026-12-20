@@ -533,6 +533,19 @@ pub trait FlashSink {
     fn resident_corlib(&self) -> Option<&'static [u8]> {
         None
     }
+
+    /// Whether this target keeps a deployed program across a reset -- which is what a DEPLOY asks of
+    /// it: write the artifact where the next boot finds it.
+    ///
+    /// `true`, the default, is every sink with a store that persists. A sink answering `false` has no
+    /// such store, and the deploy arm then refuses the whole deploy family (`DEPLOY_PE`,
+    /// `DEPLOY_IMAGE`, `DEPLOY_BUNDLE`, `DEPLOY_CLEAR` and `DEPLOY_STATUS`) as message types the
+    /// target does not implement, and its HELLO promises none of the deploy arm's extras. A host
+    /// reads the refusal and runs a program by LOADING it, which such a target still answers. Its
+    /// other methods are then never asked to write.
+    fn keeps_deploys(&self) -> bool {
+        true
+    }
 }
 
 /// A WINC1500 WiFi module's OWN firmware store, reachable from the firmware over the module's
@@ -1115,7 +1128,13 @@ pub fn set_board_identity(product_model: u16, chip_idcode: u32, chip_devid: u32)
 /// firmware that carries the code but declares no window would refuse every request it advertised.
 #[cfg(feature = "baked-image")]
 fn deploy_caps() -> lamella_wire::Capabilities {
-    deploy_caps_with(serve_caps(), live_window().1)
+    deploy_caps_for(true)
+}
+
+/// [`deploy_caps`] for a sink that keeps deploys or not ([`FlashSink::keeps_deploys`]).
+#[cfg(feature = "baked-image")]
+fn deploy_caps_for(keeps_deploys: bool) -> lamella_wire::Capabilities {
+    deploy_caps_with(serve_caps(), live_window().1, keeps_deploys)
 }
 
 /// The [`deploy_caps`] RULE with both inputs supplied rather than read from statics, so the
@@ -1124,11 +1143,16 @@ fn deploy_caps() -> lamella_wire::Capabilities {
 fn deploy_caps_with(
     base: lamella_wire::Capabilities,
     live_window_len: u32,
+    keeps_deploys: bool,
 ) -> lamella_wire::Capabilities {
     let live = if live_window_len == 0 { 0 } else { lamella_wire::Capabilities::LIVE_MEMORY };
-    let deploy = lamella_wire::Capabilities::DEBUG_BOOT_DEPLOYED
-        | lamella_wire::Capabilities::DEPLOY_PREFIX_CRC
-        | lamella_wire::Capabilities::EXEC_NO_RESET;
+    let deploy = if keeps_deploys {
+        lamella_wire::Capabilities::DEBUG_BOOT_DEPLOYED
+            | lamella_wire::Capabilities::DEPLOY_PREFIX_CRC
+            | lamella_wire::Capabilities::EXEC_NO_RESET
+    } else {
+        0
+    };
     lamella_wire::Capabilities(base.0 | deploy | live)
 }
 
@@ -3131,6 +3155,22 @@ fn serve_deploy_frame(
 ) -> Result<Served, TransportError> {
     use lamella_wire::msg::{CHUNK_HEADER_LEN, xfer};
     note_resident_corlib(flash.resident_corlib());
+    let keeps_deploys = flash.keeps_deploys();
+    if !keeps_deploys
+        && matches!(
+            frame.msg_type,
+            deploy::DEPLOY_PE
+                | deploy::DEPLOY_IMAGE
+                | deploy::DEPLOY_BUNDLE
+                | deploy::DEPLOY_CLEAR
+                | deploy::DEPLOY_STATUS
+        )
+    {
+        let refusal = lamella_wire::error::unknown_message_type(frame.msg_type);
+        transport.send(lamella_wire::msg::ERROR, frame.seq, &refusal)?;
+        return Ok(Served::Handled);
+    }
+    let caps = deploy_caps_for(keeps_deploys);
     match frame.msg_type {
         deploy::DEPLOY_PE | deploy::DEPLOY_IMAGE | deploy::DEPLOY_BUNDLE => {
             let payload = &frame.payload;
@@ -3209,7 +3249,7 @@ fn serve_deploy_frame(
                     flash.image_slice(),
                     flash.resident_corlib(),
                     frame.seq,
-                    deploy_caps(),
+                    caps,
                     configure,
                 )?;
                 return Ok(Served::Handled);
@@ -3223,16 +3263,16 @@ fn serve_deploy_frame(
                     flash.image_slice(),
                     flash.resident_corlib(),
                     configure,
-                    deploy_caps(),
+                    caps,
                 )?;
                 return Ok(Served::Handled);
             }
             return Ok(Served::RunRequested);
         }
         exec::EXEC => {
-            exec_loaded(transport, &frame, flash.resident_corlib(), configure, load, deploy_caps())?;
+            exec_loaded(transport, &frame, flash.resident_corlib(), configure, load, caps)?;
         }
-        lamella_wire::msg::HELLO => hello_reply_caps(transport, &frame, deploy_caps())?,
+        lamella_wire::msg::HELLO => hello_reply_caps(transport, &frame, caps)?,
         live::LIVE_READ | live::LIVE_WRITE => {
             lamella_debug_agent::serve_live_frame(
                     transport,
@@ -3241,7 +3281,7 @@ fn serve_deploy_frame(
                     &mut lamella_debug_agent::TargetMemory,
                 )?;
         }
-        _ => serve_frame_baked(transport, frame, flash.resident_corlib(), configure, residence, load, deploy_caps())?,
+        _ => serve_frame_baked(transport, frame, flash.resident_corlib(), configure, residence, load, caps)?,
     }
     Ok(Served::Handled)
 }
@@ -3560,9 +3600,10 @@ const SUBMISSION_HEADROOM: usize = 8192;
 /// probe BEFORE the first allocation converts that into a refusal the session survives.
 ///
 /// Deliberately asks the allocator rather than probing it with a trial allocation: the device heap
-/// is a segregated free-list that never SPLITS blocks, so a trial allocation freed back to its size
-/// class would be popped again by the next probe and keep succeeding while the classes a real
-/// submission needs are exhausted -- a probe that stops predicting exactly when it matters.
+/// is a segregated free-list that serves a request from its own size class's list first, so a trial
+/// allocation freed back to its class would be popped again by the next probe and keep succeeding
+/// while the room a real submission needs is gone -- a probe that stops predicting exactly when it
+/// matters.
 ///
 /// A guard band, not a proof: a submission with an unusually large working set can still exhaust
 /// the arena after passing, and the probe under-reports (free-list bytes are already reusable but
@@ -4493,16 +4534,30 @@ mod tests {
         #[test]
         fn the_capability_bit_follows_the_window_not_the_code() {
             let base = Capabilities(Capabilities::BAKED_IMAGE);
-            assert!(!deploy_caps_with(base, 0).has(Capabilities::LIVE_MEMORY));
-            assert!(deploy_caps_with(base, 1024).has(Capabilities::LIVE_MEMORY));
-            assert!(deploy_caps_with(base, 0).has(Capabilities::DEBUG_BOOT_DEPLOYED));
+            assert!(!deploy_caps_with(base, 0, true).has(Capabilities::LIVE_MEMORY));
+            assert!(deploy_caps_with(base, 1024, true).has(Capabilities::LIVE_MEMORY));
+            assert!(deploy_caps_with(base, 0, true).has(Capabilities::DEBUG_BOOT_DEPLOYED));
         }
 
         #[test]
         fn a_deploy_serve_promises_the_prefix_crc_its_deploy_arm_answers() {
             let base = Capabilities(Capabilities::BAKED_IMAGE);
-            assert!(deploy_caps_with(base, 0).has(Capabilities::DEPLOY_PREFIX_CRC));
-            assert!(deploy_caps_with(base, 1024).has(Capabilities::DEPLOY_PREFIX_CRC));
+            assert!(deploy_caps_with(base, 0, true).has(Capabilities::DEPLOY_PREFIX_CRC));
+            assert!(deploy_caps_with(base, 1024, true).has(Capabilities::DEPLOY_PREFIX_CRC));
+        }
+
+        #[test]
+        fn a_serve_that_keeps_no_deploy_promises_none_of_the_deploy_arms_extras() {
+            let base = Capabilities(Capabilities::BAKED_IMAGE);
+            for extra in [
+                Capabilities::DEBUG_BOOT_DEPLOYED,
+                Capabilities::DEPLOY_PREFIX_CRC,
+                Capabilities::EXEC_NO_RESET,
+            ] {
+                assert!(!deploy_caps_with(base, 1024, false).has(extra));
+            }
+            assert!(deploy_caps_with(base, 1024, false).has(Capabilities::BAKED_IMAGE));
+            assert!(deploy_caps_with(base, 1024, false).has(Capabilities::LIVE_MEMORY));
         }
     }
 

@@ -823,6 +823,87 @@ mod tests {
         );
     }
 
+    /// **A BOARD WHOSE RADIO A COMPILED PROGRAM CAN USE BUILDS IT IN, AND NO OTHER BOARD DOES.** The radio's driver runs it
+    /// on the lines of the Pico 2 W: GPIO 23, 24, 25 and 29. So a board's `board-<id>` feature selects `wifi` where the
+    /// board's facts reserve those four lines for a radio, and nowhere else. Without the feature a program that opens a
+    /// socket builds for the board and finds no network there.
+    #[test]
+    fn a_board_with_the_radio_of_a_pico_2_w_builds_it_into_its_archive() {
+        let manifest = include_str!("../../../tools/runtime/runtime-support/Cargo.toml");
+        let mut with_radio = Vec::new();
+        for line in manifest.lines().map(str::trim) {
+            let Some((name, value)) = line.split_once(" = [") else { continue };
+            let Some(board) = name.strip_prefix("board-") else { continue };
+            let table = lamella_catalog::load_board(board)
+                .unwrap_or_else(|| panic!("{name} names a board the catalog has: {board}"));
+            let radio_lines = ["GP23", "GP24", "GP25", "GP29"];
+            let wired = radio_lines.iter().all(|pin| table.devices.iter().any(|line| line.reserved && line.pin == *pin));
+            assert_eq!(value.contains("\"wifi\""), wired, "{name} against the lines that the board reserves: {value}");
+            if wired {
+                with_radio.push(board);
+            }
+        }
+        with_radio.sort_unstable();
+        assert_eq!(with_radio, ["pimoroni-pico-lipo-2-xl-w", "pimoroni-pico-plus-2-w", "raspberrypi-pico-2-w"]);
+    }
+
+    /// **NO BOARD's ARCHIVE CARRIES THE CANNED SOCKET ANSWERS.** The runtime archive's `net-mock`
+    /// feature compiles fixed answers into every socket entry point for one example's marshalling
+    /// check, and an image built with it connects to any address and receives bytes no peer sent. A
+    /// board's archive is built with `--no-default-features --features board-<id>`, so neither a
+    /// `board-<id>` feature nor the defaults may select it, directly or through a feature they select.
+    #[test]
+    fn no_board_archive_selects_the_canned_socket_answers() {
+        let manifest = include_str!("../../../tools/runtime/runtime-support/Cargo.toml");
+        let mut features = std::collections::BTreeMap::new();
+        let mut in_features = false;
+        for line in manifest.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_features = line == "[features]";
+                continue;
+            }
+            if !in_features || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (name, value) = line.split_once('=').unwrap_or_else(|| panic!("a feature line names its features: {line}"));
+            let (name, value) = (name.trim(), value.trim());
+            assert!(
+                value.starts_with('[') && value.ends_with(']'),
+                "{name} is one line, so this test reads all of it: {line}"
+            );
+            let selects: Vec<&str> = value[1..value.len() - 1]
+                .split(',')
+                .map(|feature| feature.trim().trim_matches(|quote| quote == '"' || quote == '\''))
+                .filter(|feature| !feature.is_empty())
+                .collect();
+            features.insert(name, selects);
+        }
+        assert!(features.contains_key("net-mock"), "the manifest has the feature this test keeps out of the boards");
+        let boards: Vec<String> = lamella_flash_routes::PROGRAMMING
+            .iter()
+            .filter(|route| route.aot_target.and_then(row_for).is_some_and(|row| row.per_board))
+            .map(|route| board_feature(route.board))
+            .collect();
+        let mut roots: Vec<&str> = vec!["default"];
+        roots.extend(boards.iter().map(String::as_str));
+        for root in &roots {
+            assert!(features.contains_key(root), "the manifest's {root} feature was read");
+        }
+        for root in roots {
+            let mut seen = vec![root];
+            let mut next = vec![root];
+            while let Some(name) = next.pop() {
+                for &selected in features.get(name).into_iter().flatten() {
+                    assert_ne!(selected, "net-mock", "{root} selects the canned socket answers through {name}");
+                    if features.contains_key(selected) && !seen.contains(&selected) {
+                        seen.push(selected);
+                        next.push(selected);
+                    }
+                }
+            }
+        }
+    }
+
     /// **THE SDK'S FOLDER IS THE ANSWER OR THERE IS NONE.** It names the archives that belong with
     /// its class library, so a board it holds no archive for is refused naming the path, rather than
     /// linked against an archive found elsewhere, which may be from another commit.

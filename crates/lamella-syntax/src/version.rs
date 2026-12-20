@@ -484,6 +484,13 @@ pub enum Feature {
     /// Anonymous methods, for example `delegate (int x) { return x; }`.
     /// Introduced in C# 2.0.
     AnonymousMethods,
+    /// The conversion of a method group to a compatible delegate type outside a delegate-creation
+    /// expression, for example `Reader reader = Advance;`, `d += Handler;` or `Call(Handler)`.
+    /// Introduced in C# 2.0 (ECMA-334 4th ed 13.6, Method group conversions). Before it a method
+    /// group may appear only as the target of an invocation or in a delegate-creation expression
+    /// (ECMA-334 2nd ed 14.1, Expression classifications).
+    ///
+    MethodGroupConversion,
     /// Nullable value types, for example `int?`. Introduced in C# 2.0.
     NullableValueTypes,
     /// The `default` operator, `default(T)`. Introduced in C# 2.0.
@@ -563,6 +570,11 @@ pub enum Feature {
     /// such form at any version -- `M(ref int x)` is `CS1525`, measured -- so this is `out` alone.
     ///
     OutVariableDeclaration,
+    /// An expression variable -- an `out` variable or a declaration pattern's -- declared in a member
+    /// initializer: a field's or a property's initializer, an enum member's value or a constructor
+    /// initializer's arguments (ECMA-334 7th ed 7.3, Declarations). Introduced in **C# 7.3**, under the name csc
+    /// gives it, "declaration of expression variables in member initializers and queries".
+    ExpressionVariablesInInitializers,
     /// A TUPLE type or expression -- `(int, string)`, `(1, "x")`, `(a: 1, b: 2)`. Introduced in
     /// **C# 7.0**.
     ///
@@ -619,6 +631,14 @@ pub enum Feature {
     /// **THE RESTRICTIONS ARE THE FEATURE.** Declaring one is a parser change of a few lines;
     /// what makes it correct is refusing every position that would put it on the heap.
     RefStruct,
+    /// A `readonly struct`, whose instance fields are all readonly and whose `this` is a readonly reference in
+    /// every member (ECMA-334 7th ed 16.2.2, Struct modifiers). Introduced in **C# 7.2**, under the name csc gives
+    /// it, "readonly structs", and refused below it at each `readonly` modifier of a struct declaration.
+    ReadOnlyStructs,
+    /// `private protected`, the accessibility that admits the declaring type and the types derived from it in
+    /// the same program (ECMA-334 7th ed 7.5.2, Declared accessibility). Introduced in **C# 7.2**, and refused
+    /// below it at the member's name.
+    PrivateProtected,
     /// A `stackalloc` anywhere but a local's initializer, where C# 7.2 admits it: as an argument,
     /// an operand, a parenthesized expression, a receiver. There its type is `Span<T>`, and it
     /// converts as any span does. Introduced in C# 8.0.
@@ -626,6 +646,10 @@ pub enum Feature {
     /// A `stackalloc` with an initializer -- `stackalloc T[] { ... }`, `stackalloc T[n] { ... }`
     /// and `stackalloc[] { ... }`, which infers its element type. Introduced in C# 7.3.
     StackAllocInitializer,
+    /// A `fixed` statement whose initializer is fixed through its type's pinnable pattern: a `GetPinnableReference`
+    /// method returning the variable to pin by reference (ECMA-334 7th ed 23.7, The fixed statement). Introduced
+    /// in **C# 7.3**, under the name csc gives it, "extensible fixed statement".
+    ExtensibleFixedStatement,
     /// A by-reference local or return: `ref T M()`, `ref T this[int i]`, `ref T P { get; }` and
     /// `ref T r = ref x;`. Introduced in C# 7.0.
     ///
@@ -722,6 +746,11 @@ pub enum Feature {
     /// csc records it only in the nullable metadata this compiler does not produce -- so what it
     /// constrains is checked by nullable analysis alone, which is not built either.
     NotNullConstraint,
+    /// `[MemberNotNull]` or `[MemberNotNullWhen]`, of `System.Diagnostics.CodeAnalysis`, on a method or a property:
+    /// the contract that names the fields and properties that are not null after the member returns. Introduced in
+    /// **C# 9.0**, under the name csc gives it, "MemberNotNull attribute". csc reads the contract in nullable flow
+    /// analysis, and refuses the attribute below C# 9 wherever it applies to a method or a property.
+    MemberNotNullAttribute,
     /// The `unmanaged` constraint, `where T : unmanaged`: the argument must be a non-nullable value
     /// type holding no reference at any depth of its fields (ECMA-334 7th ed, 15.2.5). Introduced
     /// in **C# 7.3**.
@@ -741,8 +770,9 @@ pub enum Feature {
     /// An automatically implemented property -- a concrete `{ get; set; }` whose accessors have no
     /// bodies. Introduced in C# 3.0.
     AutoProperties,
-    /// `switch` on a `bool` governing expression. Introduced in C# 2.0. (C# 1.0 restricts the
-    /// governing type to the integral types, `char`, `string` and enums.)
+    /// Only C# 1 reports a version error for a Boolean switch. The binder
+    /// checks the governing type separately. The C# 4.0 spec, 8.7.2, The
+    /// switch statement, first lists `bool` as a governing type.
     SwitchOnBool,
     /// Binary integer literals, `0b1010_0101`. Introduced in C# 7.0.
     BinaryLiterals,
@@ -991,6 +1021,48 @@ pub enum Feature {
     /// class in that scope and a chain to the enclosing one: lambdas' unbuilt shape
     /// ([`Feature::LambdaCapturingNestedScope`]), reached another way. **C# 7.0**.
     LocalFunctionDelegateNestedCapture,
+    /// A DECONSTRUCTING ASSIGNMENT WHOSE TARGETS MIX DECLARATIONS WITH EXISTING VARIABLES, `(var fresh, existing) =
+    /// t`. Introduced in **C# 10.0**; through C# 7.3 the language forbids it outright (ECMA-334 7th ed 12.21.2), and
+    /// csc gates it at the target list's opening bracket below 10. A typed discard, `var _`, is a declaration here.
+    MixedDeconstruction,
+    /// C# 10 permits an initializer on an instance field of a struct.
+    /// The earlier restriction leaves static fields free to have initializers
+    /// (ECMA-334 2nd ed 18.3.7, Field initializers).
+    StructFieldInitializers,
+    /// A bracketed list of patterns, including a possible slice
+    /// (C# 11.0 proposal, List patterns, Detailed design).
+    ListPattern,
+    /// A comparison with a constant bound (C# 9.0 proposal,
+    /// Pattern-matching changes for C# 9.0, Relational Patterns).
+    RelationalPattern,
+    /// Match either alternative (C# 9.0 proposal, Pattern-matching
+    /// changes for C# 9.0, Pattern Combinators).
+    OrPattern,
+    /// Match when the inner pattern fails (C# 9.0 proposal, Pattern-matching
+    /// changes for C# 9.0, Pattern Combinators).
+    NotPattern,
+    /// Group a pattern with parentheses (C# 9.0 proposal, Pattern-matching
+    /// changes for C# 9.0, Parenthesized Patterns).
+    ParenthesizedPattern,
+    /// Require both patterns to match (C# 9.0 proposal, Pattern-matching
+    /// changes for C# 9.0, Pattern Combinators).
+    AndPattern,
+    /// A property pattern can name a sequence of members separated by dots
+    /// (C# 10.0 proposal, Extended property patterns, Detailed design).
+    ExtendedPropertyPatterns,
+    /// The `??=` operator assigns only when the target is null
+    /// (C# 8.0 proposal, Null coalescing assignment, Detailed design).
+    CoalescingAssignment,
+    /// Either the input type or the pattern type can be open
+    /// (ECMA-334 7th ed 11.2.2, Declaration pattern).
+    OpenTypePattern,
+    /// A span of characters can match a string by content
+    /// (C# 11.0 proposal, Pattern match `Span<char>` on a constant string,
+    /// Detailed design).
+    SpanStringPattern,
+    /// This feature covers async iterators and `await foreach` statements
+    /// (C# 8.0 proposal, Async Streams, Async Iterators and foreach).
+    AsyncStreams,
 }
 
 impl Feature {
@@ -1032,6 +1104,7 @@ impl Feature {
             | Feature::ExpressionBodiedConstructor
             | Feature::ConstantPattern
             | Feature::OutVariableDeclaration
+            | Feature::ExpressionVariablesInInitializers
             | Feature::DeclarationPattern
             | Feature::Tuples
             | Feature::Discards
@@ -1039,6 +1112,8 @@ impl Feature {
             | Feature::SwitchExpression
             | Feature::ThrowExpression
             | Feature::RefStruct
+            | Feature::ReadOnlyStructs
+            | Feature::PrivateProtected
             | Feature::StackAllocNestedExpressions
             | Feature::StackAllocInitializer => true,
             Feature::RequiredMembers | Feature::LeadingDigitSeparator
@@ -1048,6 +1123,7 @@ impl Feature {
             Feature::NullableReferenceTypes => true,
             Feature::UnconstrainedTypeParameterAnnotation => true,
             Feature::NotNullConstraint => true,
+            Feature::MemberNotNullAttribute => true,
             Feature::UnmanagedConstraint
             | Feature::UnmanagedConstructedTypes
             | Feature::EnumConstraint
@@ -1060,14 +1136,16 @@ impl Feature {
             Feature::NamedArguments => true,
             Feature::NamespaceAlias => true,
             Feature::TopLevelStatements => true,
-            Feature::AnonymousMethods
-            | Feature::AnonymousObjectCreation
-            | Feature::SwitchOnBool
+            Feature::AnonymousMethods => true,
+            Feature::MethodGroupConversion => true,
+            Feature::SwitchOnBool => true,
+            Feature::AnonymousObjectCreation
             | Feature::RecordStructs
             | Feature::RecordInheritance
             | Feature::DefaultInterfaceImplementation
             | Feature::ParameterlessStructConstructor
-            | Feature::RefFields => false,
+            | Feature::RefFields
+            | Feature::ExtensibleFixedStatement => false,
             Feature::ReadOnlyReferences => true,
             Feature::ByRefLocalsAndReturns => true,
             Feature::RefReassignment => true,
@@ -1090,21 +1168,34 @@ impl Feature {
             Feature::RecordClass => true,
             Feature::PatternCaseLabel => true,
             Feature::LocalFunctions | Feature::StaticLocalFunctions => true,
+            Feature::AsyncLocalFunction => true,
             Feature::ImplicitlyTypedArray => true,
+            Feature::InterfaceConstraintMember => true,
+            Feature::Iterators => true,
             Feature::ExtensionMethod
-            | Feature::Iterators
-            | Feature::TypePattern
             | Feature::WithExpression
             | Feature::LambdaArgument
-            | Feature::InterfaceConstraintMember
             | Feature::GenericLocalFunction
             | Feature::LocalFunctionInGenericScope
-            | Feature::AsyncLocalFunction
             | Feature::ExternLocalFunction
             | Feature::LocalFunctionAttributes
             | Feature::ReadOnlyRefLocalFunction
             | Feature::TypeParameterAttributes
             | Feature::LocalFunctionDelegateNestedCapture => false,
+            Feature::MixedDeconstruction => true,
+            Feature::StructFieldInitializers => true,
+            Feature::ListPattern => false,
+            Feature::RelationalPattern => true,
+            Feature::OrPattern => true,
+            Feature::NotPattern => true,
+            Feature::ParenthesizedPattern => true,
+            Feature::AndPattern => true,
+            Feature::TypePattern => true,
+            Feature::ExtendedPropertyPatterns => true,
+            Feature::CoalescingAssignment => true,
+            Feature::OpenTypePattern => true,
+            Feature::SpanStringPattern => true,
+            Feature::AsyncStreams => false,
         }
     }
 
@@ -1120,10 +1211,11 @@ impl Feature {
     /// Two things keep this honest and they are both compiler-enforced, not remembered: the
     /// exhaustive `match` in `every_feature_is_in_all` fails to compile when a variant is added,
     /// and the length assertion beside it fails until the variant is added HERE too.
-    pub const ALL: [Feature; 100] = [
+    pub const ALL: [Feature; 119] = [
         Feature::Generics,
         Feature::StaticClasses,
         Feature::AnonymousMethods,
+        Feature::MethodGroupConversion,
         Feature::NullableValueTypes,
         Feature::DefaultOperator,
         Feature::NullCoalescing,
@@ -1140,8 +1232,11 @@ impl Feature {
         Feature::ExpressionBodiedAccessor,
         Feature::ThrowExpression,
         Feature::RefStruct,
+        Feature::ReadOnlyStructs,
+        Feature::PrivateProtected,
         Feature::StackAllocNestedExpressions,
         Feature::StackAllocInitializer,
+        Feature::ExtensibleFixedStatement,
         Feature::ByRefLocalsAndReturns,
         Feature::RefReassignment,
         Feature::ReadOnlyReferences,
@@ -1157,6 +1252,7 @@ impl Feature {
         Feature::NullableReferenceTypes,
         Feature::UnconstrainedTypeParameterAnnotation,
         Feature::NotNullConstraint,
+        Feature::MemberNotNullAttribute,
         Feature::UnmanagedConstraint,
         Feature::UnmanagedConstructedTypes,
         Feature::EnumConstraint,
@@ -1164,6 +1260,7 @@ impl Feature {
         Feature::ExpressionBodiedConstructor,
         Feature::ConstantPattern,
         Feature::OutVariableDeclaration,
+        Feature::ExpressionVariablesInInitializers,
         Feature::Tuples,
         Feature::Discards,
         Feature::DeclarationPattern,
@@ -1221,6 +1318,19 @@ impl Feature {
         Feature::ReadOnlyRefLocalFunction,
         Feature::TypeParameterAttributes,
         Feature::LocalFunctionDelegateNestedCapture,
+        Feature::MixedDeconstruction,
+        Feature::StructFieldInitializers,
+        Feature::ListPattern,
+        Feature::RelationalPattern,
+        Feature::OrPattern,
+        Feature::NotPattern,
+        Feature::ParenthesizedPattern,
+        Feature::AndPattern,
+        Feature::ExtendedPropertyPatterns,
+        Feature::CoalescingAssignment,
+        Feature::OpenTypePattern,
+        Feature::SpanStringPattern,
+        Feature::AsyncStreams,
     ];
 
     /// The first language version in which this feature is available.
@@ -1230,6 +1340,7 @@ impl Feature {
             Feature::Generics
             | Feature::StaticClasses
             | Feature::AnonymousMethods
+            | Feature::MethodGroupConversion
             | Feature::NullableValueTypes
             | Feature::NullCoalescing
             | Feature::AccessorAccessibility
@@ -1250,9 +1361,11 @@ impl Feature {
             | Feature::ExpressionBodiedIndexer => LanguageVersion::CSharp6,
             Feature::ExpressionBodiedAccessor => LanguageVersion::CSharp7,
             Feature::ThrowExpression => LanguageVersion::CSharp7,
-            Feature::RefStruct => LanguageVersion::CSharp7_2,
+            Feature::RefStruct | Feature::ReadOnlyStructs | Feature::PrivateProtected => LanguageVersion::CSharp7_2,
             Feature::StackAllocNestedExpressions => LanguageVersion::CSharp8,
-            Feature::StackAllocInitializer => LanguageVersion::CSharp7_3,
+            Feature::StackAllocInitializer
+            | Feature::ExpressionVariablesInInitializers
+            | Feature::ExtensibleFixedStatement => LanguageVersion::CSharp7_3,
             Feature::AutoPropertyInitializer => LanguageVersion::CSharp6,
             Feature::ByRefLocalsAndReturns => LanguageVersion::CSharp7,
             Feature::RefReassignment => LanguageVersion::CSharp7_3,
@@ -1284,6 +1397,7 @@ impl Feature {
             Feature::LeadingDigitSeparator => LanguageVersion::CSharp7_2,
             Feature::TopLevelStatements | Feature::Records => LanguageVersion::CSharp9,
             Feature::UnconstrainedTypeParameterAnnotation => LanguageVersion::CSharp9,
+            Feature::MemberNotNullAttribute => LanguageVersion::CSharp9,
             Feature::RecordStructs => LanguageVersion::CSharp10,
             Feature::RecordInheritance => LanguageVersion::CSharp9,
             Feature::InitOnlySetters => LanguageVersion::CSharp9,
@@ -1320,6 +1434,19 @@ impl Feature {
             Feature::StaticLocalFunctions => LanguageVersion::CSharp8,
             Feature::TypePattern | Feature::WithExpression => LanguageVersion::CSharp9,
             Feature::RecordClass => LanguageVersion::CSharp10,
+            Feature::MixedDeconstruction => LanguageVersion::CSharp10,
+            Feature::StructFieldInitializers => LanguageVersion::CSharp10,
+            Feature::ListPattern => LanguageVersion::CSharp11,
+            Feature::RelationalPattern => LanguageVersion::CSharp9,
+            Feature::OrPattern => LanguageVersion::CSharp9,
+            Feature::NotPattern => LanguageVersion::CSharp9,
+            Feature::ParenthesizedPattern => LanguageVersion::CSharp9,
+            Feature::AndPattern => LanguageVersion::CSharp9,
+            Feature::ExtendedPropertyPatterns => LanguageVersion::CSharp10,
+            Feature::CoalescingAssignment => LanguageVersion::CSharp8,
+            Feature::OpenTypePattern => LanguageVersion::CSharp7_1,
+            Feature::SpanStringPattern => LanguageVersion::CSharp11,
+            Feature::AsyncStreams => LanguageVersion::CSharp8,
         }
     }
 
@@ -1336,6 +1463,7 @@ impl Feature {
             Feature::Generics => "generics",
             Feature::DefaultOperator => "default operator",
             Feature::AnonymousMethods => "anonymous methods",
+            Feature::MethodGroupConversion => "method group conversion",
             Feature::NullableValueTypes => "nullable types",
             Feature::NullCoalescing => "null coalescing operator",
             Feature::ReadonlyAutoProperty => "readonly automatically implemented properties",
@@ -1351,13 +1479,19 @@ impl Feature {
             Feature::ExpressionBodiedConstructor => "expression body constructor and destructor",
             Feature::ConstantPattern => "pattern matching",
             Feature::OutVariableDeclaration => "out variable declaration",
+            Feature::ExpressionVariablesInInitializers => {
+                "declaration of expression variables in member initializers and queries"
+            }
             Feature::Tuples => "tuples",
             Feature::Discards => "discards",
             Feature::DeclarationPattern => "pattern matching",
             Feature::ThrowExpression => "throw expression",
             Feature::RefStruct => "ref structs",
+            Feature::ReadOnlyStructs => "readonly structs",
+            Feature::PrivateProtected => "private protected",
             Feature::StackAllocNestedExpressions => "stackalloc in nested expressions",
             Feature::StackAllocInitializer => "stackalloc initializer",
+            Feature::ExtensibleFixedStatement => "extensible fixed statement",
             Feature::UsingDeclaration => "using declarations",
             Feature::SwitchExpression => "recursive patterns",
             Feature::AutoPropertyInitializer => "auto property initializer",
@@ -1385,6 +1519,7 @@ impl Feature {
             Feature::TopLevelStatements => "top-level statements",
             Feature::UnconstrainedTypeParameterAnnotation => "default type parameter constraints",
             Feature::NotNullConstraint => "notnull generic type constraint",
+            Feature::MemberNotNullAttribute => "MemberNotNull attribute",
             Feature::UnmanagedConstraint => "unmanaged generic type constraints",
             Feature::UnmanagedConstructedTypes => "unmanaged constructed types",
             Feature::EnumConstraint => "enum generic type constraints",
@@ -1438,6 +1573,19 @@ impl Feature {
             Feature::LocalFunctionDelegateNestedCapture => {
                 "local function converted to a delegate that captures a local from a nested scope"
             }
+            Feature::MixedDeconstruction => "Mixed declarations and expressions in deconstruction",
+            Feature::StructFieldInitializers => "struct field initializers",
+            Feature::ListPattern => "list pattern",
+            Feature::RelationalPattern => "relational pattern",
+            Feature::OrPattern => "or pattern",
+            Feature::NotPattern => "not pattern",
+            Feature::ParenthesizedPattern => "parenthesized pattern",
+            Feature::AndPattern => "and pattern",
+            Feature::ExtendedPropertyPatterns => "extended property patterns",
+            Feature::CoalescingAssignment => "coalescing assignment",
+            Feature::OpenTypePattern => "pattern matching with open types",
+            Feature::SpanStringPattern => "pattern matching ReadOnly/Span<char> on constant string",
+            Feature::AsyncStreams => "async streams",
         }
     }
 
@@ -1471,7 +1619,6 @@ impl Feature {
             Feature::ExtensionMethod => {
                 Some("Declare it without 'this' and call it as a static method instead.")
             }
-            Feature::Iterators => Some("Build and return a collection instead."),
             Feature::LocalFunctions
             | Feature::StaticLocalFunctions
             | Feature::GenericLocalFunction
@@ -1619,8 +1766,8 @@ mod tests {
         assert!(LanguageVersion::CSharp2.supports(Feature::Generics));
         assert!(!LanguageVersion::CSharp1.supports(Feature::Generics));
 
-        assert!(LanguageVersion::CSharp2.supports(Feature::AnonymousMethods));
-        assert!(!Feature::AnonymousMethods.is_implemented());
+        assert!(LanguageVersion::CSharp3.supports(Feature::AnonymousObjectCreation));
+        assert!(!Feature::AnonymousObjectCreation.is_implemented());
 
         let permitted_but_unbuilt = Feature::ALL
             .into_iter()
@@ -1685,6 +1832,7 @@ mod tests {
                 Feature::Generics
                 | Feature::StaticClasses
                 | Feature::AnonymousMethods
+                | Feature::MethodGroupConversion
                 | Feature::NullableValueTypes
                 | Feature::DefaultOperator
                 | Feature::NullCoalescing
@@ -1699,8 +1847,11 @@ mod tests {
                 | Feature::ExpressionBodiedAccessor
                 | Feature::ThrowExpression
                 | Feature::RefStruct
+                | Feature::ReadOnlyStructs
+                | Feature::PrivateProtected
                 | Feature::StackAllocNestedExpressions
                 | Feature::StackAllocInitializer
+                | Feature::ExtensibleFixedStatement
                 | Feature::ByRefLocalsAndReturns
                 | Feature::RefReassignment
                 | Feature::AutoPropertyInitializer
@@ -1718,6 +1869,7 @@ mod tests {
                 | Feature::NullableReferenceTypes
                 | Feature::UnconstrainedTypeParameterAnnotation
                 | Feature::NotNullConstraint
+                | Feature::MemberNotNullAttribute
                 | Feature::UnmanagedConstraint
                 | Feature::UnmanagedConstructedTypes
                 | Feature::EnumConstraint
@@ -1725,6 +1877,7 @@ mod tests {
                 | Feature::ExpressionBodiedConstructor
                 | Feature::ConstantPattern
                 | Feature::OutVariableDeclaration
+                | Feature::ExpressionVariablesInInitializers
                 | Feature::Tuples
                 | Feature::Discards
                 | Feature::DeclarationPattern
@@ -1781,12 +1934,25 @@ mod tests {
                 | Feature::LocalFunctionAttributes
                 | Feature::ReadOnlyRefLocalFunction
                 | Feature::TypeParameterAttributes
-                | Feature::LocalFunctionDelegateNestedCapture => {}
+                | Feature::LocalFunctionDelegateNestedCapture
+                | Feature::MixedDeconstruction => {}
+                Feature::StructFieldInitializers => {}
+                Feature::ListPattern => {}
+                Feature::RelationalPattern => {}
+                Feature::OrPattern => {}
+                Feature::NotPattern => {}
+                Feature::ParenthesizedPattern => {}
+                Feature::AndPattern => {}
+                Feature::ExtendedPropertyPatterns => {}
+                Feature::CoalescingAssignment => {}
+                Feature::OpenTypePattern => {}
+                Feature::SpanStringPattern => {}
+                Feature::AsyncStreams => {}
             }
         }
         assert_eq!(
             Feature::ALL.len(),
-            100,
+            119,
             "a Feature variant was added without being added to Feature::ALL"
         );
     }
@@ -2080,8 +2246,8 @@ mod tests {
             })
         ));
         assert!(matches!(
-            Feature::Iterators.gate_against(LanguageVersion::CSharp11),
-            Some(FeatureGate::NotInThisBuild { feature: "iterators", .. })
+            Feature::AsyncStreams.gate_against(LanguageVersion::CSharp11),
+            Some(FeatureGate::NotInThisBuild { feature: "async streams", .. })
         ));
         assert_eq!(Feature::RecordClass.gate_against(LanguageVersion::CSharp10), None);
         assert!(matches!(

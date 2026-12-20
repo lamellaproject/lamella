@@ -21,30 +21,29 @@ namespace System.Reflection
                         "Object does not match target type.");
                 }
             }
-            int expected = GetParameterCount();
+            RequireArguments(parameters);
+            try { return InvokeCore(obj, parameters); }
+            catch (Exception thrown) { throw new TargetInvocationException(thrown); }
+        }
+
+        internal void RequireArguments(object[] parameters)
+        {
             int supplied = parameters == null ? 0 : parameters.Length;
-            if (supplied != expected)
+            if (supplied != GetParameterCount())
             {
                 throw new TargetParameterCountException(
                     "Number of parameters specified does not match the expected number.");
             }
-            for (int i = 0; i < expected; i++)
+            int misfit = FirstMisfit(parameters);
+            if (misfit >= 0)
             {
-                object argument = parameters[i];
-                if (argument == null)
-                {
-                    continue;
-                }
-                Type parameterType = GetParameterType(i);
-                if ((object)parameterType != null && !parameterType.IsInstanceOfType(argument))
-                {
-                    throw new ArgumentException(
-                        "Object of type '" + argument.GetType().FullName
-                        + "' cannot be converted to type '" + parameterType.FullName + "'.");
-                }
+                throw new ArgumentException(
+                    "Object of type '" + parameters[misfit].GetType().ToString()
+                    + "' cannot be converted to type '" + GetParameterType(misfit).ToString() + "'.");
             }
-            return InvokeCore(obj, parameters);
         }
+
+        [Lamella.Runtime.RuntimeProvided] private int FirstMisfit(object[] parameters) { return -1; }
 
         [Lamella.Runtime.RuntimeProvided] private object InvokeCore(object obj, object[] parameters) { return null; }
 
@@ -62,6 +61,8 @@ namespace System.Reflection
         [Lamella.Runtime.RuntimeProvided] internal int GetParameterCount() { return 0; }
         [Lamella.Runtime.RuntimeProvided] internal Type GetParameterType(int index) { return null; }
         [Lamella.Runtime.RuntimeProvided] internal string GetParameterName(int index) { return null; }
+
+        [Lamella.Runtime.RuntimeProvided] internal bool ParametersAre(Type[] types) { return false; }
 
         [Lamella.Runtime.RuntimeProvided] internal MemberInfo GetParameterRow(int position) { return null; }
 

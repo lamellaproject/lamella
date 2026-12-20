@@ -51,6 +51,10 @@ pub enum RelocKind {
     /// address, reach about +/-4 KB from `Align(PC, 4)`. A far `adr` (a string blob) grows into this
     /// on a Mainline target instead of hard-erroring at the ~1 KB [`RelocKind::ThumbLdrLit8`] reach.
     ThumbAdrWide,
+    /// A full 32-bit little-endian word holding the target address IF THE LINK KEEPS THE TARGET for
+    /// some other reason, and 0 if it does not: the one reference that names its target without
+    /// keeping it. See [`Encoder::data_word_symbol_addend_if_kept`].
+    Abs32IfKept,
 }
 
 /// A reference to an externally defined symbol, left for the link step.
@@ -1240,6 +1244,22 @@ impl Encoder {
         self.bytes.extend_from_slice(&[0; 4]);
     }
 
+    /// As [`Encoder::data_word_symbol_addend`], but the word does NOT KEEP its target
+    /// ([`RelocKind::Abs32IfKept`]): the link writes `symbol + addend` when something else keeps
+    /// `symbol`, and 0 when nothing does. A type descriptor's `Type` object names the class `Type`
+    /// objects dispatch as through this word, so a program that never makes a `Type` object does not
+    /// keep that class, its base classes and their tables for the word's sake.
+    pub fn data_word_symbol_addend_if_kept(&mut self, symbol: u32, addend: i32) {
+        let at = self.position();
+        self.relocs.push(Reloc {
+            at,
+            kind: RelocKind::Abs32IfKept,
+            symbol,
+            addend,
+        });
+        self.bytes.extend_from_slice(&[0; 4]);
+    }
+
     /// Emits a 32-bit data word holding `symbol + addend - here` -- a linker-resolved relative reference
     /// ([`RelocKind::RelDesc32`]). Unlike [`Encoder::data_word_diff`] (baked at [`Encoder::finish`], so
     /// wrong once `--gc-sections` re-lays-out the object) the offset is a real relocation the linker
@@ -2160,7 +2180,7 @@ impl Encoder {
                         slot.copy_from_slice(&(base | (imm8 & 0x00FF)).to_le_bytes());
                     }
                 }
-                RelocKind::RelDesc32 => {}
+                RelocKind::RelDesc32 | RelocKind::Abs32IfKept => {}
                 RelocKind::ThumbCall => {
                     let off = i64::from(target) - (i64::from(*at) + 4);
                     if off % 2 != 0 || !(-16_777_216..=16_777_214).contains(&off) {

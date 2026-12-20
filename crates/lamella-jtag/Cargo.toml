@@ -1,0 +1,16 @@
+[package]
+name = "lamella-jtag"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A JTAG Test Access Port driver over any adapter that clocks TCK with TMS and TDI and captures TDO: the TAP controller's state walk, instruction and data register scans, and scan-chain discovery."
+publish = false
+
+[features]
+# A clock-by-clock model of a scan chain (`sim`), for testing code that drives a TAP without hardware.
+sim = []
+
+[lints]
+workspace = true

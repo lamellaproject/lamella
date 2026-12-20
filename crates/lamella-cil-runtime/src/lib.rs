@@ -52,8 +52,14 @@ mod rectangular_array_tests;
 #[cfg(test)]
 mod array_cast_tests;
 
+#[cfg(test)]
+mod delegate_call_tests;
+
 #[cfg(feature = "exceptions")]
-pub use exception::{exception_tag, tag_is_exact, tag_is_subtype};
+pub use exception::{RAISED_EXCEPTIONS, exception_tag, tag_is_exact, tag_is_subtype};
+/// None, in a build without exceptions: a fault ends the program there.
+#[cfg(not(feature = "exceptions"))]
+pub const RAISED_EXCEPTIONS: [&[&str]; 0] = [];
 pub use interp::{
     CodeLocation, FrameView, NamedValue, PInvokeArg, PInvokeHostFn, PendingOp, PinEventSource, Ran,
     Session, Slice, Status, Stop, StopReason, Threads, Vm, Watch, boot_baked, entry_args, run,

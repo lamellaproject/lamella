@@ -1,0 +1,27 @@
+[package]
+name = "lamella-riscv-debug"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A RISC-V debug host independent of its transport: the Debug Module of the RISC-V Debug Specification, driven through any Debug Module Interface link."
+publish = false
+
+[dependencies]
+# The JTAG Debug Transport Module reaches the Debug Module Interface through a TAP.
+lamella-jtag = { path = "../lamella-jtag" }
+# The program buffer's instructions are encoded, never written out by hand.
+lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
+# A RISC-V target is presented as the probe-neutral TargetAccess.
+lamella-probe-core = { path = "../lamella-probe-core" }
+
+[features]
+# A model of a Debug Module and its hart (`sim`), for testing code that drives one without hardware.
+sim = []
+
+[dev-dependencies]
+lamella-jtag = { path = "../lamella-jtag", features = ["sim"] }
+
+[lints]
+workspace = true

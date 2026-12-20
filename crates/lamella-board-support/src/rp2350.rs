@@ -44,6 +44,9 @@ mod uart;
 #[path = "../../../csp/rp2350/rust/rp2350_pads_bank0_layout.rs"]
 mod pads;
 #[allow(dead_code)]
+#[path = "../../../csp/rp2350/rust/rp2350_io_bank0_layout.rs"]
+mod io_bank0;
+#[allow(dead_code)]
 #[path = "../../../csp/rp2350/rust/rp2350_ticks_layout.rs"]
 mod ticks;
 #[allow(dead_code)]
@@ -215,8 +218,14 @@ pub struct Board {
     pub console: Console,
     /// The board's default clock plan.
     pub plan: Plan,
-    /// The QSPI PSRAM the board fits, if it fits one.
+    /// The QSPI PSRAM the startup brings up, if the board fits one whose part its facts name.
     pub psram: Option<Psram>,
+    /// The GPIO line that the board wires to the select of its PSRAM, on every board that fits a
+    /// PSRAM, also one that the startup does not bring up.
+    pub psram_select: Option<u8>,
+    /// The GPIO line that the board wires to the power input of its radio, on every board that fits a
+    /// radio, also one whose radio nothing here runs. The radio is on while the line is high.
+    pub radio_power: Option<u8>,
 }
 
 impl Board {
@@ -257,6 +266,10 @@ impl Board {
                 "the QSPI memory interface cannot route its second chip select to the PSRAM's line"
             );
             assert!(
+                matches!(self.psram_select, Some(line) if line == psram.select_line),
+                "the board's PSRAM select is the line its PSRAM is brought up on"
+            );
+            assert!(
                 psram.bytes != 0
                     && psram.bytes.is_multiple_of(4)
                     && psram.bytes <= psram.part.bytes
@@ -271,6 +284,35 @@ impl Board {
     #[must_use]
     pub const fn tick_cycles(&self) -> u32 {
         self.plan.xosc_hz / 1_000_000
+    }
+}
+
+/// Where a board keeps what it stores for itself, such as the network it joins: the last sectors of
+/// its flash, one for each slot. No deploy and no firmware update writes there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredSettings {
+    first: u32,
+}
+
+impl StoredSettings {
+    /// Where the part maps the flash for reading (RP2350 datasheet, 2.2.2, Table 10, XIP_BASE).
+    const FLASH_BASE: u32 = 0x1000_0000;
+    /// The slots. Each can be erased while the other holds what it replaces.
+    pub const SLOTS: u32 = 2;
+    /// The bytes of a slot: one erase sector of the flash (RP2350 datasheet, 5.4.8.9).
+    pub const SLOT_BYTES: u32 = 4096;
+
+    /// The place on a board with `flash_bytes` of flash.
+    #[must_use]
+    pub const fn at_the_end_of(flash_bytes: u32) -> Self {
+        StoredSettings { first: flash_bytes - Self::SLOTS * Self::SLOT_BYTES }
+    }
+
+    /// The address at which a program reads slot `slot`. A slot past the last one reads as the last.
+    #[must_use]
+    pub const fn address(&self, slot: u32) -> u32 {
+        let slot = if slot < Self::SLOTS { slot } else { Self::SLOTS - 1 };
+        Self::FLASH_BASE + self.first + slot * Self::SLOT_BYTES
     }
 }
 
@@ -307,9 +349,75 @@ impl Default for State {
     }
 }
 
-/// Applies the board's default plan, starts TIMER0's tick and restarts TIMER0 from zero, once at
-/// reset, before any program code runs. It touches no console register.
+/// Drives the select of the board's PSRAM high, the level at which the PSRAM ignores the lines it
+/// shares with the flash. It does nothing on a board that fits no PSRAM.
+///
+/// Call it before anything else after a reset, on a board whose image never uses the PSRAM too.
+/// After a power-on only a resistor on the board holds the select high, and the pull-down that the
+/// chip puts on its own pins works against it. The select then sits between high and low, where a
+/// touch is enough to move it. A PSRAM that sees its select go low can take the next flash command
+/// for its own and answer on the flash's data lines, and the image then reads its own code and data
+/// wrong.
+pub fn deselect_psram<R: Registers>(board: &Board, regs: &mut R) {
+    if let Some(line) = board.psram_select {
+        hold(regs, line, Level::High);
+    }
+}
+
+/// Takes the power of the board's radio away. It does nothing on a board that fits no radio.
+///
+/// Call it after every reset, whatever the next program does, also if it never uses the radio. A debug
+/// probe that writes a new program resets the processor, and the radio of the program before stays on:
+/// the chip's boot ROM isolates every pad before it resets the pins' registers. The pad then goes on
+/// driving the line high, although the registers read as if nothing drove it. Without this call that
+/// radio runs on beside the new program, and the board stays in its network.
+pub fn power_radio_off<R: Registers>(board: &Board, regs: &mut R) {
+    if let Some(line) = board.radio_power {
+        hold(regs, line, Level::Low);
+    }
+}
+
+/// A level that [`hold`] drives a line to.
+#[derive(Clone, Copy)]
+enum Level {
+    Low,
+    High,
+}
+
+/// Drives a GPIO line to one level, whatever function the pin has and whatever a reset left on its pad.
+/// The pad pulls the same way. The pin's registers come out of reset first, if they were in it.
+fn hold<R: Registers>(regs: &mut R, line: u8, level: Level) {
+    /// `GPIO0.DRIVE`: 4 mA, which is also its value after a reset (datasheet 9.11.3).
+    const DRIVE_4_MA: u32 = 1;
+    /// `GPIO0_CTRL.OUTOVER`: drive the output high, whatever the pin's function says (datasheet
+    /// 9.11.1).
+    const OUTOVER_HIGH: u32 = 3;
+
+    let (output, pull) = match level {
+        Level::Low => (io_bank0::OUTOVER_LOW, pads::GPIO0_PDE),
+        Level::High => (OUTOVER_HIGH, pads::GPIO0_PUE),
+    };
+    let line = u32::from(line);
+    let _ = release(regs, instances::IO_BANK0_RESET_MASK | instances::PADS_BANK0_RESET_MASK);
+    regs.write(
+        instances::IO_BANK0_BASE + io_bank0::GPIO0_CTRL_OFF + line * io_bank0::GPIO_CTRL_STRIDE,
+        (io_bank0::OEOVER_ENABLE << io_bank0::GPIO0_CTRL_OEOVER_LSB)
+            | (output << io_bank0::GPIO0_CTRL_OUTOVER_LSB)
+            | io_bank0::FUNCSEL_NULL,
+    );
+    regs.write(
+        instances::PADS_BANK0_BASE + pads::GPIO0_OFF + line * pads::GPIO_STRIDE,
+        pads::GPIO0_SCHMITT | pull | (DRIVE_4_MA << pads::GPIO0_DRIVE_LSB),
+    );
+}
+
+/// Drives the select of the board's PSRAM high ([`deselect_psram`]) and takes the power of its radio
+/// away ([`power_radio_off`]). Then it applies the board's default plan, starts TIMER0's tick and
+/// restarts TIMER0 from zero. Call it once at reset, before any program code runs. It touches no
+/// console register.
 pub fn init<R: Registers>(board: &Board, regs: &mut R, state: &State) -> Applied {
+    deselect_psram(board, regs);
+    power_radio_off(board, regs);
     let crystal = start_crystal(regs);
     let (pll_sys, pll_usb) = if crystal {
         let parked = park_on_crystal(regs);
@@ -347,6 +455,22 @@ pub fn now_ms<R: Registers>(regs: &mut R, state: &State) -> u64 {
         return 0;
     }
     (read_microseconds(regs) / 1000).wrapping_add(1)
+}
+
+/// The time in microseconds since [`init`], on the clock that [`now_ms`] reads.
+pub fn now_us<R: Registers>(regs: &mut R) -> u64 {
+    read_microseconds(regs)
+}
+
+/// The rate of clk_sys in hertz, as the clock tree stands: the plan's, if clk_sys runs from PLL_SYS and
+/// the PLL is locked, which is how [`init`] leaves a board whose crystal and PLL started. `None`
+/// otherwise, because the rate is then not one that the board states.
+pub fn clk_sys_hz<R: Registers>(board: &Board, regs: &mut R) -> Option<u32> {
+    let base = instances::CLOCKS_BASE;
+    let on_pll = regs.read(base + clocks::CLK_SYS_SELECTED_OFF) & clocks::CLK_SYS_AUX_SELECTED != 0
+        && regs.read(base + clocks::CLK_SYS_CTRL_OFF) & clocks::CLK_SYS_CTRL_AUXSRC == 0;
+    let locked = regs.read(instances::PLL_SYS_BASE + pll::CS_OFF) & pll::CS_LOCK != 0;
+    (on_pll && locked).then(|| board.plan.pll_sys_hz())
 }
 
 /// Why a board's PSRAM is not in use.

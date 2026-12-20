@@ -283,6 +283,7 @@ fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
             }
         }
         StmtKind::Expression(expression)
+        | StmtKind::YieldReturn(expression)
         | StmtKind::Return(Some(expression))
         | StmtKind::Throw(Some(expression)) => expression_variables(expression, names),
         StmtKind::If { condition, .. } => expression_variables(condition, names),
@@ -317,7 +318,7 @@ fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
 /// The variables an expression declares in the scope it is evaluated in: an out variable, a
 /// declaration pattern's, and a deconstruction's -- but none inside a lambda, whose body is a scope
 /// of its own, or inside a switch expression's arm, which is the arm's.
-fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<str>>) {
+pub(crate) fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<str>>) {
     match &expression.kind {
         ExprKind::DeclarationExpression { name, .. } => {
             names.insert(name.clone());
@@ -333,7 +334,7 @@ fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<str>>) {
             expression_variables(value, names);
         }
         ExprKind::SwitchExpression { governing, .. } => expression_variables(governing, names),
-        ExprKind::Lambda { .. } => {}
+        ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. } => {}
         ExprKind::Parenthesized(inner)
         | ExprKind::Await(inner)
         | ExprKind::Throw(inner)
@@ -488,7 +489,60 @@ fn pattern_variables(pattern: &Pattern, names: &mut BTreeSet<Box<str>>) {
             names.insert(name.clone());
         }
         Pattern::Constant(value) => expression_variables(value, names),
+        Pattern::Composite(child) => composite_variables(&child.form, names),
         Pattern::Type(_) | Pattern::Discard(_) => {}
+    }
+}
+
+fn designation_variables(
+    designation: &lamella_syntax::ast::PatternDesignation,
+    names: &mut BTreeSet<Box<str>>,
+) {
+    use lamella_syntax::ast::PatternDesignation;
+    match designation {
+        PatternDesignation::Name(name) => {
+            names.insert(name.text.clone());
+        }
+        PatternDesignation::Discard(_) => {}
+        PatternDesignation::Tuple(group) => {
+            for child in &group.elements {
+                designation_variables(child, names);
+            }
+        }
+    }
+}
+
+fn composite_variables(form: &lamella_syntax::ast::PatternForm, names: &mut BTreeSet<Box<str>>) {
+    use lamella_syntax::ast::PatternForm;
+    match form {
+        PatternForm::Relational { value, .. } => expression_variables(value, names),
+        PatternForm::Not(_, child)
+        | PatternForm::Parenthesized(child)
+        | PatternForm::Slice(_, Some(child)) => pattern_variables(child, names),
+        PatternForm::Slice(_, None) | PatternForm::TypedDiscard(_) => {}
+        PatternForm::Logical { left, right, .. } => {
+            pattern_variables(left, names);
+            pattern_variables(right, names);
+        }
+        PatternForm::Var(_, designation) => designation_variables(designation, names),
+        PatternForm::Recursive { positional, properties, designation, .. } => {
+            for clause in positional.iter().chain(properties) {
+                for element in &clause.elements {
+                    pattern_variables(&element.pattern, names);
+                }
+            }
+            if let Some(name) = designation {
+                designation_variables(name, names);
+            }
+        }
+        PatternForm::List(clause, designation) => {
+            for child in &clause.elements {
+                pattern_variables(child, names);
+            }
+            if let Some(name) = designation {
+                designation_variables(name, names);
+            }
+        }
     }
 }
 
@@ -502,7 +556,7 @@ fn deconstruction_variables(targets: &[DeconstructionTarget], names: &mut BTreeS
             DeconstructionTarget::Nested { targets, .. } => {
                 deconstruction_variables(targets, names);
             }
-            DeconstructionTarget::Discard(_) => {}
+            DeconstructionTarget::Discard { .. } => {}
         }
     }
 }

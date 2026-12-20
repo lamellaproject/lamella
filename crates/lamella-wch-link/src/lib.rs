@@ -24,12 +24,11 @@
 //! # }
 //! ```
 
-mod dm;
 mod flash;
 pub mod proto;
 
-pub use dm::{Dm, DmError, Dmi, csr, gpr, reg};
 pub use flash::{CH32V003, ChipFlash};
+pub use lamella_riscv_debug::{Dm, DmError, Dmi, csr, gpr, reg};
 pub use proto::WchError;
 
 use core::fmt;
@@ -146,7 +145,7 @@ impl<T: Transport> WchLink<T> {
     }
 
     /// Borrows this probe as a RISC-V Debug Module (it is the [`Dmi`] link).
-    pub fn dm(&mut self) -> Dm<'_, Self> {
+    pub fn dm(&mut self) -> Dm<&mut Self> {
         Dm::new(self)
     }
 

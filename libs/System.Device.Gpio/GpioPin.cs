@@ -2,7 +2,7 @@
 namespace System.Device.Gpio
 {
     /// <summary>Represents a general-purpose I/O (GPIO) pin.</summary>
-    public class GpioPin :
+    public class GpioPin : System.MarshalByRefObject,
 #if LAMELLA_SURFACE_NETFX_2_0
         System.IEquatable<GpioPin>,
 #endif

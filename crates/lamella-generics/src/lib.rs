@@ -931,6 +931,61 @@ impl<'a> Program<'a> {
         self.close(self.roots_in(references)?, derive)
     }
 
+    /// [`Self::instantiations_from_references_deriving`] for the assemblies from `first` on alone:
+    /// the plan their own rows bring, every row of each rooting.
+    ///
+    /// A tier that holds some references whole and one member by member asks this for the ones it
+    /// holds whole, and [`Self::instantiations_from_rows_deriving`] for the other.
+    ///
+    /// `first` indexes the assemblies this `Program` was built with, 0 being the program.
+    pub fn instantiations_from_assemblies_deriving(
+        &self,
+        first: usize,
+        derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
+    ) -> Result<Vec<Instantiation>, Refusal> {
+        debug_assert!(first <= self.assemblies.len(), "assembly {first} is past this Program's last");
+        let tail = self.assemblies.get(first..).unwrap_or_default();
+        self.close(self.roots_in(tail)?, derive)
+    }
+
+    /// The closed instantiation set that some ROWS of assembly `assembly` name, in discovery order,
+    /// widened by `derive`, or the refusal that stopped it.
+    ///
+    /// The roots are what those rows name:
+    /// - each method in `methods` (`MethodDef` rows): its signature, its locals, every type, method
+    ///   instantiation and member signature its body's operands name, and the type each of its typed
+    ///   `catch` clauses names;
+    /// - each type in `types` (`TypeDef` rows): its fields, its base type and the interfaces it
+    ///   implements.
+    ///
+    /// The set is closed, as every set here is, through the definitions of every assembly in the set.
+    ///
+    /// It is the PLAN of a reference held member by member rather than whole. A tier that
+    /// materializes only the members a program reaches needs only what those members name, and
+    /// [`Self::instantiations_from_references_deriving`] roots in every row instead.
+    ///
+    /// **Only the listed rows root, so the caller lists every member its listed members reach.** Two
+    /// operands name no instantiation themselves and root only through their own rows:
+    /// - a direct call's `MethodDef`, through that method's signature;
+    /// - a `FieldDef`, through its declaring type's fields.
+    ///
+    /// The same holds for a listed type's virtual and interface methods, whose signatures root once
+    /// they are listed. A list that leaves out a method a listed body calls, or a type whose field it
+    /// touches, gives a plan short by what those name, without a word.
+    pub fn instantiations_from_rows_deriving(
+        &self,
+        assembly: usize,
+        methods: &[u32],
+        types: &[u32],
+        derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
+    ) -> Result<Vec<Instantiation>, Refusal> {
+        debug_assert!(assembly < self.assemblies.len(), "assembly {assembly} is not in this Program");
+        let Some(owner) = self.assemblies.get(assembly) else {
+            return Ok(Vec::new());
+        };
+        self.close(self.roots_in_rows(owner, methods, types)?, derive)
+    }
+
     /// [`Self::instantiations`], widened by what a consumer DERIVES from it: every instantiation the
     /// walk finds is offered to `derive`, and each type `derive` answers is walked as a root of its
     /// own, so that the instantiations ITS bodies reach are closed as a named one's are.
@@ -1054,6 +1109,104 @@ impl<'a> Program<'a> {
             }
         }
         Ok(roots)
+    }
+
+    /// What [`Self::roots_in`] collects, from the given rows of `assembly` alone. A `TypeSpec`,
+    /// `MethodSpec`, `MemberRef` or `StandAloneSig` row that none of the listed members uses is
+    /// never read.
+    fn roots_in_rows(
+        &self,
+        assembly: &Assembly<'a>,
+        methods: &[u32],
+        types: &[u32],
+    ) -> Result<Vec<TypeArg>, Refusal> {
+        let mut roots = Vec::new();
+        for &row in types {
+            let Some(type_def) = assembly.type_def(row) else {
+                continue;
+            };
+            for field in type_def.fields() {
+                collect_closed(&self.field_signature(assembly, field.token())?, &mut roots);
+            }
+            for named in core::iter::once(type_def.extends()).chain(type_def.interfaces()) {
+                if named.table() == table::TYPE_SPEC {
+                    collect_closed(&self.type_spec(assembly, named)?, &mut roots);
+                }
+            }
+        }
+        for &row in methods {
+            let Some(method) = assembly.method(row) else {
+                continue;
+            };
+            for ty in self.method_signature(assembly, method.signature_blob())? {
+                collect_closed(&ty, &mut roots);
+            }
+            let Some(body) = method.body() else {
+                continue;
+            };
+            if let Some(locals) = body.local_var_sig {
+                for ty in self.local_var_types(assembly, locals)? {
+                    collect_closed(&ty, &mut roots);
+                }
+            }
+            for instruction in body.code.iter() {
+                if let Operand::Token(token) = instruction.operand {
+                    self.roots_of_operand(assembly, token, &mut roots)?;
+                }
+            }
+            for clause in body.handlers.iter() {
+                if let lamella_cil::EhKind::Catch(token) = clause.kind {
+                    self.roots_of_operand(assembly, token, &mut roots)?;
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    /// The closed instantiations one operand token names: a `TypeSpec` itself; a `MethodSpec`'s
+    /// type arguments and the method it instantiates; a `MemberRef`'s signature and its parent when
+    /// that is a `TypeSpec`. A token of any other table names no instantiation of its own.
+    fn roots_of_operand(
+        &self,
+        assembly: &Assembly<'a>,
+        token: Token,
+        roots: &mut Vec<TypeArg>,
+    ) -> Result<(), Refusal> {
+        match token.table() {
+            table::TYPE_SPEC => collect_closed(&self.type_spec(assembly, token)?, roots),
+            table::METHOD_SPEC => {
+                let Some(row) = assembly.tables().row(table::METHOD_SPEC, token.row()) else {
+                    return Ok(());
+                };
+                for argument in self.method_spec_arguments(assembly, row.raw(1))? {
+                    collect_closed(&argument, roots);
+                }
+                let method = row.token(0);
+                if method.table() == table::MEMBER_REF {
+                    self.roots_of_operand(assembly, method, roots)?;
+                }
+            }
+            table::MEMBER_REF => {
+                let Some(member) = assembly.member_ref(token.row()) else {
+                    return Ok(());
+                };
+                if member.is_field() {
+                    if let Some(ty) = member.field_type() {
+                        collect_closed(&self.from_sig(assembly, &ty)?, roots);
+                    }
+                } else {
+                    for ty in self.method_signature(assembly, member.signature_blob())? {
+                        collect_closed(&ty, roots);
+                    }
+                }
+                let parent = member.parent();
+                if parent.table() == table::TYPE_SPEC {
+                    collect_closed(&self.type_spec(assembly, parent)?, roots);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The decoded type a `TypeSpec` row stands for.

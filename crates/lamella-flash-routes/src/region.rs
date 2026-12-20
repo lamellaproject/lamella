@@ -91,9 +91,6 @@ pub struct RegionFile {
 pub struct RegionsReport {
     /// The image's report, when the write had an image.
     pub image: Option<lamella_flash_backend::Report>,
-    /// Whether the flash already held the image, so it was neither erased nor programmed: only a route
-    /// that reads the flash before it writes can know it.
-    pub image_held: bool,
     /// What the part said it was, when the route that wrote the regions asked it before writing; `None`
     /// for a route that cannot ask it. A write with an image says it from the image's report too.
     pub part: Option<lamella_flash_backend::PartIdentity>,

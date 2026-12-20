@@ -64,7 +64,7 @@ fn place_through(board: &str, settings: &StoredSettings, route: Programmer) -> R
                 settings.memory
             )
         })?;
-    let base = i64::from(route.flash_base());
+    let base = i64::from(route.flash_base()?);
     let start = if region.base < 0 { base } else { region.base };
     let outside = || format!("{board}'s stored settings lie outside the flash its probe route writes");
     let offset = u32::try_from(start - base + settings.offset).map_err(|_| outside())?;
@@ -392,5 +392,16 @@ mod tests {
         elsewhere.memory = String::from("sram");
         let why = place("raspberrypi-pico-2-w", &elsewhere).expect_err("refused");
         assert!(why.contains("sram"), "{why}");
+    }
+
+    /// **A ROUTE WHOSE CHIP's ROW DOES NOT SAY WHERE ITS ROM BOOTS AN IMAGE FROM PLACES NO STORED
+    /// SETTINGS**: their place is asked of the flash the route writes, and that route cannot say where
+    /// it starts.
+    #[test]
+    fn a_route_whose_chip_does_not_say_where_its_rom_boots_places_no_settings() {
+        const NO_BOOT: lamella_esp_chip::EspChip = lamella_esp_chip::EspChip { boot: None, ..lamella_esp_chip::ESP32_S31 };
+        let c6 = crate::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
+        let route = Programmer::EspUsbJtag { chip: &NO_BOOT, flash: c6.programmer.esp_flash().expect("the C6's flash") };
+        assert_eq!(place_through("raspberrypi-pico-2-w", &stated(0x3F_E000, 2), route), Err(String::from("the chip table does not say where the ESP32-S31's ROM boots an image from, so lamella cannot place an image for it")));
     }
 }

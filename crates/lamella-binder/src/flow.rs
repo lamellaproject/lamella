@@ -1,20 +1,24 @@
 //! Flow analysis (ECMA-334 1st ed, clause 12).
 
 use crate::bound::{
-    constant_value, literal_int_value, BoundExpr, BoundExprKind, BoundInitializer,
-    BoundInitializerTarget, BoundMemberInitializerValue,
+    constant_literal_value, constant_value, literal_int_value, BoundExpr, BoundExprKind, BoundInitializer,
+    BoundInitializerTarget, BoundMemberInitializerValue, OmittedCall,
 };
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
 use crate::statement::{BoundLabel, BoundStmt, BoundStmtKind, BoundSwitchLabel, BoundSwitchSection};
-use crate::special::SpecialType;
 use crate::symbols::{Model, TypeKind};
 use crate::types::TypeSymbol;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, Literal, UnaryOperator};
 use lamella_syntax::span::Span;
+use lamella_syntax::version::LanguageVersion;
+
+mod pattern_reachability;
+pub(crate) use pattern_reachability::constant_pattern_result;
 
 /// Whether executing `stmt` always transfers control away rather than reaching its endpoint
 /// (ECMA-334 2nd ed 15.1; 4th ed 15.1; C# 3.0 spec, 8.1; C# 4.0 spec, 8.1;
@@ -25,7 +29,7 @@ use lamella_syntax::span::Span;
 /// protected region, is needed; the `CS0161` test uses [`method_body_always_exits`].
 #[must_use]
 pub fn always_exits(stmt: &BoundStmt) -> bool {
-    exits(stmt, &Jumps::reaching(stmt, BTreeSet::new(), None))
+    Jumps::reaching(stmt, BTreeSet::new(), None).exits_region(stmt)
 }
 
 /// The `CS0161` endpoint test for a whole method body. An undefined-label `goto`
@@ -36,21 +40,63 @@ pub fn always_exits(stmt: &BoundStmt) -> bool {
 /// 6th ed 12.8.3; 7th ed 13.8.3).
 #[must_use]
 pub fn method_body_always_exits(body: &BoundStmt, model: &Model) -> bool {
-    exits(body, &Jumps::reaching(body, undefined_goto_labels(body), Some(model)))
+    Jumps::reaching(body, undefined_goto_labels(body), Some(model)).exits_region(body)
 }
 
 /// What the endpoint test knows about the `goto`s inside the statement it was asked about.
 struct Jumps<'a> {
-    /// Type information for the method endpoint's constant switch analysis.
+    /// Type information for constant conditions and switch values: the method endpoint's test
+    /// and the switch fall-through test supply it.
     model: Option<&'a Model>,
+    loop_conditions: LoopConditions,
     /// The labels a `goto` names that no statement declares (`CS0159`): such a `goto` cannot jump.
     undefined: BTreeSet<BoundLabel>,
     /// The labels a REACHABLE `goto` targets. A statement carrying one is reached through the jump
     /// even when the statement before it never completes.
     reached: BTreeSet<BoundLabel>,
+    /// Results for one set of reachable labels. Each address identifies a statement in the
+    /// immutable bound tree for the duration of this analysis.
+    results: RefCell<BTreeMap<(*const BoundStmt, FlowQuery), bool>>,
+}
+
+// The warning pass folds conditions both when it follows jumps and when
+// it checks the next statement. The structural exit tests also serve the
+// code generator, which omits the exit test for a literal true.
+enum LoopConditions {
+    Literal,
+    Folded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JumpKind {
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FlowQuery {
+    Exits,
+    Reaches(JumpKind),
 }
 
 impl<'a> Jumps<'a> {
+    fn cached(&self, stmt: &BoundStmt, query: FlowQuery, compute: impl FnOnce() -> bool) -> bool {
+        let key = (core::ptr::from_ref(stmt), query);
+        if let Some(&value) = self.results.borrow().get(&key) {
+            return value;
+        }
+        let value = compute();
+        self.results.borrow_mut().insert(key, value);
+        value
+    }
+
+    /// The caller handles transfers to a loop or switch outside the region being tested.
+    fn exits_region(&self, stmt: &BoundStmt) -> bool {
+        exits(stmt, self)
+            && !self.reaches_jump(stmt, JumpKind::Break)
+            && !self.reaches_jump(stmt, JumpKind::Continue)
+    }
+
     /// The jumps of `stmt`, its start taken as reached. A `goto` can leave a block but never enter
     /// one (ECMA-334 2nd ed 15.9.3; 4th ed 15.9.3; C# 3.0 spec, 8.9.3;
     /// C# 4.0 spec, 8.9.3; ECMA-334 5th ed 13.10.4; 6th ed 12.10.4; 7th ed 13.10.4).
@@ -64,40 +110,80 @@ impl<'a> Jumps<'a> {
         undefined: BTreeSet<BoundLabel>,
         model: Option<&'a Model>,
     ) -> Jumps<'a> {
+        Self::reaching_sequence(core::slice::from_ref(stmt), undefined, model, LoopConditions::Literal)
+    }
+
+    fn reaching_sequence(
+        statements: &[BoundStmt],
+        undefined: BTreeSet<BoundLabel>,
+        model: Option<&'a Model>,
+        loop_conditions: LoopConditions,
+    ) -> Jumps<'a> {
         let mut jumps = Jumps {
             model,
+            loop_conditions,
             undefined,
             reached: BTreeSet::new(),
+            results: RefCell::default(),
         };
         loop {
             let mut found = BTreeSet::new();
-            jumps.reachable_gotos(stmt, &mut found);
+            jumps.sequence_gotos(statements, &mut found);
             let before = jumps.reached.len();
             jumps.reached.extend(found);
             if jumps.reached.len() == before {
                 return jumps;
             }
+            jumps.results.get_mut().clear();
         }
     }
 
-    /// Records in `found` the label of every `goto` that control reaches inside `stmt`, its start
-    /// taken as reached. A statement list is reached in order ([`Jumps::sequence_gotos`]); every
-    /// other statement's children are taken as reached when it is.
+    fn loop_condition(&self, condition: &BoundExpr) -> Option<bool> {
+        match self.loop_conditions {
+            LoopConditions::Folded => constant_condition(condition, self.model),
+            LoopConditions::Literal => match &condition.kind {
+                BoundExprKind::Literal(Literal::Boolean(value)) => Some(*value),
+                _ => None,
+            },
+        }
+    }
+
+    /// Adds the targets of reachable jumps to `found`, starting at `stmt`.
     fn reachable_gotos(&self, stmt: &BoundStmt, found: &mut BTreeSet<BoundLabel>) {
         match &stmt.kind {
             BoundStmtKind::Goto(label) => {
                 found.insert(label.clone());
             }
             BoundStmtKind::Block(statements) => self.sequence_gotos(statements, found),
-            BoundStmtKind::Switch { expression, sections, .. } => {
-                let reachable = self
-                    .model
-                    .and_then(|model| switch_section_reachability(expression, sections, model));
-                for (index, section) in sections.iter().enumerate() {
-                    if reachable.as_ref().is_some_and(|r| !r[index]) {
-                        continue;
+            BoundStmtKind::Try { finally: Some(finally), .. } if exits(finally, self) => {
+                // A jump can reach a label inside this try, but reaching an outside
+                // label requires the finally block to finish (ECMA-334 2nd ed 15.4,
+                // Labeled statements).
+                let mut targets = BTreeSet::new();
+                for child in stmt.children() {
+                    self.reachable_gotos(child, &mut targets);
+                }
+                visit_statements(stmt, &mut |statement| {
+                    if let BoundStmtKind::Labeled { label, .. } = &statement.kind {
+                        if targets.contains(label) {
+                            found.insert(label.clone());
+                        }
                     }
-                    self.sequence_gotos(&section.statements, found);
+                });
+            }
+            BoundStmtKind::If { condition, then_branch, else_branch } => {
+                for branch in if_paths(condition, then_branch, else_branch.as_deref(), self.model).flatten() {
+                    self.reachable_gotos(branch, found);
+                }
+            }
+            BoundStmtKind::While { condition, .. } if self.loop_condition(condition) == Some(false) => {}
+            BoundStmtKind::For { initializer, condition: Some(condition), .. }
+                if self.loop_condition(condition) == Some(false) => {
+                self.sequence_gotos(initializer, found);
+            }
+            BoundStmtKind::Switch { expression, sections, subject } => {
+                for path in self.switch_paths(expression, sections, subject.as_deref()).flatten() {
+                    self.sequence_gotos(path, found);
                 }
             }
             _ => {
@@ -135,40 +221,76 @@ impl<'a> Jumps<'a> {
         reachable
     }
 
-    /// Whether a reached statement can break out of its enclosing switch. A break exits
-    /// the nearest enclosing switch, while, do, for or foreach statement (ECMA-334
-    /// 2nd ed 15.9.1, 4th ed 15.9.1, C# 3.0 spec, 8.9.1, C# 4.0 spec, 8.9.1,
-    /// ECMA-334 5th ed 13.10.2, 6th ed 12.10.2 and 7th ed 13.10.2). A label can
-    /// restore reachability after a preceding jump.
-    fn breaks_switch(&self, stmt: &BoundStmt) -> bool {
+    /// A switch captures its own breaks. A continue inside it can reach an enclosing
+    /// loop (ECMA-334 2nd ed 15.9.1, The break statement, and 15.9.2, The continue statement).
+    fn reaches_jump(&self, stmt: &BoundStmt, jump: JumpKind) -> bool {
+        self.cached(stmt, FlowQuery::Reaches(jump), || self.statement_reaches_jump(stmt, jump))
+    }
+
+    fn statement_reaches_jump(&self, stmt: &BoundStmt, jump: JumpKind) -> bool {
         use BoundStmtKind as Kind;
         match &stmt.kind {
-            Kind::Break => true,
+            Kind::Break => jump == JumpKind::Break,
+            Kind::Continue => jump == JumpKind::Continue,
             Kind::While { .. }
             | Kind::DoWhile { .. }
             | Kind::For { .. }
             | Kind::ForEach { .. }
-            | Kind::Switch { .. }
             | Kind::LocalFunction(_) => false,
-            Kind::Block(statements) => self.sequence_breaks_switch(statements),
+            Kind::Switch { expression, sections, subject } => {
+                jump == JumpKind::Continue && self.switch_paths(expression, sections, subject.as_deref())
+                    .flatten().any(|path| self.sequence_reaches_jump(path, jump))
+            }
+            Kind::Block(statements) => self.sequence_reaches_jump(statements, jump),
+            Kind::If { condition, then_branch, else_branch } => {
+                if_paths(condition, then_branch, else_branch.as_deref(), self.model)
+                    .flatten().any(|branch| self.reaches_jump(branch, jump))
+            }
             Kind::Try { finally: Some(finally), .. } if exits(finally, self) => false,
-            _ => stmt.children().into_iter().any(|child| self.breaks_switch(child)),
+            _ => stmt.children().into_iter().any(|child| self.reaches_jump(child, jump)),
         }
     }
 
-    fn sequence_breaks_switch(&self, statements: &[BoundStmt]) -> bool {
+    fn sequence_reaches_jump(&self, statements: &[BoundStmt], jump: JumpKind) -> bool {
         let mut reachable = true;
         for statement in statements {
             reachable |= self.marks(statement);
             if reachable {
-                if self.breaks_switch(statement) {
+                if self.reaches_jump(statement, jump) {
                     return true;
                 }
-                reachable = !exits(statement, self)
-                    && !matches!(statement.kind, BoundStmtKind::Continue);
+                reachable = !exits(statement, self);
             }
         }
         false
+    }
+
+    /// An empty path represents a switch value that reaches no section
+    /// (ECMA-334 2nd ed 15.7.2, The switch statement).
+    fn switch_paths<'b>(
+        &self,
+        expression: &BoundExpr,
+        sections: &'b [BoundSwitchSection],
+        subject: Option<&str>,
+    ) -> impl Iterator<Item = Option<&'b [BoundStmt]>> {
+        let (starts, unmatched) = if let (Some(subject), Some(model)) = (subject, self.model) {
+            let (starts, unmatched) = self.pattern_paths(expression, subject, sections, model);
+            (Some(starts), unmatched)
+        } else {
+            let reachable = self.model.and_then(|model| switch_section_reachability(expression, sections, model));
+            let unmatched = match &reachable {
+                Some(selected) => !selected.iter().any(|&value| value),
+                None => !sections.iter().any(|section| section.labels.iter().any(matches_every_value)),
+            };
+            let starts = reachable.map(|values| values.into_iter().map(|v| v.then_some(0)).collect());
+            (starts, unmatched)
+        };
+        sections.iter().enumerate()
+            .filter_map(move |(index, section)| {
+                let start = starts.as_ref().map_or(Some(0), |s| s[index])?;
+                Some(Some(&section.statements[start..]))
+            })
+            .chain(unmatched.then_some(None))
     }
 
     /// Whether `stmt` carries a label a reachable `goto` targets -- its own, or one on the labeled
@@ -210,23 +332,34 @@ fn undefined_goto_labels(body: &BoundStmt) -> BTreeSet<BoundLabel> {
 /// reaching its endpoint, given the `goto`s [`Jumps`] found inside the statement the question was
 /// first asked about.
 fn exits(stmt: &BoundStmt, jumps: &Jumps<'_>) -> bool {
+    jumps.cached(stmt, FlowQuery::Exits, || statement_exits(stmt, jumps))
+}
+
+fn statement_exits(stmt: &BoundStmt, jumps: &Jumps<'_>) -> bool {
     use BoundStmtKind as Kind;
     match &stmt.kind {
-        Kind::Return(_) | Kind::Throw(_) => true,
+        Kind::Yield(value, _) => value.is_none(),
+        Kind::Return(_) | Kind::Throw(_) | Kind::Break | Kind::Continue => true,
         Kind::Goto(label) => !jumps.undefined.contains(label),
-        Kind::GotoCase(_) | Kind::GotoCaseString(_) | Kind::GotoDefault => true,
+        Kind::GotoSwitch(_) => true,
         Kind::Block(statements) => !jumps.sequence_completes(statements),
-        Kind::If {
-            then_branch,
-            else_branch: Some(else_branch),
-            ..
-        } => exits(then_branch, jumps) && exits(else_branch, jumps),
-        Kind::While { condition, body } => is_const_true(condition) && !loop_breaks(body),
-        Kind::For {
-            condition, body, ..
-        } => condition.as_ref().is_none_or(is_const_true) && !loop_breaks(body),
+        Kind::If { condition, then_branch, else_branch } => {
+            if_paths(condition, then_branch, else_branch.as_deref(), jumps.model)
+                .all(|path| path.is_some_and(|branch| exits(branch, jumps)))
+        }
+        // A loop whose condition is always true needs a reachable break
+        // that exits this loop (ECMA-334 2nd ed 15.8.1, The while statement,
+        // and 15.8.3, The for statement). A missing for condition counts as true.
+        Kind::While { condition, body } | Kind::For { condition: Some(condition), body, .. } => {
+            jumps.loop_condition(condition) == Some(true) && !jumps.reaches_jump(body, JumpKind::Break)
+        }
+        Kind::For { condition: None, body, .. } => !jumps.reaches_jump(body, JumpKind::Break),
         Kind::DoWhile { body, condition } => {
-            exits(body, jumps) || (is_const_true(condition) && !loop_breaks(body))
+            // A continue can reach the test even when the body has no other
+            // path to it (ECMA-334 2nd ed 15.8.2, The do statement).
+            !jumps.reaches_jump(body, JumpKind::Break)
+                && (jumps.loop_condition(condition) == Some(true)
+                    || (exits(body, jumps) && !jumps.reaches_jump(body, JumpKind::Continue)))
         }
         Kind::Lock { body, .. } | Kind::Using { body, .. } | Kind::Fixed { body, .. } => {
             exits(body, jumps)
@@ -250,27 +383,38 @@ fn exits(stmt: &BoundStmt, jumps: &Jumps<'_>) -> bool {
         // reachable sections contribute to its endpoint (ECMA-334 2nd ed 15.7.2;
         // 4th ed 15.7.2; C# 3.0 spec, 8.7.2; C# 4.0 spec, 8.7.2;
         // ECMA-334 5th ed 13.8.3; 6th ed 12.8.3; 7th ed 13.8.3).
-        Kind::Switch { expression, sections, .. } => {
-            if let Some(reachable) = jumps
-                .model
-                .and_then(|model| switch_section_reachability(expression, sections, model))
-            {
-                return reachable.iter().any(|&reached| reached)
-                    && sections.iter().zip(&reachable).all(|(section, reached)| {
-                        !reached
-                            || (!jumps.sequence_breaks_switch(&section.statements)
-                                && !jumps.sequence_completes(&section.statements))
-                    });
-            }
-            let has_default = sections
-                .iter()
-                .any(|section| section.labels.iter().any(matches_every_value));
-            has_default
-                && sections
-                    .iter()
-                    .all(|section| !jumps.sequence_completes(&section.statements))
+        Kind::Switch { expression, sections, subject } => {
+            jumps.switch_paths(expression, sections, subject.as_deref()).all(|path| path.is_some_and(|statements| {
+                !jumps.sequence_reaches_jump(statements, JumpKind::Break)
+                    && !jumps.sequence_completes(statements)
+            }))
         }
         _ => false,
+    }
+}
+
+/// The paths control can take through an if statement. A missing else leaves an empty
+/// path when the condition can be false (ECMA-334 2nd ed 15.7.1, The if statement).
+fn if_paths<'a>(
+    condition: &BoundExpr,
+    then_branch: &'a BoundStmt,
+    else_branch: Option<&'a BoundStmt>,
+    model: Option<&Model>,
+) -> impl Iterator<Item = Option<&'a BoundStmt>> {
+    let value = constant_condition(condition, model);
+    let then_path = (value != Some(false)).then_some(Some(then_branch));
+    let else_path = (value != Some(true)).then_some(else_branch);
+    then_path.into_iter().chain(else_path)
+}
+
+fn constant_condition(condition: &BoundExpr, model: Option<&Model>) -> Option<bool> {
+    let literal = match model {
+        Some(model) => constant_value(condition, model),
+        None => constant_literal_value(condition),
+    };
+    match literal {
+        Some(Literal::Boolean(value)) => Some(value),
+        _ => None,
     }
 }
 
@@ -299,6 +443,13 @@ fn is_const_false(expr: &BoundExpr) -> bool {
 /// each of its instance variables is (`Analyzer::is_assigned`).
 type Assigned = BTreeSet<Box<str>>;
 
+// The empty path covers every variable. It represents definite assignment after
+// an expression that always throws (ECMA-334 7th ed 9.4.4.32, Throw expressions).
+const ALL_VARIABLES: &str = "";
+
+// A path for the constructor's output that no local, including `@this`, can name.
+const THIS: &str = "<this>";
+
 /// What joins a variable's path to the name of one of its instance variables. An identifier never
 /// holds it (ECMA-334 2nd ed 9.4.2, Identifiers), so a path splits at it unambiguously.
 const MEMBER: char = '.';
@@ -313,7 +464,7 @@ fn covered(path: &str, set: &Assigned) -> bool {
         }
         match path[..end].rfind(MEMBER) {
             Some(at) => end = at,
-            None => return false,
+            None => return set.contains(ALL_VARIABLES),
         }
     }
 }
@@ -345,14 +496,11 @@ fn meet(left: &Assigned, right: &Assigned) -> Assigned {
     both
 }
 
-/// The definite-assignment state a BOOLEAN expression leaves, split by the value it produced
-/// (12.3.1). `if (o is string s)` assigns `s` on the true branch and nothing on the false one, and
-/// one set cannot say that.
-///
+/// The variables definitely assigned for each outcome of a Boolean expression
+/// (ECMA-334 2nd ed 12.3.3, Precise rules for determining definite assignment).
 ///
 struct BoolState {
-    /// What is definitely assigned where the expression produced `true`, or `None` where it
-    /// cannot produce `true` at all.
+    /// The assignments for a true result. A path with no normal exit can leave this state absent.
     when_true: Option<Assigned>,
     /// The same for `false`.
     when_false: Option<Assigned>,
@@ -371,7 +519,8 @@ impl BoolState {
 
     /// What holds whichever way the expression went: the state after it, used for its VALUE.
     fn meet(self) -> Assigned {
-        both(self.when_true, self.when_false).unwrap_or_default()
+        both(self.when_true, self.when_false)
+            .unwrap_or_else(|| Assigned::from([ALL_VARIABLES.into()]))
     }
 
     /// The state a branch taken on `true` starts from. An UNREACHABLE half falls back to the
@@ -403,6 +552,18 @@ fn both(left: Option<Assigned>, right: Option<Assigned>) -> Option<Assigned> {
 enum Flow {
     Reaches(Assigned),
     Exits,
+}
+
+/// The assignment and usage checks visit the same null tests even when
+/// the emitter skips the entire statement.
+fn statement_for_flow(stmt: &BoundStmt) -> &BoundStmt {
+    match &stmt.kind {
+        BoundStmtKind::Expression(BoundExpr {
+            kind: BoundExprKind::OmittedCall(OmittedCall::NullTests(tests)),
+            ..
+        }) => tests,
+        _ => stmt,
+    }
 }
 
 /// Reports `CS0168`/`CS0219` for a declared local that no use reads. Uses are resolved to a
@@ -546,6 +707,7 @@ impl UnusedScan<'_> {
     /// uses it contains. Only a block and the `for`/`using`/`switch` bodies open a new scope; an
     /// embedded non-block statement cannot declare a local, so it needs none.
     fn statement(&mut self, stmt: &BoundStmt) {
+        let stmt = statement_for_flow(stmt);
         match &stmt.kind {
             BoundStmtKind::Local { ty, declarators } => {
                 let warnable = !ty.is_error() && !ty.is_void();
@@ -554,7 +716,7 @@ impl UnusedScan<'_> {
                         .initializer
                         .as_ref()
                         .map(|init| constant_value(init, self.model).is_some());
-                    self.declare(&declarator.name, stmt.span, initializer, warnable);
+                    self.declare(&declarator.name, declarator.name_span, initializer, warnable);
                     if let Some(init) = &declarator.initializer {
                         self.uses(init);
                     }
@@ -591,7 +753,7 @@ impl UnusedScan<'_> {
                     self.uses(condition);
                 }
                 for iterator in iterators {
-                    self.uses(iterator);
+                    self.statement(iterator);
                 }
                 self.statement(body);
                 self.scopes.pop();
@@ -602,7 +764,7 @@ impl UnusedScan<'_> {
                 self.uses(collection);
                 self.statement(body);
             }
-            BoundStmtKind::Return(value) | BoundStmtKind::Throw(value) => {
+            BoundStmtKind::Yield(value, _) | BoundStmtKind::Return(value) | BoundStmtKind::Throw(value) => {
                 if let Some(value) = value {
                     self.uses(value);
                 }
@@ -681,9 +843,7 @@ impl UnusedScan<'_> {
             | BoundStmtKind::Break
             | BoundStmtKind::Continue
             | BoundStmtKind::Goto(_)
-            | BoundStmtKind::GotoCase(_)
-            | BoundStmtKind::GotoCaseString(_)
-            | BoundStmtKind::GotoDefault => {}
+            | BoundStmtKind::GotoSwitch(_) => {}
         }
     }
 }
@@ -733,6 +893,13 @@ fn visit_initializer_local_uses(initializer: &BoundInitializer, f: &mut dyn FnMu
 
 fn visit_local_uses(expr: &BoundExpr, f: &mut dyn FnMut(&str)) {
     match &expr.kind {
+        BoundExprKind::PatternTest(test) => {
+            for part in test.children() {
+                visit_local_uses(part, f);
+            }
+        }
+        BoundExprKind::OmittedCall(OmittedCall::Guarded(call)) => visit_local_uses(call, f),
+        BoundExprKind::OmittedCall(_) => {}
         BoundExprKind::Local(name) => f(name),
         BoundExprKind::Lambda { captures, .. } => {
             for capture in captures {
@@ -743,6 +910,8 @@ fn visit_local_uses(expr: &BoundExpr, f: &mut dyn FnMut(&str)) {
         BoundExprKind::Literal(_)
         | BoundExprKind::This
         | BoundExprKind::Base
+        | BoundExprKind::BaseOf(_)
+        | BoundExprKind::Initialize { .. }
         | BoundExprKind::TypeReference(_)
         | BoundExprKind::NamespaceReference(_)
         | BoundExprKind::TypeOf(_)
@@ -935,7 +1104,7 @@ fn dotted(parts: &[Box<str>]) -> Box<str> {
 /// ambiguous position as a read keeps the warning a safe subset of csc (it under-warns rather
 /// than risk a false positive).
 pub(crate) fn collect_field_accesses(stmt: &BoundStmt, reads: &mut FieldSet, writes: &mut FieldSet) {
-    match &stmt.kind {
+    match &statement_for_flow(stmt).kind {
         BoundStmtKind::Local { declarators, .. } => {
             for declarator in declarators {
                 if let Some(initializer) = &declarator.initializer {
@@ -948,9 +1117,7 @@ pub(crate) fn collect_field_accesses(stmt: &BoundStmt, reads: &mut FieldSet, wri
         | BoundStmtKind::Break
         | BoundStmtKind::Continue
         | BoundStmtKind::Goto(_)
-        | BoundStmtKind::GotoCase(_)
-        | BoundStmtKind::GotoCaseString(_)
-        | BoundStmtKind::GotoDefault => {}
+        | BoundStmtKind::GotoSwitch(_) => {}
         BoundStmtKind::Block(statements) => {
             for statement in statements {
                 collect_field_accesses(statement, reads, writes);
@@ -988,7 +1155,7 @@ pub(crate) fn collect_field_accesses(stmt: &BoundStmt, reads: &mut FieldSet, wri
                 collect_field_uses(condition, reads, writes);
             }
             for iterator in iterators {
-                collect_field_uses(iterator, reads, writes);
+                collect_field_accesses(iterator, reads, writes);
             }
             collect_field_accesses(body, reads, writes);
         }
@@ -998,7 +1165,7 @@ pub(crate) fn collect_field_accesses(stmt: &BoundStmt, reads: &mut FieldSet, wri
             collect_field_uses(collection, reads, writes);
             collect_field_accesses(body, reads, writes);
         }
-        BoundStmtKind::Return(value) | BoundStmtKind::Throw(value) => {
+        BoundStmtKind::Yield(value, _) | BoundStmtKind::Return(value) | BoundStmtKind::Throw(value) => {
             if let Some(value) = value {
                 collect_field_uses(value, reads, writes);
             }
@@ -1140,6 +1307,15 @@ fn mark_target_chain_written(receiver: &BoundExpr, writes: &mut FieldSet) {
 
 pub(crate) fn collect_field_uses(expr: &BoundExpr, reads: &mut FieldSet, writes: &mut FieldSet) {
     match &expr.kind {
+        BoundExprKind::PatternTest(test) => {
+            for part in test.children() {
+                collect_field_uses(part, reads, writes);
+            }
+        }
+        BoundExprKind::OmittedCall(OmittedCall::Guarded(call)) => {
+            collect_field_uses(call, reads, writes);
+        }
+        BoundExprKind::OmittedCall(_) => {}
         BoundExprKind::Lambda { body, .. } => match &**body {
             crate::statement::BoundLambdaBody::Expression(expression) => {
                 collect_field_uses(expression, reads, writes);
@@ -1209,6 +1385,8 @@ pub(crate) fn collect_field_uses(expr: &BoundExpr, reads: &mut FieldSet, writes:
         BoundExprKind::Literal(_)
         | BoundExprKind::This
         | BoundExprKind::Base
+        | BoundExprKind::BaseOf(_)
+        | BoundExprKind::Initialize { .. }
         | BoundExprKind::Local(_)
         | BoundExprKind::TypeReference(_)
         | BoundExprKind::NamespaceReference(_)
@@ -1337,108 +1515,158 @@ pub(crate) fn collect_field_uses(expr: &BoundExpr, reads: &mut FieldSet, writes:
     }
 }
 
-/// Reports `CS0162` for the first statement in each block whose start point cannot be
-/// reached (8.1). This is deliberately conservative: a statement is flagged only when
-/// control *definitely* cannot reach it -- after a `return`/`throw`/`break`/
-/// `continue`/`goto`, after a constant-true loop with no `break` that targets it, or
-/// after an `if` all of whose branches leave. Constant `if` conditions, `switch`
-/// ends, and `try` ends are treated as reachable, so the analysis under-reports
-/// rather than risk flagging reachable code.
+/// Reports CS0162 on unreachable code in a standalone bound statement. As in
+/// C# 1, any unreachable statement can require a warning (ECMA-334 2nd ed 15.1,
+/// End points and reachability). Method binding also supplies type information
+/// and the language version.
 #[must_use]
 pub fn check_unreachable(body: &BoundStmt) -> Vec<Diagnostic> {
-    let mut goto_targets: BTreeSet<BoundLabel> = BTreeSet::new();
-    visit_statements(body, &mut |stmt| {
-        if let BoundStmtKind::Goto(label) = &stmt.kind {
-            goto_targets.insert(label.clone());
-        }
-    });
+    check_unreachable_in(body, None, &BTreeSet::new())
+}
+
+pub(crate) fn check_unreachable_in(
+    body: &BoundStmt,
+    model: Option<&Model>,
+    constant_declarations: &BTreeSet<Span>,
+) -> Vec<Diagnostic> {
     let mut check = Unreachable {
         diagnostics: Vec::new(),
-        goto_targets,
+        jumps: Jumps::reaching_sequence(
+            core::slice::from_ref(body), BTreeSet::new(), model, LoopConditions::Folded,
+        ),
+        constant_declarations,
     };
     check.statement(body);
     check.diagnostics
 }
 
-struct Unreachable {
+struct Unreachable<'a> {
     diagnostics: Vec<Diagnostic>,
-    /// The labels that some `goto` targets; a labeled statement among them is a jump landing
-    /// point, so it is reachable even after a statement whose control does not fall through.
-    goto_targets: BTreeSet<BoundLabel>,
+    jumps: Jumps<'a>,
+    constant_declarations: &'a BTreeSet<Span>,
 }
 
-impl Unreachable {
-    /// Processes a statement list, flagging only the first unreachable statement (as
-    /// csc does). Returns whether control can reach the end of the list.
+impl Unreachable<'_> {
+    /// A reachable jump to a label ends a sequence of unreachable statements
+    /// (ECMA-334 2nd ed 15.4, Labeled statements).
     fn block(&mut self, statements: &[BoundStmt]) -> bool {
         let mut reachable = true;
+        let mut warned = false;
         for statement in statements {
-            if !reachable && self.is_goto_target(statement) {
-                reachable = true;
+            if reachable || self.jumps.marks(statement) {
+                warned = false;
+                reachable = self.statement(statement);
+            } else {
+                self.dead_statement(statement, &mut warned);
             }
-            if !reachable {
-                if let BoundStmtKind::LocalFunction(function) = &statement.kind {
-                    self.diagnostics.extend(check_unreachable(&function.body));
-                    continue;
-                }
-            }
-            if !reachable {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::UnreachableCode,
-                    statement.span,
-                ));
-                return false;
-            }
-            reachable = self.statement(statement);
         }
         reachable
     }
 
-    /// Whether `stmt` is a labeled statement whose label some `goto` targets.
-    fn is_goto_target(&self, stmt: &BoundStmt) -> bool {
-        matches!(&stmt.kind, BoundStmtKind::Labeled { label, .. } if self.goto_targets.contains(label))
+    /// A local function body has its own reachable entry, including when its
+    /// declaration follows a return (ECMA-334 7th ed 13.6.4, Local function declarations).
+    fn local_function(&mut self, body: &BoundStmt) {
+        self.diagnostics.extend(check_unreachable_in(body, self.jumps.model, self.constant_declarations));
+    }
+
+    /// Reports the first warning in a sequence and checks any local functions inside it.
+    fn dead_statement(&mut self, stmt: &BoundStmt, warned: &mut bool) {
+        use BoundStmtKind as Kind;
+        if let Kind::LocalFunction(function) = &stmt.kind {
+            self.local_function(&function.body);
+            return;
+        }
+        if let Kind::Block(statements) = &stmt.kind && !statements.is_empty() {
+            for statement in statements {
+                self.dead_statement(statement, warned);
+            }
+            return;
+        }
+        // Earlier editions require a warning for any unreachable statement
+        // (ECMA-334 2nd ed 15.1, End points and reachability). From C# 6 a
+        // throw, a block and an empty statement are exempt (ECMA-334 6th ed
+        // 12.2, End points and reachability).
+        let exempt = self.jumps.model.is_some_and(|model| model.language_version >= LanguageVersion::CSharp6)
+            && match &stmt.kind {
+                Kind::Throw(_) | Kind::Block(_) => true,
+                Kind::Empty => !self.constant_declarations.contains(&stmt.span),
+                _ => false,
+            };
+        if !*warned && !exempt {
+            self.diagnostics.push(Diagnostic::new(DiagnosticKind::UnreachableCode, stmt.span));
+            *warned = true;
+        }
+        for child in stmt.children() {
+            self.dead_statement(child, warned);
+        }
+    }
+
+    fn branch(&mut self, stmt: &BoundStmt, reachable: bool) -> bool {
+        if reachable {
+            self.statement(stmt)
+        } else {
+            self.dead_statement(stmt, &mut false);
+            false
+        }
     }
 
     /// Whether control can reach the end point of `stmt`, given its start is reached.
     fn statement(&mut self, stmt: &BoundStmt) -> bool {
         use BoundStmtKind as Kind;
         match &stmt.kind {
+            Kind::Yield(value, _) => value.is_some(),
             Kind::Return(_)
             | Kind::Throw(_)
             | Kind::Break
             | Kind::Continue
             | Kind::Goto(_)
-            | Kind::GotoCase(_)
-            | Kind::GotoCaseString(_)
-            | Kind::GotoDefault => false,
+            | Kind::GotoSwitch(_) => false,
             Kind::Expression(_) | Kind::Local { .. } | Kind::Empty | Kind::Error => true,
             Kind::Block(statements) => self.block(statements),
             Kind::If {
+                condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                let then_reaches = self.statement(then_branch);
-                let else_reaches = match else_branch {
-                    Some(else_branch) => self.statement(else_branch),
-                    None => true,
-                };
+                let value = constant_condition(condition, self.jumps.model);
+                let then_reaches = self.branch(then_branch, value != Some(false));
+                let can_skip_then = value != Some(true);
+                let else_reaches = else_branch.as_deref()
+                    .map_or(can_skip_then, |branch| self.branch(branch, can_skip_then));
                 then_reaches || else_reaches
             }
+            Kind::For { condition: Some(condition), iterators, body, .. } => {
+                if self.jumps.loop_condition(condition) == Some(false) {
+                    // Report the first unreachable statement in execution order.
+                    // An empty block is exempt (ECMA-334 6th ed 12.2, End points
+                    // and reachability), so the iterator can get the warning.
+                    let mut warned = false;
+                    self.dead_statement(body, &mut warned);
+                    for iterator in iterators {
+                        self.dead_statement(iterator, &mut warned);
+                    }
+                } else {
+                    self.statement(body);
+                }
+                !exits(stmt, &self.jumps)
+            }
             Kind::While { condition, body } => {
-                self.statement(body);
-                !is_const_true(condition) || loop_breaks(body)
+                self.branch(body, self.jumps.loop_condition(condition) != Some(false));
+                !exits(stmt, &self.jumps)
             }
-            Kind::For {
-                condition, body, ..
-            } => {
+            Kind::For { condition: None, body, .. } | Kind::DoWhile { body, .. } => {
                 self.statement(body);
-                let endless = condition.as_ref().is_none_or(is_const_true);
-                !endless || loop_breaks(body)
+                !exits(stmt, &self.jumps)
             }
-            Kind::ForEach { body, .. } | Kind::DoWhile { body, .. } => {
+            Kind::ForEach { body, .. } => {
                 self.statement(body);
                 true
+            }
+            Kind::Switch { expression, sections, subject: Some(subject) }
+                if let Some(model) = self.jumps.model =>
+            {
+                self.pattern_sections(expression, subject, sections, model);
+                !exits(stmt, &self.jumps)
             }
             Kind::Switch { sections, .. } => {
                 for section in sections {
@@ -1467,75 +1695,10 @@ impl Unreachable {
                 self.statement(inner)
             }
             Kind::LocalFunction(function) => {
-                self.diagnostics.extend(check_unreachable(&function.body));
+                self.local_function(&function.body);
                 true
             }
         }
-    }
-}
-
-/// Whether `stmt` contains a `break` that targets the immediately enclosing loop --
-/// that is, one not captured by a nested loop or `switch`. Over-approximates (treats
-/// anything it is unsure about as not-a-break by structure, but never misses a break
-/// reachable through `if`/`try`/`block`), so an endless loop is only declared endless
-/// when it truly has no escaping `break`.
-fn loop_breaks(stmt: &BoundStmt) -> bool {
-    use BoundStmtKind as Kind;
-    match &stmt.kind {
-        Kind::Break => true,
-        Kind::While { .. }
-        | Kind::DoWhile { .. }
-        | Kind::For { .. }
-        | Kind::ForEach { .. }
-        | Kind::Switch { .. } => false,
-        Kind::Block(statements) => {
-            for statement in statements {
-                if loop_breaks(statement) {
-                    return true;
-                }
-                if always_exits(statement) {
-                    return false;
-                }
-            }
-            false
-        }
-        Kind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            loop_breaks(then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(|branch| loop_breaks(branch))
-        }
-        Kind::Try {
-            body,
-            catches,
-            finally,
-        } => {
-            loop_breaks(body)
-                || catches.iter().any(|catch| loop_breaks(&catch.body))
-                || finally.as_ref().is_some_and(|finally| loop_breaks(finally))
-        }
-        Kind::Lock { body, .. } | Kind::Using { body, .. } | Kind::Fixed { body, .. } => {
-            loop_breaks(body)
-        }
-        Kind::Checked(inner) | Kind::Unchecked(inner) | Kind::Labeled { body: inner, .. } => {
-            loop_breaks(inner)
-        }
-        Kind::Return(_)
-        | Kind::Throw(_)
-        | Kind::Continue
-        | Kind::Goto(_)
-        | Kind::GotoCase(_)
-        | Kind::GotoCaseString(_)
-        | Kind::GotoDefault
-        | Kind::Expression(_)
-        | Kind::Local { .. }
-        | Kind::Empty
-        | Kind::Error
-        | Kind::LocalFunction(_) => false,
     }
 }
 
@@ -1559,9 +1722,9 @@ fn visit_statements<'a>(stmt: &'a BoundStmt, visit: &mut impl FnMut(&'a BoundStm
             visit_statements(body, visit);
         }
         K::For {
-            initializer, body, ..
+            initializer, iterators, body, ..
         } => {
-            initializer.iter().for_each(|s| visit_statements(s, visit));
+            initializer.iter().chain(iterators).for_each(|s| visit_statements(s, visit));
             visit_statements(body, visit);
         }
         K::Try {
@@ -1590,43 +1753,31 @@ fn visit_statements<'a>(stmt: &'a BoundStmt, visit: &mut impl FnMut(&'a BoundStm
     }
 }
 
-/// Whether a switch SECTION's statement list can complete normally -- control reaching the end of
-/// the section, to fall into the next one (`CS0163`) or out of the switch entirely (`CS8070`).
-///
+/// A switch section falls through when control reaches the end of its statement list,
+/// including a path through a reachable label (ECMA-334 2nd ed 15.7.2, The switch statement).
+/// The model identifies constant conditions and constant switch values, as for
+/// [`method_body_always_exits`], so an `if` on a comparison of enum constants takes only the
+/// branch its value selects (ECMA-334 2nd ed 14.15 and 15.7.1; 4th ed 14.16 and 15.7.1).
 #[must_use]
-pub fn switch_section_completes(statements: &[BoundStmt]) -> bool {
-    !statements.iter().any(section_transfers)
+pub fn switch_section_completes(statements: &[BoundStmt], model: &Model) -> bool {
+    Jumps::reaching_sequence(statements, BTreeSet::new(), Some(model), LoopConditions::Literal)
+        .sequence_completes(statements)
 }
 
-/// Whether a statement definitely transfers control away from its switch section.
-fn section_transfers(stmt: &BoundStmt) -> bool {
-    use BoundStmtKind as Kind;
-    match &stmt.kind {
-        Kind::Break | Kind::Continue => true,
-        Kind::If {
-            then_branch,
-            else_branch: Some(else_branch),
-            ..
-        } => section_transfers(then_branch) && section_transfers(else_branch),
-        Kind::If { .. } => false,
-        Kind::Block(statements) => statements.iter().any(section_transfers),
-        Kind::Checked(inner) | Kind::Unchecked(inner) | Kind::Labeled { body: inner, .. } => {
-            section_transfers(inner)
-        }
-        Kind::Lock { body, .. } | Kind::Using { body, .. } | Kind::Fixed { body, .. } => {
-            section_transfers(body)
-        }
-        Kind::Try {
-            body,
-            catches,
-            finally,
-        } => {
-            finally.as_ref().is_some_and(|block| always_exits(block))
-                || (section_transfers(body)
-                    && catches.iter().all(|catch| section_transfers(&catch.body)))
-        }
-        _ => always_exits(stmt),
+/// For iterator storage, follow a constant switch directly to its selected
+/// section (ECMA-334 2nd ed 15.7.2, The switch statement). The iterator
+/// graph follows jumps separately so each jump keeps the assignments it
+/// takes through a finally. Some(None) skips the switch. None leaves
+/// selection open because the value or a pattern needs a run-time test.
+pub(crate) fn iterator_switch_entry(
+    expression: &BoundExpr,
+    sections: &[BoundSwitchSection],
+    model: &Model,
+) -> Option<Option<usize>> {
+    if sections.iter().any(|section| section.labels.iter().any(|label| pattern_label_parts(label).is_some())) {
+        return None;
     }
+    constant_value(expression, model).map(|value| selected_switch_section(&value, sections))
 }
 
 /// Reports `CS0140` for overlapping label declarations and `CS0159` for unresolved jumps.
@@ -1696,28 +1847,15 @@ fn local_function_gotos(body: &BoundStmt) -> BTreeSet<Box<str>> {
     found
 }
 
-/// The section indices of a switch that a jump can land in: a `goto case`/`goto default`
-/// reaching a labeled section, or a `goto label` reaching a named label declared inside one.
-/// Under a constant governing value a section the constant does not select is still reachable
-/// -- and so still contributes to the switch's definite-assignment intersection -- when a jump
-/// targets it. Keeping a jump-targeted section is the conservative direction (it matches the
-/// analysis's prior, jump-blind behavior); only a section that NO jump can reach and no case
-/// selects is dropped. Nested switches are descended for `goto case`/`goto default` too, which
-/// can only over-attribute (keep a section that a constant would otherwise drop), never the
-/// reverse -- so it cannot turn a real diagnostic into a false one.
+/// Finds the sections that a switch jump or a named jump can enter. When the switch value
+/// is constant, a jump can still reach a section that the value would skip
+/// (ECMA-334 2nd ed 15.7.2, The switch statement).
 fn switch_jump_targets(sections: &[BoundSwitchSection]) -> BTreeSet<usize> {
-    let mut case_section: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut default_section: Option<usize> = None;
-    let mut label_section: BTreeMap<BoundLabel, usize> = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    let mut label_section = BTreeMap::new();
     for (index, section) in sections.iter().enumerate() {
-        for label in &section.labels {
-            match label {
-                BoundSwitchLabel::Case(value) => {
-                    case_section.insert(*value, index);
-                }
-                BoundSwitchLabel::Default => default_section = Some(index),
-                _ => {}
-            }
+        if section.has_incoming_jump {
+            targets.insert(index);
         }
         for statement in &section.statements {
             visit_statements(statement, &mut |stmt| {
@@ -1727,26 +1865,14 @@ fn switch_jump_targets(sections: &[BoundSwitchSection]) -> BTreeSet<usize> {
             });
         }
     }
-    let mut targets = BTreeSet::new();
     for section in sections {
         for statement in &section.statements {
-            visit_statements(statement, &mut |stmt| match &stmt.kind {
-                BoundStmtKind::GotoCase(value) => {
-                    if let Some(&index) = case_section.get(value) {
-                        targets.insert(index);
-                    }
+            visit_statements(statement, &mut |stmt| {
+                if let BoundStmtKind::Goto(label) = &stmt.kind
+                    && let Some(&index) = label_section.get(label)
+                {
+                    targets.insert(index);
                 }
-                BoundStmtKind::GotoDefault => {
-                    if let Some(index) = default_section {
-                        targets.insert(index);
-                    }
-                }
-                BoundStmtKind::Goto(label) => {
-                    if let Some(&index) = label_section.get(label) {
-                        targets.insert(index);
-                    }
-                }
-                _ => {}
             });
         }
     }
@@ -1773,16 +1899,18 @@ fn pattern_label_parts(
     }
 }
 
-/// Which `switch` sections are statically reachable when the governing value is a compile-time
-/// constant: the section the constant selects (its `case`, else the `default`),
-/// plus every section a `goto case`/`goto default` targets. `None` means the value is not a
-/// constant, so every section is reachable. A returned `Some(v)` has one entry per section, in
-/// order; `v[i] == false` marks section `i` unreachable. Definite assignment drops an unreachable
-/// section from its intersection (its assignments cannot count), and debug emission gives it
-/// hidden sequence points (a debugger steps over its dead statements, as csc does) -- both read
-/// this one computation so the two agree on exactly which sections a constant switch can enter
-/// (ECMA-334 2nd ed 15.7.2; 4th ed 15.7.2; C# 3.0 spec, 8.7.2;
-/// C# 4.0 spec, 8.7.2; ECMA-334 5th ed 13.8.3; 6th ed 12.8.3; 7th ed 13.8.3).
+/// Sections conservatively considered reachable for an integral constant switch:
+/// its matching `case` or `default`, plus every section targeted by `goto case`,
+/// `goto default`, or a labeled `goto`. ECMA-334 2nd ed 15.7.2 and 4th ed 15.7.2
+/// count only a reachable `goto case` or `goto default`; counting every jump
+/// keeps more sections reachable, never fewer (C# 3.0 spec, 8.7.2; C# 4.0 spec, 8.7.2;
+/// ECMA-334 5th ed 13.8.3; 6th ed 12.8.3; 7th ed 13.8.3).
+/// `None` means the value or labels cannot be analyzed here, so every section is
+/// considered reachable. `Some(v)` has one entry per section; `v[i] == false`
+/// marks section `i` unreachable. Definite assignment excludes those sections
+/// from its intersection (ECMA-334 2nd ed 12.3.3.1; ECMA-334 4th ed 12.3.3.1).
+/// Debug emission uses the same result to hide their sequence points.
+/// `model` supplies each enum's underlying type and the language version for [`constant_value`].
 #[must_use]
 pub fn switch_section_reachability(
     expression: &BoundExpr,
@@ -1795,27 +1923,9 @@ pub fn switch_section_reachability(
     {
         return None;
     }
-    let value = constant_value(expression, model).as_ref().and_then(literal_int_value)?;
-    let has_default = sections
-        .iter()
-        .any(|section| section.labels.contains(&BoundSwitchLabel::Default));
-    let entry = sections
-        .iter()
-        .position(|section| {
-            section
-                .labels
-                .iter()
-                .any(|label| matches!(label, BoundSwitchLabel::Case(v) if *v == value))
-        })
-        .or_else(|| {
-            has_default.then(|| {
-                sections
-                    .iter()
-                    .position(|section| section.labels.contains(&BoundSwitchLabel::Default))
-                    .expect("has_default")
-            })
-        });
-    Some(match entry {
+    let value = constant_value(expression, model)?;
+    literal_int_value(&value)?;
+    Some(match selected_switch_section(&value, sections) {
         None => alloc::vec![false; sections.len()],
         Some(entry) => {
             let targets = switch_jump_targets(sections);
@@ -1823,6 +1933,23 @@ pub fn switch_section_reachability(
                 .map(|index| index == entry || targets.contains(&index))
                 .collect()
         }
+    })
+}
+
+/// Finds the section a constant switch value enters directly. A jump to a
+/// different section carries its own assignments (ECMA-334 2nd ed 15.7.2,
+/// The switch statement).
+fn selected_switch_section(value: &Literal, sections: &[BoundSwitchSection]) -> Option<usize> {
+    let matching_case = sections.iter().position(|section| {
+        section.labels.iter().any(|label| match label {
+            BoundSwitchLabel::Case(n) => literal_int_value(value) == Some(*n),
+            BoundSwitchLabel::CaseString(s) => matches!(value, Literal::String(text) if text == s),
+            BoundSwitchLabel::CaseNull => matches!(value, Literal::Null),
+            _ => false,
+        })
+    });
+    matching_case.or_else(|| {
+        sections.iter().position(|section| section.labels.contains(&BoundSwitchLabel::Default))
     })
 }
 
@@ -1841,15 +1968,110 @@ pub fn check_definite_assignment(
     model: &Model,
     functions: &[crate::local_function::BoundLocalFunction],
 ) -> Vec<Diagnostic> {
+    check_body_assignment(body, parameters, out_parameters, model, functions, None, None)
+}
+
+#[derive(Debug)]
+pub(crate) struct StructConstructor {
+    pub(crate) name_span: Span,
+    pub(crate) receivers: BTreeMap<u32, (Span, Option<Box<str>>)>,
+}
+
+/// What a constructor's initializer does before the body runs (ECMA-334 2nd ed 17.10.1, Constructor
+/// initializers).
+#[derive(Debug)]
+pub(crate) enum InitializerCall {
+    /// The call of the other constructor, and where the source writes it.
+    Bound(BoundExpr, Span),
+    /// An error in the initializer has been reported, so the `out` parameters, which the call could have
+    /// assigned, are not judged.
+    InError,
+}
+
+struct ConstructorFlow {
+    source: Box<StructConstructor>,
+    locations: BTreeMap<*const BoundExpr, Span>,
+    unassigned_reads: BTreeMap<Box<str>, Span>,
+}
+
+impl ConstructorFlow {
+    fn record_unassigned_read(&mut self, path: &str, span: Span) {
+        // A jump can revisit a use. Keep the first failing location for
+        // each variable after all paths to it have been checked.
+        let first = self.unassigned_reads.entry(path.into()).or_insert(span);
+        *first = (*first).min(span);
+    }
+}
+
+fn backing_property_name(field: &str) -> Option<&str> {
+    field.strip_prefix('<')?.strip_suffix(">k__BackingField")
+}
+
+/// Seed the instance paths that have an initializer before the body runs.
+/// An initializer rejected by the version check leaves no valid entry
+/// state for the instance. Keep checking the body's other variables.
+fn constructor_entry(model: &Model, ty: &TypeSymbol, assigned: &mut Assigned) -> bool {
+    if !model.struct_field_initializers.is_empty()
+        && let Some(info) = model.get_by_symbol(ty)
+        && let Some(fields) = model.struct_field_initializers.get(
+            &crate::declaration::qualified_type_name(&info.namespace, &info.name),
+        )
+    {
+        if model.language_version < LanguageVersion::CSharp10 {
+            return false;
+        }
+        for field in fields {
+            assigned.insert(alloc::format!("{THIS}{MEMBER}{field}").into());
+        }
+    }
+    true
+}
+
+pub(crate) fn check_body_assignment(
+    body: &BoundStmt,
+    parameters: &[Box<str>],
+    out_parameters: &[(Box<str>, TypeSymbol)],
+    model: &Model,
+    functions: &[crate::local_function::BoundLocalFunction],
+    constructor: Option<(TypeSymbol, Box<StructConstructor>)>,
+    initializer: Option<&InitializerCall>,
+) -> Vec<Diagnostic> {
     let summaries = local_function_summaries(functions, model);
     let mut analyzer = Analyzer::new(model, &summaries, out_parameters);
     let mut assigned: Assigned = parameters.iter().cloned().collect();
     for (out, _) in out_parameters {
         assigned.remove(out);
     }
-    let flow = analyzer.statement(body, assigned);
-    if let Flow::Reaches(final_assigned) = flow {
-        analyzer.record_unassigned_out(&final_assigned);
+    if let Some((ty, source)) = constructor
+        && constructor_entry(model, &ty, &mut assigned)
+    {
+        // Track `this` as an output so its assignments travel with returns
+        // through finally blocks (ECMA-334 2nd ed 18.3.8, Constructors,
+        // and 12.3.3.12, Return statements).
+        analyzer.out_parameters.insert(THIS.into(), ty);
+        analyzer.constructor = Some(Box::new(ConstructorFlow {
+            source,
+            locations: BTreeMap::new(),
+            unassigned_reads: BTreeMap::new(),
+        }));
+    }
+    match initializer {
+        Some(InitializerCall::Bound(call, span)) => analyzer.expression(call, &mut assigned, *span),
+        Some(InitializerCall::InError) => assigned.extend(out_parameters.iter().map(|(out, _)| out.clone())),
+        None => {}
+    }
+    analyzer.function_body(body, assigned);
+    if let Some(constructor) = analyzer.constructor {
+        for (path, span) in constructor.unassigned_reads {
+            let kind = match path.rsplit_once(MEMBER) {
+                Some((_, field)) if let Some(name) = backing_property_name(field) => {
+                    DiagnosticKind::UnassignedThisProperty { name: name.into() }
+                }
+                Some((_, name)) => DiagnosticKind::UnassignedThisField { name: name.into() },
+                None => DiagnosticKind::UnassignedThis,
+            };
+            analyzer.diagnostics.push(Diagnostic::new(kind, span));
+        }
     }
     let unassigned: Vec<Box<str>> = analyzer.unassigned_out.iter().cloned().collect();
     for parameter in unassigned {
@@ -1919,12 +2141,13 @@ fn local_function_summaries(
             analyzer.summary = Some(SummaryState {
                 captures: captures.clone(),
                 reads: BTreeMap::new(),
-                writes: None,
+                // A local iterator returns its object before the body runs. Count that
+                // exit with no writes, but still check the body's reads at each call
+                // and delegate conversion (ECMA-334 7th ed 9.4.4.33, Rules for variables
+                // in local functions, 15.14.5.1, General, and 15.14.6.1, General).
+                writes: function.is_iterator.then(Assigned::new),
             });
-            let flow = analyzer.statement(&function.body, entry_assigned(function));
-            if let Flow::Reaches(at_end) = flow {
-                analyzer.record_summary_exit(&at_end);
-            }
+            analyzer.function_body(&function.body, entry_assigned(function));
             let Some(state) = analyzer.summary.take() else {
                 continue;
             };
@@ -1954,6 +2177,99 @@ struct SummaryState {
     writes: Option<Assigned>,
 }
 
+#[derive(PartialEq, Eq)]
+enum TransferTarget {
+    Continue,
+    Return,
+    ConstructorReturn(Span),
+    Label(BoundLabel),
+    SwitchSection(usize),
+}
+
+struct Transfer {
+    target: TransferTarget,
+    assigned: Assigned,
+}
+
+/// A sequence with one entry point. A label splits the sequence because a
+/// jump can reach it with different assignments from ordinary execution
+/// (ECMA-334 2nd ed 12.3.3.1, General rules for statements).
+struct JumpSegment<'a> {
+    statements: &'a [BoundStmt],
+    falls_into_next: bool,
+    entry: Option<Assigned>,
+    end: Flow,
+    diagnostics: Vec<Diagnostic>,
+    transfers: Vec<Transfer>,
+    breaks: Vec<Assigned>,
+}
+
+#[derive(Default)]
+struct JumpRegion<'a> {
+    segments: Vec<JumpSegment<'a>>,
+    labels: BTreeMap<&'a BoundLabel, usize>,
+    sections: Vec<usize>,
+    pending: BTreeSet<usize>,
+}
+
+impl<'a> JumpRegion<'a> {
+    fn add_list(&mut self, statements: &'a [BoundStmt], entry: Option<Assigned>) {
+        let first = self.segments.len();
+        let mut start = 0;
+        for (index, stmt) in statements.iter().enumerate().skip(1) {
+            if matches!(stmt.kind, BoundStmtKind::Labeled { .. }) {
+                self.add_segment(&statements[start..index], true);
+                start = index;
+            }
+        }
+        self.add_segment(&statements[start..], false);
+        if let Some(entry) = entry {
+            self.join(first, entry);
+        }
+    }
+
+    fn add_segment(&mut self, statements: &'a [BoundStmt], falls_into_next: bool) {
+        let mut first = statements.first();
+        while let Some(BoundStmt { kind: BoundStmtKind::Labeled { label, body }, .. }) = first {
+            self.labels.insert(label, self.segments.len());
+            first = Some(body);
+        }
+        self.segments.push(JumpSegment {
+            statements,
+            falls_into_next,
+            entry: None,
+            end: Flow::Exits,
+            diagnostics: Vec::new(),
+            transfers: Vec::new(),
+            breaks: Vec::new(),
+        });
+    }
+
+    fn join(&mut self, index: usize, incoming: Assigned) {
+        let entry = &mut self.segments[index].entry;
+        let merged = match entry {
+            None => incoming,
+            Some(previous) => {
+                let common = meet(previous, &incoming);
+                if *previous == common {
+                    return;
+                }
+                common
+            }
+        };
+        *entry = Some(merged);
+        self.pending.insert(index);
+    }
+
+    fn destination(&self, target: &TransferTarget) -> Option<usize> {
+        match target {
+            TransferTarget::Label(label) => self.labels.get(label).copied(),
+            TransferTarget::SwitchSection(index) => self.sections.get(*index).copied(),
+            _ => None,
+        }
+    }
+}
+
 struct Analyzer<'a> {
     diagnostics: Vec<Diagnostic>,
     model: &'a Model,
@@ -1961,16 +2277,25 @@ struct Analyzer<'a> {
     functions: &'a BTreeMap<crate::local_function::LocalFunctionId, FunctionSummary>,
     /// Set while summarizing a local function's body; see [`SummaryState`].
     summary: Option<SummaryState>,
+    /// A return inside a lambda block exits the nearest lambda (C# 3.0 spec, 7.14.2,
+    /// Anonymous function bodies). Only the enclosing function's own exits contribute to
+    /// its output parameter checks and its summary of assignments.
+    in_lambda_block: bool,
     /// A stack of break-target frames, one per enclosing `switch`/loop. A `break`
     /// records the definitely-assigned set at that point into the top frame; a `switch`
     /// then intersects its breaks (and fall-throughs) to know what is assigned after it.
     break_frames: Vec<Vec<Assigned>>,
+    /// A transfer carries its assignments through each finally block it leaves
+    /// (ECMA-334 2nd ed 12.3.3.14, Try-finally statements). The loop or function
+    /// collects the transfers that reach it.
+    transfers: Vec<Transfer>,
     /// The method's `out` parameters, with their types, each of which must be assigned before
     /// every normal exit (CS0177; ECMA-334 2nd ed 12.1.6, Output parameters).
     out_parameters: BTreeMap<Box<str>, TypeSymbol>,
     /// The `out` parameters found unassigned at some exit (a `return` or the reachable endpoint),
     /// accumulated across the walk and reported once each at the end.
     unassigned_out: BTreeSet<Box<str>>,
+    constructor: Option<Box<ConstructorFlow>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -1984,9 +2309,12 @@ impl<'a> Analyzer<'a> {
             model,
             functions,
             summary: None,
+            in_lambda_block: false,
             break_frames: Vec::new(),
+            transfers: Vec::new(),
             out_parameters: out_parameters.iter().cloned().collect(),
             unassigned_out: BTreeSet::new(),
+            constructor: None,
         }
     }
 
@@ -1996,6 +2324,10 @@ impl<'a> Analyzer<'a> {
     /// summarized, a read of one of its captures, recorded for its callers to answer for.
     fn read(&mut self, path: &str, ty: &TypeSymbol, assigned: &Assigned, span: Span) {
         if self.is_assigned(path, ty, assigned) {
+            return;
+        }
+        if root(path) == THIS && let Some(constructor) = &mut self.constructor {
+            constructor.record_unassigned_read(path, span);
             return;
         }
         if let Some(state) = &mut self.summary {
@@ -2016,11 +2348,7 @@ impl<'a> Analyzer<'a> {
     /// An exit from the body being summarized, with `assigned` definitely assigned there.
     fn record_summary_exit(&mut self, assigned: &Assigned) {
         if let Some(state) = &mut self.summary {
-            let here: Assigned = assigned
-                .iter()
-                .filter(|path| state.captures.contains(root(path)))
-                .cloned()
-                .collect();
+            let here = meet(assigned, &state.captures);
             state.writes = Some(match state.writes.take() {
                 Some(earlier) => meet(&earlier, &here),
                 None => here,
@@ -2069,7 +2397,7 @@ impl<'a> Analyzer<'a> {
     /// compilation cannot name, which no program here can assign field by field -- unless that
     /// field holds no instance variable ([`Self::holds_no_instance_variables`]), and so is
     /// definitely assigned with nothing assigned.
-    fn instance_variables(&self, ty: &TypeSymbol) -> Option<Vec<(Box<str>, TypeSymbol)>> {
+    fn instance_variables(&self, path: &str, ty: &TypeSymbol) -> Option<Vec<(Box<str>, TypeSymbol)>> {
         let ty = match ty {
             TypeSymbol::ByRef(referent) => referent,
             other => other,
@@ -2086,10 +2414,20 @@ impl<'a> Analyzer<'a> {
         {
             return None;
         }
+        // An extern or abstract event has no delegate field (ECMA-334
+        // 2nd ed 17.7.1, Field-like events). Check the declaring struct
+        // at each level of a constructor's field path.
+        let events = &self.model.struct_events_without_fields;
+        let excluded = if !events.is_empty() && root(path) == THIS {
+            events.get(&crate::declaration::qualified_type_name(&info.namespace, &info.name))
+        } else {
+            None
+        };
         Some(
             info.fields
                 .iter()
                 .filter(|field| !field.is_static && field.constant.is_none())
+                .filter(|field| !excluded.is_some_and(|names| names.contains(&field.name)))
                 .map(|field| (field.name.clone(), field.ty.clone()))
                 .collect(),
         )
@@ -2142,7 +2480,7 @@ impl<'a> Analyzer<'a> {
         if covered(path, assigned) {
             return true;
         }
-        let Some(fields) = self.instance_variables(ty) else {
+        let Some(fields) = self.instance_variables(path, ty) else {
             return false;
         };
         if self.enters_layout_cycle(ty, open) {
@@ -2181,6 +2519,7 @@ impl<'a> Analyzer<'a> {
     /// a class instance, an array element, a static field, a value no variable holds.
     fn variable_path(&self, expr: &BoundExpr) -> Option<String> {
         match &expr.kind {
+            BoundExprKind::This if self.constructor.is_some() => Some(String::from(THIS)),
             BoundExprKind::Local(name) => Some(String::from(&**name)),
             BoundExprKind::FieldAccess {
                 receiver,
@@ -2212,6 +2551,7 @@ impl<'a> Analyzer<'a> {
             if let BoundExprKind::Ref { out: true, operand } = &argument.kind
                 && let Some(path) = self.variable_path(operand)
             {
+                self.constructor_place(operand, span);
                 outputs.push(Box::<str>::from(path));
                 continue;
             }
@@ -2228,13 +2568,144 @@ impl<'a> Analyzer<'a> {
         let unassigned: Vec<Box<str>> = self
             .out_parameters
             .iter()
-            .filter(|(parameter, ty)| !self.is_assigned(parameter, ty, assigned))
+            .filter(|(parameter, ty)| parameter.as_ref() != THIS && !self.is_assigned(parameter, ty, assigned))
             .map(|(parameter, _)| parameter.clone())
             .collect();
         self.unassigned_out.extend(unassigned);
     }
 
+    /// A nested body inherits the assignment state of its outer variables (C# 3.0 spec,
+    /// 5.3.3.29, Anonymous functions). On an impossible path, name the assigned captures so
+    /// the body still checks its own locals. A call to a captured local function also reads
+    /// the variables in its summary (ECMA-334 7th ed 9.4.4.33, Rules for variables in local
+    /// functions).
+    fn nested_function_entry(
+        &self,
+        assigned: &Assigned,
+        captures: &[crate::bound::Capture],
+        captured_functions: &[crate::local_function::LocalFunctionId],
+    ) -> Assigned {
+        if !assigned.contains(ALL_VARIABLES) {
+            return assigned.clone();
+        }
+        let mut entry: Assigned = captures.iter().map(|capture| capture.name.clone()).collect();
+        for summary in captured_functions.iter().filter_map(|id| self.functions.get(id)) {
+            entry.extend(summary.reads.keys().cloned());
+        }
+        entry
+    }
+
+    /// Each normal exit must supply every instance field (ECMA-334 2nd ed
+    /// 18.3.8, Constructors). The name marks an exit through the closing brace.
+    fn record_unassigned_fields(&mut self, assigned: &Assigned, site: Option<Span>) {
+        let Some(constructor) = &self.constructor else { return };
+        let ty = &self.out_parameters[THIS];
+        let span = site.unwrap_or(constructor.source.name_span);
+        if covered(THIS, assigned) {
+            return;
+        }
+        for (name, field_ty) in self.instance_variables(THIS, ty).unwrap_or_default() {
+            let path = alloc::format!("{THIS}{MEMBER}{name}");
+            if !self.is_assigned(&path, &field_ty, assigned) {
+                let kind = if let Some(property) = backing_property_name(&name) {
+                    DiagnosticKind::ConstructorPropertyNotAssigned {
+                        property: alloc::format!("{ty}.{property}").into(),
+                    }
+                } else {
+                    DiagnosticKind::ConstructorFieldNotAssigned {
+                        field: alloc::format!("{ty}.{name}").into(),
+                    }
+                };
+                self.diagnostics.push(Diagnostic::new(kind, span));
+            }
+        }
+    }
+
+    /// Attach the source location to a direct return before an enclosing
+    /// finally can add assignments to it or cancel it. A label or a statement
+    /// with a single embedded body can lead directly to the return.
+    fn statement_with_site(&mut self, mut stmt: &BoundStmt, assigned: Assigned) -> Flow {
+        let first = self.transfers.len();
+        let result = self.statement(stmt, assigned);
+        if self.constructor.is_some()
+            && let Some(transfer) = self.transfers.get_mut(first)
+            && transfer.target == TransferTarget::Return
+        {
+            loop {
+                stmt = match &stmt.kind {
+                    BoundStmtKind::Return(_) => {
+                        transfer.target = TransferTarget::ConstructorReturn(stmt.span);
+                        break;
+                    }
+                    BoundStmtKind::Lock { body, .. }
+                    | BoundStmtKind::Fixed { body, .. }
+                    | BoundStmtKind::Using { body, .. }
+                    // A lowered lock or using statement guards the embedded
+                    // statement with a generated finally block.
+                    | BoundStmtKind::Try { body, .. }
+                    | BoundStmtKind::Labeled { body, .. }
+                    | BoundStmtKind::Checked(body)
+                    | BoundStmtKind::Unchecked(body) => body,
+                    _ => break,
+                };
+            }
+        }
+        result
+    }
+
+    /// Checks outputs and captured variables on every normal exit from the function.
+    /// A return can acquire assignments in an enclosing finally block
+    /// (ECMA-334 2nd ed 12.3.3.12, Return statements).
+    fn function_body(&mut self, body: &BoundStmt, assigned: Assigned) {
+        let fallthrough = match self.statement_with_site(body, assigned) {
+            Flow::Reaches(end) => Some((end, None)),
+            Flow::Exits => None,
+        };
+        let returns = core::mem::take(&mut self.transfers).into_iter()
+            .filter_map(|transfer| match transfer.target {
+                TransferTarget::Return => Some((transfer.assigned, None)),
+                TransferTarget::ConstructorReturn(span) => Some((transfer.assigned, Some(span))),
+                _ => None,
+            });
+        for (state, site) in returns.chain(fallthrough) {
+            self.record_unassigned_fields(&state, site);
+            self.record_unassigned_out(&state);
+            self.record_summary_exit(&state);
+        }
+    }
+
+    /// An output parameter is itself an error in an iterator block
+    /// (ECMA-334 4th ed 26.1, Iterator blocks). Check its assignment at
+    /// each suspension before any cleanup runs. A yield break leaves
+    /// through the enclosing finally blocks, just like a return
+    /// (ECMA-334 4th ed 15.14, The yield statement).
+    fn yield_statement(
+        &mut self,
+        value: Option<&BoundExpr>,
+        operand: Span,
+        span: Span,
+        mut assigned: Assigned,
+    ) -> Flow {
+        let Some(value) = value else {
+            if !self.out_parameters.is_empty() {
+                self.transfers.push(Transfer { target: TransferTarget::Return, assigned });
+            }
+            return Flow::Exits;
+        };
+        self.expression(value, &mut assigned, operand);
+        for (parameter, ty) in &self.out_parameters {
+            if !self.is_assigned(parameter, ty, &assigned) {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::OutParameterNotAssigned { parameter: parameter.clone() },
+                    span,
+                ));
+            }
+        }
+        Flow::Reaches(assigned)
+    }
+
     fn statement(&mut self, stmt: &BoundStmt, assigned: Assigned) -> Flow {
+        let stmt = statement_for_flow(stmt);
         let span = stmt.span;
         match &stmt.kind {
             BoundStmtKind::Empty | BoundStmtKind::Error => Flow::Reaches(assigned),
@@ -2248,12 +2719,12 @@ impl<'a> Analyzer<'a> {
                         .map(|((name, ty), _)| (name.clone(), ty.clone()))
                         .collect();
                     let mut inner = Analyzer::new(self.model, self.functions, &outs);
-                    let mut start = assigned.clone();
+                    let mut start = self.nested_function_entry(
+                        &assigned, &function.captures, &function.captured_functions,
+                    );
                     start.extend(function.captures.iter().map(|capture| capture.name.clone()));
                     start.extend(entry_assigned(function));
-                    if let Flow::Reaches(at_end) = inner.statement(&function.body, start) {
-                        inner.record_unassigned_out(&at_end);
-                    }
+                    inner.function_body(&function.body, start);
                     let unassigned: Vec<Box<str>> = inner.unassigned_out.iter().cloned().collect();
                     for parameter in unassigned {
                         inner.diagnostics.push(Diagnostic::new(
@@ -2276,6 +2747,9 @@ impl<'a> Analyzer<'a> {
                 }
                 Flow::Reaches(assigned)
             }
+            BoundStmtKind::Yield(value, operand) => {
+                self.yield_statement(value.as_ref(), *operand, span, assigned)
+            }
             BoundStmtKind::Expression(expr) => {
                 let mut assigned = assigned;
                 self.expression(expr, &mut assigned, span);
@@ -2288,43 +2762,49 @@ impl<'a> Analyzer<'a> {
             } => {
                 let entry = assigned.clone();
                 let state = self.condition(condition, assigned, span);
-                let (on_true, on_false) = (state.when_true.clone(), state.when_false.clone());
-                let then_flow = self.statement(then_branch, on_true.unwrap_or_else(|| entry.clone()));
-                let on_false = on_false.unwrap_or_else(|| entry.clone());
+                let value = constant_condition(condition, Some(self.model));
+                let on_true = state.when_true.unwrap_or_else(|| entry.clone());
+                let then_flow = self.branch(then_branch, on_true, value != Some(false));
+                let on_false = state.when_false.unwrap_or(entry);
                 let else_flow = match else_branch {
-                    Some(branch) => self.statement(branch, on_false),
+                    Some(branch) => self.branch(branch, on_false, value != Some(true)),
                     None => Flow::Reaches(on_false),
                 };
-                if is_const_true(condition) {
-                    then_flow
-                } else if is_const_false(condition) {
-                    else_flow
-                } else {
-                    merge(then_flow, else_flow)
+                // A jump in the only reachable branch leaves no path to the end of the
+                // if statement (ECMA-334 2nd ed 15.7.1, The if statement). At a reachable
+                // endpoint the assignment states still come from the condition.
+                match value {
+                    Some(true) if matches!(then_flow, Flow::Exits) || is_const_true(condition) => then_flow,
+                    Some(false) if matches!(else_flow, Flow::Exits) || is_const_false(condition) => else_flow,
+                    _ => merge(then_flow, else_flow),
                 }
             }
             BoundStmtKind::While { condition, body } => {
                 let entry = assigned.clone();
                 let state = self.condition(condition, assigned, span);
                 let on_false = state.when_false.clone().unwrap_or_else(|| entry.clone());
-                let (_, breaks) = self.statement_in_loop(body, state.on_true(&entry));
-                if is_const_true(condition) {
+                let value = constant_condition(condition, Some(self.model));
+                let (_, breaks) =
+                    self.statement_in_loop(body, state.on_true(&entry), value != Some(false));
+                if value == Some(true) {
                     Self::after_endless_loop(breaks)
                 } else {
-                    Flow::Reaches(on_false)
+                    Self::after_loop(on_false, breaks)
                 }
             }
             BoundStmtKind::DoWhile { body, condition } => {
-                let (flow, breaks) = self.statement_in_loop(body, assigned);
+                let (flow, breaks) = self.statement_in_loop(body, assigned, true);
                 match flow {
                     Flow::Exits => Self::after_endless_loop(breaks),
                     Flow::Reaches(assigned) => {
                         let entry = assigned.clone();
                         let state = self.condition(condition, assigned, span);
-                        if is_const_true(condition) {
+                        if constant_condition(condition, Some(self.model)) == Some(true) {
                             Self::after_endless_loop(breaks)
                         } else {
-                            Flow::Reaches(state.on_false(&entry))
+                            // The body has run once before the condition, and a break inside it
+                            // also lands after the loop.
+                            Self::after_loop(state.on_false(&entry), breaks)
                         }
                     }
                 }
@@ -2336,6 +2816,7 @@ impl<'a> Analyzer<'a> {
                 body,
             } => {
                 let mut assigned = assigned;
+                Self::enter_local_scope(&mut assigned, initializer.iter());
                 for init in initializer {
                     match self.statement(init, assigned) {
                         Flow::Reaches(set) => assigned = set,
@@ -2343,24 +2824,30 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 let entry = assigned.clone();
-                let (infinite, state) = match condition {
+                let (value, state) = match condition {
                     Some(condition) => (
-                        is_const_true(condition),
+                        constant_condition(condition, Some(self.model)),
                         self.condition(condition, assigned, span),
                     ),
-                    None => (true, BoolState::same(assigned)),
+                    None => (Some(true), BoolState::same(assigned)),
                 };
-                let on_true = state.when_true.clone().unwrap_or_else(|| entry.clone());
                 let on_false = state.when_false.clone().unwrap_or_else(|| entry.clone());
-                let (_, breaks) = self.statement_in_loop(body, on_true.clone());
+                let reachable = value != Some(false);
+                let (next, breaks) = self.statement_in_loop(body, state.on_true(&entry), reachable);
+                let mut iterator_set = match next {
+                    Flow::Reaches(set) if reachable => set,
+                    _ => Assigned::from([ALL_VARIABLES.into()]),
+                };
                 for iterator in iterators {
-                    let mut iterator_set = on_true.clone();
-                    self.expression(iterator, &mut iterator_set, span);
+                    match self.statement(iterator, iterator_set) {
+                        Flow::Reaches(set) => iterator_set = set,
+                        Flow::Exits => break,
+                    }
                 }
-                if infinite {
+                if value == Some(true) {
                     Self::after_endless_loop(breaks)
                 } else {
-                    Flow::Reaches(on_false)
+                    Self::after_loop(on_false, breaks)
                 }
             }
             BoundStmtKind::ForEach {
@@ -2373,7 +2860,7 @@ impl<'a> Analyzer<'a> {
                 self.expression(collection, &mut assigned, span);
                 let mut body_set = assigned.clone();
                 body_set.insert(name.clone());
-                let (_, _breaks) = self.statement_in_loop(body, body_set);
+                let (_, _breaks) = self.statement_in_loop(body, body_set, true);
                 Flow::Reaches(assigned)
             }
             BoundStmtKind::Return(value) => {
@@ -2381,8 +2868,9 @@ impl<'a> Analyzer<'a> {
                 if let Some(value) = value {
                     self.expression(value, &mut assigned, span);
                 }
-                self.record_unassigned_out(&assigned);
-                self.record_summary_exit(&assigned);
+                if !self.in_lambda_block && (!self.out_parameters.is_empty() || self.summary.is_some()) {
+                    self.transfers.push(Transfer { target: TransferTarget::Return, assigned });
+                }
                 Flow::Exits
             }
             BoundStmtKind::Throw(value) => {
@@ -2398,64 +2886,29 @@ impl<'a> Analyzer<'a> {
                 }
                 Flow::Exits
             }
-            BoundStmtKind::Continue
-            | BoundStmtKind::Goto(_)
-            | BoundStmtKind::GotoCase(_)
-            | BoundStmtKind::GotoCaseString(_)
-            | BoundStmtKind::GotoDefault => Flow::Exits,
+            BoundStmtKind::Continue => {
+                self.transfers.push(Transfer { target: TransferTarget::Continue, assigned });
+                Flow::Exits
+            }
+            BoundStmtKind::Goto(label) => {
+                self.transfers.push(Transfer {
+                    target: TransferTarget::Label(label.clone()),
+                    assigned,
+                });
+                Flow::Exits
+            }
+            BoundStmtKind::GotoSwitch(section) => {
+                self.transfers.push(Transfer {
+                    target: TransferTarget::SwitchSection(*section),
+                    assigned,
+                });
+                Flow::Exits
+            }
             BoundStmtKind::Switch {
                 expression,
                 sections,
                 subject: Some(subject),
-            } => {
-                let mut assigned = assigned;
-                self.expression(expression, &mut assigned, span);
-                assigned.insert(subject.clone());
-                self.break_frames.push(Vec::new());
-                let mut after = Flow::Exits;
-                let mut catch_all = false;
-                for section in sections {
-                    let mut entry: Option<Assigned> = None;
-                    for label in &section.labels {
-                        catch_all |= matches_every_value(label);
-                        let state = match pattern_label_parts(label) {
-                            None => assigned.clone(),
-                            Some((test, guard)) => {
-                                let state = match test {
-                                    Some(test) => self
-                                        .condition(test, assigned.clone(), span)
-                                        .when_true
-                                        .unwrap_or_else(|| assigned.clone()),
-                                    None => assigned.clone(),
-                                };
-                                match guard {
-                                    Some(guard) => {
-                                        let guarded = self.condition(guard, state.clone(), span);
-                                        guarded.when_true.unwrap_or(state)
-                                    }
-                                    None => state,
-                                }
-                            }
-                        };
-                        entry = Some(match entry {
-                            None => state,
-                            Some(previous) => meet(&previous, &state),
-                        });
-                    }
-                    let entry = entry.unwrap_or_else(|| assigned.clone());
-                    if let Flow::Reaches(set) = self.block(&section.statements, entry) {
-                        after = merge(after, Flow::Reaches(set));
-                    }
-                }
-                for set in self.break_frames.pop().unwrap_or_default() {
-                    after = merge(after, Flow::Reaches(set));
-                }
-                if catch_all {
-                    after
-                } else {
-                    merge(after, Flow::Reaches(assigned))
-                }
-            }
+            } => self.pattern_switch_statement(expression, subject, sections, assigned, span),
             BoundStmtKind::Switch {
                 expression,
                 sections,
@@ -2463,38 +2916,25 @@ impl<'a> Analyzer<'a> {
             } => {
                 let mut assigned = assigned;
                 self.expression(expression, &mut assigned, span);
+                Self::enter_local_scope(&mut assigned, sections.iter().flat_map(|s| &s.statements));
                 let has_default = sections
                     .iter()
                     .any(|section| section.labels.contains(&BoundSwitchLabel::Default));
-                let reachable = switch_section_reachability(expression, sections, self.model);
-                self.break_frames.push(Vec::new());
-                let mut after = Flow::Exits;
-                for (index, section) in sections.iter().enumerate() {
-                    if reachable.as_ref().is_some_and(|r| !r[index]) {
-                        continue;
-                    }
-                    if let Flow::Reaches(set) = self.block(&section.statements, assigned.clone()) {
-                        after = merge(after, Flow::Reaches(set));
-                    }
-                }
-                for set in self.break_frames.pop().unwrap_or_default() {
-                    after = merge(after, Flow::Reaches(set));
-                }
-                let can_skip = match &reachable {
-                    Some(reachable) => reachable.iter().all(|&reachable| !reachable),
-                    None => !has_default,
-                };
-                if can_skip {
-                    merge(after, Flow::Reaches(assigned))
-                } else {
-                    after
-                }
+                let selected = constant_value(expression, self.model)
+                    .map(|value| selected_switch_section(&value, sections));
+                let entries = (0..sections.len()).map(|index| {
+                    selected.is_none_or(|section| section == Some(index)).then(|| assigned.clone())
+                }).collect();
+                let can_skip = selected.map_or(!has_default, |section| section.is_none());
+                self.switch_sections(sections, entries, can_skip.then_some(assigned))
             }
             BoundStmtKind::Try {
                 body,
                 catches,
                 finally,
             } => {
+                let first_transfer = self.transfers.len();
+                let first_break = self.break_frames.last().map_or(0, Vec::len);
                 let mut end = self.statement(body, assigned.clone());
                 for catch in catches {
                     let mut catch_set = assigned.clone();
@@ -2507,16 +2947,29 @@ impl<'a> Analyzer<'a> {
                     let reached = self.statement(&catch.body, catch_set);
                     end = merge(end, reached);
                 }
-                match finally {
-                    Some(finally) => match (end, self.statement(finally, assigned)) {
-                        (Flow::Reaches(mut end), Flow::Reaches(finally)) => {
-                            end.extend(finally);
-                            Flow::Reaches(end)
+                if let Some(finally) = finally {
+                    // A transfer out of the try carries the assignments made by its finally
+                    // block (ECMA-334 2nd ed 12.3.3.14, Try-finally statements).
+                    let Flow::Reaches(after_finally) = self.statement(finally, assigned) else {
+                        self.transfers.truncate(first_transfer);
+                        if let Some(breaks) = self.break_frames.last_mut() {
+                            breaks.truncate(first_break);
                         }
-                        _ => Flow::Exits,
-                    },
-                    None => end,
+                        return Flow::Exits;
+                    };
+                    for transfer in &mut self.transfers[first_transfer..] {
+                        transfer.assigned.extend(after_finally.iter().cloned());
+                    }
+                    if let Some(breaks) = self.break_frames.last_mut() {
+                        for set in &mut breaks[first_break..] {
+                            set.extend(after_finally.iter().cloned());
+                        }
+                    }
+                    if let Flow::Reaches(set) = &mut end {
+                        set.extend(after_finally);
+                    }
                 }
+                end
             }
             BoundStmtKind::Lock { expression, body } => {
                 let mut assigned = assigned;
@@ -2548,18 +3001,23 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Analyzes a loop body inside its own break frame, so a `break` targeting this
-    /// loop is captured here and does not leak into an enclosing switch's exit paths.
-    /// The captured breaks are discarded -- a loop's endpoint reachability is decided by
-    /// its condition, not its breaks (an over-approximation that never rejects).
-    /// Analyzes a loop body and returns its flow together with the assigned set captured at each
-    /// `break` that targets THIS loop. The frame was pushed and discarded before, which is what
-    /// made an endless loop's exit path invisible: control leaves `while (true)` only through a
-    /// break, so those sets are the only thing that says what is assigned afterwards.
-    fn statement_in_loop(&mut self, body: &BoundStmt, assigned: Assigned) -> (Flow, Vec<Assigned>) {
+    /// Returns the assignments at the end of the loop body and at each break out of the loop.
+    /// Both ordinary completion and a continue reach the end of the body
+    /// (ECMA-334 2nd ed 15.9.2, The continue statement).
+    fn statement_in_loop(
+        &mut self,
+        body: &BoundStmt,
+        assigned: Assigned,
+        reachable: bool,
+    ) -> (Flow, Vec<Assigned>) {
         self.break_frames.push(Vec::new());
-        let flow = self.statement(body, assigned);
-        (flow, self.break_frames.pop().unwrap_or_default())
+        let first_transfer = self.transfers.len();
+        let mut next = self.branch(body, assigned, reachable);
+        let continues = self.transfers.extract_if(first_transfer.., |t| t.target == TransferTarget::Continue);
+        for transfer in continues {
+            next = merge(next, Flow::Reaches(transfer.assigned));
+        }
+        (next, self.break_frames.pop().unwrap_or_default())
     }
 
     /// Where control lands after an ENDLESS loop: nowhere if nothing breaks out of it, else the
@@ -2572,10 +3030,171 @@ impl<'a> Analyzer<'a> {
         after
     }
 
-    fn block(&mut self, statements: &[BoundStmt], assigned: Assigned) -> Flow {
+    /// Where control lands after a loop that its condition can end. The end point is reached
+    /// from the condition's false outcome and from every break, so a variable is assigned there
+    /// only when all of them assign it (ECMA-334 2nd ed 12.3.3.1, General rules for statements).
+    /// A break can leave unassigned a variable that the false outcome assigns, as in
+    /// `while (c || (v = 1) == 1) { break; }`. From C# 5, the false outcome of a constant true
+    /// condition never happens and counts every variable as assigned, so the breaks decide.
+    fn after_loop(on_false: Assigned, breaks: Vec<Assigned>) -> Flow {
+        let mut after = Flow::Reaches(on_false);
+        for set in breaks {
+            after = merge(after, Flow::Reaches(set));
+        }
+        after
+    }
+
+    fn block(&mut self, statements: &[BoundStmt], mut assigned: Assigned) -> Flow {
+        Self::enter_local_scope(&mut assigned, statements.iter());
+        if statements.iter().any(|s| matches!(s.kind, BoundStmtKind::Labeled { .. })) {
+            let mut region = JumpRegion::default();
+            region.add_list(statements, Some(assigned));
+            self.jump_region(region)
+        } else {
+            self.sequence(statements, assigned)
+        }
+    }
+
+    fn switch_sections(
+        &mut self,
+        sections: &[BoundSwitchSection],
+        entries: Vec<Option<Assigned>>,
+        skipped: Option<Assigned>,
+    ) -> Flow {
+        self.break_frames.push(Vec::new());
+        let has_targets = sections.iter().any(|section| {
+            section.has_incoming_jump || section.statements.iter().any(|stmt| {
+                matches!(stmt.kind, BoundStmtKind::Labeled { .. })
+            })
+        });
+        let mut after = if has_targets {
+            let mut region = JumpRegion::default();
+            for (section, entry) in sections.iter().zip(entries) {
+                region.sections.push(region.segments.len());
+                region.add_list(&section.statements, entry);
+            }
+            self.jump_region(region)
+        } else {
+            let mut end = Flow::Exits;
+            for (section, entry) in sections.iter().zip(entries) {
+                if let Some(assigned) = entry {
+                    end = merge(end, self.sequence(&section.statements, assigned));
+                } else {
+                    self.unreachable_section(&section.statements);
+                }
+            }
+            end
+        };
+        for set in self.break_frames.pop().unwrap_or_default().into_iter().chain(skipped) {
+            after = merge(after, Flow::Reaches(set));
+        }
+        after
+    }
+
+    /// Every variable counts as assigned in an unreachable statement
+    /// (ECMA-334 2nd ed 12.3.3.1, General rules for statements). Check
+    /// nested functions from their own entry and discard outward jumps.
+    fn unreachable_section(&mut self, statements: &[BoundStmt]) {
+        for statement in statements {
+            self.branch(statement, Assigned::from([ALL_VARIABLES.into()]), false);
+        }
+    }
+
+    /// A backward jump can weaken the assignments at a label already visited.
+    /// Check that sequence again and keep the diagnostics and outward transfers
+    /// for its final entry state (ECMA-334 2nd ed 12.3.3.1, General rules for statements).
+    fn jump_region(&mut self, mut region: JumpRegion<'_>) -> Flow {
+        while let Some(index) = region.pending.pop_first() {
+            let segment = &region.segments[index];
+            let entry = segment.entry.clone().expect("a queued sequence has an incoming path");
+            let first_diagnostic = self.diagnostics.len();
+            let first_transfer = self.transfers.len();
+            let first_break = self.break_frames.last().map_or(0, Vec::len);
+            let end = self.sequence(segment.statements, entry);
+            let segment = &mut region.segments[index];
+            segment.diagnostics = self.diagnostics.split_off(first_diagnostic);
+            if let Some(breaks) = self.break_frames.last_mut() {
+                segment.breaks = breaks.split_off(first_break);
+            }
+            segment.transfers.clear();
+            if segment.falls_into_next {
+                if let Flow::Reaches(set) = end {
+                    region.join(index + 1, set);
+                }
+            } else {
+                segment.end = end;
+            }
+            for transfer in self.transfers.drain(first_transfer..) {
+                if let Some(target) = region.destination(&transfer.target) {
+                    region.join(target, transfer.assigned);
+                } else {
+                    region.segments[index].transfers.push(transfer);
+                }
+            }
+        }
+        let mut end = Flow::Exits;
+        for segment in region.segments {
+            // Wait until all jumps have supplied their entry states.
+            if !region.sections.is_empty() && segment.entry.is_none() {
+                self.unreachable_section(segment.statements);
+            }
+            self.diagnostics.extend(segment.diagnostics);
+            self.transfers.extend(segment.transfers);
+            if let Some(breaks) = self.break_frames.last_mut() {
+                breaks.extend(segment.breaks);
+            }
+            end = merge(end, segment.end);
+        }
+        end
+    }
+
+    /// A new local can have the same name as a variable in a sibling scope
+    /// (ECMA-334 2nd ed 10.7, Scopes). Clear assignments to that name on entry
+    /// to the scope. A jump within the scope still refers to the same variable.
+    fn enter_local_scope<'s>(assigned: &mut Assigned, statements: impl Iterator<Item = &'s BoundStmt>) {
+        if assigned.is_empty() {
+            return;
+        }
+        let mut locals = BTreeSet::<&str>::new();
+        for mut stmt in statements {
+            while let BoundStmtKind::Labeled { body, .. } = &stmt.kind {
+                stmt = body;
+            }
+            if let BoundStmtKind::Local { declarators, .. } = &stmt.kind {
+                locals.extend(declarators.iter().map(|d| d.name.as_ref()));
+            }
+        }
+        if !locals.is_empty() {
+            assigned.retain(|path| !locals.contains(root(path)));
+        }
+    }
+
+    /// Check the branch for diagnostics. Only a reachable branch can send a
+    /// jump to another statement (ECMA-334 2nd ed 15.1, End points and reachability).
+    fn branch(&mut self, stmt: &BoundStmt, assigned: Assigned, reachable: bool) -> Flow {
+        if reachable {
+            return self.statement_with_site(stmt, assigned);
+        }
+        let mut assigned = assigned;
+        if self.constructor.is_some() {
+            // The instance is definitely assigned in an unreachable statement
+            // (ECMA-334 2nd ed 12.3.3.1, General rules for statements).
+            assigned.insert(THIS.into());
+        }
+        let first_transfer = self.transfers.len();
+        let first_break = self.break_frames.last().map_or(0, Vec::len);
+        let end = self.statement(stmt, assigned);
+        self.transfers.truncate(first_transfer);
+        if let Some(breaks) = self.break_frames.last_mut() {
+            breaks.truncate(first_break);
+        }
+        end
+    }
+
+    fn sequence(&mut self, statements: &[BoundStmt], assigned: Assigned) -> Flow {
         let mut assigned = assigned;
         for statement in statements {
-            match self.statement(statement, assigned) {
+            match self.statement_with_site(statement, assigned) {
                 Flow::Reaches(set) => assigned = set,
                 Flow::Exits => return Flow::Exits,
             }
@@ -2583,25 +3202,145 @@ impl<'a> Analyzer<'a> {
         Flow::Reaches(assigned)
     }
 
-    /// Walks an expression left to right, reporting a read of an unassigned local
-    /// and threading the assignments it makes.
-    /// The definite-assignment state a boolean expression leaves, split by its result (12.3.1).
-    ///
-    /// **THE SHORT-CIRCUIT OPERATORS ARE THE WHOLE REASON THIS IS NOT `expression`.** `b` in
-    /// `a && b` runs only where `a` was true, so it is analyzed from `a`'s TRUE state, and the
-    /// combined false state is what BOTH ways of arriving at false agree on. Analyzing `b` from
-    /// one shared set instead makes `a && b`'s operands look unconditional, which is how the union
-    /// accepted `if (c || (v = 1) == 1) { } return v;`.
+    fn pattern_condition(
+        &mut self,
+        test: &crate::bound::PatternTest,
+        assigned: Assigned,
+        span: Span,
+    ) -> BoolState {
+        let (assigned, input) = self.pattern_input_state(test, assigned, span);
+        // A `var` pattern always matches, but through C# 7.3 its variable is definitely
+        // assigned only on the true path (ECMA-334 7th ed 11.2.4, Var pattern, and
+        // 9.4.4.34, is-pattern expressions). Keep assignments from evaluating the input
+        // on both paths. From C# 8, rule out the false path for a certain match as
+        // .NET's compilers do (C# 8.0 proposal, Recursive Pattern Matching, Var
+        // Pattern).
+        if self.model.language_version < LanguageVersion::CSharp8 && test.known_result == Some(true) {
+            return BoolState {
+                when_true: self.condition(&test.predicate, assigned.clone(), span).when_true,
+                when_false: Some(assigned),
+            };
+        }
+        // A Boolean input carries separate assignments for true and
+        // false. Matching false exchanges the two outcomes (ECMA-334
+        // 7th ed 9.4.4.34, is-pattern expressions, and 11.2.3, Constant
+        // pattern). For other inputs the comparison itself grants no
+        // assignments in C# 7 through 7.3.
+        let mut state = match &test.predicate.kind {
+            BoundExprKind::Binary {
+                operator: BinaryOperator::Equal, left, right, ..
+            } if left.ty == TypeSymbol::Special(crate::special::SpecialType::Boolean)
+                && let Some(Literal::Boolean(value)) = constant_value(right, self.model) =>
+            {
+                let mut state = self.condition(left, assigned, span);
+                if !value {
+                    core::mem::swap(&mut state.when_true, &mut state.when_false);
+                }
+                state
+            }
+            _ if self.model.language_version < LanguageVersion::CSharp8
+                && constant_condition(&test.predicate, Some(self.model)).is_some() =>
+            {
+                BoolState::same(assigned)
+            }
+            _ if !test.effects.is_empty() => {
+                self.saved_pattern_condition(&test.predicate, assigned, span)
+            }
+            _ => self.condition(&test.predicate, assigned, span),
+        };
+        if let Some(input) = input {
+            // Each path has the assignments from evaluating the input
+            // as well as those from matching the pattern.
+            let include = |path: Option<Assigned>, saved: Option<Assigned>| {
+                path.zip(saved).map(|(mut path, saved)| {
+                    path.extend(saved);
+                    path
+                })
+            };
+            state.when_true = include(state.when_true, input.when_true);
+            state.when_false = include(state.when_false, input.when_false);
+        }
+        // A read on the impossible side is safe. The empty path covers
+        // every variable, so that side cannot weaken a later intersection.
+        if let Some(value) = test.known_result {
+            let opposite = if value { &mut state.when_false } else { &mut state.when_true };
+            *opposite = Some(Assigned::from([ALL_VARIABLES.into()]));
+        }
+        state
+    }
+
+    /// An assignment in the input survives either outcome. A variable declared in an
+    /// `and` pattern requires the whole pattern to match (C# 9.0 proposal,
+    /// Pattern-matching changes for C# 9.0, Variable definitions and definite
+    /// assignment). For leading negations after `is`, allow a declaration as .NET's
+    /// compilers do and reverse the assignment paths for each `not`.
+    fn saved_pattern_condition(
+        &mut self,
+        mut predicate: &BoundExpr,
+        assigned: Assigned,
+        span: Span,
+    ) -> BoolState {
+        let mut negated = false;
+        while let BoundExprKind::Unary {
+            operator: UnaryOperator::Not,
+            operand,
+            ..
+        } = &predicate.kind
+        {
+            negated = !negated;
+            predicate = operand;
+        }
+        let mut state = if matches!(
+            predicate.kind,
+            BoundExprKind::Binary {
+                operator: BinaryOperator::LogicalAnd,
+                ..
+            }
+        ) {
+            BoolState {
+                when_true: self.condition(predicate, assigned.clone(), span).when_true,
+                when_false: Some(assigned),
+            }
+        } else {
+            self.condition(predicate, assigned, span)
+        };
+        if negated {
+            core::mem::swap(&mut state.when_true, &mut state.when_false);
+        }
+        state
+    }
+
+    /// A guard starts on a successful test. Only its true outcome enters
+    /// the body. A different label starts again after the governing input
+    /// (ECMA-334 7th ed 9.4.4.7, Switch statements, and C# 8.0 proposal,
+    /// Recursive Pattern Matching, Switch Expression).
+    fn guarded_pattern_entry(
+        &mut self,
+        test: Option<&BoundExpr>,
+        guard: Option<&BoundExpr>,
+        mut entry: Option<Assigned>,
+        span: Span,
+    ) -> Option<Assigned> {
+        for condition in [test, guard].into_iter().flatten() {
+            if let Some(state) = entry {
+                entry = self.condition(condition, state, span).when_true;
+            } else {
+                // An unreachable guard can still contain a lambda with
+                // its own locals (ECMA-334 7th ed 9.4.4.7, Switch statements,
+                // and 9.4.4.31, Anonymous functions).
+                self.condition(condition, Assigned::from([ALL_VARIABLES.into()]), span);
+            }
+        }
+        entry
+    }
+
+    /// Checks reads in a condition and returns the assignment state for each outcome.
+    /// In `a && b`, the right operand starts with the assignments that hold when `a` is true.
+    /// In `a || b`, it starts with those that hold when `a` is false
+    /// (ECMA-334 2nd ed 12.3.3.23, && expressions, and 12.3.3.24, || expressions).
     fn condition(&mut self, expr: &BoundExpr, assigned: Assigned, span: Span) -> BoolState {
         match &expr.kind {
-            BoundExprKind::Literal(Literal::Boolean(value)) => {
-                let reached = Some(assigned);
-                if *value {
-                    BoolState { when_true: reached, when_false: None }
-                } else {
-                    BoolState { when_true: None, when_false: reached }
-                }
-            }
+            BoundExprKind::PatternTest(test) => self.pattern_condition(test, assigned, span),
             BoundExprKind::Binary {
                 operator: BinaryOperator::LogicalAnd,
                 left,
@@ -2646,6 +3385,7 @@ impl<'a> Analyzer<'a> {
                     when_false: if reachable { right.when_false } else { None },
                 }
             }
+            // Negation exchanges the two outcomes (ECMA-334 2nd ed 12.3.3.25, ! expressions).
             BoundExprKind::Unary {
                 operator: UnaryOperator::Not,
                 operand,
@@ -2657,28 +3397,41 @@ impl<'a> Analyzer<'a> {
                     when_false: inner.when_true,
                 }
             }
+            // Each operand starts with the assignment state for its outcome of the condition
+            // (ECMA-334 2nd ed 12.3.3.26, ?: expressions).
             BoundExprKind::Conditional {
                 condition,
                 when_true,
                 when_false,
-            } if matches!(expr.ty, TypeSymbol::Special(SpecialType::Boolean)) => {
+            } => {
                 let outer = self.condition(condition, assigned, span);
                 let entry = outer.when_true.clone().or(outer.when_false.clone());
                 let entry = entry.unwrap_or_default();
                 let on_true = outer.when_true.unwrap_or_else(|| entry.clone());
                 let on_false = outer.when_false.unwrap_or(entry);
-                let if_true = self.condition(when_true, on_true, span);
-                let if_false = self.condition(when_false, on_false, span);
-                let (if_true, if_false) =
-                    match (never_completes(when_true), never_completes(when_false)) {
-                        (true, true) => return BoolState { when_true: None, when_false: None },
-                        (true, false) => (BoolState { when_true: None, when_false: None }, if_false),
-                        (false, true) => (if_true, BoolState { when_true: None, when_false: None }),
-                        (false, false) => (if_true, if_false),
-                    };
-                BoolState {
-                    when_true: both(if_true.when_true, if_false.when_true),
-                    when_false: both(if_true.when_false, if_false.when_false),
+                let if_true = self.operand(when_true, on_true, span);
+                let if_false = self.operand(when_false, on_false, span);
+                let value = constant_value(condition, self.model);
+                let true_exits = value != Some(Literal::Boolean(false)) && !never_completes(when_true);
+                let false_exits = value != Some(Literal::Boolean(true)) && !never_completes(when_false);
+                let state = match (true_exits, false_exits) {
+                    (true, false) => if_true,
+                    (false, true) => if_false,
+                    (true, true) => BoolState {
+                        when_true: both(if_true.when_true, if_false.when_true),
+                        when_false: both(if_true.when_false, if_false.when_false),
+                    },
+                    (false, false) => BoolState { when_true: None, when_false: None },
+                };
+                // Through C# 7.3, when the condition is not a constant, a variable is either
+                // definitely assigned after the `?:` or not, whatever its result: the rule gives no
+                // separate state for a true or a false result (ECMA-334 2nd ed 12.3.3.26, ?:
+                // expressions). From C# 8 the two states pass through the `?:`.
+                let settled = value.is_none() && self.model.language_version < LanguageVersion::CSharp8;
+                match state {
+                    BoolState { when_true: None, when_false: None } => state,
+                    state if settled => BoolState::same(state.meet()),
+                    state => state,
                 }
             }
             BoundExprKind::TypeTest {
@@ -2696,11 +3449,54 @@ impl<'a> Analyzer<'a> {
                 }
             }
             _ => {
+                // A Boolean constant preserves the entry state for its value. Every variable
+                // counts as assigned for the opposite value (ECMA-334 5th ed 10.4.4.21,
+                // General rules for constant expressions).
+                if self.model.language_version >= LanguageVersion::CSharp5
+                    && let Some(Literal::Boolean(value)) = constant_value(expr, self.model)
+                {
+                    let entry = Some(assigned);
+                    let opposite = Some(Assigned::from([ALL_VARIABLES.into()]));
+                    return if value {
+                        BoolState { when_true: entry, when_false: opposite }
+                    } else {
+                        BoolState { when_true: opposite, when_false: entry }
+                    };
+                }
                 let mut assigned = assigned;
                 self.expression(expr, &mut assigned, span);
                 BoolState::same(assigned)
             }
         }
+    }
+
+    /// The state after an operand of a boolean `?:` that stands in a condition. Up to C# 7.3 that
+    /// is the operand's state as a condition. From C# 8, a constant operand counts every variable
+    /// as assigned on its opposite result only when it is a literal or a named constant. A constant
+    /// that an operator computes, such as `1 > 2`, leaves both results with the state before it.
+    /// An operand that is itself a `&&`, `||`, `!`, `?:` or declaration pattern is a condition,
+    /// and its own operands follow the general rule.
+    fn operand(&mut self, expr: &BoundExpr, assigned: Assigned, span: Span) -> BoolState {
+        let composite = matches!(
+            &expr.kind,
+            BoundExprKind::Binary {
+                operator: BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr,
+                ..
+            } | BoundExprKind::Unary { operator: UnaryOperator::Not, .. }
+                | BoundExprKind::Conditional { .. }
+                | BoundExprKind::TypeTest { declares: Some(_), .. }
+                | BoundExprKind::PatternTest(_)
+        );
+        let named = matches!(
+            &expr.kind,
+            BoundExprKind::Literal(_) | BoundExprKind::FieldAccess { field: Some(_), .. }
+        );
+        if composite || named || self.model.language_version < LanguageVersion::CSharp8 {
+            return self.condition(expr, assigned, span);
+        }
+        let mut assigned = assigned;
+        self.expression(expr, &mut assigned, span);
+        BoolState::same(assigned)
     }
 
     /// An object or collection initializer, after its constructor has run: each member initializer
@@ -2732,12 +3528,164 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Match the bound receiver to the next occurrence of its member or
+    /// an explicit `this` in this statement. A write also occupies a source
+    /// location. The bound tree stays in place during analysis, so a jump
+    /// that revisits an expression can use its address to recover that site.
+    fn constructor_receiver_span(
+        &mut self,
+        receiver: &BoundExpr,
+        member: Option<&str>,
+        span: Span,
+    ) -> Span {
+        let Some(constructor) = &mut self.constructor else { return span };
+        let key = core::ptr::from_ref(receiver);
+        if let Some(site) = constructor.locations.get(&key) {
+            return *site;
+        }
+        let sites = &mut constructor.source.receivers;
+        let Some((start, site)) = sites.range(span.start..span.end)
+            .find(|(_, (site, name))| {
+                site.end <= span.end && (name.is_none() || name.as_deref() == member)
+            })
+            .map(|(&start, (site, _))| (start, *site))
+        else {
+            return span;
+        };
+        sites.remove(&start);
+        constructor.locations.insert(key, site);
+        site
+    }
+
+    /// A path through nested struct fields uses the receiver written at
+    /// the start of the path (ECMA-334 2nd ed 12.3, Definite assignment).
+    fn constructor_place(&mut self, mut expr: &BoundExpr, span: Span) -> Span {
+        if self.constructor.is_none() {
+            return span;
+        }
+        let mut member = None;
+        while let BoundExprKind::FieldAccess { receiver, name, .. } = &expr.kind {
+            expr = receiver;
+            // A write to a getter-only property binds as a field store.
+            // Match it to the property name written at the store.
+            member = Some(backing_property_name(name).unwrap_or(name));
+        }
+        if matches!(expr.kind, BoundExprKind::This) {
+            return self.constructor_receiver_span(expr, member, span);
+        }
+        span
+    }
+
+    /// An instance call evaluates the receiver before the arguments
+    /// (ECMA-334 2nd ed 14.4.3, Function member invocation). A bound
+    /// static member can have a `This` placeholder that reads no value.
+    /// Return true if the receiver needs CS0188. Once the call completes,
+    /// treat that receiver as assigned to avoid secondary errors on this
+    /// path. Its arguments still need to be checked before then.
+    fn member_receiver(
+        &mut self,
+        receiver: &BoundExpr,
+        name: Option<&str>,
+        is_static: bool,
+        assigned: &mut Assigned,
+        span: Span,
+    ) -> bool {
+        if self.constructor.is_some() && matches!(receiver.kind, BoundExprKind::This) {
+            let site = self.constructor_receiver_span(receiver, name, span);
+            if !is_static && !self.is_assigned(THIS, &receiver.ty, assigned)
+                && let Some(constructor) = &mut self.constructor
+            {
+                constructor.record_unassigned_read(THIS, site);
+                return true;
+            }
+        } else {
+            self.expression(receiver, assigned, span);
+        }
+        false
+    }
+
+    fn call_target(
+        &mut self,
+        callee: &BoundExpr,
+        method: Option<&crate::bound::MethodReference>,
+        assigned: &mut Assigned,
+        span: Span,
+    ) -> bool {
+        if self.constructor.is_some()
+            && let BoundExprKind::MethodGroup { receiver, name, .. } = &callee.kind
+        {
+            let is_static = method.is_some_and(|m| m.is_static);
+            return self.member_receiver(receiver, Some(name), is_static, assigned, span);
+        }
+        self.expression(callee, assigned, span);
+        false
+    }
+
+    fn property_receiver(
+        &mut self,
+        receiver: &BoundExpr,
+        name: &str,
+        declaring_type: &TypeSymbol,
+        assigned: &mut Assigned,
+        span: Span,
+    ) -> bool {
+        let is_static = self.constructor.is_some() && self.model.get_by_symbol(declaring_type)
+            .is_some_and(|info| info.find_property(name).is_some_and(|p| p.is_static));
+        self.member_receiver(receiver, Some(name), is_static, assigned, span)
+    }
+
+    /// Only an automatic property of the instance under construction
+    /// can stand for one of its fields (ECMA-334 6th ed 9.4.4.25,
+    /// Simple assignment expressions).
+    fn constructor_property_path(&self, expr: &BoundExpr) -> Option<String> {
+        self.constructor.as_ref()?;
+        let BoundExprKind::PropertyAccess { receiver, name, declaring_type, .. } = &expr.kind else {
+            return None;
+        };
+        if !matches!(receiver.kind, BoundExprKind::This) {
+            return None;
+        }
+        let field = lamella_syntax::ast::auto_property_backing_field_name(None, name);
+        let info = self.model.get_by_symbol(declaring_type)?;
+        if info.find_field(&field)?.is_static {
+            return None;
+        }
+        Some(alloc::format!("{THIS}{MEMBER}{field}"))
+    }
+
+    fn read_property(&mut self, expr: &BoundExpr, assigned: &mut Assigned, span: Span) {
+        let BoundExprKind::PropertyAccess { receiver, name, declaring_type, .. } = &expr.kind else {
+            return;
+        };
+        // The getter takes the struct by reference (C# 3.0 spec, 7.5.7,
+        // This access). From C# 8 an automatic getter needs only its own
+        // field. Report a missing field at the property read in either case.
+        if let Some(path) = self.constructor_property_path(expr)
+            && (self.model.language_version >= LanguageVersion::CSharp8
+                || !self.is_assigned(&path, &expr.ty, assigned))
+        {
+            let site = self.constructor_receiver_span(receiver, Some(name), span);
+            self.read(&path, &expr.ty, assigned, site);
+        } else if self.property_receiver(receiver, name, declaring_type, assigned, span) {
+            assigned.insert(THIS.into());
+        }
+    }
+
     fn expression(&mut self, expr: &BoundExpr, assigned: &mut Assigned, span: Span) {
         match &expr.kind {
+            BoundExprKind::PatternTest(test) => {
+                *assigned = self.pattern_condition(test, assigned.clone(), span).meet();
+            }
+            BoundExprKind::OmittedCall(OmittedCall::Direct(Some(call))) => {
+                self.expression(call, assigned, span);
+            }
+            BoundExprKind::OmittedCall(_) => {}
             BoundExprKind::Local(name) => self.read(name, &expr.ty, assigned, span),
             BoundExprKind::Lambda {
                 captures,
+                captured_functions,
                 parameters,
+                parameter_modes,
                 body,
                 ..
             } => {
@@ -2754,23 +3702,82 @@ impl<'a> Analyzer<'a> {
                     }
                     self.read(&capture.name, &capture.ty, assigned, span);
                 }
-                let mut inner = assigned.clone();
+                let mut inner = self.nested_function_entry(assigned, captures, captured_functions);
+                // An `out` parameter starts unassigned, and the body must assign it before control
+                // leaves it normally (CS0177; the C# 3.0 specification's 5.1.6, Output
+                // parameters, and 5.3.3.29, Anonymous functions).
+                let outputs: Vec<(Box<str>, TypeSymbol)> = parameters
+                    .iter()
+                    .zip(parameter_modes)
+                    .filter(|(_, mode)| **mode == crate::symbols::ParameterMode::Out)
+                    .map(|((name, ty), _)| (name.clone(), ty.clone()))
+                    .collect();
                 for (name, _) in parameters {
-                    inner.insert(name.clone());
+                    if outputs.iter().any(|(output, _)| output == name) {
+                        inner.remove(name);
+                    } else {
+                        inner.insert(name.clone());
+                    }
                 }
                 match &**body {
                     crate::statement::BoundLambdaBody::Expression(expression) => {
                         self.expression(expression, &mut inner, span);
+                        for (output, ty) in &outputs {
+                            if !self.is_assigned(output, ty, &inner) {
+                                self.diagnostics.push(Diagnostic::new(
+                                    DiagnosticKind::OutParameterNotAssigned { parameter: output.clone() },
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                    crate::statement::BoundLambdaBody::Block(block) if outputs.is_empty() => {
+                        let enclosing_lambda = core::mem::replace(&mut self.in_lambda_block, true);
+                        self.statement(block, inner);
+                        self.in_lambda_block = enclosing_lambda;
                     }
                     crate::statement::BoundLambdaBody::Block(block) => {
-                        self.statement(block, inner);
+                        let enclosing_outputs =
+                            core::mem::replace(&mut self.out_parameters, outputs.iter().cloned().collect());
+                        let enclosing_unassigned = core::mem::take(&mut self.unassigned_out);
+                        let enclosing_transfers = core::mem::take(&mut self.transfers);
+                        let enclosing_lambda = core::mem::replace(&mut self.in_lambda_block, false);
+                        let fallthrough = match self.statement(block, inner) {
+                            Flow::Reaches(end) => Some(end),
+                            Flow::Exits => None,
+                        };
+                        let exits: Vec<Assigned> = core::mem::take(&mut self.transfers)
+                            .into_iter()
+                            .filter(|transfer| transfer.target == TransferTarget::Return)
+                            .map(|transfer| transfer.assigned)
+                            .chain(fallthrough)
+                            .collect();
+                        for exit in &exits {
+                            self.record_unassigned_out(exit);
+                        }
+                        let unassigned = core::mem::replace(&mut self.unassigned_out, enclosing_unassigned);
+                        for parameter in unassigned {
+                            self.diagnostics.push(Diagnostic::new(
+                                DiagnosticKind::OutParameterNotAssigned { parameter },
+                                block.span,
+                            ));
+                        }
+                        self.out_parameters = enclosing_outputs;
+                        self.transfers = enclosing_transfers;
+                        self.in_lambda_block = enclosing_lambda;
                     }
                 }
             }
             BoundExprKind::CachedDelegate { .. } => {}
+            BoundExprKind::This if self.constructor.is_some() => {
+                let site = self.constructor_receiver_span(expr, None, span);
+                self.read(THIS, &expr.ty, assigned, site);
+            }
             BoundExprKind::Literal(_)
             | BoundExprKind::This
             | BoundExprKind::Base
+            | BoundExprKind::BaseOf(_)
+            | BoundExprKind::Initialize { .. }
             | BoundExprKind::TypeReference(_)
             | BoundExprKind::NamespaceReference(_)
             | BoundExprKind::TypeOf(_)
@@ -2781,19 +3788,26 @@ impl<'a> Analyzer<'a> {
             // A field of a struct-type variable is a variable in its own right, read as such: the
             // struct on its left is not read (ECMA-334 2nd ed 12.3, Definite assignment), only the
             // field.
-            BoundExprKind::FieldAccess { receiver, .. } => match self.variable_path(expr) {
-                Some(path) => self.read(&path, &expr.ty, assigned, span),
-                None => self.expression(receiver, assigned, span),
+            BoundExprKind::FieldAccess { receiver, name, field } => match self.variable_path(expr) {
+                Some(path) => {
+                    let site = self.constructor_place(expr, span);
+                    self.read(&path, &expr.ty, assigned, site);
+                }
+                None => {
+                    let is_static = field.as_ref().is_some_and(|f| f.is_static);
+                    self.member_receiver(receiver, Some(name), is_static, assigned, span);
+                }
             },
-            BoundExprKind::PropertyAccess { receiver, .. }
-            | BoundExprKind::MethodGroup { receiver, .. } => {
-                self.expression(receiver, assigned, span);
+            BoundExprKind::PropertyAccess { .. } => self.read_property(expr, assigned, span),
+            BoundExprKind::MethodGroup { receiver, name, .. } => {
+                self.member_receiver(receiver, Some(name), false, assigned, span);
             }
             BoundExprKind::Dereference { operand } => {
                 self.expression(operand, assigned, span);
             }
             BoundExprKind::AddressOf { operand } => match self.variable_path(operand) {
                 Some(path) => {
+                    self.constructor_place(operand, span);
                     assigned.insert(path.into());
                 }
                 None => self.expression(operand, assigned, span),
@@ -2811,8 +3825,11 @@ impl<'a> Analyzer<'a> {
                 arguments,
                 method,
             } => {
-                self.expression(callee, assigned, span);
+                let recover = self.call_target(callee, method.as_ref(), assigned, span);
                 let outputs = self.arguments(arguments, assigned, span);
+                if recover {
+                    assigned.insert(THIS.into());
+                }
                 if let Some(method) = method {
                     self.local_function_reference(method, assigned, span, true);
                 }
@@ -2855,7 +3872,7 @@ impl<'a> Analyzer<'a> {
                 receiver, target, ..
             } => {
                 if let Some(receiver) = receiver {
-                    self.expression(receiver, assigned, span);
+                    self.member_receiver(receiver, Some(&target.name), target.is_static, assigned, span);
                 }
                 self.local_function_reference(target, assigned, span, false);
             }
@@ -2876,7 +3893,9 @@ impl<'a> Analyzer<'a> {
                     operator,
                     UnaryOperator::PreIncrement | UnaryOperator::PreDecrement
                 ) {
-                    if let Some(path) = self.variable_path(operand) {
+                    if let Some(path) = self.variable_path(operand)
+                        .or_else(|| self.constructor_property_path(operand))
+                    {
                         assigned.insert(path.into());
                     }
                 }
@@ -2885,7 +3904,12 @@ impl<'a> Analyzer<'a> {
             BoundExprKind::Ref { out, operand } => {
                 if *out {
                     if let Some(path) = self.variable_path(operand) {
+                        self.constructor_place(operand, span);
                         assigned.insert(path.into());
+                    } else {
+                        // Locating the output variable evaluates its receiver and indices
+                        // (ECMA-334 2nd ed 12.3.3.21, Invocation expressions and object creation expressions).
+                        self.expression(operand, assigned, span);
                     }
                 } else {
                     self.expression(operand, assigned, span);
@@ -2896,7 +3920,9 @@ impl<'a> Analyzer<'a> {
             }
             BoundExprKind::Postfix { operand, .. } => {
                 self.expression(operand, assigned, span);
-                if let Some(path) = self.variable_path(operand) {
+                if let Some(path) = self.variable_path(operand)
+                    .or_else(|| self.constructor_property_path(operand))
+                {
                     assigned.insert(path.into());
                 }
             }
@@ -2939,22 +3965,16 @@ impl<'a> Analyzer<'a> {
                     self.expression(fallback, &mut throwing, span);
                 }
                 let mut merged: Option<Assigned> = None;
-                for arm in arms {
-                    let entry = match &arm.test {
-                        Some(test) => {
-                            let state = self.condition(test, assigned.clone(), span);
-                            state.when_true.unwrap_or_else(|| assigned.clone())
-                        }
-                        None => assigned.clone(),
-                    };
-                    let mut entry = match &arm.guard {
-                        Some(guard) => {
-                            let state = self.condition(guard, entry.clone(), span);
-                            state.when_true.unwrap_or(entry)
-                        }
-                        None => entry,
+                let choices = pattern_reachability::arm_selection(governing, subject, arms, self.model);
+                for (arm, selected) in choices {
+                    let input = selected.then(|| assigned.clone());
+                    let Some(mut entry) = self.arm_entry(arm, input, span) else {
+                        let mut unreachable = Assigned::from([ALL_VARIABLES.into()]);
+                        self.expression(&arm.value, &mut unreachable, span);
+                        continue;
                     };
                     self.expression(&arm.value, &mut entry, span);
+                    pattern_reachability::leave_arm(arm, &mut entry);
                     if never_completes(&arm.value) {
                         continue;
                     }
@@ -2967,22 +3987,8 @@ impl<'a> Analyzer<'a> {
                     *assigned = merged;
                 }
             }
-            BoundExprKind::Conditional {
-                condition,
-                when_true,
-                when_false,
-            } => {
-                self.expression(condition, assigned, span);
-                let mut if_true = assigned.clone();
-                let mut if_false = assigned.clone();
-                self.expression(when_true, &mut if_true, span);
-                self.expression(when_false, &mut if_false, span);
-                *assigned = match (never_completes(when_true), never_completes(when_false)) {
-                    (true, true) => assigned.clone(),
-                    (true, false) => if_false,
-                    (false, true) => if_true,
-                    (false, false) => meet(&if_true, &if_false),
-                };
+            BoundExprKind::Conditional { .. } => {
+                *assigned = self.condition(expr, assigned.clone(), span).meet();
             }
             BoundExprKind::NullCoalescing { left, right } => {
                 self.expression(left, assigned, span);
@@ -2997,6 +4003,7 @@ impl<'a> Analyzer<'a> {
                     if let BoundExprKind::Ref { out: true, operand } = &operand.kind
                         && let Some(path) = self.variable_path(operand)
                     {
+                        self.constructor_place(operand, span);
                         outputs.push(Box::<str>::from(path));
                         continue;
                     }
@@ -3005,7 +4012,10 @@ impl<'a> Analyzer<'a> {
                 self.expression(value, assigned, span);
                 assigned.extend(outputs);
             }
-            BoundExprKind::Throw(operand) => self.expression(operand, assigned, span),
+            BoundExprKind::Throw(operand) => {
+                self.expression(operand, assigned, span);
+                assigned.insert(ALL_VARIABLES.into());
+            }
             BoundExprKind::Assignment {
                 operator,
                 target,
@@ -3013,6 +4023,23 @@ impl<'a> Analyzer<'a> {
                 ..
             } => self.assignment(*operator, target, value, assigned, span),
         }
+    }
+
+    /// Check the indices before recovering from an unassigned receiver.
+    /// Keep recovery separate from any assignments made in the indices.
+    fn assignment_target(&mut self, target: &BoundExpr, assigned: &mut Assigned, span: Span) -> bool {
+        if self.constructor.is_some()
+            && let BoundExprKind::IndexerAccess { receiver, indices, .. } = &target.kind
+            && matches!(receiver.kind, BoundExprKind::This)
+        {
+            let recover = self.member_receiver(receiver, None, false, assigned, span);
+            for index in indices {
+                self.expression(index, assigned, span);
+            }
+            return recover;
+        }
+        self.expression(target, assigned, span);
+        false
     }
 
     fn assignment(
@@ -3024,17 +4051,52 @@ impl<'a> Analyzer<'a> {
         span: Span,
     ) {
         if matches!(operator, AssignmentOperator::Assign) {
-            self.expression(value, assigned, span);
-            match self.variable_path(target) {
-                // A local, or an instance variable of a struct local at any depth, is written
-                // without being read, and so is the struct holding the field: it is the left
-                // operand of a member access (ECMA-334 2nd ed 12.3, Definite assignment). The
-                // field alone becomes assigned, and the struct once each of its instance variables
-                // is.
-                Some(path) => {
+            if self.constructor.is_some()
+                && let BoundExprKind::PropertyAccess { receiver, name, declaring_type, .. } = &target.kind
+                && matches!(receiver.kind, BoundExprKind::This)
+            {
+                // The assignment counts only after its right operand
+                // (ECMA-334 6th ed 9.4.4.25, Simple assignment expressions).
+                if self.model.language_version >= LanguageVersion::CSharp6
+                    && let Some(path) = self.constructor_property_path(target)
+                {
+                    self.constructor_receiver_span(receiver, Some(name), span);
+                    self.expression(value, assigned, span);
                     assigned.insert(path.into());
+                    return;
                 }
-                None => self.expression(target, assigned, span),
+                let recover = self.property_receiver(receiver, name, declaring_type, assigned, span);
+                self.expression(value, assigned, span);
+                if recover {
+                    assigned.insert(THIS.into());
+                }
+                return;
+            }
+            let path = self.variable_path(target);
+            if path.is_some() {
+                self.constructor_place(target, span);
+            } else {
+                let recover = if matches!(
+                    self.model.language_version,
+                    LanguageVersion::CSharp1 | LanguageVersion::CSharp3 | LanguageVersion::CSharp4
+                ) {
+                    // The right operand starts from the assignment's entry state (ECMA-334 2nd ed
+                    // 12.3.3.22, Simple assignment expressions). The C# 3.0 spec, 5.3.3.23,
+                    // Simple assignment expressions, returns to that rule.
+                    self.assignment_target(target, &mut assigned.clone(), span)
+                } else {
+                    // The right operand starts after the left operand in ECMA-334 4th ed
+                    // 12.3.3.22, Simple assignment expressions, and again from ECMA-334 5th ed
+                    // 10.4.4.25, Simple assignment expressions.
+                    self.assignment_target(target, assigned, span)
+                };
+                if recover {
+                    assigned.insert(THIS.into());
+                }
+            }
+            self.expression(value, assigned, span);
+            if let Some(path) = path {
+                assigned.insert(path.into());
             }
         } else {
             match (&target.kind, self.variable_path(target)) {
@@ -3051,13 +4113,17 @@ impl<'a> Analyzer<'a> {
                 // A field of a struct local is read as the variable it is (CS0170 while it is
                 // unassigned), then written.
                 (_, Some(path)) => {
-                    self.read(&path, &target.ty, assigned, span);
+                    let site = self.constructor_place(target, span);
+                    self.read(&path, &target.ty, assigned, site);
                     self.expression(value, assigned, span);
                     assigned.insert(path.into());
                 }
                 (_, None) => {
                     self.expression(target, assigned, span);
                     self.expression(value, assigned, span);
+                    if let Some(path) = self.constructor_property_path(target) {
+                        assigned.insert(path.into());
+                    }
                 }
             }
         }

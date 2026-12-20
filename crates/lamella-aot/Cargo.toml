@@ -36,6 +36,10 @@ lamella-console-ring = { path = "../lamella-console-ring", optional = true }
 
 [dev-dependencies]
 lamella-dwarf = { path = "../lamella-dwarf" }
+lamella-debug-riscv = { path = "../lamella-debug-riscv" }
+lamella-riscv-debug = { path = "../lamella-riscv-debug", features = ["sim"] }
+lamella-debug-device = { path = "../lamella-debug-device" }
+lamella-debug-backend = { path = "../lamella-debug-backend" }
 lamella-flash-format = { path = "../lamella-flash-format" }
 lamella-linker = { path = "../lamella-linker" }
 lamella-probe-core = { path = "../lamella-probe-core" }

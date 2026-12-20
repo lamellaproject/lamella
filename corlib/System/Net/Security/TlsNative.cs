@@ -4,10 +4,10 @@ namespace System.Net.Security
 {
     internal sealed class TlsNative
     {
-        [Lamella.Runtime.RuntimeProvided] internal static int ClientConfig(int stack, int verifyMode, byte[] rootsPem) { return 0; }
+        [Lamella.Runtime.RuntimeProvided] internal static int ClientConfig(int stack, int verifyMode, int protocols, byte[] rootsPem) { return 0; }
         [Lamella.Runtime.RuntimeProvided]
         [Lamella.Runtime.IntendedDefault]
-        internal static int ClientConfigIdentity(int stack, int verifyMode, byte[] rootsPem, byte[] chain, byte[] key) { return -2; }
+        internal static int ClientConfigIdentity(int stack, int verifyMode, int protocols, byte[] rootsPem, byte[] chain, byte[] key) { return -2; }
         [Lamella.Runtime.RuntimeProvided]
         [Lamella.Runtime.IntendedDefault]
         internal static int CheckIdentity(byte[] chain, byte[] key) { return 0; }

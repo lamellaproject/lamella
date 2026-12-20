@@ -60,6 +60,22 @@ opt-level = 2
 [profile.flash-speed.package.lamella-cil]
 opt-level = 2
 
+# The tests compile many C# programs, at every language version, so the crates that do that work are
+# optimized in development and test builds as well. Debug assertions and overflow checks stay on, as
+# everywhere else in these builds: the tests check the same compiler, and only their speed changes.
+[profile.dev.package]
+lamella-syntax = { opt-level = 2 }
+lamella-binder = { opt-level = 2 }
+lamella-assemble = { opt-level = 2 }
+lamella-cil = { opt-level = 2 }
+lamella-metadata = { opt-level = 2 }
+lamella-pe = { opt-level = 2 }
+lamella-token = { opt-level = 2 }
+lcsc = { opt-level = 2 }
+lamella-load = { opt-level = 2 }
+lamella-cil-runtime = { opt-level = 2 }
+lamella-aot = { opt-level = 2 }
+
 # The profile for host-side batch runs of the compiler over a whole corpus, where an unoptimized
 # build is the difference between a run you can repeat and one you cannot: measured at 109 s per
 # file unoptimized against 4.07 s here.

@@ -477,7 +477,7 @@ fn sync(options: &Options) -> Result<bool, PortError> {
                     session.feed(&buffer[..got]);
                 }
             },
-            Step::Done { .. } => break,
+            Step::Done { .. } | Step::Identified { .. } => break,
             Step::Failed(why) => {
                 report(&Outcome::Refused(why), options);
                 break;
@@ -504,36 +504,6 @@ fn name_of(opcode: u8) -> String {
         _ => return format!("opcode {opcode:#04x}"),
     };
     String::from(name)
-}
-
-/// What the ROM loader's error byte means, in its own words.
-///
-/// Worth translating rather than printing raw, because **this error space is the compressed path's only
-/// diagnostic and three of its codes are about compression specifically.** A stream whose wrapper is
-/// wrong and a stream whose contents are wrong are told apart here and nowhere else.
-///
-/// Only the ROM loader's codes: this crate speaks to no other loader, and the RAM loader's codes are a
-/// disjoint space, so printing a name from the wrong table would be worse than printing the byte.
-fn rom_error(code: u8) -> &'static str {
-    match code {
-        0x00 => "undefined error",
-        0x01 => "the input parameter is invalid",
-        0x02 => "failed to allocate memory",
-        0x03 => "failed to send a message",
-        0x04 => "failed to receive a message",
-        0x05 => "the received message's format is invalid -- often an argument COUNT",
-        0x06 => "the message was understood and the result was wrong",
-        0x07 => "checksum error",
-        0x08 => "flash write error -- the target read back what it wrote and disagreed",
-        0x09 => "flash read error",
-        0x0A => "flash read length error",
-        0x0B => "the compressed stream could not be inflated",
-        0x0C => "the compressed stream's checksum failed -- the wrapper's trailer",
-        0x0D => "a compression parameter is invalid -- the wrapper's header",
-        0x0E => "invalid RAM binary size",
-        0x0F => "invalid RAM binary address",
-        _ => "not a code this loader documents",
-    }
 }
 
 /// Writes an image and verifies it.
@@ -672,10 +642,13 @@ fn report(outcome: &Outcome, options: &Options) {
             println!(
                 "REJECTED at {} -- error {error:#04x}: {}",
                 name_of(*command),
-                rom_error(*error)
+                lamella_esp_serial::rom_error(*error)
             );
         }
-        Outcome::Refused(why) => println!("REFUSED -- {why:?}"),
+        Outcome::Refused(why) => println!("REFUSED -- {why}"),
+        Outcome::Identified { mac, revision } => {
+            println!("IDENTIFIED -- MAC {mac:02X?}, revision v{}.{}; the part is still in download mode", revision.0, revision.1);
+        }
         Outcome::Transport(problem) => println!("TRANSPORT FAILURE -- {problem}"),
     }
 }

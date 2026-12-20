@@ -28,6 +28,7 @@ pub mod debug;
 pub mod expr;
 pub mod frame;
 pub(crate) mod interop;
+pub(crate) mod iterlower;
 pub(crate) mod lambdalower;
 pub mod method;
 pub mod session;

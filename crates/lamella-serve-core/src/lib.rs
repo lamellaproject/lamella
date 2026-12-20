@@ -44,6 +44,10 @@ mod tls_clock;
 mod resident_corlib;
 
 #[cfg(test)]
+#[path = "panic_report.rs"]
+mod panic_report;
+
+#[cfg(test)]
 mod tests {
     use super::systick_clock::{elapsed, fold, micros, verdict, ClockSource};
 
@@ -387,5 +391,37 @@ mod timer0_clock_tests {
     fn a_counter_that_never_moved_is_not_running() {
         assert!(!running_from(false));
         assert!(running_from(true));
+    }
+}
+
+#[cfg(test)]
+mod panic_report_tests {
+    use super::panic_report::{HeapUse, write_panic_line};
+
+    /// The line a heap refusal ends in: where it panicked, the message with the refused size, and how
+    /// full the heap was -- what tells a program too big for its arena from a bug.
+    #[test]
+    fn a_panic_line_says_where_why_and_how_full_the_heap_was() {
+        let mut line = String::new();
+        write_panic_line(
+            &mut line,
+            Some(("crates/lamella-cil-runtime/src/module.rs", 3612, 9)),
+            &format_args!("memory allocation of {} bytes failed", 4096),
+            Some(HeapUse { live: 69_000, carved: 261_744, arena: 262_144 }),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            "\r\n!PANIC at crates/lamella-cil-runtime/src/module.rs:3612:9: memory allocation of 4096 \
+             bytes failed (heap 69000 live, 261744 of 262144 carved)\r\n"
+        );
+    }
+
+    /// With no location and no heap figures, the line still stands alone and says why.
+    #[test]
+    fn a_panic_line_without_a_location_or_a_heap_still_says_why() {
+        let mut line = String::new();
+        write_panic_line(&mut line, None, &"explicit panic", None).unwrap();
+        assert_eq!(line, "\r\n!PANIC: explicit panic\r\n");
     }
 }

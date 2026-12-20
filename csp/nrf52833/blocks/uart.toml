@@ -1,9 +1,8 @@
-# BLOCK layout: the nRF52833 UART, the LEGACY register-per-byte serial port. It is chosen over UARTE
-# for the reason the legacy TWI and SPI are chosen over TWIM and SPIM: UARTE moves data only through
-# EasyDMA buffer pointers into RAM, while this UART is register-per-byte (TXD/RXD) with TASKS/EVENTS,
-# the polled shape a table-driven driver wants. The product specification marks the instance
-# deprecated -- both in section 6.31's instance table and in the instantiation table (4.2.4) -- and
-# documents it in full; it is instantiated on this part.
+# BLOCK layout: the nRF52833 UART, the LEGACY register-per-byte serial port. UARTE moves data only
+# through EasyDMA buffer pointers into RAM, while this UART is register-per-byte (TXD/RXD) with
+# TASKS/EVENTS, the polled shape a table-driven driver wants. The product specification marks the
+# instance deprecated -- both in section 6.31's instance table and in the instantiation table
+# (4.2.4) -- and documents it in full; it is instantiated on this part.
 #
 # The peripheral SHARES its ID and its registers with UARTE0 at the same base (ID 2, 4.2.4). ENABLE
 # selects the personality, and disabling a sibling resets none of the shared registers, so a

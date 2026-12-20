@@ -17,6 +17,12 @@ part = "esp32c6"
 product_model = 14          # lamella_wire::product_model::ESP32_C6
 sources = ["ESP32-C6-DevKitC-1 schematic/user guide (GPIO16/17 to the on-board bridge; 40 MHz crystal)"]
 
+[[memory]]                  # the ESP32-C6 has NO internal flash (chip flash = 0); the flash it
+name = "flash"              # boots and executes from sits in the module the board carries.
+kind = "flash"
+size = 0x800000
+source = "ESP32-C6 esp-dev-kits documentation, chapter 1, for the ESP32-C6-DevKitC-1 v1.2 and v1.1: the board is based on ESP32-C6-WROOM-1(U), 'a general-purpose module with a 8 MB SPI flash'. 8 MB = 0x800000."
+
 [[carriers]]
 kind = "native-usb"         # the chip's USB-Serial-JTAG; the host sees a CDC COM port
 plan = "xtal-40mhz"

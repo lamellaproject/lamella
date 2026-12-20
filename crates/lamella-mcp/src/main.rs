@@ -1055,26 +1055,7 @@ Verification: every byte of both was read back and compared.",
             &self.scope.identities(),
             &mut |line| eprintln!("lamella-mcp: {line}"),
         ) {
-            Ok(report) => text_result(
-                format!(
-                    "Wrote {} B to {board} over {}.\n\
-The part answered {:#x} -- {}.\n\
-Verification: {}.",
-                    report.bytes,
-                    report.mechanism,
-                    report.identity.value,
-                    report.identity.what,
-                    match report.verification {
-                        lamella_flash_backend::Verification::ReadBack =>
-                            "every byte was read back and compared".to_owned(),
-                        lamella_flash_backend::Verification::NotPossible(what) =>
-                            format!("NONE -- {what} cannot read the flash back"),
-                        lamella_flash_backend::Verification::Skipped =>
-                            "SKIPPED at the caller's request".to_owned(),
-                    }
-                ),
-                false,
-            ),
+            Ok(report) => text_result(written_answer(&board, &report), false),
             Err(error) => text_result(error, true),
         }
     }
@@ -1505,9 +1486,6 @@ fn to_firmware<T: lamella_wire::Transport>(
             true,
         );
     }
-    if runs && !session.caps.has(Capabilities::EXEC_NO_RESET) {
-        return text_result("The board cannot start a stored program.".to_owned(), true);
-    }
     let board = lamella_wire_host::boards::board_answering(session.identity.product_model);
     let (built, image) = match image_for(board.as_deref()) {
         Ok(built) => built,
@@ -1516,8 +1494,11 @@ fn to_firmware<T: lamella_wire::Transport>(
     let transcript = Transcript::default();
     let (mut said, mut out, mut err) = (transcript.clone(), transcript.clone(), transcript.clone());
     let (ending, is_error) = match then {
-        Then::Rest | Then::Start => match on_device::store_image(&mut *t, &session, target, &image, &mut said) {
-            Err(why) => (why, true),
+        Then::Rest | Then::Start => match on_device::keep_image(&mut *t, &session, target, &image, &mut said) {
+            Err(on_device::NotStored::KeepsNone(why)) => {
+                (format!("{why} lamella_run_on_device runs it from the board's RAM until the board resets."), true)
+            }
+            Err(on_device::NotStored::Failed(why)) => (why, true),
             Ok(_) if !matches!(then, Then::Start) => {
                 ("not started (run: false). It runs at the board's next reset.".to_owned(), false)
             }
@@ -1796,7 +1777,7 @@ impl DeviceScope {
             for term in terms.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 let (key, value) = term.split_once(':').ok_or_else(|| {
                     format!(
-                        "--allow-device={term}: a scope needs a kind. Use board:<id>, probe:<serial> or\n\
+                        "--allow-device={term}: a scope needs a kind. Use board:<id>, probe:<serial-number> or\n\
 chip:<hex>. Bare --allow-device permits any board this build can write."
                     )
                 })?;
@@ -2125,21 +2106,24 @@ Link, lamella_deploy, lamella_run_on_device and lamella_debug_launch. The tools 
 identify boards need only --allow-device, because identifying a board is how a caller finds the
 one in scope. The other debug tools act on a session lamella_debug_launch opened.
 
-  board:<id>       a flash: narrows what may be ASKED FOR -- checked before any hardware is
-                   opened. A Link write: the model the board reports when it answers, checked
-                   before anything is written, so two boards of one model are both inside it
-  probe:<serial>   a flash: the same, for the probe the write goes through. A Link write goes
-                   through no probe, so a probe: scope refuses every one
-  chip:<hex>       a flash: narrows what may be WRITTEN -- checked against the reading the PART
-                   gave, after it identifies itself and before anything is erased. A board does
-                   not report that reading over the Link, so a chip: scope refuses every Link write
+  board:<id>              a flash: narrows what may be ASKED FOR -- checked before any hardware is
+                          opened. A Link write: the model the board reports when it answers,
+                          checked before anything is written, so two boards of one model are both
+                          inside it
+  probe:<serial-number>   a flash: the same, for the probe the write goes through, named by its
+                          USB serial number. A Link write goes through no probe, so a probe: scope
+                          refuses every one
+  chip:<hex>              a flash: narrows what may be WRITTEN -- checked against the reading the
+                          PART gave, after it identifies itself and before anything is erased. A
+                          board does not report that reading over the Link, so a chip: scope
+                          refuses every Link write
 
 chip: is only as narrow as the reading the part can give, and that varies by part. An RP2350
 publishes a die-unique 64-bit OTP chip id, and there chip: is the only scope that survives somebody
-moving a cable -- a probe serial names a cable and a board id names a family. An STM32L0 answers a
-product CATEGORY every part in it shares, so one chip: scope covers every L0 of that category on
-the bench: a third family check rather than a board one. The write reports which kind it got, in
-those words. Worth setting when several boards are attached and only one is yours.
+moving a cable -- a probe's serial number names a cable and a board id names a family. An STM32L0
+answers a product CATEGORY every part in it shares, so one chip: scope covers every L0 of that
+category on the bench: a third family check rather than a board one. The write reports which kind
+it got, in those words. Worth setting when several boards are attached and only one is yours.
 
 Terms of the same kind are alternatives; terms of different kinds must all hold. Repeating the
 flag accumulates.
@@ -2291,8 +2275,56 @@ fn main() {
     }
 }
 
+/// What a write of one image answers: what went to `board` and how, which part answered, and what was checked.
+fn written_answer(board: &str, report: &lamella_flash_backend::Report) -> String {
+    let written = if report.held {
+        format!("Nothing was written: {board} already held these {} B, as read back over {}.", report.bytes, report.mechanism)
+    } else {
+        format!("Wrote {} B to {board} over {}.", report.bytes, report.mechanism)
+    };
+    format!(
+        "{written}\n\
+The part answered {:#x} -- {}.\n\
+Verification: {}.",
+        report.identity.value,
+        report.identity.what,
+        match report.verification {
+            lamella_flash_backend::Verification::ReadBack => "every byte was read back and compared".to_owned(),
+            lamella_flash_backend::Verification::NotPossible(what) =>
+                format!("NONE -- {what} cannot read the flash back"),
+            lamella_flash_backend::Verification::Skipped => "SKIPPED at the caller's request".to_owned(),
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// **AN IMAGE THE BOARD HELD ALREADY WAS NOT WRITTEN**, and the answer says so; a written one says where it went.
+    #[test]
+    fn the_answer_to_a_write_says_when_the_board_held_the_image_already() {
+        let mut report = lamella_flash_backend::Report {
+            mechanism: "an SWD probe",
+            identity: lamella_flash_backend::PartIdentity { value: 0x1234, what: "an RP2350" },
+            base: 0x1000_0000,
+            bytes: 65_536,
+            held: false,
+            verification: lamella_flash_backend::Verification::ReadBack,
+        };
+        assert_eq!(
+            written_answer("raspberrypi-pico-2", &report),
+            "Wrote 65536 B to raspberrypi-pico-2 over an SWD probe.\n\
+The part answered 0x1234 -- an RP2350.\n\
+Verification: every byte was read back and compared."
+        );
+        report.held = true;
+        assert_eq!(
+            written_answer("raspberrypi-pico-2", &report),
+            "Nothing was written: raspberrypi-pico-2 already held these 65536 B, as read back over an SWD probe.\n\
+The part answered 0x1234 -- an RP2350.\n\
+Verification: every byte was read back and compared."
+        );
+    }
+
     /// **A SILENT BOARD ON LAMELLA LINK's OWN USB IDENTITY IS NOT SAID TO LACK FIRMWARE** by a device
     /// tool that opened no session: only Lamella's firmware enumerates as one, so its silence is said as
     /// its program's, as `lamella devices --identify` and `lamella deploy` say it.
@@ -2606,7 +2638,7 @@ mod tests {
             let mut board = Board::answering_as(v2);
             let answer = to_firmware(&scoped("board:bbc-micro-bit-v2"), Lent(&mut board), "COM0", &not_again, a_program, Then::Start);
             assert!(!text(&answer).contains("may not write"), "{}", text(&answer));
-            assert!(text(&answer).contains("COM0 refused the deploy: the board's firmware does not support this request"), "{}", text(&answer));
+            assert!(text(&answer).contains("does not support storing programs, so nothing was stored"), "{}", text(&answer));
             assert!(board.sent.iter().any(|sent| *sent != msg::HELLO), "the deploy began: {:?}", board.sent);
         }
 
@@ -2643,16 +2675,45 @@ mod tests {
             }
         }
 
-        /// **A RUN NEEDS A BOARD THAT STARTS A STORED PROGRAM WITHOUT A RESET**, and one whose firmware
-        /// cannot is refused before anything is built or written.
+        /// **A RUN ON A BOARD THAT STATES NO START OF A STORED PROGRAM IS BUILT AND PLACED, AND REFUSED BY
+        /// WHAT THE BOARD REFUSES.** Whether a board keeps the program is known only once it is sent: one
+        /// that keeps none refuses the deploy as a request it does not implement, and the run loads the
+        /// program into its memory instead. This board refuses the load too, and its refusal is the answer.
         #[test]
-        fn a_run_on_a_board_that_cannot_start_a_stored_program_is_refused() {
+        fn a_run_on_a_board_that_states_no_start_of_a_stored_program_is_refused_by_what_it_refuses() {
             let mut board = Board::answering_as(lamella_wire::product_model::PICO2_W);
             let run = Then::Run(lamella_wire_host::on_device::Watch::for_at_most(Duration::from_secs(5)));
-            let answer = to_firmware(&bare(), Lent(&mut board), "COM0", &not_again, |_| panic!("nothing is built"), run);
+            let answer = to_firmware(&bare(), Lent(&mut board), "COM0", &not_again, a_program, run);
             assert_eq!(answer["isError"], json!(true));
-            assert_eq!(text(&answer), "The board cannot start a stored program.");
-            assert_eq!(board.sent, [msg::HELLO], "nothing but the HELLO was sent");
+            assert!(
+                text(&answer).contains("COM0 refused the load into its RAM: the board's firmware does not support this request"),
+                "{}",
+                text(&answer)
+            );
+            let deploy = lamella_wire_host::deploy::DEPLOY_IMAGE;
+            assert_eq!(board.sent.iter().filter(|&&kind| kind == deploy).count(), 1, "one refused deploy frame: {:?}", board.sent);
+            assert_eq!(board.sent.last(), Some(&lamella_wire_host::load::LOAD_IMAGE), "and the load, refused: {:?}", board.sent);
+        }
+
+        /// **A DEPLOY TO A BOARD WHOSE FIRMWARE DOES NOT STORE PROGRAMS NAMES THE RUN THAT WORKS THERE**,
+        /// this server's own tool, and nothing goes to the board's RAM. The board's HELLO names no product,
+        /// because no board's firmware is meant here.
+        #[test]
+        fn a_deploy_to_a_board_that_keeps_no_program_names_the_run_that_works_there() {
+            for then in [Then::Rest, Then::Start] {
+                let mut board = Board::answering_as(lamella_wire::product_model::UNKNOWN);
+                let answer = to_firmware(&bare(), Lent(&mut board), "COM0", &not_again, a_program, then);
+                assert_eq!(answer["isError"], json!(true));
+                assert!(
+                    text(&answer).ends_with(
+                        "The firmware on the board does not support storing programs, so nothing was stored. \
+                         lamella_run_on_device runs it from the board's RAM until the board resets."
+                    ),
+                    "{}",
+                    text(&answer)
+                );
+                assert!(!board.sent.contains(&lamella_wire_host::load::LOAD_IMAGE), "{:?}", board.sent);
+            }
         }
 
         /// A board that HELLOs with the prefix CRC, has room for any image, stores every chunk with
@@ -2717,6 +2778,38 @@ mod tests {
             let answer = to_firmware(&bare(), Lent(&mut Miswriting::default()), "COM0", &not_again, image, Then::Rest);
             assert_eq!(answer["isError"], json!(true), "{}", text(&answer));
             assert!(text(&answer).contains("does not hold the image that was sent"), "{}", text(&answer));
+        }
+    }
+
+    /// `lamella_debug_launch` takes a COM port or a usb target, and says so of any other.
+    #[cfg(feature = "bake")]
+    mod a_debug_launch {
+        use super::super::{DeviceScope, Server};
+        use serde_json::json;
+        use std::time::Duration;
+
+        /// **A NETWORK ADDRESS IS REFUSED, NAMING IT, BEFORE THE PROGRAM IS COMPILED OR A BOARD IS
+        /// OPENED.** The program given does not compile, so an answer about compiling would show the
+        /// address was taken further than its refusal. Both spellings of an address are refused.
+        #[test]
+        fn a_network_address_is_refused_naming_it_before_anything_else() {
+            let scope = DeviceScope::parse(["--allow-device".to_owned()].into_iter()).expect("parses");
+            let Ok(mut server) = Server::new(scope, None, Duration::from_secs(20)) else {
+                return;
+            };
+            for target in ["tcp:127.0.0.1:48240", "192.0.2.50:14825"] {
+                let answer = server
+                    .call_tool("lamella_debug_launch", &json!({ "target": target, "code": "this is no C# program" }));
+                assert_eq!(answer["isError"], json!(true), "{answer}");
+                assert_eq!(
+                    answer["content"][0]["text"],
+                    json!(format!(
+                        "cannot open {target} for debug: the debugger takes a COM port or a usb target, not a \
+                         network address."
+                    )),
+                    "{answer}"
+                );
+            }
         }
     }
 
@@ -2892,6 +2985,38 @@ mod tests {
                 "the contract declares `{name}` and this server does not route it, so calling it \
                  answers `unknown tool`"
             );
+        }
+    }
+
+    /// **`lamella_flash` NAMES EXACTLY THE ROUTES `lamella flash` TAKES.** The contract's `via` enum is
+    /// checked before a call reaches the route table, so a route the table takes and the enum lacks
+    /// is refused to an agent while the CLI writes by it, and one the enum names that the table does
+    /// not know is refused as an unknown value after the schema let it through.
+    #[test]
+    fn the_flash_tools_via_names_exactly_the_routes_the_table_takes() {
+        let tool = contract_tools()
+            .iter()
+            .find(|tool| tool["name"] == "lamella_flash")
+            .expect("the contract declares lamella_flash");
+        let mut named: Vec<&str> = tool["inputSchema"]["properties"]["via"]["enum"]
+            .as_array()
+            .expect("via is an enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let table = lamella_flash_routes::PROGRAMMING;
+        let unknown = lamella_flash_routes::route_for(&table[0], Some("no-such-route")).expect_err("not a route");
+        let (takes, _) = unknown.split_once(", not `").expect("the refusal names what --via takes");
+        let mut taken: Vec<&str> = takes.split('`').skip(1).step_by(2).collect();
+        named.sort_unstable();
+        taken.sort_unstable();
+        assert_eq!(named, taken, "the contract's via, and what the route table takes");
+        for row in table {
+            for via in &named {
+                if let Err(refusal) = lamella_flash_routes::route_for(row, Some(via)) {
+                    assert!(!refusal.starts_with("--via takes"), "{}: `{via}` read as unknown: {refusal}", row.board);
+                }
+            }
         }
     }
 

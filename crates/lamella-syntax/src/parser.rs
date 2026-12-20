@@ -2,7 +2,7 @@
 
 use crate::ast::{
     Accessor, AssignmentOperator, Attribute, AttributeArgument, AttributeSection, BinaryOperator,
-    Argument, ArgumentName,
+    Argument, ArgumentName, Identifier,
     TupleElement, TupleElementExpr,
     CatchClause, CompilationUnit, ConstructorInitializer, ConstructorInitializerKind,
     DeconstructionTarget, LambdaBody,
@@ -18,17 +18,20 @@ use crate::ast::{
     SwitchLabel, SwitchSection, TypeDecl, TypeKind, TypeParameter, TypeParameterConstraint,
     TypeNamePart, TypeParameterConstraintClause, TypeRef, TypeRefKind,
     TypeTestOperation,
-    UnaryOperator, UsingDirective, UsingKind, UsingResource, VariableDeclarator,
+    UnaryOperator, UsingAliasTarget, UsingDirective, UsingKind, UsingResource, VariableDeclarator,
     TOP_LEVEL_ASYNC_ENTRY_POINT, TOP_LEVEL_ENTRY_POINT, TOP_LEVEL_PROGRAM,
 };
-use crate::diagnostic::{Diagnostic, DiagnosticKind};
-use crate::lexer::{LexOptions, Tokenized, tokenize, tokenize_with};
+use crate::diagnostic::{Diagnostic, DiagnosticKind, Severity};
+use crate::lexer::{LexOptions, Tokenized, is_format_char, tokenize, tokenize_with};
 use crate::span::Span;
 use crate::version::{Feature, FeatureGate, LanguageVersion};
 use crate::token::{IntegerSuffix, Keyword, Punctuator, Token, TokenKind, TypedRefKeyword};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+
+mod patterns;
 
 /// What a namespace member is being declared inside.
 ///
@@ -90,7 +93,7 @@ pub fn parse_expression(source: &str) -> ParsedExpression {
     let expr = parser.parse_expression();
     ParsedExpression {
         expr,
-        diagnostics: without_gated_operator_cascades(parser.diagnostics),
+        diagnostics: reported_diagnostics(parser.diagnostics),
     }
 }
 
@@ -111,7 +114,7 @@ pub fn parse_statement(source: &str) -> ParsedStatement {
     let statement = parser.parse_statement();
     ParsedStatement {
         statement,
-        diagnostics: without_gated_operator_cascades(parser.diagnostics),
+        diagnostics: reported_diagnostics(parser.diagnostics),
     }
 }
 
@@ -156,7 +159,7 @@ pub fn parse_compilation_unit_with(
     unit.nullable = nullable;
     ParsedCompilationUnit {
         unit,
-        diagnostics: without_gated_operator_cascades(parser.diagnostics),
+        diagnostics: parser.finish_diagnostics(),
         pragma_warnings,
     }
 }
@@ -207,7 +210,7 @@ pub fn parse_submission_with(source: &str, options: LexOptions) -> ParsedSubmiss
         types,
         statements,
         trailing,
-        diagnostics: without_gated_operator_cascades(parser.diagnostics),
+        diagnostics: parser.finish_diagnostics(),
     }
 }
 
@@ -252,6 +255,9 @@ struct Parser {
     position: usize,
     /// Diagnostics gathered so far, beginning with the lexer's.
     diagnostics: Vec<Diagnostic>,
+    /// The binder can report these attribute errors alongside its checks
+    /// on the constructor. Keep their locations in case parsing prevents binding.
+    attribute_gates: BTreeSet<(u32, u16)>,
     /// The namespaces and types around the declaration being parsed, outermost first, each dotted
     /// part its own entry: what a qualified name in a record's member can spell the record through.
     enclosing: Vec<Box<str>>,
@@ -281,9 +287,24 @@ struct Parser {
     in_unsafe_block: bool,
     /// The ranges of the `unsafe` blocks parsed so far, for the unit's `unsafe_blocks`.
     unsafe_blocks: Vec<Span>,
-    /// What the compilation unit's TOP-LEVEL STATEMENTS have shown so far, while they are being
-    /// parsed; `None` everywhere else. See [`TopLevelFacts`].
-    top_level: Option<TopLevelFacts>,
+    /// Tracks the entry point or anonymous method to which the current statements belong.
+    /// Nested functions save and restore the enclosing context.
+    top_level: Option<StatementBody>,
+    /// Whether the expression being parsed is a member initializer -- a field's or a property's initializer, an
+    /// enum member's value or a constructor initializer's arguments -- and not inside a lambda's or an anonymous
+    /// method's body there. An expression variable declared in one is a C# 7.3 feature
+    /// ([`Feature::ExpressionVariablesInInitializers`]).
+    in_member_initializer: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StatementBody {
+    TopLevel(TopLevelFacts),
+    AnonymousMethod,
+    /// A lambda's body. Its `return` and `await` are its own, and an `await` in a lambda that is not
+    /// async is the lambda's error, CS4034.
+    Lambda,
+    AsyncLambda,
 }
 
 /// The two facts about a compilation unit's top-level statements that decide the signature of the
@@ -356,6 +377,7 @@ impl Parser {
             tokens,
             position: 0,
             diagnostics: tokenized.diagnostics,
+            attribute_gates: BTreeSet::new(),
             enclosing: Vec::new(),
             defined_symbols: tokenized.defined_symbols,
             version: LanguageVersion::DEFAULT,
@@ -364,6 +386,7 @@ impl Parser {
             in_unsafe_block: false,
             unsafe_blocks: Vec::new(),
             top_level: None,
+            in_member_initializer: false,
         }
     }
 
@@ -419,11 +442,17 @@ impl Parser {
         }
     }
 
+    fn at_discard_identifier(&self) -> bool {
+        self.current_identifier_text().is_some_and(|name| {
+            crate::ast::is_discard_identifier(name, self.current().span, self.version)
+        })
+    }
+
     /// The current token's identifier text WHEN IT MAY BE READ AS A CONTEXTUAL KEYWORD -- `None`
     /// for a verbatim identifier, which 9.4.2 forces back to an ordinary name.
     ///
     fn current_contextual_keyword(&self) -> Option<&str> {
-        if self.current().verbatim {
+        if self.current().verbatim || self.current().formatting_precludes_keyword(self.version) {
             return None;
         }
         self.current_identifier_text()
@@ -451,21 +480,15 @@ impl Parser {
         }
     }
 
-    /// Whether the token after the current one is `punctuator`.
-    /// Whether the `?` at the cursor -- which follows an `is` target -- opens a NULLABLE PATTERN
-    /// TYPE rather than the conditional operator. See the call site for why three tokens are
-    /// needed: `? IDENT :` is a conditional and `? IDENT` anything else is a designator.
-    fn at_nullable_pattern_type(&self) -> bool {
+    /// Keep the designator in `is int? n` so the binder can diagnose the nullable
+    /// type (ECMA-334 7th ed 11.2.2, Declaration pattern). In `is int ? n + 1 : 0`
+    /// the name begins the true branch (ECMA-334 2nd ed 14.12, Conditional operator).
+    fn at_nullable_pattern_type(&mut self) -> bool {
         let after = self.tokens.get(self.position + 1).map(|token| &token.kind);
-        if !matches!(after, Some(TokenKind::Identifier(_))) {
-            return false;
-        }
-        !matches!(
-            self.tokens.get(self.position + 2).map(|token| &token.kind),
-            Some(TokenKind::Punctuator(Punctuator::Colon))
-        )
+        matches!(after, Some(TokenKind::Identifier(_))) && !self.conditional_arm_has_colon(false)
     }
 
+    /// Whether the token after the current one is `punctuator`.
     fn next_is(&self, punctuator: Punctuator) -> bool {
         matches!(
             self.tokens.get(self.position + 1).map(|token| &token.kind),
@@ -507,6 +530,22 @@ impl Parser {
 
     fn report(&mut self, kind: DiagnosticKind, span: Span) {
         self.diagnostics.push(Diagnostic::new(kind, span));
+    }
+
+    /// Runs `parse` with [`Parser::in_member_initializer`] set to `inside`, and restores it.
+    fn with_member_initializer<T>(&mut self, inside: bool, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = core::mem::replace(&mut self.in_member_initializer, inside);
+        let parsed = parse(self);
+        self.in_member_initializer = outer;
+        parsed
+    }
+
+    /// Refuses an expression variable declared in a member initializer below C# 7.3, at `at`: csc reports an `out`
+    /// declaration at its type and a declaration pattern at its variable's name. A discard declares no variable.
+    fn gate_initializer_expression_variable(&mut self, name: &str, at: Span) {
+        if self.in_member_initializer && name != "_" {
+            self.gate_feature(Feature::ExpressionVariablesInInitializers, at);
+        }
     }
 
     /// Parses a statement (clause 15): a block, the empty statement, `return`,
@@ -588,19 +627,32 @@ impl Parser {
             )
     }
 
-    /// Parses `yield return e;` or `yield break;`, refusing it by name at the `yield` (the
-    /// ITERATOR feature) and consuming it whole, so the statements after it parse as written.
-    ///
+    /// Consumes the whole yield statement so that parsing resumes at the next statement.
     fn parse_yield(&mut self, start: u32) -> Stmt {
-        self.gate_feature_here(Feature::Iterators);
+        let yield_span = self.current().span;
         self.bump();
         let returns_value = self.current_keyword() == Some(Keyword::Return);
+        let keyword = self.current().span;
         self.bump();
-        if returns_value {
-            let _ = self.parse_expression();
+        if returns_value && self.current_punctuator() == Some(Punctuator::Semicolon) {
+            self.report(DiagnosticKind::MissingYieldExpression, keyword);
+            let end = self.current().span.end;
+            self.bump();
+            return Stmt::new(StmtKind::Empty, Span::new(start, end));
         }
+        if matches!(self.top_level, Some(StatementBody::AnonymousMethod)) {
+            self.report(DiagnosticKind::YieldInAnonymousMethod, yield_span);
+        }
+        if !self.version.supports(Feature::Iterators) {
+            self.gate_feature(Feature::Iterators, Span::empty_at(start));
+        }
+        let kind = if returns_value {
+            StmtKind::YieldReturn(self.parse_expression())
+        } else {
+            StmtKind::YieldBreak
+        };
         let end = self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected);
-        Stmt::new(StmtKind::Empty, Span::new(start, end))
+        Stmt::new(kind, Span::new(start, end))
     }
 
     /// Parses a REPL submission: leading `using` directives (16.3), then top-level
@@ -778,7 +830,7 @@ impl Parser {
             Some(self.parse_expression())
         };
         if value.is_some() {
-            if let Some(facts) = self.top_level.as_mut() {
+            if let Some(StatementBody::TopLevel(facts)) = self.top_level.as_mut() {
                 facts.returns_value = true;
             }
         }
@@ -834,6 +886,12 @@ impl Parser {
     /// by an identifier (the variable name). The type is parsed speculatively and
     /// rolled back, diagnostics included, if it turns out to be an expression.
     fn parse_declaration_or_expression_statement(&mut self, start: u32) -> Stmt {
+        if self.current_contextual_keyword() == Some("await")
+            && matches!(self.tokens.get(self.position + 1).map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::Foreach)))
+        {
+            return self.parse_await_foreach(start);
+        }
         if self.current_keyword() == Some(Keyword::Const) {
             self.bump();
             let ty = self.parse_type();
@@ -916,32 +974,29 @@ impl Parser {
         }
         let mut static_at = None;
         let mut modifiers = Vec::new();
+        let mut reported_duplicate = false;
         loop {
-            match self.current_keyword() {
+            let modifier = match self.current_keyword() {
                 Some(Keyword::Static) => {
                     static_at = Some(self.current().span);
-                    modifiers.push(Modifier::Static);
-                    self.bump();
+                    Modifier::Static
                 }
-                Some(Keyword::Unsafe) => {
-                    modifiers.push(Modifier::Unsafe);
-                    self.bump();
-                }
-                Some(Keyword::Extern) => {
-                    modifiers.push(Modifier::Extern);
-                    self.bump();
-                }
-                _ if self.current_contextual_keyword() == Some("async")
-                    && matches!(
-                        self.tokens.get(self.position + 1).map(|token| &token.kind),
-                        Some(TokenKind::Identifier(_) | TokenKind::Keyword(_))
-                    ) =>
-                {
-                    modifiers.push(Modifier::Async);
-                    self.bump();
-                }
+                Some(Keyword::Unsafe) => Modifier::Unsafe,
+                Some(Keyword::Extern) => Modifier::Extern,
+                _ if self.async_is_a_modifier_here() => Modifier::Async,
                 _ => break,
+            };
+            if !reported_duplicate && modifiers.contains(&modifier) {
+                self.report(
+                    DiagnosticKind::DuplicateModifier {
+                        modifier: token_spelling(&self.current().kind),
+                    },
+                    self.current().span,
+                );
+                reported_duplicate = true;
             }
+            modifiers.push(modifier);
+            self.bump();
         }
         let ty = if self.current_keyword() == Some(Keyword::Ref) {
             self.parse_by_ref_type()
@@ -981,6 +1036,7 @@ impl Parser {
             self.gate_feature(Feature::LocalFunctionAttributes, Span::empty_at(section.span.start));
         }
         let constraints = self.parse_type_parameter_constraint_clauses();
+        let first_body_error = self.diagnostics.len();
         let (body, end) = match self.current_punctuator() {
             Some(Punctuator::OpenBrace) => {
                 let block = self.parse_block();
@@ -997,6 +1053,14 @@ impl Parser {
                 (None, end)
             }
         };
+        if self.in_async_method
+            && let Some(body) = &body
+            && body.first_yield().is_some()
+            && (!self.version.supports(Feature::LocalFunctions)
+                || self.diagnostics[first_body_error..].iter().any(|d| self.is_stream_gate(d, body)))
+        {
+            self.gate_feature(Feature::AsyncStreams, name_span);
+        }
         self.in_async_method = was_async;
         self.top_level = enclosing_top_level;
         Some(Stmt::new(
@@ -1030,11 +1094,12 @@ impl Parser {
         if !matches!(ty.kind, TypeRefKind::Error) {
             if let TokenKind::Identifier(name) = &self.current().kind {
                 let name = name.clone();
-                let end = self.current().span.end;
+                let name_span = self.current().span;
                 self.bump();
-                let span = Span::new(start, end);
+                let span = Span::new(start, name_span.end);
                 self.gate_feature(Feature::OutVariableDeclaration, span);
-                return Some(Expr::new(ExprKind::DeclarationExpression { ty, name }, span));
+                self.gate_initializer_expression_variable(&name, span);
+                return Some(Expr::new(ExprKind::DeclarationExpression { ty, name, name_span }, span));
             }
         }
         self.position = saved_position;
@@ -1183,13 +1248,53 @@ impl Parser {
         Some((targets, end))
     }
 
+    /// The token after the bracket that closes the one at `open`.
+    fn token_after_brackets(&self, open: usize) -> Option<&TokenKind> {
+        let mut depth = 0usize;
+        for (index, token) in self.tokens.iter().enumerate().skip(open) {
+            match &token.kind {
+                TokenKind::Punctuator(
+                    Punctuator::OpenParen | Punctuator::OpenBracket | Punctuator::OpenBrace,
+                ) => depth += 1,
+                TokenKind::Punctuator(
+                    Punctuator::CloseParen | Punctuator::CloseBracket | Punctuator::CloseBrace,
+                ) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return self.tokens.get(index + 1).map(|token| &token.kind);
+                    }
+                }
+                TokenKind::EndOfFile => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the brackets that open at `open` are a whole target, so that the list goes on or ends after them.
+    /// Other brackets begin a longer target, such as the tuple type of `(int x, int y) point`.
+    fn brackets_are_a_whole_target(&self, open: usize) -> bool {
+        matches!(
+            self.token_after_brackets(open),
+            Some(TokenKind::Punctuator(Punctuator::Comma | Punctuator::CloseParen))
+        )
+    }
+
     /// One target: a nested list, a discard, a declaration, or an assignable expression.
     fn try_parse_deconstruction_target(
         &mut self,
         designated: bool,
     ) -> Option<DeconstructionTarget> {
+        // No element of the left side has a name (ECMA-334 7th ed 12.21.2, Simple assignment).
+        if !designated && self.current_identifier_text().is_some() && self.next_is(Punctuator::Colon) {
+            self.report(DiagnosticKind::TupleElementNameInDeconstruction, self.current().span);
+            self.bump();
+            self.bump();
+        }
         let start = self.current().span.start;
-        if self.current_punctuator() == Some(Punctuator::OpenParen) {
+        if self.current_punctuator() == Some(Punctuator::OpenParen)
+            && self.brackets_are_a_whole_target(self.position)
+        {
             let saved_position = self.position;
             let saved_diagnostics = self.diagnostics.len();
             if let Some((targets, end)) = self.try_parse_deconstruction_targets(designated) {
@@ -1210,41 +1315,54 @@ impl Parser {
                 return None;
             };
             let name = name.clone();
-            let verbatim = self.current().verbatim;
+            let discard = self.at_discard_identifier();
             self.bump();
-            if &*name == "_" && !verbatim {
-                return Some(DeconstructionTarget::Discard(span));
+            if discard {
+                return Some(DeconstructionTarget::Discard { ty: None, span });
             }
             return Some(DeconstructionTarget::Declaration {
                 ty: None,
                 name,
+                name_span: span,
                 span,
             });
+        }
+        if matches!(self.current_contextual_keyword(), Some("var"))
+            && self.next_is(Punctuator::OpenParen)
+            && self.brackets_are_a_whole_target(self.position + 1)
+        {
+            let saved_position = self.position;
+            let saved_diagnostics = self.diagnostics.len();
+            self.bump();
+            if let Some((targets, end)) = self.try_parse_deconstruction_targets(true) {
+                return Some(DeconstructionTarget::Nested {
+                    targets,
+                    span: Span::new(start, end),
+                });
+            }
+            self.position = saved_position;
+            self.diagnostics.truncate(saved_diagnostics);
         }
         let saved_position = self.position;
         let saved_diagnostics = self.diagnostics.len();
         let ty = self.parse_type();
-        if !matches!(ty.kind, TypeRefKind::Error)
+        if !matches!(ty.kind, TypeRefKind::Error | TypeRefKind::Pointer(_))
             && let TokenKind::Identifier(name) = &self.current().kind
         {
             let name = name.clone();
-            let end = self.current().span.end;
+            let name_span = self.current().span;
+            let discard = self.at_discard_identifier();
             self.bump();
-            let ty = if matches!(&ty.kind, TypeRefKind::Name(parts) if parts.len() == 1 && &*parts[0] == "var")
-            {
-                None
-            } else {
-                Some(ty)
-            };
-            return Some(DeconstructionTarget::Declaration {
-                ty,
-                name,
-                span: Span::new(start, end),
-            });
+            let ty = if is_var_type(&ty) { None } else { Some(ty) };
+            let span = Span::new(start, name_span.end);
+            if discard {
+                return Some(DeconstructionTarget::Discard { ty, span });
+            }
+            return Some(DeconstructionTarget::Declaration { ty, name, name_span, span });
         }
         self.position = saved_position;
         self.diagnostics.truncate(saved_diagnostics);
-        if matches!(self.current_contextual_keyword(), Some("_"))
+        if self.at_discard_identifier()
             && (self.next_is(Punctuator::Comma) || self.next_is(Punctuator::CloseParen))
         {
             self.gate_feature(Feature::Discards, self.current().span);
@@ -1320,6 +1438,7 @@ impl Parser {
         loop {
             let declarator_start = self.current().span.start;
             let (name, mut end) = self.expect_declared_name();
+            let name_span = Span::new(declarator_start, end);
             let initializer = if self.eat(Punctuator::Equals) {
                 let value = if self.current_punctuator() == Some(Punctuator::OpenBrace) {
                     self.parse_array_initializer()
@@ -1357,6 +1476,7 @@ impl Parser {
             };
             declarators.push(VariableDeclarator {
                 name,
+                name_span,
                 initializer,
                 span: Span::new(declarator_start, end),
             });
@@ -1477,6 +1597,36 @@ impl Parser {
         Some(ForInitializer::Expressions(self.parse_expression_list()))
     }
 
+    /// An asynchronous loop needs a different enumerator (C# 8.0 proposal,
+    /// Async Streams, foreach, Semantics).
+    /// Consume the whole loop for recovery after reporting the error at `await`.
+    fn parse_await_foreach(&mut self, start: u32) -> Stmt {
+        let at = self.current().span;
+        self.bump();
+        // Use the saved body for this check. Changing the parser's lexical
+        // context would also change how it reads expressions such as await(x).
+        let in_async_method = match self.top_level {
+            Some(StatementBody::AnonymousMethod | StatementBody::Lambda) => false,
+            Some(StatementBody::AsyncLambda) => true,
+            _ => self.in_async_method,
+        };
+        if in_async_method || !self.version.supports(Feature::AsyncStreams) {
+            self.gate_feature(Feature::AsyncStreams, at);
+        }
+        match &mut self.top_level {
+            Some(StatementBody::TopLevel(facts)) => facts.awaits = true,
+            Some(StatementBody::AnonymousMethod) => {
+                self.report(DiagnosticKind::AwaitInNonAsyncAnonymousMethod, at);
+            }
+            Some(StatementBody::Lambda) => {
+                self.report(DiagnosticKind::AwaitInNonAsyncLambda, at);
+            }
+            None if !in_async_method => self.report(DiagnosticKind::AwaitOutsideAsync, at),
+            _ => {}
+        }
+        self.parse_foreach(start)
+    }
+
     /// Parses a `foreach ( type name in collection ) body` statement (15.8.4).
     fn parse_foreach(&mut self, start: u32) -> Stmt {
         self.bump();
@@ -1488,7 +1638,8 @@ impl Parser {
             return deconstruction;
         }
         let ty = self.parse_type();
-        let (name, _) = self.expect_declared_name();
+        let name_start = self.current().span.start;
+        let (name, name_end) = self.expect_declared_name();
         if !self.eat_keyword(Keyword::In) {
             let at = self.current().span.start;
             self.report(DiagnosticKind::InExpected, Span::empty_at(at));
@@ -1501,6 +1652,7 @@ impl Parser {
             StmtKind::ForEach {
                 ty,
                 name,
+                name_span: Span::new(name_start, name_end),
                 collection,
                 body,
             },
@@ -1534,9 +1686,10 @@ impl Parser {
             return None;
         }
         let bracket = self.current().span.start;
-        if let Some((targets, _)) = self.try_parse_deconstruction_targets(designated)
+        if let Some((targets, end)) = self.try_parse_deconstruction_targets(designated)
             && self.current_keyword() == Some(Keyword::In)
         {
+            let targets_span = Span::new(var_span.map_or(bracket, |span: Span| span.start), end);
             self.gate_feature(Feature::Tuples, Span::empty_at(bracket));
             self.bump();
             let collection = self.parse_expression();
@@ -1547,6 +1700,7 @@ impl Parser {
                 StmtKind::ForEachDeconstruction {
                     var_span,
                     targets,
+                    targets_span,
                     collection,
                     body,
                 },
@@ -1819,12 +1973,7 @@ impl Parser {
     /// each section a run of `case`/`default` labels followed by statements.
     fn parse_switch(&mut self, start: u32) -> Stmt {
         self.bump();
-        self.expect(
-            Punctuator::OpenParen,
-            DiagnosticKind::TokenExpected { expected: "(" },
-        );
-        let expression = self.parse_expression();
-        self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
+        let expression = self.parse_switch_subject();
         self.expect(Punctuator::OpenBrace, DiagnosticKind::OpenBraceExpected);
         let mut sections = Vec::new();
         while self.current_punctuator() != Some(Punctuator::CloseBrace)
@@ -1868,6 +2017,9 @@ impl Parser {
             Some(Keyword::Case) => {
                 let case_at = Span::empty_at(self.current().span.start);
                 self.bump();
+                if let Some(label) = self.parse_case_pattern(case_at) {
+                    return Some(label);
+                }
                 if self.case_declaration_pattern_here() {
                     self.gate_feature(Feature::PatternCaseLabel, case_at);
                     let ty = self.parse_type();
@@ -1876,17 +2028,17 @@ impl Parser {
                         TokenKind::Identifier(name) => name.clone(),
                         _ => Box::from("when"),
                     };
+                    let discard = self.at_discard_identifier();
                     self.bump();
-                    let pattern = match &*name {
-                        "_" if is_var_type(&ty) => Pattern::Discard(name_span),
-                        "_" => Pattern::Type(ty),
-                        _ => Pattern::Declaration {
-                            ty,
-                            name,
-                            span: name_span,
-                        },
+                    let pattern_span = ty.span.cover(name_span);
+                    let pattern = if !discard {
+                        Pattern::Declaration { ty, name, span: name_span }
+                    } else if is_var_type(&ty) {
+                        Pattern::Discard(name_span)
+                    } else {
+                        Pattern::Type(ty)
                     };
-                    return Some(self.finish_pattern_case_label(pattern, case_at));
+                    return Some(self.finish_pattern_case_label(pattern, pattern_span, case_at));
                 }
                 let value = self.parse_expression();
                 if matches!(value.kind, ExprKind::PredefinedType(_)) {
@@ -1894,8 +2046,9 @@ impl Parser {
                 }
                 if self.current_contextual_keyword() == Some("when") {
                     self.gate_feature(Feature::PatternCaseLabel, case_at);
+                    let pattern_span = value.span;
                     let constant = Pattern::Constant(Box::new(value));
-                    return Some(self.finish_pattern_case_label(constant, case_at));
+                    return Some(self.finish_pattern_case_label(constant, pattern_span, case_at));
                 }
                 self.expect(
                     Punctuator::Colon,
@@ -1925,7 +2078,13 @@ impl Parser {
         let saved_position = self.position;
         let saved_diagnostics = self.diagnostics.len();
         let ty = self.parse_type();
+        // A recovered one-element tuple must not consume the operand
+        // of a cast such as `(int)L` (ECMA-334 2nd ed 14.6.6, Cast
+        // expressions, and 15.7.2, The switch statement).
         let designator = !matches!(ty.kind, TypeRefKind::Error)
+            && !matches!(&ty.kind, TypeRefKind::Tuple(elements) if elements.len() < 2)
+            && !self.nullable_case_conditional(&ty)
+            && !self.pattern_constant_continues(&ty)
             && match self.current_contextual_keyword() {
                 Some("when") => self.next_is(Punctuator::Colon),
                 _ => matches!(self.current().kind, TokenKind::Identifier(_)),
@@ -1937,7 +2096,12 @@ impl Parser {
 
     /// The rest of a pattern label after its pattern: the `when` guard, if one is here, and the
     /// `:`. The guard is parsed above the conditional operator, whose `:` would take the label's.
-    fn finish_pattern_case_label(&mut self, pattern: Pattern, case_at: Span) -> SwitchLabel {
+    fn finish_pattern_case_label(
+        &mut self,
+        pattern: Pattern,
+        pattern_span: Span,
+        case_at: Span,
+    ) -> SwitchLabel {
         let guard = if self.current_contextual_keyword() == Some("when") {
             self.bump();
             Some(self.parse_null_coalescing())
@@ -1951,6 +2115,7 @@ impl Parser {
         );
         SwitchLabel::Pattern {
             pattern,
+            pattern_span,
             guard,
             span: Span::new(case_at.start, end),
         }
@@ -2023,6 +2188,25 @@ impl Parser {
     /// first among the unit's members because the statements precede every declaration -- so the
     /// binder, the flow analysis and the emitter see a class they already handle.
     fn parse_compilation_unit(&mut self) -> CompilationUnit {
+        fn collect_identifier_spans(tokens: &[Token], spans: &mut Vec<Span>) {
+            for token in tokens {
+                match &token.kind {
+                    TokenKind::Identifier(name) if name.len() != token.span.len() as usize => {
+                        spans.push(token.span);
+                    }
+                    TokenKind::InterpolatedString(string) => {
+                        for part in &string.parts {
+                            if let crate::token::InterpolatedPart::Hole(hole) = part {
+                                collect_identifier_spans(&hole.tokens, spans);
+                                collect_identifier_spans(&hole.alignment, spans);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let start = self.current().span.start;
         let mut usings = Vec::new();
         let mut global_usings = Vec::new();
@@ -2082,16 +2266,32 @@ impl Parser {
                 }
                 continue;
             }
-            if self.current_punctuator() == Some(Punctuator::OpenBracket)
-                && self.is_global_attribute_target()
-            {
-                if !members.is_empty() || !statements.is_empty() {
-                    let target = self.tokens.get(self.position + 1).map(|token| token.span);
-                    let span = target.unwrap_or_else(|| self.current().span);
-                    self.report(DiagnosticKind::GlobalAttributeMustPrecedeMembers, span);
+            match self.attribute_target_ahead() {
+                Some((target, span)) if matches!(target.as_ref(), "assembly" | "module") => {
+                    if !members.is_empty() || !statements.is_empty() {
+                        self.report(DiagnosticKind::GlobalAttributeMustPrecedeMembers, span);
+                    }
+                    global_attributes.push(self.parse_attribute_section());
+                    continue;
                 }
-                global_attributes.push(self.parse_attribute_section());
-                continue;
+                // C# 2 permits other global targets before the first member. The standard
+                // declaration targets belong to their declarations (ECMA-334 4th ed 16.1,
+                // Compilation units, and 24.2, Attribute specification).
+                Some((target, span))
+                    if self.version == LanguageVersion::CSharp2
+                        && members.is_empty()
+                        && statements.is_empty()
+                        && !matches!(target.as_ref(), "event" | "field" | "method" | "param" |
+                            "property" | "return" | "type" | "typevar") =>
+                {
+                    let warning = DiagnosticKind::UnrecognizedGlobalAttributeTarget {
+                        target: target.into(),
+                    };
+                    self.report(warning, span);
+                    self.parse_attribute_section();
+                    continue;
+                }
+                _ => {}
             }
             members.push(self.parse_namespace_member(NamespaceContainer::CompilationUnit {
                 members_precede: !members.is_empty() || !statements.is_empty(),
@@ -2101,9 +2301,14 @@ impl Parser {
             }
         }
         if !statements.is_empty() {
+            if !self.version.supports(Feature::TopLevelStatements) {
+                self.check_top_level_yield(&statements, facts);
+            }
             members.insert(0, NamespaceMember::Type(top_level_program(statements, facts)));
         }
         let end = self.current().span.start;
+        let mut identifier_spans = Vec::new();
+        collect_identifier_spans(&self.tokens, &mut identifier_spans);
         CompilationUnit {
             global_usings,
             usings,
@@ -2113,6 +2318,32 @@ impl Parser {
             defined_symbols: core::mem::take(&mut self.defined_symbols),
             nullable: crate::lexer::NullableContext::default(),
             unsafe_blocks: core::mem::take(&mut self.unsafe_blocks),
+            identifier_spans,
+        }
+    }
+
+    /// The version error stops binding, so report the invalid iterator result here.
+    /// A missing operand is a syntax error and takes precedence over both version checks.
+    fn check_top_level_yield(&mut self, statements: &[Stmt], facts: TopLevelFacts) {
+        let first = statements[0].span.start;
+        let end = statements[statements.len() - 1].span.end;
+        if self.diagnostics.iter().any(|d| {
+            (first..end).contains(&d.span.start) && matches!(d.kind, DiagnosticKind::MissingYieldExpression)
+        }) {
+            self.diagnostics.retain(|d| {
+                !(first..end).contains(&d.span.start)
+                    || !matches!(d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+                        if feature == Feature::TopLevelStatements.description()
+                            || feature == Feature::Iterators.description())
+            });
+        } else if statements.iter().any(|s| s.first_yield().is_some()) {
+            let result = match (facts.awaits, facts.returns_value) {
+                (false, false) => "void",
+                (false, true) => "int",
+                (true, false) => "Task",
+                (true, true) => "Task<int>",
+            };
+            self.report(DiagnosticKind::TopLevelIterator(result), Span::empty_at(first));
         }
     }
 
@@ -2121,9 +2352,12 @@ impl Parser {
     ///
     fn parse_top_level_statements(&mut self, facts: &mut TopLevelFacts) -> Vec<Stmt> {
         let was_async = core::mem::replace(&mut self.in_async_method, true);
-        self.top_level = Some(*facts);
+        self.top_level = Some(StatementBody::TopLevel(*facts));
         let statements = self.parse_top_level_statement_list();
-        *facts = self.top_level.take().unwrap_or_default();
+        let Some(StatementBody::TopLevel(collected)) = self.top_level.take() else {
+            unreachable!("nested functions restore the top-level statement context");
+        };
+        *facts = collected;
         self.in_async_method = was_async;
         statements
     }
@@ -2194,8 +2428,9 @@ impl Parser {
             TokenKind::Keyword(Keyword::Using) => self.using_statement_here(),
             TokenKind::Keyword(Keyword::Unsafe) => true,
             TokenKind::Keyword(Keyword::Extern) => !matches!(
-                self.tokens.get(self.position + 1).map(|token| &token.kind),
-                Some(TokenKind::Identifier(name)) if &**name == "alias"
+                self.tokens.get(self.position + 1),
+                Some(token) if !token.formatting_precludes_keyword(self.version)
+                    && matches!(&token.kind, TokenKind::Identifier(name) if &**name == "alias")
             ),
             TokenKind::Keyword(Keyword::Ref) => self.local_function_here(),
             TokenKind::Keyword(keyword) => {
@@ -2251,30 +2486,34 @@ impl Parser {
                 | Punctuator::Ampersand,
             ) => true,
             TokenKind::Punctuator(Punctuator::OpenBracket) => {
-                !self.is_global_attribute_target() && self.local_function_here()
+                !self.attribute_target_ahead().is_some_and(|(target, _)| matches!(target.as_ref(), "assembly" | "module"))
+                    && self.local_function_here()
             }
             _ => false,
         }
     }
 
-    /// Whether the attribute section starting at the current `[` targets `assembly` or `module`
-    /// (24.2) -- a global attribute attaching to the assembly/module manifest, not a following
-    /// declaration. A 2-token lookahead (`[ assembly|module :`), so a member's `[Attr]` is left
-    /// for the normal member-attribute path.
-    fn is_global_attribute_target(&self) -> bool {
-        let target = self
-            .tokens
-            .get(self.position + 1)
-            .and_then(|token| match &token.kind {
-                TokenKind::Identifier(text) => Some(&**text),
-                TokenKind::Keyword(keyword) => Some(keyword.as_str()),
-                _ => None,
-            });
-        matches!(target, Some("assembly") | Some("module"))
-            && matches!(
-                self.tokens.get(self.position + 2).map(|token| &token.kind),
-                Some(TokenKind::Punctuator(Punctuator::Colon))
-            )
+    /// Reads the name and source span of an explicit attribute target without consuming the section.
+    fn attribute_target_ahead(&self) -> Option<(Cow<'_, str>, Span)> {
+        if self.current_punctuator() != Some(Punctuator::OpenBracket)
+            || self.tokens.get(self.position + 2)?.kind != TokenKind::Punctuator(Punctuator::Colon)
+        {
+            return None;
+        }
+        let token = &self.tokens[self.position + 1];
+        let name = match &token.kind {
+            TokenKind::Identifier(text) => text.as_ref(),
+            TokenKind::Keyword(keyword) => keyword.as_str(),
+            _ => return None,
+        };
+        // Target names compare as identifiers (ECMA-334 2nd ed 9.4.2, Identifiers,
+        // and 24.2, Attribute specification). The lexer has already decoded escapes.
+        let name = if name.is_ascii() {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(name.chars().filter(|&c| !is_format_char(c)).collect())
+        };
+        Some((name, token.span))
     }
 
     /// Parses a NAMESPACE BODY's run of leading `using` directives (16.3).
@@ -2338,7 +2577,7 @@ impl Parser {
             self.bump();
             UsingKind::Alias {
                 name,
-                target: self.parse_aliased_qualified_name(),
+                target: self.parse_using_alias_target(),
                 name_span: Span::new(name_start, name_end),
             }
         } else {
@@ -2351,6 +2590,18 @@ impl Parser {
         }
     }
 
+    fn parse_using_alias_target(&mut self) -> UsingAliasTarget {
+        let start = self.position;
+        let diagnostics = self.diagnostics.len();
+        let name = self.parse_aliased_qualified_name();
+        if self.current_punctuator() != Some(Punctuator::LessThan) {
+            return UsingAliasTarget::Name(name);
+        }
+        self.position = start;
+        self.diagnostics.truncate(diagnostics);
+        UsingAliasTarget::Constructed(self.parse_type_name())
+    }
+
     /// Parses a dotted name that may begin with a namespace alias qualifier (C# 2.0) --
     /// `global::a.b.c`, `alias::a.b` -- as a `using` directive or an attribute names it. The alias
     /// is the name's first part, an [`alias_qualifier_part`](crate::ast::alias_qualifier_part).
@@ -2360,11 +2611,11 @@ impl Parser {
             && self.next_is(Punctuator::ColonColon)
         {
             let alias_span = self.current().span;
+            let escaped = self.current().verbatim || self.current().has_format_characters;
             let (alias, _) = self.expect_identifier();
             self.bump();
             let mut name = self.parse_qualified_name();
-            name.parts
-                .insert(0, crate::ast::alias_qualifier_part(&alias));
+            name.parts.insert(0, crate::ast::parsed_alias_qualifier_part(&alias, escaped, self.version));
             name.part_spans.insert(0, alias_span);
             name.span = Span::new(start, name.span.end);
             return name;
@@ -2407,27 +2658,16 @@ impl Parser {
         sections
     }
 
-    /// Parses one attribute section `[ target? attribute-list ]` (24.1), the
-    /// scanner at the `[`. A trailing comma in the list is allowed.
+    /// Parses an attribute section, including its optional target and trailing comma
+    /// (ECMA-334 2nd ed 24.2, Attribute specification).
     fn parse_attribute_section(&mut self) -> AttributeSection {
         let start = self.current().span.start;
+        let target = self.attribute_target_ahead().map(|(name, _)| Box::from(name));
         self.bump();
-        let target = if self.next_is(Punctuator::Colon)
-            && matches!(
-                self.current().kind,
-                TokenKind::Identifier(_) | TokenKind::Keyword(_)
-            ) {
-            let target: Box<str> = match &self.current().kind {
-                TokenKind::Keyword(keyword) => keyword.as_str().into(),
-                TokenKind::Identifier(text) => text.clone(),
-                _ => unreachable!(),
-            };
+        if target.is_some() {
             self.bump();
             self.bump();
-            Some(target)
-        } else {
-            None
-        };
+        }
         let mut attributes = Vec::new();
         attributes.push(self.parse_attribute());
         while self.eat(Punctuator::Comma) {
@@ -2466,9 +2706,9 @@ impl Parser {
         }
     }
 
-    /// Parses an attribute's parenthesized argument list (24.2): positional
-    /// arguments then named `name = value` arguments. Returns the arguments and
-    /// the offset past the closing `)`.
+    /// Parses the arguments and returns the offset past the closing `)`.
+    /// A colon names a constructor parameter. An equals sign names a field
+    /// or property (C# 4.0 spec, 17.2, Attribute specification).
     fn parse_attribute_arguments(&mut self) -> (Vec<AttributeArgument>, u32) {
         self.expect(
             Punctuator::OpenParen,
@@ -2478,12 +2718,19 @@ impl Parser {
         if self.current_punctuator() != Some(Punctuator::CloseParen) {
             loop {
                 if matches!(self.current().kind, TokenKind::Identifier(_))
-                    && self.next_is(Punctuator::Equals)
+                    && (self.next_is(Punctuator::Equals) || self.next_is(Punctuator::Colon))
                 {
-                    let (name, _) = self.expect_identifier();
+                    let span = self.current().span;
+                    let (text, _) = self.expect_identifier();
+                    let name = ArgumentName { text, span };
+                    let constructor = self.current_punctuator() == Some(Punctuator::Colon);
                     self.bump();
                     let value = self.parse_expression();
-                    arguments.push(AttributeArgument::Named { name, value });
+                    arguments.push(if constructor {
+                        AttributeArgument::ConstructorNamed { name, value }
+                    } else {
+                        AttributeArgument::Named { name, value }
+                    });
                 } else {
                     arguments.push(AttributeArgument::Positional(self.parse_expression()));
                 }
@@ -2493,7 +2740,38 @@ impl Parser {
             }
         }
         let end = self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
+        if self.version < LanguageVersion::CSharp7_2 {
+            let unnamed = AttributeArgument::first_unnamed_after_name(&arguments);
+            let before = self.diagnostics.len();
+            for argument in &arguments {
+                if let AttributeArgument::ConstructorNamed { name, .. } = argument {
+                    self.gate_feature(Feature::NamedArguments, Span::empty_at(name.span.start));
+                } else if let AttributeArgument::Positional(value) = argument
+                    && unnamed == Some(value.span)
+                {
+                    self.report(DiagnosticKind::NonTrailingNamedArgument, value.span);
+                }
+            }
+            if unnamed.is_some() {
+                self.attribute_gates.extend(self.diagnostics[before..].iter()
+                    .map(|d| (d.span.start, d.code())));
+            }
+        }
         (arguments, end)
+    }
+
+    /// If a name precedes an unnamed argument, the binder checks its position
+    /// against each signature. Let it report the version and order errors too,
+    /// unless another error such as a gate on an optional parameter stops binding.
+    fn finish_diagnostics(self) -> Vec<Diagnostic> {
+        let mut diagnostics = reported_diagnostics(self.diagnostics);
+        if !self.attribute_gates.is_empty() {
+            let deferred = |d: &Diagnostic| self.attribute_gates.contains(&(d.span.start, d.code()));
+            if diagnostics.iter().all(|d| d.severity() != Severity::Error || deferred(d)) {
+                diagnostics.retain(|d| !deferred(d));
+            }
+        }
+        diagnostics
     }
 
     /// Parses a namespace member (16.4): a nested namespace or a type declaration,
@@ -2629,7 +2907,7 @@ impl Parser {
             let member_attributes = self.parse_attribute_sections();
             let (member_name, mut member_end) = self.expect_identifier();
             let value = if self.eat(Punctuator::Equals) {
-                let value = self.parse_expression();
+                let value = self.with_member_initializer(true, Self::parse_expression);
                 member_end = value.span.end;
                 Some(value)
             } else {
@@ -2836,6 +3114,32 @@ impl Parser {
         self.parse_class_struct_interface_inner(attributes, modifiers, start, None)
     }
 
+    /// Refuses the two C# 7.2 struct modifiers below C# 7.2, each at its own token: every `readonly` (readonly
+    /// structs), then every `ref` (ref structs), which is the order csc reports them in once it knows the
+    /// declaration is a struct.
+    ///
+    /// `count` is the number of modifiers the declaration wrote. [`Parser::parse_modifiers`] consumes one token for
+    /// each and nothing is consumed between the last of them and the `struct` keyword, so they are the `count`
+    /// tokens just before the current one.
+    fn gate_struct_modifiers(&mut self, count: usize) {
+        let first = self.position.saturating_sub(count);
+        let spans = |tokens: &[Token], keyword: Keyword| -> Vec<Span> {
+            tokens
+                .iter()
+                .filter(|token| token.kind == TokenKind::Keyword(keyword))
+                .map(|token| token.span)
+                .collect()
+        };
+        let readonly = spans(&self.tokens[first..self.position], Keyword::Readonly);
+        let by_ref = spans(&self.tokens[first..self.position], Keyword::Ref);
+        for span in readonly {
+            self.gate_feature(Feature::ReadOnlyStructs, span);
+        }
+        for span in by_ref {
+            self.gate_feature(Feature::RefStruct, span);
+        }
+    }
+
     /// The body of [`Parser::parse_class_struct_interface`], shared with [`Parser::parse_record`].
     ///
     /// `record_keyword` is `Some(span)` when the contextual `record` has already been consumed,
@@ -2858,6 +3162,9 @@ impl Parser {
                 TypeKind::Class
             }
             Some(Keyword::Struct) => {
+                if record_keyword.is_none() {
+                    self.gate_struct_modifiers(modifiers.len());
+                }
                 self.bump();
                 keyword_form = true;
                 TypeKind::Struct
@@ -3106,11 +3413,14 @@ impl Parser {
         if !matches!(self.current_keyword(), Some(Keyword::Ref)) {
             return false;
         }
-        let next = self.tokens.get(self.position + 1).map(|token| &token.kind);
-        if matches!(next, Some(TokenKind::Keyword(Keyword::Struct))) {
+        let Some(next) = self.tokens.get(self.position + 1) else {
+            return false;
+        };
+        if matches!(next.kind, TokenKind::Keyword(Keyword::Struct)) {
             return true;
         }
-        matches!(next, Some(TokenKind::Identifier(name)) if &**name == "partial")
+        matches!(&next.kind, TokenKind::Identifier(name) if &**name == "partial")
+            && !next.formatting_precludes_keyword(self.version)
             && matches!(
                 self.tokens.get(self.position + 2).map(|token| &token.kind),
                 Some(TokenKind::Keyword(Keyword::Struct))
@@ -3172,9 +3482,13 @@ impl Parser {
                 let saved_position = self.position;
                 let saved_diagnostics = self.diagnostics.len();
                 self.bump();
-                let ty = self.parse_type();
-                let is_modifier = !matches!(ty.kind, TypeRefKind::Error)
-                    && matches!(self.current().kind, TokenKind::Identifier(_));
+                // In `async async void M()` the word is repeated: a modifier follows it, so it is one
+                // too, and the repeat is the error (CS1004). In `async async M()` the second is a type.
+                let is_modifier = self.async_is_a_modifier_here() || {
+                    let ty = self.parse_type();
+                    !matches!(ty.kind, TypeRefKind::Error)
+                        && matches!(self.current().kind, TokenKind::Identifier(_))
+                };
                 self.position = saved_position;
                 self.diagnostics.truncate(saved_diagnostics);
                 is_modifier
@@ -3187,6 +3501,7 @@ impl Parser {
     /// binding checks which are valid where.
     fn parse_modifiers(&mut self) -> Vec<Modifier> {
         let mut modifiers = Vec::new();
+        let mut reported_duplicate = false;
         loop {
             let modifier = match self.current_keyword().and_then(modifier_of) {
                 Some(modifier) => modifier,
@@ -3195,11 +3510,7 @@ impl Parser {
                     self.gate_feature(Feature::RequiredMembers, at);
                     Modifier::Required
                 }
-                None if self.ref_is_a_modifier_here() => {
-                    let at = self.current().span;
-                    self.gate_feature(Feature::RefStruct, at);
-                    Modifier::Ref
-                }
+                None if self.ref_is_a_modifier_here() => Modifier::Ref,
                 None if self.partial_is_a_modifier_here() => {
                     let at = self.current().span;
                     self.gate_feature(Feature::PartialTypes, at);
@@ -3216,7 +3527,8 @@ impl Parser {
                 }
                 None => break,
             };
-            if modifiers.contains(&modifier) {
+            if !reported_duplicate && modifiers.contains(&modifier) {
+                reported_duplicate = true;
                 let span = self.current().span;
                 let keyword = token_spelling(&self.current().kind);
                 self.report(
@@ -3238,6 +3550,7 @@ impl Parser {
     fn parse_member(&mut self) -> Member {
         let start = self.current().span.start;
         let attributes = self.parse_attribute_sections();
+        let first_diagnostic = self.diagnostics.len();
         let modifiers = self.parse_modifiers();
         if self.record_declaration_here()
             || matches!(
@@ -3254,13 +3567,72 @@ impl Parser {
             ));
         }
         let mut member = self.parse_member_body(modifiers, start);
+        self.gate_async_iterator_member(&member, first_diagnostic);
         member.set_attributes(attributes);
         member
+    }
+
+    fn is_stream_gate(&self, diagnostic: &Diagnostic, body: &Stmt) -> bool {
+        matches!(diagnostic.kind,
+            DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            | DiagnosticKind::FeatureNotInThisBuild { feature, .. }
+            if feature == Feature::AsyncStreams.description()
+        ) && body.find_statement(&|stmt| match &stmt.kind {
+            StmtKind::ForEach { .. } | StmtKind::ForEachDeconstruction { .. } => {
+                stmt.span.start == diagnostic.span.start
+            }
+            // An error on a local iterator's name also prevents binding the
+            // enclosing iterator. When the method's own `async` is unavailable,
+            // only its loops qualify for removal of a redundant stream error.
+            StmtKind::LocalFunction(local) => {
+                self.version.supports(Feature::AsyncFunction) && local.name_span == diagnostic.span
+            }
+            _ => false,
+        }).is_some()
+    }
+
+    /// A version error on the method or an unsupported loop stops binding. In
+    /// that case the parser must also place the method's gate at its name.
+    fn gate_async_iterator_member(&mut self, member: &Member, first: usize) {
+        let Member::Method { modifiers, name_span, body: Some(body), .. } = member else {
+            return;
+        };
+        if !modifiers.contains(&Modifier::Async) || first == self.diagnostics.len() {
+            return;
+        }
+        let has_stream_gate = self.diagnostics[first..].iter().any(|d| self.is_stream_gate(d, body));
+        let yields = body.first_yield().is_some();
+        if !self.version.supports(Feature::AsyncFunction) && (yields || has_stream_gate) {
+            let mut errors = self.diagnostics.split_off(first);
+            let generic = errors.iter().any(|d| matches!(d.kind,
+                DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+                if feature == Feature::Generics.description()
+            ));
+            errors.retain_mut(|d| {
+                if let DiagnosticKind::FeatureRequiresLaterVersion { feature, .. } = d.kind {
+                    if feature == Feature::AsyncFunction.description() && d.span.start < name_span.start {
+                        d.span = *name_span;
+                        return !generic;
+                    }
+                    if self.is_stream_gate(d, body)
+                        || (feature == Feature::Iterators.description()
+                            && body.find_statement(&|stmt| stmt.span.start == d.span.start).is_some())
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+            self.diagnostics.extend(errors);
+        } else if has_stream_gate && yields {
+            self.gate_feature(Feature::AsyncStreams, *name_span);
+        }
     }
 
     /// Parses a member after its attribute sections and modifiers have been consumed; the
     /// caller attaches the attributes to the result via [`Member::set_attributes`].
     fn parse_member_body(&mut self, modifiers: Vec<Modifier>, start: u32) -> Member {
+        let modifiers_start = self.position - modifiers.len();
         if self.current_keyword() == Some(Keyword::Event) {
             return self.parse_event(modifiers, start);
         }
@@ -3331,7 +3703,7 @@ impl Parser {
                 (Some(block), end)
             } else if self.current_punctuator() == Some(Punctuator::EqualsGreaterThan) {
                 let (block, end) =
-                    self.parse_expression_body(Feature::ExpressionBodiedMethod, !Self::type_is_void(&ty));
+                    self.parse_expression_body_of(Feature::ExpressionBodiedMethod, !Self::type_is_void(&ty), true);
                 (Some(block), end)
             } else {
                 if self.in_async_method {
@@ -3419,9 +3791,15 @@ impl Parser {
             if let TypeRefKind::ByRef { .. } = ty.kind {
                 self.gate_feature(Feature::RefFields, Span::empty_at(ty.span.start));
             }
-            let declarators = self.parse_variable_declarators(InitializerRefs::Forbidden);
+            let declarators = self.with_member_initializer(true, |parser| {
+                parser.parse_variable_declarators(InitializerRefs::Forbidden)
+            });
             let end = self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected);
             return Member::Field {
+                const_span: modifiers
+                    .iter()
+                    .position(|m| *m == Modifier::Const)
+                    .map(|index| self.tokens[modifiers_start + index].span),
                 modifiers,
                 ty,
                 declarators,
@@ -3480,6 +3858,13 @@ impl Parser {
     /// `CS0127`, and a bare `e;` in a value-returning one is `CS0161`.
     ///
     fn parse_expression_body(&mut self, feature: Feature, returns_value: bool) -> (Stmt, u32) {
+        self.parse_expression_body_of(feature, returns_value, false)
+    }
+
+    /// [`Self::parse_expression_body`], where `method` says the member is a method: a method's
+    /// `=> throw e;` stays an expression statement holding the throw expression, so the binder can
+    /// apply the rule for a method's expression body (ECMA-334 7th ed 15.6.11, Method body).
+    fn parse_expression_body_of(&mut self, feature: Feature, returns_value: bool, method: bool) -> (Stmt, u32) {
         let arrow = self.current().span;
         self.gate_feature(feature, arrow);
         self.bump();
@@ -3505,7 +3890,12 @@ impl Parser {
         let expression_span = expression.span;
         let end = self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected);
         let inner = match expression.kind {
+            ExprKind::Throw(_) if method => Stmt::new(StmtKind::Expression(expression), expression_span),
             ExprKind::Throw(operand) => Stmt::new(StmtKind::Throw(Some(*operand)), expression_span),
+            ExprKind::RefArgument { ref operand, .. } => {
+                let span = operand.span;
+                Stmt::new(StmtKind::Return(Some(expression)), span)
+            }
             _ if returns_value => Stmt::new(StmtKind::Return(Some(expression)), expression_span),
             _ => Stmt::new(StmtKind::Expression(expression), expression_span),
         };
@@ -3658,7 +4048,7 @@ impl Parser {
             let at = self.current().span;
             self.bump();
             self.gate_feature(Feature::AutoPropertyInitializer, at);
-            let value = self.parse_expression();
+            let value = self.with_member_initializer(true, Self::parse_expression);
             (
                 Some(value),
                 self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected),
@@ -3727,7 +4117,9 @@ impl Parser {
                 span: Span::new(start, end),
             };
         }
-        let declarators = self.parse_variable_declarators(InitializerRefs::Forbidden);
+        let declarators = self.with_member_initializer(true, |parser| {
+            parser.parse_variable_declarators(InitializerRefs::Forbidden)
+        });
         let end = self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected);
         Member::EventField {
             modifiers,
@@ -3810,10 +4202,7 @@ impl Parser {
                 OverloadableOperator::Plus
             }
         };
-        let (parameters, arglist) = self.parse_parameter_list();
-        if let Some(span) = arglist {
-            self.report(DiagnosticKind::ArglistNotValidInThisContext, span);
-        }
+        let parameters = self.parse_operator_parameters();
         let (body, end) = self.parse_member_implementation(
             &modifiers, Feature::ExpressionBodiedMethod, true,
         );
@@ -3841,10 +4230,7 @@ impl Parser {
         };
         self.expect_keyword(Keyword::Operator, "operator");
         let target = self.parse_type();
-        let (parameters, arglist) = self.parse_parameter_list();
-        if let Some(span) = arglist {
-            self.report(DiagnosticKind::ArglistNotValidInThisContext, span);
-        }
+        let parameters = self.parse_operator_parameters();
         let (body, end) = self.parse_member_implementation(
             &modifiers, Feature::ExpressionBodiedMethod, true,
         );
@@ -3857,6 +4243,41 @@ impl Parser {
             attributes: Vec::new(),
             span: Span::new(start, end),
         }
+    }
+
+    /// Parses operator parameters. Each operand starts with its type (ECMA-334 2nd ed 17.9,
+    /// Operators). From C# 5 the declarators use fixed parameters, which can have attributes
+    /// (ECMA-334 5th ed 15.10.1, General, and 15.6.2.1, General).
+    fn parse_operator_parameters(&mut self) -> Vec<Parameter> {
+        let first = self.position;
+        let (mut parameters, arglist) = self.parse_parameter_list();
+        if self.version < LanguageVersion::CSharp5 {
+            for section in parameters.iter().filter_map(|parameter| parameter.attributes.first()) {
+                self.report(DiagnosticKind::TypeExpected, Span::empty_at(section.span.start));
+            }
+        } else {
+            // For an invalid parameter array, start the operand span at the
+            // params keyword so the binder can point to it even when comments
+            // follow the last attribute. Each attribute keeps its own span.
+            let tokens = &self.tokens[first..self.position];
+            for parameter in &mut parameters {
+                if parameter.modifier == Some(ParameterModifier::Params)
+                    && let Some(last) = parameter.attributes.last()
+                {
+                    let next = tokens.partition_point(|token| token.span.start < last.span.end);
+                    if let Some(token) = tokens.get(next)
+                        && token.kind == TokenKind::Keyword(Keyword::Params)
+                        && token.span.end <= parameter.ty.span.start
+                    {
+                        parameter.span.start = token.span.start;
+                    }
+                }
+            }
+        }
+        if let Some(span) = arglist {
+            self.report(DiagnosticKind::ArglistNotValidInThisContext, span);
+        }
+        parameters
     }
 
     /// The overloadable operator the current token denotes, if any (17.9). `true`
@@ -3894,10 +4315,11 @@ impl Parser {
         }
     }
 
-    /// Parses a destructor given the modifiers already parsed (17.12): `~ name
-    /// ( ) body`.
+    /// Parses the name and body of a destructor after its modifiers
+    /// (ECMA-334 2nd ed 17.12, Destructors).
     fn parse_destructor(&mut self, modifiers: Vec<Modifier>, start: u32) -> Member {
         self.bump();
+        let name_span = self.current().span;
         let (name, _) = self.expect_identifier();
         self.expect(
             Punctuator::OpenParen,
@@ -3910,6 +4332,7 @@ impl Parser {
         Member::Destructor {
             modifiers,
             name,
+            name_span,
             body,
             attributes: Vec::new(),
             span: Span::new(start, end),
@@ -3919,6 +4342,7 @@ impl Parser {
     /// Parses a constructor initializer (17.10.1), the scanner just past the `:`:
     /// `base ( args )` or `this ( args )`.
     fn parse_constructor_initializer(&mut self) -> ConstructorInitializer {
+        let start = self.tokens[self.position - 1].span.start;
         let span = self.current().span;
         let kind = if self.eat_keyword(Keyword::Base) {
             ConstructorInitializerKind::Base
@@ -3936,12 +4360,14 @@ impl Parser {
             Punctuator::OpenParen,
             DiagnosticKind::TokenExpected { expected: "(" },
         );
-        let (arguments, _) =
-            self.parse_arguments(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
+        let (arguments, end) = self.with_member_initializer(true, |parser| {
+            parser.parse_arguments(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected)
+        });
         ConstructorInitializer {
             kind,
             arguments,
             span,
+            call_span: Span::new(start, end),
         }
     }
 
@@ -4048,10 +4474,14 @@ impl Parser {
     ) -> Member {
         let name_span = self.current().span;
         self.bump();
+        let has_open_bracket = self.current_punctuator() == Some(Punctuator::OpenBracket);
         self.expect(
             Punctuator::OpenBracket,
             DiagnosticKind::TokenExpected { expected: "[" },
         );
+        if has_open_bracket && self.current_punctuator() == Some(Punctuator::CloseBracket) {
+            self.report(DiagnosticKind::EmptyIndexerParameterList, self.current().span);
+        }
         let (parameters, arglist) = self.parse_parameter_sequence(Punctuator::CloseBracket);
         if let Some(span) = arglist {
             self.report(DiagnosticKind::ArglistNotValidInThisContext, span);
@@ -4127,7 +4557,12 @@ impl Parser {
         loop {
             let start = self.current().span.start;
             let attributes = self.parse_attribute_sections();
-            if let Some(span) = Self::caller_info_attribute_span(&attributes) {
+            // Parameters can carry attributes from C# 1 (ECMA-334 2nd ed 17.5.1, Method
+            // parameters). C# 5 gives these three attributes their meaning at the call site
+            // (ECMA-334 5th ed 22.5.5.1, General).
+            if self.version.supports(Feature::CallerInfoAttribute)
+                && let Some(span) = Self::caller_info_attribute_span(&attributes)
+            {
                 self.gate_feature(Feature::CallerInfoAttribute, span);
             }
             if self.current().kind == TokenKind::TypedRefKeyword(TypedRefKeyword::ArgList) {
@@ -4143,6 +4578,7 @@ impl Parser {
                 break;
             }
             self.gate_extension_this();
+            let modifier_span = self.current().span;
             let modifier = match self.current_keyword() {
                 Some(Keyword::Ref) => {
                     self.bump();
@@ -4158,9 +4594,16 @@ impl Parser {
                 }
                 _ => None,
             };
+            if close == Punctuator::CloseBracket
+                && matches!(modifier, Some(ParameterModifier::Ref | ParameterModifier::Out))
+            {
+                self.report(DiagnosticKind::InvalidIndexerParameterModifier, modifier_span);
+            }
             self.gate_extension_this();
             let ty = self.parse_type();
-            let (name, mut end) = self.expect_declared_name();
+            let name_start = self.current().span.start;
+            let (name, name_end) = self.expect_declared_name();
+            let mut end = name_end;
             let mut default_value = None;
             if self.current_punctuator() == Some(Punctuator::Equals) {
                 let at = self.current().span.start;
@@ -4175,6 +4618,7 @@ impl Parser {
                 modifier,
                 ty,
                 name,
+                name_span: Span::new(name_start, name_end),
                 default_value,
                 span: Span::new(start, end),
             });
@@ -4248,23 +4692,55 @@ impl Parser {
     /// whether `=>` follows. It reads tokens and consumes none, so a `(a + b)` that is NOT a lambda
     /// costs one linear scan and then parses normally.
     ///
-    /// `async x => ...` IS NOT HANDLED HERE. An async lambda is a C# 5.0 feature of its own with
-    /// its own state machine, and `async` is contextual -- reading it here would claim a feature
-    /// this returns no tree for.
+    /// `async` before either spelling makes the lambda async (C# 5.0; ECMA-334 7th ed 12.19.1,
+    /// General). The word is contextual, so only what follows decides: `async => ...` is a lambda
+    /// with a parameter named `async`, and `async(x)` without an arrow is a call.
     fn try_parse_lambda(&mut self) -> Option<Expr> {
-        let start = self.current().span.start;
+        if !self.async_lambda_ahead() {
+            return self.try_parse_lambda_after(self.current().span.start, false);
+        }
+        let async_span = self.current().span;
+        self.gate_feature(Feature::AsyncFunction, async_span);
+        self.bump();
+        let was_async = core::mem::replace(&mut self.in_async_method, true);
+        let lambda = self.try_parse_lambda_after(async_span.start, true);
+        self.in_async_method = was_async;
+        lambda
+    }
+
+    /// Whether the current `async` begins an async lambda: its parameters and their `=>` follow.
+    fn async_lambda_ahead(&self) -> bool {
+        if self.current_contextual_keyword() != Some("async") {
+            return false;
+        }
+        let kind = |at: usize| self.tokens.get(at).map(|token| &token.kind);
+        match kind(self.position + 1) {
+            Some(TokenKind::Identifier(_)) => matches!(
+                kind(self.position + 2),
+                Some(TokenKind::Punctuator(Punctuator::EqualsGreaterThan))
+            ),
+            Some(TokenKind::Punctuator(Punctuator::OpenParen)) => self.arrow_follows_group(self.position + 1),
+            _ => false,
+        }
+    }
+
+    /// [`Self::try_parse_lambda`] from the parameters on. `start` is where the lambda starts, which is
+    /// its `async` when it has one.
+    fn try_parse_lambda_after(&mut self, start: u32, is_async: bool) -> Option<Expr> {
         if matches!(self.current().kind, TokenKind::Identifier(_))
             && self.next_is(Punctuator::EqualsGreaterThan)
         {
-            let (name, end) = self.expect_identifier();
+            let at = self.current().span.start;
+            let (name, end) = self.expect_declared_name();
             let parameters = alloc::vec![LambdaParameter {
+                modifier: None,
                 ty: None,
                 name,
-                span: Span::new(start, end),
+                span: Span::new(at, end),
             }];
-            return Some(self.finish_lambda(parameters, false, start));
+            return Some(self.finish_lambda(parameters, false, is_async, start));
         }
-        if self.current_punctuator() != Some(Punctuator::OpenParen) || !self.arrow_follows_group() {
+        if self.current_punctuator() != Some(Punctuator::OpenParen) || !self.arrow_follows_group(self.position) {
             return None;
         }
         self.bump();
@@ -4273,11 +4749,26 @@ impl Parser {
             && !matches!(self.current().kind, TokenKind::EndOfFile)
         {
             let at = self.current().span.start;
-            let implicit = matches!(self.current().kind, TokenKind::Identifier(_))
+            // An explicitly typed parameter may be written `ref` or `out` (the C# 3.0
+            // specification's 7.14, Anonymous function expressions).
+            let modifier = match self.current_keyword() {
+                Some(Keyword::Ref) => {
+                    self.bump();
+                    Some(ParameterModifier::Ref)
+                }
+                Some(Keyword::Out) => {
+                    self.bump();
+                    Some(ParameterModifier::Out)
+                }
+                _ => None,
+            };
+            let implicit = modifier.is_none()
+                && matches!(self.current().kind, TokenKind::Identifier(_))
                 && (self.next_is(Punctuator::Comma) || self.next_is(Punctuator::CloseParen));
             let ty = if implicit { None } else { Some(self.parse_type()) };
             let (name, end) = self.expect_declared_name();
             parameters.push(LambdaParameter {
+                modifier,
                 ty,
                 name,
                 span: Span::new(at, end),
@@ -4289,17 +4780,17 @@ impl Parser {
             }
         }
         self.expect(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-        Some(self.finish_lambda(parameters, true, start))
+        Some(self.finish_lambda(parameters, true, is_async, start))
     }
 
-    /// Whether the parenthesized group starting at the current `(` is followed by `=>`.
+    /// Whether the parenthesized group starting at the `(` at `from` is followed by `=>`.
     ///
     /// Reads ahead without consuming. The nesting count covers `(` and `[` together: a default
     /// argument or an indexer inside a parameter list can carry either, and a scan that tracked
     /// only parentheses would stop at the first `)` inside `f(a[b(c)])`.
-    fn arrow_follows_group(&self) -> bool {
+    fn arrow_follows_group(&self, from: usize) -> bool {
         let mut depth = 0usize;
-        let mut at = self.position;
+        let mut at = from;
         loop {
             let Some(token) = self.tokens.get(at) else {
                 return false;
@@ -4329,6 +4820,7 @@ impl Parser {
         &mut self,
         parameters: Vec<LambdaParameter>,
         parenthesized: bool,
+        is_async: bool,
         start: u32,
     ) -> Expr {
         let arrow = self.current().span;
@@ -4337,12 +4829,18 @@ impl Parser {
             Punctuator::EqualsGreaterThan,
             DiagnosticKind::TokenExpected { expected: "=>" },
         );
-        let enclosing_top_level = self.top_level.take();
-        let body = if self.current_punctuator() == Some(Punctuator::OpenBrace) {
-            LambdaBody::Block(self.parse_block())
+        let enclosing_top_level = self.top_level.replace(if is_async {
+            StatementBody::AsyncLambda
         } else {
-            LambdaBody::Expression(self.parse_expression())
-        };
+            StatementBody::Lambda
+        });
+        let body = self.with_member_initializer(false, |parser| {
+            if parser.current_punctuator() == Some(Punctuator::OpenBrace) {
+                LambdaBody::Block(parser.parse_block())
+            } else {
+                LambdaBody::Expression(parser.parse_expression())
+            }
+        });
         self.top_level = enclosing_top_level;
         let end = match &body {
             LambdaBody::Expression(expr) => expr.span.end,
@@ -4353,6 +4851,8 @@ impl Parser {
                 parameters,
                 body: Box::new(body),
                 parenthesized,
+                is_async,
+                arrow,
             },
             Span::new(start, end),
         )
@@ -4369,6 +4869,9 @@ impl Parser {
         let Some(operator) = self.current_punctuator().and_then(assignment_operator) else {
             return target;
         };
+        if operator == AssignmentOperator::Coalesce {
+            self.gate_feature_here(Feature::CoalescingAssignment);
+        }
         self.bump();
         let value = if operator == AssignmentOperator::Assign
             && self.current_keyword() == Some(Keyword::Ref)
@@ -4535,25 +5038,62 @@ impl Parser {
     ///
     ///
     fn parse_pattern(&mut self, operator: Span, position: PatternPosition) -> Pattern {
+        if let Some(pattern) = self.parse_pattern_tree(operator, position) {
+            return pattern;
+        }
         if matches!(self.current().kind, TokenKind::Keyword(Keyword::Null)) {
             let at = self.current().span;
             self.gate_feature(Feature::ConstantPattern, operator);
             self.bump();
             return Pattern::Constant(Box::new(Expr::new(ExprKind::Literal(Literal::Null), at)));
         }
-        if position == PatternPosition::SwitchArm && self.at_discard_pattern(position) {
+        if position == PatternPosition::SwitchArm && let Some(name) = self.escaped_underscore() {
+            return Pattern::Constant(Box::new(name));
+        }
+        if position == PatternPosition::SwitchArm
+            && self.current().span.len() == 1
+            && self.at_discard_pattern(position)
+        {
             let at = self.current().span;
             self.bump();
             self.gate_feature(Feature::SwitchExpression, at);
             return Pattern::Discard(at);
         }
-        if !self.at_type_start() {
+        if !self.at_type_start() || self.pattern_nameof() {
             return self.parse_constant_pattern(operator);
         }
         let saved_position = self.position;
         let saved_diagnostics = self.diagnostics.len();
-        let ty = self.parse_is_target_type();
+        let underscore = self.pattern_underscore();
+        let mut ty = self.parse_pattern_target_type(position);
+        if self.pattern_constant_continues(&ty) {
+            self.position = saved_position;
+            self.diagnostics.truncate(saved_diagnostics);
+            return self.parse_constant_pattern(operator);
+        }
+        // In `T? x => value`, leave the question mark where the arm
+        // parser expects its arrow. This lets it report the error at
+        // `?` and read `x => value` as part of the expression (C# 8.0
+        // proposal, Recursive Pattern Matching, Switch Expression).
+        if position == PatternPosition::SwitchArm
+            && matches!(self.current().kind, TokenKind::Identifier(_))
+            && self.next_is(Punctuator::EqualsGreaterThan)
+            && let TypeRefKind::Nullable(inner) = ty.kind
+        {
+            self.position -= 1;
+            return Pattern::Type(*inner);
+        }
+        if underscore && let TypeRefKind::Name(parts) = &mut ty.kind
+            && let [name] = parts.as_mut_slice()
+            && &**name != "_"
+        {
+            *name = "_".into();
+        }
         if !matches!(ty.kind, TypeRefKind::Error) && self.at_pattern_designator(position) {
+            if self.pattern_underscore() {
+                self.gate_feature(Feature::DeclarationPattern, operator);
+                return self.parse_typed_designation(ty);
+            }
             let TokenKind::Identifier(name) = &self.current().kind else {
                 unreachable!("the designator predicate matched an identifier")
             };
@@ -4561,15 +5101,21 @@ impl Parser {
             let at = self.current().span;
             self.bump();
             self.gate_feature(Feature::DeclarationPattern, operator);
+            self.gate_initializer_expression_variable(&name, at);
             return Pattern::Declaration { ty, name, span: at };
         }
         if position == PatternPosition::TypeTest {
+            // Preserve the type spelling for the binder's first lookup
+            // (ECMA-334 7th ed 6.2.5, Grammar ambiguities).
             return Pattern::Type(ty);
         }
-        if !matches!(ty.kind, TypeRefKind::Name(_) | TypeRefKind::Error) {
-            self.gate_feature(Feature::TypePattern, Span::empty_at(ty.span.start));
-            return Pattern::Type(ty);
+        // A generic type can precede the arrow of an arm (C# 9.0 proposal,
+        // Pattern-matching changes for C# 9.0, Change to 6.2.5 Grammar Ambiguities).
+        if self.unambiguous_pattern_type(&ty) {
+            return self.gate_type_pattern(ty);
         }
+        // Let the binder decide whether a name denotes a type or a constant (ECMA-334
+        // 7th ed 6.2.5, Grammar ambiguities).
         self.position = saved_position;
         self.diagnostics.truncate(saved_diagnostics);
         self.parse_constant_pattern(operator)
@@ -4589,8 +5135,7 @@ impl Parser {
         {
             let before = self.position;
             let pattern = self.parse_pattern(operator, PatternPosition::SwitchArm);
-            let guard = if matches!(&self.current().kind, TokenKind::Identifier(name) if &**name == "when")
-            {
+            let guard = if self.current_contextual_keyword() == Some("when") {
                 self.bump();
                 Some(self.parse_null_coalescing())
             } else {
@@ -4630,7 +5175,7 @@ impl Parser {
     /// Whether a bare `_` stands here as a whole pattern -- not `_.M`, `_[0]` or `_ x`, each of
     /// which is a name being used as one.
     fn at_discard_pattern(&self, position: PatternPosition) -> bool {
-        matches!(&self.current().kind, TokenKind::Identifier(name) if &**name == "_")
+        self.at_discard_identifier()
             && !self.at_pattern_designator_at(self.position + 1, position)
             && !matches!(
                 self.tokens.get(self.position + 1).map(|token| &token.kind),
@@ -4660,11 +5205,17 @@ impl Parser {
     /// `o switch { string when => .. }` declares `when`, because a guard cannot be followed by
     /// `=>` with nothing between.
     fn at_pattern_designator_at(&self, index: usize, position: PatternPosition) -> bool {
-        let Some(TokenKind::Identifier(name)) = self.tokens.get(index).map(|token| &token.kind)
-        else {
+        let Some(token) = self.tokens.get(index) else {
             return false;
         };
-        if position == PatternPosition::SwitchArm && &**name == "when" {
+        let TokenKind::Identifier(name) = &token.kind else {
+            return false;
+        };
+        if position == PatternPosition::SwitchArm
+            && &**name == "when"
+            && !token.verbatim
+            && !token.formatting_precludes_keyword(self.version)
+        {
             return matches!(
                 self.tokens.get(index + 1).map(|token| &token.kind),
                 Some(TokenKind::Punctuator(Punctuator::EqualsGreaterThan))
@@ -4692,16 +5243,10 @@ impl Parser {
         Pattern::Constant(Box::new(value))
     }
 
-    /// The type on the right of an `is` or `as`, with the nullable suffix rule that position needs.
-    ///
-    /// A suffix followed by a token that cannot start an expression belongs to the type.
-    /// A following identifier needs further lookahead to distinguish a pattern from a conditional:
-    ///
-    /// ```text
-    /// x is int ? a : b     the CONDITIONAL operator, C# 1.0
-    /// x is int? n          a NULLABLE pattern type, which is CS8116
-    /// ```
-    ///
+    /// Leave a question mark after the target of `is` or `as` for the conditional
+    /// expression when it starts a true branch (ECMA-334 2nd ed 14.9.9, The is
+    /// operator, 14.9.10, The as operator, and 14.12, Conditional operator).
+    /// Otherwise it can complete the type (ECMA-334 4th ed 11.4, Nullable types).
     fn parse_is_target_type(&mut self) -> TypeRef {
         let ty = self.parse_type_inner(false);
         if self.current_punctuator() == Some(Punctuator::Question)
@@ -4778,19 +5323,31 @@ impl Parser {
     fn parse_unary(&mut self) -> Expr {
         if self.await_operator_here() {
             let await_span = self.current().span;
+            let anonymous_method = matches!(self.top_level, Some(StatementBody::AnonymousMethod));
+            let lambda = matches!(self.top_level, Some(StatementBody::Lambda));
             self.bump();
             if !self.in_async_method {
                 self.gate_feature(Feature::AsyncFunction, await_span);
-                self.report(DiagnosticKind::AwaitOutsideAsync, await_span);
+                // Inside a lambda that is not async the error is the lambda's, CS4034, whatever the
+                // enclosing method is, as csc reports it: below, after the operand, in a method that
+                // is not async, and by the binder in one that is.
+                if !anonymous_method && !lambda {
+                    self.report(DiagnosticKind::AwaitOutsideAsync, await_span);
+                }
             }
             if self.in_async_method && self.in_unsafe_block {
                 self.report(DiagnosticKind::AwaitInUnsafe, await_span);
             }
-            if let Some(facts) = self.top_level.as_mut() {
+            if let Some(StatementBody::TopLevel(facts)) = self.top_level.as_mut() {
                 facts.awaits = true;
             }
             let operand = self.parse_unary();
             let span = Span::new(await_span.start, operand.span.end);
+            if anonymous_method {
+                self.report(DiagnosticKind::AwaitInNonAsyncAnonymousMethod, span);
+            } else if lambda && !self.in_async_method {
+                self.report(DiagnosticKind::AwaitInNonAsyncLambda, span);
+            }
             return Expr::new(ExprKind::Await(Box::new(operand)), span);
         }
         if self.current_punctuator() == Some(Punctuator::Asterisk) {
@@ -4899,8 +5456,8 @@ impl Parser {
             match self.current_punctuator() {
                 Some(Punctuator::Dot) => {
                     self.bump();
-                    let (name, end) = self.expect_identifier();
-                    let span = Span::new(expr.span.start, end);
+                    let name = self.expect_member_name();
+                    let span = Span::new(expr.span.start, name.span.end);
                     expr = Expr::new(
                         ExprKind::MemberAccess {
                             receiver: Box::new(expr),
@@ -4909,12 +5466,13 @@ impl Parser {
                         span,
                     );
                 }
+                // Bind `p->x` as `(*p).x` (ECMA-334 2nd ed 25.5.2, Pointer member access).
+                // An indirection error highlights the whole arrow expression.
                 Some(Punctuator::Arrow) => {
-                    let receiver_span = expr.span;
                     self.bump();
-                    let (name, end) = self.expect_identifier();
-                    let deref = Expr::new(ExprKind::Dereference(Box::new(expr)), receiver_span);
-                    let span = Span::new(receiver_span.start, end);
+                    let name = self.expect_member_name();
+                    let span = Span::new(expr.span.start, name.span.end);
+                    let deref = Expr::new(ExprKind::Dereference(Box::new(expr)), span);
                     expr = Expr::new(
                         ExprKind::MemberAccess {
                             receiver: Box::new(deref),
@@ -5005,8 +5563,10 @@ impl Parser {
                     let at = self.current().span.start;
                     self.gate_feature(Feature::NullConditional, Span::empty_at(at));
                     self.bump();
-                    let placeholder =
-                        Expr::new(ExprKind::ConditionalReceiver, Span::empty_at(at));
+                    let placeholder = Expr::new(
+                        ExprKind::ConditionalReceiver,
+                        Span::empty_at(self.current().span.start),
+                    );
                     let access = self.parse_postfix_from(placeholder, true);
                     let span = Span::new(expr.span.start, access.span.end);
                     expr = Expr::new(
@@ -5112,6 +5672,7 @@ impl Parser {
                 .collect(),
             position: 0,
             diagnostics: Vec::new(),
+            attribute_gates: BTreeSet::new(),
             enclosing: Vec::new(),
             defined_symbols: BTreeSet::new(),
             version: self.version,
@@ -5120,6 +5681,7 @@ impl Parser {
             in_unsafe_block: self.in_unsafe_block,
             unsafe_blocks: Vec::new(),
             top_level: self.top_level,
+            in_member_initializer: self.in_member_initializer,
         };
         let expression = inner.parse_expression();
         self.top_level = inner.top_level;
@@ -5337,7 +5899,9 @@ impl Parser {
                 }
             }
             TokenKind::Identifier(name) => {
-                let verbatim = self.current().verbatim;
+                let verbatim = self.current().verbatim
+                    || (&*name == "nameof" && self.current().formatting_precludes_keyword(self.version));
+                let escaped = verbatim || self.current().has_format_characters;
                 self.bump();
                 // `global::System.Console` (C# 2.0): `alias::name` is the member `name` of what the
                 // alias denotes -- the global namespace for `global`, the namespace a `using`
@@ -5346,18 +5910,19 @@ impl Parser {
                     self.bump();
                     let alias = Expr::new(
                         ExprKind::Name {
-                            name: crate::ast::alias_qualifier_part(&name),
+                            name: crate::ast::parsed_alias_qualifier_part(&name, escaped, self.version),
                             verbatim: false,
                         },
                         span,
                     );
-                    let (member, member_end) = self.expect_identifier();
+                    let name = self.expect_member_name();
+                    let access_span = Span::new(span.start, name.span.end);
                     Expr::new(
                         ExprKind::MemberAccess {
                             receiver: Box::new(alias),
-                            name: member,
+                            name,
                         },
-                        Span::new(span.start, member_end),
+                        access_span,
                     )
                 } else {
                     Expr::new(ExprKind::Name { name, verbatim }, span)
@@ -5399,15 +5964,27 @@ impl Parser {
             TokenKind::Keyword(Keyword::Delegate) => {
                 self.gate_feature(Feature::AnonymousMethods, Span::empty_at(span.start));
                 self.bump();
-                if self.current_punctuator() == Some(Punctuator::OpenParen) {
-                    self.skip_balanced(Punctuator::OpenParen, Punctuator::CloseParen);
-                }
-                let end = if self.current_punctuator() == Some(Punctuator::OpenBrace) {
-                    self.skip_balanced(Punctuator::OpenBrace, Punctuator::CloseBrace)
+                let parameters = if self.current_punctuator() == Some(Punctuator::OpenParen) {
+                    let (parameters, arglist) = self.parse_parameter_list();
+                    if let Some(at) = arglist {
+                        self.report(DiagnosticKind::ArglistNotValidInThisContext, at);
+                    }
+                    Some(parameters)
                 } else {
-                    span.end
+                    None
                 };
-                Expr::new(ExprKind::Error, Span::new(span.start, end))
+                if self.current_punctuator() != Some(Punctuator::OpenBrace) {
+                    self.report(DiagnosticKind::TokenExpected { expected: "{" }, self.current().span);
+                    return Expr::new(ExprKind::Error, Span::new(span.start, self.current().span.start));
+                }
+                let enclosing_top_level = self.top_level.replace(StatementBody::AnonymousMethod);
+                let body = self.with_member_initializer(false, Self::parse_block);
+                self.top_level = enclosing_top_level;
+                let end = body.span.end;
+                Expr::new(
+                    ExprKind::AnonymousMethod { parameters, body: Box::new(body) },
+                    Span::new(span.start, end),
+                )
             }
             _ => {
                 self.report(DiagnosticKind::ExpressionExpected, span);
@@ -5556,6 +6133,12 @@ impl Parser {
         (arguments, end)
     }
 
+    fn expect_member_name(&mut self) -> Identifier {
+        let start = self.current().span.start;
+        let (text, end) = self.expect_identifier();
+        Identifier { text, span: Span::new(start, end) }
+    }
+
     /// Requires an identifier, returning its text and the offset just past it.
     /// A missing identifier is `CS1001`, recovered with an empty name.
     fn expect_identifier(&mut self) -> (Box<str>, u32) {
@@ -5579,9 +6162,9 @@ impl Parser {
     /// check by calling this instead of re-spelling it.
     fn expect_declared_name(&mut self) -> (Box<str>, u32) {
         let span = self.current().span;
-        let verbatim = self.current().verbatim;
+        let await_keyword = self.current_contextual_keyword() == Some("await");
         let (name, end) = self.expect_identifier();
-        if self.in_async_method && !verbatim && &*name == "await" {
+        if self.in_async_method && await_keyword {
             self.report(DiagnosticKind::AwaitAsIdentifier, span);
         }
         (name, end)
@@ -5634,7 +6217,24 @@ impl Parser {
             }
             break;
         }
+        // A tuple type needs its closing parenthesis before a suffix
+        // (ECMA-334 7th ed 8.3.11, Tuple types). If recovery inserts it
+        // before an operator in `(a, *p)` or `((T)x ? a : b)`, a declaration
+        // probe must leave that operator for the expression parser.
+        let operator_inside = matches!(
+            self.current_punctuator(),
+            Some(Punctuator::Asterisk | Punctuator::Question)
+        );
         let end = self.expect_tuple_close(elements.len());
+        if operator_inside {
+            return TypeRef::new(TypeRefKind::Error, Span::new(start, end));
+        }
+        for (error, span) in crate::tuple::tuple_name_errors(
+            elements.iter().map(|element| element.name.as_ref()),
+            self.version,
+        ) {
+            self.report(DiagnosticKind::InvalidTupleElementName(error), span);
+        }
         TypeRef::new(TypeRefKind::Tuple(elements), Span::new(start, end))
     }
 
@@ -5675,39 +6275,129 @@ impl Parser {
         self.parse_type_suffixes_inner(base, true)
     }
 
-    /// Takes a `?` suffix on an already-parsed type, making it a NULLABLE VALUE TYPE `T?`
-    /// (C# 2.0, 11.4), or returns `base` unchanged when there is none. `allow_nullable` is off in
-    /// the `is`/`as` target, where a trailing `?` is the conditional operator (`x is int ? a : b`
-    /// is a valid C# 1.0 conditional and must stay one) -- that is its whole job.
+    /// Reads the suffix in `T?` (ECMA-334 4th ed 11.4, Nullable types). Array creation
+    /// calls this before reading the dimensions. An `is` or `as` target can defer the
+    /// decision until the parser knows whether the question mark starts a conditional.
     ///
-    /// **ABOVE C# 2 THE `?` IS TAKEN AFTER ANY TYPE, AND THE AMBIGUITY IS THE SPECULATION'S TO
-    /// RESOLVE RATHER THAN THIS FUNCTION'S.** `a ? b : c;` in statement position parses `a?` as a
-    /// type and `b` as a declarator, then meets the `:` and fails -- and a failed local declaration
-    /// rewinds to the expression reading, which is the machinery
-    /// `parse_declaration_or_expression_statement` already runs for `a<b>c`. Restricting the suffix
-    /// to predefined keywords would leave `TimeSpan?` and `GpioController?` unwritable, which is
-    /// most of what real source spells.
-    ///
-    ///
-    /// Separate from the suffix loop so ARRAY CREATION can take it too: `new int?[2]` parses its
-    /// element type with [`parse_non_array_type`](Self::parse_non_array_type) and dispatches on the
-    /// `[` itself, so without this it read `new int?` and expected an argument list.
+    /// In C# 1 the grammar has no such suffix (ECMA-334 2nd ed 11.1, Value types).
+    /// Keep the suffix on a name during recovery so that `(T?)-x` still parses as
+    /// a cast (ECMA-334 4th ed 14.6.6, Cast expressions). A predefined keyword
+    /// already identifies a type on its own.
     fn parse_nullable_suffix(&mut self, base: TypeRef, allow_nullable: bool) -> TypeRef {
-        if !allow_nullable || self.current_punctuator() != Some(Punctuator::Question) {
+        if !allow_nullable
+            || self.current_punctuator() != Some(Punctuator::Question)
+            || matches!(base.kind, TypeRefKind::Error)
+        {
             return base;
         }
-        let start = base.span.start;
-        if self.version.supports(Feature::NullableValueTypes) {
-            let end = self.current().span.end;
-            self.bump();
-            return TypeRef::new(TypeRefKind::Nullable(Box::new(base)), Span::new(start, end));
+        if !self.version.supports(Feature::NullableValueTypes) {
+            let keep_suffix = match &base.kind {
+                TypeRefKind::Predefined(p) if is_predefined_value_type(*p) => false,
+                TypeRefKind::Name(_) if self.named_nullable_suffix_here() => true,
+                _ => return base,
+            };
+            self.gate_feature_here(Feature::NullableValueTypes);
+            if !keep_suffix {
+                self.bump();
+                return base;
+            }
         }
-        if matches!(&base.kind, TypeRefKind::Predefined(p) if is_predefined_value_type(*p)) {
-            let at = self.current().span.start;
-            self.gate_feature(Feature::NullableValueTypes, Span::empty_at(at));
+        let span = Span::new(base.span.start, self.current().span.end);
+        self.bump();
+        TypeRef::new(TypeRefKind::Nullable(Box::new(base)), span)
+    }
+
+    /// In C# 1, `? name` can start the true arm of a conditional after a type test
+    /// or in a `using` resource. Look for its colon before committing to a declaration.
+    /// Both arms can contain assignments and further conditionals (ECMA-334 2nd ed
+    /// 14.12, Conditional operator, and 15.13, The using statement).
+    fn named_nullable_suffix_here(&mut self) -> bool {
+        let next = self.tokens.get(self.position + 1).map(|token| &token.kind);
+        !matches!(next, Some(TokenKind::Identifier(_))) || !self.conditional_arm_has_colon(true)
+    }
+
+    /// Look for the colon paired with `? name`. The true branch is a full
+    /// expression (ECMA-334 2nd ed 14.12, Conditional operator). Count nested
+    /// conditionals and skip bracketed expressions without parsing each
+    /// nested branch twice. Only a declaration can lead into a member body.
+    fn conditional_arm_has_colon(&mut self, stop_at_body: bool) -> bool {
+        let saved = self.position;
+        let before = self.diagnostics.len();
+        self.position += 2;
+        let mut depth = 0usize;
+        let mut nested = 0usize;
+        let mut found = false;
+        while !matches!(self.current().kind, TokenKind::EndOfFile) {
+            // Skip the type in `new T?(value)`, including its question mark
+            // (ECMA-334 4th ed 11.4, Nullable types).
+            if depth == 0
+                && self.version.supports(Feature::NullableValueTypes)
+                && self.eat_keyword(Keyword::New)
+            {
+                if self.at_type_start() {
+                    self.parse_type();
+                }
+                continue;
+            }
+            let Some(punct) = self.current_punctuator() else {
+                self.bump();
+                continue;
+            };
+            match punct {
+                Punctuator::Semicolon | Punctuator::Comma if depth == 0 => break,
+                // Stop at a member body before a later constructor's initializer.
+                // Keep scanning past an array initializer after a closing bracket
+                // (ECMA-334 2nd ed 14.5.10.2, Array creation expressions).
+                Punctuator::OpenBrace
+                    if stop_at_body
+                        && depth == 0
+                        && matches!(
+                            self.tokens[self.position - 1].kind,
+                            TokenKind::Identifier(_) | TokenKind::Punctuator(Punctuator::CloseParen)
+                        ) =>
+                {
+                    break;
+                }
+                Punctuator::OpenParen | Punctuator::OpenBracket | Punctuator::OpenBrace => depth += 1,
+                Punctuator::CloseParen | Punctuator::CloseBracket | Punctuator::CloseBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Punctuator::LessThan if depth == 0 && self.version.supports(Feature::Generics) => {
+                    // Skip the commas and nullable suffixes in a type argument
+                    // list (ECMA-334 4th ed 25.5.1, Type arguments).
+                    let angle = self.position;
+                    let errors = self.diagnostics.len();
+                    self.parse_type_argument_list(false);
+                    if self.diagnostics.len() == errors {
+                        continue;
+                    }
+                    self.position = angle;
+                    self.diagnostics.truncate(errors);
+                }
+                Punctuator::Question
+                    if depth == 0
+                        && !self.next_is(Punctuator::OpenBracket)
+                        && self.can_start_expression_at(self.position + 1) =>
+                {
+                    nested += 1;
+                }
+                Punctuator::Colon if depth == 0 => {
+                    if nested == 0 {
+                        found = true;
+                        break;
+                    }
+                    nested -= 1;
+                }
+                _ => {}
+            }
             self.bump();
         }
-        base
+        self.position = saved;
+        self.diagnostics.truncate(before);
+        found
     }
 
     /// Takes the pointer suffixes `T*`, `T**` (ECMA-334 2nd ed 25.2, Pointer types) on an
@@ -5730,7 +6420,15 @@ impl Parser {
     fn parse_type_suffixes_inner(&mut self, base: TypeRef, allow_nullable: bool) -> TypeRef {
         let start = base.span.start;
         let mut base = self.parse_pointer_suffixes(base);
-        base = self.parse_nullable_suffix(base, allow_nullable);
+        // A rank specifier after `?` makes the nullable type the array element, including
+        // in an `is` or `as` target (ECMA-334 4th ed 19.1, Array types).
+        let nullable_element = self.current_punctuator() == Some(Punctuator::Question)
+            && self.next_is(Punctuator::OpenBracket)
+            && matches!(
+                self.tokens.get(self.position + 2).map(|token| &token.kind),
+                Some(TokenKind::Punctuator(Punctuator::CloseBracket | Punctuator::Comma))
+            );
+        base = self.parse_nullable_suffix(base, allow_nullable || nullable_element);
         let mut ranks = Vec::new();
         while let Some(rank) = self.try_rank_specifier() {
             ranks.push(rank);
@@ -5769,11 +6467,14 @@ impl Parser {
         if self.current_punctuator() == Some(Punctuator::OpenParen) {
             let saved_position = self.position;
             let saved_diagnostics = self.diagnostics.len();
-            let speculative = self.parse_tuple_type();
-            if self.current_punctuator() == Some(Punctuator::OpenBracket)
-                && !matches!(speculative.kind, TypeRefKind::Error)
+            let tuple = self.parse_tuple_type();
+            let speculative = self.parse_nullable_suffix(tuple, true);
+            let nullable = matches!(speculative.kind, TypeRefKind::Nullable(_));
+            if !matches!(speculative.kind, TypeRefKind::Error)
+                && (self.current_punctuator() == Some(Punctuator::OpenBracket)
+                    || (nullable && self.current_punctuator() == Some(Punctuator::OpenParen)))
             {
-                return self.parse_array_creation(start, speculative);
+                return self.parse_creation_of(start, speculative);
             }
             self.position = saved_position;
             self.diagnostics.truncate(saved_diagnostics);
@@ -5802,6 +6503,11 @@ impl Parser {
         let element = self.parse_non_array_type();
         let element = self.parse_pointer_suffixes(element);
         let element = self.parse_nullable_suffix(element, true);
+        self.parse_creation_of(start, element)
+    }
+
+    /// Parses what follows `new T` in the creation of an object or an array, `element` being the `T`.
+    fn parse_creation_of(&mut self, start: u32, element: TypeRef) -> Expr {
         match self.current_punctuator() {
             Some(Punctuator::OpenParen) => {
                 self.bump();
@@ -5871,6 +6577,7 @@ impl Parser {
     /// A TRAILING COMMA is legal in both, measured.
     fn parse_initializer(&mut self) -> (Initializer, u32) {
         let assigns_member = self.initializer_assigns_a_member();
+        let initializer_brace = self.current().span;
         self.bump();
         let mut members = Vec::new();
         let mut elements = Vec::new();
@@ -5881,7 +6588,7 @@ impl Parser {
             if assigns_member {
                 members.push(self.parse_member_initializer());
             } else {
-                elements.push(self.parse_collection_element());
+                elements.push(self.parse_collection_element(initializer_brace));
             }
             if self.position == before {
                 self.bump();
@@ -5910,12 +6617,13 @@ impl Parser {
     ///
     /// Arity is not checked here. A braced element of two against a one-argument `Add` is
     /// `CS1501`, which is ordinary overload resolution and so the binder's.
-    fn parse_collection_element(&mut self) -> CollectionElement {
+    fn parse_collection_element(&mut self, initializer_brace: Span) -> CollectionElement {
         let start = self.current().span.start;
         if self.current_punctuator() != Some(Punctuator::OpenBrace) {
             let expression = self.parse_expression();
             let span = expression.span;
             return CollectionElement {
+                initializer_brace,
                 arguments: alloc::vec![expression],
                 span,
             };
@@ -5936,6 +6644,7 @@ impl Parser {
         }
         let end = self.expect(Punctuator::CloseBrace, DiagnosticKind::CloseBraceExpected);
         CollectionElement {
+            initializer_brace,
             arguments,
             span: Span::new(start, end),
         }
@@ -6044,9 +6753,13 @@ impl Parser {
             self.expect(Punctuator::CloseBrace, DiagnosticKind::CloseBraceExpected);
             None
         };
-        // Element access requires a primary-no-array-creation expression (ECMA-334
-        // fifth edition 12.7.7). Parentheses provide that expression around a new array.
-        if initializer.is_some() && self.current_punctuator() == Some(Punctuator::OpenBracket) {
+        // Through C# 7.3 an element access takes a primary expression that is no array
+        // creation (ECMA-334 7th ed 12.8.11.1, General). Parentheses around the new array
+        // make it one. Later versions read the brackets as an element access.
+        if initializer.is_some()
+            && self.version < LanguageVersion::CSharp8
+            && self.current_punctuator() == Some(Punctuator::OpenBracket)
+        {
             self.report(DiagnosticKind::ExpressionExpected, self.current().span);
         }
         Expr::new(
@@ -6110,24 +6823,10 @@ impl Parser {
         }
     }
 
-    /// Parses an `unbound-type-name` (14.5.11) at the cursor, or answers `None` having consumed
-    /// nothing.
-    ///
-    /// The shape is `identifier ('.' identifier)* '<' ','* '>'`, and the trailing
-    /// `generic-dimension-specifier` is what makes it one: `arity` is the comma count plus one, so
-    /// `<>` is 1 and `<,>` is 2.
-    ///
-    /// **SPECULATIVE, BECAUSE THE DECIDING TOKEN IS PAST THE NAME.** `List<>` and `List<int>` are
-    /// identical until the token after the `<`, and a dotted name puts arbitrarily many tokens in
-    /// front of that. So this walks the shape and rewinds the position AND the diagnostics on any
-    /// mismatch, exactly as [`type_argument_list_ahead`](Self::type_argument_list_ahead) does --
-    /// the same pair, for the same reason: a half-walked name that reported `IdentifierExpected` on
-    /// the way must not leave that behind for a `typeof(int[])` the caller then parses cleanly.
-    ///
-    /// Below C# 2 this answers `None` rather than reporting, so the refusal comes from the ordinary
-    /// type parse -- one feature diagnostic (CS8022) at the `<`, the same one `typeof(List<int>)`
-    /// draws, from the same line of code.
-    ///
+    /// Tries the unbound name grammar. At least one part must have a generic
+    /// dimension such as `<>` or `<,>` (ECMA-334 4th ed 14.5.11, The typeof operator).
+    /// Restores the cursor when the ordinary type parser should read the operand.
+    /// That parser also reports the feature diagnostic when generics are unavailable.
     fn parse_unbound_type_name(&mut self) -> Option<TypeRef> {
         if !self.version.supports(Feature::Generics) {
             return None;
@@ -6148,37 +6847,35 @@ impl Parser {
     fn walk_unbound_type_name(&mut self) -> Option<TypeRef> {
         let start = self.current().span.start;
         let mut parts = Vec::new();
-        loop {
-            match &self.current().kind {
-                TokenKind::Identifier(name) => {
-                    parts.push(name.clone());
-                    self.bump();
+        let mut has_dimension = false;
+        let end = loop {
+            let name: Box<str> = self.current_identifier_text()?.into();
+            let mut end = self.current().span.end;
+            let escaped = self.current().verbatim || self.current().has_format_characters;
+            self.bump();
+            if parts.is_empty() && self.eat(Punctuator::ColonColon) {
+                let alias = crate::ast::parsed_alias_qualifier_part(&name, escaped, self.version);
+                parts.push((alias, 0));
+                continue;
+            }
+            let mut arity = 0;
+            if self.eat(Punctuator::LessThan) {
+                has_dimension = true;
+                arity = 1;
+                while self.eat(Punctuator::Comma) {
+                    arity += 1;
                 }
-                _ => return None,
+                end = self.current().span.end;
+                if !self.eat(Punctuator::GreaterThan) {
+                    return None;
+                }
             }
-            if self.current_punctuator() != Some(Punctuator::Dot) {
-                break;
+            parts.push((name, arity));
+            if !self.eat(Punctuator::Dot) {
+                break end;
             }
-            self.bump();
-        }
-        if self.current_punctuator() != Some(Punctuator::LessThan) {
-            return None;
-        }
-        self.bump();
-        let mut arity = 1;
-        while self.current_punctuator() == Some(Punctuator::Comma) {
-            self.bump();
-            arity += 1;
-        }
-        if self.current_punctuator() != Some(Punctuator::GreaterThan) {
-            return None;
-        }
-        let end = self.current().span.end;
-        self.bump();
-        Some(TypeRef::new(
-            TypeRefKind::Unbound { parts, arity },
-            Span::new(start, end),
-        ))
+        };
+        has_dimension.then(|| TypeRef::new(TypeRefKind::Unbound { parts }, Span::new(start, end)))
     }
 
     /// Parses a type name (11.1): `identifier ('.' identifier)*`, with a generic type-argument
@@ -6198,6 +6895,9 @@ impl Parser {
     fn parse_type_name_inner(&mut self, nested: bool) -> (TypeRef, AngleCredit) {
         let start = self.current().span.start;
         let verbatim = self.current().verbatim;
+        let ordinary_name = self.current().formatting_precludes_keyword(self.version)
+            && matches!(self.current_identifier_text(), Some("var" | "unmanaged" | "notnull"));
+        let escaped = verbatim || self.current().has_format_characters;
         let (mut name, mut end) = self.expect_identifier();
         let mut parts: Vec<TypeNamePart> = Vec::new();
         // `global::System.String` and `IO::File` (C# 2.0): the identifier before `::` is an alias,
@@ -6205,7 +6905,7 @@ impl Parser {
         if self.current_punctuator() == Some(Punctuator::ColonColon) {
             self.bump();
             parts.push(TypeNamePart {
-                name: crate::ast::alias_qualifier_part(&name),
+                name: crate::ast::parsed_alias_qualifier_part(&name, escaped, self.version),
                 arguments: Vec::new(),
             });
             let (first, first_end) = self.expect_identifier();
@@ -6241,6 +6941,7 @@ impl Parser {
             name = next;
             end = next_end;
         }
+        let verbatim = verbatim || (ordinary_name && !constructed && parts.len() == 1);
         let kind = if constructed {
             TypeRefKind::Generic { parts }
         } else {
@@ -6333,7 +7034,10 @@ impl Parser {
         let saved_position = self.position;
         let saved_diagnostics = self.diagnostics.len();
         let (arguments, _, credit) = self.parse_type_argument_list(false);
-        let clean = self.diagnostics.len() == saved_diagnostics;
+        // A name error inside a tuple leaves the grammar of the type argument intact.
+        let clean = self.diagnostics[saved_diagnostics..].iter().all(|diagnostic| {
+            matches!(diagnostic.kind, DiagnosticKind::InvalidTupleElementName(_))
+        });
         let committed = clean
             && credit.closes == 0
             && !arguments.is_empty()
@@ -6350,8 +7054,12 @@ impl Parser {
         loop {
             let (argument, argument_credit) = self.parse_type_argument();
             arguments.push(argument);
+            // The `>>` that closed the last argument's list closed this one too (ECMA-334 4th ed
+            // 9.4.5, Operators and punctuators). A comma after it belongs to what encloses this
+            // list: `class A : List<KeyValuePair<int, int>>, IDisposable`.
             if argument_credit.closes > 0 {
                 credit = argument_credit;
+                break;
             }
             if !self.eat(Punctuator::Comma) {
                 break;
@@ -6659,17 +7367,59 @@ fn predefined_type(kind: &TokenKind) -> Option<PredefinedType> {
 /// diagnostic that shares an offset with a CS8022 is the cascade the gate already explains -- remove
 /// it. Diagnostics at any OTHER offset are untouched, so a genuinely unexpected character (also
 /// `Unknown`, but CS1056 with no CS8022 at its offset) keeps its normal report.
-fn without_gated_operator_cascades(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let gated: Vec<u32> = diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.code() == 8022)
-        .map(|diagnostic| diagnostic.span.start)
-        .collect();
-    if gated.is_empty() {
+///
+/// A cascade comes AFTER the gate that explains it, so only a diagnostic reported after a CS8022 at its offset
+/// is dropped. One reported before it has another cause: `readonly readonly struct S` is CS1004 at the second
+/// `readonly`, found while the modifiers are read, and the readonly structs gate lands there once the `struct`
+/// keyword is reached. csc reports both.
+fn without_gated_operator_cascades(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let mut gated: Vec<u32> = Vec::new();
+    diagnostics
+        .into_iter()
+        .filter(|diagnostic| {
+            if diagnostic.code() == 8022 {
+                gated.push(diagnostic.span.start);
+                true
+            } else {
+                // The entry point's return type and the version of top-level
+                // statements are independent checks at the same source position.
+                matches!(diagnostic.kind, DiagnosticKind::TopLevelIterator(_))
+                    || !gated.contains(&diagnostic.span.start)
+            }
+        })
+        .collect()
+}
+
+/// Drops the errors the reference compiler reports only when it binds
+/// ([`DiagnosticKind::is_reported_when_binding`]) when the parse also holds a syntax error.
+///
+/// The reference compiler does not bind a program that has a syntax error, so beside one it reports
+/// none of them. ECMA-334 7th ed 2, Conformance, asks for at least one diagnostic for a program that
+/// violates a rule, and the syntax error is that diagnostic. A version error does not count as the
+/// syntax error here: the reference compiler raises the `await` operator's own version error when it
+/// binds, beside CS4033.
+fn without_binding_errors_beside_a_syntax_error(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let syntax_error = diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity() == Severity::Error
+            && !diagnostic.kind.is_reported_when_binding()
+            && !matches!(
+                diagnostic.kind,
+                DiagnosticKind::FeatureRequiresLaterVersion { .. } | DiagnosticKind::FeatureNotInThisBuild { .. }
+            )
+    });
+    if !syntax_error {
         return diagnostics;
     }
-    diagnostics.retain(|diagnostic| diagnostic.code() == 8022 || !gated.contains(&diagnostic.span.start));
     diagnostics
+        .into_iter()
+        .filter(|diagnostic| !diagnostic.kind.is_reported_when_binding())
+        .collect()
+}
+
+/// The diagnostics a parse reports: the parser's own, less the errors that only follow another one
+/// (see [`without_gated_operator_cascades`] and [`without_binding_errors_beside_a_syntax_error`]).
+fn reported_diagnostics(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    without_binding_errors_beside_a_syntax_error(without_gated_operator_cascades(diagnostics))
 }
 
 /// Whether `ty` is one of the predefined VALUE types -- the ones with a nullable form `T?` (C# 2.0).
@@ -6734,6 +7484,10 @@ enum PatternPosition {
     TypeTest,
     /// A switch expression's arm, where a bare name is a constant and `_` is the discard.
     SwitchArm,
+    /// After `case`, before the optional guard and colon.
+    Case,
+    /// Inside another pattern's delimiters.
+    Nested,
 }
 
 /// Where a pattern's text ends, for the span of the expression that contains it.
@@ -6743,6 +7497,7 @@ fn pattern_end(pattern: &Pattern) -> u32 {
         Pattern::Constant(value) => value.span.end,
         Pattern::Declaration { span, .. } => span.end,
         Pattern::Discard(at) => at.end,
+        Pattern::Composite(pattern) => pattern.span.end,
     }
 }
 
@@ -6784,6 +7539,7 @@ fn assignment_operator(punctuator: Punctuator) -> Option<AssignmentOperator> {
         Punctuator::CaretEquals => AssignmentOperator::Xor,
         Punctuator::LessThanLessThanEquals => AssignmentOperator::LeftShift,
         Punctuator::GreaterThanGreaterThanEquals => AssignmentOperator::RightShift,
+        Punctuator::QuestionQuestionEquals => AssignmentOperator::Coalesce,
         _ => return None,
     })
 }
@@ -6887,6 +7643,7 @@ fn synth_parameter(ty: TypeRef, name: &str, span: Span) -> Parameter {
         modifier: None,
         ty,
         name: Box::from(name),
+        name_span: span,
         default_value: None,
         span,
     }
@@ -6897,7 +7654,7 @@ fn synth_member(receiver: Expr, name: &str, span: Span) -> Expr {
     Expr::new(
         ExprKind::MemberAccess {
             receiver: Box::new(receiver),
-            name: Box::from(name),
+            name: Identifier { text: name.into(), span },
         },
         span,
     )
@@ -7326,7 +8083,7 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
                     let target = Expr::new(
                         ExprKind::MemberAccess {
                             receiver: Box::new(Expr::new(ExprKind::This, span)),
-                            name: parameter.name.clone(),
+                            name: Identifier { text: parameter.name.clone(), span },
                         },
                         span,
                     );
@@ -7826,6 +8583,7 @@ fn synthesize_record_equality(
                 ty: sb_ty.clone(),
                 declarators: alloc::vec![VariableDeclarator {
                     name: Box::from("builder"),
+                    name_span: span,
                     initializer: Some(Expr::new(
                         ExprKind::ObjectCreation {
                             target: Some(sb_ty.clone()),
@@ -7892,6 +8650,7 @@ fn synthesize_record_equality(
                 modifier: Some(ParameterModifier::Out),
                 ty: parameter.ty.clone(),
                 name: parameter.name.clone(),
+                name_span: parameter.name_span,
                 default_value: None,
                 span,
             })
@@ -7989,6 +8748,12 @@ mod tests {
                     if index > 0 {
                         out.push(' ');
                     }
+                    match parameter.modifier {
+                        Some(ParameterModifier::Ref) => out.push_str("ref:"),
+                        Some(ParameterModifier::Out) => out.push_str("out:"),
+                        Some(ParameterModifier::Params) => out.push_str("params:"),
+                        None => {}
+                    }
                     if parameter.ty.is_some() {
                         out.push_str("typed:");
                     }
@@ -8051,7 +8816,7 @@ mod tests {
                 out
             }
             ExprKind::MemberAccess { receiver, name } => {
-                format!("(. {} {name})", dump(receiver))
+                format!("(. {} {})", dump(receiver), name.text)
             }
             ExprKind::ConstructedType {
                 name,
@@ -8180,6 +8945,7 @@ mod tests {
                     TypeTestOperation::As => "as",
                 };
                 let right = match target {
+                    Pattern::Composite(pattern) => dump_composite_pattern(pattern),
                     Pattern::Type(ty) => dump_type(ty),
                     Pattern::Constant(value) => dump(value),
                     Pattern::Discard(_) => String::from("_"),
@@ -8194,6 +8960,7 @@ mod tests {
                 let mut out = format!("(switchexpr {}", dump(governing));
                 for arm in arms {
                     let pattern = match &arm.pattern {
+                        Pattern::Composite(pattern) => dump_composite_pattern(pattern),
                         Pattern::Type(ty) => dump_type(ty),
                         Pattern::Constant(value) => dump(value),
                         Pattern::Discard(_) => String::from("_"),
@@ -8214,7 +8981,7 @@ mod tests {
             ExprKind::Cast { target, operand } => {
                 format!("(cast {} {})", dump_type(target), dump(operand))
             }
-            ExprKind::DeclarationExpression { ty, name } => {
+            ExprKind::DeclarationExpression { ty, name, .. } => {
                 format!("(decl {} {name})", dump_type(ty))
             }
             ExprKind::ObjectCreation {
@@ -8285,6 +9052,10 @@ mod tests {
                 text.push_str(&format!(" = {})", dump(value)));
                 text
             }
+            ExprKind::AnonymousMethod { parameters, body } => {
+                let signature = parameters.as_ref().map(|p| p.len());
+                alloc::format!("(anonymous-method {signature:?} {})", dump_stmt(body))
+            }
             ExprKind::Error => String::from("<error>"),
         }
     }
@@ -8296,7 +9067,8 @@ mod tests {
                 Some(ty) => format!("(decl {} {name})", dump_type(ty)),
                 None => format!("(decl var {name})"),
             },
-            DeconstructionTarget::Discard(_) => String::from("_"),
+            DeconstructionTarget::Discard { ty: None, .. } => String::from("_"),
+            DeconstructionTarget::Discard { ty: Some(ty), .. } => format!("(discard {})", dump_type(ty)),
             DeconstructionTarget::Expression(expr) => dump(expr),
             DeconstructionTarget::Nested { targets, .. } => {
                 let mut text = String::from("(nested");
@@ -8336,6 +9108,92 @@ mod tests {
             text.push_str(&dump_arg(argument));
         }
         text
+    }
+
+    fn dump_nested_pattern(pattern: &Pattern) -> String {
+        match pattern {
+            Pattern::Type(ty) => dump_type(ty),
+            Pattern::Constant(value) => dump(value),
+            Pattern::Discard(_) => String::from("_"),
+            Pattern::Declaration { ty, name, .. } => format!("{} {name}", dump_type(ty)),
+            Pattern::Composite(child) => dump_composite_pattern(child),
+        }
+    }
+
+    fn dump_pattern_designation(value: &crate::ast::PatternDesignation) -> String {
+        use crate::ast::PatternDesignation;
+        match value {
+            PatternDesignation::Name(name) => String::from(&*name.text),
+            PatternDesignation::Discard(_) => String::from("_"),
+            PatternDesignation::Tuple(group) => {
+                let parts: Vec<_> = group.elements.iter().map(dump_pattern_designation).collect();
+                format!("({})", parts.join(", "))
+            }
+        }
+    }
+
+    fn dump_pattern_clause(kind: &str, elements: &[crate::ast::PatternElement]) -> String {
+        let mut text = format!("({kind}");
+        for element in elements {
+            let child = dump_nested_pattern(&element.pattern);
+            if let Some(member) = &element.member {
+                let path: Vec<_> = member.path.iter().map(|n| n.text.as_ref()).collect();
+                text.push_str(&format!(" ({} {child})", path.join(".")));
+            } else {
+                text.push_str(&format!(" {child}"));
+            }
+        }
+        text.push(')');
+        text
+    }
+
+    fn dump_composite_pattern(pattern: &crate::ast::CompositePattern) -> String {
+        use crate::ast::{PatternConnective, PatternForm};
+        match &pattern.form {
+            PatternForm::Relational { operator, value, .. } => {
+                format!("({} {})", binary_text(*operator), dump(value))
+            }
+            PatternForm::Parenthesized(child) => format!("(group {})", dump_nested_pattern(child)),
+            PatternForm::Not(_, child) => format!("(not {})", dump_nested_pattern(child)),
+            PatternForm::Logical { left, connective, right, .. } => {
+                let op = match connective {
+                    PatternConnective::And => "and",
+                    PatternConnective::Or => "or",
+                };
+                format!("({op} {} {})", dump_nested_pattern(left), dump_nested_pattern(right))
+            }
+            PatternForm::Var(_, name) => format!("var {}", dump_pattern_designation(name)),
+            PatternForm::TypedDiscard(ty) => format!("{} _", dump_type(ty)),
+            PatternForm::Recursive { ty, positional, properties, designation } => {
+                let mut parts = Vec::new();
+                if let Some(ty) = ty {
+                    parts.push(dump_type(ty));
+                }
+                if let Some(group) = positional {
+                    parts.push(dump_pattern_clause("positional", &group.elements));
+                }
+                if let Some(group) = properties {
+                    parts.push(dump_pattern_clause("properties", &group.elements));
+                }
+                if let Some(name) = designation {
+                    parts.push(dump_pattern_designation(name));
+                }
+                parts.join(" ")
+            }
+            PatternForm::List(group, designation) => {
+                let mut text = String::from("(list");
+                for child in &group.elements {
+                    text.push_str(&format!(" {}", dump_nested_pattern(child)));
+                }
+                text.push(')');
+                if let Some(name) = designation {
+                    text.push_str(&format!(" {}", dump_pattern_designation(name)));
+                }
+                text
+            }
+            PatternForm::Slice(_, Some(child)) => format!("(.. {})", dump_nested_pattern(child)),
+            PatternForm::Slice(_, None) => String::from(".."),
+        }
     }
 
     /// Renders a type reference, element type first, which matches C# surface
@@ -8388,13 +9246,9 @@ mod tests {
                 }
                 text
             }
-            TypeRefKind::Unbound { parts, arity } => {
-                let mut text = parts.join(".");
-                text.push('<');
-                for _ in 1..*arity {
-                    text.push(',');
-                }
-                text.push('>');
+            TypeRefKind::Unbound { parts } => {
+                let mut text = String::new();
+                crate::ast::write_unbound_type_name(&mut text, parts);
                 text
             }
             TypeRefKind::Array { element, rank } => {
@@ -8487,6 +9341,7 @@ mod tests {
             AssignmentOperator::Xor => "^=",
             AssignmentOperator::LeftShift => "<<=",
             AssignmentOperator::RightShift => ">>=",
+            AssignmentOperator::Coalesce => "??=",
         }
     }
 
@@ -8505,7 +9360,7 @@ mod tests {
         ));
         parser.version = version;
         let expr = parser.parse_expression();
-        let diagnostics = without_gated_operator_cascades(parser.diagnostics);
+        let diagnostics = reported_diagnostics(parser.diagnostics);
         assert!(
             diagnostics.is_empty(),
             "unexpected diagnostics for {source:?}: {diagnostics:?}"
@@ -8545,7 +9400,7 @@ mod tests {
         parser.version = version;
         let expr = parser.parse_expression();
         drop(expr);
-        without_gated_operator_cascades(parser.diagnostics)
+        reported_diagnostics(parser.diagnostics)
             .iter()
             .map(Diagnostic::code)
             .collect()
@@ -8585,6 +9440,8 @@ mod tests {
             }
             StmtKind::Return(None) => String::from("(return)"),
             StmtKind::Return(Some(expr)) => format!("(return {})", dump(expr)),
+            StmtKind::YieldReturn(expr) => format!("(yield return {})", dump(expr)),
+            StmtKind::YieldBreak => String::from("(yield break)"),
             StmtKind::If {
                 condition,
                 then_branch,
@@ -8645,6 +9502,7 @@ mod tests {
                 name,
                 collection,
                 body,
+                ..
             } => format!(
                 "(foreach {} {name} {} {})",
                 dump_type(ty),
@@ -8656,6 +9514,7 @@ mod tests {
                 targets,
                 collection,
                 body,
+                ..
             } => {
                 let mut text = String::from(if var_span.is_some() {
                     "(foreach-deconstruct-var"
@@ -8749,6 +9608,7 @@ mod tests {
                             }
                             SwitchLabel::Pattern { pattern, guard, .. } => {
                                 let pattern = match pattern {
+                                    Pattern::Composite(pattern) => dump_composite_pattern(pattern),
                                     Pattern::Type(ty) => format!("{} _", dump_type(ty)),
                                     Pattern::Constant(value) => dump(value),
                                     Pattern::Discard(_) => String::from("var _"),
@@ -8819,6 +9679,26 @@ mod tests {
             .iter()
             .map(Diagnostic::code)
             .collect()
+    }
+
+    #[test]
+    fn yield_statement_dump() {
+        assert_eq!(stmt_tree("yield return x;"), "(yield return x)");
+        assert_eq!(stmt_tree("yield break;"), "(yield break)");
+    }
+
+    /// An explicitly typed lambda parameter may be written `ref` or `out` (the C# 3.0
+    /// specification's 7.14, Anonymous function expressions), and the modifier stays on the
+    /// parameter for the binder to compare with the delegate's.
+    #[test]
+    fn an_explicitly_typed_lambda_parameter_keeps_its_ref_or_out() {
+        assert_eq!(
+            tree("(ref int x, out int y, int z) => x"),
+            "(lambda (ref:typed:x out:typed:y typed:z) x)"
+        );
+        assert_eq!(tree("(out List<int> a) => a"), "(lambda (out:typed:a) a)");
+        assert_eq!(tree("(a, b) => a"), "(lambda (a b) a)");
+        assert_eq!(codes("(ref x) => x"), [1001]);
     }
 
     /// A local function is the declaration it reads as: return type, name, parameters and a body,
@@ -9228,6 +10108,38 @@ mod tests {
     }
 
     #[test]
+    fn nullable_array_targets_of_is_and_as_keep_their_ranks() {
+        for version in LanguageVersion::ALL_SELECTABLE {
+            if version < LanguageVersion::CSharp2 {
+                continue;
+            }
+            for operator in ["is", "as"] {
+                for (ty, tree_type) in [
+                    ("int?[]", "int?[]"),
+                    ("int?[,]", "int?[,]"),
+                    ("int?[][,,]", "int?[,,][]"),
+                    ("Item?[][]", "Item?[][]"),
+                ] {
+                    assert_eq!(
+                        tree_at(&format!("source {operator} {ty}"), version),
+                        format!("({operator} source {tree_type})"),
+                        "{version:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                tree_at("source is int?[] ? (a[0]) : b", version),
+                "(?: (is source int?[]) (paren (index a 0)) b)"
+            );
+            let source = "class C { bool Test(object source) {
+                int?[] result = source as int?[];
+                return source is int?[] && result != null;
+            } }";
+            assert!(unit_codes_at(source, version).is_empty(), "{version:?}");
+        }
+    }
+
+    #[test]
     fn as_takes_a_nullable_type_where_the_question_mark_cannot_begin_an_operand() {
         assert_eq!(tree("o as int?"), "(as o int?)");
         assert_eq!(tree("o as string?"), "(as o string?)");
@@ -9549,6 +10461,211 @@ mod tests {
     }
 
     #[test]
+    fn list_pattern_tree() {
+        for (source, expected) in [
+            ("x is []", "(is x (list))"),
+            ("x is [1, .., 3,] all", "(is x (list 1 .. 3) all)"),
+            ("x is [_, .. var tail]", "(is x (list _ (.. var tail)))"),
+            ("x is [int and, var or, int when] not", "(is x (list int and var or int when) not)"),
+            ("x is [..] when", "(is x (list ..) when)"),
+            ("x is [_ and > 1] or", "(is x (list (and _ (> 1))) or)"),
+            ("x is [int _, ..] and", "(is x (list int _ ..) and)"),
+            ("x is [..] @when", "(is x (list ..) when)"),
+            ("x is [1, .. [2, 3], 4]", "(is x (list 1 (.. (list 2 3)) 4))"),
+            (
+                "x is [not (0 or 1) and < 4, ..]",
+                "(is x (list (and (not (group (or 0 1))) (< 4)) ..))",
+            ),
+            (
+                "x is [{ Length: > 0 }, ..]",
+                "(is x (list (properties (Length (> 0))) ..))",
+            ),
+            (
+                "x is [Point(X: 1, _) { A.B: 2 } p, ..]",
+                "(is x (list Point (positional (X 1) _) (properties (A.B 2)) p ..))",
+            ),
+            (
+                "x is [var (a, (_, b)), ..]",
+                "(is x (list var (a, (_, b)) ..))",
+            ),
+            (
+                "x is [(int)K, (1 + 2) * 3, E.Member, ..]",
+                "(is x (list (cast int K) (* (paren (+ 1 2)) 3) (. E Member) ..))",
+            ),
+            (
+                "x switch { [int i, ..] when b => i, _ => 0 }",
+                "(switchexpr x (arm (list int i ..) when b i) (arm _ 0))",
+            ),
+        ] {
+            let mut parser = Parser::new(tokenize(source));
+            parser.version = LanguageVersion::CSharp11;
+            let expr = parser.parse_expression();
+            assert_eq!(dump(&expr), expected, "{source}");
+            assert_eq!(expr.span, Span::new(0, source.len() as u32));
+            let sites: Vec<_> = source.match_indices('[').map(|(i, _)| i as u32).collect();
+            assert_eq!(parser.diagnostics.len(), sites.len());
+            for (diagnostic, offset) in parser.diagnostics.iter().zip(sites) {
+                assert_eq!(diagnostic.code(), 1);
+                assert_eq!(diagnostic.span.start, offset);
+            }
+        }
+        let parsed = parse_statement("switch (x) { case [1, ..] when b: break; }");
+        assert_eq!(
+            dump_stmt(&parsed.statement),
+            "(switch x (section (case (list 1 ..) when b) (break)))"
+        );
+    }
+
+    #[test]
+    fn list_pattern_recovery() {
+        for source in ["x is [1, ..", "x is [1, 2"] {
+            let mut parser = Parser::new(tokenize(source));
+            parser.version = LanguageVersion::CSharp11;
+            let expr = parser.parse_expression();
+            assert_eq!(expr.span.end, source.len() as u32);
+            let codes: Vec<_> = parser.diagnostics.iter().map(Diagnostic::code).collect();
+            assert_eq!(codes, vec![1, 1003], "{source}");
+        }
+    }
+
+    #[test]
+    fn pattern_tree_preserves_existing_expressions() {
+        assert_eq!(tree("x is int[] ? a : b"), "(?: (is x int[]) a b)");
+        assert_eq!(tree("x is T when"), "(is x T when)");
+        assert_eq!(tree("x is int and"), "(is x int and)");
+        assert_eq!(tree("x is int or"), "(is x int or)");
+        assert_eq!(tree("x is int not"), "(is x int not)");
+        assert_eq!(tree("x as int[]"), "(as x int[])");
+        assert_eq!(tree("x is 1 + 2 < y"), "(< (is x (+ 1 2)) y)");
+        assert_eq!(tree("x is (int)y"), "(is x (cast int y))");
+        assert_eq!(
+            stmt_tree("switch (x) { case a[1]: break; }"),
+            "(switch x (section (case (index a 1)) (break)))"
+        );
+    }
+
+    #[test]
+    fn alternative_pattern_tree() {
+        assert_eq!(tree("x is 1 or 2 or 3"), "(is x (or (or 1 2) 3))");
+        assert_eq!(tree("x is < 0 or >= 10"), "(is x (or (< 0) (>= 10)))");
+        assert_eq!(
+            tree("x is E.A or E.B ? a : b"),
+            "(?: (is x (or (. E A) (. E B))) a b)"
+        );
+        assert_eq!(
+            tree("x switch { 1 or 2 when b => 0, _ => 1 }"),
+            "(switchexpr x (arm (or 1 2) when b 0) (arm _ 1))"
+        );
+        assert_eq!(
+            stmt_tree("switch (x) { case E.A or E.B when b: break; }"),
+            "(switch x (section (case (or (. E A) (. E B)) when b) (break)))"
+        );
+    }
+
+    #[test]
+    fn alternative_pattern_names() {
+        assert_eq!(tree("x is or a"), "(is x or a)");
+        assert_eq!(tree("x is int or ? a : b"), "(?: (is x int or) a b)");
+        assert_eq!(tree("x is or or 1"), "(is x (or or 1))");
+        assert_eq!(tree("x is 1 or or"), "(is x (or 1 or))");
+        assert_eq!(tree("x is @or or 1"), "(is x (or @or 1))");
+        assert_eq!(tree("x is int @or"), "(is x int or)");
+        assert_eq!(
+            tree("x is (int)k or (1 + 2) * 3"),
+            "(is x (or (cast int k) (* (paren (+ 1 2)) 3)))"
+        );
+    }
+
+    #[test]
+    fn negated_pattern_tree() {
+        assert_eq!(tree("x is not null"), "(is x (not null))");
+        assert_eq!(tree("x is not not int n"), "(is x (not (not int n)))");
+        assert_eq!(tree("x is not 1 or 2"), "(is x (or (not 1) 2))");
+        assert_eq!(
+            tree("x is not (1 or 2) ? a : b"),
+            "(?: (is x (not (group (or 1 2)))) a b)"
+        );
+        assert_eq!(
+            tree("x switch { not (int _) when b => 0, _ => 1 }"),
+            "(switchexpr x (arm (not (group int _)) when b 0) (arm _ 1))"
+        );
+        assert_eq!(
+            stmt_tree("switch (x) { case (not < 2) when b: break; }"),
+            "(switch x (section (case (group (not (< 2))) when b) (break)))"
+        );
+    }
+
+    #[test]
+    fn negated_pattern_groups() {
+        assert_eq!(tree("x is ((int a))"), "(is x (group (group int a)))");
+        assert_eq!(tree("x is not (int)k"), "(is x (not (cast int k)))");
+        assert_eq!(tree("x is not (1 + 2) * 3"), "(is x (not (* (paren (+ 1 2)) 3)))");
+        assert_eq!(tree("x is (1) or 2"), "(is x (or (paren 1) 2))");
+        assert_eq!(tree("x is not @not"), "(is x (not @not))");
+        assert_eq!(tree("x is int not ? a : b"), "(?: (is x int not) a b)");
+        assert_eq!(codes("x is not"), vec![8504]);
+        assert_eq!(codes("x switch { not => 0 }"), vec![8504]);
+        assert_eq!(stmt_codes("switch (x) { case not: break; }"), vec![1525]);
+    }
+
+    #[test]
+    fn negated_pattern_terms() {
+        assert_eq!(
+            tree("x is not K ? y * 7 : 1"),
+            "(?: (is x (not K)) (* y 7) 1)"
+        );
+        assert_eq!(
+            tree("x is not K ? y.V : 1"),
+            "(?: (is x (not K)) (. y V) 1)"
+        );
+        assert_eq!(
+            tree("x is not int? v"),
+            "(is x (not int? v))"
+        );
+        assert_eq!(codes("x is not < int"), vec![1525]);
+        assert_eq!(codes("x is not (int)k"), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn conjunction_pattern_tree() {
+        assert_eq!(tree("x is 1 and 2 and 3"), "(is x (and (and 1 2) 3))");
+        assert_eq!(
+            tree("x is not 1 and 2 or 3 and not 4"),
+            "(is x (or (and (not 1) 2) (and 3 (not 4))))"
+        );
+        assert_eq!(
+            tree("x is (1 or 2) and not 1 ? a : b"),
+            "(?: (is x (and (group (or 1 2)) (not 1))) a b)"
+        );
+    }
+
+    #[test]
+    fn conjunction_pattern_terms() {
+        assert_eq!(
+            tree("x is byte n and < 12 && n > 1"),
+            "(&& (is x (and byte n (< 12))) (> n 1))"
+        );
+        assert_eq!(
+            tree("x switch { > 0 and var n when b => n, _ => 0 }"),
+            "(switchexpr x (arm (and (> 0) var n) when b n) (arm _ 0))"
+        );
+        assert_eq!(
+            stmt_tree("switch (x) { case > 0 and < 5 when b: break; }"),
+            "(switch x (section (case (and (> 0) (< 5)) when b) (break)))"
+        );
+    }
+
+    #[test]
+    fn conjunction_pattern_names() {
+        assert_eq!(tree("x is and a"), "(is x and a)");
+        assert_eq!(tree("x is int and ? a : b"), "(?: (is x int and) a b)");
+        assert_eq!(tree("x is int @and"), "(is x int and)");
+        assert_eq!(tree("x is and and 1"), "(is x (and and 1))");
+        assert_eq!(tree("x is 1 and and"), "(is x (and 1 and))");
+        assert_eq!(tree("x is @and and 1"), "(is x (and @and 1))");
+    }
+
+    #[test]
     fn switch_statements() {
         assert_eq!(stmt_tree("switch (x) {}"), "(switch x)");
         assert_eq!(
@@ -9614,7 +10731,11 @@ mod tests {
             UsingKind::Namespace(name) => format!("(using {})", dump_qname(name)),
             UsingKind::Static(name) => format!("(using-static {})", dump_qname(name)),
             UsingKind::Alias { name, target, .. } => {
-                format!("(using-alias {name} {})", dump_qname(target))
+                let target = match target {
+                    UsingAliasTarget::Name(name) => dump_qname(name),
+                    UsingAliasTarget::Constructed(ty) => dump_type(ty),
+                };
+                format!("(using-alias {name} {target})")
             }
         }
     }
@@ -10004,8 +11125,11 @@ mod tests {
                         }
                         match argument {
                             AttributeArgument::Positional(value) => text.push_str(&dump(value)),
+                            AttributeArgument::ConstructorNamed { name, value } => {
+                                text.push_str(&format!("{}: {}", name.text, dump(value)));
+                            }
                             AttributeArgument::Named { name, value } => {
-                                text.push_str(&format!("{name}={}", dump(value)));
+                                text.push_str(&format!("{}={}", name.text, dump(value)));
                             }
                         }
                     }
@@ -10289,15 +11413,17 @@ mod tests {
         assert!(codes_at("M(out a)", LanguageVersion::CSharp1).is_empty());
     }
 
-    /// `x is T t` is a DECLARATION PATTERN and `x is T` is the C# 1.0 operator, so the designator
-    /// alone carries the gate.
-    ///
+    /// A name after `?` can begin the true branch of a conditional (ECMA-334 2nd ed
+    /// 14.12, Conditional operator). Only a designator makes the type test a
+    /// declaration pattern (ECMA-334 7th ed 11.2.2, Declaration pattern).
     #[test]
     fn a_designator_after_an_is_target_is_a_declaration_pattern() {
         assert_eq!(tree("o is string s"), "(is o string s)");
         assert_eq!(tree("o is int i"), "(is o int i)");
         assert_eq!(tree("o is string"), "(is o string)");
         assert_eq!(tree("o is int ? a : b"), "(?: (is o int) a b)");
+        assert_eq!(tree("o is int ? a + 1 : b"), "(?: (is o int) (+ a 1) b)");
+        assert_eq!(tree("o as T ? a + 1 : b"), "(?: (as o T) (+ a 1) b)");
         assert_eq!(tree("o is int? n"), "(is o int? n)");
     }
 
@@ -10815,6 +11941,69 @@ mod tests {
     }
 
     #[test]
+    fn global_extension_targets_follow_the_language_version() {
+        use crate::diagnostic::Severity;
+
+        // A global target can be an identifier or a keyword in C# 2. An unrecognized
+        // target requires a warning (ECMA-334 4th ed 24.2, Attribute specification).
+        for version in LanguageVersion::ALL_SELECTABLE {
+            for target in ["vault", "while", "@while"] {
+                let source = format!("using System; [{target}: Marker] namespace Space {{ }}");
+                let parsed = parse_compilation_unit_with(
+                    &source,
+                    LexOptions { version, ..LexOptions::default() },
+                );
+                let bracket = source.find('[').unwrap() as u32;
+                let actual: Vec<_> = parsed.diagnostics.iter()
+                    .map(|d| (d.code(), d.severity(), d.span.start))
+                    .collect();
+                let expected = if version == LanguageVersion::CSharp2 {
+                    (658, Severity::Warning, bracket + 1)
+                } else {
+                    (1671, Severity::Error, bracket)
+                };
+                assert_eq!(actual, [expected], "{version:?}: {source}");
+                assert!(parsed.unit.global_attributes.is_empty());
+                assert!(matches!(parsed.unit.members.as_slice(), [NamespaceMember::Namespace(_)]));
+            }
+        }
+    }
+
+    #[test]
+    fn global_extension_targets_leave_recognized_attributes_on_their_owners() {
+        let options = LexOptions { version: LanguageVersion::CSharp2, ..LexOptions::default() };
+        let source = "[vault: A, B,] [assembly: C] [while: D] [module: E] \
+                      [type: F] [return: G] delegate int Number();";
+        let parsed = parse_compilation_unit_with(source, options.clone());
+        let warnings: Vec<_> = parsed.diagnostics.iter()
+            .map(|d| (d.code(), d.span.start))
+            .collect();
+        assert_eq!(warnings, [(658, 1), (658, source.find("while").unwrap() as u32)]);
+        let targets = |sections: &[AttributeSection]| -> Vec<_> {
+            sections.iter().map(|s| s.target.clone()).collect()
+        };
+        assert_eq!(
+            targets(&parsed.unit.global_attributes),
+            [Some("assembly".into()), Some("module".into())]
+        );
+        let [NamespaceMember::Delegate(delegate)] = parsed.unit.members.as_slice() else {
+            panic!("expected the delegate declaration");
+        };
+        assert_eq!(targets(&delegate.attributes), [Some("type".into()), Some("return".into())]);
+
+        let parsed = parse_compilation_unit_with("[vault: End,]", options.clone());
+        assert_eq!(parsed.diagnostics.iter().map(Diagnostic::code).collect::<Vec<_>>(), [658]);
+        assert!(parsed.unit.global_attributes.is_empty() && parsed.unit.members.is_empty());
+
+        for target in ["event", "field", "method", "param", "property", "return", "type", "typevar"] {
+            let source = format!("[{target}: A] namespace N {{ }}");
+            assert_eq!(unit_codes_at(&source, options.version), [1671], "{source}");
+        }
+        assert_eq!(unit_codes_at("class C {} [vault: A] namespace N {}", options.version), [1671]);
+        assert_eq!(unit_codes_at("class C {} [module: A]", options.version), [1730]);
+    }
+
+    #[test]
     fn a_global_attribute_after_a_member_reports_cs1730() {
         assert_eq!(unit_codes("class C {} [assembly: A]"), [1730]);
         assert_eq!(unit_codes("namespace N {} [assembly: A]"), [1730]);
@@ -10928,6 +12117,11 @@ mod tests {
             tree_at("typeof(System.Collections.Generic.List<>)", v2),
             "(typeof System.Collections.Generic.List<>)"
         );
+        assert_eq!(
+            tree_at("typeof(Alias::Outer<>.Middle.Inner<,>)", v2),
+            "(typeof Alias::Outer<>.Middle.Inner<,>)"
+        );
+        assert_eq!(tree_at("typeof(global::Outer<,>.Leaf)", v2), "(typeof global::Outer<,>.Leaf)");
 
         assert_eq!(tree_at("typeof(int)", v2), "(typeof int)");
         assert_eq!(tree_at("typeof(List)", v2), "(typeof List)");
@@ -11240,10 +12434,8 @@ mod tests {
         assert_eq!(unit_codes("class C { static static int x; }"), vec![1004]);
         assert_eq!(unit_codes("public public class C {}"), vec![1004]);
         assert_eq!(unit_codes("class C { public static int x; }"), vec![]);
-        assert_eq!(
-            unit_codes("class C { public public public int x; }"),
-            vec![1004, 1004]
-        );
+        assert_eq!(unit_codes("class C { public public public int x; }"), vec![1004]);
+        assert_eq!(unit_codes("class C { public static public static int x; }"), vec![1004]);
     }
 
     #[test]
@@ -12008,29 +13200,9 @@ mod tests {
                 "extension method",
             ),
             (
-                "using System.Collections; class P { IEnumerable M() { yield return 1; } }",
-                "yield",
-                "iterators",
-            ),
-            (
-                "using System.Collections; class P { IEnumerable M() { yield break; } }",
-                "yield",
-                "iterators",
-            ),
-            (
                 "record R(int X); class P { void M(R r) { var s = r with { X = 2 }; } }",
                 "with",
                 "with expression",
-            ),
-            (
-                "class P { string K(object o) => o switch { int => \"i\", _ => \"o\" }; }",
-                "int =>",
-                "type pattern",
-            ),
-            (
-                "class P { void M(object o) { switch (o) { case int: break; } } }",
-                "int:",
-                "type pattern",
             ),
             ("record struct S(int X);", "struct", "record structs"),
         ];
@@ -12386,7 +13558,7 @@ mod tests {
                     other => panic!("a namespace directive: {other:?}"),
                 }
                 match &third.kind {
-                    UsingKind::Alias { name_span, target, .. } => {
+                    UsingKind::Alias { name_span, target: UsingAliasTarget::Name(target), .. } => {
                         assert_eq!(&source[name_span.start as usize..name_span.end as usize], "A");
                         assert_eq!(spans(target), ["System", "Text", "StringBuilder"]);
                     }

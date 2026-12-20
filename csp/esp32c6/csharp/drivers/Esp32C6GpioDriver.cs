@@ -24,17 +24,17 @@ internal sealed class Esp32C6GpioDriver : GpioDriver
     const int UsbDMinus = 12;
     const int UsbDPlus = 13;
 
-    protected override int PinCount { get { return 31; } }
+    protected internal override int PinCount { get { return 31; } }
 
-    protected override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber) { }
 
-    protected override void ClosePin(int pinNumber)
+    protected internal override void ClosePin(int pinNumber)
     {
         Mmio.Write32(GPIO_ENABLE_W1TC, 1u << pinNumber);
         Mmio.Write32(GPIO_FUNC0_OUT_SEL_CFG + (uint)(pinNumber * 4), SIG_GPIO_OUT);
     }
 
-    protected override void SetPinMode(int pinNumber, PinMode mode)
+    protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
         if (pinNumber == UsbDMinus || pinNumber == UsbDPlus)
         {
@@ -61,22 +61,22 @@ internal sealed class Esp32C6GpioDriver : GpioDriver
         }
     }
 
-    protected override PinMode GetPinMode(int pinNumber)
+    protected internal override PinMode GetPinMode(int pinNumber)
     {
         return ((Mmio.Read32(GPIO_ENABLE) >> pinNumber) & 1u) != 0u ? PinMode.Output : PinMode.Input;
     }
 
-    protected override bool IsPinModeSupported(int pinNumber, PinMode mode)
+    protected internal override bool IsPinModeSupported(int pinNumber, PinMode mode)
     {
         return pinNumber != UsbDMinus && pinNumber != UsbDPlus;
     }
 
-    protected override PinValue Read(int pinNumber)
+    protected internal override PinValue Read(int pinNumber)
     {
         return (int)((Mmio.Read32(GPIO_IN) >> pinNumber) & 1u);
     }
 
-    protected override void Write(int pinNumber, PinValue value)
+    protected internal override void Write(int pinNumber, PinValue value)
     {
         if ((bool)value) Mmio.Write32(GPIO_OUT_W1TS, 1u << pinNumber);
         else Mmio.Write32(GPIO_OUT_W1TC, 1u << pinNumber);
@@ -84,7 +84,7 @@ internal sealed class Esp32C6GpioDriver : GpioDriver
 
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void AddCallbackForPinValueChangedEvent(
+    protected internal override void AddCallbackForPinValueChangedEvent(
         int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
@@ -95,7 +95,7 @@ internal sealed class Esp32C6GpioDriver : GpioDriver
     }
 
     /// <summary>Not supported: this driver does not implement pin-change events.</summary>
-    protected override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
+    protected internal override void RemoveCallbackForPinValueChangedEvent(int pinNumber, PinChangeEventHandler callback)
     {
 #if LAMELLA_CORLIB_LINKED
         throw new System.NotSupportedException("ESP32-C6 pin-change events are not implemented");

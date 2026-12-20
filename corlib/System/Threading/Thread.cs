@@ -18,7 +18,7 @@ namespace System.Threading
         public void Start()
         {
             int id = StartThread(_start, _isBackground);
-            if (id < 0) throw new OutOfMemoryException("Cannot start another thread.");
+            if (id < 0) throw new OutOfMemoryException("Cannot start another thread: at most three run beside Main.");
             _id = id;
         }
 

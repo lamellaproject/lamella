@@ -154,6 +154,7 @@ impl Session {
                 defined_symbols: BTreeSet::new(),
                 nullable: lamella_syntax::lexer::NullableContext::default(),
                 unsafe_blocks: Vec::new(),
+                identifier_spans: Vec::new(),
             };
             diagnostics.extend(
                 bind_compilation_unit_with_reference_model(
@@ -254,6 +255,7 @@ impl Session {
                 defined_symbols: BTreeSet::new(),
                 nullable: lamella_syntax::lexer::NullableContext::default(),
                 unsafe_blocks: Vec::new(),
+                identifier_spans: Vec::new(),
             };
             collect_into(&mut model, &unit);
             let mut binder = lamella_binder::Binder::with_model(model);

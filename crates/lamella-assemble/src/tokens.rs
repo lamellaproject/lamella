@@ -306,6 +306,12 @@ pub struct Tokens {
     /// Whether unmanaged native interop is enabled (the off-by-default `native_interop` knob). When
     /// set, a `[DllImport]` extern method emits an `ImplMap` (P/Invoke); when clear, it is rejected.
     native_interop: bool,
+    /// Write the nested enumerators once all source members have rows.
+    pub(crate) pending_iterators: Vec<crate::compile::iterator::PendingIterator>,
+    iterator_counters: BTreeMap<String, usize>,
+    /// The token pass records each source indexer's `init` setter because its
+    /// method symbol omits the return modifier needed by a constructed interface.
+    pub(crate) init_indexer_setters: alloc::collections::BTreeSet<Token>,
 }
 
 impl Tokens {
@@ -722,6 +728,13 @@ impl Tokens {
     /// same-named overloads get distinct machines.
     pub(crate) fn next_async_index(&mut self, enclosing: &TypeSymbol) -> usize {
         let counter = self.async_counters.entry(type_key(enclosing)).or_insert(0);
+        let index = *counter;
+        *counter += 1;
+        index
+    }
+
+    pub(crate) fn next_iterator_index(&mut self, enclosing: &TypeSymbol) -> usize {
+        let counter = self.iterator_counters.entry(type_key(enclosing)).or_default();
         let index = *counter;
         *counter += 1;
         index
