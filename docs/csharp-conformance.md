@@ -5,7 +5,7 @@ much of each one Lamella's C# compiler supports. It is regenerated from the comp
 for every release, so a feature moves from "not yet" to "in progress" to "complete" here as it lands.
 
 Lamella's C# compiler, `lcsc`, against every named feature of C# 1.0 through C# 15.0:
-439 features, of which 188 are complete, 14 require more tests, 82 are in progress, 10 are not yet supported and 145 have no tests yet.
+439 features, of which 202 are complete, 24 require more tests, 63 are in progress, 5 are not yet supported and 145 have no tests yet.
 
 **No C# version is complete yet.** C# 1.0 has 156 of its 169 features complete. Each of
 the others is listed below with the share of its conformance tests that pass.
@@ -46,8 +46,8 @@ example, a C# 2.0 feature is scored at `/langversion:2`.
 The results on this page:
 
 - **Suite:** `ecma-334-conformance-tests` commit `17d6039c1f8eaf086a2895c0e5b9a7726858847b`.
-- **Compiler:** `lcsc` at public commit `0c7bbc15f74888bd7f0271c9ff4e5ee04c749ff0`.
-- **Runs:** 2026-12-19, at C# 1, C# 2, C# 3, C# 4, C# 5, C# 6, C# 7, C# 7.1, C# 7.2, C# 7.3, C# 8, C# 9, C# 10 and C# 11.
+- **Compiler:** `lcsc` at public commit `cbee19073c49246c4420376c9b7043fb71e76f29`.
+- **Runs:** 2026-12-24, at C# 1, C# 2, C# 3, C# 4, C# 5, C# 6, C# 7, C# 7.1, C# 7.2, C# 7.3, C# 8, C# 9, C# 10 and C# 11.
 - **Platform:** the suite's programs run on .NET (Windows x64, .NET 11.0.0).
 
 The .NET harness could not execute 73 test/language-level pairs; those pairs are excluded.
@@ -63,19 +63,19 @@ The suite was not run at C# 12.0 or later, so every feature of those versions ha
 | C# version | features | complete | in progress | not yet | no tests yet | suite tests passed at this version |
 |---|---:|---:|---:|---:|---:|---|
 | [C# 1.0](#c-10) | 169 | 156 | 9 | 0 | 4 | 5,967 of 5,984, 99% |
-| [C# 2.0](#c-20) | 38 | 8 | 21 | 1 | 8 | 9,786 of 9,917, 98% |
-| [C# 3.0](#c-30) | 11 | 1 | 7 | 3 | 0 | 10,862 of 11,256, 96% |
-| [C# 4.0](#c-40) | 4 | 0 | 4 | 0 | 0 | 10,946 of 11,495, 95% |
-| [C# 5.0](#c-50) | 2 | 0 | 1 | 1 | 0 | 11,058 of 11,524, 95% |
-| [C# 6.0](#c-60) | 18 | 4 | 11 | 0 | 3 | 11,172 of 11,662, 95% |
-| [C# 7.0](#c-70) | 19 | 6 | 13 | 0 | 0 | 11,505 of 12,036, 95% |
-| [C# 7.1](#c-71) | 4 | 1 | 3 | 0 | 0 | 11,516 of 12,054, 95% |
-| [C# 7.2](#c-72) | 11 | 4 | 6 | 1 | 0 | 11,604 of 12,214, 95% |
-| [C# 7.3](#c-73) | 12 | 1 | 11 | 0 | 0 | 11,643 of 12,280, 94% |
+| [C# 2.0](#c-20) | 38 | 15 | 15 | 0 | 8 | 9,877 of 9,917, 99% |
+| [C# 3.0](#c-30) | 11 | 2 | 8 | 1 | 0 | 11,063 of 11,256, 98% |
+| [C# 4.0](#c-40) | 4 | 0 | 4 | 0 | 0 | 11,152 of 11,495, 97% |
+| [C# 5.0](#c-50) | 2 | 0 | 1 | 1 | 0 | 11,275 of 11,524, 97% |
+| [C# 6.0](#c-60) | 18 | 6 | 9 | 0 | 3 | 11,394 of 11,662, 97% |
+| [C# 7.0](#c-70) | 19 | 7 | 12 | 0 | 0 | 11,738 of 12,036, 97% |
+| [C# 7.1](#c-71) | 4 | 2 | 2 | 0 | 0 | 11,749 of 12,054, 97% |
+| [C# 7.2](#c-72) | 11 | 5 | 6 | 0 | 0 | 11,884 of 12,214, 97% |
+| [C# 7.3](#c-73) | 12 | 1 | 11 | 0 | 0 | 11,929 of 12,280, 97% |
 | [C# 8.0](#c-80) | 30 | 5 | 0 | 0 | 25 | suite tests pending |
-| [C# 9.0](#c-90) | 25 | 1 | 4 | 0 | 20 | suite tests pending |
+| [C# 9.0](#c-90) | 25 | 2 | 3 | 0 | 20 | suite tests pending |
 | [C# 10.0](#c-100) | 21 | 1 | 2 | 1 | 17 | suite tests pending |
-| [C# 11.0](#c-110) | 22 | 0 | 4 | 3 | 15 | suite tests pending |
+| [C# 11.0](#c-110) | 22 | 0 | 5 | 2 | 15 | suite tests pending |
 | [C# 12.0](#c-120) | 12 | 0 | 0 | 0 | 12 | suite tests pending |
 | [C# 13.0](#c-130) | 12 | 0 | 0 | 0 | 12 | suite tests pending |
 | [C# 14.0](#c-140) | 17 | 0 | 0 | 0 | 17 | suite tests pending |
@@ -262,41 +262,41 @@ The last column counts every suite test that runs at that version, whichever fea
 | feature | status | suite tests passed | what it is | specification |
 |---|---|---|---|---|
 | Accessor accessibility | Complete | 115 of 115, 100% | Give one property or indexer accessor more restrictive accessibility. | ECMA-334 4th edition, clause 17.6.2 |
-| Anonymous methods | In progress | 3 of 7, 42% | Create delegate bodies using delegate expressions. | ECMA-334 4th edition, clause 14.5.15 |
+| Anonymous methods | More tests required | 7 of 7, 100% | Create delegate bodies using delegate expressions. | ECMA-334 4th edition, clause 14.5.15 |
 | Array conversions to generic interfaces | In progress | 5 of 8, 62% | Convert single-dimensional arrays to compatible generic list and collection interfaces. | ECMA-334 4th edition, clause 19.6 |
 | As operator with nullable value types | No tests yet |  | Attempt conversions to nullable value types without throwing on incompatibility. | ECMA-334 4th edition, clause 14.9.11 |
 | Attributes on type parameters | No tests yet |  | Attach metadata attributes to generic type or method parameters. | ECMA-334 4th edition, clause 24.2 |
 | Conditional attribute classes | More tests required | 1 of 1, 100% | Omit attribute applications according to compilation symbols. | ECMA-334 4th edition, clause 24.4.2.2 |
-| Default value expressions | In progress | 4 of 5, 80% | Obtain a type's default value using default(T). | ECMA-334 4th edition, clause 14.5.14 |
-| Delegate covariance and contravariance | In progress | 9 of 10, 90% | Bind delegate targets with compatible reference return and parameter types. | ECMA-334 4th edition, clause 22.1 |
+| Default value expressions | Complete | 5 of 5, 100% | Obtain a type's default value using default(T). | ECMA-334 4th edition, clause 14.5.14 |
+| Delegate covariance and contravariance | Complete | 10 of 10, 100% | Bind delegate targets with compatible reference return and parameter types. | ECMA-334 4th edition, clause 22.1 |
 | Extern aliases | In progress | 1 of 4, 25% | Disambiguate namespaces from separately aliased referenced assemblies. | ECMA-334 4th edition, clause 16.3 |
 | Fixed-size buffers | More tests required | 1 of 1, 100% | Embed fixed-length primitive buffers inside unsafe structs. | Not specified in ECMA-334 4th edition; first specified in ECMA-334 5th edition, clause 23.8.2 |
-| Generic classes | In progress | 38 of 44, 86% | Declare classes parameterized by one or more types. | ECMA-334 4th edition, clause 25.1 |
+| Generic classes | Complete | 44 of 44, 100% | Declare classes parameterized by one or more types. | ECMA-334 4th edition, clause 25.1 |
 | Generic delegates | No tests yet |  | Declare callable types parameterized by one or more types. | ECMA-334 4th edition, clause 25.4 |
 | Generic interfaces | No tests yet |  | Declare contracts parameterized by one or more types. | ECMA-334 4th edition, clause 25.3 |
-| Generic method type inference | In progress | 24 of 26, 92% | Infer generic method arguments from supplied argument types. | ECMA-334 4th edition, clause 25.6.4 |
+| Generic method type inference | In progress | 25 of 26, 96% | Infer generic method arguments from supplied argument types. | ECMA-334 4th edition, clause 25.6.4 |
 | Generic methods | No tests yet |  | Declare methods with their own type parameters. | ECMA-334 4th edition, clause 25.6 |
 | Generic structs | No tests yet |  | Declare value types parameterized by one or more types. | ECMA-334 4th edition, clause 25.2 |
-| Generic type constraints | In progress | 106 of 111, 95% | Restrict type arguments by base types, interfaces, class, struct, or new(). | ECMA-334 4th edition, clause 25.7 |
+| Generic type constraints | More tests required | 111 of 111, 100% | Restrict type arguments by base types, interfaces, class, struct, or new(). | ECMA-334 4th edition, clause 25.7 |
 | Hidden line directives | More tests required | 32 of 32, 100% | Hide debugger sequence points using #line hidden. | ECMA-334 4th edition, clause 9.5.7 (implementation-defined line indicator) |
 | Iterators | More tests required | 66 of 66, 100% | Produce enumerable sequences incrementally using yield return and yield break. | ECMA-334 4th edition, clauses 26, 15.14 |
 | Lifted operators | Complete | 5 of 5, 100% | Apply supported operators to nullable value operands. | ECMA-334 4th edition, clause 14.2.7 |
 | Lifted user-defined conversions | No tests yet |  | Apply value-type conversion operators to nullable values, preserving null. | ECMA-334 4th edition, clause 13.7.3 |
-| Method group conversions | In progress | 9 of 10, 90% | Convert compatible method groups directly to delegates. | ECMA-334 4th edition, clause 13.6 |
+| Method group conversions | Complete | 10 of 10, 100% | Convert compatible method groups directly to delegates. | ECMA-334 4th edition, clause 13.6 |
 | Namespace alias qualifier | Complete | 15 of 15, 100% | Resolve namespace or type names through alias::, including global::. | ECMA-334 4th edition, clause 16.7 |
-| Null-coalescing operator | Not yet | 0 of 1, 0% | Select a fallback value when the first operand is null. | ECMA-334 4th edition, clause 14.12 |
+| Null-coalescing operator | Complete | 1 of 1, 100% | Select a fallback value when the first operand is null. | ECMA-334 4th edition, clause 14.12 |
 | Nullable Boolean logical operators | Complete | 7 of 7, 100% | Apply three-valued logic to nullable Boolean operands with & and \|. | ECMA-334 4th edition, clause 14.10.4 |
 | Nullable boxing and unboxing | More tests required | 12 of 12, 100% | Box underlying values or null; unbox into compatible nullable values. | ECMA-334 4th edition, clauses 11.3.1, 11.3.2 |
 | Nullable conversions | More tests required | 2,923 of 2,923, 100% | Convert between nullable and underlying values with wrapping or unwrapping. | ECMA-334 4th edition, clauses 13.7.1, 13.7.2 |
-| Nullable value types | In progress | 11 of 12, 91% | Represent either a value-type value or null using T?. | ECMA-334 4th edition, clause 11.4 |
+| Nullable value types | Complete | 12 of 12, 100% | Represent either a value-type value or null using T?. | ECMA-334 4th edition, clause 11.4 |
 | Partial types | Complete | 9 of 9, 100% | Split class, struct, or interface declarations across source locations. | ECMA-334 4th edition, clause 17.1.4 |
 | Pragma checksum directives | More tests required | 2 of 2, 100% | Specify external source-document checksums with #pragma checksum. | ECMA-334 4th edition, clause 9.5.8 (implementation-defined pragma text) |
 | Pragma warning directives | Complete | 2 of 2, 100% | Disable or restore compiler warnings with #pragma warning. | ECMA-334 4th edition, clause 9.5.8 (implementation-defined pragma text) |
 | Sizeof in safe code | Complete | 5 of 5, 100% | Use sizeof for predefined unmanaged types outside unsafe contexts. | ECMA-334 4th edition, clause 27.5.8 |
-| Static classes | In progress | 17 of 21, 80% | Declare types containing only static members and prohibit instantiation. | ECMA-334 4th edition, clause 17.1.1.3 |
+| Static classes | Complete | 21 of 21, 100% | Declare types containing only static members and prohibit instantiation. | ECMA-334 4th edition, clause 17.1.1.3 |
 | Switch on Boolean values | More tests required | 27 of 27, 100% | Use true and false as switch case labels. | Not specified in ECMA-334 4th edition; first specified in ECMA-334 5th edition, clause 13.8.3 |
 | Switch on nullable values | More tests required | 27 of 27, 100% | Use nullable switch operands and match null with a case label. | Not specified in ECMA-334 4th edition; first specified in ECMA-334 5th edition, clause 13.8.3 |
-| Type parameter conversions | In progress | 1 of 3, 33% | Convert generic parameter values according to their declared constraints. | ECMA-334 4th edition, clause 25.7.4 |
+| Type parameter conversions | More tests required | 3 of 3, 100% | Convert generic parameter values according to their declared constraints. | ECMA-334 4th edition, clause 25.7.4 |
 | Unbound generic types in typeof | Complete | 5 of 5, 100% | Refer to generic definitions with omitted arguments inside typeof. | ECMA-334 4th edition, clause 14.5.11 |
 | XML documentation for type parameters | No tests yet |  | Document and reference generic type parameters in XML comments. | ECMA-334 4th edition, clauses E.1, E.2.15, E.2.16 (informative) |
 
@@ -304,14 +304,14 @@ The last column counts every suite test that runs at that version, whichever fea
 
 | feature | status | suite tests passed | what it is | specification |
 |---|---|---|---|---|
-| Anonymous types | Not yet | 0 of 13, 0% | Create unnamed immutable types with inferred properties. | ECMA-334 7th edition, clause 12.8.16.7 |
+| Anonymous types | In progress | 12 of 13, 92% | Create unnamed immutable types with inferred properties. | ECMA-334 7th edition, clause 12.8.16.7 |
 | Auto-implemented properties | Complete | 3 of 3, 100% | Synthesize backing storage for properties with semicolon accessors. | ECMA-334 7th edition, clause 15.7.4 |
 | Collection initializers | In progress | 6 of 7, 85% | Add elements to a new collection using initializer syntax. | ECMA-334 7th edition, clause 12.8.16.4 |
 | Expression trees | Not yet | 0 of 1, 0% | Convert supported lambdas into inspectable expression-tree objects. | ECMA-334 7th edition, clause 8.6 |
-| Extension methods | Not yet | 0 of 9, 0% | Invoke static methods as instance-style calls through a this parameter. | ECMA-334 7th edition, clause 15.6.10 |
-| Implicitly typed arrays | In progress | 27 of 28, 96% | Infer an array's element type from its initializer values. | ECMA-334 7th edition, clause 12.8.16.5 |
-| Implicitly typed local variables | In progress | 59 of 63, 93% | Infer local variable types using var and an initializer. | ECMA-334 7th edition, clauses 13.6.2, 13.9.5 |
-| Lambda expressions | In progress | 37 of 51, 72% | Write anonymous functions using =>. | ECMA-334 7th edition, clause 12.19 |
+| Extension methods | More tests required | 9 of 9, 100% | Invoke static methods as instance-style calls through a this parameter. | ECMA-334 7th edition, clause 15.6.10 |
+| Implicitly typed arrays | Complete | 28 of 28, 100% | Infer an array's element type from its initializer values. | ECMA-334 7th edition, clause 12.8.16.5 |
+| Implicitly typed local variables | In progress | 61 of 63, 96% | Infer local variable types using var and an initializer. | ECMA-334 7th edition, clauses 13.6.2, 13.9.5 |
+| Lambda expressions | In progress | 47 of 51, 92% | Write anonymous functions using =>. | ECMA-334 7th edition, clause 12.19 |
 | Object initializers | In progress | 8 of 11, 72% | Assign accessible members when constructing an object. | ECMA-334 7th edition, clause 12.8.16.3 |
 | Partial methods | In progress | 27 of 34, 79% | Declare optional private void hooks whose unused calls can disappear. | ECMA-334 7th edition, clause 15.6.9 |
 | Query expressions | In progress | 8 of 33, 24% | Express filtering, projection, ordering, grouping, joins, and continuations with query syntax. | ECMA-334 7th edition, clause 12.20 |
@@ -323,7 +323,7 @@ The last column counts every suite test that runs at that version, whichever fea
 | Dynamic binding | In progress | 9 of 14, 64% | Resolve selected operations at runtime using dynamic. | ECMA-334 7th edition, clauses 8.7, 12.3.3 |
 | Generic covariance and contravariance | In progress | 39 of 45, 86% | Permit compatible conversions between variant generic interfaces and delegates. | ECMA-334 7th edition, clauses 18.2.3, 20.2 |
 | Named arguments | In progress | 24 of 25, 96% | Identify call arguments by their parameter names. | ECMA-334 7th edition, clause 12.6.2 |
-| Optional parameters | In progress | 70 of 90, 77% | Declare default parameter values used when arguments are omitted. | ECMA-334 7th edition, clause 15.6.2 |
+| Optional parameters | In progress | 83 of 90, 92% | Declare default parameter values used when arguments are omitted. | ECMA-334 7th edition, clause 15.6.2 |
 
 ## C# 5.0
 
@@ -341,8 +341,8 @@ The last column counts every suite test that runs at that version, whichever fea
 | Enum underlying type names | No tests yet |  | Specify an enum's integral underlying type using a qualified type name. | ECMA-334 6th edition, clause 18.2 |
 | Exception filters | Complete | 31 of 31, 100% | Select catch clauses using when expressions before stack unwinding. | ECMA-334 6th edition, clause 12.11 |
 | Expression-bodied conversion operators | No tests yet |  | Define conversion bodies with a single expression. | ECMA-334 6th edition, clause 14.10.1 |
-| Expression-bodied indexers | In progress | 77 of 78, 98% | Define indexer getters directly using =>. | ECMA-334 6th edition, clause 14.9 |
-| Expression-bodied methods | In progress | 86 of 89, 96% | Define method bodies with a single expression. | ECMA-334 6th edition, clause 14.6.1 |
+| Expression-bodied indexers | Complete | 78 of 78, 100% | Define indexer getters directly using =>. | ECMA-334 6th edition, clause 14.9 |
+| Expression-bodied methods | In progress | 87 of 89, 97% | Define method bodies with a single expression. | ECMA-334 6th edition, clause 14.6.1 |
 | Expression-bodied operators | No tests yet |  | Define operator bodies with a single expression. | ECMA-334 6th edition, clause 14.10.1 |
 | Expression-bodied read-only properties | Complete | 33 of 33, 100% | Define property getters directly using =>. | ECMA-334 6th edition, clause 14.7.1 |
 | Extension Add methods in collection initializers | In progress | 6 of 8, 75% | Use extension Add methods when processing collection initializer elements. | ECMA-334 6th edition, clause 11.7.15.4 |
@@ -351,9 +351,9 @@ The last column counts every suite test that runs at that version, whichever fea
 | Interpolated strings | In progress | 23 of 28, 82% | Embed expressions and formatting into string literals using $ syntax. | ECMA-334 6th edition, clause 11.7.3 |
 | Nameof expressions | In progress | 16 of 18, 88% | Produce names of referenced program elements as constant strings. | ECMA-334 6th edition, clause 11.7.20 |
 | Null-conditional element access | In progress | 6 of 8, 75% | Access an indexed element only when its receiver is non-null. | ECMA-334 6th edition, clause 11.7.11 |
-| Null-conditional member access | In progress | 10 of 16, 62% | Access members or invoke delegates only when receivers are non-null. | ECMA-334 6th edition, clauses 11.7.7, 11.7.9 |
-| Null-conditional projection initializers | In progress | 6 of 26, 23% | Infer anonymous-type property names from null-conditional member access. | ECMA-334 6th edition, clauses 11.7.7, 11.7.15.7 |
-| Using static directives | In progress | 6 of 8, 75% | Import accessible static members and nested types into scope. | ECMA-334 6th edition, clause 13.5.4 |
+| Null-conditional member access | In progress | 12 of 16, 75% | Access members or invoke delegates only when receivers are non-null. | ECMA-334 6th edition, clauses 11.7.7, 11.7.9 |
+| Null-conditional projection initializers | In progress | 22 of 26, 84% | Infer anonymous-type property names from null-conditional member access. | ECMA-334 6th edition, clauses 11.7.7, 11.7.15.7 |
+| Using static directives | Complete | 8 of 8, 100% | Import accessible static members and nested types into scope. | ECMA-334 6th edition, clause 13.5.4 |
 
 ## C# 7.0
 
@@ -362,18 +362,18 @@ The last column counts every suite test that runs at that version, whichever fea
 | Binary integer literals | Complete | 44 of 44, 100% | Write integers in base two using a 0b prefix. | ECMA-334 7th edition, clause 6.4.5.3 |
 | Constant patterns | Complete | 7 of 7, 100% | Match values against constants, including null. | ECMA-334 7th edition, clause 11.2.3 |
 | Declaration patterns | Complete | 11 of 11, 100% | Test a value's type and introduce a typed variable. | ECMA-334 7th edition, clause 11.2.2 |
-| Deconstruction | In progress | 6 of 7, 85% | Extract tuple or Deconstruct results into separately assigned variables. | ECMA-334 7th edition, clause 12.7 |
+| Deconstruction | More tests required | 7 of 7, 100% | Extract tuple or Deconstruct results into separately assigned variables. | ECMA-334 7th edition, clause 12.7 |
 | Digit separators | Complete | 54 of 54, 100% | Separate digits in numeric literals with underscores. | ECMA-334 7th edition, clauses 6.4.5.3, 6.4.5.4 |
 | Discards | More tests required | 2 of 2, 100% | Use _ where an output, deconstruction result, or pattern value is unnecessary. | ECMA-334 7th edition, clause 9.2.9.1 |
 | Expression-bodied accessors | In progress | 61 of 62, 98% | Define property, indexer, or event accessors using =>. | ECMA-334 7th edition, clauses 15.7.3, 15.8.3 |
-| Expression-bodied constructors | In progress | 81 of 82, 98% | Define instance or static constructor bodies using =>. | ECMA-334 7th edition, clauses 15.11.1, 15.12 |
+| Expression-bodied constructors | Complete | 82 of 82, 100% | Define instance or static constructor bodies using =>. | ECMA-334 7th edition, clauses 15.11.1, 15.12 |
 | Expression-bodied finalizers | Complete | 28 of 28, 100% | Define finalizer bodies using =>. | ECMA-334 7th edition, clause 15.13 |
 | Generalized async return types | In progress | 15 of 24, 62% | Return task-like types implementing the async builder pattern. | ECMA-334 7th edition, clause 15.15.2 |
 | Local functions | In progress | 25 of 28, 89% | Declare named functions inside another function body. | ECMA-334 7th edition, clause 13.6.4 |
 | Out variable declarations | In progress | 10 of 11, 90% | Declare explicitly or implicitly typed variables within out arguments. | ECMA-334 7th edition, clause 12.17 |
-| Pattern matching in switch statements | In progress | 42 of 43, 97% | Select switch sections using patterns and optional when guards. | ECMA-334 7th edition, clause 13.8.3 |
+| Pattern matching in switch statements | More tests required | 43 of 43, 100% | Select switch sections using patterns and optional when guards. | ECMA-334 7th edition, clause 13.8.3 |
 | Ref locals | Complete | 6 of 6, 100% | Keep references to existing storage in local variables. | ECMA-334 7th edition, clause 13.6.2.4 |
-| Ref returns | In progress | 221 of 233, 94% | Return references to storage from methods, delegates, properties, or indexers. | ECMA-334 7th edition, clauses 15.6.1, 15.7.1, 15.9.1, 20.2, 12.19.1 |
+| Ref returns | In progress | 227 of 233, 97% | Return references to storage from methods, delegates, properties, or indexers. | ECMA-334 7th edition, clauses 15.6.1, 15.7.1, 15.9.1, 20.2, 12.19.1 |
 | Throw expressions | In progress | 7 of 9, 77% | Use throw within supported expression contexts. | ECMA-334 7th edition, clause 12.16 |
 | Tuple conversions | More tests required | 7 of 7, 100% | Convert tuples element by element between compatible tuple types. | ECMA-334 7th edition, clauses 10.2.13, 10.3.6 |
 | Tuple types and expressions | In progress | 26 of 27, 96% | Represent ordered heterogeneous values with optional element names. | ECMA-334 7th edition, clauses 8.3.11, 12.8.6 |
@@ -384,7 +384,7 @@ The last column counts every suite test that runs at that version, whichever fea
 | feature | status | suite tests passed | what it is | specification |
 |---|---|---|---|---|
 | Async Main | In progress | 21 of 28, 75% | Use task-returning Main methods as executable entry points. | ECMA-334 7th edition, clause 7.1 |
-| Default literal expressions | In progress | 6 of 7, 85% | Infer the type of a default value from its context. | ECMA-334 7th edition, clause 12.8.20 |
+| Default literal expressions | Complete | 7 of 7, 100% | Infer the type of a default value from its context. | ECMA-334 7th edition, clause 12.8.20 |
 | Inferred tuple element names | In progress | 13 of 14, 92% | Infer tuple element names from source variables or member accesses. | ECMA-334 7th edition, clause 12.8.6 |
 | Pattern matching with generic type parameters | Complete | 12 of 12, 100% | Match values whose static type is a generic type parameter. | ECMA-334 7th edition, clause 11.2.2 |
 
@@ -393,14 +393,14 @@ The last column counts every suite test that runs at that version, whichever fea
 | feature | status | suite tests passed | what it is | specification |
 |---|---|---|---|---|
 | Conditional ref expressions | In progress | 24 of 30, 80% | Select a reference to storage using a conditional expression. | ECMA-334 7th edition, clause 12.18 |
-| In parameters | In progress | 13 of 17, 76% | Pass values by readonly reference using in. | ECMA-334 7th edition, clause 15.6.2.3 |
+| In parameters | More tests required | 17 of 17, 100% | Pass values by readonly reference using in. | ECMA-334 7th edition, clause 15.6.2.3 |
 | Leading digit separators | Complete | 46 of 46, 100% | Place underscores after binary or hexadecimal integer prefixes. | ECMA-334 7th edition, clause 6.4.5.3 |
 | Non-trailing named arguments | In progress | 11 of 12, 91% | Allow positional arguments after correctly positioned named arguments. | ECMA-334 7th edition, clause 12.6.2.2 |
 | Private protected access | Complete | 38 of 38, 100% | Permit member access only to derived types within the assembly. | ECMA-334 7th edition, clause 7.5.2 |
-| Readonly structs | In progress | 8 of 13, 61% | Declare structs whose instance fields and behavior preserve readonly semantics. | ECMA-334 7th edition, clause 16.2.2 |
-| Ref extension methods | Not yet | 0 of 14, 0% | Pass struct extension-method receivers by writable or readonly reference. | ECMA-334 7th edition, clause 15.6.10 |
+| Readonly structs | Complete | 13 of 13, 100% | Declare structs whose instance fields and behavior preserve readonly semantics. | ECMA-334 7th edition, clause 16.2.2 |
+| Ref extension methods | In progress | 13 of 14, 92% | Pass struct extension-method receivers by writable or readonly reference. | ECMA-334 7th edition, clause 15.6.10 |
 | Ref readonly locals | Complete | 9 of 9, 100% | Keep readonly references to existing storage in local variables. | ECMA-334 7th edition, clause 13.6.2.4 |
-| Ref readonly returns | In progress | 213 of 221, 96% | Return readonly references from methods, delegates, properties, or indexers. | ECMA-334 7th edition, clauses 15.6.1, 15.7.1, 15.9.1, 20.2 |
+| Ref readonly returns | In progress | 217 of 221, 98% | Return readonly references from methods, delegates, properties, or indexers. | ECMA-334 7th edition, clauses 15.6.1, 15.7.1, 15.9.1, 20.2 |
 | Ref structs | In progress | 16 of 17, 94% | Declare stack-confined structs that cannot become ordinary heap objects. | ECMA-334 7th edition, clause 16.2.3 |
 | Stackalloc to Span | Complete | 2 of 2, 100% | Convert stackalloc storage to Span<T> without exposing pointers. | ECMA-334 7th edition, clause 23.9 |
 
@@ -408,18 +408,18 @@ The last column counts every suite test that runs at that version, whichever fea
 
 | feature | status | suite tests passed | what it is | specification |
 |---|---|---|---|---|
-| Attributes on backing fields | In progress | 51 of 55, 92% | Apply field-targeted attributes to auto-property backing fields. | ECMA-334 7th edition, clause 22.3 |
-| Delegate constraints | In progress | 92 of 107, 85% | Allow System.Delegate or MulticastDelegate as generic base-type constraints. | ECMA-334 7th edition, clause 15.2.5 |
-| Enum constraints | In progress | 92 of 107, 85% | Allow System.Enum as a generic base-type constraint. | ECMA-334 7th edition, clause 15.2.5 |
+| Attributes on backing fields | In progress | 54 of 55, 98% | Apply field-targeted attributes to auto-property backing fields. | ECMA-334 7th edition, clause 22.3 |
+| Delegate constraints | In progress | 99 of 107, 92% | Allow System.Delegate or MulticastDelegate as generic base-type constraints. | ECMA-334 7th edition, clause 15.2.5 |
+| Enum constraints | In progress | 99 of 107, 92% | Allow System.Enum as a generic base-type constraint. | ECMA-334 7th edition, clause 15.2.5 |
 | Expression variables in initializers and queries | In progress | 69 of 98, 70% | Allow out variables and patterns in additional initialization and query contexts. | ECMA-334 7th edition, clauses 7.3, 12.20 |
-| Pattern-based fixed statements | In progress | 30 of 41, 73% | Pin types exposing a suitable GetPinnableReference method. | ECMA-334 7th edition, clause 23.7 |
+| Pattern-based fixed statements | In progress | 39 of 41, 95% | Pin types exposing a suitable GetPinnableReference method. | ECMA-334 7th edition, clause 23.7 |
 | Ref for-loop variables | More tests required | 47 of 47, 100% | Declare reference variables in a for loop's initializer. | ECMA-334 7th edition, clauses 13.9.4, 13.6.2 |
-| Ref foreach iteration variables | In progress | 48 of 55, 87% | Iterate using writable or readonly references to collection elements. | ECMA-334 7th edition, clause 13.9.5 |
-| Ref reassignment | In progress | 6 of 10, 60% | Rebind a ref local to reference different storage. | ECMA-334 7th edition, clause 12.21.3 |
+| Ref foreach iteration variables | In progress | 51 of 55, 92% | Iterate using writable or readonly references to collection elements. | ECMA-334 7th edition, clause 13.9.5 |
+| Ref reassignment | In progress | 7 of 10, 70% | Rebind a ref local to reference different storage. | ECMA-334 7th edition, clause 12.21.3 |
 | Stackalloc initializers | Complete | 7 of 7, 100% | Initialize stack-allocated storage using explicit or inferred element lists. | ECMA-334 7th edition, clause 23.9 |
 | Tuple equality operators | In progress | 3 of 9, 33% | Compare tuples element by element with == and !=. | ECMA-334 7th edition, clause 12.12.11 |
-| Unmanaged constraints | In progress | 92 of 107, 85% | Require generic type arguments to be unmanaged types. | ECMA-334 7th edition, clause 15.2.5 |
-| Unpinned fixed buffer indexing | In progress | 6 of 11, 54% | Index fixed buffers through movable receivers without a fixed statement. | ECMA-334 7th edition, clause 23.8.3 |
+| Unmanaged constraints | In progress | 99 of 107, 92% | Require generic type arguments to be unmanaged types. | ECMA-334 7th edition, clause 15.2.5 |
+| Unpinned fixed buffer indexing | More tests required | 11 of 11, 100% | Index fixed buffers through movable receivers without a fixed statement. | ECMA-334 7th edition, clause 23.8.3 |
 
 ## C# 8.0
 
@@ -473,14 +473,14 @@ The last column counts every suite test that runs at that version, whichever fea
 | Logical patterns | No tests yet |  | Combine patterns using and, or, and not. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/patterns3.md) |
 | MemberNotNull attributes | No tests yet |  | Declare member initialization postconditions recognized by nullable flow analysis. | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/csharp/language-reference/attributes/nullable-analysis#helper-methods-membernotnull-and-membernotnullwhen) |
 | Module initializers | No tests yet |  | Run designated static methods before other code in their module. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/module-initializers.md) |
-| Native-sized integers | In progress | 294 of 1,495, 19% | Use nint and nuint for integer arithmetic matching the platform pointer size. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/native-integers.md) |
+| Native-sized integers | More tests required | 1,495 of 1,495, 100% | Use nint and nuint for integer arithmetic matching the platform pointer size. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/native-integers.md) |
 | Parenthesized patterns | No tests yet |  | Group patterns explicitly to control combinator precedence. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/patterns3.md) |
 | Record classes | No tests yet |  | Declare reference types with synthesized equality, printing, and optional positional members. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/records.md) |
 | Relational patterns | No tests yet |  | Match values against ordered comparisons with constants. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/patterns3.md) |
 | SkipLocalsInit attribute | No tests yet |  | Request omission of automatic local-storage initialization through a compiler-recognized attribute. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/skip-localsinit.md) |
 | Static anonymous functions | No tests yet |  | Prevent lambdas and anonymous methods from capturing surrounding state. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/static-anonymous-functions.md) |
 | Target-typed conditional expressions | Complete | 12 of 12, 100% | Convert conditional branches using a shared target type. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/target-typed-conditional-expression.md) |
-| Target-typed new expressions | In progress | 8 of 11, 72% | Omit constructed type names when the target provides the type. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/target-typed-new.md) |
+| Target-typed new expressions | Complete | 11 of 11, 100% | Omit constructed type names when the target provides the type. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/target-typed-new.md) |
 | Top-level statements | No tests yet |  | Write an executable entry point directly at compilation-unit scope. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/top-level-statements.md) |
 | Type patterns | No tests yet |  | Match a type without declaring a pattern variable. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/patterns3.md) |
 | Unconstrained type parameter annotations | In progress | 2 of 3, 66% | Annotate unconstrained generic parameters with ? to describe nullable values. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-9.0/unconstrained-type-parameter-annotations.md) |
@@ -503,7 +503,7 @@ The last column counts every suite test that runs at that version, whichever fea
 | Interpolated string handlers | In progress | 12 of 27, 44% | Build interpolated values through compiler-recognized handler constructors and append methods. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/improved-interpolated-strings.md) |
 | Method-level async builders | No tests yet |  | Override the async builder type for an individual method. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/async-method-builders.md) |
 | Mixed deconstruction declarations and assignments | No tests yet |  | Combine newly declared and existing variables in one deconstruction. | [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/csharp/whats-new/csharp-version-history#c-version-10) |
-| Natural delegate types | In progress | 4 of 13, 30% | Infer delegate types for lambdas and unambiguous method groups without explicit targets. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/lambda-improvements.md) |
+| Natural delegate types | In progress | 5 of 13, 38% | Infer delegate types for lambdas and unambiguous method groups without explicit targets. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/lambda-improvements.md) |
 | Parameterless struct constructors | No tests yet |  | Declare public parameterless instance constructors on structs. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/parameterless-struct-constructors.md) |
 | Record positional fields | No tests yet |  | Use existing fields to represent matching positional record parameters. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/record-structs.md) |
 | Record structs | No tests yet |  | Declare value types with synthesized equality, printing, and optional positional members. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-10.0/record-structs.md) |
@@ -525,7 +525,7 @@ The last column counts every suite test that runs at that version, whichever fea
 | Interpolated raw string literals | Not yet | 0 of 1, 0% | Interpolate raw strings using dollar counts to control brace delimiters. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/raw-string-literal.md) |
 | List patterns | No tests yet |  | Match indexable collections against ordered element patterns. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/list-patterns.md) |
 | Newlines in interpolation expressions | No tests yet |  | Write interpolation expressions across lines inside ordinary interpolated strings. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/new-line-in-interpolation.md) |
-| Numeric IntPtr and UIntPtr | Not yet | 0 of 1, 0% | Treat native integer keywords as aliases for IntPtr and UIntPtr. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/numeric-intptr.md) |
+| Numeric IntPtr and UIntPtr | More tests required | 1 of 1, 100% | Treat native integer keywords as aliases for IntPtr and UIntPtr. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/numeric-intptr.md) |
 | Raw string literals | No tests yet |  | Write strings with flexible quote delimiters and controlled multiline indentation. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/raw-string-literal.md) |
 | Ref fields | No tests yet |  | Store references in fields of ref structs. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/low-level-struct-improvements.md) |
 | Relaxed shift operator requirements | No tests yet |  | Declare shift operators whose right operand has a type other than int. | [proposal](https://github.com/dotnet/csharplang/blob/0df79080bfbd3d0120ad1904ed0a662fd69be6b9/proposals/csharp-11.0/relaxing_shift_operator_requirements.md) |
