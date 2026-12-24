@@ -188,7 +188,7 @@ mod tests {
 
 #[cfg(test)]
 mod systimer_tests {
-    use super::systimer_clock::{counter_from, ticks_to_ms, COUNTER_BITS};
+    use super::systimer_clock::{counter_from, counting_clock, sleep_ms, ticks_to_ms, COUNTER_BITS};
 
     /// The 52-bit count is assembled from a 20-bit high half above a 32-bit low half. The case that
     /// matters is the one a short test never reaches: a count past 2^32, where a wrong shift stops
@@ -232,6 +232,24 @@ mod systimer_tests {
         let full_range_ms = ticks_to_ms((1u64 << COUNTER_BITS) - 1);
         let years = full_range_ms / (1000 * 60 * 60 * 24 * 365);
         assert!(years >= 8, "a 52-bit counter at 16 MHz should span years, got {years}");
+    }
+
+    /// The counting clock is on and comes from the crystal, whatever a boot chain left in its register
+    /// (ESP32-C6 TRM v1.2, Register 8.21: the source is bit 20 and the enable bit 22). Every other bit
+    /// stays as it was.
+    #[test]
+    fn the_counting_clock_is_the_crystals_whatever_was_there() {
+        assert_eq!(counting_clock(0x0040_0000), 0x0040_0000, "the reset value is right already");
+        assert_eq!(counting_clock(0x0010_0000), 0x0040_0000, "off, and the RC oscillator");
+        assert_eq!(counting_clock(0xFFFF_FFFF), 0xFFEF_FFFF, "all but the source's bit");
+    }
+
+    /// A sleep ends by the clock, so on a counter that `install` never saw move it would never end,
+    /// and the board would stop answering its host. It returns at once instead. This host has no
+    /// such timer, so a sleep that read one before it asked would end this test's process.
+    #[test]
+    fn a_sleep_does_not_wait_on_a_counter_that_was_never_seen_moving() {
+        sleep_ms(1_000);
     }
 }
 

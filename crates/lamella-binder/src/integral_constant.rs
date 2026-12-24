@@ -16,8 +16,9 @@ use crate::bound::integer_literal;
 use crate::special::SpecialType;
 use lamella_syntax::ast::{BinaryOperator, Literal, UnaryOperator};
 
-/// The width in bits and the signedness of an integral type's values, with `char` as the unsigned
-/// 16-bit type it is (11.1.4). `None` for every other type.
+/// The width and signedness used to evaluate an integral constant.
+/// Native constants have 32 bits on every target (C# 9.0 proposal,
+/// Native-sized integers, Constants).
 pub(crate) fn layout(ty: SpecialType) -> Option<(u32, bool)> {
     use SpecialType as S;
     Some(match ty {
@@ -25,8 +26,8 @@ pub(crate) fn layout(ty: SpecialType) -> Option<(u32, bool)> {
         S::Byte => (8, false),
         S::Int16 => (16, true),
         S::UInt16 | S::Char => (16, false),
-        S::Int32 => (32, true),
-        S::UInt32 => (32, false),
+        S::Int32 | S::NInt => (32, true),
+        S::UInt32 | S::NUInt => (32, false),
         S::Int64 => (64, true),
         S::UInt64 => (64, false),
         _ => return None,
@@ -50,12 +51,15 @@ pub(crate) fn value(literal: &Literal, ty: SpecialType) -> Option<i128> {
     Some(wrap(i128::from(bits), width, signed))
 }
 
-/// `value` as a constant of the integral type `ty`, wrapped to its width: a `char` is a
-/// [`Literal::Character`], and every other type an integer literal holding the value's low 64 bits.
-/// `None` when `ty` is not integral.
+/// Encode an integral result as a character or an integer. A fixed-width
+/// result wraps to its width. A native result that would wrap must stay
+/// a runtime expression (C# 9.0 proposal, Native-sized integers, Constants).
 pub(crate) fn literal(value: i128, ty: SpecialType) -> Option<Literal> {
     let (width, signed) = layout(ty)?;
     let wrapped = wrap(value, width, signed);
+    if matches!(ty, SpecialType::NInt | SpecialType::NUInt) && wrapped != value {
+        return None;
+    }
     Some(if ty == SpecialType::Char {
         Literal::Character(wrapped as u16)
     } else {
@@ -70,9 +74,17 @@ pub(crate) fn unary(operator: UnaryOperator, operand: i128, result: SpecialType)
     match operator {
         UnaryOperator::Plus => literal(operand, result),
         UnaryOperator::Minus => literal(-operand, result),
+        UnaryOperator::Complement if matches!(result, SpecialType::NInt | SpecialType::NUInt) => None,
         UnaryOperator::Complement => literal(!operand, result),
         _ => None,
     }
+}
+
+/// A native remainder at the signed minimum can have a zero result
+/// but a quotient outside the 32-bit constant range (C# 9.0 proposal,
+/// Native-sized integers, Constants).
+pub(crate) fn native_remainder_overflows(left: i128, right: i128) -> bool {
+    left == i128::from(i32::MIN) && right == -1
 }
 
 /// A binary operator over integral constants (14.7-14.10): `left` and `right` are the operands'
@@ -98,7 +110,25 @@ pub(crate) fn binary(
         Op::Subtract => left - right,
         Op::Multiply => left.wrapping_mul(right),
         Op::Divide => left.checked_div(right)?,
+        Op::Modulo if result == Some(SpecialType::NInt) && native_remainder_overflows(left, right) => {
+            return None;
+        }
         Op::Modulo => left.checked_rem(right)?,
+        Op::LeftShift | Op::RightShift
+            if matches!(result, Some(SpecialType::NInt | SpecialType::NUInt)) =>
+        {
+            let signed = result == Some(SpecialType::NInt);
+            let shift = |width| {
+                let count = (right as u32) & (width - 1);
+                let bits = if operator == Op::LeftShift { left << count } else { left >> count };
+                wrap(bits, width, signed)
+            };
+            let small = shift(32);
+            if small != shift(64) {
+                return None;
+            }
+            small
+        }
         Op::LeftShift | Op::RightShift => {
             let (width, _) = layout(result?)?;
             let count = (right as u32) & (width.max(32) - 1);

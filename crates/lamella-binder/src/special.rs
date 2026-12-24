@@ -1,9 +1,9 @@
-//! The predefined types of C# 1.0 (ECMA-334 1st ed, 4.1.4).
+//! The binder uses these symbols for predefined types and the null literal.
 
 use lamella_syntax::ast::PredefinedType;
 
-/// A predefined (built-in) type of C# 1.0, named by its `System` identity rather
-/// than its keyword (4.1.4).
+/// Each simple type shares a symbol with its framework type (ECMA-334 2nd ed
+/// 11.1.3, Simple types, and C# 11.0 proposal, Numeric IntPtr, 8.3.5 Simple types).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialType {
     /// `bool` -- `System.Boolean`.
@@ -42,6 +42,10 @@ pub enum SpecialType {
     /// no keyword and no `System` identity; it converts implicitly to every reference type
     /// (13.1.6) and is never a value type, so it is never boxed.
     Null,
+    /// The signed native integer (C# 11.0 proposal, Numeric IntPtr, 8.3.5 Simple types).
+    NInt,
+    /// The unsigned native integer (C# 11.0 proposal, Numeric IntPtr, 8.3.5 Simple types).
+    NUInt,
 }
 
 impl SpecialType {
@@ -68,8 +72,9 @@ impl SpecialType {
         }
     }
 
-    /// The C# keyword spelling of the type (`int`, `string`, ...), as it appears
-    /// in diagnostics (4.1.4).
+    /// Returns the spelling used in diagnostics. Simple types have reserved
+    /// names (ECMA-334 2nd ed 11.1.3, Simple types). The native integer names
+    /// are contextual (C# 9.0 proposal, Native-sized integers, Design).
     #[must_use]
     pub fn keyword(self) -> &'static str {
         match self {
@@ -90,10 +95,15 @@ impl SpecialType {
             SpecialType::Object => "object",
             SpecialType::Void => "void",
             SpecialType::Null => "<null>",
+            SpecialType::NInt => "nint",
+            SpecialType::NUInt => "nuint",
         }
     }
 
-    /// The type's namespace and name in the `System` namespace (4.1.4).
+    /// Returns the namespace and name used to look up the framework type.
+    /// Simple types name structures in System (ECMA-334 2nd ed 11.1.3, Simple
+    /// types). The native integer aliases name IntPtr and UIntPtr
+    /// (C# 11.0 proposal, Numeric IntPtr, Summary).
     #[must_use]
     pub fn full_name(self) -> (&'static str, &'static str) {
         let name = match self {
@@ -114,12 +124,15 @@ impl SpecialType {
             SpecialType::Object => "Object",
             SpecialType::Void => "Void",
             SpecialType::Null => "Object",
+            SpecialType::NInt => "IntPtr",
+            SpecialType::NUInt => "UIntPtr",
         };
         ("System", name)
     }
 
-    /// Whether the type is one of the C# numeric types (4.1.4): the integral and
-    /// floating-point types and `decimal`.
+    /// Numeric conversions include integral types, floating-point types and
+    /// `decimal` (ECMA-334 2nd ed 13.1.2, Implicit numeric conversions, and
+    /// C# 9.0 proposal, Native-sized integers, Conversions).
     #[must_use]
     pub fn is_numeric(self) -> bool {
         matches!(
@@ -130,6 +143,8 @@ impl SpecialType {
                 | SpecialType::UInt16
                 | SpecialType::Int32
                 | SpecialType::UInt32
+                | SpecialType::NInt
+                | SpecialType::NUInt
                 | SpecialType::Int64
                 | SpecialType::UInt64
                 | SpecialType::Char
@@ -139,9 +154,9 @@ impl SpecialType {
         )
     }
 
-    /// Whether the type is an integral type (4.1.5): the numeric types other than the
-    /// floating-point ones and `decimal` (so `sbyte`..`ulong` and `char`). The offset of
-    /// pointer arithmetic must be integral.
+    /// The integral types include `char` and the native integers (ECMA-334
+    /// 2nd ed 11.1.4, Integral types, and C# 9.0 proposal, Native-sized
+    /// integers, Design).
     #[must_use]
     pub fn is_integral(self) -> bool {
         self.is_numeric()
@@ -151,9 +166,9 @@ impl SpecialType {
             )
     }
 
-    /// Whether the type is an unsigned integral type (4.1.5): `byte`, `ushort`,
-    /// `uint`, `ulong`, and `char` (16-bit unsigned). These select the `.un` CIL
-    /// forms for division, remainder, right shift, and the relational operators.
+    /// We use the source's signedness when widening a value or checking for
+    /// overflow (ECMA-334 2nd ed 11.1.4, Integral types, and C# 9.0 proposal,
+    /// Native-sized integers, Conversions).
     #[must_use]
     pub fn is_unsigned(self) -> bool {
         matches!(
@@ -161,6 +176,7 @@ impl SpecialType {
             SpecialType::Byte
                 | SpecialType::UInt16
                 | SpecialType::UInt32
+                | SpecialType::NUInt
                 | SpecialType::UInt64
                 | SpecialType::Char
         )

@@ -50,6 +50,12 @@ internal sealed class Samg55GpioDriver : GpioDriver
         Mmio.Write32(c + Samg55PioLayout.PPDDR_OFF, mask);
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         uint c = ControllerBase(pinNumber);

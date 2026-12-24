@@ -1195,6 +1195,9 @@ pub const INTERPRETER_BUILDS: [&str; 2] = ["speed", "size"];
 pub struct InterpreterBuild {
     /// How the board's C# interpreter firmware is optimized: one of [`INTERPRETER_BUILDS`].
     pub optimization: String,
+    /// How many bytes of the board's flash the firmware keeps a deployed program in, when the board's file
+    /// states it. The firmware's linker script sets the window, and this has to be its length.
+    pub program_store: Option<i64>,
 }
 
 /// One position of a connector STANDARD: the join vocabulary two files meet in.
@@ -4273,11 +4276,12 @@ fn build_board(
                     let record = table.interpreter.as_mut().expect("open interpreter record");
                     match (key.as_str(), value) {
                         ("optimization", RawValue::Str(s)) => record.optimization = s.clone(),
+                        ("program_store", RawValue::Int(i)) => record.program_store = Some(i.value),
                         (other, _) => {
                             return Err(err(
                                 *line,
                                 &format!(
-                                    "unexpected csharp_interpreter key '{other}' -- a csharp_interpreter record takes optimization"
+                                    "unexpected csharp_interpreter key '{other}' -- a csharp_interpreter record takes optimization/program_store"
                                 ),
                             ));
                         }
@@ -4602,6 +4606,22 @@ fn build_board(
                 record.optimization,
                 INTERPRETER_BUILDS.join("/")
             ));
+        }
+        if let Some(store) = record.program_store {
+            if store <= 0 {
+                return Err(format!(
+                    "board {}: [csharp_interpreter] states a program store of {store} bytes, which holds no program",
+                    table.board
+                ));
+            }
+            let flash = table.xip_flash();
+            if flash > 0 && store >= flash {
+                return Err(format!(
+                    "board {}: [csharp_interpreter] states a program store of {store} bytes, and its flash holds {flash} \
+                     with the firmware in it",
+                    table.board
+                ));
+            }
         }
     }
     if let Some(record) = &table.stored_settings {
@@ -5215,6 +5235,21 @@ pub fn resolve_board(set: &FamilySet, board: BoardTable) -> Result<ResolvedBoard
                 board.board, region.name, part, part_row.flash
             ));
         }
+    }
+    let store = board.interpreter.as_ref().and_then(|record| record.program_store);
+    if let Some(store) = store.filter(|&store| board.xip_flash() == 0 && store >= part_row.flash) {
+        if part_row.flash <= 0 {
+            return Err(format!(
+                "board {}: [csharp_interpreter] states a program store of {store} bytes, and neither the board nor its part \
+                 states a flash to keep it in",
+                board.board
+            ));
+        }
+        return Err(format!(
+            "board {}: [csharp_interpreter] states a program store of {store} bytes, and its flash holds {} with the firmware \
+             in it",
+            board.board, part_row.flash
+        ));
     }
     for region in &board.memory {
         if !region.controller.is_empty() && set.instances.row(&region.controller).is_none() {
@@ -6137,6 +6172,12 @@ fn spi_rate_range(family: &str, board: &str, plan: Option<&Plan>) -> Result<(i64
         }
         "nrf51" => Ok((125_000, 4_000_000)),
         "nrf52833" => Ok((125_000, 8_000_000)),
+        "esp32c6" => {
+            let xtal = plan.and_then(|plan| plan.rate("xtal_hz")).ok_or_else(|| {
+                format!("{board}: the default plan states no xtal_hz, which an SPI bus's rates divide")
+            })?;
+            Ok((xtal / (16 * 64), xtal))
+        }
         _ => Err(format!("{board}: the {family} family's SPI rates are not stated to this generator")),
     }
 }
@@ -8762,18 +8803,9 @@ fn resolve_uart_esp32c6(
     let name = &binding.instance;
     let base = instances.value(name, "base").ok_or_else(|| format!("{board}: no base for {name}"))?;
 
-    let pcr = set.block("pcr", "").ok_or_else(|| format!("{board}: no pcr block table"))?;
-    let pcr_base = instances
-        .value("pcr", "base")
-        .ok_or_else(|| format!("{board}: no instance row for 'pcr'"))?;
-    let slot_register = |suffix: &str| -> Result<i64, String> {
-        let reg = format!("{}_{suffix}", upper_snake(name));
-        pcr.register(&reg)
-            .map(|r| pcr_base + r.offset.value)
-            .ok_or_else(|| format!("{board}: pcr block has no {reg} slot register (append it, source-cited)"))
-    };
-    let pcr_conf = slot_register("CONF")?;
-    let pcr_sclk_conf = slot_register("SCLK_CONF")?;
+    let slot = upper_snake(name);
+    let pcr_conf = esp32c6_pcr_register(set, board, &format!("{slot}_CONF"))?;
+    let pcr_sclk_conf = esp32c6_pcr_register(set, board, &format!("{slot}_SCLK_CONF"))?;
 
     let io = set.block("io-mux", "").ok_or_else(|| format!("{board}: no io-mux block table"))?;
     let gpio0 = io.register("GPIO0").ok_or_else(|| format!("{board}: io-mux has no GPIO0"))?;
@@ -8837,6 +8869,115 @@ fn resolve_uart_esp32c6(
         io_mux_rx,
         mcu_sel,
         sclk_hz,
+    })
+}
+
+/// The address of one of the ESP32-C6's PCR registers, which hold each module's clocks and its reset.
+fn esp32c6_pcr_register(set: &FamilySet, board: &str, register: &str) -> Result<i64, String> {
+    let pcr = set.block("pcr", "").ok_or_else(|| format!("{board}: no pcr block table"))?;
+    let base =
+        set.instances.value("pcr", "base").ok_or_else(|| format!("{board}: no instance row for 'pcr'"))?;
+    pcr.register(register)
+        .map(|row| base + row.offset.value)
+        .ok_or_else(|| format!("{board}: pcr block has no {register} register (append it, source-cited)"))
+}
+
+/// One resolved ESP32-C6 I2C or SPI binding: its driver's binding, value by value in the order of the
+/// constructor, which every language's constants and the board's bus table are both written from. A line of
+/// the bus is the GPIO that the driver joins to the controller's signal through the GPIO matrix.
+struct EspBusEmission {
+    /// `i2c` or `spi`.
+    kind: &'static str,
+    prefix: String,
+    role: String,
+    instance: String,
+    /// Each value's name, the value, and whether it is an address, which is written in hex.
+    values: Vec<(&'static str, i64, bool)>,
+}
+
+impl EspBusEmission {
+    /// The binding's constants, each by its name after the binding's prefix.
+    fn constants(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        self.values.iter().map(|&(name, value, address)| {
+            (name, if address { format!("0x{value:X}") } else { value.to_string() })
+        })
+    }
+}
+
+/// The rate of the crystal whose cycles the ESP32-C6's I2C driver counts: the one its datasheet gives the chip.
+const ESP32C6_XTAL_HZ: i64 = 40_000_000;
+
+fn resolve_bus_esp32c6(
+    set: &FamilySet,
+    resolved: &ResolvedBoard,
+    binding: &Binding,
+) -> Result<EspBusEmission, String> {
+    let board = &resolved.board.board;
+    let base = set
+        .instances
+        .value(&binding.instance, "base")
+        .ok_or_else(|| format!("{board}: no base for {}", binding.instance))?;
+    let line = |signal: &str| -> Result<i64, String> {
+        let (_, pin) = binding
+            .pins
+            .iter()
+            .find(|(name, _)| name == signal)
+            .ok_or_else(|| format!("{board}: {} binding '{}' needs a {signal} pin", binding.kind, binding.role))?;
+        let cell = set.pin_row_for(&pin.pin, &binding.function, &binding.instance).ok_or_else(|| {
+            format!(
+                "{board}: {} binding '{}' claims {} function {} for {} but pins.toml has no such row",
+                binding.kind, binding.role, pin.pin, binding.function, binding.instance
+            )
+        })?;
+        if cell.signal != signal {
+            return Err(format!(
+                "{board}: {} binding '{}' routes {} to pin-map signal {}, expected {signal}",
+                binding.kind, binding.role, pin.pin, cell.signal
+            ));
+        }
+        logical_pin(&set.family, board, &pin.pin)
+    };
+    let pcr = |register: &str| esp32c6_pcr_register(set, board, register);
+    let plan = resolved.board.default_plan().expect("validated: exactly one default plan");
+    let xtal_hz = plan.rate("xtal_hz").ok_or_else(|| format!("{board}: plan '{}' states no xtal_hz", plan.name))?;
+
+    let (kind, values) = if binding.kind == "i2c" {
+        if xtal_hz != ESP32C6_XTAL_HZ {
+            return Err(format!(
+                "{board}: plan '{}' runs from a crystal of {xtal_hz} Hz, and the I2C driver counts in cycles of 40 MHz",
+                plan.name
+            ));
+        }
+        let values = vec![
+            ("BASE", base, true),
+            ("PCR_CONF", pcr("I2C_CONF")?, true),
+            ("PCR_SCLK_CONF", pcr("I2C_SCLK_CONF")?, true),
+            ("SDA", line("sda")?, false),
+            ("SCL", line("scl")?, false),
+        ];
+        ("i2c", values)
+    } else {
+        if binding.pins.iter().any(|(signal, _)| signal == "cs") {
+            line("cs")?;
+        }
+        let slot = upper_snake(&binding.instance);
+        let values = vec![
+            ("BASE", base, true),
+            ("PCR_CONF", pcr(&format!("{slot}_CONF"))?, true),
+            ("PCR_CLKM_CONF", pcr(&format!("{slot}_CLKM_CONF"))?, true),
+            ("SCK", line("sck")?, false),
+            ("MOSI", line("mosi")?, false),
+            ("MISO", line("miso")?, false),
+            ("MODULE_HZ", xtal_hz, false),
+        ];
+        ("spi", values)
+    };
+    Ok(EspBusEmission {
+        kind,
+        prefix: upper_snake(&binding.role),
+        role: binding.role.clone(),
+        instance: binding.instance.clone(),
+        values,
     })
 }
 
@@ -10177,6 +10318,7 @@ struct BoardEmissions {
     sercom_uarts: Vec<UartEmission>,
     rp_uarts: Vec<RpUartEmission>,
     esp_uarts: Vec<EspUartEmission>,
+    esp_buses: Vec<EspBusEmission>,
     sam3x_uarts: Vec<Sam3xUartEmission>,
     st_uarts: Vec<StUartEmission>,
     st_interrupts: Vec<StInterruptEmission>,
@@ -10286,9 +10428,9 @@ fn resolve_chip_selects(set: &FamilySet, resolved: &ResolvedBoard, binding: &Bin
 }
 
 /// The number a family's GPIO driver gives `pin` -- the logical numbering each driver's `LogicalPin`
-/// composes from a port base and an index: GPIO n on the RP2350; port * 32 + index on the nRF
-/// families, whose `P<port>.<index>` ports are 32 pins wide, and on the SAM D21, whose PORT groups
-/// are too; and port * 16 + index on the ST families, whose ports are 16 pins wide.
+/// composes from a port base and an index: GPIO n on the RP2350 and the ESP32-C6; port * 32 + index on
+/// the nRF families, whose `P<port>.<index>` ports are 32 pins wide, and on the SAM D21, whose PORT
+/// groups are too; and port * 16 + index on the ST families, whose ports are 16 pins wide.
 ///
 /// The family decides, never the spelling alone. `split_pin` reads the RP2350's `GP7` and an ST
 /// part's `PG7` as the same port and index, and they are pins 7 and 103. A family with no arm here
@@ -10301,7 +10443,7 @@ fn logical_pin(family: &str, board: &str, pin: &str) -> Result<i64, String> {
         port.is_ascii_lowercase().then(|| i64::from(u32::from(port) - u32::from('a')) * width + index)
     };
     let numbered = match family {
-        "rp2350" => (port == 'g').then_some(index),
+        "rp2350" | "esp32c6" => (port == 'g').then_some(index),
         "nrf51" | "nrf52833" => port.to_digit(10).map(|port| i64::from(port) * 32 + index),
         "samd21" => group(32),
         _ if family.starts_with("stm32") => group(16),
@@ -10347,6 +10489,7 @@ fn resolve_board_emissions(set: &FamilySet, resolved: &ResolvedBoard) -> Result<
         sercom_uarts: Vec::new(),
         rp_uarts: Vec::new(),
         esp_uarts: Vec::new(),
+        esp_buses: Vec::new(),
         sam3x_uarts: Vec::new(),
         st_uarts: Vec::new(),
         st_interrupts: Vec::new(),
@@ -10398,6 +10541,7 @@ fn resolve_board_emissions(set: &FamilySet, resolved: &ResolvedBoard) -> Result<
                 match set.family.as_str() {
                     "samd21" => emissions.sercom_spis.push(resolve_spi(set, resolved, binding)?),
                     "rp2350" => emissions.pl022_spis.push(resolve_spi_pl022(set, resolved, binding)?),
+                    "esp32c6" => emissions.esp_buses.push(resolve_bus_esp32c6(set, resolved, binding)?),
                     "stm32l476" | "stm32f091" | "stm32f7" | "stm32f42x" => {
                         emissions.st_spis.push(resolve_spi_stm32(set, resolved, binding)?);
                     }
@@ -10418,6 +10562,7 @@ fn resolve_board_emissions(set: &FamilySet, resolved: &ResolvedBoard) -> Result<
                     emissions.nrf_twis.push(resolve_i2c_nrf(set, resolved, binding)?)
                 }
                 "rp2350" => emissions.dw_i2cs.push(resolve_i2c_dw(set, resolved, binding)?),
+                "esp32c6" => emissions.esp_buses.push(resolve_bus_esp32c6(set, resolved, binding)?),
                 "stm32l476" | "stm32f091" | "stm32f7" => {
                     emissions.st_i2cs.push(resolve_i2c_stm32(set, resolved, binding)?);
                 }
@@ -10537,6 +10682,7 @@ pub fn emit_board_csharp(
         sercom_uarts: uarts,
         rp_uarts,
         esp_uarts,
+        esp_buses,
         sam3x_uarts,
         st_uarts,
         st_interrupts,
@@ -10694,6 +10840,14 @@ pub fn emit_board_csharp(
         push_const(&mut out, "uint", &format!("{p}_IO_MUX_RX"), &format!("0x{:X}", uart.io_mux_rx));
         push_const(&mut out, "uint", &format!("{p}_MCU_SEL"), &uart.mcu_sel.to_string());
         push_const(&mut out, "uint", &format!("{p}_SCLK_HZ"), &uart.sclk_hz.to_string());
+    }
+
+    for bus in &esp_buses {
+        let p = &bus.prefix;
+        out.push_str(&format!("\n        // -- {p}: an esp32c6 {} binding descriptor, its lines as GPIO numbers --\n", bus.kind));
+        for (name, value) in bus.constants() {
+            push_const(&mut out, "uint", &format!("{p}_{name}"), &value);
+        }
     }
 
     for uart in &sam3x_uarts {
@@ -12022,6 +12176,7 @@ pub fn emit_board_rust(
         sercom_uarts: uarts,
         rp_uarts,
         esp_uarts,
+        esp_buses,
         sam3x_uarts,
         st_uarts,
         st_interrupts,
@@ -12170,6 +12325,14 @@ pub fn emit_board_rust(
         push_rust_const(&mut out, "u32", &format!("{p}_IO_MUX_RX"), &format!("0x{:X}", uart.io_mux_rx));
         push_rust_const(&mut out, "u32", &format!("{p}_MCU_SEL"), &uart.mcu_sel.to_string());
         push_rust_const(&mut out, "u32", &format!("{p}_SCLK_HZ"), &uart.sclk_hz.to_string());
+    }
+
+    for bus in &esp_buses {
+        let p = &bus.prefix;
+        out.push_str(&format!("\n// -- {p}: an esp32c6 {} binding descriptor, its lines as GPIO numbers --\n", bus.kind));
+        for (name, value) in bus.constants() {
+            push_rust_const(&mut out, "u32", &format!("{p}_{name}"), &value);
+        }
     }
 
     for uart in &sam3x_uarts {
@@ -12838,6 +13001,7 @@ pub fn emit_board_swift(
         sercom_uarts: uarts,
         rp_uarts,
         esp_uarts,
+        esp_buses,
         sam3x_uarts,
         st_uarts,
         st_interrupts,
@@ -12988,6 +13152,14 @@ pub fn emit_board_swift(
         push_swift_const(&mut out, "UInt32", &format!("{p}_IO_MUX_RX"), &format!("0x{:X}", uart.io_mux_rx));
         push_swift_const(&mut out, "UInt32", &format!("{p}_MCU_SEL"), &uart.mcu_sel.to_string());
         push_swift_const(&mut out, "UInt32", &format!("{p}_SCLK_HZ"), &uart.sclk_hz.to_string());
+    }
+
+    for bus in &esp_buses {
+        let p = &bus.prefix;
+        out.push_str(&format!("\n    // -- {p}: an esp32c6 {} binding descriptor, its lines as GPIO numbers --\n", bus.kind));
+        for (name, value) in bus.constants() {
+            push_swift_const(&mut out, "UInt32", &format!("{p}_{name}"), &value);
+        }
     }
 
     for uart in &sam3x_uarts {
@@ -13447,6 +13619,7 @@ pub fn emit_board_python(
         sercom_uarts,
         rp_uarts,
         esp_uarts,
+        esp_buses,
         sam3x_uarts,
         st_uarts,
         st_interrupts,
@@ -13586,6 +13759,14 @@ pub fn emit_board_python(
                 ("sclk_hz".to_string(), uart.sclk_hz.to_string()),
             ],
         ));
+    }
+    for bus in &esp_buses {
+        let mut rows = vec![
+            ("kind".to_string(), format!("\"{}\"", bus.kind)),
+            ("instance".to_string(), format!("\"{}\"", bus.instance)),
+        ];
+        rows.extend(bus.constants().map(|(name, value)| (name.to_lowercase(), value)));
+        roles.push((&bus.role, rows));
     }
     for uart in &sam3x_uarts {
         let mut rows = vec![
@@ -15323,7 +15504,7 @@ pub const BUS_KIND_SPI: u32 = 3;
 /// The families whose `System.Device.Gpio` build carries their drivers. A row's words are what
 /// one of those drivers is constructed from, so a board of any other family has no table, and an
 /// image built for it answers that it has none.
-pub const BUS_TABLE_FAMILIES: &[&str] = &["rp2350", "stm32f7", "stm32f769", "stm32u5a5"];
+pub const BUS_TABLE_FAMILIES: &[&str] = &["esp32c6", "rp2350", "stm32f7", "stm32f769", "stm32u5a5"];
 
 /// The generated file, beside a board's other generated Rust, that holds its bus table.
 pub const BUS_TABLE_FILE: &str = "bus_table.rs";
@@ -15342,6 +15523,7 @@ pub fn bus_table(set: &FamilySet, board: &ResolvedBoard) -> Result<Vec<u32>, Str
     let mut rows = match set.family.as_str() {
         "rp2350" => rp2350_bus_rows(set, board)?,
         "stm32f7" | "stm32f769" | "stm32u5a5" => vec![(BUS_KIND_GPIO, 0, stm32_gpio_words(set, board)?)],
+        "esp32c6" => esp32c6_bus_rows(set, board)?,
         other => {
             return Err(format!(
                 "{id}: family '{other}' has no bus table, because its System.Device.Gpio build carries no drivers"
@@ -15492,6 +15674,81 @@ fn stm32_gpio_words(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<u32
         words.extend(input_only);
     }
     Ok(words)
+}
+
+/// The ESP32-C6's rows: its GPIO controller's, and one for each I2C and each SPI bus, read from the same
+/// emissions the board's constants are rendered from. An SPI row ends with the bus's chip selects, counted
+/// and then listed.
+fn esp32c6_bus_rows(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<BusRow>, String> {
+    let id = &resolved.board.board;
+    let emissions = resolve_board_emissions(set, resolved)?;
+    let mut rows = vec![(BUS_KIND_GPIO, 0, esp32c6_gpio_words(set, resolved)?)];
+    for bus in &emissions.esp_buses {
+        let mut values: Vec<i64> = bus.values.iter().map(|&(_, value, _)| value).collect();
+        let mut kind = BUS_KIND_I2C;
+        if bus.kind == "spi" {
+            kind = BUS_KIND_SPI;
+            let table = emissions.chip_selects.iter().find(|table| table.prefix == bus.prefix);
+            let selects = table.map(|table| table.pins.as_slice()).unwrap_or_default();
+            values.push(selects.len() as i64);
+            values.extend(selects);
+        }
+        rows.push((kind, bus_number(id, &bus.instance)?, bus_words(id, &bus.prefix, &values)?));
+    }
+    Ok(rows)
+}
+
+/// An ESP32-C6 board's GPIO row, the two words the chip's GPIO driver is constructed from, GPIO0 in
+/// bit 0 of each: the pads the part's package bonds, from the part's whole pad set, and the pads the
+/// board keeps from a program. It keeps the pads the part reserves (the chip boots from a flash outside
+/// it), the pins of its default carrier's binding and every line that it or its module marks `reserved`, the USB
+/// pads that carry the link among them, with the second pad that the board wires to such a line.
+///
+/// # Errors
+/// When the part does not state its whole pad set, when a pad is no GPIO line of the chip, or when the
+/// board keeps a pad that the package does not bond.
+fn esp32c6_gpio_words(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<u32>, String> {
+    let id = &resolved.board.board;
+    let part = set
+        .parts
+        .rows
+        .iter()
+        .find(|row| row.part == resolved.part)
+        .ok_or_else(|| format!("{id}: part '{}' is not in parts.toml", resolved.part))?;
+    if !part.pins_complete {
+        return Err(format!(
+            "{id}: part '{}' does not state its whole pad set, and the GPIO row marks every pad the package bonds",
+            resolved.part
+        ));
+    }
+    let line = |pin: &str| match split_pin(pin) {
+        Some(('g', index @ 0..=30)) if pin == format!("GPIO{index}") => Ok(1u32 << index),
+        _ => Err(format!("{id}: '{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")),
+    };
+    let mut bonded = 0u32;
+    for pin in expand_part_pins(id, &part.pins)? {
+        bonded |= line(&pin)?;
+    }
+    let carrier = resolved.bindings.iter().filter(|binding| binding.role == resolved.board.carrier.role);
+    let lines = resolved.board.devices.iter().chain(resolved.module_pins.iter());
+    let pins = part
+        .reserved
+        .iter()
+        .map(|(pin, _)| pin.as_str())
+        .chain(carrier.flat_map(|binding| binding.pins.iter().map(|(_, pin)| pin.pin.as_str())))
+        .chain(lines.filter(|line| line.reserved).flat_map(|line| {
+            let twin = Some(line.twin.as_str()).filter(|twin| !twin.is_empty());
+            std::iter::once(line.pin.as_str()).chain(twin)
+        }));
+    let mut kept = 0u32;
+    for pin in pins {
+        let pad = line(pin)?;
+        if bonded & pad == 0 {
+            return Err(format!("{id}: the board keeps {pin}, which part '{}' does not bond", resolved.part));
+        }
+        kept |= pad;
+    }
+    Ok(vec![bonded, kept])
 }
 
 /// What `TargetBoard` asks of the board's PWM lines: whether the board keeps a line for itself, and a
@@ -15952,6 +16209,7 @@ value = 0x2
     fn a_chip_select_is_numbered_by_its_family() {
         assert_eq!(logical_pin("rp2350", "b", "GP17"), Ok(17));
         assert_eq!(logical_pin("rp2350", "b", "GP7"), Ok(7));
+        assert_eq!(logical_pin("esp32c6", "b", "GPIO17"), Ok(17));
         assert_eq!(logical_pin("stm32f42x", "b", "PG7"), Ok(6 * 16 + 7));
         assert_eq!(logical_pin("stm32f42x", "b", "PC1"), Ok(2 * 16 + 1));
         assert_eq!(logical_pin("samd21", "b", "PA05"), Ok(5));
@@ -17779,6 +18037,23 @@ resolution_bits = "16..20, depending only on the oversampling setting"
         assert_eq!(pico2_w_with(&INTERPRETER.replace("speed", "size")).unwrap().interpreter.unwrap().optimization, "size");
     }
 
+    /// A board may say how much of its flash the firmware keeps a deployed program in. The flash holds the
+    /// firmware too, so a store as large as the flash is refused, and so is one that holds nothing.
+    #[test]
+    fn a_board_may_state_the_flash_its_firmware_keeps_a_program_in() {
+        let stated = |bytes: &str| pico2_w_with(&format!("{INTERPRETER}program_store = {bytes}\n"));
+        assert_eq!(pico2_w_with(INTERPRETER).unwrap().interpreter.unwrap().program_store, None);
+        assert_eq!(stated("0x100000").unwrap().interpreter.unwrap().program_store, Some(0x10_0000));
+        for (bytes, expected) in [
+            ("0", "a program store of 0 bytes"),
+            ("0x400000", "a program store of 4194304 bytes, and its flash holds 4194304 with the firmware in it"),
+            ("\"1M\"", "unexpected csharp_interpreter key 'program_store'"),
+        ] {
+            let error = stated(bytes).expect_err(expected);
+            assert!(error.contains(expected), "{expected:?} in {error:?}");
+        }
+    }
+
     #[test]
     fn an_interpreter_record_that_cannot_be_checked_or_says_nothing_is_refused() {
         let cases = [
@@ -17876,6 +18151,149 @@ resolution_bits = "16..20, depending only on the oversampling setting"
             let error = pico2_w_settings_with(&format!("{SETTINGS}{region}")).expect_err(expected);
             assert!(error.contains(expected), "{expected:?} in {error:?}");
         }
+    }
+
+    /// A board on a chip with flash of its own states no flash region, so its program store is held against the
+    /// chip's flash: it has to be smaller, because the firmware is in there too. A board that states no flash region on a
+    /// chip without flash has nothing to keep a store in.
+    #[test]
+    fn a_program_store_is_smaller_than_the_chips_own_flash() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let f7 = load_family(&repo, "stm32f7").expect("the stm32f7 family loads");
+        let file = crate::boards::board_dir(&repo, "st-stm32f746g-disco").join("board.toml");
+        let Strata::Board(table) = parse(&read(&file).expect("reads")).expect("parses") else {
+            panic!("the F746 Discovery kit is a board")
+        };
+        let resolve = |store: i64| {
+            let mut table = table.clone();
+            table.interpreter = Some(InterpreterBuild { program_store: Some(store), ..InterpreterBuild::default() });
+            resolve_board(&f7, table).map(|_| ())
+        };
+        assert_eq!(resolve(0xF_FFFF), Ok(()));
+        let refused = resolve(0x10_0000).expect_err("a store as large as the flash");
+        assert!(refused.contains("a program store of 1048576 bytes, and its flash holds 1048576 with the firmware in it"), "{refused}");
+
+        let (c6, board) = devkitc_1();
+        let mut table = board.board.clone();
+        table.memory.clear();
+        table.interpreter = Some(InterpreterBuild { program_store: Some(0x10_0000), ..InterpreterBuild::default() });
+        let refused = resolve_board(&c6, table).map(|_| ()).expect_err("a store without a flash");
+        assert!(refused.contains("a program store of 1048576 bytes, and neither the board nor its part states a flash"), "{refused}");
+    }
+
+    /// An ESP32-C6 board's GPIO row is two words, GPIO0 in bit 0 of each: the pads the part's package
+    /// bonds, and the pads the board keeps from a program. On the DevKitC-1 those are the seven pads of
+    /// the flash the chip boots from and the two USB pads that carry the link. A line that the board's module
+    /// reserves is kept as well, with the second pad that the board wires to it. A kept pad that the package does not
+    /// bond is refused, and so is a pin that is spelled as another chip's is, or in any way but one.
+    #[test]
+    fn an_esp32_c6_boards_gpio_row_is_the_pads_bonded_and_the_pads_kept() {
+        let (c6, board) = devkitc_1();
+        let words = bus_table(&c6, &board).expect("its bus table");
+        // The chip has 31 lines, and GPIO14 has no pin in the QFN40 package.
+        let bonded = 0x7FFF_FFFF & !(1 << 14);
+        let kept = 0x7F00_0000 | 1 << 12 | 1 << 13;
+        assert_eq!(words[4..9], [BUS_KIND_GPIO, 0, 2, bonded, kept]);
+
+        let mut wrong = board.clone();
+        wrong.board.devices.iter_mut().find(|device| device.name == "usb_dm").expect("the USB row").pin = String::from("GPIO14");
+        let refused = bus_table(&c6, &wrong).expect_err("a kept pad that is not bonded");
+        assert!(refused.contains("the board keeps GPIO14, which part 'esp32c6' does not bond"), "{refused}");
+
+        for pin in ["PA12", "P0.12", "GP12", "PG12", "GPIO+12", "GPIO012"] {
+            let mut wrong = board.clone();
+            wrong.board.devices.iter_mut().find(|device| device.name == "usb_dm").expect("the USB row").pin = String::from(pin);
+            let refused = bus_table(&c6, &wrong).expect_err("a pin of another chip's");
+            assert!(refused.contains(&format!("'{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")), "{refused}");
+        }
+
+        let mut module = board.clone();
+        let line = |name: &str, pin: &str, reserved: bool| ControlPin {
+            name: String::from(name),
+            pin: String::from(pin),
+            active: String::from("none"),
+            reserved,
+            ..ControlPin::default()
+        };
+        module.module_pins = vec![line("radio_select", "GPIO5", true), line("free", "GPIO6", false)];
+        let words = bus_table(&c6, &module).expect("its bus table");
+        assert_eq!(words[8], kept | 1 << 5, "the module's reserved line, and not its other one");
+        module.module_pins[0].twin = String::from("GPIO7");
+        module.module_pins[1].twin = String::from("GPIO8");
+        let words = bus_table(&c6, &module).expect("its bus table");
+        assert_eq!(words[8], kept | 1 << 5 | 1 << 7, "both pads of the reserved line");
+    }
+
+    /// The ESP32-C6's family and its one board, the ESP32-C6-DevKitC-1.
+    fn devkitc_1() -> (FamilySet, ResolvedBoard) {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let c6 = load_family(&repo, "esp32c6").expect("the esp32c6 family loads");
+        let file = crate::boards::board_dir(&repo, "espressif-esp32-c6-devkitc-1").join("board.toml");
+        let Strata::Board(table) = parse(&read(&file).expect("reads")).expect("parses") else {
+            panic!("the DevKitC-1 is a board")
+        };
+        let board = resolve_board(&c6, table).expect("the DevKitC-1 resolves");
+        (c6, board)
+    }
+
+    /// An ESP32-C6 board's I2C row is its driver's binding, in the order of its constructor: the controller,
+    /// the two registers of its clocks and its reset, and the GPIO lines of SDA and SCL. The DevKitC-1's bus 0
+    /// is on GPIO23 and GPIO22. A line that the pin map joins to the other signal is refused, and so is a
+    /// crystal of another rate than the one whose cycles the driver counts.
+    #[test]
+    fn an_esp32_c6_boards_i2c_row_is_its_drivers_binding() {
+        let (c6, board) = devkitc_1();
+        let words = bus_table(&c6, &board).expect("its bus table");
+        assert_eq!(words[9..17], [BUS_KIND_I2C, 0, 5, 0x6000_4000, 0x6009_6020, 0x6009_6024, 23, 22]);
+
+        let mut swapped = board.clone();
+        let i2c = swapped.bindings.iter_mut().find(|binding| binding.role == "i2c0").expect("the I2C binding");
+        for (signal, pin) in &mut i2c.pins {
+            pin.pin = String::from(if signal == "sda" { "GPIO22" } else { "GPIO23" });
+        }
+        let refused = bus_table(&c6, &swapped).expect_err("the two lines the other way round");
+        assert!(refused.contains("routes GPIO22 to pin-map signal scl, expected sda"), "{refused}");
+
+        let mut slower = board;
+        for plan in &mut slower.board.plans {
+            for (_, hz) in &mut plan.rates {
+                *hz = 26_000_000;
+            }
+        }
+        let refused = bus_table(&c6, &slower).expect_err("a crystal of 26 MHz");
+        assert!(refused.contains("runs from a crystal of 26000000 Hz, and the I2C driver counts in cycles of 40 MHz"), "{refused}");
+    }
+
+    /// An ESP32-C6 board's SPI row is its driver's binding, in the order of its constructor: the controller,
+    /// the two registers of its clocks and its reset, the GPIO lines of SCK, MOSI and MISO, the rate that the
+    /// driver divides, and the bus's chip selects, counted and then listed. The DevKitC-1's bus is the block
+    /// that the chip calls SPI2, on GPIO21, GPIO19 and GPIO20, with GPIO18 as its one chip select. Its slowest
+    /// clock is the crystal's divided by 16 times 64, and its fastest the crystal's own.
+    #[test]
+    fn an_esp32_c6_boards_spi_row_is_its_drivers_binding() {
+        let (c6, board) = devkitc_1();
+        let words = bus_table(&c6, &board).expect("its bus table");
+        assert_eq!(words[3], 3, "the GPIO controller, one I2C bus and one SPI bus");
+        assert_eq!(
+            words[17..],
+            [BUS_KIND_SPI, 2, 9, 0x6008_1000, 0x6009_60C0, 0x6009_60C4, 21, 19, 20, 40_000_000, 1, 18]
+        );
+        let facts = target_board_facts(&c6, &board).expect("its facts");
+        let [bus] = &facts.spi[..] else { panic!("one SPI bus: {} are listed", facts.spi.len()) };
+        assert_eq!((bus.number, bus.sck, bus.mosi, bus.miso), (2, Some(21), Some(19), Some(20)));
+        assert_eq!((&bus.selects[..], bus.min_hz, bus.max_hz), (&[18][..], 39_062, 40_000_000));
+
+        let mut swapped = board;
+        let spi = swapped.bindings.iter_mut().find(|binding| binding.role == "spi2").expect("the SPI binding");
+        for (signal, pin) in &mut spi.pins {
+            match signal.as_str() {
+                "mosi" => pin.pin = String::from("GPIO20"),
+                "miso" => pin.pin = String::from("GPIO19"),
+                _ => {}
+            }
+        }
+        let refused = bus_table(&c6, &swapped).expect_err("the two data lines the other way round");
+        assert!(refused.contains("routes GPIO20 to pin-map signal miso, expected mosi"), "{refused}");
     }
 
     /// The NUCLEO-U5A5ZJ-Q holds PC13, its user button, to input, so its GPIO row has a second half, one

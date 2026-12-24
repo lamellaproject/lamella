@@ -219,11 +219,10 @@ const MAX_BLOCK_MS: u64 = 16;
 ///
 /// This spin's exit condition is the clock itself, so a counter [`install`] found not running would
 /// hold the core here forever and the board would stop answering its host -- the loudest possible
-/// consequence of the quietest possible fault. With no live clock it returns at once, degrading to
-/// the no-clock-installed behavior the runtime already defines: the deadline has already passed and
-/// the sleep returns immediately. The program runs at the wrong speed, which is bad, and it does so
-/// while remaining reachable, which is what makes it recoverable. `Capabilities::MONOTONIC_CLOCK` is
-/// what tells a host which of the two it is talking to.
+/// consequence of the quietest possible fault. With no live clock it returns at once. The program's own
+/// sleep still does not end, because the interpreter asks the clock again before it wakes a thread. But
+/// it serves the link each time round, so the board stays reachable, which is what makes it recoverable.
+/// `Capabilities::MONOTONIC_CLOCK` is what tells a host which of the two it is talking to.
 ///
 /// It spins rather than stopping the core, as `systimer_clock` and the SysTick fold do.
 pub fn sleep_ms(millis: u64) {

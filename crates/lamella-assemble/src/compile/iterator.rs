@@ -32,13 +32,12 @@ pub(super) fn queue_iterator(
     body: BoundStmt,
     flags: u16,
     sites: Vec<crate::lambdalower::LoweredLambda>,
-    display: Option<crate::lambdalower::DisplayClass>,
-    structs: Vec<crate::lambdalower::DisplayClass>,
+    displays: Vec<crate::lambdalower::DisplayClass>,
 ) -> Result<Token, EmitError> {
     // The iterator needs the closure members before its body can refer
     // to them. Queue only those members here. The code that allocates
     // the display stays in the body so each traversal gets its own.
-    if !sites.is_empty() || display.is_some() || !structs.is_empty() {
+    if !sites.is_empty() || !displays.is_empty() {
         tokens.pending_lambdas.push(PendingLambda {
             stub_token: None,
             body: BoundStmt {
@@ -46,8 +45,7 @@ pub(super) fn queue_iterator(
                 span: body.span,
             },
             sites,
-            display,
-            structs,
+            displays,
             prologue: None,
             enclosing: enclosing.clone(),
             name: Box::from(name),
@@ -422,6 +420,7 @@ impl IteratorEmitter<'_> {
             owner,
             interface,
             slot,
+            &[],
             &[],
             &[],
             result,

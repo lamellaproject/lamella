@@ -1,0 +1,88 @@
+# BLOCK layout: the ESP32-C6's general-purpose SPI controller (GP-SPI2), as a master that moves its data
+# through its own buffer. Offsets are instance-base-relative; the instance's base lives in ../instances.toml.
+# Its bus clock, its reset and its module clock are in the PCR block (blocks/pcr.toml), and its lines reach
+# the pads through the GPIO matrix.
+#
+# The chip's other two SPI controllers serve its flash.
+
+[table]
+kind = "block"
+family = "esp32c6"
+block = "spi"
+sources = ["ESP32-C6 TRM v1.2 ch 28 (SPI Controller)", "espressif/svd esp32c6.svd (bit positions)"]
+notes = [
+    "The registers live in the APB clock domain and the controller in its module clock's, so a configuration takes effect once CMD.UPDATE is written after it (Register 28.1).",
+    "A transfer sends the first MS_DATA_BITLEN + 1 bits of W0 to W15, byte 0 in W0's lowest byte. In full duplex (USER.DOUTDIN) each byte that arrives goes to the place of the byte that went out. The buffer holds 64 bytes (28.5.5.1 and 28.5.8.3).",
+    "The clock: f_spi = f_module / ((CLKDIV_PRE + 1) * (CLKCNT_N + 1)), or f_module itself with CLK_EQU_SYSCLK (28.7).",
+    "The mode of a master, as CK_IDLE_EDGE and CK_OUT_EDGE: 0 and 0 in mode 0, 0 and 1 in mode 1, 1 and 1 in mode 2, 1 and 0 in mode 3 (Table 28.7-1).",
+    "The SVD has the module clock's enable and its source in this block. The TRM has neither here (Register 28.13) and puts both in the PCR block (28.7).",
+]
+
+[registers.CMD]
+offset = 0x0
+width = 32
+fields = { UPDATE = [23, 1], USR = [24, 1] }
+notes = "UPDATE takes the configuration over. USR starts a transfer, and the controller clears it when the transfer is done."
+
+[registers.CTRL]
+offset = 0x8
+width = 32
+fields = { Q_POL = [18, 1], D_POL = [19, 1], HOLD_POL = [20, 1], WP_POL = [21, 1], RD_BIT_ORDER = [23, 2], WR_BIT_ORDER = [25, 2] }
+notes = "The two orders: 0 = the most significant bit first, 1 = the least significant bit first. The four POL bits are the idle levels of the data lines, 1 at reset."
+
+[registers.CLOCK]
+offset = 0xC
+width = 32
+fields = { CLKCNT_L = [0, 6], CLKCNT_H = [6, 6], CLKCNT_N = [12, 6], CLKDIV_PRE = [18, 4], CLK_EQU_SYSCLK = [31, 1] }
+notes = "As a master CLKCNT_L equals CLKCNT_N, and CLKCNT_H is (CLKCNT_N + 1) / 2 - 1, rounded down, for an even clock."
+
+[registers.USER]
+offset = 0x10
+width = 32
+fields = { DOUTDIN = [0, 1], CS_HOLD = [6, 1], CS_SETUP = [7, 1], CK_OUT_EDGE = [9, 1], USR_MISO_HIGHPART = [24, 1], USR_MOSI_HIGHPART = [25, 1], USR_MOSI = [27, 1], USR_MISO = [28, 1], USR_DUMMY = [29, 1], USR_ADDR = [30, 1], USR_COMMAND = [31, 1] }
+notes = "Each USR bit adds its phase to a transfer. At reset the command phase is on."
+
+[registers.MS_DLEN]
+offset = 0x1C
+width = 32
+fields = { MS_DATA_BITLEN = [0, 18] }
+notes = "The transfer's bits, less one: a whole number of bytes (28.5.8)."
+
+[registers.MISC]
+offset = 0x20
+width = 32
+fields = { CS_DIS = [0, 6], CK_DIS = [6, 1], CK_IDLE_EDGE = [29, 1] }
+notes = "CS_DIS: one bit for each of the controller's six chip selects, 1 = not driven."
+
+[registers.DMA_CONF]
+offset = 0x30
+width = 32
+fields = { DMA_RX_ENA = [27, 1], DMA_TX_ENA = [28, 1], RX_AFIFO_RST = [29, 1], BUF_AFIFO_RST = [30, 1], DMA_AFIFO_RST = [31, 1] }
+notes = "The three resets act on a write of 1. They come before every transfer (28.5.8.3)."
+
+[registers.DMA_INT_CLR]
+offset = 0x38
+width = 32
+fields = { TRANS_DONE = [12, 1] }
+
+[registers.DMA_INT_RAW]
+offset = 0x3C
+width = 32
+fields = { TRANS_DONE = [12, 1] }
+notes = "TRANS_DONE is set at the end of a transfer."
+
+[registers.W0]
+offset = 0x98
+width = 32
+fields = { BUF = [0, 32] }
+notes = "The first of the buffer's sixteen words, a word apart."
+
+[registers.SLAVE]
+offset = 0xE0
+width = 32
+fields = { CLK_MODE = [0, 2], MODE = [26, 1], SOFT_RESET = [27, 1] }
+notes = "MODE 0 = master. CLK_MODE 0 = the clock is off between transfers."
+
+[constants]
+BUFFER_BYTES = 64
+LSB_FIRST = 1

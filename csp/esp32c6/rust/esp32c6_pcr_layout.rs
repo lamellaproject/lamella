@@ -9,6 +9,14 @@ pub const UART0_CONF_OFF: u32 = 0x0;
 pub const UART0_CONF_WIDTH: i32 = 32;
 pub const UART0_SCLK_CONF_OFF: u32 = 0x4;
 pub const UART0_SCLK_CONF_WIDTH: i32 = 32;
+pub const I2C_CONF_OFF: u32 = 0x20;
+pub const I2C_CONF_WIDTH: i32 = 32;
+pub const I2C_SCLK_CONF_OFF: u32 = 0x24;
+pub const I2C_SCLK_CONF_WIDTH: i32 = 32;
+pub const SPI2_CONF_OFF: u32 = 0xC0;
+pub const SPI2_CONF_WIDTH: i32 = 32;
+pub const SPI2_CLKM_CONF_OFF: u32 = 0xC4;
+pub const SPI2_CLKM_CONF_WIDTH: i32 = 32;
 
 /// -- fields: <REG>_<FIELD> = the shifted mask; _LSB = the shift --
 pub const UART0_CONF_CLK_EN: u32 = 0x1;
@@ -25,6 +33,30 @@ pub const UART0_SCLK_CONF_SCLK_SEL: u32 = 0x300000;
 pub const UART0_SCLK_CONF_SCLK_SEL_LSB: u32 = 20;
 pub const UART0_SCLK_CONF_SCLK_EN: u32 = 0x400000;
 pub const UART0_SCLK_CONF_SCLK_EN_LSB: u32 = 22;
+pub const I2C_CONF_CLK_EN: u32 = 0x1;
+pub const I2C_CONF_CLK_EN_LSB: u32 = 0;
+pub const I2C_CONF_RST_EN: u32 = 0x2;
+pub const I2C_CONF_RST_EN_LSB: u32 = 1;
+pub const I2C_SCLK_CONF_SCLK_DIV_A: u32 = 0x3F;
+pub const I2C_SCLK_CONF_SCLK_DIV_A_LSB: u32 = 0;
+pub const I2C_SCLK_CONF_SCLK_DIV_B: u32 = 0xFC0;
+pub const I2C_SCLK_CONF_SCLK_DIV_B_LSB: u32 = 6;
+pub const I2C_SCLK_CONF_SCLK_DIV_NUM: u32 = 0xFF000;
+pub const I2C_SCLK_CONF_SCLK_DIV_NUM_LSB: u32 = 12;
+pub const I2C_SCLK_CONF_SCLK_SEL: u32 = 0x100000;
+pub const I2C_SCLK_CONF_SCLK_SEL_LSB: u32 = 20;
+pub const I2C_SCLK_CONF_SCLK_EN: u32 = 0x400000;
+pub const I2C_SCLK_CONF_SCLK_EN_LSB: u32 = 22;
+pub const SPI2_CONF_CLK_EN: u32 = 0x1;
+pub const SPI2_CONF_CLK_EN_LSB: u32 = 0;
+pub const SPI2_CONF_RST_EN: u32 = 0x2;
+pub const SPI2_CONF_RST_EN_LSB: u32 = 1;
+pub const SPI2_CLKM_CONF_CLKM_SEL: u32 = 0x300000;
+pub const SPI2_CLKM_CONF_CLKM_SEL_LSB: u32 = 20;
+pub const SPI2_CLKM_CONF_CLKM_EN: u32 = 0x400000;
+pub const SPI2_CLKM_CONF_CLKM_EN_LSB: u32 = 22;
 
 /// -- block constants --
 pub const SCLK_SEL_XTAL: u32 = 3;
+pub const I2C_SCLK_SEL_XTAL: u32 = 0;
+pub const SPI2_CLKM_SEL_XTAL: u32 = 0;

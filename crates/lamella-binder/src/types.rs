@@ -277,6 +277,29 @@ impl TypeSymbol {
         }
     }
 
+    /// Whether `self` and `other` are spelled alike in metadata, where a type parameter is its
+    /// position in the generic signature of the type (`!0`) or the method (`!!0`) that declares it,
+    /// not its declaration (ECMA-335 6th ed II.23.2.12, Type). So `ReadOnlySpan<T>` named inside
+    /// `Span<T>` and inside `ReadOnlySpan<T>` itself is one type to a reference of its members.
+    #[must_use]
+    pub fn same_in_metadata(&self, other: &Self) -> bool {
+        let same = |a: &Self, b: &Self| a.same_in_metadata(b);
+        match (self, other) {
+            (Self::Parameter(a), Self::Parameter(b)) => {
+                a.owner.is_method() == b.owner.is_method() && a.position == b.position
+            }
+            (Self::Array { element: a, rank: ar }, Self::Array { element: b, rank: br }) => {
+                ar == br && same(a, b)
+            }
+            (Self::Pointer(a), Self::Pointer(b)) | (Self::ByRef(a), Self::ByRef(b)) => same(a, b),
+            (
+                Self::Instantiation { definition: a, arguments: aa },
+                Self::Instantiation { definition: b, arguments: ba },
+            ) => a == b && aa.len() == ba.len() && aa.iter().zip(ba).all(|(l, r)| same(l, r)),
+            _ => self == other,
+        }
+    }
+
     /// A predefined-type symbol.
     #[must_use]
     pub fn special(special: SpecialType) -> TypeSymbol {
@@ -373,6 +396,21 @@ impl TypeSymbol {
                 element.has_tuple_names()
             }
             TypeSymbol::Special(_) | TypeSymbol::Named(_) | TypeSymbol::Parameter(_) | TypeSymbol::Error => false,
+        }
+    }
+
+    /// Whether `other`, which is equal to this type, also gives the elements of each tuple type in it the same names.
+    #[must_use]
+    pub fn has_element_names_of(&self, other: &TypeSymbol) -> bool {
+        match (self, other) {
+            (TypeSymbol::Instantiation { arguments, .. }, TypeSymbol::Instantiation { arguments: others, .. }) => {
+                arguments.names() == others.names()
+                    && arguments.iter().zip(others).all(|(argument, other)| argument.has_element_names_of(other))
+            }
+            (TypeSymbol::Array { element, .. }, TypeSymbol::Array { element: other, .. })
+            | (TypeSymbol::Pointer(element), TypeSymbol::Pointer(other))
+            | (TypeSymbol::ByRef(element), TypeSymbol::ByRef(other)) => element.has_element_names_of(other),
+            _ => true,
         }
     }
 

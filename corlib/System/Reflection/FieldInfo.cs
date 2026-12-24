@@ -56,6 +56,14 @@ namespace System.Reflection
         }
 
         [Lamella.Runtime.RuntimeProvided] public object GetRawConstantValue() { return null; }
+
+#if LAMELLA_SURFACE_NETFX_4_0
+        /// <summary>Whether two references are to the same field, or both are null.</summary>
+        public static bool operator ==(FieldInfo left, FieldInfo right) { return Same(left, right); }
+
+        /// <summary>Whether two references are to different fields, or one of them is null.</summary>
+        public static bool operator !=(FieldInfo left, FieldInfo right) { return !Same(left, right); }
+#endif
     }
 }
 #endif

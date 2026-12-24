@@ -471,6 +471,16 @@ pub trait CallResolver {
         None
     }
 
+    /// The field that an `ldfld` or an `ldsfld` operand names, as `(Namespace.Type::field, the field's type)`, when
+    /// it is a structure that no value can have the type of ([`Self::field_type`] is `None`). An instruction that
+    /// moves it whole is then refused. Its parts are used by their addresses. Defaults to `None`.
+    fn unmovable_field(
+        &self,
+        _operand: &Operand,
+    ) -> Option<(alloc::string::String, alloc::string::String)> {
+        None
+    }
+
     /// The stack-cell shape of a value type (an `initobj` type-operand token), from its layout: its
     /// size in bytes, which of its words hold object references, AND its alignment in bytes.
     /// Defaults to `None`.
@@ -761,13 +771,20 @@ pub trait CallResolver {
         false
     }
 
+    /// The tag of a `catch` clause's class when the clause asks the program's matcher for it
+    /// ([`DispatchMatch::Matcher`]) instead of comparing its own list: in a library's own object, for a class that
+    /// another assembly can derive from; in a program's object that lays the matchers, for a class whose whole list is
+    /// long. `None` for every other clause.
+    fn catch_matcher(&self, _operand: &Operand) -> Option<u32> {
+        None
+    }
+
     /// The constructed class that a cast or a type test names, where a type below it may exist: the
     /// object's chain of base classes answers then. `None` where the class stands alone, which one
     /// comparison with [`Self::cast_subtype_handles`]'s only handle answers, and for any other target.
     ///
     /// Comparing with each type below it would name every one of their descriptors, and a descriptor
-    /// that an instruction names stays in the image, where each constructed type counts
-    /// (`lamella_linker::INSTANTIATION_CAP`).
+    /// that an instruction names stays in the image with all that it names in turn.
     fn constructed_cast_chain(&self, _operand: &Operand) -> Option<TypeHandle> {
         None
     }
@@ -1814,7 +1831,7 @@ fn lower_with_source(
         }
         let catch_binding_layout = match handler_clause[b].and_then(|c| catch_clauses.get(c)) {
             Some(clause) => {
-                match classify_catch_binding(code, clause.handler_range, resolver) {
+                match classify_catch_binding(body, clause.handler_range, resolver) {
                     CatchBinding::Escapes => return Err(CilError::ExceptionBindingEscapes),
                     CatchBinding::ReadInPlace => match &clause.kind {
                         EhKind::Catch(token) => {
@@ -3363,6 +3380,18 @@ fn unlaid(resolver: &dyn CallResolver, operand: &Operand) -> CilError {
     match resolver.unlaid_field(operand) {
         Some((field, field_type)) => CilError::UnlaidField { field, field_type },
         None => CilError::BadOperand,
+    }
+}
+
+/// The type of the value that an `ldfld` or an `ldsfld` of `operand` loads: the field's, and `int32` where the
+/// resolver knows none.
+///
+/// **A STRUCTURE THAT NO VALUE CAN HAVE THE TYPE OF IS REFUSED BY NAME** ([`CallResolver::unmovable_field`]). As an
+/// `int32`, its first word would be moved and the others left behind.
+fn loaded_field_type(resolver: &dyn CallResolver, operand: &Operand) -> Result<MirType, CilError> {
+    match (resolver.field_type(operand), resolver.unmovable_field(operand)) {
+        (None, Some((field, field_type))) => Err(CilError::UnlaidField { field, field_type }),
+        (ty, _) => Ok(ty.unwrap_or(MirType::I32)),
     }
 }
 
@@ -5272,7 +5301,7 @@ fn apply_value_op(
                 + resolver
                     .field_offset(&inst.operand)
                     .ok_or_else(|| unlaid(resolver, &inst.operand))?;
-            let field_ty = resolver.field_type(&inst.operand).unwrap_or(MirType::I32);
+            let field_ty = loaded_field_type(resolver, &inst.operand)?;
             let result = new_value(value_types, field_ty);
             match resolver.field_narrow(&inst.operand).and_then(narrow_access) {
                 Some((size, signed)) => insts.push((
@@ -5759,10 +5788,18 @@ fn apply_value_op(
             let (owner, offset) = resolver
                 .static_field_offset(&inst.operand)
                 .ok_or(CilError::BadOperand)?;
-            let field_ty = resolver.field_type(&inst.operand).unwrap_or(MirType::I32);
-            let result = new_value(value_types, field_ty);
-            insts.push((result, Inst::StaticLoad { owner, offset }));
-            stack.push(result);
+            let field_ty = loaded_field_type(resolver, &inst.operand)?;
+            let word = new_value(value_types, field_ty);
+            insts.push((word, Inst::StaticLoad { owner, offset }));
+            let value = match resolver.field_narrow(&inst.operand) {
+                Some(kind) => {
+                    let extended = new_value(value_types, MirType::I32);
+                    insts.push((extended, Inst::Convert { value: word, kind }));
+                    extended
+                }
+                None => word,
+            };
+            stack.push(value);
         }
         Opcode::Ldsflda => {
             emit_type_init_check(
@@ -6407,6 +6444,18 @@ enum DispatchMatch {
     /// plus the tags of every in-program subtype of `T` (so a thrown subtype is caught). A single
     /// element is the plain exact-match case.
     Tags(Vec<u32>),
+    /// `catch (T)` that calls the matcher for `T` ([`catch_matcher_symbol`]) with the tag in flight, and takes the
+    /// handler when it answers 1: in a library's own code, for a class `T` that another assembly can derive from,
+    /// since the library is lowered without those assemblies in sight; and in a program's own code, for a class `T`
+    /// whose list is long, so that one matcher serves every clause that names it. The program's object lays each
+    /// matcher, from every assembly of the image.
+    Matcher(u32),
+}
+
+/// The symbol of the matcher for the class whose exception tag is `tag`: a function of the program's object that
+/// takes a tag and answers 1 when it is `tag` or the tag of a class below that class, in any assembly of the image.
+pub(crate) fn catch_matcher_symbol(tag: u32) -> alloc::string::String {
+    alloc::format!("__lamella_catch_{tag:08x}")
 }
 
 /// The match rule and handler block for the catch clause at `clause_index`.
@@ -6422,6 +6471,8 @@ fn catch_dispatch(
     let operand = Operand::Token(*catch_token);
     let match_kind = if resolver.is_catch_all_type(&operand) {
         DispatchMatch::CatchAll
+    } else if let Some(tag) = resolver.catch_matcher(&operand) {
+        DispatchMatch::Matcher(tag)
     } else {
         let tags = resolver.subtype_tags(&operand);
         if tags.is_empty() {
@@ -6528,6 +6579,17 @@ fn synthesize_dispatch(
                     });
                 }
                 cond.unwrap_or(loaded)
+            }
+            DispatchMatch::Matcher(tag) => {
+                let answer = new_value(value_types, MirType::I32);
+                dispatch_insts.push((
+                    answer,
+                    Inst::PInvoke {
+                        import: catch_matcher_symbol(*tag).into_boxed_str(),
+                        args: alloc::vec![loaded],
+                    },
+                ));
+                answer
             }
         };
         split_blocks.push(BasicBlock {
@@ -6649,7 +6711,7 @@ fn local_store_slot(inst: &Instruction) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CatchBinding {
     /// No binding, or a binding never read: `catch (T)` (whose handler entry `pop`s the exception),
-    /// `catch (T e)` with `e` unused, and a handler whose only use is `rethrow`. The exception stays
+    /// `catch (T e)` with `e` unused, and a handler that only throws it again. The exception stays
     /// a TAG -- exactly today's lowering, and the reason a handler that ignores `e` costs nothing.
     Unread,
     /// A binding that is read, and every read is a use that CANNOT retain the reference past the
@@ -6663,10 +6725,14 @@ enum CatchBinding {
 
 /// Classifies a catch handler's exception binding by walking the handler's instruction range.
 ///
-/// THE ENTRY STORE IS THE BINDING. A handler is entered with the exception on the evaluation stack,
-/// so csc's first instruction is `stloc n` for `catch (T e)` and `pop` for `catch (T)`. Anything else
-/// leading a handler is a shape this analysis does not model: it is treated as unread, which routes
-/// the handler down the tag path.
+/// A HANDLER IS ENTERED WITH THE EXCEPTION ON THE STACK (ECMA-335 6th ed I.12.4.2.5), and its first instruction says what becomes of it. `stloc n`
+/// is the store of `catch (T e)`, and `pop` drops the exception of `catch (T)`. Any other one is its use: a compiler that
+/// optimizes gives a variable that is used once no store, and `catch (T e) { return e.Message; }` begins with the call. Such a use is
+/// judged as one behind a store is.
+///
+/// A STORED EXCEPTION CAN BE READ BEHIND THE HANDLER TOO. `catch (T e) { saved = e; }` has one variable for both then. The object is in
+/// this method's frame for its handler, so a use of it there is refused, and a test for null is answered by the tag as by the object
+/// ([`loads_behind`]).
 ///
 /// WHY THE SAFE SET IS AN ALLOWLIST AND NOT A BLOCKLIST. A frame object dangles the moment the
 /// reference outlives the frame, and the ways a reference can escape are open-ended (a field, an
@@ -6682,19 +6748,30 @@ enum CatchBinding {
 /// ([`CallInfo::args`] counts the receiver), never from the instruction's position. A `box` before a
 /// `callvirt` reads as a receiver under the same mistake, where it is in fact the last argument.
 fn classify_catch_binding(
-    code: &[Instruction],
+    body: &MethodBodyImage,
     handler: lamella_cil::InstructionRange,
     resolver: &dyn CallResolver,
 ) -> CatchBinding {
+    let code = &body.code;
     let (start, end) = (handler.start as usize, handler.end as usize);
     if start >= end || end > code.len() {
         return CatchBinding::Unread;
     }
-    let Some(slot) = local_store_slot(&code[start]) else {
+    let Some(entry) = (start..end).find(|&at| code[at].opcode != Opcode::Nop) else {
         return CatchBinding::Unread;
     };
+    let Some(slot) = local_store_slot(&code[entry]) else {
+        return match code[entry].opcode {
+            Opcode::Pop | Opcode::Throw | Opcode::Rethrow | Opcode::Leave | Opcode::LeaveS => CatchBinding::Unread,
+            _ if keeps_nothing(code, entry, resolver) => CatchBinding::ReadInPlace,
+            _ => CatchBinding::Escapes,
+        };
+    };
+    if loads_behind(body, handler, entry, slot).into_iter().any(|at| !tests_for_null(code, at + 1)) {
+        return CatchBinding::Escapes;
+    }
     let mut read = false;
-    for i in (start + 1)..end {
+    for i in (entry + 1)..end {
         if local_store_slot(&code[i]) == Some(slot) {
             break;
         }
@@ -6705,33 +6782,7 @@ fn classify_catch_binding(
         if matches!(code[i].opcode, Opcode::Ldloca | Opcode::LdlocaS) {
             return CatchBinding::Escapes;
         }
-        let Some(next) = code.get(i + 1) else {
-            return CatchBinding::Escapes;
-        };
-        let safe = match next.opcode {
-            Opcode::Ldfld
-            | Opcode::Pop
-            | Opcode::Brtrue
-            | Opcode::BrtrueS
-            | Opcode::Brfalse
-            | Opcode::BrfalseS => true,
-            Opcode::Ldnull => matches!(
-                code.get(i + 2).map(|after| after.opcode),
-                Some(
-                    Opcode::Ceq
-                        | Opcode::CgtUn
-                        | Opcode::Beq
-                        | Opcode::BeqS
-                        | Opcode::BneUn
-                        | Opcode::BneUnS
-                )
-            ),
-            Opcode::Call | Opcode::Callvirt => {
-                resolver.resolve(&next.operand).is_some_and(|info| info.args == 1)
-            }
-            _ => false,
-        };
-        if !safe {
+        if !keeps_nothing(code, i + 1, resolver) {
             return CatchBinding::Escapes;
         }
     }
@@ -6740,6 +6791,75 @@ fn classify_catch_binding(
     } else {
         CatchBinding::Unread
     }
+}
+
+/// Whether the instruction at `at`, which takes a caught exception from the top of the stack, is one of the uses that a handler has the
+/// object for: a test for null, a field read off it, or a call that takes nothing else.
+fn keeps_nothing(code: &[Instruction], at: usize, resolver: &dyn CallResolver) -> bool {
+    let Some(next) = code.get(at) else {
+        return false;
+    };
+    match next.opcode {
+        Opcode::Ldfld => true,
+        Opcode::Call | Opcode::Callvirt => {
+            resolver.resolve(&next.operand).is_some_and(|info| info.args == 1)
+        }
+        _ => tests_for_null(code, at),
+    }
+}
+
+/// Whether the instruction at `at`, which takes a caught exception from the top of the stack, asks only whether it is null, or drops it.
+fn tests_for_null(code: &[Instruction], at: usize) -> bool {
+    let opcode = |at: usize| code.get(at).map(|inst| inst.opcode);
+    match opcode(at) {
+        Some(Opcode::Pop | Opcode::Brtrue | Opcode::BrtrueS | Opcode::Brfalse | Opcode::BrfalseS) => true,
+        Some(Opcode::Ldnull) => matches!(
+            opcode(at + 1),
+            Some(Opcode::Ceq | Opcode::CgtUn | Opcode::Beq | Opcode::BeqS | Opcode::BneUn | Opcode::BneUnS)
+        ),
+        _ => false,
+    }
+}
+
+/// The instructions outside `handler` that load local `slot` as the store at `entry`, in the handler, left it: each one that is
+/// reached from there with no other store to the local before it.
+fn loads_behind(
+    body: &MethodBodyImage,
+    handler: lamella_cil::InstructionRange,
+    entry: usize,
+    slot: usize,
+) -> Vec<usize> {
+    let code = &body.code;
+    let within = |range: &lamella_cil::InstructionRange, at: usize| (range.start as usize..range.end as usize).contains(&at);
+    let mut found = Vec::new();
+    let mut seen = alloc::vec![false; code.len()];
+    let mut waiting = alloc::vec![entry + 1];
+    while let Some(at) = waiting.pop() {
+        if at >= code.len() || seen[at] || local_store_slot(&code[at]) == Some(slot) {
+            continue;
+        }
+        seen[at] = true;
+        if local_load_slot(&code[at]) == Some(slot) && !within(&handler, at) {
+            found.push(at);
+        }
+        waiting.extend(control_flow::successors(&code[at], at));
+        for clause in body.handlers.iter() {
+            if within(&clause.try_range, at) {
+                waiting.push(clause.handler_range.start as usize);
+                if let EhKind::Filter { filter_start } = clause.kind {
+                    waiting.push(filter_start as usize);
+                }
+            }
+            if code[at].opcode == Opcode::Endfinally && within(&clause.handler_range, at) {
+                for leave in clause.try_range.start as usize..clause.try_range.end as usize {
+                    if matches!(code[leave].opcode, Opcode::Leave | Opcode::LeaveS) {
+                        waiting.extend(control_flow::successors(&code[leave], leave));
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Materializes the caught exception as a real object in THIS frame, returning the `ObjectRef` a
@@ -18007,6 +18127,122 @@ mod tests {
             lower_method_typed(&body, &resolver, &[], &[MirType::ObjectRef], Returns::FromBody, Narrowing::default()).err(),
             Some(CilError::ExceptionBindingEscapes),
         );
+    }
+
+    /// A method that throws in a `try`, with `handler` as the whole of its `catch` handler and `after` behind it. The handler's `leave`
+    /// goes to the first instruction of `after`, which is at `2 + handler.len()`.
+    fn caught(handler: Vec<Instruction>, after: Vec<Instruction>) -> MethodBodyImage {
+        let mut code = vec![
+            Instruction::new(Opcode::Newobj, Operand::Token(lamella_token::Token::new(0x0A, 1))),
+            Instruction::simple(Opcode::Throw),
+        ];
+        let end = 2 + handler.len() as u32;
+        code.extend(handler);
+        code.extend(after);
+        code.push(Instruction::new(Opcode::LdcI4, Operand::Int32(7)));
+        code.push(Instruction::simple(Opcode::Ret));
+        MethodBodyImage {
+            max_stack: 4,
+            init_locals: false,
+            local_var_sig: None,
+            code: code.into_boxed_slice(),
+            handlers: vec![EhClause {
+                try_range: lamella_cil::InstructionRange { start: 0, end: 2 },
+                handler_range: lamella_cil::InstructionRange { start: 2, end },
+                kind: EhKind::Catch(lamella_token::Token::new(0x01, 1)),
+            }]
+            .into_boxed_slice(),
+        }
+    }
+
+    /// `body` lowered with one local of a class, by a resolver whose callees take their receiver alone.
+    fn lowered_handler(body: &MethodBodyImage) -> Result<Function, CilError> {
+        let resolver = CatchBindingResolver { args: 1, layout: true };
+        lower_method_typed(body, &resolver, &[], &[MirType::ObjectRef], Returns::FromBody, Narrowing::default()).map(|(func, _)| func)
+    }
+
+    fn call_on_the_receiver() -> Instruction {
+        Instruction::new(Opcode::Callvirt, Operand::Token(lamella_token::Token::new(0x0A, 2)))
+    }
+
+    /// A HANDLER CAN USE ITS EXCEPTION WHERE IT FINDS IT, ON THE STACK (ECMA-335 6th ed I.12.4.2.5). C#'s compiler writes
+    /// `catch (Exception e) { return e.Message; }` so when it optimizes: a variable that is used once has no store. The use needs the
+    /// object, as one behind a store does.
+    #[test]
+    fn a_handler_that_uses_its_exception_from_the_stack_has_an_object() {
+        let leave = |target| Instruction::new(Opcode::Leave, Operand::Target(target));
+        for (what, handler) in [
+            ("a call", vec![call_on_the_receiver(), Instruction::simple(Opcode::Pop), leave(5)]),
+            ("a call behind a nop", vec![Instruction::simple(Opcode::Nop), call_on_the_receiver(), Instruction::simple(Opcode::Pop), leave(6)]),
+        ] {
+            let func = lowered_handler(&caught(handler, Vec::new())).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert!(lamella_ir::verify(&func).is_ok(), "{what}");
+            assert!(is_materialized(&func), "{what}");
+            let insts = || func.blocks.iter().flat_map(|block| &block.insts);
+            let cell = insts().find_map(|(value, inst)| matches!(inst, Inst::InitStruct).then_some(*value)).expect("the object has a place");
+            let object = insts().find_map(|(value, inst)| match inst {
+                Inst::FieldAddr { base, offset: 4 } if *base == cell => Some(*value),
+                _ => None,
+            });
+            assert!(
+                insts().any(|(_, inst)| matches!(inst, Inst::CallVirtual { args, .. } if args.first() == object.as_ref())),
+                "{what}: the method is called on the object"
+            );
+        }
+        let test = vec![
+            Instruction::simple(Opcode::Ldnull),
+            Instruction::simple(Opcode::CgtUn),
+            Instruction::simple(Opcode::Pop),
+            leave(6),
+        ];
+        assert!(lowered_handler(&caught(test, Vec::new())).is_ok(), "a comparison with null keeps nothing");
+    }
+
+    /// WHAT DROPS THE EXCEPTION, OR THROWS IT AGAIN AS IT IS, NEEDS NO OBJECT.
+    #[test]
+    fn a_handler_that_drops_its_exception_or_throws_it_keeps_the_tag() {
+        let leave = Instruction::new(Opcode::Leave, Operand::Target(4));
+        for (what, handler) in [
+            ("dropped", vec![Instruction::simple(Opcode::Pop), leave]),
+            ("thrown", vec![Instruction::simple(Opcode::Throw)]),
+            ("thrown again", vec![Instruction::simple(Opcode::Pop), Instruction::simple(Opcode::Rethrow)]),
+        ] {
+            let func = lowered_handler(&caught(handler, Vec::new())).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert!(!is_materialized(&func), "{what}");
+        }
+    }
+
+    /// WHAT COULD KEEP THE EXCEPTION IS REFUSED FROM THE STACK AS IT IS FROM A VARIABLE: a store to a static field, a type test, a second copy, and anything
+    /// that is pushed above it, because the exception is an argument then.
+    #[test]
+    fn a_handler_that_hands_its_exception_on_from_the_stack_is_refused() {
+        let token = |table, row| Operand::Token(lamella_token::Token::new(table, row));
+        for (what, first) in [
+            ("a static field", Instruction::new(Opcode::Stsfld, token(0x04, 1))),
+            ("a type test", Instruction::new(Opcode::Isinst, token(0x01, 1))),
+            ("a second copy", Instruction::simple(Opcode::Dup)),
+            ("a constructor", Instruction::new(Opcode::Newobj, token(0x0A, 1))),
+            ("another argument", Instruction::new(Opcode::LdcI4, Operand::Int32(1))),
+        ] {
+            let handler = vec![first, Instruction::simple(Opcode::Pop), Instruction::new(Opcode::Leave, Operand::Target(5))];
+            assert_eq!(lowered_handler(&caught(handler, Vec::new())).err(), Some(CilError::ExceptionBindingEscapes), "{what}");
+        }
+    }
+
+    /// A VARIABLE THAT OUTLIVES THE HANDLER IS READ BEHIND IT. `catch (Exception e) { saved = e; }` has one variable for both when C#'s compiler optimizes, so
+    /// the handler itself reads nothing. A use of the object there is refused. A test for null is answered, and what another store put there is
+    /// another value.
+    #[test]
+    fn a_caught_exception_that_is_used_behind_its_handler_is_refused() {
+        let load = || Instruction::new(Opcode::Ldloc, Operand::Variable(0));
+        let store = || Instruction::new(Opcode::Stloc, Operand::Variable(0));
+        let handler = || vec![store(), Instruction::new(Opcode::Leave, Operand::Target(4))];
+        let used = vec![load(), call_on_the_receiver(), Instruction::simple(Opcode::Pop)];
+        assert_eq!(lowered_handler(&caught(handler(), used)).err(), Some(CilError::ExceptionBindingEscapes), "a call");
+        let tested = vec![load(), Instruction::simple(Opcode::Ldnull), Instruction::simple(Opcode::CgtUn), Instruction::simple(Opcode::Pop)];
+        assert!(lowered_handler(&caught(handler(), tested)).is_ok(), "a test for null");
+        let stored = vec![Instruction::simple(Opcode::Ldnull), store(), load(), call_on_the_receiver(), Instruction::simple(Opcode::Pop)];
+        assert!(lowered_handler(&caught(handler(), stored)).is_ok(), "another store");
     }
 
     #[test]

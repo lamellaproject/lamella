@@ -76,6 +76,8 @@ fn write_type_key(key: &mut String, ty: &TypeSymbol) {
             write_type_key(key, element);
             key.push(if matches!(ty, TypeSymbol::ByRef(_)) { '&' } else { '*' });
         }
+        TypeSymbol::Special(SpecialType::NInt) => key.push_str("System.IntPtr"),
+        TypeSymbol::Special(SpecialType::NUInt) => key.push_str("System.UIntPtr"),
         TypeSymbol::Named(_) | TypeSymbol::Special(_) | TypeSymbol::Error => {
             let _ = write!(key, "{ty}");
         }
@@ -170,6 +172,9 @@ pub struct Tokens {
     /// `CustomAttribute` row against the one constructor. Those rows may be added at any time;
     /// `finish` sorts the table by parent.
     pub(crate) pending_is_readonly: Vec<lamella_token::Token>,
+    /// Each extension method and its declaring class. The attribute constructor
+    /// can belong to a source type that comes after the method.
+    pub(crate) pending_extensions: Vec<(Token, TypeSymbol)>,
     /// Every `ref struct` this image declares, with whether to give it csc's `[Obsolete]` (its
     /// declaration carries none of its own). Its marker, `IsByRefLikeAttribute`, may have to be
     /// synthesized as `IsReadOnlyAttribute` may, so `compile::emit_by_ref_like_attributes` drains
@@ -312,6 +317,10 @@ pub struct Tokens {
     /// The token pass records each source indexer's `init` setter because its
     /// method symbol omits the return modifier needed by a constructed interface.
     pub(crate) init_indexer_setters: alloc::collections::BTreeSet<Token>,
+    /// The parameter tokens in declaration order, indexed by type or method.
+    pub(crate) generic_parameters: BTreeMap<Token, Vec<Token>>,
+    /// The serialized attributes that nested types copy from an enclosing parameter.
+    pub(crate) parameter_attributes: BTreeMap<Token, Vec<(Token, Vec<u8>)>>,
 }
 
 impl Tokens {
@@ -363,19 +372,25 @@ impl Tokens {
         self.types.get(&type_key(&self.canonical(ty))).copied()
     }
 
+    /// Checks whether this module defines the type, including the generic
+    /// definition behind a constructed type.
+    #[must_use]
+    pub(crate) fn is_local_definition(&self, ty: &TypeSymbol) -> bool {
+        self.type_token(&definition_of(ty))
+            .is_some_and(|token| token.table() == lamella_metadata::tables::table::TYPE_DEF)
+    }
+
     /// Records that this type is an enum (its signatures lower to the underlying type).
     pub fn insert_enum(&mut self, ty: &TypeSymbol) {
         self.enums.insert(type_key(&self.canonical(ty)));
     }
 
-    /// Whether this type is an enum declared in the module.
+    /// An enum nested in a generic type takes the enclosing type arguments.
+    /// All such constructions share one enum definition (ECMA-334 4th ed
+    /// 25.1.11, Nested types in generic classes).
     #[must_use]
-    /// Deliberately does NOT resolve an instantiation to its definition the way
-    /// [`Tokens::is_struct`] does: **C# has no generic enum**, so an instantiation is never one and
-    /// the plain lookup is already the right answer. Noted because the asymmetry with its sibling
-    /// otherwise reads as an omission somebody would helpfully close.
     pub fn is_enum(&self, ty: &TypeSymbol) -> bool {
-        self.enums.contains(&type_key(&self.canonical(ty)))
+        self.enums.contains(&type_key(&self.canonical(&definition_of(ty))))
     }
 
     /// Records an enum's underlying integral type, so an enum-member constant loads at the
@@ -390,7 +405,7 @@ impl Tokens {
     #[must_use]
     pub(crate) fn enum_underlying(&self, ty: &TypeSymbol) -> Option<SpecialType> {
         self.enum_underlying
-            .get(&type_key(&self.canonical(ty)))
+            .get(&type_key(&self.canonical(&definition_of(ty))))
             .copied()
     }
 

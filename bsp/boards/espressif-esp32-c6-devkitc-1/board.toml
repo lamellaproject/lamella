@@ -36,6 +36,50 @@ function = "F0"             # native IO_MUX functions (U0TXD/U0RXD) -- no GPIO m
 tx = { pin = "GPIO16" }
 rx = { pin = "GPIO17" }
 
+# I2C bus 0. The chip can join its I2C controller to any two pads, and nothing on the board is marked for
+# I2C, so the pair is a choice: the one that Espressif's own Arduino core makes for this chip. The two are
+# neighbors on header J3, and no part of the board is on either. The board has no pull-up resistors on them.
+[[bindings]]
+role = "i2c0"
+kind = "i2c"
+instance = "i2c0"
+function = "F1"             # the pad's GPIO function, which the GPIO matrix joins to the controller
+sda = { pin = "GPIO23" }
+scl = { pin = "GPIO22" }
+source = "github.com/espressif/arduino-esp32 at commit f0cf3b1af674edabafd3d0464c99eeabac0d33f8, variants/esp32c6/pins_arduino.h: SDA = 23, SCL = 22. ESP32-C6-DevKitC-1 user guide (esp-dev-kits documentation, chapter 1), header J3: pin 5 is GPIO23, pin 6 is GPIO22. ESP32-C6-DevKitC-1 schematics V1.2, V1.3 and V1.4: each net joins the module to the header and to nothing else."
+
+# SPI bus 2, the block that the chip calls SPI2. Its pins are the ones that Espressif's own Arduino core
+# gives this chip, next to I2C's on header J3. The bus's signals pass through the chip's GPIO matrix.
+[[bindings]]
+role = "spi2"
+kind = "spi"
+instance = "spi2"
+function = "F1"             # the pad's GPIO function, which the GPIO matrix joins to the controller
+sck = { pin = "GPIO21" }
+mosi = { pin = "GPIO19" }
+miso = { pin = "GPIO20" }
+cs = { pin = "GPIO18" }
+source = "github.com/espressif/arduino-esp32 at commit f0cf3b1af674edabafd3d0464c99eeabac0d33f8, variants/esp32c6/pins_arduino.h: SCK = 21, MOSI = 19, MISO = 20, SS = 18. ESP32-C6-DevKitC-1 user guide (esp-dev-kits documentation, chapter 1), header J3: pins 7 to 10 are GPIO21, GPIO20, GPIO19 and GPIO18. It lists the pads that the chip joins to SPI2 directly as well, GPIO6, GPIO7, GPIO2 and GPIO16, and marks no SPI bus."
+
+# --- the pads the board keeps from a program's GPIO controller ----------------------------------
+#
+# The "USB" port is the chip's own USB Serial/JTAG controller, on two pads that are GPIOs too. A
+# program that reconfigured either would cut the link it was deployed over.
+
+[[devices]]
+name = "usb_dm"
+pin = "GPIO12"
+active = "none"
+reserved = true
+source = "ESP32-C6-DevKitC-1 user guide (esp-dev-kits documentation, chapter 1), header J3: pin 14 is GPIO12, USB_D-. ESP32-C6 Series Datasheet, section 2.3: USB_D+/- are connected to the USB Serial/JTAG controller by default."
+
+[[devices]]
+name = "usb_dp"
+pin = "GPIO13"
+active = "none"
+reserved = true
+source = "ESP32-C6-DevKitC-1 user guide (esp-dev-kits documentation, chapter 1), header J3: pin 13 is GPIO13, USB_D+."
+
 [[plans]]
 name = "xtal-40mhz"
 default = true
@@ -54,3 +98,5 @@ source = "ESP32-C6 datasheet: the chip carries a USB Serial/JTAG controller, and
 
 [csharp_interpreter]
 optimization = "speed"
+program_store = 0x100000    # where it keeps a deployed program: the STORE region of
+                            # crates/lamella-serve-esp32c6/memory-esp32c6.x

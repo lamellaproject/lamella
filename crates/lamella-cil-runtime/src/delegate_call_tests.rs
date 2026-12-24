@@ -357,3 +357,112 @@ fn a_thread_started_on_a_delegate_calls_each_of_its_methods() {
         assert_eq!(vm.output_string(), written);
     }
 }
+
+/// A call of a delegate that was made from another one runs what the other one runs, through as many of them as there are.
+#[test]
+fn a_call_goes_through_every_delegate_that_a_delegate_was_made_from() {
+    let Fixture { module, own, body, main } = fixture();
+    let mut vm = Vm::new();
+    let heap = vm.heap_mut();
+    let mut over = heap.alloc_multicast(vec![(Value::Null, own), (Value::Null, body)], None);
+    for _ in 0..100_000 {
+        over = heap.alloc_delegate(Value::Object(over), crate::object::INVOKE_OF_TARGET, None);
+    }
+    assert_eq!(run(&module, &mut vm, main, vec![Value::Object(over)]), Ok(Some(Value::Int32(1007))));
+    assert_eq!(vm.output_string(), "own 7;body 7;");
+}
+
+/// `newobj` of a delegate refuses a null receiver for a method that takes `this`, and takes one for a method that does not
+/// (ECMA-335 6th ed II.14.6, Delegates).
+#[test]
+fn a_null_receiver_is_refused_for_a_method_that_takes_this() {
+    const CONSTRUCTOR: Token = Token(0x0A00_0077);
+    const POINTER: Token = Token(0x0600_0077);
+    let Fixture { mut module, own, body: with_body, .. } = fixture();
+    module.mark_delegate_ctor(0, CONSTRUCTOR, None);
+    for (takes_this, method) in [(false, own), (false, with_body), (true, own), (true, with_body)] {
+        if takes_this {
+            module.mark_takes_this(method);
+        }
+        module.bind_token(0, POINTER, method);
+        let makes = module.add_method_image(
+            0,
+            body(vec![
+                Instruction::simple(Opcode::Ldnull),
+                token(Opcode::Ldftn, POINTER),
+                token(Opcode::Newobj, CONSTRUCTOR),
+                Instruction::simple(Opcode::Ldnull),
+                Instruction::simple(Opcode::Ceq),
+                Instruction::simple(Opcode::Ret),
+            ]),
+            0,
+        );
+        let made = run(&module, &mut Vm::new(), makes, Vec::new());
+        if takes_this {
+            assert!(made.is_err(), "{method}: {made:?}");
+        } else {
+            assert_eq!(made, Ok(Some(Value::Int32(0))), "{method}");
+        }
+    }
+}
+
+/// A delegate over an extension method passes the method its receiver as the first argument, null too (ECMA-334 5th ed
+/// 11.8, Method group conversions): in a call of the delegate, wherever the method stands in its list, and where a thread
+/// starts at it.
+#[test]
+fn a_null_receiver_of_an_extension_method_is_passed_to_it() {
+    /// `static void Mark(this C receiver)`.
+    fn mark(vm: &mut Vm, _module: &Module, args: &[Value]) -> Outcome {
+        write(vm, if matches!(args, [Value::Null]) { "null;" } else { "other;" });
+        Ok(None)
+    }
+    let Fixture { mut module, own, main, .. } = fixture();
+    let plus = module.add_method_image(
+        0,
+        body(vec![
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::simple(Opcode::Ldnull),
+            Instruction::simple(Opcode::Ceq),
+            number(1000),
+            Instruction::simple(Opcode::Mul),
+            Instruction::simple(Opcode::Ldarg1),
+            Instruction::simple(Opcode::Add),
+            Instruction::simple(Opcode::Ret),
+        ]),
+        2,
+    );
+    let own_mark = add_own(&mut module, mark, "test_delegate_mark_receiver", 1);
+    let start = add_own(&mut module, crate::intrinsics::thread_start, "thread_start", 2);
+    module.bind_token(0, WRITE_BODY, own_mark);
+    module.bind_token(0, START_THREAD, start);
+    let marks = module.add_method_image(
+        0,
+        body(vec![Instruction::simple(Opcode::Ldarg0), token(Opcode::Call, WRITE_BODY), Instruction::simple(Opcode::Ret)]),
+        1,
+    );
+    let starts = module.add_method_image(
+        0,
+        body(vec![
+            Instruction::simple(Opcode::Ldarg0),
+            number(0),
+            token(Opcode::Call, START_THREAD),
+            Instruction::simple(Opcode::Ret),
+        ]),
+        1,
+    );
+    let over = |vm: &mut Vm, list: &[MethodId]| {
+        let bound = list.iter().map(|&method| (Value::Null, method)).collect();
+        Value::Object(vm.heap_mut().alloc_multicast(bound, None))
+    };
+    for list in [&[plus][..], &[own, plus], &[plus, plus]] {
+        let mut vm = Vm::new();
+        let delegate = over(&mut vm, list);
+        assert_eq!(run(&module, &mut vm, main, vec![delegate]), Ok(Some(Value::Int32(1007))), "{list:?}");
+    }
+    for list in [&[marks][..], &[own_mark], &[own_mark, marks], &[marks, own_mark]] {
+        let mut vm = Vm::new();
+        let delegate = over(&mut vm, list);
+        assert_eq!(run(&module, &mut vm, starts, vec![delegate]), Ok(Some(Value::Int32(1))), "the thread's id");
+        assert_eq!(vm.output_string(), "null;".repeat(list.len()), "{list:?}");
+    }
+}

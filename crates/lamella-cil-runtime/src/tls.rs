@@ -265,9 +265,8 @@ pub enum IdentityError {
     Key,
     /// The private key is not the one whose public half the leaf certificate carries.
     Mismatch,
-    /// The pair is good, but its key is an RSA key, and this engine does not sign with one because
-    /// its RSA signing is open to a timing attack that can reveal the key (RUSTSEC-2023-0071). The
-    /// device's rustls engine answers this unless it is built to accept RSA client keys.
+    /// The pair is good, but its key is an RSA key, and this engine was built without RSA client
+    /// keys. The device's rustls engine answers this unless it is built with them.
     RsaKeyRefused,
     /// The identity was usable, and the rest of the configuration failed, for a reason
     /// [`TlsBackend::client_config`] refuses too (no entropy source, an unusable root, a version
@@ -461,9 +460,15 @@ pub trait TlsBackend: core::fmt::Debug {
     fn read_plain(&mut self, tls: TlsHandle, out: &mut [u8]) -> PlainRead;
 
     /// Queues application data to encrypt, returning how many bytes were accepted (`0` when the
-    /// engine can take none right now), or `None` when the session has failed. The managed side
-    /// then drains the resulting ciphertext via [`wants_write`](TlsBackend::wants_write) +
+    /// engine can take none right now), or `None` when the session has failed or this side has
+    /// closed it with [`close_notify`](TlsBackend::close_notify). The managed side then drains the
+    /// resulting ciphertext via [`wants_write`](TlsBackend::wants_write) +
     /// [`write_tls`](TlsBackend::write_tls).
+    ///
+    /// The peer's close is no reason to refuse. It ends what the peer sends, and this side sends
+    /// until its own close, in TLS 1.2 as in TLS 1.3. For TLS 1.2 this departs from RFC 5246
+    /// section 7.2.1, which has a side discard what it still has to send. `SslStream` in .NET
+    /// sends it.
     fn write_plain(&mut self, tls: TlsHandle, input: &[u8]) -> Option<usize>;
 
     /// Writes the peer's end-entity certificate (DER) into `out`, returning its full DER length. When

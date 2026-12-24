@@ -108,6 +108,12 @@ internal sealed class Same54GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), (byte)Same54PortLayout.PINCFG_INEN);
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && !IsReserved(pinNumber)) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         if ((Mmio.Read32(GroupBase(pinNumber) + Same54PortLayout.DIR_OFF) & PinMask(pinNumber)) != 0u)

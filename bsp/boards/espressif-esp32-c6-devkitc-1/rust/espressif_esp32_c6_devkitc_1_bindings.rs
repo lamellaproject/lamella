@@ -16,6 +16,8 @@ pub const BOARD_VENDOR: &str = "Espressif";
 /// name a driver; and a uart is a different register map on every family, so the kind does
 /// not either. Derived from the bound instance's block, so it cannot be transcribed wrongly.
 pub const UART0_DRIVER_FAMILY: &str = "esp32c6-uart";
+pub const I2C0_DRIVER_FAMILY: &str = "esp32c6-i2c";
+pub const SPI2_DRIVER_FAMILY: &str = "esp32c6-spi";
 
 // -- UART0: an esp32c6 hp-uart binding descriptor --
 pub const UART0_BASE: u32 = 0x60000000;
@@ -25,7 +27,33 @@ pub const UART0_IO_MUX_TX: u32 = 0x60090044;
 pub const UART0_IO_MUX_RX: u32 = 0x60090048;
 pub const UART0_MCU_SEL: u32 = 0;
 pub const UART0_SCLK_HZ: u32 = 40000000;
-pub const DEVICE_COUNT: u32 = 0;
+
+// -- I2C0: an esp32c6 i2c binding descriptor, its lines as GPIO numbers --
+pub const I2C0_BASE: u32 = 0x60004000;
+pub const I2C0_PCR_CONF: u32 = 0x60096020;
+pub const I2C0_PCR_SCLK_CONF: u32 = 0x60096024;
+pub const I2C0_SDA: u32 = 23;
+pub const I2C0_SCL: u32 = 22;
+
+// -- SPI2: an esp32c6 spi binding descriptor, its lines as GPIO numbers --
+pub const SPI2_BASE: u32 = 0x60081000;
+pub const SPI2_PCR_CONF: u32 = 0x600960C0;
+pub const SPI2_PCR_CLKM_CONF: u32 = 0x600960C4;
+pub const SPI2_SCK: u32 = 21;
+pub const SPI2_MOSI: u32 = 19;
+pub const SPI2_MISO: u32 = 20;
+pub const SPI2_MODULE_HZ: u32 = 40000000;
+pub const DEVICE_COUNT: u32 = 2;
+
+// -- on-board devices: PORT group base + pin index + mask --
+pub const USB_DM_PORT_BASE: u32 = 0x60091000;
+pub const USB_DM_PIN: u32 = 12;
+pub const USB_DM_BANK: u32 = 0;
+pub const USB_DM_MASK: u32 = 0x1000;
+pub const USB_DP_PORT_BASE: u32 = 0x60091000;
+pub const USB_DP_PIN: u32 = 13;
+pub const USB_DP_BANK: u32 = 0;
+pub const USB_DP_MASK: u32 = 0x2000;
 
 /// -- memory regions the board fits: SIZE is what a program may reach, which a device's own
 /// size may exceed; a region with a CONTROLLER does not exist until that instance is brought

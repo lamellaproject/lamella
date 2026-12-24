@@ -78,6 +78,6 @@ pub use module::{
 #[cfg(feature = "code-in-place")]
 pub use module::verified_image_checksum;
 pub use mount::{DriveType, MountTable, StorageProvider};
-pub use object::{ArrayStorage, Heap, Object, ObjectRef, PrimKind, UnencodableChar};
+pub use object::{ArrayStorage, Bound, Heap, Object, ObjectRef, PrimKind, UnencodableChar};
 pub use trap::{RefusedWith, Trap, exit_code};
 pub use value::{Location, Value};

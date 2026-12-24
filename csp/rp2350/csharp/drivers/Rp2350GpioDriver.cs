@@ -166,6 +166,16 @@ internal sealed class Rp2350GpioDriver : GpioDriver
     /// pad's pull. The message names both pads, and nothing is written.</exception>
     protected internal override void SetPinMode(int pinNumber, PinMode mode)
     {
+        Configure(pinNumber, mode, 0u);
+    }
+
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        Configure(pinNumber, mode, mode != PinMode.Output ? 0u : (bool)initialValue ? _sioOutSet : _sioOutClr);
+    }
+
+    void Configure(int pinNumber, PinMode mode, uint level)
+    {
         CheckPin(pinNumber);
         if (IsReserved(pinNumber))
         {
@@ -180,6 +190,7 @@ internal sealed class Rp2350GpioDriver : GpioDriver
         {
             Rp2350TwinPads.Claim(pinNumber, twin, mode == PinMode.Output, pull);
         }
+        if (level != 0u) Mmio.Write32(BankOf(level, pinNumber), MaskOf(pinNumber));
         Mmio.Write32(_ioCtrl0 + Rp2350IoBank0Layout.GPIO_CTRL_STRIDE * (uint)pinNumber,
             Rp2350IoBank0Layout.FUNCSEL_SIO);
         Mmio.Write32(_pads0 + Rp2350PadsBank0Layout.GPIO_STRIDE * (uint)pinNumber, Rp2350PadsBank0Layout.GPIO0_IE | pull);

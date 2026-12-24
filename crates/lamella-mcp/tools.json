@@ -352,11 +352,11 @@
               "probe",
               "serial-port"
             ],
-            "description": "Which mechanism. Omit for the board's own: a debugger soldered to it or built into its chip, or its bootloader drive, unless `probe` names a probe. `probe` means a debug probe and reads every byte back: an EXTERNAL SWD probe, or on an ESP32-C6 board the chip's own JTAG. `volume` cannot read the flash back at all. `serial-port`, on an ESP32-C6 board, writes through the chip's ROM over the chip's own USB serial port, and compares the MD5 the ROM reports of what it wrote."
+            "description": "Which mechanism. Omit for the board's own: a debugger soldered to it or built into its chip, or its bootloader drive, unless `probe` names a probe. `probe` means a debug probe and reads every byte back: an EXTERNAL SWD probe, or on an ESP32-C6 or ESP32-S31 board the chip's own JTAG. `volume` cannot read the flash back at all. `serial-port`, on an ESP32-C6 or ESP32-S31 board, writes through the chip's ROM over the chip's own USB serial port, and compares the MD5 the ROM reports of what it wrote."
           },
           "probe": {
             "type": "string",
-            "description": "The probe's USB serial number. Naming one is enough to write over that probe: on a board whose own route is its bootloader drive or its system bootloader over USB DFU, the write goes over the probe instead, with no `via`. LAMELLA_PROBE_SERIAL alone never makes that choice. Refused with `via` `volume`, and with `volume` or `device`, which name other routes. Needed when more than one probe is attached and the server's LAMELLA_PROBE_SERIAL names none: the call is refused until one is named. On an ESP32-C6 board it names the chip's own USB-Serial-JTAG controller, by its USB serial number, which is the chip's MAC address, on either route: alone it takes the chip's JTAG, and with `via` `serial-port` the chip's ROM."
+            "description": "The probe's USB serial number. Naming one is enough to write over that probe: on a board whose own route is its bootloader drive or its system bootloader over USB DFU, the write goes over the probe instead, with no `via`. LAMELLA_PROBE_SERIAL alone never makes that choice. Refused with `via` `volume`, and with `volume` or `device`, which name other routes. Needed when more than one probe is attached and the server's LAMELLA_PROBE_SERIAL names none: the call is refused until one is named. On an ESP32-C6 or ESP32-S31 board it names the chip's own USB-Serial-JTAG controller, by its USB serial number, which is the chip's MAC address, on either route: alone it takes the chip's JTAG, and with `via` `serial-port` the chip's ROM."
           },
           "volume": {
             "type": "string",

@@ -266,17 +266,33 @@ pub fn top_level_local_names(part: &TypeDecl) -> BTreeSet<Box<str>> {
     names
 }
 
-fn statement_list_names(statements: &[Stmt], names: &mut BTreeSet<Box<str>>) {
+/// A block's declarations can supply either a set of names or the
+/// positions of output declarations needed before binding a callback.
+pub(crate) trait VariableNames {
+    fn local_name(&mut self, _name: &str) {}
+
+    fn output_declaration(&mut self, name: &str, _at: Span) {
+        self.local_name(name);
+    }
+}
+
+impl VariableNames for BTreeSet<Box<str>> {
+    fn local_name(&mut self, name: &str) {
+        self.insert(name.into());
+    }
+}
+
+pub(crate) fn statement_list_names(statements: &[Stmt], names: &mut impl VariableNames) {
     for statement in statements {
         statement_names(statement, names);
     }
 }
 
-fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
+fn statement_names(statement: &Stmt, names: &mut impl VariableNames) {
     match &statement.kind {
         StmtKind::LocalDeclaration { declarators, .. } => {
             for declarator in declarators {
-                names.insert(declarator.name.clone());
+                names.local_name(&declarator.name);
                 if let Some(initializer) = &declarator.initializer {
                     expression_variables(initializer, names);
                 }
@@ -289,7 +305,7 @@ fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
         StmtKind::If { condition, .. } => expression_variables(condition, names),
         StmtKind::Labeled { statement, .. } => statement_names(statement, names),
         StmtKind::LocalFunction(function) => {
-            names.insert(function.name.clone());
+            names.local_name(&function.name);
         }
         StmtKind::Using {
             resource,
@@ -299,7 +315,7 @@ fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
             match resource {
                 UsingResource::Declaration { declarators, .. } => {
                     for declarator in declarators {
-                        names.insert(declarator.name.clone());
+                        names.local_name(&declarator.name);
                         if let Some(initializer) = &declarator.initializer {
                             expression_variables(initializer, names);
                         }
@@ -318,10 +334,10 @@ fn statement_names(statement: &Stmt, names: &mut BTreeSet<Box<str>>) {
 /// The variables an expression declares in the scope it is evaluated in: an out variable, a
 /// declaration pattern's, and a deconstruction's -- but none inside a lambda, whose body is a scope
 /// of its own, or inside a switch expression's arm, which is the arm's.
-pub(crate) fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<str>>) {
+pub(crate) fn expression_variables(expression: &Expr, names: &mut impl VariableNames) {
     match &expression.kind {
-        ExprKind::DeclarationExpression { name, .. } => {
-            names.insert(name.clone());
+        ExprKind::DeclarationExpression { name, name_span, .. } => {
+            names.output_declaration(name, *name_span);
         }
         ExprKind::TypeTest {
             operand, target, ..
@@ -334,6 +350,23 @@ pub(crate) fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<s
             expression_variables(value, names);
         }
         ExprKind::SwitchExpression { governing, .. } => expression_variables(governing, names),
+        ExprKind::IndexFromEnd { operand, .. } => expression_variables(operand, names),
+        ExprKind::AnonymousObject(members) => {
+            for member in members {
+                expression_variables(&member.value, names);
+            }
+        }
+        ExprKind::With { receiver, initializers, .. } => {
+            expression_variables(receiver, names);
+            for item in initializers {
+                expression_variables(&item.value, names);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            for endpoint in start.iter().chain(end) {
+                expression_variables(endpoint, names);
+            }
+        }
         ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. } => {}
         ExprKind::Parenthesized(inner)
         | ExprKind::Await(inner)
@@ -455,13 +488,13 @@ pub(crate) fn expression_variables(expression: &Expr, names: &mut BTreeSet<Box<s
     }
 }
 
-fn argument_variables(arguments: &[Argument], names: &mut BTreeSet<Box<str>>) {
+fn argument_variables(arguments: &[Argument], names: &mut impl VariableNames) {
     for argument in arguments {
         expression_variables(&argument.value, names);
     }
 }
 
-fn initializer_variables(initializer: &Initializer, names: &mut BTreeSet<Box<str>>) {
+fn initializer_variables(initializer: &Initializer, names: &mut impl VariableNames) {
     match initializer {
         Initializer::Object(members) => {
             for member in members {
@@ -483,10 +516,10 @@ fn initializer_variables(initializer: &Initializer, names: &mut BTreeSet<Box<str
     }
 }
 
-fn pattern_variables(pattern: &Pattern, names: &mut BTreeSet<Box<str>>) {
+fn pattern_variables(pattern: &Pattern, names: &mut impl VariableNames) {
     match pattern {
         Pattern::Declaration { name, .. } => {
-            names.insert(name.clone());
+            names.local_name(name);
         }
         Pattern::Constant(value) => expression_variables(value, names),
         Pattern::Composite(child) => composite_variables(&child.form, names),
@@ -496,12 +529,12 @@ fn pattern_variables(pattern: &Pattern, names: &mut BTreeSet<Box<str>>) {
 
 fn designation_variables(
     designation: &lamella_syntax::ast::PatternDesignation,
-    names: &mut BTreeSet<Box<str>>,
+    names: &mut impl VariableNames,
 ) {
     use lamella_syntax::ast::PatternDesignation;
     match designation {
         PatternDesignation::Name(name) => {
-            names.insert(name.text.clone());
+            names.local_name(&name.text);
         }
         PatternDesignation::Discard(_) => {}
         PatternDesignation::Tuple(group) => {
@@ -512,7 +545,7 @@ fn designation_variables(
     }
 }
 
-fn composite_variables(form: &lamella_syntax::ast::PatternForm, names: &mut BTreeSet<Box<str>>) {
+fn composite_variables(form: &lamella_syntax::ast::PatternForm, names: &mut impl VariableNames) {
     use lamella_syntax::ast::PatternForm;
     match form {
         PatternForm::Relational { value, .. } => expression_variables(value, names),
@@ -546,11 +579,11 @@ fn composite_variables(form: &lamella_syntax::ast::PatternForm, names: &mut BTre
     }
 }
 
-fn deconstruction_variables(targets: &[DeconstructionTarget], names: &mut BTreeSet<Box<str>>) {
+fn deconstruction_variables(targets: &[DeconstructionTarget], names: &mut impl VariableNames) {
     for target in targets {
         match target {
             DeconstructionTarget::Declaration { name, .. } => {
-                names.insert(name.clone());
+                names.local_name(name);
             }
             DeconstructionTarget::Expression(expression) => expression_variables(expression, names),
             DeconstructionTarget::Nested { targets, .. } => {

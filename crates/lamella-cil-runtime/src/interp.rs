@@ -6,7 +6,9 @@ use crate::module::{
     CastElem, CastPrim, FieldOffsets, IntrinsicType, MethodId, MethodKind, Module, SlotKind, TypeId,
     asm_key,
 };
-use crate::object::{Heap, ObjectRef, PrimKind};
+use crate::object::{INVOKE_OF_TARGET, Heap, ObjectRef, PrimKind, Refused};
+#[cfg(feature = "gc")]
+use crate::object::SideTables;
 use crate::pointer_image::{FrameStorage, Storage};
 use crate::trap::{Trap, UnhandledException};
 use crate::value::{Location, Value};
@@ -110,20 +112,24 @@ pub struct Vm {
     cctors_failed: Vec<(TypeId, ObjectRef)>,
     /// The message string of each exception object, kept as runtime side-state so
     /// `Exception.Message` works without modeling mscorlib's field layout (and so the
-    /// message-stripping knob has one place to act). Keyed by the exception object.
-    exception_messages: BTreeMap<ObjectRef, ObjectRef>,
+    /// message-stripping knob has one place to act). Keyed by the exception object, sorted by it: a
+    /// collection keeps the objects it moves in order, so it rewrites both in place and asks for no
+    /// memory to do so. An entry, and the message it holds, lasts as long as its exception: a
+    /// collection removes the entries of the exceptions it takes.
+    exception_messages: Vec<(ObjectRef, ObjectRef)>,
     /// The exception each exception WRAPS, for `Exception.InnerException` -- the same side-state
     /// as `exception_messages` and for the same reason: a runtime-raised exception has no field
     /// storage, so the VES cannot assign the field a managed constructor would have. Populated
-    /// today only by a failed type initializer, which is the one wrapper the VES mints itself.
-    exception_inners: BTreeMap<ObjectRef, ObjectRef>,
+    /// today only by a failed type initializer, which is the one wrapper the VES mints itself. Sorted
+    /// by the wrapper, and kept as long as the wrapper, as `exception_messages` is.
+    exception_inners: Vec<(ObjectRef, ObjectRef)>,
     /// The base-chain TAG vector of a runtime-fault exception object -- one whose managed
     /// type is external to the loaded module (`EXTERNAL_TYPE_ID`), so it has no live base
     /// chain to walk. A catchable fault (`catchable_fault`) records the vector of its .NET
     /// exception type here (leaf-first up to `System.Object`), so the handler search tests a
     /// `catch`'s tag against it exactly as it does a managed exception's
-    /// [`Module::exception_base_chain`]. Keyed by the fault object; empty/absent without the
-    /// `exceptions` feature.
+    /// [`Module::exception_base_chain`]. Keyed by the fault object, and kept as long as it is;
+    /// empty/absent without the `exceptions` feature.
     ///
     #[cfg(feature = "exceptions")]
     exception_faults: Vec<(ObjectRef, FaultIdentity)>,
@@ -134,6 +140,11 @@ pub struct Vm {
     /// Set by `GC.Collect`: the next safepoint collects regardless of the heap threshold.
     #[cfg(feature = "gc")]
     force_collect: bool,
+    /// The heap's collection count when an allocating instruction last found that the memory for
+    /// what it allocates could not be had and was sent back to run again after a collection, until an
+    /// allocating instruction is granted its memory; see [`Vm::collect_before_refusing`].
+    #[cfg(feature = "gc")]
+    refused_at: Option<u32>,
     /// A nesting depth that suspends collection while non-zero. A reflective intrinsic that
     /// builds objects across a nested interpreter run (`GetCustomAttributes` instantiates each
     /// attribute by running its constructor) raises this for the duration: the moving collector
@@ -148,9 +159,14 @@ pub struct Vm {
     /// it what is live, so a nested run that allocates heavily has nowhere to give memory back.
     #[cfg(feature = "gc")]
     parked: ParkedFrames,
-    /// The exception currently propagating without (yet) a handler: set the moment a
-    /// `throw`/`rethrow` begins its search and cleared the instant a `catch`/`filter`
-    /// accepts it, so if the search exhausts the call stack this still holds the culprit.
+    /// The exception propagating without a handler yet, which the report of an unhandled
+    /// exception describes: noted when a `throw`, a `rethrow` or a fault begins its search for a
+    /// handler, and noted again each time the exception leaves a frame, after that frame's
+    /// `finally` and `fault` blocks have run. Those blocks run the program's code, which can throw
+    /// and catch an exception of its own, noted here in the meantime, and can collect, which moves
+    /// the exception; so when the search has left every frame, this holds the exception that
+    /// escaped, at its place. It is not a root of the collector: what is read is always the note
+    /// of the last frame, made after the last of those blocks.
     /// A [`Session`] armed with [`Session::set_pause_on_unhandled_exception`] reads it to
     /// report the object on a [`StopReason::Exception`] pause. Always `None` (and never set)
     /// without the `exceptions` feature.
@@ -382,6 +398,60 @@ impl Vm {
     #[must_use]
     pub fn collection_suspended(&self) -> bool {
         self.collect_suspend != 0
+    }
+
+    /// Whether an allocating instruction that found the memory for what it allocates could not be had
+    /// runs again after a collection, as a full heap is collected before .NET throws
+    /// `OutOfMemoryException`. The first time, a collection is requested for the safepoint before the
+    /// instruction runs again, and this answers true. When it is refused again with no more than that
+    /// collection between, this answers false and the instruction throws. So does a refusal while no
+    /// collection can run: suspended, or inside a finalizer.
+    ///
+    /// With several threads, the collection is the scheduler's, so the thread also yields: the
+    /// scheduler collects before any thread runs again. A run nested inside one of the runtime's own
+    /// methods has no scheduler to yield to, and there the instruction runs again without a collection
+    /// and throws.
+    #[cfg(feature = "gc")]
+    fn collect_before_refusing(&mut self) -> bool {
+        let collections = self.heap.collections();
+        if self.refused_at.take().is_some_and(|at| collections.wrapping_sub(at) <= 1) {
+            return false;
+        }
+        #[cfg(feature = "finalizers")]
+        if self.finalizing {
+            return false;
+        }
+        if self.collection_suspended() {
+            return false;
+        }
+        self.refused_at = Some(collections);
+        self.request_collect();
+        if self.live_thread_count() > 1 && self.nested_runs() == 0 {
+            self.request_yield();
+        }
+        true
+    }
+
+    /// Whether a call of one of the runtime's own methods that found the memory for what it makes
+    /// could not be had is made again after a collection run at the call ([`call_intrinsic`]): with
+    /// one thread, whose frames are then every root, and while a collection can run, so not while
+    /// collection is suspended or inside a finalizer.
+    #[cfg(feature = "gc")]
+    fn may_collect_for_a_call(&self) -> bool {
+        #[cfg(feature = "finalizers")]
+        if self.finalizing {
+            return false;
+        }
+        !self.collection_suspended() && self.live_thread_count() <= 1
+    }
+
+    /// Records that an allocating instruction was granted its memory, so the next refusal is
+    /// collected for again ([`Vm::collect_before_refusing`]).
+    fn note_allocation_granted(&mut self) {
+        #[cfg(feature = "gc")]
+        {
+            self.refused_at = None;
+        }
     }
 
     /// Parks a caller's `frames` for the duration of a nested run, so a collection inside that run
@@ -1234,18 +1304,28 @@ impl Vm {
     /// Appends UTF-16 code units to the console output, clipping at the configured cap
     /// ([`Vm::set_output_cap`]) -- the units past it are dropped and
     /// [`Vm::output_clipped`] reports that it happened.
+    ///
+    /// The buffer grows only where the memory for it can be had: on a full heap, the units past its
+    /// room are dropped too, as those past the cap are, and the run goes on. It keeps room past its end
+    /// while memory can be had ([`OUTPUT_HEADROOM`]), so that a handler of `OutOfMemoryException` can
+    /// still print.
     pub fn write(&mut self, chars: &[u16]) {
         if let Some(tap) = self.console_tap {
             tap(chars);
         }
-        let take = match self.output_cap {
+        let mut take = match self.output_cap {
             Some(cap) => cap.saturating_sub(self.output.len()).min(chars.len()),
             None => chars.len(),
         };
+        if !reserve_room(&mut self.output, take) {
+            take = take.min(self.output.capacity() - self.output.len());
+        }
         if take < chars.len() {
             self.output_clipped = true;
         }
         self.output.extend_from_slice(&chars[..take]);
+        let ahead = self.output_cap.map_or(OUTPUT_HEADROOM, |cap| cap.saturating_sub(self.output.len()).min(OUTPUT_HEADROOM));
+        let _ = reserve_room(&mut self.output, ahead);
     }
 
     /// Bounds the console output buffer at `cap` UTF-16 units (`None` = unbounded, the
@@ -1620,13 +1700,13 @@ impl Vm {
     /// Records `message` (a heap string) as `exception`'s message, for
     /// `Exception.Message`.
     pub fn set_exception_message(&mut self, exception: ObjectRef, message: ObjectRef) {
-        self.exception_messages.insert(exception, message);
+        set_pair(&mut self.exception_messages, exception, message);
     }
 
     /// The recorded message string of `exception`, if any.
     #[must_use]
     pub fn exception_message(&self, exception: ObjectRef) -> Option<ObjectRef> {
-        self.exception_messages.get(&exception).copied()
+        pair_value(&self.exception_messages, exception)
     }
 
     /// Records `inner` as the exception `exception` wraps, for `Exception.InnerException`.
@@ -1637,13 +1717,13 @@ impl Vm {
     /// `InnerException` reads null, which is a divergence from .NET in a BCL class.
     #[cfg(feature = "exceptions")]
     pub(crate) fn set_exception_inner(&mut self, exception: ObjectRef, inner: ObjectRef) {
-        self.exception_inners.insert(exception, inner);
+        set_pair(&mut self.exception_inners, exception, inner);
     }
 
     /// The exception `exception` wraps, if the runtime recorded one.
     #[must_use]
     pub(crate) fn exception_inner(&self, exception: ObjectRef) -> Option<ObjectRef> {
-        self.exception_inners.get(&exception).copied()
+        pair_value(&self.exception_inners, exception)
     }
 
     /// Records what the VES knows about a runtime-fault `exception`: its base-chain TAG vector
@@ -1658,6 +1738,7 @@ impl Vm {
             Some(slot) => slot.1 = identity,
             None => self.exception_faults.push((exception, identity)),
         }
+        keep_headroom(&mut self.exception_faults);
     }
 
     /// The recorded identity of a runtime-fault `exception`, if the VES minted it.
@@ -1706,10 +1787,9 @@ impl Vm {
             .and_then(|(_, fault)| fault.type_handle)
     }
 
-    /// Records `exception` as the one currently propagating (set as a throw/fault begins its
-    /// search), so an unhandled-exception pause can report it if the search exhausts the
-    /// stack. The stepping loop discards it the moment a handler accepts (the unwind returns
-    /// without a trap), so it cannot mis-attribute a later exception.
+    /// Records `exception` as the one propagating ([`unhandled`](Self::unhandled)): as a throw
+    /// or a fault begins its search, and again as the exception leaves each frame, so that the
+    /// report of an unhandled exception, and a pause on one, name the exception that escaped.
     #[cfg(feature = "exceptions")]
     fn note_unhandled(&mut self, exception: ObjectRef) {
         self.unhandled = Some(exception);
@@ -1969,7 +2049,7 @@ impl FramePool {
 
     /// Returns a `Vec<Value>` buffer to the pool (cleared here; capacity kept).
     fn give_values(&mut self, mut buffer: Vec<Value>) {
-        if self.values.len() < Self::VALUES_CAP {
+        if self.values.len() < Self::VALUES_CAP && self.values.try_reserve(1).is_ok() {
             buffer.clear();
             self.values.push(buffer);
         }
@@ -1992,9 +2072,10 @@ impl FramePool {
     }
 
     /// Retires a finished frame: clear every buffer (keeping capacities) and every
-    /// in-flight marker, then shelve it for the next call.
+    /// in-flight marker, then shelve it for the next call. Where the shelf is full, or the memory
+    /// for it to grow cannot be had, the frame is dropped instead, and its memory freed.
     fn retire(&mut self, mut frame: Frame) {
-        if self.shells.len() >= Self::SHELLS_CAP {
+        if self.shells.len() >= Self::SHELLS_CAP || self.shells.try_reserve(1).is_err() {
             return;
         }
         frame.stack.clear();
@@ -2135,6 +2216,10 @@ enum Flow {
     /// frame, so the cctor runs to completion and the instruction replays initialized.
     /// The type was already marked run (see [`Vm::take_pending_cctor`]).
     EnsureCctor(MethodId),
+    /// An allocating instruction found that the memory for what it allocates could not be had, and
+    /// runs again after a collection ([`Vm::collect_before_refusing`]): its operands are back on the
+    /// stack, so the driver rewinds it, and the safepoint before it collects.
+    RetryAfterCollection,
     /// A `throw` or `rethrow` is propagating an exception; the call stack must be
     /// searched for a handler.
     Throw(ObjectRef),
@@ -2304,6 +2389,7 @@ pub fn run_method(body: &MethodBodyImage, args: Vec<Value>) -> Result<Option<Val
                 return Err(Trap::Unsupported(Opcode::Newobj));
             }
             Flow::EnsureCctor(_) => return Err(Trap::Unsupported(Opcode::Ldsfld)),
+            Flow::RetryAfterCollection => return Err(Trap::Unsupported(Opcode::Newarr)),
             Flow::Throw(_) => return Err(Trap::Unsupported(Opcode::Throw)),
             Flow::Leave(_) => return Err(Trap::Unsupported(Opcode::Leave)),
             Flow::EndFinally => return Err(Trap::Unsupported(Opcode::Endfinally)),
@@ -4191,7 +4277,7 @@ impl Session {
                 let args = core::mem::take(&mut replaced.args);
                 vm.frame_pool.retire(replaced);
                 let frame = new_frame(vm, module, target, args)?;
-                frames.push(frame);
+                push_frame(frames, frame);
                 push_pending_cctor(frames, module, vm, target)?;
                 Ok(Status::Running)
             }
@@ -4201,7 +4287,7 @@ impl Session {
                         return Err(Trap::CallStackOverflow);
                     }
                     let frame = new_frame(vm, module, method, args)?;
-                    frames.push(frame);
+                    push_frame(frames, frame);
                     push_pending_cctor(frames, module, vm, method)?;
                     Ok(Status::Running)
                 }
@@ -4225,7 +4311,7 @@ impl Session {
                     start: vararg_start,
                     types: var_types,
                 });
-                frames.push(frame);
+                push_frame(frames, frame);
                 push_pending_cctor(frames, module, vm, method)?;
                 Ok(Status::Running)
             }
@@ -4241,7 +4327,7 @@ impl Session {
                     vm.frame_pool.give_values(args);
                     let mut frame = new_frame(vm, module, ctor, full_args)?;
                     frame.new_object = Some(object);
-                    frames.push(frame);
+                    push_frame(frames, frame);
                     push_pending_cctor(frames, module, vm, ctor)?;
                     Ok(Status::Running)
                 }
@@ -4285,7 +4371,7 @@ impl Session {
                     vm.frame_pool.give_values(args);
                     let mut frame = new_frame(vm, module, ctor, full_args)?;
                     frame.new_value = Some(location);
-                    frames.push(frame);
+                    push_frame(frames, frame);
                     push_pending_cctor(frames, module, vm, ctor)?;
                     Ok(Status::Running)
                 }
@@ -4338,7 +4424,13 @@ impl Session {
                     return Err(Trap::CallStackOverflow);
                 }
                 let frame = new_frame(vm, module, cctor, Vec::new())?;
-                frames.push(frame);
+                push_frame(frames, frame);
+                Ok(Status::Running)
+            }
+            Flow::RetryAfterCollection => {
+                if let Some(top) = frames.last_mut() {
+                    top.ip = instruction_ip;
+                }
                 Ok(Status::Running)
             }
             Flow::Throw(exception) => {
@@ -4607,6 +4699,22 @@ fn call_intrinsic(
     {
         *frames = vm.unpark_frames();
     }
+    #[cfg(feature = "gc")]
+    let outcome = match outcome {
+        Err(Trap::OutOfMemory) if vm.may_collect_for_a_call() => {
+            run_collection(vm, module, &mut |visit| {
+                visit_frames(frames, visit);
+                for value in args.iter_mut() {
+                    visit(value);
+                }
+            });
+            vm.park_frames(core::mem::take(frames));
+            let again = func(vm, module, &args);
+            *frames = vm.unpark_frames();
+            again
+        }
+        outcome => outcome,
+    };
     vm.frame_pool.give_values(args);
     match outcome {
         Ok(result) => {
@@ -4654,14 +4762,14 @@ fn call_bound_methods(frames: &mut Vec<Frame>, module: &Module, vm: &mut Vm, cha
         let Some(MethodKind::Intrinsic(func)) = module.method_kind(method) else {
             let mut frame = new_frame(vm, module, method, args)?;
             frame.multicast = (!invocations.is_empty()).then(|| (invocations, params));
-            frames.push(frame);
+            push_frame(frames, frame);
             push_pending_cctor(frames, module, vm, method)?;
             return Ok(Status::Running);
         };
         let last = invocations.is_empty();
         if !last {
             let waiting = waiting_frame(vm, method, (invocations, params));
-            frames.push(waiting);
+            push_frame(frames, waiting);
         }
         if let Called::Raised(status) = call_intrinsic(frames, module, vm, method, func, args)? {
             return Ok(status);
@@ -5069,14 +5177,14 @@ fn build_string_from_pointer(
         Value::ByRef(location) => location,
         Value::Null | Value::Int32(0) | Value::NativeInt(0) => {
             return match length {
-                None | Some(0) => Ok(vm.heap_mut().alloc_text("")),
+                None | Some(0) => vm.heap_mut().try_alloc_text("").ok_or(Trap::OutOfMemory),
                 Some(_) => Err(Trap::NullReference),
             };
         }
         _ => return Err(Trap::TypeMismatch(Opcode::Newobj)),
     };
     let units = read_utf16_through_pointer(frames, vm, &location, start, length)?;
-    Ok(vm.heap_mut().alloc_string(&units)?)
+    vm.heap_mut().try_alloc_units(units)?.ok_or(Trap::OutOfMemory)
 }
 
 /// Reads UTF-16 code units through a raw `char*` -- a managed `location` naming a
@@ -7073,7 +7181,10 @@ fn build_string_value(
             };
             let count = ctor_int_arg(args, 1)?;
             let count = usize::try_from(count).map_err(|_| Trap::ArgumentOutOfRange(1))?;
-            alloc::vec![unit; count]
+            let mut units = Vec::new();
+            units.try_reserve_exact(count).map_err(|_| Trap::OutOfMemory)?;
+            units.resize(count, unit);
+            units
         }
         StringValueCtor::WholeArray | StringValueCtor::ArrayRange => {
             let reference = match args.first() {
@@ -7094,12 +7205,14 @@ fn build_string_value(
                 }
                 _ => (0, vm.heap().array_len(reference).unwrap_or(0)),
             };
-            vm.heap()
-                .array_utf16_units(reference, start, length)
-                .ok_or(Trap::ArgumentOutOfRange(2))?
+            match vm.heap().try_array_utf16_units(reference, start, length) {
+                Some(Some(units)) => units,
+                Some(None) => return Err(Trap::OutOfMemory),
+                None => return Err(Trap::ArgumentOutOfRange(2)),
+            }
         }
     };
-    Ok(vm.heap_mut().alloc_string(&units)?)
+    vm.heap_mut().try_alloc_units(units)?.ok_or(Trap::OutOfMemory)
 }
 
 /// The `int32` at `slot` of a popped constructor argument list.
@@ -7134,11 +7247,13 @@ pub(crate) fn delegate_receiver_args(
     params: &[Value],
 ) -> Vec<Value> {
     let mut args = Vec::with_capacity(params.len() + 1);
-    if !matches!(target, Value::Null) {
+    let takes_receiver = || module.method_arg_count(method).is_some_and(|count| usize::from(count) > params.len());
+    let receives = !matches!(target, Value::Null) || takes_receiver();
+    if receives {
         args.push(target.clone());
     }
     args.extend_from_slice(params);
-    if module.method_declares_value_type(method) {
+    if receives && module.method_declares_value_type(method) {
         if let Some(&Value::Object(reference)) = args.first() {
             if vm.heap().boxed_type_token(reference).is_some() {
                 args[0] = Value::ByRef(Location::Boxed { object: reference });
@@ -7281,7 +7396,7 @@ fn push_pending_cctor(
         return Err(Trap::CallStackOverflow);
     }
     let frame = new_frame(vm, module, cctor, Vec::new())?;
-    frames.push(frame);
+    push_frame(frames, frame);
     Ok(())
 }
 
@@ -7353,6 +7468,62 @@ fn new_frame_cold(module: &Module, id: MethodId, args: Vec<Value>) -> Result<Fra
             Ok(frame)
         }
         _ => Err(Trap::NoSuchMethod(id)),
+    }
+}
+
+/// The UTF-16 units the console output buffer keeps free past its end, where the memory for them can be
+/// had ([`Vm::write`]): room for a few lines that a handler of `OutOfMemoryException` prints.
+const OUTPUT_HEADROOM: usize = 256;
+
+/// Whether `buffer` has room for `more` items past its end, growing it where it has not and the memory can
+/// be had: twice its size if that can be had, or just the room asked for.
+fn reserve_room<T>(buffer: &mut Vec<T>, more: usize) -> bool {
+    buffer.capacity() - buffer.len() >= more || buffer.try_reserve(more).is_ok() || buffer.try_reserve_exact(more).is_ok()
+}
+
+/// The entries an exception side table keeps free past its last one, where the memory for them can be
+/// had ([`keep_headroom`]).
+const EXCEPTION_TABLE_HEADROOM: usize = 4;
+
+/// Grows `table`, an exception side table, where it keeps fewer than [`EXCEPTION_TABLE_HEADROOM`] entries
+/// free past its last one and the memory for more can be had.
+///
+/// The exception the runtime makes when the heap cannot hold what the program asked for is made on that
+/// full heap, and records an entry in these tables; with the room kept here, it finds its entry without
+/// the table growing. The room is topped up after each entry and after each collection.
+fn keep_headroom<T>(table: &mut Vec<T>) {
+    if table.capacity() - table.len() < EXCEPTION_TABLE_HEADROOM {
+        let _ = table.try_reserve(EXCEPTION_TABLE_HEADROOM);
+    }
+}
+
+/// Sets `key`'s entry of `pairs`, an exception side table sorted by its keys, to `value`.
+fn set_pair(pairs: &mut Vec<(ObjectRef, ObjectRef)>, key: ObjectRef, value: ObjectRef) {
+    match pairs.binary_search_by_key(&key, |&(entry, _)| entry) {
+        Ok(at) => pairs[at].1 = value,
+        Err(at) => pairs.insert(at, (key, value)),
+    }
+    keep_headroom(pairs);
+}
+
+/// `key`'s entry of `pairs`, an exception side table sorted by its keys.
+fn pair_value(pairs: &[(ObjectRef, ObjectRef)], key: ObjectRef) -> Option<ObjectRef> {
+    pairs.binary_search_by_key(&key, |&(entry, _)| entry).ok().map(|at| pairs[at].1)
+}
+
+/// The room a call stack keeps past its top frame, where the memory for it can be had ([`push_frame`]).
+const FRAME_HEADROOM: usize = 8;
+
+/// Pushes `frame` onto the call stack `frames`, then grows the stack where it keeps less room than
+/// [`FRAME_HEADROOM`] past its top and the memory for more can be had.
+///
+/// The stack grows while memory is to be had, so that it seldom has to grow when it is not: the
+/// handler of an `OutOfMemoryException` runs on the heap the program filled, and the calls it makes,
+/// such as to `Console.WriteLine`, go deeper than the program may have gone before.
+fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
+    frames.push(frame);
+    if frames.capacity() - frames.len() < FRAME_HEADROOM {
+        let _ = frames.try_reserve(FRAME_HEADROOM);
     }
 }
 
@@ -7522,7 +7693,10 @@ fn fault_exception(trap: &Trap) -> Option<(Cow<'static, str>, &'static [&'static
             SYNC_LOCK,
         ),
         Trap::Overflow => ("Arithmetic operation resulted in an overflow.", OVERFLOW),
-        Trap::OutOfMemory => ("Insufficient memory to continue the execution of the program.", OUT_OF_MEMORY),
+        // The message .NET gives the OutOfMemoryException it raises for an allocation the heap cannot hold, the
+        // text `Exception.Message` has for an exception made without one. `new OutOfMemoryException()` says the
+        // class library constructor's own, "Insufficient memory to continue the execution of the program.".
+        Trap::OutOfMemory => ("Exception of type 'System.OutOfMemoryException' was thrown.", OUT_OF_MEMORY),
         _ => return None,
     };
     Some((Cow::Borrowed(text), chain))
@@ -7589,6 +7763,9 @@ fn catchable_fault(
     }
     if let Trap::RaisedInNestedRun = *trap {
         return vm.raised_in_nested_run.take();
+    }
+    if let Trap::OutOfMemory = *trap {
+        vm.heap_mut().open_reserved_slots();
     }
     let (text, chain_names) = fault_exception(trap)?;
     debug_assert!(
@@ -7772,15 +7949,11 @@ fn complete_finally(
         AfterFinally::Unwind(exception) => {
             #[cfg(feature = "exceptions")]
             let exception = match frames.last() {
-                Some(frame) => {
-                    let raised = poison_failed_type(module, vm, frame.method, exception);
-                    if raised != exception {
-                        vm.note_unhandled(raised);
-                    }
-                    raised
-                }
+                Some(frame) => poison_failed_type(module, vm, frame.method, exception),
                 None => exception,
             };
+            #[cfg(feature = "exceptions")]
+            vm.note_unhandled(exception);
             if let Some(unwound) = frames.pop() {
                 vm.frame_pool.retire(unwound);
             }
@@ -7920,7 +8093,8 @@ pub(crate) fn check_alloc_budget(vm: &Vm) -> Result<(), Trap> {
 }
 
 /// Allocate a zero-initialized array of `length` elements whose element type is `token` in
-/// assembly `asm`, and answer the new object.
+/// assembly `asm`, and answer the new object, or `None` when the memory for it cannot be had: the
+/// program's `OutOfMemoryException` (ECMA-335 6th ed III.4.20), which the caller raises.
 ///
 /// This is the WHOLE of what `newarr` (III.4.20) does after its operand and length are in hand,
 /// and it is a function rather than an inline arm because `System.Array.CreateInstance` asks the
@@ -7940,7 +8114,7 @@ pub(crate) fn alloc_array_of_element(
     asm: u8,
     token: Token,
     length: usize,
-) -> ObjectRef {
+) -> Option<ObjectRef> {
     use crate::module::FieldStorage;
     let element_type = asm_key(asm, token.0);
     // An enum's storage is its underlying integer's (ECMA-335 6th ed II.14.3), so its array packs as
@@ -7954,7 +8128,7 @@ pub(crate) fn alloc_array_of_element(
     };
     match builtin {
         Some(FieldStorage::Primitive(kind)) if kind.packable() => {
-            vm.heap_mut().alloc_packed_array(kind, length, element_type)
+            vm.heap_mut().try_alloc_packed_array(kind, length, element_type)
         }
         _ => {
             let default = match module.array_default(asm, token) {
@@ -7980,9 +8154,7 @@ pub(crate) fn alloc_array_of_element(
                         .and_then(|id| module.type_field_offsets(id)).map(|layout| layout.end())
                 }).map(|size| size as usize)
             };
-            vm.heap_mut().alloc_array_with_element_width(
-                alloc::vec![default; length], element_type, element_width,
-            )
+            vm.heap_mut().try_alloc_array_of(&default, length, element_type, element_width)
         }
     }
 }
@@ -7992,8 +8164,9 @@ pub(crate) fn alloc_array_of_element(
 /// type's zero (II.13.2): a sized primitive or an enum (its underlying integer, II.14.3) is packed as
 /// a vector's elements are; an unmanaged pointer or a native int starts as the native int 0, the null
 /// pointer (I.12.1.1.1); a struct as its zero instance; a reference as null. An element type the
-/// loader recorded no shape for, or a generic value type, starts as the int32 0.
-fn alloc_md_array_of_element(vm: &mut Vm, module: &Module, asm: u8, token: Token, dims: Vec<i32>) -> ObjectRef {
+/// loader recorded no shape for, or a generic value type, starts as the int32 0. `None` when the
+/// memory for the array cannot be had, the program's `OutOfMemoryException` (III.4.21).
+fn alloc_md_array_of_element(vm: &mut Vm, module: &Module, asm: u8, token: Token, dims: Vec<i32>) -> Option<ObjectRef> {
     let array_type = asm_key(asm, token.0);
     let element = match module.cast_elem(array_type) {
         Some(CastElem::MdArray { element, .. }) => Some(*element),
@@ -8005,7 +8178,7 @@ fn alloc_md_array_of_element(vm: &mut Vm, module: &Module, asm: u8, token: Token
         _ => None,
     };
     if let Some(kind) = kind.filter(|kind| kind.packable()) {
-        return vm.heap_mut().alloc_md_array_packed(dims, kind, array_type);
+        return vm.heap_mut().try_alloc_md_array_packed(dims, kind, array_type);
     }
     let zero = match element {
         Some(CastElem::Prim(CastPrim::I | CastPrim::U) | CastElem::Pointer(_)) => Value::NativeInt(0),
@@ -8026,7 +8199,20 @@ fn alloc_md_array_of_element(vm: &mut Vm, module: &Module, asm: u8, token: Token
         ) => Value::Null,
         _ => Value::Int32(0),
     };
-    vm.heap_mut().alloc_md_array_of(dims, zero, array_type)
+    vm.heap_mut().try_alloc_md_array_of(dims, &zero, array_type)
+}
+
+/// What an allocating instruction does when the memory for what it allocates cannot be had, its
+/// operands back on the stack: it runs again after a collection ([`Vm::collect_before_refusing`]),
+/// and when the memory cannot be had then either, it throws `OutOfMemoryException` (ECMA-335 6th ed
+/// III.4.20, III.4.21), which the program can catch.
+fn refused_allocation(vm: &mut Vm) -> Result<Flow, Trap> {
+    #[cfg(feature = "gc")]
+    if vm.collect_before_refusing() {
+        return Ok(Flow::RetryAfterCollection);
+    }
+    vm.heap_mut().open_reserved_slots();
+    Err(Trap::OutOfMemory)
 }
 
 fn step(
@@ -8404,24 +8590,25 @@ fn step(
                     args.first().ok_or(Trap::StackUnderflow)?.clone(),
                     Opcode::Callvirt,
                 )?;
+                let params = args.get(1..).unwrap_or_default();
+                let mut called = delegate;
+                while let Some((&Value::Object(inner), INVOKE_OF_TARGET)) = vm.heap().delegate_method(called) {
+                    called = inner;
+                }
+                if let Some((target, method)) = vm.heap().delegate_method(called) {
+                    let bound_args = delegate_receiver_args(module, vm, method, target, params);
+                    vm.frame_pool.give_values(args);
+                    return Ok(Flow::Call { method, args: bound_args });
+                }
                 let invocations = vm
                     .heap()
-                    .delegate_invocations(delegate)
-                    .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?
-                    .to_vec();
-                let params = args.get(1..).unwrap_or_default().to_vec();
+                    .delegate_invocations(called)
+                    .map_err(|_| Trap::OutOfMemory)?
+                    .filter(|invocations| !invocations.is_empty())
+                    .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+                let params = params.to_vec();
                 vm.frame_pool.give_values(args);
-                return match invocations.split_first() {
-                    Some(((target, method), [])) => Ok(Flow::Call {
-                        method: *method,
-                        args: delegate_receiver_args(module, vm, *method, target, &params),
-                    }),
-                    Some(_) => Ok(Flow::InvokeMulticast {
-                        invocations,
-                        params,
-                    }),
-                    None => Err(Trap::TypeMismatch(Opcode::Callvirt)),
-                };
+                return Ok(Flow::InvokeMulticast { invocations, params });
             }
             let static_method = module.resolve(asm, token);
             let target_info = module.call_target(asm, token);
@@ -8494,12 +8681,12 @@ fn step(
                     let enum_value = enum_value.map(|value| declared.map_or(value, |cast| with_declared_sign(cast, value)));
                     if let Some(value) = enum_value {
                         if let Some(name) = module.enum_name_or_flags(handle, value, false) {
-                            let string = vm.heap_mut().alloc_text(&name);
+                            let string = vm.heap_mut().try_alloc_text(&name).ok_or(Trap::OutOfMemory)?;
                             frame.stack.push(Value::Object(string));
                             return Ok(Flow::Next);
                         }
                         if module.is_enum_by_handle(handle) {
-                            let string = vm.heap_mut().alloc_text(&module.enum_value_text(handle, value));
+                            let string = vm.heap_mut().try_alloc_text(&module.enum_value_text(handle, value)).ok_or(Trap::OutOfMemory)?;
                             frame.stack.push(Value::Object(string));
                             return Ok(Flow::Next);
                         }
@@ -8509,7 +8696,7 @@ fn step(
                     }
                     let full_name = module.type_id_by_handle(handle).and_then(|type_id| module.type_full_name(type_id));
                     if let Some(name) = full_name.or_else(|| module.type_name_by_handle(handle)) {
-                        let string = vm.heap_mut().alloc_text(name);
+                        let string = vm.heap_mut().try_alloc_text(name).ok_or(Trap::OutOfMemory)?;
                         frame.stack.push(Value::Object(string));
                         return Ok(Flow::Next);
                     }
@@ -8568,7 +8755,7 @@ fn step(
             match module.resolve(asm, token) {
                 Some(method) => frame.stack.push(Value::NativeInt(i64::from(method))),
                 None if module.delegate_invoke(asm, token).is_some() => {
-                    frame.stack.push(Value::NativeInt(i64::from(DELEGATE_INVOKE_FPTR)));
+                    frame.stack.push(Value::NativeInt(i64::from(INVOKE_OF_TARGET)));
                 }
                 None => return Err(unresolved_call(module, asm, token)),
             }
@@ -8593,7 +8780,7 @@ fn step(
             match resolved {
                 Some(method) => frame.stack.push(Value::NativeInt(i64::from(method))),
                 None if module.delegate_invoke(asm, token).is_some() => {
-                    frame.stack.push(Value::NativeInt(i64::from(DELEGATE_INVOKE_FPTR)));
+                    frame.stack.push(Value::NativeInt(i64::from(INVOKE_OF_TARGET)));
                 }
                 None => return Err(unresolved_call(module, asm, token)),
             }
@@ -8604,25 +8791,35 @@ fn step(
             let module = module.ok_or(Trap::Unsupported(Opcode::Newobj))?;
             let token = token_operand(instruction)?;
             if module.is_delegate_ctor(asm, token) {
-                let method = function_pointer(frame.pop()?)?;
+                let pointer = frame.pop()?;
+                let method = function_pointer(pointer.clone())?;
                 let target = frame.pop()?;
                 let delegate_type = module.delegate_ctor_type(asm, token);
-                let delegate = if method == DELEGATE_INVOKE_FPTR {
-                    let operand = object_ref(target, Opcode::Newobj)?;
-                    let invocations = vm
-                        .heap()
-                        .delegate_invocations(operand)
-                        .ok_or(Trap::TypeMismatch(Opcode::Newobj))?
-                        .to_vec();
-                    vm.heap_mut().alloc_multicast(invocations, delegate_type)
-                } else {
-                    vm.heap_mut().alloc_delegate(target, method, delegate_type)
+                if matches!(target, Value::Null) && (method == INVOKE_OF_TARGET || module.method_takes_this(method)) {
+                    return Err(Trap::Refused(
+                        crate::trap::RefusedWith::Argument,
+                        "Delegate to an instance method cannot have null 'this'.".into(),
+                    ));
+                }
+                if method == INVOKE_OF_TARGET {
+                    let over = match target {
+                        Value::Object(operand) => vm.heap().delegate_length(operand),
+                        _ => None,
+                    };
+                    over.ok_or(Trap::TypeMismatch(Opcode::Newobj))?;
+                }
+                let delegate = vm.heap_mut().try_alloc_delegate(target.clone(), method, delegate_type);
+                let Some(delegate) = delegate else {
+                    frame.stack.push(target);
+                    frame.stack.push(pointer);
+                    return refused_allocation(vm);
                 };
+                vm.note_allocation_granted();
                 frame.stack.push(Value::Object(delegate));
                 return Ok(Flow::Next);
             }
             if let Some(rank) = module.md_array_ctor_rank(asm, token) {
-                let lengths = take_args_pooled(frame, vm, rank)?;
+                let mut lengths = take_args_pooled(frame, vm, rank)?;
                 let dims: Vec<i32> = lengths
                     .iter()
                     .map(|value| match value {
@@ -8631,8 +8828,13 @@ fn step(
                         _ => 0,
                     })
                     .collect();
+                let Some(array) = alloc_md_array_of_element(vm, module, asm, token, dims) else {
+                    frame.stack.extend(lengths.drain(..));
+                    vm.frame_pool.give_values(lengths);
+                    return refused_allocation(vm);
+                };
                 vm.frame_pool.give_values(lengths);
-                let array = alloc_md_array_of_element(vm, module, asm, token, dims);
+                vm.note_allocation_granted();
                 frame.stack.push(Value::Object(array));
                 return Ok(Flow::Next);
             }
@@ -8699,21 +8901,32 @@ fn step(
                     StringValueCtor::ArrayRange => 3,
                     StringValueCtor::Repeat => 2,
                 };
-                let args = take_args_pooled(frame, vm, arity)?;
+                let mut args = take_args_pooled(frame, vm, arity)?;
                 let built = build_string_value(vm, &args, form);
+                if let Err(Trap::OutOfMemory) = built {
+                    frame.stack.extend(args.drain(..));
+                    vm.frame_pool.give_values(args);
+                    return refused_allocation(vm);
+                }
                 vm.frame_pool.give_values(args);
                 frame.stack.push(Value::Object(built?));
+                vm.note_allocation_granted();
                 return Ok(Flow::Next);
             }
             let is_intrinsic =
                 matches!(module.method_kind(ctor), Some(MethodKind::Intrinsic(_)));
+            if vm.heap_mut().object_room().is_none() {
+                return refused_allocation(vm);
+            }
             let (type_id, defaults) = if is_intrinsic {
                 (EXTERNAL_TYPE_ID, Vec::new())
             } else {
                 let type_id = module.method_type(ctor).ok_or(Trap::NoSuchMethod(ctor))?;
-                let defaults = module
-                    .type_field_defaults(type_id)
-                    .ok_or(Trap::NoSuchMethod(ctor))?;
+                let defaults = match module.try_type_field_defaults(type_id) {
+                    Ok(Some(defaults)) => defaults,
+                    Ok(None) => return Err(Trap::NoSuchMethod(ctor)),
+                    Err(Refused) => return refused_allocation(vm),
+                };
                 (type_id, defaults)
             };
             let param_count = module
@@ -8732,6 +8945,7 @@ fn step(
                     Value::Struct(defaults.into_boxed_slice())
                 };
                 let temporary = vm.heap_mut().alloc_boxed(asm_key(asm, token.0), zero);
+                vm.note_allocation_granted();
                 return Ok(Flow::NewValueObj {
                     ctor,
                     location: Location::Boxed { object: temporary },
@@ -8739,6 +8953,7 @@ fn step(
                 });
             }
             let object = vm.heap_mut().alloc_instance(type_id, defaults);
+            vm.note_allocation_granted();
             #[cfg(feature = "finalizers")]
             if module.finalizer_of(type_id).is_some() {
                 vm.heap_mut().register_finalizer(object);
@@ -9151,14 +9366,24 @@ fn step(
                     frame.stack.push(Value::Null);
                     return Ok(Flow::Next);
                 }
-                let inner = inner.clone();
                 check_alloc_budget(vm)?;
+                let inner = vm.heap_mut().object_room().and_then(|()| crate::object::try_copy(inner));
+                let Some(inner) = inner else {
+                    frame.stack.push(value);
+                    return refused_allocation(vm);
+                };
                 let reference = vm.heap_mut().alloc_boxed(underlying, inner);
+                vm.note_allocation_granted();
                 frame.stack.push(Value::Object(reference));
                 return Ok(Flow::Next);
             }
             check_alloc_budget(vm)?;
+            if vm.heap_mut().object_room().is_none() {
+                frame.stack.push(value);
+                return refused_allocation(vm);
+            }
             let reference = vm.heap_mut().alloc_boxed(asm_key(asm, token.0), value);
+            vm.note_allocation_granted();
             frame.stack.push(Value::Object(reference));
         }
         Opcode::Unbox => {
@@ -9232,8 +9457,13 @@ fn step(
             check_alloc_budget(vm)?;
             let module = module.ok_or(Trap::Unsupported(Opcode::Newarr))?;
             let token = token_operand(instruction)?;
-            let length = array_length(frame.pop()?)?;
-            let object = alloc_array_of_element(vm, module, asm, token, length);
+            let operand = frame.pop()?;
+            let length = array_length(operand.clone())?;
+            let Some(object) = alloc_array_of_element(vm, module, asm, token, length) else {
+                frame.stack.push(operand);
+                return refused_allocation(vm);
+            };
+            vm.note_allocation_granted();
             frame.stack.push(Value::Object(object));
         }
 
@@ -11467,12 +11697,6 @@ fn unboxed_object(value: Value, opcode: Opcode) -> Result<ObjectRef, Trap> {
     }
 }
 
-/// The sentinel `ldvirtftn` pushes for `d.Invoke` on a delegate value (the `new D(d)`
-/// delegate-from-a-delegate-value form): the delegate `newobj` recognizes it and copies `d`'s
-/// invocation list instead of binding the bodyless Invoke. `u32::MAX` is never a real method id --
-/// ids are assigned sequentially from 0, so it cannot collide.
-const DELEGATE_INVOKE_FPTR: MethodId = u32::MAX;
-
 /// Extracts a method id from a function pointer: `ldftn` / `ldvirtftn` push the method
 /// id as a native int, and a delegate constructor consumes it.
 fn function_pointer(value: Value) -> Result<MethodId, Trap> {
@@ -12391,9 +12615,10 @@ impl Session {
     /// Reclaims unreachable objects and compacts the heap, relocating every live
     /// reference. Enumerates all roots -- each frame's eval stack, locals, arguments, and
     /// continuation state (`new_object`, `caught_exceptions`, a pending `finally` chain's
-    /// exception, an in-flight multicast), the entry's result, the statics, and the
-    /// exception-message table. Called at an instruction boundary, where the frame state
-    /// is consistent, so anything still live is reachable from these roots.
+    /// exception, an in-flight multicast), the entry's result, and the statics; what the
+    /// runtime keeps beside an exception lives while the exception does. Called at an
+    /// instruction boundary, where the frame state is consistent, so anything still live is
+    /// reachable from these roots.
     /// Visits every heap-reference ROOT this session holds -- each frame's eval stack, locals, args,
     /// and in-flight new-object / new-value / exception / multicast state, plus the entry's result --
     /// so the collector can mark and relocate them. Shared by the single-thread `collect_garbage` and
@@ -12460,13 +12685,15 @@ fn visit_frames(frames: &mut [Frame], visit: &mut dyn FnMut(&mut Value)) {
 /// The shared body of a mark-compact collection, parameterized by the root walk (`roots`). The
 /// single-thread [`Session::collect_garbage`] passes its own session's roots; the scheduler's
 /// [`collect_all_threads`] passes every live thread's. Beyond the caller's roots it marks the
-/// statics, the exception-message table, and the per-object `Monitor` lock table, then rebuilds the
-/// two heap-index-keyed side tables from their relocated keys and runs any finalizers.
+/// statics, the exceptions of the types whose initializer failed, and the per-object `Monitor` lock
+/// table, then rebuilds the lock table from its relocated keys and runs any finalizers. The exception
+/// side tables are not roots: an entry, and the message or inner exception it holds, lasts as long as
+/// the exception it is kept for ([`ExceptionTables`]).
 ///
 /// The lock table is the subtle one: a `Monitor` lock now spans scheduler switches (the holder can
 /// be preempted inside its critical section) and therefore GCs, and its keys are heap indices the
 /// compactor renumbers. So each key is mirrored as a `Value::Object` root -- marked and remapped in
-/// place exactly like the exception-message keys -- and the table is rebuilt from the new indices.
+/// place -- and the table is rebuilt from the new indices.
 /// The lock objects are independently reachable (the owner's and every waiter's frame holds the
 /// `lock(obj)` reference, walked by `roots`), so this never resurrects a dead lock.
 ///
@@ -12482,29 +12709,10 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     }
     #[cfg(not(feature = "finalizers"))]
     let _ = module;
+    let Some(space) = vm.heap.collection_space() else {
+        return;
+    };
 
-    let mut messages: Vec<Value> = Vec::with_capacity(vm.exception_messages.len() * 2);
-    for (&exception, &message) in &vm.exception_messages {
-        messages.push(Value::Object(exception));
-        messages.push(Value::Object(message));
-    }
-    let mut inners: Vec<Value> = Vec::with_capacity(vm.exception_inners.len() * 2);
-    for (&exception, &inner) in &vm.exception_inners {
-        inners.push(Value::Object(exception));
-        inners.push(Value::Object(inner));
-    }
-    #[cfg(feature = "exceptions")]
-    let mut failed_keys: Vec<TypeId> = Vec::with_capacity(vm.cctors_failed.len());
-    #[cfg(feature = "exceptions")]
-    let mut failed_values: Vec<Value> = Vec::with_capacity(vm.cctors_failed.len());
-    #[cfg(feature = "exceptions")]
-    for &(type_id, exception) in &vm.cctors_failed {
-        failed_keys.push(type_id);
-        failed_values.push(Value::Object(exception));
-    }
-    #[cfg(feature = "exceptions")]
-    let mut fault_keys: Vec<Value> =
-        vm.exception_faults.iter().map(|(key, _)| Value::Object(*key)).collect();
 
     let mut lock_states: Vec<LockState> = Vec::with_capacity(vm.locks.len());
     let mut lock_keys: Vec<Value> = Vec::with_capacity(vm.locks.len());
@@ -12518,11 +12726,23 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         statics,
         parked,
         reflection_monitors,
+        exception_messages,
+        exception_inners,
+        #[cfg(feature = "exceptions")]
+        cctors_failed,
+        #[cfg(feature = "exceptions")]
+        exception_faults,
         #[cfg(feature = "exceptions")]
         raised_in_nested_run,
         ..
     } = vm;
-    let finalizable = heap.collect(|visit| {
+    let mut tables = ExceptionTables {
+        messages: exception_messages,
+        inners: exception_inners,
+        #[cfg(feature = "exceptions")]
+        faults: exception_faults,
+    };
+    let finalizable = heap.collect_in(space, |visit| {
         roots(&mut *visit);
         #[cfg(feature = "exceptions")]
         if let Some(exception) = raised_in_nested_run {
@@ -12534,19 +12754,9 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         for value in statics.iter_mut() {
             visit(value);
         }
-        for value in messages.iter_mut() {
-            visit(value);
-        }
-        for value in inners.iter_mut() {
-            visit(value);
-        }
         #[cfg(feature = "exceptions")]
-        for value in failed_values.iter_mut() {
-            visit(value);
-        }
-        #[cfg(feature = "exceptions")]
-        for value in fault_keys.iter_mut() {
-            visit(value);
+        for (_, exception) in cctors_failed.iter_mut() {
+            visit_ref(exception, visit);
         }
         for value in lock_keys.iter_mut() {
             visit(value);
@@ -12554,27 +12764,8 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         for object in reflection_monitors.values_mut() {
             visit_ref(object, visit);
         }
-    });
+    }, &mut tables);
 
-    vm.exception_messages = object_pairs(&messages);
-    vm.exception_inners = object_pairs(&inners);
-    #[cfg(feature = "exceptions")]
-    for (slot, key) in vm.exception_faults.iter_mut().zip(&fault_keys) {
-        if let Value::Object(reference) = key {
-            slot.0 = *reference;
-        }
-    }
-    #[cfg(feature = "exceptions")]
-    {
-        vm.cctors_failed = failed_keys
-            .into_iter()
-            .zip(failed_values)
-            .filter_map(|(type_id, value)| match value {
-                Value::Object(reference) => Some((type_id, reference)),
-                _ => None,
-            })
-            .collect();
-    }
     let mut locks = BTreeMap::new();
     for (key, state) in lock_keys.into_iter().zip(lock_states) {
         if let Value::Object(reference) = key {
@@ -12582,6 +12773,10 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         }
     }
     vm.locks = locks;
+    keep_headroom(&mut vm.exception_messages);
+    keep_headroom(&mut vm.exception_inners);
+    #[cfg(feature = "exceptions")]
+    keep_headroom(&mut vm.exception_faults);
 
     #[cfg(not(feature = "finalizers"))]
     let _ = finalizable;
@@ -12605,6 +12800,49 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     }
 }
 
+/// The exception side tables a collection keeps beside the heap ([`SideTables`]): the message and inner-exception
+/// tables, each entry holding an object, and the table of what the runtime knows of an exception it raised, whose
+/// entries hold no object. Each entry lasts as long as its exception, as the exception's fields would on .NET: an
+/// exception the program has let go is collected with its message, and with the exception it wraps unless something
+/// else holds that one.
+#[cfg(feature = "gc")]
+struct ExceptionTables<'a> {
+    messages: &'a mut Vec<(ObjectRef, ObjectRef)>,
+    inners: &'a mut Vec<(ObjectRef, ObjectRef)>,
+    #[cfg(feature = "exceptions")]
+    faults: &'a mut Vec<(ObjectRef, FaultIdentity)>,
+}
+
+#[cfg(feature = "gc")]
+impl SideTables for ExceptionTables<'_> {
+    fn held(&self, held: &mut dyn FnMut(ObjectRef, ObjectRef)) {
+        for &(exception, object) in self.messages.iter().chain(self.inners.iter()) {
+            held(exception, object);
+        }
+    }
+
+    fn relocate(&mut self, moved: &dyn Fn(ObjectRef) -> Option<ObjectRef>) {
+        for pairs in [&mut *self.messages, &mut *self.inners] {
+            pairs.retain_mut(|(exception, object)| match (moved(*exception), moved(*object)) {
+                (Some(new_exception), Some(new_object)) => {
+                    *exception = new_exception;
+                    *object = new_object;
+                    true
+                }
+                _ => false,
+            });
+        }
+        #[cfg(feature = "exceptions")]
+        self.faults.retain_mut(|(exception, _)| match moved(*exception) {
+            Some(new_exception) => {
+                *exception = new_exception;
+                true
+            }
+            None => false,
+        });
+    }
+}
+
 /// Collects with the roots of EVERY green thread, not just the running one -- the scheduler's
 /// multi-thread safe point (after a thread yields/finishes, when all frames are consistent). A
 /// collection while several threads are live must mark from ALL of their reified `Session` stacks (a
@@ -12618,18 +12856,6 @@ fn collect_all_threads(threads: &mut [ThreadSlot], module: &Module, vm: &mut Vm)
             slot.session.visit_roots(visit);
         }
     });
-}
-
-/// Rebuilds an exception side table from its relocated mirror of `[key, value]` pairs.
-#[cfg(feature = "gc")]
-fn object_pairs(mirror: &[Value]) -> BTreeMap<ObjectRef, ObjectRef> {
-    let mut table = BTreeMap::new();
-    for pair in mirror.chunks_exact(2) {
-        if let (Value::Object(key), Value::Object(value)) = (&pair[0], &pair[1]) {
-            table.insert(*key, *value);
-        }
-    }
-    table
 }
 
 /// Relocates an optional heap-reference root through the collector's value visitor.
@@ -13210,7 +13436,7 @@ mod tests {
             fault_exception(&Trap::OutOfMemory).expect("OutOfMemory is a catchable fault");
         assert_eq!(
             message,
-            "Insufficient memory to continue the execution of the program."
+            "Exception of type 'System.OutOfMemoryException' was thrown."
         );
         assert_eq!(chain.first(), Some(&"System.OutOfMemoryException"));
         assert_eq!(chain.last(), Some(&"System.Object"));
@@ -13993,9 +14219,9 @@ mod tests {
             }
             for (asm, token) in [(0, definition), (1, reference)] {
                 let mut vm = Vm::new();
-                let array = alloc_array_of_element(&mut vm, &module, asm, token, 4);
+                let array = alloc_array_of_element(&mut vm, &module, asm, token, 4).expect("the heap holds the array");
                 assert_eq!(vm.heap().array_element_width(array), Some(12));
-                let empty = alloc_array_of_element(&mut vm, &module, asm, token, 0);
+                let empty = alloc_array_of_element(&mut vm, &module, asm, token, 0).expect("the heap holds the array");
                 assert_eq!(vm.heap().array_element_width(empty), Some(12));
                 let value = |n| Value::Struct(vec![Value::Int32(n); 3].into_boxed_slice());
                 for index in 0..4 {
@@ -14045,12 +14271,12 @@ mod tests {
         module.set_type_is_value_type(item, true);
         module.bind_type_token(0, token, item);
         let mut vm = Vm::new();
-        let unknown = alloc_array_of_element(&mut vm, &module, 0, token, 2);
+        let unknown = alloc_array_of_element(&mut vm, &module, 0, token, 2).expect("the heap holds the array");
         assert_eq!(vm.heap().array_element_width(unknown), None);
         // The same reduced slots can describe a byte, short and int with padding.
         module.set_type_field_offsets(item, 8, 4, &[0, 2, 4]);
         module.freeze();
-        let recorded = alloc_array_of_element(&mut vm, &module, 0, token, 2);
+        let recorded = alloc_array_of_element(&mut vm, &module, 0, token, 2).expect("the heap holds the array");
         assert_eq!(vm.heap().array_element_width(recorded), Some(8));
     }
 
@@ -17515,6 +17741,198 @@ mod tests {
         }
     }
 
+    /// The UTF-16 units of `text`, to compare with a string the heap holds.
+    #[cfg(feature = "gc")]
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// **WHAT THE RUNTIME KEEPS BESIDE AN EXCEPTION IT RAISED LIVES AS LONG AS THE EXCEPTION.** A collection drops
+    /// the message and the type of a raised exception that nothing holds, with the exception, and moves those of one
+    /// a root holds to that exception's new place, where its message and its base-type chain still answer.
+    #[cfg(all(feature = "exceptions", feature = "gc"))]
+    #[test]
+    fn a_collection_drops_what_the_runtime_keeps_beside_a_raised_exception_nothing_holds() {
+        let module = Module::new();
+        let mut vm = Vm::new();
+        vm.heap_mut().set_move_every_survivor(true);
+        let _dropped = catchable_fault(&Trap::DivideByZero, &module, &mut vm, None).expect("a division by zero is catchable");
+        let mut held = catchable_fault(&Trap::NullReference, &module, &mut vm, None).expect("a null reference is catchable");
+        let chain = vm.exception_chain(held).expect("the raised exception's chain").to_vec();
+        let before = held;
+        run_collection(&mut vm, &module, &mut |visit| visit_ref(&mut held, visit));
+        assert_ne!(held, before, "the collection moved the exception a root holds");
+        assert_eq!(vm.heap().object_count(), 2, "the held exception and its message survive, and nothing else");
+        let message = vm.exception_message(held).expect("the held exception keeps its message");
+        assert_eq!(
+            vm.heap().as_string(message).as_deref(),
+            Some(&units("Object reference not set to an instance of an object.")[..])
+        );
+        assert_eq!(vm.exception_chain(held), Some(&chain[..]), "the held exception keeps its type");
+        assert_eq!(
+            (vm.exception_messages.len(), vm.exception_faults.len()),
+            (1, 1),
+            "the dropped exception's entries went with it"
+        );
+    }
+
+    /// **A FAILED TYPE INITIALIZER's EXCEPTION KEEPS THE EXCEPTION IT WRAPS, AND BOTH THEIR MESSAGES, THROUGH A
+    /// COLLECTION WHOSE ROOTS HOLD NEITHER.** The type stays failed for the rest of the run (ECMA-335 6th ed
+    /// II.10.5.3.1), so the runtime holds the exception it raised for it, and that exception holds the one it wraps,
+    /// as the field behind `InnerException` does on .NET.
+    #[cfg(all(feature = "exceptions", feature = "gc"))]
+    #[test]
+    fn a_failed_type_initializers_exception_keeps_what_it_wraps_through_a_collection() {
+        let (module, main, holder) = cctor_fault_program(Opcode::Ldsfld, false);
+        let mut vm = Vm::new();
+        assert!(matches!(super::run(&module, &mut vm, main, Vec::new()), Ok(Some(Value::Object(_)))));
+        vm.heap_mut().set_move_every_survivor(true);
+        let before = vm.cctor_failure(holder).expect("the type initializer failed");
+        run_collection(&mut vm, &module, &mut |_visit| {});
+        let wrapper = vm.cctor_failure(holder).expect("the type stays failed");
+        assert_ne!(wrapper, before, "the collection moved the exception");
+        let inner = vm.exception_inner(wrapper).expect("the exception keeps the one it wraps");
+        let text = |vm: &Vm, exception| {
+            vm.exception_message(exception)
+                .and_then(|message| vm.heap().as_string(message))
+                .map(|message| message.into_owned())
+        };
+        assert_eq!(text(&vm, wrapper), Some(units("The type initializer for 'Broken' threw an exception.")));
+        assert_eq!(text(&vm, inner), Some(units("Object reference not set to an instance of an object.")));
+    }
+
+    /// **AN EXCEPTION PROMOTED FOR FINALIZATION KEEPS ITS MESSAGE UNTIL THE COLLECTION AFTER.** Its finalizer runs
+    /// after the collection that found it unreachable and may ask for its message, so that collection keeps the
+    /// message with it; the next collection, which finds the exception no longer registered, takes both.
+    #[cfg(feature = "finalizers")]
+    #[test]
+    fn an_exception_promoted_for_finalization_keeps_its_message_until_the_collection_after() {
+        let module = Module::new();
+        let mut vm = Vm::new();
+        let exception = vm.heap_mut().alloc_instance(EXTERNAL_TYPE_ID, Vec::new());
+        let message = vm.heap_mut().alloc_text("finalized");
+        vm.set_exception_message(exception, message);
+        vm.heap_mut().register_finalizer(exception);
+        run_collection(&mut vm, &module, &mut |_visit| {});
+        assert_eq!(vm.heap().object_count(), 2, "the exception promoted for finalization and its message");
+        let &[(promoted, kept)] = vm.exception_messages.as_slice() else {
+            panic!("one entry: {:?}", vm.exception_messages);
+        };
+        assert_eq!(vm.exception_message(promoted), Some(kept));
+        assert_eq!(vm.heap().as_string(kept).as_deref(), Some(&units("finalized")[..]));
+        run_collection(&mut vm, &module, &mut |_visit| {});
+        assert_eq!(vm.heap().object_count(), 0, "neither outlives the collection after the finalizer's");
+        assert!(vm.exception_messages.is_empty(), "the entry went with them");
+    }
+
+    /// **A LOOP THAT CATCHES THE EXCEPTIONS THE RUNTIME RAISES KEEPS ITS HEAP AT THE COLLECTION THRESHOLD.** Each
+    /// division by zero raises an exception that the catch clause lets go, so the collections the threshold brings
+    /// take it with its message and its entries in the runtime's side tables: neither the heap nor the tables grow
+    /// with the number of exceptions caught.
+    #[cfg(all(feature = "exceptions", feature = "gc"))]
+    #[test]
+    fn a_loop_that_catches_the_exceptions_the_runtime_raises_keeps_its_heap_at_the_threshold() {
+        let mut module = Module::new();
+        let divide_by_zero = Token(0x0100_0001);
+        module.bind_catch_type_tag(0, divide_by_zero, crate::exception::exception_tag("System.DivideByZeroException"));
+        let mut body = method(vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(1000)),
+            Instruction::simple(Opcode::Stloc0),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::LdcI40),
+            Instruction::simple(Opcode::Div),
+            Instruction::simple(Opcode::Pop),
+            Instruction::new(Opcode::Leave, Operand::Target(9)),
+            Instruction::simple(Opcode::Pop),
+            Instruction::new(Opcode::Leave, Operand::Target(9)),
+            Instruction::simple(Opcode::Ldloc0),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Sub),
+            Instruction::simple(Opcode::Dup),
+            Instruction::simple(Opcode::Stloc0),
+            Instruction::new(Opcode::Brtrue, Operand::Target(2)),
+            Instruction::simple(Opcode::Ldloc0),
+            ret(),
+        ]);
+        body.handlers = vec![EhClause {
+            try_range: InstructionRange { start: 2, end: 7 },
+            handler_range: InstructionRange { start: 7, end: 9 },
+            kind: EhKind::Catch(divide_by_zero),
+        }]
+        .into_boxed_slice();
+        let main = module.add_method_image(0, body, 0);
+        let mut vm = Vm::new();
+        let mut session = Session::new(&module, main, Vec::new()).expect("session");
+        let (mut objects, mut entries) = (0, 0);
+        let answer = loop {
+            match session.step(&module, &mut vm).expect("step") {
+                Status::Done(answer) => break answer,
+                Status::Running | Status::Paused => {}
+            }
+            objects = objects.max(vm.heap().object_count());
+            entries = entries.max(vm.exception_messages.len().max(vm.exception_faults.len()));
+        };
+        assert_eq!(answer, Some(Value::Int32(0)), "the loop caught each of its thousand exceptions");
+        assert!(objects <= 100, "the heap stayed at its threshold, not {objects} objects");
+        assert!(entries <= 50, "the side tables stayed at the threshold's exceptions, not {entries} entries");
+    }
+
+    /// **AN EXCEPTION THAT A COLLECTION MOVES WHILE IT UNWINDS THROUGH A `finally` BLOCK IS REPORTED FROM WHERE IT
+    /// MOVED.** A division by zero that no handler catches, raised after two strings the method let go, and a
+    /// `finally` block that asks for a collection: the collection takes the strings, so the exception moves, and the
+    /// report still names its type and its message, as it does when the `finally` block asks for nothing.
+    #[cfg(all(feature = "exceptions", feature = "gc"))]
+    #[test]
+    fn an_exception_a_collection_in_a_finally_moves_is_reported_from_where_it_moved() {
+        for collect in [false, true] {
+            let mut module = Module::new();
+            let garbage = module.add_intrinsic(0, make_garbage, crate::intrinsic_registry::intrinsic_id("test_make_garbage"), 0);
+            module.bind_token(0, Token::new(0x0A, 1), garbage);
+            let ask = module.add_intrinsic(
+                0,
+                ask_for_collection,
+                crate::intrinsic_registry::intrinsic_id("test_ask_for_collection"),
+                0,
+            );
+            module.bind_token(0, Token::new(0x0A, 2), ask);
+            let in_finally = if collect {
+                Instruction::new(Opcode::Call, Operand::Token(Token::new(0x0A, 2)))
+            } else {
+                Instruction::simple(Opcode::Nop)
+            };
+            let mut body = method(vec![
+                Instruction::new(Opcode::Call, Operand::Token(Token::new(0x0A, 1))),
+                Instruction::new(Opcode::Call, Operand::Token(Token::new(0x0A, 1))),
+                Instruction::simple(Opcode::LdcI41),
+                Instruction::simple(Opcode::LdcI40),
+                Instruction::simple(Opcode::Div),
+                Instruction::simple(Opcode::Pop),
+                Instruction::new(Opcode::Leave, Operand::Target(10)),
+                in_finally,
+                Instruction::simple(Opcode::Nop),
+                Instruction::simple(Opcode::Endfinally),
+                ret(),
+            ]);
+            body.handlers = vec![EhClause {
+                try_range: InstructionRange { start: 2, end: 7 },
+                handler_range: InstructionRange { start: 7, end: 10 },
+                kind: EhKind::Finally,
+            }]
+            .into_boxed_slice();
+            let main = module.add_method_image(0, body, 0);
+            let mut vm = Vm::new();
+            let escaped = super::run(&module, &mut vm, main, Vec::new());
+            let Err(Trap::UnhandledException(detail)) = escaped else {
+                panic!("expected an unhandled exception, got {escaped:?}");
+            };
+            assert_eq!(
+                (detail.type_name.as_deref(), detail.message.as_deref()),
+                (Some("System.DivideByZeroException"), Some("Attempted to divide by zero.")),
+                "the report names the exception that escaped (a collection in the finally block: {collect})"
+            );
+        }
+    }
+
     /// `static readonly int Answer = 7;` in the shape the interpreter runs it: a `.cctor` that
     /// writes the field and an entry that reads it. 7 rather than 0 is the whole point -- an
     /// uninitialized static reads its ZERO value, so a program that returns 0 has not failed,
@@ -19164,6 +19582,57 @@ mod tests {
             let stop = session.continue_(&module, &mut vm).unwrap();
             assert_eq!(stop.reason, StopReason::Exception);
             assert!(session.stopped_exception().is_some());
+        }
+
+        #[cfg(feature = "exceptions")]
+        #[test]
+        fn an_exception_that_unwinds_through_a_finally_is_reported_and_paused_on_by_the_stepping_calls() {
+            use lamella_cil::{EhClause, EhKind, InstructionRange};
+            let mut module = Module::new();
+            let mut body = method(vec![
+                Instruction::simple(Opcode::LdcI41),
+                Instruction::simple(Opcode::LdcI40),
+                Instruction::simple(Opcode::Div),
+                Instruction::simple(Opcode::Pop),
+                Instruction::new(Opcode::Leave, Operand::Target(7)),
+                Instruction::simple(Opcode::Nop),
+                Instruction::simple(Opcode::Endfinally),
+                ret(),
+            ]);
+            body.handlers = alloc::vec![EhClause {
+                try_range: InstructionRange { start: 0, end: 5 },
+                handler_range: InstructionRange { start: 5, end: 7 },
+                kind: EhKind::Finally,
+            }]
+            .into_boxed_slice();
+            let main = module.add_method_image(0, body, 0);
+
+            let mut vm = Vm::new();
+            let mut session = Session::new(&module, main, Vec::new()).unwrap();
+            let escaped = session.continue_(&module, &mut vm);
+            let Err(Trap::UnhandledException(detail)) = escaped else {
+                panic!("expected an unhandled exception, got {escaped:?}");
+            };
+            assert_eq!(
+                (detail.type_name.as_deref(), detail.message.as_deref()),
+                (Some("System.DivideByZeroException"), Some("Attempted to divide by zero.")),
+                "the trap names the exception that escaped"
+            );
+
+            let mut vm = Vm::new();
+            let mut session = Session::new(&module, main, Vec::new()).unwrap();
+            session.set_pause_on_unhandled_exception(true);
+            let stop = session.continue_(&module, &mut vm).unwrap();
+            assert_eq!(stop.reason, StopReason::Exception);
+            let exception = session
+                .stopped_exception()
+                .expect("the session paused on an exception holds it");
+            let message = vm
+                .exception_message(exception)
+                .and_then(|message| vm.heap().as_string(message))
+                .map(|message| message.into_owned());
+            let want: Vec<u16> = "Attempted to divide by zero.".encode_utf16().collect();
+            assert_eq!(message, Some(want), "and it is the exception that escaped");
         }
 
         #[cfg(feature = "exceptions")]

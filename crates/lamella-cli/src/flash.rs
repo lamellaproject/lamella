@@ -975,6 +975,16 @@ pub fn refuse_unless_it_fits(verb: &str, board_id: &str, image: &[u8]) -> Result
     image_fits(verb, board_id, image, &placement)
 }
 
+/// The bytes of flash `board_id` has for an image, by the rule [`refuse_unless_it_fits`] judges a finished
+/// one by, or `None` where nothing states them. The build of a class-library image is given this, so its
+/// own refusal can say what takes the room.
+#[cfg(feature = "class-library")]
+fn flash_room(board_id: &str) -> Option<u32> {
+    let row = programmer_for(board_id).ok()?;
+    let placement = placement_for(row, row.programmer, BootloaderChoice::Keep).ok()?;
+    lamella_flash_routes::image_room(board_id, &placement).ok()?
+}
+
 /// [`refuse_unless_it_fits`] for an image placed by `placement`, worded for `verb`.
 fn image_fits(verb: &str, board_id: &str, image: &[u8], placement: &Placement) -> Result<(), String> {
     lamella_flash_routes::refuse_unless_it_fits(board_id, image, placement)
@@ -1083,7 +1093,7 @@ fn debug_elf_from(
             &debuggable.libraries,
             archive,
             aot_target,
-            lamella_wire_host::boards::bus_table(Some(board_id)),
+            board_id,
             kind,
         )
     })
@@ -1559,7 +1569,7 @@ fn image_from_assembly(
     require_entry_point(assembly, verb, path)?;
     if tier == Tier::ClassLibrary {
         return class_library_build(board_id, aot_target, verb, folders, |archive| {
-            linked_build(assembly, corlib, libraries, archive, aot_target, lamella_wire_host::boards::bus_table(Some(board_id)), kind)
+            linked_build(assembly, corlib, libraries, archive, aot_target, board_id, kind)
         });
     }
     lamella_aot::build::build(assembly, aot_target, kind).map_err(|error| flat_refusal(verb, aot_target, &error))
@@ -1637,9 +1647,7 @@ fn library_bytes(libraries: &[Vec<u8>]) -> Vec<&[u8]> {
 /// feature: a single body would not compile in a build that left the tier out, which is the
 /// configuration the refusal above is written for.
 ///
-/// `board_buses` is the bus table of the board the image is for ([`lamella_wire_host::boards::bus_table`]), laid
-/// into the image for `System.Device`'s factories to find each bus in. `None` lays none, and every
-/// bus then reads as absent.
+/// `board_id` is the board the image is for, whose facts the build is given ([`board_facts`]).
 #[cfg(feature = "class-library")]
 fn linked_build(
     assembly: &[u8],
@@ -1647,7 +1655,7 @@ fn linked_build(
     libraries: &[Vec<u8>],
     archive: &[u8],
     aot_target: &str,
-    board_buses: Option<&[u32]>,
+    board_id: &str,
     kind: lamella_aot::BuildKind,
 ) -> Result<Vec<u8>, String> {
     lamella_aot::build::build_linked_cortex_m_with_board(
@@ -1656,10 +1664,22 @@ fn linked_build(
         &library_bytes(libraries),
         archive,
         aot_target,
-        board_buses,
+        board_facts(board_id),
         kind,
     )
     .map_err(|error| format!("{error}"))
+}
+
+/// What the linked build is told of `board_id`: its bus table
+/// ([`lamella_wire_host::boards::bus_table`]), laid into the image for `System.Device`'s factories to
+/// find each bus in, and the flash it has for the image ([`flash_room`]). A board with no table lays
+/// none, and every bus then reads as absent.
+#[cfg(feature = "class-library")]
+fn board_facts(board_id: &str) -> lamella_aot::build::BoardFacts<'static> {
+    lamella_aot::build::BoardFacts {
+        buses: lamella_wire_host::boards::bus_table(Some(board_id)),
+        flash_room: flash_room(board_id),
+    }
 }
 
 /// A refusal's first sentence, wrapped so a terminal does not choose the break for it.
@@ -1703,7 +1723,7 @@ fn linked_build(
     _libraries: &[Vec<u8>],
     _archive: &[u8],
     _aot_target: &str,
-    _board_buses: Option<&[u32]>,
+    _board_id: &str,
     _kind: lamella_aot::BuildKind,
 ) -> Result<Vec<u8>, String> {
     Err("the class-library tier is not compiled into this build".to_owned())
@@ -1720,7 +1740,7 @@ fn linked_debug_build(
     libraries: &[Vec<u8>],
     archive: &[u8],
     aot_target: &str,
-    board_buses: Option<&[u32]>,
+    board_id: &str,
     kind: lamella_aot::BuildKind,
 ) -> Result<Vec<u8>, String> {
     let pdb = lamella_metadata::PortablePdb::read(pdb).map_err(|error| {
@@ -1733,7 +1753,7 @@ fn linked_debug_build(
         &library_bytes(libraries),
         archive,
         aot_target,
-        board_buses,
+        board_facts(board_id),
         kind,
     )
     .map_err(|error| format!("{error}"))
@@ -1764,7 +1784,7 @@ fn linked_debug_build(
     _libraries: &[Vec<u8>],
     _archive: &[u8],
     _aot_target: &str,
-    _board_buses: Option<&[u32]>,
+    _board_id: &str,
     _kind: lamella_aot::BuildKind,
 ) -> Result<Vec<u8>, String> {
     Err("the class-library tier is not compiled into this build".to_owned())
@@ -2029,11 +2049,12 @@ Details:
   does --via probe. LAMELLA_PROBE_SERIAL says which probe to open, and it does not choose the
   route.
 
-  On an ESP32-C6 board both routes go through the USB connector that reaches the chip's own
-  USB-Serial-JTAG controller, so neither needs a probe. The default writes over the chip's own JTAG
-  and reads every byte back. --via serial-port writes through the chip's ROM over the controller's
-  serial port, and compares the MD5 the ROM reports of what it wrote. --probe <serial-number> names
-  the controller on either route, by its USB serial number, which is the chip's MAC address.
+  On an ESP32-C6 or ESP32-S31 board both routes go through the USB connector that reaches the chip's
+  own USB-Serial-JTAG controller, so neither needs a probe. The default writes over the chip's own
+  JTAG and reads every byte back. --via serial-port writes through the chip's ROM over the
+  controller's serial port, and compares the MD5 the ROM reports of what it wrote.
+  --probe <serial-number> names the controller on either route, by its USB serial number, which is
+  the chip's MAC address.
 
   When several probes, drives or bootloaders could be the one, the write is refused with every
   candidate named. A write to the wrong board succeeds and reports nothing, so it is never guessed.
@@ -2651,6 +2672,15 @@ mod tests {
         assert!(refusal.contains("Nothing was written."), "{refusal}");
         refuse_unless_it_fits("build", "bbc-micro-bit-v1", &vec![0; 262_144])
             .expect("an image exactly the part's size fits");
+    }
+
+    /// The build of a class-library image is told the flash its board has, by the rule that judges a
+    /// finished image, so that its own refusal can say what takes the room.
+    #[cfg(feature = "class-library")]
+    #[test]
+    fn a_class_library_build_is_told_the_flash_its_board_has() {
+        assert_eq!(board_facts("bbc-micro-bit-v1").flash_room, Some(262_144), "the micro:bit v1's 256 KB");
+        assert_eq!(flash_room("no-such-board"), None);
     }
 
     /// Every build states its tier, and the two never read the same.

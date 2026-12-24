@@ -9,7 +9,7 @@ use crate::resolve::{Shadowed, TypeTable, resolve_type};
 use crate::special::SpecialType;
 use crate::statement::{BoundDeclarator, BoundLambdaBody, BoundStmt, BoundStmtKind};
 use crate::symbols::{
-    Accessibility, BaseClassChain, ConstantKey, EventSymbol, MethodSymbol, Model, OpenMethod, ParameterMode,
+    Accessibility, BaseClassChain, ConstantKey, DefaultLiteral, EventSymbol, MethodSymbol, Model, OpenMethod, ParameterMode,
     PropertySymbol, TypeInfo, TypeKind, unmangled_type_name,
 };
 use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
@@ -32,17 +32,21 @@ use lamella_syntax::token::{IntegerSuffix, RealSuffix};
 
 pub(crate) mod attribute_arguments;
 mod coalescing_assignment;
+mod anonymous;
+mod arguments;
 mod constant_cast;
 mod conditional_logical;
 pub(crate) mod conditional_methods;
 mod constructor_calls;
 mod delegate_signature;
 mod enum_operators;
+mod extension_methods;
 mod fixed_address;
 mod foreach;
 mod hiding;
 #[cfg(test)]
 mod explicit_property_tests;
+mod infer3;
 mod method_group;
 mod obsolete;
 mod parameter_array;
@@ -53,6 +57,8 @@ mod patterns;
 pub use patterns::{PatternSlot, PatternTest};
 mod type_parameter_creation;
 mod iterator;
+mod ranges;
+mod with_expression;
 
 #[cfg(test)]
 mod receiver_capture_tests;
@@ -66,6 +72,7 @@ use tuple_expression::{own_type, typeless_tuple_display};
 enum ImplicitArrayElement {
     Bound(BoundExpr),
     Contextual,
+    Callback,
     Conditional {
         condition: BoundExpr,
         when_true: Box<ImplicitArrayElement>,
@@ -161,6 +168,32 @@ pub struct BoundExpr {
     pub ty: TypeSymbol,
 }
 
+impl BoundExpr {
+    /// Returns the native type of an implicitly widened offset and whether
+    /// the operation that uses it checks for overflow. A checked expression
+    /// inside the conversion applies only to the operand.
+    pub fn native_offset(&self) -> Option<(SpecialType, bool)> {
+        use SpecialType::{Int64, NInt, NUInt, UInt64};
+        use TypeSymbol::Special;
+
+        let (offset, checked) = match &self.kind {
+            BoundExprKind::Checked(inner) => (inner.as_ref(), true),
+            _ => (self, false),
+        };
+        let BoundExprKind::Conversion {
+            operand,
+            conversion: ConversionKind::ImplicitNumeric,
+        } = &offset.kind else {
+            return None;
+        };
+        match (&operand.ty, &offset.ty) {
+            (Special(NInt), Special(Int64)) => Some((NInt, checked)),
+            (Special(NUInt), Special(UInt64)) => Some((NUInt, checked)),
+            _ => None,
+        }
+    }
+}
+
 struct FailedConversion {
     diagnostic: DiagnosticKind,
     recovery: BoundExpr,
@@ -241,6 +274,27 @@ pub enum BoundMemberInitializerValue {
     Expression(BoundExpr),
     /// `F = { ... }` -- assigns INTO the object `F` already refers to and constructs nothing.
     Nested(BoundInitializer),
+}
+
+impl BoundMemberInitializerValue {
+    /// Whether a member assignment or a collection element takes a lambda.
+    /// Expanded arguments of Add can share a synthesized parameter array.
+    pub fn uses_lambda(&self) -> bool {
+        let lambda = |value: &BoundExpr| matches!(value.kind, BoundExprKind::Lambda { .. });
+        match self {
+            Self::Expression(value) => lambda(value),
+            Self::Nested(BoundInitializer::Object(members)) => {
+                members.iter().any(|member| member.value.uses_lambda())
+            }
+            Self::Nested(BoundInitializer::Collection(elements)) => elements
+                .iter()
+                .flat_map(|element| &element.arguments)
+                .any(|arg| match &arg.kind {
+                    BoundExprKind::ArrayCreation { elements, .. } => elements.iter().any(lambda),
+                    _ => lambda(arg),
+                }),
+        }
+    }
 }
 
 /// The field an access resolved to, recorded so emission can name it with a
@@ -324,6 +378,35 @@ pub struct MethodReference {
     /// `Holder<int>.Echo<string>` is a generic method on a generic type, and its signature spells
     /// `!0` and `!!0` from two separate numbering spaces.
     pub declaring_instantiation: Option<Box<TypeInstantiation>>,
+}
+
+impl MethodReference {
+    /// The parameter types as the declaration writes them, with the type parameters of its type.
+    fn declaration_parameters(&self) -> &[TypeSymbol] {
+        self.declaring_instantiation.as_ref().map_or(&self.parameters, |open| &open.parameters)
+    }
+
+    /// Does the selected declaration have a readonly receiver?
+    pub fn has_readonly_receiver(&self, model: &Model) -> bool {
+        self.readonly_declaration(model).receiver
+    }
+
+    /// Whether the selected declaration leaves its receiver as it is, and whether its result is a
+    /// read-only reference. On Cell<int>, Read(T) and Read(int) have the same parameter type. The open
+    /// signature identifies the member that overload resolution selected.
+    fn readonly_declaration(&self, model: &Model) -> crate::symbols::ReadOnlyMember {
+        let (arity, parameters) = self.instantiation.as_ref().map_or(
+            (0, &self.parameters), |open| (open.type_parameters.len(), &open.parameters),
+        );
+        if let Some(open) = &self.declaring_instantiation
+            && let Some((definition, _)) = model.open_declaration(&self.declaring_type)
+        {
+            return definition.readonly_method(&self.name, arity, &open.parameters);
+        }
+        model.get_by_symbol(&self.declaring_type)
+            .map(|info| info.readonly_method(&self.name, arity, parameters))
+            .unwrap_or_default()
+    }
 }
 
 /// Conversion selection uses the candidate's endpoints; emission calls its underlying method.
@@ -431,12 +514,31 @@ struct ClosedFrom {
     definition: MethodSymbol,
     /// The type arguments, in the definition's declaration order. Never empty.
     arguments: Vec<TypeSymbol>,
+    inferred: bool,
+}
+
+fn inferred_pointer(arguments: &[TypeSymbol]) -> Option<&TypeSymbol> {
+    // Matching void* against T* can also give us void here.
+    arguments.iter().find(|ty| ty.is_void() || matches!(ty, TypeSymbol::Pointer(_)))
+}
+
+impl ClosedFrom {
+    fn pointer_error(&self) -> Option<Box<str>> {
+        if !self.inferred {
+            return None;
+        }
+        inferred_pointer(&self.arguments).map(|ty| format!("{ty}").into())
+    }
 }
 
 struct InferenceArguments<'a> {
     types: &'a [TypeSymbol],
     names: &'a [Option<(&'a str, Span)>],
-    expressions_for_output: Option<&'a [BoundExpr]>,
+    arguments: &'a [BoundExpr],
+    group_output: bool,
+    static_import: bool,
+    inferred_out: &'a [usize],
+    trials: &'a arguments::CallTrials<'a>,
 }
 
 impl InferenceArguments<'_> {
@@ -446,28 +548,58 @@ impl InferenceArguments<'_> {
         method: &MethodSymbol,
         mapping: Option<&[Option<usize>]>,
     ) -> Option<Vec<TypeSymbol>> {
-        if let Some(filled) = mapping {
-            if let Some(arguments) = self.expressions_for_output {
-                binder.infer_method_group_call(method, arguments, self.types, filled)
+        let types = self.infer_for_diagnostics(binder, method, mapping)?;
+        if binder.language_version >= LanguageVersion::CSharp4 && inferred_pointer(&types).is_some() {
+            return None;
+        }
+        Some(types)
+    }
+
+    // An applicability query needs only success or failure. A call that
+    // has no applicable overload also needs the type that caused CS0306.
+    fn infer_for_diagnostics(
+        &self,
+        binder: &Binder,
+        method: &MethodSymbol,
+        mapping: Option<&[Option<usize>]>,
+    ) -> Option<Vec<TypeSymbol>> {
+        let infer = |normal| {
+            if binder.language_version >= LanguageVersion::CSharp3 {
+                infer3::infer_call(binder, method, self, mapping, normal)
+            } else if normal {
+                infer_method_type_arguments(binder, method, self.types)
             } else {
-                infer_named_type_arguments(binder, method, self.types, filled)
+                infer_expanded_type_arguments(binder, method, self.types)
             }
-        } else {
-            infer_method_type_arguments(binder, method, self.types)
-                .or_else(|| infer_expanded_type_arguments(binder, method, self.types))
+        };
+        let Some(normal) = infer(true) else {
+            return infer(false);
+        };
+        if !method.is_params {
+            return Some(normal);
+        }
+        // An inferred method must apply in normal form to keep these
+        // arguments (ECMA-334 4th ed 25.6.4, Inference of type arguments).
+        // If only the element fits, infer again from every element.
+        let closed = method.instantiate(&normal)?;
+        match binder.judge_call(&closed, self.arguments, self.names, self.inferred_out, self.trials) {
+            Some(judged) if judged.normal => Some(normal),
+            Some(_) => infer(false),
+            // Neither form can use the first substitution. It can still
+            // explain a failed conversion if the second inference fails.
+            None => infer(false).or(Some(normal)),
         }
     }
 }
 
 /// The candidates a call will be resolved against, plus what each was closed from.
 ///
-/// `candidates` and `origins` are PARALLEL, index for index; `origins[i]` is `None` exactly when
-/// `candidates[i]` is an ordinary non-generic method. Keeping them parallel rather than pairing
-/// them into one list lets overload resolution judge applicability and betterness while the
-/// selected candidate still identifies the definition and type arguments required for emission.
+/// Each candidate has a matching entry in `origins`. Only a generic method
+/// with type arguments available for emission has an origin. A candidate
+/// that stops lookup because it requires a function type has none.
 #[derive(Debug, Default)]
 struct CandidateSet {
-    /// Every candidate, CLOSED. Overload resolution sees real types throughout.
+    /// The parameter types used to test each candidate for applicability.
     candidates: Vec<MethodSymbol>,
     /// Parallel to `candidates`.
     origins: Vec<Option<ClosedFrom>>,
@@ -478,9 +610,28 @@ struct CandidateSet {
     /// the call, which is the boundary csc draws (measured: a same-arity non-generic candidate's
     /// `CS1503` is reported INSTEAD).
     uninferable: Vec<MethodSymbol>,
+    /// The first inferred pointer on an otherwise applicable method.
+    failed_pointer: Option<Box<str>>,
 }
 
 impl CandidateSet {
+    // A pointer as a type argument makes inference fail (C# 4.0 spec,
+    // 18.2, Pointer types). An array of pointers is itself an array.
+    // Keep an inapplicable signature for its argument diagnostics.
+    fn exclude_inferred_pointers(&mut self, applicable: impl Fn(&MethodSymbol) -> bool) {
+        let mut index = 0;
+        while index < self.origins.len() {
+            if let Some(pointer) = self.origins[index].as_ref().and_then(ClosedFrom::pointer_error)
+                && applicable(&self.candidates[index])
+            {
+                self.failed_pointer.get_or_insert(pointer);
+                self.remove_candidate(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     fn remove_candidate(&mut self, index: usize) {
         self.candidates.remove(index);
         self.origins.remove(index);
@@ -512,6 +663,7 @@ fn more_specific(left: &[TypeSymbol], right: &[TypeSymbol]) -> bool {
 /// The per-type half of [`more_specific`].
 fn type_more_specific(left: &TypeSymbol, right: &TypeSymbol) -> bool {
     match (left, right) {
+        (TypeSymbol::ByRef(left), TypeSymbol::ByRef(right)) => type_more_specific(left, right),
         (
             TypeSymbol::Array {
                 element: left,
@@ -583,6 +735,10 @@ pub struct Capture {
     pub ty: TypeSymbol,
     /// The scope that DECLARED it, not the one that read it.
     pub scope: ScopeId,
+    /// Keep the possible reads in each anonymous function so flow analysis
+    /// can point to the name in the statement that fails. The set is empty
+    /// when the body only writes the variable.
+    pub(crate) callback_reads: Option<alloc::collections::BTreeSet<Span>>,
 }
 
 /// Each variant keeps the parts of an omitted call that flow analysis needs.
@@ -655,7 +811,8 @@ pub enum BoundExprKind {
         /// The delegate's `Invoke`, substituted -- the parameter and return types the body was
         /// bound against, and the shape the synthesized method must have.
         invoke: Box<MethodReference>,
-        /// The parameters, named as the source wrote them and typed from `invoke`.
+        /// The parameters take their types from `invoke`. Each discard has a distinct
+        /// internal name. Use [`lambda_parameter_name`] for diagnostics and metadata.
         ///
         /// A `ref` or `out` parameter is typed as the variable it refers to, `int` for `ref int x`,
         /// because that is what reading it in the body yields; `parameter_modes` says it is passed
@@ -664,6 +821,9 @@ pub enum BoundExprKind {
         /// How each parameter is passed, one for each of `parameters`: `ref` or `out` as the
         /// source wrote it on an explicitly typed parameter, and by value otherwise.
         parameter_modes: Vec<crate::symbols::ParameterMode>,
+        /// Where to report an unassigned output at the end of an anonymous
+        /// method. A signature or end point error moves it to `delegate`.
+        anonymous_output_site: Option<Span>,
         /// The bound body.
         body: Box<BoundLambdaBody>,
         /// The enclosing locals and parameters the body reads, in first-seen order. EMPTY means
@@ -1218,6 +1378,7 @@ pub(crate) struct LocalFunctionOuter {
     method: Option<MethodContext>,
     loop_depth: u32,
     switch_depth: u32,
+    returns_readonly_ref: bool,
 }
 
 /// The handler, `lock` and label scopes of the function being bound, set aside while a nested
@@ -1233,7 +1394,7 @@ struct HandlerNesting {
     try_with_catch_depth: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FinallyBoundary {
     jump_depth: u32,
     first_label_scope: usize,
@@ -1285,12 +1446,15 @@ pub(crate) struct LambdaFrame {
     /// The local functions declared outside this frame that its body refers to, in first-seen
     /// order: a call to one that captures is a capture of what it captures.
     pub(crate) captured_functions: Vec<crate::local_function::LocalFunctionId>,
+    /// Each later use of an outer reference or output parameter pairs
+    /// its source position with the index of the original capture.
+    repeated_parameter_uses: Vec<(usize, Span)>,
 }
 
 /// A local variable, a local constant or a parameter as a scope holds it: its type, and what its
 /// declaration says that the type does not. A use of the name finds the innermost declaration, and
 /// these facts with it, so a variable that hides another of its name has its own.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalDeclaration {
     /// The type a read of the name yields. For a `ref` local that is the type it refers to -- `int`
     /// for `ref int r` -- as it is for a `ref` parameter, so a use need not know about the reference.
@@ -1309,6 +1473,8 @@ struct LocalDeclaration {
     /// local. Its escape scope is its initializer's, so it may not be returned or stored anywhere
     /// that outlives the method (`CS8352`).
     stack_bound: bool,
+    /// Whether this declaration introduces an input parameter.
+    input: bool,
 }
 
 impl LocalDeclaration {
@@ -1320,6 +1486,7 @@ impl LocalDeclaration {
             read_only: None,
             unavailable_tuple_names: Vec::new(),
             stack_bound: false,
+            input: false,
         }
     }
 }
@@ -1328,7 +1495,7 @@ impl LocalDeclaration {
 /// blocks (ECMA-334 2nd ed 14.5.2.1, Invariant meaning in blocks).
 /// Keep the nonlocal uses separate from the declarations in child scopes
 /// so that two siblings can use the same name independently.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct SimpleNames {
     block_depth: usize,
     switch_depth: usize,
@@ -1341,7 +1508,7 @@ struct SimpleNames {
 /// resolves a type. csc checks a member's declared type once the member is declared and reports a
 /// failure anywhere in it at the member's name; a type written anywhere else, it checks where the type
 /// is bound and reports each failing type argument where that argument is written.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 enum ConstraintReport {
     /// Where the type being resolved is written: a type that reaches the resolver as a symbol, with
     /// no written type arguments to point at.
@@ -1724,6 +1891,102 @@ pub struct Binder {
     /// The signature pass has the parameter names' positions. The body
     /// pass needs them to report a declaration that has no use site.
     iterator_parameter_spans: BTreeMap<Span, Vec<Span>>,
+    /// Keep the assignment and its right operand together so a nested
+    /// conversion cannot take the location of the enclosing value.
+    assignment_value_span: Option<(Span, Span)>,
+    inferred_initializers: Vec<anonymous::InferredInitializer>,
+    anonymous_member_depth: usize,
+    anonymous_constant_start: Option<usize>,
+    nested_trials: Option<arguments::NestedTrials>,
+    output_declarations: BTreeMap<ScopeId, BTreeMap<Box<str>, arguments::OutputDeclaration>>,
+    /// Keep the declaring scope of each read that needs a precise diagnostic.
+    /// Two blocks can declare locals with the same name.
+    callback_scopes: BTreeMap<Span, ScopeId>,
+    /// A constructor's parameters are in scope in its initializer (ECMA-334
+    /// 4th ed 17.10.1, Constructor initializers). An anonymous method or lambda
+    /// can capture them there. Lowering needs both scopes because the
+    /// constructor body binds separately.
+    chain_context: Option<MethodContext>,
+    chain_scope: Option<ScopeId>,
+    /// A bound local has no span. Keep the references in the initializer's
+    /// callbacks until flow analysis identifies the unassigned reads.
+    chain_reads: Option<BTreeMap<Span, Box<str>>>,
+    /// The getter and setter pass bound arguments to the same resolver.
+    /// It takes this syntax before binding any nested element access.
+    index_operands: arguments::IndexOperands,
+    /// The placeholder in a conditional access has an empty span. Keep the
+    /// written receiver's span for diagnostics on the first extension argument.
+    conditional_receiver_span: Option<Span>,
+    /// Set only while binding the expression between a buffer's brackets.
+    buffer_length: Option<BufferLengthContext>,
+    /// Only the member access at this span can supply a buffer to the pin.
+    buffer_initializer: Option<Span>,
+    /// The immediate receiver of an element access, including any parentheses.
+    buffer_index: Option<Span>,
+    /// The parameter scope of the next body or constructor initializer consumes this list.
+    next_inputs: Vec<Box<str>>,
+    /// The return type records the referent type but omits the permission to write.
+    next_returns_readonly_ref: bool,
+    returns_readonly_ref: bool,
+    /// Whether the current ref assignment needs only read access to its source.
+    readonly_reassignment: bool,
+    /// The next index list consumes this fact before binding any nested element access.
+    input_indexer: bool,
+    /// The reads that supply input arguments in the body being bound, in source order.
+    input_sites: BTreeMap<Span, InputSite>,
+    /// A unary operator receives its operand immediately after binding it.
+    /// Keep the field's position for the warning if the operator takes its address.
+    volatile_read: Option<Span>,
+    /// Whether the current body receives a read-only reference to the struct.
+    readonly_receiver: bool,
+    /// The compound target and its receiver before the getter saves a copy.
+    /// The setter needs the original expression to check write permission.
+    compound_indexer: Option<(Span, Option<Box<BoundExpr>>)>,
+    /// A bound receiver loses its parentheses. Keep the position of the
+    /// `this` token for each opening parenthesis in the source file.
+    parenthesized_this: BTreeMap<(usize, u32), u32>,
+    partial_parameter_attributes: alloc::collections::BTreeSet<(String, usize, String)>,
+    /// The fixed initializer and the number of scopes open at its start.
+    /// A function inside the initializer can declare locals of its own.
+    pub(crate) fixed_initializer: Option<(Span, usize)>,
+    anonymous_sites: AnonymousSites,
+    pub(crate) callback_operators: Vec<Span>,
+    /// Report a static base once across all parts of a derived class.
+    pub(crate) reported_static_bases: alloc::collections::BTreeSet<(String, String)>,
+    /// Remember the first part that names an attribute base.
+    pub(crate) reported_attribute_bases: alloc::collections::BTreeSet<(String, String)>,
+}
+
+/// Flow analysis identifies the statement with an unresolved jump or
+/// an unassigned read. Keep the identifier's position inside it, including
+/// uses of captured variables in the enclosing function.
+#[derive(Debug, Default)]
+struct AnonymousSites {
+    captured: BTreeMap<ScopeId, alloc::collections::BTreeSet<Box<str>>>,
+    reads: BTreeMap<Span, Box<str>>,
+    labels: alloc::collections::BTreeSet<Box<str>>,
+    jumps: BTreeMap<Span, (Span, bool)>,
+}
+
+#[derive(Debug, Clone)]
+struct InputSite {
+    name: Box<str>,
+    field: bool,
+}
+
+/// Both a bare member name and an explicit `this` can produce the same bound
+/// receiver. Keep the source range of the implicit one for the member check.
+#[derive(Debug, Default)]
+struct BufferLengthContext {
+    implicit_receiver: Option<Span>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BufferReceiver<'a> {
+    Fixed,
+    Moveable,
+    Value,
+    Local(&'a str),
 }
 
 /// One candidate for the unused-field warnings (CS0414 / CS0169 / CS0649).
@@ -1847,12 +2110,13 @@ struct UsingAlias {
     name: Box<str>,
     target: TypeSymbol,
     namespace: Box<str>,
+    is_extern: bool,
 }
 
 #[derive(Debug, Clone)]
 enum NamespaceScope {
     Enclosing(Box<str>),
-    Import { declared_in: Box<str>, target: Box<str> },
+    Import { declared_in: Box<str>, target: Box<str>, is_static: bool },
 }
 
 /// The imports a file context adds above the base every file sits on, held by value, so a caller can
@@ -1897,6 +2161,7 @@ impl Binder {
     pub fn set_language_version(&mut self, version: LanguageVersion) {
         self.language_version = version;
         self.model.language_version = version;
+        self.model.configure_native_integers();
     }
 
     /// Refuses `feature` unless this compilation can admit it, and says WHICH of the two reasons.
@@ -1919,25 +2184,29 @@ impl Binder {
     }
 
     pub(crate) fn gate_feature(&mut self, feature: Feature, span: Span) {
+        if let Some(kind) = self.feature_error(feature) {
+            self.report(Diagnostic::new(kind, span));
+        }
+    }
+
+    fn feature_error(&self, feature: Feature) -> Option<DiagnosticKind> {
         let current = self.language_version;
-        let kind = match feature.gate_against(current) {
-            None => return,
-            Some(FeatureGate::RequiresLaterVersion { feature, required }) => {
+        Some(match feature.gate_against(current)? {
+            FeatureGate::RequiresLaterVersion { feature, required } => {
                 DiagnosticKind::FeatureRequiresLaterVersion {
                     feature: feature.into(),
                     required: required.into(),
                     current,
                 }
             }
-            Some(FeatureGate::NotInThisBuild { feature, instead }) => {
+            FeatureGate::NotInThisBuild { feature, instead } => {
                 DiagnosticKind::FeatureNotInThisBuild {
                     feature: feature.into(),
                     permitted_by: current,
                     instead,
                 }
             }
-        };
-        self.report(Diagnostic::new(kind, span));
+        })
     }
 
     /// A binder that resolves named types against `world` (existence only; member
@@ -2294,7 +2563,7 @@ impl Binder {
             };
             visited.push(parameter);
             for constraint in &constraints.types {
-                let constraint = self.resolve_type(constraint);
+                let constraint = self.declared_type(constraint);
                 if self.is_bare_type_parameter(&constraint) {
                     pending.push(constraint);
                 } else if self.type_info_of(&constraint).is_some_and(|info| info.kind == TypeKind::Interface)
@@ -2334,6 +2603,7 @@ impl Binder {
         };
         let mut candidates: Vec<TypeSymbol> = Vec::new();
         for constraint in &constraints.types {
+            let constraint = &self.declared_type(constraint);
             if self.constraints_of_type_parameter(constraint).is_some() {
                 candidates.push(self.effective_base_class(constraint, fuel));
             } else if matches!(constraint, TypeSymbol::Array { .. }) {
@@ -2414,8 +2684,18 @@ impl Binder {
             model,
             ..Binder::default()
         };
-        for kind in binder.model.global_usings().to_vec() {
+        for (i, kind) in binder.model.global_usings().to_vec().into_iter().enumerate() {
+            // Resolve the target here so that other files can use it without
+            // gaining access to this file's extern aliases.
+            let start = binder.aliases.len();
+            if let Some(externs) = binder.model.global_externs.get(&i).cloned() {
+                for directive in externs {
+                    binder.import_using(&directive);
+                }
+            }
+            let end = binder.aliases.len();
             binder.import_using(&kind);
+            binder.aliases.drain(start..end);
         }
         binder.set_file_context_base();
         binder
@@ -2650,6 +2930,17 @@ impl Binder {
 
     /// Records a diagnostic.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
+        // A step or compound assignment binds the getter before checking
+        // the setter. A rejected write never calls that getter.
+        if matches!(diagnostic.kind, DiagnosticKind::ReadonlyMemberWrite { .. }
+            | DiagnosticKind::PropertyCannotBeAssigned { .. })
+            && self.diagnostics.last().is_some_and(|last| {
+                matches!(last.kind, DiagnosticKind::ReadonlyReceiverCopy(_))
+                    && last.span == self.this_copy_span(diagnostic.span)
+            })
+        {
+            self.diagnostics.pop();
+        }
         self.diagnostics.push(diagnostic);
     }
 
@@ -2663,11 +2954,61 @@ impl Binder {
     /// diagnostics back to a checkpoint; marking as we go would leave tags on entries that no
     /// longer exist. Marking afterwards, over whatever survived, cannot.
     fn mark_body_phase(&mut self, first: usize) {
+        self.finish_callback_diagnostics(first);
+        let mut language_error = false;
         for diagnostic in &mut self.diagnostics[first..] {
             if diagnostic.phase == crate::diagnostic::DiagnosticPhase::Declaration {
                 diagnostic.phase = crate::diagnostic::DiagnosticPhase::Body;
             }
+            if diagnostic.namespace() == crate::diagnostic::CodeNamespace::Cs
+                && diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                && !matches!(diagnostic.kind, DiagnosticKind::MissingSpanPointerConstructor)
+            {
+                language_error = true;
+            }
         }
+        // An invalid body needs no span constructor. Keep the missing member
+        // diagnostics for other bodies, even when a span escapes this one
+        // (ECMA-334 7th ed 16.4.12.7, stackalloc).
+        if language_error {
+            self.diagnostics
+                .extract_if(first.., |d| matches!(d.kind, DiagnosticKind::MissingSpanPointerConstructor))
+                .for_each(drop);
+        }
+    }
+
+    /// Position jumps and keep the first unassigned read of each variable
+    /// across this body and its callbacks. Flow checks each body separately.
+    fn finish_callback_diagnostics(&mut self, first: usize) {
+        let scopes = core::mem::take(&mut self.callback_scopes);
+        let sites = core::mem::take(&mut self.anonymous_sites);
+        if scopes.is_empty() && sites.jumps.is_empty() {
+            return;
+        }
+        let mut reported = alloc::collections::BTreeSet::new();
+        self.diagnostics.extract_if(first.., |diagnostic| {
+            let name = match &diagnostic.kind {
+                DiagnosticKind::UndefinedLabel { label } => {
+                    if let Some(&(at, in_anonymous_method)) = sites.jumps.get(&diagnostic.span)
+                        && (in_anonymous_method || sites.labels.contains(label))
+                    {
+                        diagnostic.span = at;
+                    }
+                    return false;
+                }
+                DiagnosticKind::UseOfUnassignedLocal { name }
+                | DiagnosticKind::UseOfUnassignedOutput { name } => name,
+                _ => return false,
+            };
+            let span = diagnostic.span;
+            if let Some((&at, _)) = sites.reads.range(Span::empty_at(span.start)..)
+                .take_while(|(at, _)| at.start < span.end)
+                .find(|(at, variable)| at.end <= span.end && *variable == name)
+            {
+                diagnostic.span = at;
+            }
+            scopes.get(&diagnostic.span).is_some_and(|&scope| !reported.insert((scope, name.clone())))
+        }).for_each(drop);
     }
 
     /// A declaring type's name as a DIAGNOSTIC should render it: `Box<T>`, not `` Box`1 ``.
@@ -2718,6 +3059,9 @@ impl Binder {
         access: Accessibility,
         default_value: Box<str>,
     ) {
+        if self.model.buffer_info_for_field(declaring, name).is_some() {
+            return;
+        }
         let assignable_from_outside =
             assignable_from_outside_assembly(&self.model, declaring, access);
         let declaring_display = self.declaring_display_name(declaring);
@@ -2833,24 +3177,18 @@ impl Binder {
         self.case_label_uses.insert(name.into());
     }
 
-    /// Resolves a syntactic type name to its canonical type via the namespaces and aliases
-    /// in scope (e.g. `Type` with `using System;` -> `System.Type`), for the emitter to mint
-    /// an external type's `TypeRef` in a signature. Resolution-only; reports no diagnostic.
+    /// The type that a declaration in the model states, as the code that uses the declaration has it.
+    /// Its name was resolved where the declaration stands. It is not looked up again from the place of
+    /// use, where a nearer type can have the same name (ECMA-334 4th ed 10.8, Namespace and type names).
     #[must_use]
-    pub fn resolve_type(&self, ty: &TypeSymbol) -> TypeSymbol {
-        if let TypeSymbol::Named(parts) = ty {
-            if parts.len() == 1 {
-                let name: &str = &parts[0];
-                if let Some(target) = self.visible_alias_target(name) {
-                    return target.fold_builtin();
-                }
-                let hits = self.type_namespaces_containing(name);
-                if let Some((namespace, _)) = hits.first() {
-                    return type_symbol_in(namespace, name).fold_builtin();
-                }
-            }
+    pub fn declared_type(&self, ty: &TypeSymbol) -> TypeSymbol {
+        if !self.model.reference_roots.is_empty()
+            && let Some(expanded) = self.without_alias_qualifier(ty)
+            && let Some(path) = self.extern_definition(&expanded)
+        {
+            return self.canonical_native_type(path.unwrap_or(TypeSymbol::Error).fold_builtin());
         }
-        ty.clone().fold_builtin()
+        self.canonical_native_type(ty.clone().fold_builtin())
     }
 
     /// Resolves a SYNTACTIC type reference: [`bind_type`] then
@@ -2866,12 +3204,88 @@ impl Binder {
         self.resolve_type_ref_anywhere(ty)
     }
 
+    fn is_dynamic_receiver_name(&self, parts: &[Box<str>]) -> bool {
+        matches!(parts, [name] if &**name == "dynamic")
+            && self.language_version >= LanguageVersion::CSharp4
+            && self.lookup_type_parameter("dynamic").is_none()
+            && self.simple_name_as_type("dynamic")
+                .is_none_or(|target| self.aliased_namespace(&target).is_some())
+    }
+
+    pub(crate) fn is_dynamic_receiver(&self, parameter: &Parameter) -> bool {
+        let ty = match &parameter.ty.kind {
+            TypeRefKind::Nullable(inner) => &inner.kind,
+            kind => kind,
+        };
+        parameter.receiver.is_some()
+            && matches!(ty, TypeRefKind::Name(parts) if self.is_dynamic_receiver_name(parts))
+    }
+
+    /// A dynamic receiver and an object receiver have the same signature
+    /// (C# 4.0 spec, 4.7, The dynamic type). Keep the written type for
+    /// the separate check on the declaration.
+    pub fn canonicalize_parameter_type(&self, ty: &TypeSymbol, receiver: bool) -> TypeSymbol {
+        if receiver {
+            let value = match ty {
+                TypeSymbol::ByRef(inner) => &**inner,
+                other => other,
+            };
+            let underlying = match value {
+                TypeSymbol::Instantiation { definition, arguments }
+                    if crate::types::is_nullable(definition, arguments) => &arguments[0],
+                other => other,
+            };
+            if let TypeSymbol::Named(parts) = underlying
+                && self.is_dynamic_receiver_name(parts)
+            {
+                let object = TypeSymbol::Special(SpecialType::Object);
+                return if matches!(ty, TypeSymbol::ByRef(_)) {
+                    TypeSymbol::ByRef(Box::new(object))
+                } else {
+                    object
+                };
+            }
+        }
+        self.canonicalize(ty)
+    }
+
     /// [`Self::resolve_type_ref`] for a declared parameter's type. A type argument anywhere in it
     /// that fails its declaration's constraints is reported at the parameter's name, as csc reports
     /// it (`Box<T> b` and `Box<T>[] b` at `b`); every other diagnostic stays where the type is
     /// written.
     pub(crate) fn resolve_parameter_type(&mut self, parameter: &lamella_syntax::ast::Parameter) -> TypeSymbol {
-        self.resolve_declared_type(&parameter.ty, &[parameter.name_span])
+        if self.is_dynamic_receiver(parameter) {
+            if matches!(parameter.ty.kind, TypeRefKind::Nullable(_)) {
+                self.report_nullable_annotation(question_of(&parameter.ty));
+            }
+            return TypeSymbol::Special(SpecialType::Object);
+        }
+        let resolved = self.resolve_declared_type(&parameter.ty, &[parameter.name_span]);
+        self.check_static_parameter_type(&resolved, parameter.ty.span);
+        resolved
+    }
+
+    pub(crate) fn check_static_parameter_type(&mut self, ty: &TypeSymbol, span: Span) {
+        if let Some(name) = self.invalid_static_signature_type(ty) {
+            self.report(Diagnostic::new(DiagnosticKind::StaticParameterType(name), span));
+        }
+    }
+
+    pub(crate) fn invalid_static_signature_type(&self, ty: &TypeSymbol) -> Option<Box<str>> {
+        let ty = match ty {
+            TypeSymbol::ByRef(referent) => referent.as_ref(),
+            _ => ty,
+        };
+        if !self.is_static_class(ty) {
+            return None;
+        }
+        if self.language_version() >= LanguageVersion::CSharp8
+            && self.current_type.as_ref().and_then(|owner| self.type_info_of(owner))
+                .is_some_and(|info| info.kind == TypeKind::Interface)
+        {
+            return None;
+        }
+        Some(self.short_type_display(ty))
     }
 
     /// [`Self::resolve_type_ref`] for the type a declaration declares, which csc checks once the
@@ -2924,7 +3338,10 @@ impl Binder {
         let symbol = self.bind_annotated_type(ty, true);
         let bare = matches!(&ty.kind, TypeRefKind::Name(parts) if parts.len() == 1);
         if !(ty.verbatim_name && bare) || symbol.is_error() {
-            let written = self.resolving_type_header.then_some(ty);
+            // Each type argument can start a new alias-qualified name.
+            // Its diagnostics need the start of that name.
+            let written = (self.resolving_type_header || !self.model.reference_roots.is_empty())
+                .then_some(ty);
             return self.resolve_named_type_checked_at(&symbol, ty.span, ty.span, written);
         }
         let resolved = self.resolve_named_type_quietly(&symbol, ty.span);
@@ -2937,6 +3354,85 @@ impl Binder {
             ));
         }
         resolved
+    }
+
+    fn is_nint_spelling(name: &str, written: Option<(Span, bool)>) -> bool {
+        name == "nint" && written.is_none_or(|(span, verbatim)| !verbatim && span.len() == 4)
+    }
+
+    fn is_nuint_spelling(name: &str, written: Option<(Span, bool)>) -> bool {
+        name == "nuint" && written.is_none_or(|(span, verbatim)| !verbatim && span.len() == 5)
+    }
+
+    // The signature pass has only the decoded name. The reporting pass also
+    // checks the original extent, since a Unicode escape takes more bytes.
+    fn native_type_name(name: &str, written: Option<(Span, bool)>) -> Option<SpecialType> {
+        if Self::is_nint_spelling(name, written) {
+            Some(SpecialType::NInt)
+        } else if Self::is_nuint_spelling(name, written) {
+            Some(SpecialType::NUInt)
+        } else {
+            None
+        }
+    }
+
+    /// An ordinary type, type parameter or alias takes precedence over a contextual
+    /// native type name (C# 9.0 proposal, Native-sized integers, Design).
+    pub(crate) fn native_type_at(&mut self, node: &TypeRef, report: bool) -> Option<TypeSymbol> {
+        let TypeRefKind::Name(parts) = &node.kind else { return None };
+        let [name] = &parts[..] else { return None };
+        let backing = Self::native_type_name(name, Some((node.span, node.verbatim_name)))?;
+        if self.lookup_type_parameter(name).is_some()
+            || self.visible_alias(name).is_some()
+            || self.named_type_in_scope(name).is_some()
+        {
+            return None;
+        }
+        Some(self.native_integer_type(backing, node.span, report))
+    }
+
+    fn native_integer_type(&mut self, backing: SpecialType, span: Span, report: bool) -> TypeSymbol {
+        let feature = Feature::NativeSizedIntegers;
+        if !self.language_version.supports(feature) {
+            if report {
+                self.gate_feature(feature, span);
+            }
+            return TypeSymbol::Error;
+        }
+        if !self.model.native_integer_mode() {
+            if report {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::FeatureNotInThisBuild {
+                        feature: feature.description().into(),
+                        permitted_by: self.language_version,
+                        instead: Some("Use a library that declares RuntimeFeature.NumericIntPtr."),
+                    },
+                    span,
+                ));
+            }
+            return TypeSymbol::Error;
+        }
+        TypeSymbol::Special(backing)
+    }
+
+    // The reporting pass diagnoses an unavailable spelling at its use. Keep
+    // the framework type in the signature so that the same error does not
+    // also make a valid override look like a new member (C# 9.0 proposal,
+    // Native-sized integers, Overriding, hiding, and implementing).
+    fn native_signature_type(&self, name: &str) -> Option<TypeSymbol> {
+        let special = Self::native_type_name(name, None)?;
+        let (namespace, backing) = special.full_name();
+        self.model.get(namespace, backing)?;
+        Some(self.canonical_native_type(type_symbol_in(namespace, backing)))
+    }
+
+    fn canonical_native_type(&self, ty: TypeSymbol) -> TypeSymbol {
+        if let Some(special) = crate::native_integer::native_special(&ty)
+            && self.model.native_integer_mode()
+        {
+            return TypeSymbol::Special(special);
+        }
+        ty
     }
 
     /// Binds a syntactic type with every `?` in it decided against what its underlying type
@@ -2968,11 +3464,75 @@ impl Binder {
                 }
                 return TypeSymbol::Error;
             }
+            // Check the written name while its position is available. This
+            // also covers delegate signatures that resolve types quietly.
+            if !self.aliases.is_empty()
+                && let TypeRefKind::Name(parts) = &node.kind
+                && let [name] = parts.as_slice()
+                && self.lookup_type_parameter(name).is_none()
+                && let Some(Err(kind)) = self.type_alias_target(name)
+            {
+                if report {
+                    self.report(Diagnostic::new(kind, node.span));
+                }
+                return TypeSymbol::Error;
+            }
+            if report && self.missing_range_type_name(&symbol, node.span) {
+                return TypeSymbol::Error;
+            }
             if report {
                 self.check_obsolete_type_node(node, &symbol);
+                if let (TypeRefKind::Array { element, .. }, TypeSymbol::Array { element: ty, .. }) =
+                    (&node.kind, &symbol)
+                    && matches!(ty.as_ref(), TypeSymbol::Named(_) | TypeSymbol::Instantiation { .. })
+                {
+                    self.check_static_array_element(element, &self.canonicalize(ty));
+                }
             }
-            symbol
+            self.native_type_at(node, report).unwrap_or(symbol)
         })
+    }
+
+    /// Report a forbidden reference to a static class before classifying
+    /// the conversion (ECMA-334 4th ed 17.1.1.3, Static classes). Return
+    /// true when the cast needs no further conversion diagnostic.
+    fn check_static_operand(&mut self, expr: &Expr, target: &TypeRef, ty: &TypeSymbol) -> bool {
+        if matches!(expr.kind, ExprKind::ArrayCreation { .. }) {
+            self.check_static_array_element(target, ty);
+            return false;
+        }
+        if !self.is_static_class(ty) {
+            return false;
+        }
+        let name = self.short_type_display(ty);
+        let (kind, span) = match &expr.kind {
+            ExprKind::Cast { operand, .. } => {
+                if anonymous_function(operand).is_some() {
+                    return false;
+                }
+                (DiagnosticKind::StaticConversionTarget(name), expr.span)
+            }
+            ExprKind::TypeTest { target: Pattern::Declaration { .. }, .. } => {
+                (DiagnosticKind::StaticPatternType(name), target.span)
+            }
+            ExprKind::TypeTest { .. } | ExprKind::DefaultValue(_) | ExprKind::SizeOf(_)
+                if self.language_version() < LanguageVersion::CSharp8 =>
+            {
+                (DiagnosticKind::StaticConversionTarget(name), target.span)
+            }
+            _ => return false,
+        };
+        self.report(Diagnostic::new(kind, span));
+        matches!(expr.kind, ExprKind::Cast { .. })
+    }
+
+    fn check_static_array_element(&mut self, element: &TypeRef, ty: &TypeSymbol) {
+        if self.is_static_class(ty) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::StaticArrayElement(self.short_type_display(ty)),
+                element.span,
+            ));
+        }
     }
 
     /// What one `T?` node denotes, `underlying` being its `T` as bound; see
@@ -3128,15 +3688,40 @@ impl Binder {
 
     /// [`Self::resolve_named_type`] for the type a `where` clause names, reporting a constraint
     /// whose own type arguments fail THEIR declaration's constraints at `parameter_span`, the
-    /// declared type parameter it constrains: `class A<T> where T : B<T>` over `class B<T> where
-    /// T : A<T>` is CS0311 at A's `T`. Every other diagnostic is reported where the name is written.
+    /// declared type parameter it constrains. Return the name for CS0717
+    /// separately so that a missing argument cannot hide a static class
+    /// (ECMA-334 4th ed 17.1.1.3, Static classes).
     pub(crate) fn resolve_constraint_type(
         &mut self,
         ty: &TypeSymbol,
-        span: Span,
-        parameter_span: Span,
-    ) -> TypeSymbol {
-        self.resolve_named_type_checked_at(ty, span, parameter_span, None)
+        written: &TypeRef,
+        parameter_span: Option<Span>,
+    ) -> Result<TypeSymbol, Box<str>> {
+        let span = written.span;
+        let symbol = if let Some(parameter) = parameter_span {
+            // Resolve a static constraint for its name errors only. Checking
+            // its arguments against the definition would add errors for a
+            // constraint that the declaration already rejects.
+            if matches!(ty, TypeSymbol::Instantiation { .. })
+                && self.quietly(|binder| {
+                    let definition = binder.resolve_named_type(&definition_of(ty), span);
+                    binder.is_static_class(&definition)
+                })
+            {
+                let outer = core::mem::replace(&mut self.constraint_report, ConstraintReport::Deferred);
+                let resolved = self.resolve_named_type_checked_at(ty, span, parameter, Some(written));
+                self.constraint_report = outer;
+                return Err(self.short_type_display(if resolved.is_error() { ty } else { &resolved }));
+            }
+            self.resolve_named_type_checked_at(ty, span, parameter, None)
+        } else {
+            self.resolve_named_type_quietly(ty, span)
+        };
+        if self.is_static_class(&symbol) {
+            Err(self.short_type_display(&symbol))
+        } else {
+            Ok(symbol)
+        }
     }
 
     /// Resolves `ty` written at `span`, checking its type arguments against their constraints
@@ -3149,12 +3734,23 @@ impl Binder {
         written: Option<&TypeRef>,
     ) -> TypeSymbol {
         let resolved = self.resolve_named_type_unchecked(ty, span, written);
+        let resolved = self.canonical_native_type(resolved);
         match &self.constraint_report {
             ConstraintReport::AtType => self.check_type_argument_constraints(&resolved, constraint_span),
             ConstraintReport::Deferred => {}
             ConstraintReport::AtNames(names) => {
                 for name in names.clone() {
+                    if let TypeSymbol::Pointer(referent) = &resolved {
+                        self.check_pointer_referent(referent, name);
+                    }
                     self.check_type_argument_constraints(&resolved, name);
+                    // An alias can supply a complete constructed type. Its
+                    // inner arguments have no syntax to visit at this use.
+                    if let (TypeSymbol::Named(_), TypeSymbol::Instantiation { arguments, .. }) = (ty, &resolved) {
+                        for argument in arguments.iter() {
+                            self.check_hidden_static_arguments(argument, name);
+                        }
+                    }
                 }
             }
         }
@@ -3481,6 +4077,10 @@ impl Binder {
         let Some(root) = self.alias_namespace(alias, span) else {
             return Some(TypeSymbol::Error);
         };
+        if Model::extern_namespace(&root).is_some() {
+            let expanded = self.without_alias_qualifier(ty)?;
+            return self.resolve_extern_type(&expanded, ty, span);
+        }
         let rest = &parts[1..];
         let Some(first) = rest.first() else {
             return Some(TypeSymbol::Error);
@@ -3498,7 +4098,14 @@ impl Binder {
                     name: first.clone(),
                 }
             };
-            self.report(Diagnostic::new(kind, span));
+            let member = if self.model.reference_roots.is_empty() {
+                span
+            } else {
+                let next = self.identifier_spans.partition_point(|s| s.start <= span.start);
+                self.identifier_spans.get(next).copied()
+                    .filter(|s| s.end <= span.end).unwrap_or(span)
+            };
+            self.report(Diagnostic::new(kind, member));
             return Some(TypeSymbol::Error);
         }
         let mut namespace = root.clone();
@@ -3513,12 +4120,17 @@ impl Binder {
             index += 1;
         }
         if index > 0 && !self.type_named_in(&namespace, &rest[index]) {
+            let at = if self.model.has_extern_alias(&rest[index]) {
+                self.qualified_part_span(ty, span, rest.len() - index)
+            } else {
+                span
+            };
             self.report(Diagnostic::new(
                 DiagnosticKind::NamespaceMemberNotFound {
                     namespace: namespace.as_str().into(),
                     name: rest[index].clone(),
                 },
-                span,
+                at,
             ));
             return Some(TypeSymbol::Error);
         }
@@ -3547,6 +4159,241 @@ impl Binder {
         Some(resolved)
     }
 
+    /// A namespace can include several assemblies. Select the assembly at
+    /// the first type, then leave any nested names to ordinary member lookup
+    /// (ECMA-334 4th ed 10.8, Namespace and type names, and 16.7, Qualified
+    /// alias member).
+    fn extern_definition(&self, ty: &TypeSymbol) -> Option<Result<TypeSymbol, (usize, DiagnosticKind)>> {
+        let (parts, arguments) = match ty {
+            TypeSymbol::Named(parts) => (parts, None),
+            TypeSymbol::Instantiation { definition, arguments } => (definition, Some(arguments)),
+            _ => return None,
+        };
+        let namespace = parts.first()?.to_string();
+        Model::extern_namespace(&namespace)?;
+        self.definition_in_namespace(namespace, parts, 1, arguments)
+    }
+
+    // More than one assembly can contribute types to an extern alias.
+    // Count accessible declarations of the requested arity. Keep an
+    // inaccessible one for the access diagnostic if none qualify
+    // (ECMA-334 4th ed 10.8, Namespace and type names).
+    fn lookup_namespace_type(&self, namespace: &str, name: &str) -> Result<Option<&TypeInfo>, DiagnosticKind> {
+        if !namespace.starts_with("<extern:") {
+            return Ok(self.model.get(namespace, name));
+        }
+        let mut selected = None;
+        let mut inaccessible = None;
+        for info in self.model.rooted_types(namespace, name) {
+            if !self.type_is_accessible_here(&type_symbol_in(&info.namespace, name)) {
+                inaccessible.get_or_insert(info);
+            } else if let Some(first) = selected {
+                return Err(Self::assembly_conflict(name, first, info));
+            } else {
+                selected = Some(info);
+            }
+        }
+        Ok(selected.or(inaccessible))
+    }
+
+    fn assembly_conflict(key: &str, first: &TypeInfo, second: &TypeInfo) -> DiagnosticKind {
+        let arity = crate::symbols::mangled_arity(key);
+        let mut name = unmangled_type_name(key);
+        if arity != 0 {
+            name = crate::resolve::quote_candidate(&name, arity, &first.type_parameters);
+        }
+        DiagnosticKind::TypeInTwoAssemblies {
+            name,
+            first: first.assembly.clone().unwrap_or_default(),
+            second: second.assembly.clone().unwrap_or_default(),
+        }
+    }
+
+    fn definition_in_namespace(
+        &self,
+        mut namespace: String,
+        parts: &[Box<str>],
+        first: usize,
+        arguments: Option<&crate::types::TypeArguments>,
+    ) -> Option<Result<TypeSymbol, (usize, DiagnosticKind)>> {
+        for (i, part) in parts.iter().enumerate().skip(first) {
+            let last = i + 1 == parts.len();
+            let mangled;
+            let name = if last && let Some(args) = arguments {
+                mangled = crate::symbols::definition_metadata_name(parts, args.len());
+                mangled.as_str()
+            } else {
+                part.as_ref()
+            };
+            let candidate = match self.lookup_namespace_type(&namespace, name) {
+                Ok(candidate) => candidate,
+                Err(kind) => return Some(Err((parts.len() - i, kind))),
+            };
+            if let Some(info) = candidate {
+                let mut path: Vec<Box<str>> = info.namespace.split('.')
+                    .filter(|s| !s.is_empty()).map(Box::from).collect();
+                path.extend_from_slice(&parts[i..]);
+                let qualified = match arguments {
+                    Some(args) => TypeSymbol::Instantiation { definition: path.into(), arguments: args.clone() },
+                    None => TypeSymbol::Named(path.into()),
+                };
+                if !last && self.absolute_nested_type(&qualified).is_none() {
+                    // Find the first missing member before a general type
+                    // lookup can quote the assembly's private lookup key.
+                    let mut args = arguments.map_or(&[][..], |args| args.as_ref());
+                    let (own, rest) = args.split_at_checked(crate::symbols::mangled_arity(name))?;
+                    let mut owner = self.type_in_declaring_scope(&info.namespace, name, &[], own);
+                    args = rest;
+                    for (j, member) in parts.iter().enumerate().skip(i + 1) {
+                        let arity = if j + 1 == parts.len() {
+                            args.len()
+                        } else {
+                            crate::symbols::mangled_arity(member)
+                        };
+                        let (own, rest) = args.split_at_checked(arity)?;
+                        let simple = unmangled_type_name(member);
+                        let key = crate::symbols::metadata_type_name(&simple, arity);
+                        let Some(nested) = self.nested_type_member(&owner, &key, own) else {
+                            let kind = DiagnosticKind::NestedTypeNotFound {
+                                enclosing: self.short_type_display(&owner),
+                                name: simple,
+                            };
+                            return Some(Err((parts.len() - j, kind)));
+                        };
+                        owner = nested;
+                        args = rest;
+                    }
+                }
+                return Some(Ok(qualified));
+            }
+            let next = namespace_member(&namespace, part);
+            if name == part.as_ref() && self.model.is_namespace(&next) {
+                if last {
+                    let kind = DiagnosticKind::NamespaceUsedLikeType(Self::namespace_display(&next));
+                    return Some(Err((0, kind)));
+                }
+                namespace = next;
+                continue;
+            }
+            let kind = self.missing_extern_member(&namespace, name);
+            return Some(Err((parts.len() - i, kind)));
+        }
+        None
+    }
+
+    // An extern alias adds no member to its namespace (ECMA-334 4th ed
+    // 10.7, Scopes). If a dotted name fails, identify the first missing
+    // part in the selected namespace or type (10.8, Namespace and type names).
+    fn missing_scoped_part(&self, ty: &TypeSymbol, span: Span) -> Option<Diagnostic> {
+        let (parts, arguments) = match ty {
+            TypeSymbol::Named(parts) => (parts, None),
+            TypeSymbol::Instantiation { definition, arguments } => (definition, Some(arguments)),
+            _ => return None,
+        };
+        let head = parts.first()?;
+        let lookup = if Model::extern_namespace(head).is_some() {
+            // A using target can already have its first alias expanded.
+            self.extern_definition(ty)?
+        } else {
+            if parts.len() < 2 || !parts.iter().any(|part| self.model.has_extern_alias(part)) {
+                return None;
+            }
+            let (scope, _) = self.type_lookup_scopes(head).into_iter().find(|(scope, imported)| {
+                self.model.get(scope, head).is_some()
+                    || (!imported && self.model.is_namespace(&namespace_member(scope, head)))
+            })?;
+            self.definition_in_namespace(scope.into_string(), parts, 0, arguments)?
+        };
+        let (tail, kind) = lookup.err()?;
+        if tail == 0 {
+            return None;
+        }
+        Some(Diagnostic::new(kind, self.qualified_part_span(ty, span, tail)))
+    }
+
+    fn qualified_part_span(&self, ty: &TypeSymbol, span: Span, tail: usize) -> Span {
+        // A using target can have extra leading names after expansion.
+        // Count from the end unless type arguments add identifiers there.
+        let index = if let TypeSymbol::Instantiation { definition, .. } = ty {
+            let first = self.identifier_spans.partition_point(|s| s.start <= span.start);
+            definition.len().checked_sub(tail + 1).map(|offset| first + offset)
+        } else {
+            self.identifier_spans.partition_point(|s| s.end <= span.end).checked_sub(tail)
+        };
+        index.and_then(|i| self.identifier_spans.get(i)).copied()
+            .filter(|s| s.start >= span.start && s.end <= span.end).unwrap_or(span)
+    }
+
+    fn missing_extern_member(&self, namespace: &str, name: &str) -> DiagnosticKind {
+        let simple = unmangled_type_name(name);
+        for required in 1..=MAX_GENERIC_ARITY_PROBED {
+            let key = crate::symbols::metadata_type_name(&simple, required);
+            if let Some(info) = self.model.namespace_type(namespace, &key) {
+                return DiagnosticKind::GenericArityMismatch {
+                    candidate: crate::resolve::quote_candidate(&simple, required, &info.type_parameters),
+                    required,
+                    member: GenericMember::Type,
+                };
+            }
+        }
+        if self.model.namespace_type(namespace, &simple).is_some() {
+            return DiagnosticKind::NonGenericTypeWithTypeArguments {
+                name: simple,
+                member: GenericMember::Type,
+            };
+        }
+        DiagnosticKind::NamespaceMemberNotFound {
+            namespace: Self::namespace_display(namespace),
+            name: simple,
+        }
+    }
+
+    pub(crate) fn namespace_display(name: &str) -> Box<str> {
+        match Model::extern_namespace(name) {
+            Some((alias, "")) => alias.into(),
+            Some((_, path)) => path.into(),
+            None => name.into(),
+        }
+    }
+
+    fn resolve_extern_type(
+        &mut self,
+        ty: &TypeSymbol,
+        written: &TypeSymbol,
+        span: Span,
+    ) -> Option<TypeSymbol> {
+        let qualified = match self.extern_definition(ty)? {
+            Ok(qualified) => qualified,
+            Err((tail, kind)) => {
+                let parts = match written {
+                    TypeSymbol::Named(parts) | TypeSymbol::Instantiation { definition: parts, .. } => parts,
+                    _ => return None,
+                };
+                // Count back from the end because a using alias can stand
+                // for any number of the leading namespace components.
+                let (at, kind) = if tail == 0 {
+                    let name = parts.join(".").replacen("::.", "::", 1);
+                    (span, DiagnosticKind::NamespaceUsedLikeType(name.into()))
+                } else {
+                    let first = self.identifier_spans.partition_point(|s| s.start <= span.start);
+                    let at = parts.len().checked_sub(tail + 1)
+                        .and_then(|offset| self.identifier_spans.get(first + offset))
+                        .copied().filter(|s| s.end <= span.end).unwrap_or(span);
+                    (at, kind)
+                };
+                self.report(Diagnostic::new(kind, at));
+                return Some(TypeSymbol::Error);
+            }
+        };
+        if let Some(path) = self.absolute_nested_type(&qualified) {
+            return Some(self.check_type_path(path, span));
+        }
+        let resolved = resolve_type(&self.world, &qualified, &mut self.diagnostics, span).fold_builtin();
+        Some(match resolved {
+            TypeSymbol::Special(special) => self.resolve_special_type(special, span),
+            other => other,
+        })
+    }
 
     /// The namespace a `using` alias's target names, when it names one rather than a type:
     /// `using IO = System.IO;` names `System.IO`, and a target written `global::N` names `N`.
@@ -3570,7 +4417,7 @@ impl Binder {
             return None;
         };
         let namespace = parts.join(".");
-        (self.model.is_namespace(&namespace) && self.model.get(&leading.join("."), last).is_none())
+        (self.model.is_namespace(&namespace) && self.model.namespace_type(&leading.join("."), last).is_none())
             .then_some(namespace)
     }
 
@@ -3661,6 +4508,10 @@ impl Binder {
             return Some(String::new());
         }
         let alias = alias.strip_prefix('@').unwrap_or(alias);
+        if let Some(kind) = self.extern_alias_ambiguity(alias, directive_scope) {
+            self.report(Diagnostic::new(kind, span));
+            return None;
+        }
         let Some(target) = self.alias_target_outside(alias, directive_scope) else {
             self.report(Diagnostic::new(
                 DiagnosticKind::AliasNotFound {
@@ -3684,10 +4535,10 @@ impl Binder {
 
     /// Whether `namespace` (`""` for the global one) declares a type named `name`, at any arity.
     pub(crate) fn type_named_in(&self, namespace: &str, name: &str) -> bool {
-        self.model.get(namespace, name).is_some()
+        self.model.namespace_type(namespace, name).is_some()
             || (1..=MAX_GENERIC_ARITY_PROBED).any(|arity| {
                 self.model
-                    .get(namespace, &alloc::format!("{name}`{arity}"))
+                    .namespace_type(namespace, &alloc::format!("{name}`{arity}"))
                     .is_some()
             })
     }
@@ -3726,6 +4577,9 @@ impl Binder {
         if let Some(expanded) = self.expand_namespace_alias(ty) {
             // The alias fixes an absolute namespace; the use site cannot qualify it again.
             self.gate_generic_use(&expanded, span);
+            if let Some(resolved) = self.resolve_extern_type(&expanded, ty, span) {
+                return resolved;
+            }
             if let Some(path) = self.absolute_nested_type(&expanded) {
                 return self.check_type_path(path, span);
             }
@@ -3744,9 +4598,11 @@ impl Binder {
                 if let Some((parameter, _)) = self.lookup_type_parameter(name) {
                     return parameter.as_type();
                 }
-                if let Some(target) = self.visible_alias_target(name) {
-                    let target = target.fold_builtin();
-                    return target;
+                if let Some(target) = self.type_alias_target(name) {
+                    return target.unwrap_or_else(|kind| {
+                        self.report(Diagnostic::new(kind, span));
+                        TypeSymbol::Error
+                    });
                 }
                 if let Some(symbol) = self.named_type_in_scope(name) {
                     return symbol;
@@ -3811,6 +4667,12 @@ impl Binder {
             }
             return self.check_type_path(path, span);
         }
+        if !self.model.reference_roots.is_empty()
+            && let Some(error) = self.missing_scoped_part(ty, span)
+        {
+            self.report(error);
+            return TypeSymbol::Error;
+        }
         match resolve_type(&self.world, ty, &mut self.diagnostics, span).fold_builtin() {
             TypeSymbol::Special(special) => self.resolve_special_type(special, span),
             resolved => resolved,
@@ -3837,12 +4699,18 @@ impl Binder {
     /// `definition_refusal`, and a second message about constraints on a type that was never found
     /// would be a cascade.
     fn check_type_argument_constraints(&mut self, resolved: &TypeSymbol, span: Span) {
-        self.check_type_argument_constraints_at(resolved, &|_| span);
+        self.check_type_argument_constraints_at(resolved, 0, &|_| span);
     }
 
-    /// [`Self::check_type_argument_constraints`] with each type argument's failure reported at
-    /// `span_of` its index.
-    fn check_type_argument_constraints_at(&mut self, resolved: &TypeSymbol, span_of: &dyn Fn(usize) -> Span) {
+    /// Skip arguments already checked on the receiver. Keep them in the
+    /// substitution because a nested type can use them in its constraints
+    /// (ECMA-334 4th ed 25.7.1, Satisfying constraints).
+    fn check_type_argument_constraints_at(
+        &mut self,
+        resolved: &TypeSymbol,
+        first: usize,
+        span_of: &dyn Fn(usize) -> Span,
+    ) {
         let TypeSymbol::Instantiation {
             definition,
             arguments,
@@ -3855,13 +4723,16 @@ impl Binder {
         let Some(info) = self.model.get(&namespace, &metadata_name).cloned() else {
             return;
         };
-        let declaration =
-            crate::resolve::quote_candidate(name, info.type_parameters.len(), &info.type_parameters);
+        let declaration = if first == 0 {
+            crate::resolve::quote_candidate(name, info.type_parameters.len(), &info.type_parameters)
+        } else {
+            self.inaccessible_type_display(resolved, &info)
+        };
         if self.constraint_checks_in_progress.contains(resolved) {
             return;
         }
         self.constraint_checks_in_progress.push(resolved.clone());
-        for (index, argument) in arguments.iter().enumerate() {
+        for (index, argument) in arguments.iter().enumerate().skip(first) {
             if argument.is_error() {
                 continue;
             }
@@ -3879,17 +4750,33 @@ impl Binder {
     /// reporting a failing type argument where that argument is written, nested ones included (ECMA-334
     /// 4th ed 25.7.1, Satisfying constraints). A delegate's signature types are checked here, where
     /// csc reports them.
-    pub(crate) fn check_written_type_arguments(&mut self, written: &TypeRef) {
+    pub(crate) fn check_written_type_arguments(&mut self, written: &TypeRef) -> TypeSymbol {
         let symbol = self.bind_annotated_type(written, false);
-        let resolved = self.resolve_named_type_quietly(&symbol, written.span);
+        // A delegate has no body in which to check the names in its
+        // signature. Resolve them here when a reference can be visible
+        // only through an extern alias (ECMA-334 4th ed 16.3, Extern
+        // alias directives, and 16.7, Qualified alias member). Leave
+        // constraint diagnostics to the walk over the written arguments.
+        let resolved = if !self.model.reference_roots.is_empty() || self.aliases.iter().any(|a| a.is_extern) {
+            let outer = core::mem::replace(&mut self.constraint_report, ConstraintReport::Deferred);
+            let resolved = self.resolve_named_type_checked_at(&symbol, written.span, written.span, Some(written));
+            self.constraint_report = outer;
+            resolved
+        } else {
+            self.resolve_named_type_quietly(&symbol, written.span)
+        };
         self.check_written_type_arguments_of(written, &resolved);
+        resolved
     }
 
     /// [`Self::check_written_type_arguments`] for `written`, which resolved to `resolved`.
     fn check_written_type_arguments_of(&mut self, written: &TypeRef, resolved: &TypeSymbol) {
         match (&written.kind, resolved) {
+            (TypeRefKind::Pointer(element), TypeSymbol::Pointer(referent)) => {
+                self.check_pointer_referent(referent, element.span);
+                self.check_written_type_arguments_of(element, referent);
+            }
             (TypeRefKind::Array { element, .. }, TypeSymbol::Array { element: resolved, .. })
-            | (TypeRefKind::Pointer(element), TypeSymbol::Pointer(resolved))
             | (TypeRefKind::ByRef { referent: element, .. }, TypeSymbol::ByRef(resolved)) => {
                 self.check_written_type_arguments_of(element, resolved);
             }
@@ -3907,6 +4794,17 @@ impl Binder {
                 let written_arguments: Vec<&TypeRef> =
                     parts.iter().flat_map(|part| part.arguments.iter()).collect();
                 self.check_written_arguments(&written_arguments, resolved, written.span);
+            }
+            // An explicit `System.Nullable<T>` over a type that is not a non-nullable value type
+            // resolves to `T` itself, as a `?` that annotates it does, so its own constraint is
+            // checked here against what is written: CS0453 at the argument.
+            (TypeRefKind::Generic { parts }, _)
+                if parts.last().is_some_and(|part| &*part.name == "Nullable" && part.arguments.len() == 1)
+                    && parts[..parts.len() - 1].iter().all(|part| part.arguments.is_empty()) =>
+            {
+                let argument = &parts[parts.len() - 1].arguments[0];
+                let nullable = crate::bind::nullable_of(resolved.clone());
+                self.check_written_arguments(&[argument], &nullable, written.span);
             }
             (TypeRefKind::Tuple(elements), TypeSymbol::Instantiation { arguments, .. })
                 if elements.len() == arguments.len() =>
@@ -3932,7 +4830,7 @@ impl Binder {
             return;
         }
         let spans: Vec<Span> = written.iter().map(|argument| argument.span).collect();
-        self.check_type_argument_constraints_at(resolved, &|index| spans[index]);
+        self.check_type_argument_constraints_at(resolved, 0, &|index| spans[index]);
         for (argument, resolved_argument) in written.iter().zip(arguments.iter()) {
             self.check_written_type_arguments_of(argument, resolved_argument);
         }
@@ -3952,88 +4850,116 @@ impl Binder {
         declaration: &str,
         span: Span,
     ) {
-        if self.type_is_by_ref_like(argument) {
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::ByRefLikeTypeArgument {
-                    argument: alloc::format!("{argument}").into(),
-                    parameter: parameter.into(),
-                    declaration: declaration.into(),
-                },
-                span,
-            ));
+        for kind in self.type_argument_errors(argument, constraints, parameter, declaration) {
+            self.report_type_argument_error(kind, span);
+        }
+    }
+
+    fn check_hidden_static_arguments(&mut self, ty: &TypeSymbol, span: Span) {
+        match ty {
+            TypeSymbol::Instantiation { arguments, .. } => {
+                for argument in arguments.iter() {
+                    if self.is_static_class(argument) {
+                        let kind = DiagnosticKind::StaticTypeArgument(self.short_type_display(argument));
+                        self.report_type_argument_error(kind, span);
+                    }
+                    self.check_hidden_static_arguments(argument, span);
+                }
+            }
+            TypeSymbol::Array { element, .. } | TypeSymbol::Pointer(element) | TypeSymbol::ByRef(element) => {
+                self.check_hidden_static_arguments(element, span);
+            }
+            _ => {}
+        }
+    }
+
+    fn report_type_argument_error(&mut self, kind: DiagnosticKind, span: Span) {
+        // Several arguments can share a declaration or call site. Report
+        // each distinct static class or pointer once at that site.
+        if matches!(kind, DiagnosticKind::StaticTypeArgument(_) | DiagnosticKind::PointerTypeArgument(_))
+            && self.diagnostics.iter().rev().any(|d| d.span == span && d.kind == kind)
+        {
             return;
+        }
+        self.diagnostics.push(Diagnostic::new(kind, span));
+    }
+
+    /// A delegate conversion can require a constraint check while several
+    /// overloads still compete. Keep the errors local until selection ends.
+    fn type_argument_errors(
+        &self,
+        argument: &TypeSymbol,
+        constraints: &crate::symbols::TypeParameterConstraints,
+        parameter: &str,
+        declaration: &str,
+    ) -> Vec<DiagnosticKind> {
+        // A pointer cannot be a type argument, even without a constraint
+        // (ECMA-334 4th ed 25.7, Constraints). An array of pointers can.
+        if matches!(argument, TypeSymbol::Pointer(_)) {
+            return alloc::vec![DiagnosticKind::PointerTypeArgument(self.short_type_display(argument))];
+        }
+        if self.is_static_class(argument) {
+            return alloc::vec![DiagnosticKind::StaticTypeArgument(self.short_type_display(argument))];
+        }
+        if self.type_is_by_ref_like(argument) {
+            return alloc::vec![DiagnosticKind::ByRefLikeTypeArgument {
+                argument: alloc::format!("{argument}").into(),
+                parameter: parameter.into(),
+                declaration: declaration.into(),
+            }];
         }
         // A failed `class`, `unmanaged` or `struct` test is the argument's one diagnostic: a type
         // that cannot be what the parameter's kind requires is not then asked whether it converts
         // to each constraint type, nor whether it has a constructor.
         if constraints.reference_type && !self.satisfies_reference_type_constraint(argument) {
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::TypeArgumentMustBeReferenceType {
-                    argument: alloc::format!("{argument}").into(),
-                    parameter: parameter.into(),
-                    declaration: declaration.into(),
-                },
-                span,
-            ));
-            return;
+            return alloc::vec![DiagnosticKind::TypeArgumentMustBeReferenceType {
+                argument: alloc::format!("{argument}").into(),
+                parameter: parameter.into(),
+                declaration: declaration.into(),
+            }];
         }
         if constraints.unmanaged {
             let kind = self.managed_kind(argument);
             if kind == ManagedKind::Managed || !self.satisfies_value_type_constraint(argument) {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::TypeArgumentMustBeUnmanaged {
-                        argument: alloc::format!("{argument}").into(),
-                        parameter: parameter.into(),
-                        declaration: declaration.into(),
-                    },
-                    span,
-                ));
-                return;
+                return alloc::vec![DiagnosticKind::TypeArgumentMustBeUnmanaged {
+                    argument: alloc::format!("{argument}").into(),
+                    parameter: parameter.into(),
+                    declaration: declaration.into(),
+                }];
             }
             if kind == ManagedKind::UnmanagedWithGenerics
-                && Feature::UnmanagedConstructedTypes
-                    .gate_against(self.language_version)
-                    .is_some()
+                && let Some(error) = self.feature_error(Feature::UnmanagedConstructedTypes)
             {
-                self.gate_feature(Feature::UnmanagedConstructedTypes, span);
-                return;
+                return alloc::vec![error];
             }
         }
         if constraints.value_type && !self.satisfies_value_type_constraint(argument) {
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::TypeArgumentMustBeValueType {
+            return alloc::vec![DiagnosticKind::TypeArgumentMustBeValueType {
+                argument: alloc::format!("{argument}").into(),
+                parameter: parameter.into(),
+                declaration: declaration.into(),
+            }];
+        }
+        let mut errors = Vec::new();
+        for constraint in &constraints.types {
+            if !self.type_argument_meets_bound(argument, constraint) {
+                errors.push(DiagnosticKind::TypeArgumentNoConversionToConstraint {
                     argument: alloc::format!("{argument}").into(),
                     parameter: parameter.into(),
                     declaration: declaration.into(),
-                },
-                span,
-            ));
-            return;
-        }
-        for constraint in &constraints.types {
-            if !self.type_argument_meets_bound(argument, constraint) {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::TypeArgumentNoConversionToConstraint {
-                        argument: alloc::format!("{argument}").into(),
-                        parameter: parameter.into(),
-                        declaration: declaration.into(),
-                        constraint: alloc::format!("{constraint}").into(),
-                        conversion: self.missing_constraint_conversion(argument, constraint),
-                    },
-                    span,
-                ));
+                    constraint: alloc::format!("{constraint}").into(),
+                    conversion: self.missing_constraint_conversion(argument, constraint),
+                });
             }
         }
         if constraints.default_constructor && !self.satisfies_constructor_constraint(argument) {
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::TypeArgumentNeedsDefaultConstructor {
-                    argument: alloc::format!("{argument}").into(),
-                    parameter: parameter.into(),
-                    declaration: declaration.into(),
-                },
-                span,
-            ));
+            errors.push(DiagnosticKind::TypeArgumentNeedsDefaultConstructor {
+                argument: alloc::format!("{argument}").into(),
+                parameter: parameter.into(),
+                declaration: declaration.into(),
+            });
         }
+        errors
     }
 
     /// Checks a class, interface, or type parameter constraint after substitution. A nullable
@@ -4197,6 +5123,7 @@ impl Binder {
             return true;
         }
         own.types.iter().any(|written| {
+            let written = &self.declared_type(written);
             if matches!(written, TypeSymbol::Parameter(_)) {
                 written == constraint || self.type_parameter_converts_to(written, constraint, fuel)
             } else {
@@ -4290,20 +5217,37 @@ impl Binder {
         if let Some(qualified) = self.expand_namespace_alias(ty)
             .or_else(|| self.without_alias_qualifier(ty))
         {
-            let qualified = qualified.fold_builtin();
+            let qualified = match self.extern_definition(&qualified) {
+                Some(path) => path.unwrap_or(TypeSymbol::Error),
+                None => qualified,
+            };
+            // The qualifier has fixed the namespace, so the name is absolute and is not looked up again
+            // from the place of use, where a nearer type can have it (ECMA-334 4th ed 16.7, Qualified
+            // alias member, and 16.4.1, Using alias directives). Its type arguments are written there and
+            // are resolved first. A nested type can be inherited from a base class (4th ed 10.8, Namespace
+            // and type names), whose own arguments are resolved where that class is declared.
+            let qualified = match self.canonical_native_type(qualified.fold_builtin()) {
+                TypeSymbol::Instantiation { definition, arguments } => TypeSymbol::Instantiation {
+                    definition,
+                    arguments: arguments.map(|argument| self.canonicalize(argument)),
+                },
+                other => other,
+            };
             if let Some(path) = self.absolute_nested_type(&qualified) {
-                return match path.unwrap_or(TypeSymbol::Error) {
-                    TypeSymbol::Instantiation { definition, arguments } => TypeSymbol::Instantiation {
-                        definition,
-                        arguments: arguments.map(|arg| self.canonicalize(arg)),
-                    },
-                    other => other,
-                };
+                return path.unwrap_or(TypeSymbol::Error);
             }
-            if matches!(qualified, TypeSymbol::Named(_)) {
+            let TypeSymbol::Instantiation { definition, arguments } = qualified else {
                 return qualified;
+            };
+            if crate::types::is_nullable(&definition, &arguments)
+                && matches!(
+                    self.nullable_underlying(&arguments[0]),
+                    NullableUnderlying::ReferenceType | NullableUnderlying::TypeParameter { .. }
+                )
+            {
+                return arguments[0].clone();
             }
-            return self.canonicalize(&qualified);
+            return TypeSymbol::Instantiation { definition, arguments };
         }
         if let TypeSymbol::Instantiation {
             definition,
@@ -4326,14 +5270,18 @@ impl Binder {
                 if let Some((parameter, _)) = self.lookup_type_parameter(name) {
                     return parameter.as_type();
                 }
-                if let Some(target) = self.visible_alias_target(name) {
-                    return target.fold_builtin();
+                if let Some(target) = self.type_alias_target(name) {
+                    return self.canonical_native_type(target.unwrap_or(TypeSymbol::Error));
                 }
-                self.named_type_in_scope(name).unwrap_or_else(|| ty.clone())
+                self.named_type_in_scope(name)
+                    .map(|ty| self.canonical_native_type(ty))
+                    .or_else(|| self.native_signature_type(name))
+                    .unwrap_or_else(|| ty.clone())
             }
             TypeSymbol::Named(parts) => self.qualified_type_in_scope(parts, &[])
                 .map(|path| path.unwrap_or(TypeSymbol::Error).fold_builtin())
-                .unwrap_or_else(|| ty.clone()),
+                .map(|ty| self.canonical_native_type(ty))
+                .unwrap_or_else(|| self.canonical_native_type(ty.clone())),
             TypeSymbol::Array { element, rank } => TypeSymbol::Array {
                 element: Box::new(self.canonicalize(element)),
                 rank: *rank,
@@ -4442,10 +5390,26 @@ impl Binder {
             BoundExprKind::Call { method: Some(method), .. } => method,
             _ => return,
         };
+        Self::record_declaration_key(method);
+    }
+
+    /// Makes the declaration `method`'s key, where substituting its type's arguments changed how
+    /// metadata spells its parameter types: a call, a method group made into a delegate, an
+    /// indexer's accessors and a constructor name the member through that key, so two members whose
+    /// parameter types read alike on a constructed type keep two references (ECMA-335 3rd ed
+    /// II.9.8, Signatures and binding).
+    ///
+    /// The parameter types are compared as metadata spells them, as the token table keys a member:
+    /// `ReadOnlySpan<T>`'s constructor named inside `Span<T>` takes `!0[]`, as it does inside its own
+    /// type, and both are one reference. Two members that read alike on a constructed type cannot
+    /// both read alike their own declarations, which would be one signature declared twice, so the
+    /// member whose parameters did not change keeps its plain key beside the other's.
+    fn record_declaration_key(method: &mut MethodReference) {
         if method.instantiation.is_none()
             && !method.is_vararg
             && let Some(open) = &method.declaring_instantiation
-            && method.parameters != open.parameters
+            && !(method.parameters.len() == open.parameters.len()
+                && method.parameters.iter().zip(&open.parameters).all(|(a, b)| a.same_in_metadata(b)))
         {
             method.instantiation = Some(Box::new(MethodInstantiation {
                 arguments: Vec::new(),
@@ -4471,8 +5435,35 @@ impl Binder {
 
     pub(crate) fn builtin_implicit_conversion(&self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
         converts(&self.model, from, to)
-            || self.type_parameter_converts_to(from, to, self.type_parameters_in_scope.len())
+            || self.parameter_conversion(from, to, false)
             || self.tuple_type_converts(from, to)
+    }
+
+    /// A parameter converts to its effective bases and the parameters it
+    /// depends on. Only a known reference type accepts null (ECMA-334 4th ed
+    /// 13.1.4, Implicit reference conversions, 13.1.5, Boxing conversions,
+    /// and 13.1.6, Implicit type parameter conversions).
+    ///
+    /// A cast also permits the reverse direction and either direction for
+    /// any interface (ECMA-334 4th ed 13.2.3, Explicit reference conversions,
+    /// 13.2.4, Unboxing conversions, and 13.2.5, Explicit type parameter
+    /// conversions).
+    fn parameter_conversion(&self, from: &TypeSymbol, to: &TypeSymbol, explicit: bool) -> bool {
+        let depth = self.type_parameters_in_scope.len();
+        if self.is_bare_type_parameter(from)
+            && (self.type_parameter_converts_to(from, to, depth)
+                || explicit && self.declared_kind(to) == Some(TypeKind::Interface))
+        {
+            return true;
+        }
+        if !self.is_bare_type_parameter(to) {
+            return false;
+        }
+        if matches!(from, TypeSymbol::Special(SpecialType::Null)) {
+            return self.known_to_be_reference_type(to);
+        }
+        explicit && (self.type_parameter_converts_to(to, from, depth)
+            || self.declared_kind(from) == Some(TypeKind::Interface))
     }
 
     /// Tests whether an implicit conversion is available for candidate selection. A
@@ -4495,6 +5486,26 @@ impl Binder {
             self.language_version,
             self.constant_value(value).as_ref(),
         )
+    }
+
+    /// Keep the modifier and operand together when named arguments change places.
+    fn written_argument_facts(&self, values: &[BoundExpr], syntax: &[Argument]) -> Vec<ArgumentConstant> {
+        values.iter().zip(syntax).map(|(value, argument)| {
+            let mut facts = self.argument_constant(value);
+            let operand = match &argument.value.kind {
+                ExprKind::RefArgument { operand, out, position } => {
+                    facts.mode = match (*position, *out) {
+                        (RefPosition::InputArgument, _) => ParameterMode::In,
+                        (_, true) => ParameterMode::Out,
+                        (_, false) => ParameterMode::Ref,
+                    };
+                    operand.as_ref()
+                }
+                _ => &argument.value,
+            };
+            facts.span = Some(address_place_syntax(operand).span);
+            facts
+        }).collect()
     }
 
     /// Whether `expr` is a constant of type `int`/`long` whose value fits the integral
@@ -4549,6 +5560,11 @@ impl Binder {
     /// whose arms have no type in common to every type each of its arms converts to, and a tuple
     /// expression to a tuple type whose element types its elements convert to.
     pub(crate) fn assignable(&self, value: &BoundExpr, target: &TypeSymbol) -> bool {
+        if is_callback_arm(&value.ty) {
+            return matches!(&value.ty, TypeSymbol::Named(parts) if &*parts[0] == "new()")
+                || (self.language_version >= LanguageVersion::CSharp4
+                    && (self.is_delegate_type(target) || is_value_tuple(target)));
+        }
         if matches!(value.kind, BoundExprKind::MethodGroup { .. }) {
             return self.method_group_matches_delegate(value, target);
         }
@@ -4606,8 +5622,8 @@ impl Binder {
                         && matches!(kind, DiagnosticKind::ObjectReferenceRequired { .. });
                     let span = if needs_instance
                         || missing_enclosing_method_receiver(value, &kind)
-                        || (matches!(kind, DiagnosticKind::NoOverloadMatchesDelegate { .. })
-                            && self.method_group_on_ref_struct(value))
+                        || (self.language_version >= LanguageVersion::CSharp2
+                            && matches!(kind, DiagnosticKind::NoOverloadMatchesDelegate { .. }))
                     {
                         operand_span
                     } else {
@@ -4742,6 +5758,9 @@ impl Binder {
             return None;
         }
         let decimal = TypeSymbol::Special(SpecialType::Decimal);
+        if let Some(wide) = crate::native_integer::native_decimal_intermediate(source, &decimal) {
+            return self.user_conversion(&wide, &decimal, "op_Implicit");
+        }
         if let Some(operator) = self.user_conversion(source, &decimal, "op_Implicit") {
             return Some(operator);
         }
@@ -4768,6 +5787,9 @@ impl Binder {
     fn conversion_operators(&self, owner: &TypeSymbol, name: &str) -> Vec<MethodReference> {
         let mut operators = Vec::new();
         for method in self.unary_operators_in_chain(owner, name) {
+            if has_writable_operator_parameter(&method) {
+                continue;
+            }
             let declaring_type = self.operator_declaring_type(owner, &method);
             let reference = MethodReference {
                 declaring_type,
@@ -4799,6 +5821,62 @@ impl Binder {
         operators
     }
 
+    /// Substitution can make the operand and result of a conversion operator
+    /// related classes. An assignment can still use the implicit operator
+    /// to go from the base class to the derived class (ECMA-334 4th ed
+    /// 25.1.10, Operators in generic classes).
+    fn predefined_conversion_wins(
+        &self,
+        from: &TypeSymbol,
+        to: &TypeSymbol,
+        explicit: bool,
+    ) -> bool {
+        if matches!(from, TypeSymbol::Special(SpecialType::Null))
+            && matches!(to, TypeSymbol::Instantiation { .. })
+            && self.satisfies_reference_type_constraint(to)
+        {
+            return true;
+        }
+        if !no_conversion_operator_can_exist(&self.model, from, to) {
+            return false;
+        }
+        let constructed = matches!(from, TypeSymbol::Instantiation { .. })
+            || matches!(to, TypeSymbol::Instantiation { .. });
+        let downcast = !explicit && constructed && from != to && !is_system_object(from)
+            && self.declared_kind(from) == Some(TypeKind::Class)
+            && self.declared_kind(to) == Some(TypeKind::Class)
+            && converts(&self.model, to, from);
+        !downcast
+    }
+
+    fn allows_extended_lifting(&self, name: &str, explicit: bool) -> bool {
+        self.language_version() >= LanguageVersion::CSharp8 && (explicit || name == "op_Implicit")
+    }
+
+    /// Operator lookup follows a parameter to its effective base class.
+    /// For implicit conversions only the source contributes such a base
+    /// in C# 2 (ECMA-334 4th ed 13.4.3, User-defined implicit conversions,
+    /// and 13.4.4, User-defined explicit conversions).
+    ///
+    /// C# 3 and 4 omit both parameters (C# 3.0 spec, 6.4.4, User-defined
+    /// implicit conversions, and 6.4.5, User-defined explicit conversions).
+    /// From C# 5 both contribute (ECMA-334 5th ed 11.5.4, User-defined
+    /// implicit conversions, and 11.5.5, User-defined explicit conversions).
+    fn conversion_owners<'a>(
+        &self,
+        source: &'a TypeSymbol,
+        target: &'a TypeSymbol,
+        explicit: bool,
+    ) -> impl Iterator<Item = &'a TypeSymbol> {
+        let version = self.language_version();
+        let skip = matches!(version, LanguageVersion::CSharp3 | LanguageVersion::CSharp4);
+        let skip_target = skip || (!explicit && version == LanguageVersion::CSharp2);
+        [
+            (!skip || !self.is_bare_type_parameter(source)).then_some(source),
+            (!skip_target || !self.is_bare_type_parameter(target)).then_some(target),
+        ].into_iter().flatten()
+    }
+
     /// Searches distinguish an empty candidate set from an ambiguous one so
     /// assignments and casts cannot choose an arbitrary operator
     /// (ECMA-334 2nd ed 13.4.3-13.4.4; 4th ed 13.4.3-13.4.4;
@@ -4812,7 +5890,7 @@ impl Binder {
         explicit: bool,
         constant: Option<i64>,
     ) -> Result<Option<UserConversion>, ()> {
-        if no_conversion_operator_can_exist(&self.model, from, to) {
+        if self.predefined_conversion_wins(from, to, explicit || name != "op_Implicit") {
             return Ok(None);
         }
         // Through C# 4 the operator's parameter must encompass the source
@@ -4839,16 +5917,14 @@ impl Binder {
         // Both implicit conversions and casts between nullable value types consider
         // lifted operators (ECMA-334 4th ed 13.4.3, User-defined implicit conversions,
         // and 13.4.4, User-defined explicit conversions).
-        // From C# 8, a cast from a nullable value type can also lift an operator
-        // that already returns a nullable value type or a reference type.
-        let extended_lifting = explicit && self.language_version() >= LanguageVersion::CSharp8;
+        let extended_lifting = self.allows_extended_lifting(name, explicit);
         let implicit_lifting =
             name == "op_Implicit" && self.language_version() >= LanguageVersion::CSharp2;
         let lift = (explicit || implicit_lifting)
             && crate::conversion::nullable_underlying(from).is_some()
             && (crate::conversion::nullable_underlying(to).is_some()
                 || (extended_lifting && self.satisfies_reference_type_constraint(to)));
-        for owner in [source_owner, target_owner] {
+        for owner in self.conversion_owners(source_owner, target_owner, explicit) {
             for name in names {
                 for reference in self.conversion_operators(owner, name) {
                     // ECMA-334 2nd ed 13.4.4 and 4th ed 13.4.4 permit a standard explicit conversion on either side of
@@ -4859,7 +5935,7 @@ impl Binder {
                             || (explicit && self.standard_implicit_conversion(target, source))
                     };
                     for lifted in [false, true] {
-                        let parameter = &reference.parameters[0];
+                        let parameter = input_element(&reference.parameters[0]);
                         let result = &reference.return_type;
                         let (source, target) = if lifted {
                             if !lift
@@ -5088,23 +6164,83 @@ impl Binder {
             self.report(Diagnostic::new(DiagnosticKind::ArglistOutsideCall, span));
             return;
         }
-        let kind = if can_cast(&self.model, from, to) || self.tuple_type_casts(from, to) {
+        let mut source = from.to_string().into();
+        let mut target = to.to_string().into();
+        let source_scoped = Self::show_reference(&self.model, &mut source);
+        let target_scoped = Self::show_reference(&self.model, &mut target);
+        let scoped = source_scoped || target_scoped;
+        let span = match self.assignment_value_span {
+            Some((context, value)) if context == span && (scoped || self.anonymous_conversion(from, to)) => value,
+            _ if scoped && let Some((context, value)) = self.delegate_operand_span && context == span => value,
+            _ => span,
+        };
+        let kind = if self.parameter_conversion(from, to, true)
+            || can_cast(&self.model, from, to)
+            || self.tuple_type_casts(from, to)
+            || crate::native_integer::native_explicit_exists(&self.model, from, to)
+        {
             DiagnosticKind::ExplicitConversionExists {
-                from: from.to_string().into(),
-                to: to.to_string().into(),
+                from: source,
+                to: target,
             }
         } else {
             DiagnosticKind::NoImplicitConversion {
-                from: from.to_string().into(),
-                to: to.to_string().into(),
+                from: source,
+                to: target,
             }
         };
         self.report(Diagnostic::new(kind, span));
     }
 
+    // Give the reader the defining assembly when distinct types have the
+    // same name. The private prefix is only a key in the model.
+    fn show_reference(model: &Model, name: &mut Box<str>) -> bool {
+        if model.reference_roots.is_empty() || !name.contains("<ref:") {
+            return false;
+        }
+        let mut text = core::mem::take(name).into_string();
+        for root in model.reference_roots.values() {
+            for (assembly, prefix) in &root.assemblies {
+                if let Some(prefix) = prefix && text.contains(&**prefix) {
+                    text = text.replace(&alloc::format!("{prefix}."), "");
+                    text.push_str(&alloc::format!(" [{assembly}]"));
+                }
+            }
+        }
+        *name = text.into();
+        true
+    }
+
+    fn locate_scoped_argument(&mut self, first: usize, call: Span, arguments: &[Argument]) {
+        if self.model.reference_roots.is_empty() {
+            return;
+        }
+        for error in &mut self.diagnostics[first..] {
+            if error.span == call
+                && let DiagnosticKind::ArgumentConversion { index, from, to } = &mut error.kind
+            {
+                let source = Self::show_reference(&self.model, from);
+                let target = Self::show_reference(&self.model, to);
+                if (source || target) && let Some(argument) = arguments.get(*index as usize - 1) {
+                    error.span = argument.value.span;
+                }
+            }
+        }
+    }
+
     /// Lowers a conversion whose caller has already checked it, or is folding a
     /// possible constant. A failed selection produces an error expression.
     pub(crate) fn convert(&self, expr: BoundExpr, target: &TypeSymbol) -> BoundExpr {
+        // Only an input parameter can accept a value argument by reference.
+        // Convert before taking the address so an identity conversion keeps
+        // the variable, while any other conversion supplies a fresh value
+        // (ECMA-334 7th ed 12.6.2.3, Run-time evaluation of argument lists).
+        if let TypeSymbol::ByRef(element) = target
+            && !matches!(expr.kind, BoundExprKind::Ref { .. })
+            && !matches!(expr.ty, TypeSymbol::ByRef(_))
+        {
+            return Self::as_input_reference(self.convert(expr, element));
+        }
         self.convert_implicit(expr, target, true)
             .unwrap_or_else(|failure| failure.recovery)
     }
@@ -5116,6 +6252,7 @@ impl Binder {
         target: &TypeSymbol,
         span: Span,
     ) -> BoundExpr {
+        self.warn_operator_input(&expr, target, span);
         let result = self.convert_implicit(expr, target, true);
         self.finish_conversion(result, span)
     }
@@ -5322,8 +6459,10 @@ impl Binder {
         };
         let method = conversion.method;
         let apply = |mut operand: BoundExpr| {
-            type_null_pointer_operand(&mut operand, &method.parameters[0]);
-            let argument = self.convert_implicit(operand, &method.parameters[0], false)?;
+            let parameter = input_element(&method.parameters[0]);
+            type_null_pointer_operand(&mut operand, parameter);
+            let value = self.convert_implicit(operand, parameter, false)?;
+            let argument = input_operator_argument(value, &method.parameters[0]);
             let call = BoundExpr {
                 ty: method.return_type.clone(),
                 kind: BoundExprKind::Call {
@@ -5442,35 +6581,30 @@ impl Binder {
             ExprKind::ArrayInitializer(elements) if self.in_field_initializer && !at_initializer => {
                 self.report_nested_vector_initializers(elements, target).then(error_expr)
             }
+            ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. }
+                if target.is_error() && self.inferred_return() =>
+            {
+                Some(self.inferred_lambda_result(expr))
+            }
             ExprKind::Lambda { parameters, body, is_async, arrow, .. } => {
                 let body = AnonymousFunctionBody::Lambda(body);
                 Some(self.bind_lambda(expr, parameters, body, *is_async, *arrow, target))
             }
-            ExprKind::AnonymousMethod { parameters: Some(parameters), body } => {
-                Some(self.bind_anonymous_method(expr, parameters, body, target))
+            ExprKind::AnonymousMethod { parameters, body } => {
+                Some(self.bind_anonymous_method(expr, parameters.as_deref().unwrap_or_default(), body, target))
             }
             // Parentheses do not change what they enclose (ECMA-334 7th ed 12.8.5, Parenthesized
             // expressions), so `(x => x)` converts to a delegate as `x => x` does.
-            ExprKind::Parenthesized(inner) if anonymous_function(inner).is_some() => {
+            ExprKind::Parenthesized(inner)
+                if anonymous_function(inner).is_some() || callback_tuple(inner)
+                    || (self.language_version >= LanguageVersion::CSharp9 && arguments::needs_creation_target(inner)) =>
+            {
                 self.bind_target_typed_at(inner, target, at_initializer)
             }
             ExprKind::DefaultValue(None) => Some(self.default_literal(target, expr.span)),
-            ExprKind::Tuple { elements } => Some(self.bind_tuple_toward(elements, target, expr)),
-            // For a nullable value type, construct and initialize its underlying value
-            // before wrapping it (C# 9.0 proposal, Target-typed new, Specification).
-            ExprKind::ObjectCreation {
-                target: None,
-                arguments,
-                initializer,
-            } => {
-                let underlying = crate::conversion::nullable_underlying(target);
-                let value = self.bind_object_creation_of(
-                    underlying.unwrap_or(target).clone(),
-                    arguments,
-                    initializer.as_ref(),
-                    expr.span,
-                );
-                Some(if underlying.is_some() { self.convert(value, target) } else { value })
+            ExprKind::Tuple { elements } => Some(self.bind_tuple_conversion(elements, target, expr, expr.span, false)),
+            _ if target_typed_creation(expr) => {
+                self.bind_new_with_target(without_parentheses(expr), target)
             }
             ExprKind::StackAlloc { .. } if at_initializer => {
                 if span_element_type(target).is_some() {
@@ -5480,6 +6614,15 @@ impl Binder {
                 } else {
                     Some(self.bind_stackalloc_to_non_span(expr, target))
                 }
+            }
+            ExprKind::Conditional { condition, when_true, when_false }
+                if self.language_version >= LanguageVersion::CSharp9
+                    && (target_typed_creation(when_true) || target_typed_creation(when_false))
+                    && !(at_initializer && (matches!(when_true.kind, ExprKind::StackAlloc { .. })
+                        || matches!(when_false.kind, ExprKind::StackAlloc { .. }))) =>
+            {
+                let value = self.bind_conditional_with_destination(condition, when_true, when_false, Some(target));
+                Some(self.convert_at(value, expr, target))
             }
             ExprKind::Conditional {
                 condition,
@@ -5526,13 +6669,88 @@ impl Binder {
                 if matches!(
                     without_parentheses(inner).kind,
                     ExprKind::Conditional { .. } | ExprKind::SwitchExpression { .. } | ExprKind::Tuple { .. }
-                        | ExprKind::AnonymousMethod { parameters: Some(_), .. }
                 ) =>
             {
                 self.bind_target_typed_at(inner, target, at_initializer)
             }
             _ => None,
         }
+    }
+
+    /// Construct the underlying value of a nullable target and wrap it
+    /// after initialization (C# 9.0 proposal, Target-typed new, Specification).
+    fn bind_new_with_target(&mut self, expr: &Expr, target: &TypeSymbol) -> Option<BoundExpr> {
+        let ExprKind::ObjectCreation { target: None, arguments, initializer } = &expr.kind else {
+            return None;
+        };
+        if self.nested_trials.as_ref().is_some_and(|trials| trials.creation_spans.contains(&expr.span)) {
+            return Some(BoundExpr { kind: BoundExprKind::Error, ty: target.clone() });
+        }
+        if matches!(target, TypeSymbol::Array { .. }) {
+            let mut element_type = target;
+            let mut dimensions = String::new();
+            while let TypeSymbol::Array { element, rank } = element_type {
+                dimensions.push('[');
+                if *rank > 1 {
+                    dimensions.push('*');
+                    for _ in 1..*rank {
+                        dimensions.push_str(",*");
+                    }
+                }
+                dimensions.push(']');
+                element_type = element;
+            }
+            let name = self.tuple_target_display(element_type, true);
+            self.report(Diagnostic::new(
+                DiagnosticKind::InvalidNewTarget(format!("{name}{dimensions}").into()),
+                expr.span,
+            ));
+            return Some(error_expr());
+        }
+        let underlying = crate::conversion::nullable_underlying(target);
+        let created = underlying.unwrap_or(target);
+        // Use the underlying type for a nullable target (C# 9.0 proposal,
+        // Target-typed `new` expressions, Specification). For these primitive
+        // and enum types, the default constructor gives a zero-initialized value
+        // (ECMA-334 2nd ed 11.1.1, Default constructors). Expose that value to
+        // constant folding only when there are no arguments or initializers.
+        let value = if arguments.is_empty() && initializer.is_none()
+            && (self.integral_constant_type(created).is_some()
+                || matches!(created, TypeSymbol::Special(
+                    SpecialType::Boolean | SpecialType::Single | SpecialType::Double | SpecialType::Decimal
+                )))
+        {
+            self.default_literal(created, expr.span)
+        } else {
+            let first = self.diagnostics.len();
+            let value = self.bind_object_creation_of(
+                created.clone(),
+                arguments,
+                initializer.as_ref(),
+                expr.span,
+                expr.span,
+            );
+            for error in &mut self.diagnostics[first..] {
+                if error.span == expr.span
+                    && let DiagnosticKind::ArgumentConversion { index, .. } = error.kind
+                    && arguments.iter().all(|a| a.name.is_none())
+                    && let Some(argument) = arguments.get(index as usize - 1)
+                {
+                    error.span = without_parentheses(&argument.value).span;
+                }
+            }
+            value
+        };
+        Some(if underlying.is_some() { self.convert(value, target) } else { value })
+    }
+
+    pub(crate) fn bind_constant_initializer(&mut self, expr: &Expr, target: &TypeSymbol) -> BoundExpr {
+        if self.language_version >= LanguageVersion::CSharp9 && implicit_array_new_arm(expr)
+            && let Some(value) = self.bind_target_typed(expr, target)
+        {
+            return value;
+        }
+        self.bind_expression(expr)
     }
 
     /// An arm of a target-typed conditional that is not target-typed itself, converted to the
@@ -5563,11 +6781,12 @@ impl Binder {
         let span = expr.span;
         let span_element = span_element_type(target)?;
         let before = self.diagnostics.len();
-        let Some((element_ty, count, initializer)) = self.bind_stackalloc_parts(expr) else {
-            return Some(error_expr());
+        let (element_ty, count, initializer) = match self.bind_stackalloc_parts(expr) {
+            Ok(parts) => parts,
+            Err(failure) => return Some(failure),
         };
         if self.errors_since(before) {
-            return Some(error_expr());
+            return Some(Self::failed_stackalloc(&element_ty, target, count, initializer));
         }
         if element_ty != span_element {
             self.report(Diagnostic::new(
@@ -5577,15 +6796,15 @@ impl Binder {
                 },
                 span,
             ));
-            return Some(error_expr());
+            return Some(Self::failed_stackalloc(&element_ty, target, count, initializer));
         }
         self.gate_feature(gate, Span::empty_at(span.start));
         Some(self.span_over_stackalloc(element_ty, count, initializer, target, span))
     }
 
-    /// The span a bound `stackalloc` makes, of type `target` (a `Span<T>` or `ReadOnlySpan<T>`
-    /// over `element_ty`): csc's lowering where the referenced `Span<T>` declares `(void*, int)`,
-    /// the array one where it does not.
+    /// Bind the constructor for a span over stack memory. Keep the allocation
+    /// in the bound tree even for an empty span so the same escape checks apply
+    /// (ECMA-334 7th ed 12.8.21, Stack allocation).
     fn span_over_stackalloc(
         &mut self,
         element_ty: TypeSymbol,
@@ -5594,7 +6813,8 @@ impl Binder {
         target: &TypeSymbol,
         span: Span,
     ) -> BoundExpr {
-        let count = match self.constant_int_value(&count) {
+        let length = self.constant_int_value(&count);
+        let count = match length {
             Some(value) => BoundExpr {
                 ty: TypeSymbol::Special(SpecialType::Int32),
                 kind: BoundExprKind::Literal(integer_literal(value)),
@@ -5621,12 +6841,25 @@ impl Binder {
                 self.apply_conversion(block, target, span)
             };
         }
+        // For native elements the array form serves only for error recovery
+        // when we need the missing constructor. It preserves the lifetime of
+        // the span and the uses of the count for the remaining checks.
+        let needs_pointer = matches!(
+            element_ty,
+            TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt)
+        ) && length != Some(0);
+        if needs_pointer {
+            self.report(Diagnostic::new(DiagnosticKind::MissingSpanPointerConstructor, span));
+        }
         let array_ty = TypeSymbol::Array {
             element: Box::new(element_ty.clone()),
             rank: 1,
         };
         let Some(constructor) = self.constructor_taking(target, core::slice::from_ref(&array_ty))
         else {
+            if needs_pointer {
+                return error_expr();
+            }
             self.report(Diagnostic::new(
                 DiagnosticKind::FeatureNotInThisBuild {
                     feature: "a `stackalloc` into a span type that declares neither a \
@@ -5650,21 +6883,53 @@ impl Binder {
         }
     }
 
-    /// The element type, count and initializer of a `stackalloc`, each bound and checked (see
-    /// [`Self::bind_stackalloc_operands`]); `None` when the element type is unknown, reported.
-    /// `stackalloc[] { ... }` takes the best common type of its elements (csc's rule for an
-    /// implicitly typed array), `CS0826` where there is none.
+    pub(crate) fn native_gate_since(&self, before: usize) -> bool {
+        self.diagnostics[before..].iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            | DiagnosticKind::FeatureNotInThisBuild { feature, .. }
+                if feature.as_ref() == Feature::NativeSizedIntegers.description()
+        ))
+    }
+
+    // Keep the reads of the count and initializer visible to flow analysis
+    // when a native element fails to convert or the target type is unavailable.
+    fn failed_stackalloc(
+        element: &TypeSymbol,
+        target: &TypeSymbol,
+        count: BoundExpr,
+        initializer: Vec<BoundExpr>,
+    ) -> BoundExpr {
+        let native = |ty: &TypeSymbol| {
+            matches!(ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+        };
+        if target.is_error()
+            || native(element)
+            || native(target)
+            || matches!(target, TypeSymbol::Instantiation { arguments, .. } if arguments.iter().any(native))
+        {
+            let operands = core::iter::once(count).chain(initializer).collect();
+            Self::spilling(error_expr(), operands)
+        } else {
+            error_expr()
+        }
+    }
+
+    /// Bind the element type, count and initializer once. An omitted element
+    /// type uses the best common type of the initializers (ECMA-334 7th ed
+    /// 12.8.21, Stack allocation). If the type is unavailable, return the
+    /// expression to use for error recovery.
     fn bind_stackalloc_parts(
         &mut self,
         expr: &Expr,
-    ) -> Option<(TypeSymbol, BoundExpr, Vec<BoundExpr>)> {
+    ) -> Result<(TypeSymbol, BoundExpr, Vec<BoundExpr>), BoundExpr> {
         let ExprKind::StackAlloc {
             element,
             count,
             initializer,
         } = &expr.kind
         else {
-            return None;
+            return Err(error_expr());
         };
         if initializer.is_some() {
             self.gate_feature(
@@ -5675,6 +6940,7 @@ impl Binder {
         let bound_elements: Option<Vec<BoundExpr>> = initializer
             .as_ref()
             .map(|elements| elements.iter().map(|e| self.bind_expression(e)).collect());
+        let before_type = self.diagnostics.len();
         let (element_ty, element_span) = match element {
             Some(written) => (self.resolve_type_ref(written), written.span),
             None => {
@@ -5689,10 +6955,13 @@ impl Binder {
             }
         };
         if element_ty.is_error() {
-            if let Some(count) = count {
-                let _ = self.bind_expression(count);
+            let gated = self.native_gate_since(before_type);
+            let count = count.as_ref().map(|expr| self.bind_expression(expr));
+            if gated {
+                let operands = count.into_iter().chain(bound_elements.unwrap_or_default()).collect();
+                return Err(Self::spilling(error_expr(), operands));
             }
-            return None;
+            return Err(error_expr());
         }
         let initializer = initializer.as_deref().zip(bound_elements);
         let (count, elements) = self.bind_stackalloc_operands(
@@ -5702,7 +6971,7 @@ impl Binder {
             initializer,
             expr.span,
         );
-        Some((element_ty, count, elements))
+        Ok((element_ty, count, elements))
     }
 
     /// The best common type of typed elements (ECMA-334 fifth edition 12.6.3.15):
@@ -5749,8 +7018,9 @@ impl Binder {
     fn bind_stackalloc_pointer(&mut self, expr: &Expr) -> BoundExpr {
         let parts = self.bind_stackalloc_parts(expr);
         self.check_unsafe_site(expr.span);
-        let Some((element, count, initializer)) = parts else {
-            return error_expr();
+        let (element, count, initializer) = match parts {
+            Ok(parts) => parts,
+            Err(failure) => return failure,
         };
         BoundExpr {
             ty: TypeSymbol::Pointer(Box::new(element.clone())),
@@ -5778,8 +7048,9 @@ impl Binder {
         let misplaced =
             !admitted_at_csharp73 && gate.gate_against(self.language_version).is_some();
         let before = self.diagnostics.len();
-        let Some((element, count, initializer)) = self.bind_stackalloc_parts(expr) else {
-            return error_expr();
+        let (element, count, initializer) = match self.bind_stackalloc_parts(expr) {
+            Ok(parts) => parts,
+            Err(failure) => return failure,
         };
         if misplaced || self.errors_since(before) {
             return error_expr();
@@ -5791,14 +7062,20 @@ impl Binder {
         self.span_over_stackalloc(element, count, initializer, &span_type, expr.span)
     }
 
-    /// A `stackalloc` whose target is neither a span nor a pointer: `CS8346` once the `stackalloc`
-    /// binds without errors of its own, since it converts to nothing else at any rung.
-    fn bind_stackalloc_to_non_span(&mut self, expr: &Expr, target: &TypeSymbol) -> BoundExpr {
+    /// Bind the operands when the declared target cannot supply a span type.
+    /// Report CS8346 only if both types are known and the allocation itself
+    /// is valid (ECMA-334 7th ed 12.8.21, Stack allocation).
+    pub(crate) fn bind_stackalloc_to_non_span(
+        &mut self,
+        expr: &Expr,
+        target: &TypeSymbol,
+    ) -> BoundExpr {
         let before = self.diagnostics.len();
-        let parts = self.bind_stackalloc_parts(expr);
-        if let Some((element, _, _)) = parts
-            && !self.errors_since(before)
-        {
+        let (element, count, initializer) = match self.bind_stackalloc_parts(expr) {
+            Ok(parts) => parts,
+            Err(failure) => return failure,
+        };
+        if !target.is_error() && !self.errors_since(before) {
             let element = element.short_name();
             self.report(Diagnostic::new(
                 DiagnosticKind::StackAllocConversion {
@@ -5808,7 +7085,7 @@ impl Binder {
                 expr.span,
             ));
         }
-        error_expr()
+        Self::failed_stackalloc(&element, target, count, initializer)
     }
 
     /// Checks the element, count and enclosing block of a stack allocation
@@ -5828,14 +7105,7 @@ impl Binder {
                 Span::empty_at(span.start),
             ));
         }
-        if !element.is_error() && !self.is_unmanaged_type(element) {
-            self.report(Diagnostic::new(
-                DiagnosticKind::ManagedTypeAddress {
-                    type_name: element.short_name().into(),
-                },
-                element_span,
-            ));
-        }
+        self.check_storage_type(element, element_span, true);
         let int = TypeSymbol::Special(SpecialType::Int32);
         let has_initializer = initializer.is_some();
         let elements: Vec<BoundExpr> = match initializer {
@@ -5941,7 +7211,7 @@ impl Binder {
                 && self.constructor_is_accessible(ty, constructor.accessibility)
         })?;
         Some(MethodReference {
-            declaring_instantiation: self.declaring_instantiation_of(ty, ".ctor", parameters),
+            declaring_instantiation: self.chosen_declaring_instantiation(ty, chosen, None),
             declaring_type: ty.clone(),
             name: ".ctor".into(),
             parameters: chosen.parameters.clone(),
@@ -5952,18 +7222,49 @@ impl Binder {
         })
     }
 
-    /// Whether `ty` is an unmanaged type (C# 7.3's `unmanaged` constraint names the same set): a
-    /// primitive value type, an enum, a pointer, a type parameter constrained `unmanaged`, or a
-    /// struct whose every instance field is unmanaged, at any depth. Only an unmanaged element
-    /// can be `stackalloc`'d: the block is raw memory, and a reference in it is one the collector
-    /// never sees.
-    fn is_unmanaged_type(&self, ty: &TypeSymbol) -> bool {
-        self.managed_kind(ty) != ManagedKind::Managed
+    fn check_pointer_referent(&mut self, ty: &TypeSymbol, span: Span) {
+        if self.language_version() >= LanguageVersion::CSharp2
+            && self.language_version() < LanguageVersion::CSharp8
+            && self.is_static_class(ty)
+        {
+            self.report(Diagnostic::new(
+                DiagnosticKind::ManagedTypeAddress { type_name: ty.short_name().into() },
+                span,
+            ));
+        } else {
+            self.check_storage_type(ty, span, false);
+        }
     }
 
-    /// [`Self::is_unmanaged_type`]'s answer, telling apart an unmanaged type that is or holds a
-    /// constructed struct, which C# 7.3 does not count as unmanaged
-    /// ([`Feature::UnmanagedConstructedTypes`]).
+    /// A generic struct and a struct that stores one are excluded from unmanaged
+    /// types (ECMA-334 4th ed 27.2, Pointer types). Stack allocation requires
+    /// an unmanaged element (ECMA-334 2nd ed 25.7, Stack allocation).
+    fn check_storage_type(&mut self, ty: &TypeSymbol, span: Span, stackalloc: bool) {
+        if !stackalloc
+            && (self.language_version() < LanguageVersion::CSharp2
+                || self.language_version() >= LanguageVersion::CSharp8
+                || !matches!(ty, TypeSymbol::Named(_) | TypeSymbol::Instantiation { .. }))
+        {
+            return;
+        }
+        let error = match self.managed_kind(ty) {
+            ManagedKind::UnmanagedWithGenerics if self.language_version() >= LanguageVersion::CSharp2 => {
+                self.feature_error(Feature::UnmanagedConstructedTypes)
+            }
+            ManagedKind::Managed if stackalloc
+                || (matches!(ty, TypeSymbol::Instantiation { .. }) && !self.is_static_class(ty)) =>
+            {
+                Some(DiagnosticKind::ManagedTypeAddress { type_name: ty.short_name().into() })
+            }
+            _ => None,
+        };
+        if let Some(error) = error {
+            self.report(Diagnostic::new(error, span));
+        }
+    }
+
+    /// Distinguish a type that contains references from one that requires
+    /// the language feature for unmanaged constructed types.
     fn managed_kind(&self, ty: &TypeSymbol) -> ManagedKind {
         self.managed_kind_within(ty, &mut Vec::new())
     }
@@ -5998,7 +7299,21 @@ impl Binder {
                 match info.kind {
                     TypeKind::Enum => ManagedKind::Unmanaged,
                     TypeKind::Struct => {
+                        // A core library declares IntPtr with a field of its own type. The
+                        // layout check leaves the predefined types out, so ask for the type
+                        // itself first: what it holds is being decided already.
                         if open.contains(ty) {
+                            return ManagedKind::Unmanaged;
+                        }
+                        // A field can unwrap Box<Box<int>> to Box<int>. Check
+                        // the definition for a layout cycle so that a growing
+                        // type argument cannot keep the walk going forever.
+                        let definition = definition_of(ty);
+                        if open.iter().any(|other| definition_of(other) == definition)
+                            && self.model.get_by_symbol(&definition).is_some_and(|info| {
+                                crate::struct_layout::contains_itself(&self.model, &info)
+                            })
+                        {
                             return ManagedKind::Unmanaged;
                         }
                         // A constructed struct, or one nested in a constructed type, has type
@@ -6036,9 +7351,36 @@ impl Binder {
         }
     }
 
+    /// An omitted signature introduces no names in the block (ECMA-334 4th ed
+    /// 14.5.15.2, Anonymous method blocks). Give the generated method one
+    /// slot per argument after binding the block. Lowering adds the reference
+    /// to the parameter type when it sees a by-reference mode.
+    fn anonymous_parameter_slots(invoke: &MethodReference) -> Vec<(Box<str>, TypeSymbol)> {
+        invoke.parameters.iter().enumerate().map(|(index, ty)| {
+            let ty = match ty {
+                TypeSymbol::ByRef(element) => element.as_ref(),
+                _ => ty,
+            };
+            (format!("<arg>{index}").into(), ty.clone())
+        }).collect()
+    }
+
+    /// Preserve the type and modifier at each position in the signature
+    /// (ECMA-334 4th ed 13.5, Anonymous method conversions).
+    fn anonymous_parameters(parameters: &[Parameter]) -> Vec<LambdaParameter> {
+        parameters
+            .iter()
+            .map(|p| LambdaParameter {
+                modifier: p.modifier.clone(),
+                ty: Some(p.ty.clone()),
+                name: p.name.clone(),
+                span: p.name_span,
+            })
+            .collect()
+    }
+
     /// A written signature introduces parameters whose scope is the block
-    /// (ECMA-334 4th ed 14.5.15.1, Anonymous method signatures). Only plain
-    /// value parameters can use the lambda parameter representation here.
+    /// (ECMA-334 4th ed 14.5.15.1, Anonymous method signatures).
     fn bind_anonymous_method(
         &mut self,
         expr: &Expr,
@@ -6050,41 +7392,46 @@ impl Binder {
         if target.is_error() {
             return error_expr();
         }
-        if self.has_type_parameters_in_scope()
-            || parameters.iter().any(|p| {
-                p.modifier.is_some() || !p.attributes.is_empty() || p.default_value.is_some()
-            })
+        let parameters = Self::anonymous_parameters(parameters);
+        let method = self.bind_lambda(
+            expr, &parameters, AnonymousFunctionBody::Method(body), false, expr.span, target,
+        );
+        // The enclosing statement walk stops at expressions. Check the
+        // anonymous method's block from its own entry point (ECMA-334
+        // 4th ed 15.1, End points and reachability).
+        if let BoundExprKind::Lambda { body, .. } = &method.kind
+            && let BoundLambdaBody::Block(block) = body.as_ref()
         {
-            return self.refuse_anonymous_method(expr);
+            self.diagnostics.extend(crate::flow::check_unreachable_in(
+                block,
+                Some(&self.model),
+                self.constant_declaration_spans.as_ref().unwrap_or(&Default::default()),
+            ));
         }
-        let parameters: Vec<_> = parameters
-            .iter()
-            .map(|p| LambdaParameter {
-                modifier: None,
-                ty: Some(p.ty.clone()),
-                name: p.name.clone(),
-                span: p.name_span,
-            })
-            .collect();
-        self.bind_lambda(expr, &parameters, AnonymousFunctionBody::Method(body), false, expr.span, target)
+        method
     }
 
     /// The delegate's Invoke signature supplies the return type and any
     /// inferred parameter types (ECMA-334 4th ed 13.5, Anonymous method
     /// conversions, and C# 3.0 spec, 6.5, Anonymous function conversions).
     ///
-    /// An error about the function as a whole is reported at `arrow`, which
-    /// is the whole expression for an anonymous method.
+    /// Errors about the whole function use `whole`, the lambda's arrow
+    /// or the entire anonymous method.
     fn bind_lambda(
         &mut self,
         expr: &Expr,
         parameters: &[LambdaParameter],
         body: AnonymousFunctionBody<'_>,
         is_async: bool,
-        arrow: Span,
+        whole: Span,
         target: &TypeSymbol,
     ) -> BoundExpr {
         use AnonymousFunctionBody::{Lambda, Method};
+        if self.chain_context.is_some() {
+            return self.with_chain_context(|binder| {
+                binder.bind_lambda(expr, parameters, body, is_async, whole, target)
+            });
+        }
         let anonymous_method = matches!(body, Method(_));
         // An anonymous method's parameter carries the span of its name alone.
         let name_span = |parameter: &LambdaParameter| {
@@ -6096,7 +7443,7 @@ impl Binder {
         }
         let Some(invoke) = self.delegate_invoke_signature(target) else {
             if anonymous_method {
-                return self.refuse_anonymous_method(expr);
+                return self.anonymous_target_error(expr, target);
             }
             let wants_its_own_type = matches!(target, TypeSymbol::Special(SpecialType::Object))
                 && self.language_version >= LanguageVersion::CSharp10;
@@ -6105,16 +7452,33 @@ impl Binder {
             } else {
                 DiagnosticKind::LambdaNeedsDelegateTarget { type_name: target.to_string().into() }
             };
-            self.report(Diagnostic::new(kind, arrow));
+            self.report(Diagnostic::new(kind, whole));
             return error_expr();
         };
-        if parameters.len() != invoke.parameters.len() {
+        // An omitted signature accepts any arity unless the delegate has
+        // an output parameter (ECMA-334 4th ed 13.5, Anonymous method conversions).
+        let hidden_modes = if anonymous_method
+            && matches!(expr.kind, ExprKind::AnonymousMethod { parameters: None, .. })
+        {
+            let modes: Vec<_> = invoke.signature_parameter_modes().collect();
+            if modes.contains(&ParameterMode::Out) {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::AnonymousMethodNeedsSignature(target.short_name().into()),
+                    whole,
+                ));
+                return error_expr();
+            }
+            Some(modes)
+        } else {
+            None
+        };
+        if hidden_modes.is_none() && parameters.len() != invoke.parameters.len() {
             self.report(Diagnostic::new(
                 DiagnosticKind::LambdaParameterCount {
                     type_name: target.short_name().into(),
                     written: parameters.len(),
                 },
-                arrow,
+                whole,
             ));
             return error_expr();
         }
@@ -6125,21 +7489,18 @@ impl Binder {
             }
             return error_expr();
         }
-        if anonymous_method || explicit == 0 {
+        let mut parameter_modes: Vec<_> = invoke.signature_parameter_modes().collect();
+        let mut recover_anonymous_modes = false;
+        if explicit == 0 {
             let mut missing_modifier = false;
-            for (index, (parameter, mode)) in
-                parameters.iter().zip(invoke.signature_parameter_modes()).enumerate()
-            {
-                // A written signature must match the delegate's modifiers
-                // (ECMA-334 4th ed 13.5, Anonymous method conversions).
+            for (index, (parameter, &mode)) in parameters.iter().zip(&parameter_modes).enumerate() {
                 // An inferred list excludes ref and out (C# 3.0 spec, 6.5,
                 // Anonymous function conversions) but admits an input
                 // parameter (ECMA-334 7th ed 10.7.1, General).
                 let keyword = match mode {
                     ParameterMode::Ref => "ref",
                     ParameterMode::Out => "out",
-                    ParameterMode::In
-                        if anonymous_method || self.language_version >= LanguageVersion::CSharp8 => "in",
+                    ParameterMode::In if self.language_version >= LanguageVersion::CSharp8 => "in",
                     ParameterMode::In | ParameterMode::Value => continue,
                 };
                 self.report(Diagnostic::new(
@@ -6154,11 +7515,10 @@ impl Binder {
             if missing_modifier {
                 return error_expr();
             }
-        }
-        let mut parameter_modes = alloc::vec![ParameterMode::Value; parameters.len()];
-        if explicit != 0 {
-            // Each explicitly typed parameter takes the delegate parameter's own modifier (C# 3.0
-            // spec, 6.5, Anonymous function conversions): CS1676 names the one it lacks, and CS1677
+        } else {
+            // Each explicitly typed parameter takes the delegate parameter's own modifier (ECMA-334
+            // 4th ed 13.5, Anonymous method conversions, and C# 3.0 spec, 6.5, Anonymous function
+            // conversions): CS1676 names the one it lacks, and CS1677
             // the one the delegate parameter does not have, each at the parameter's name.
             let mut wrong_modifier = false;
             for (index, (parameter, mode)) in
@@ -6167,11 +7527,17 @@ impl Binder {
                 let written = match parameter.modifier {
                     Some(lamella_syntax::ast::ParameterModifier::Ref) => ParameterMode::Ref,
                     Some(lamella_syntax::ast::ParameterModifier::Out) => ParameterMode::Out,
+                    Some(lamella_syntax::ast::ParameterModifier::In) => ParameterMode::In,
+                    Some(lamella_syntax::ast::ParameterModifier::ConflictingInput { first, ref conflicts }) => {
+                        crate::program::check_input_modifiers(self, first, conflicts)
+                    }
                     Some(lamella_syntax::ast::ParameterModifier::Params) | None => ParameterMode::Value,
                 };
                 if written == mode {
-                    parameter_modes[index] = mode;
                     continue;
+                }
+                if anonymous_method {
+                    parameter_modes[index] = written;
                 }
                 let position = index + 1;
                 let kind = match (mode, written) {
@@ -6187,6 +7553,9 @@ impl Binder {
                     (ParameterMode::Value, ParameterMode::Out) => {
                         DiagnosticKind::LambdaParameterModifierNotAllowed { position, keyword: "out" }
                     }
+                    (ParameterMode::Value, ParameterMode::In) => {
+                        DiagnosticKind::LambdaParameterModifierNotAllowed { position, keyword: "in" }
+                    }
                     (ParameterMode::Value, _) => {
                         DiagnosticKind::LambdaParameterModifierNotAllowed { position, keyword: "ref" }
                     }
@@ -6195,46 +7564,61 @@ impl Binder {
                 wrong_modifier = true;
             }
             if wrong_modifier {
-                return error_expr();
+                if anonymous_method && parameter_modes.contains(&ParameterMode::Out) {
+                    // Check the written outputs even when the delegate cannot
+                    // accept the method (ECMA-334 4th ed 12.3.3.27, Anonymous
+                    // method expressions).
+                    recover_anonymous_modes = true;
+                } else {
+                    return error_expr();
+                }
             }
         }
+        // A delegate whose Invoke returns a read-only reference marks that return with the
+        // required modifier InAttribute (ECMA-335 1st ed II.7.1.1, modreq and modopt).
+        let readonly_return = matches!(invoke.return_type, TypeSymbol::ByRef(_))
+            && invoke.return_required_modifiers.contains(&type_symbol_in("System.Runtime.InteropServices", "InAttribute"));
         let invoke = self.delegate_invoke_reference(target, invoke);
         let mut bound_parameters: Vec<(Box<str>, TypeSymbol)> = Vec::new();
-        let mut signature_mismatch = false;
+        let mut report_at_delegate = recover_anonymous_modes;
         for ((parameter, expected), mode) in
             parameters.iter().zip(invoke.parameters.iter()).zip(&parameter_modes)
         {
+            // The body sees the referent type even when the delegate supplies the
+            // parameter type (ECMA-334 7th ed 12.19.1, General, and 9.2.8, Input parameters).
+            let (expected, keyword) = match (mode, expected) {
+                (ParameterMode::Ref, TypeSymbol::ByRef(referent)) => (&**referent, "ref "),
+                (ParameterMode::Out, TypeSymbol::ByRef(referent)) => (&**referent, "out "),
+                (ParameterMode::In, TypeSymbol::ByRef(referent)) => (&**referent, "in "),
+                _ => (expected, ""),
+            };
             let ty = match &parameter.ty {
                 None => expected.clone(),
                 Some(written) => {
                     let written_ty = self.resolve_type_ref(written);
+                    if anonymous_method {
+                        self.check_static_parameter_type(&written_ty, written.span);
+                    }
                     if anonymous_method && written_ty.is_void() {
                         self.report(Diagnostic::new(DiagnosticKind::VoidParameter, written.span));
                         return error_expr();
                     }
-                    // A `ref` or `out` parameter's type is the type of the variable it refers to,
-                    // as the delegate parameter's is.
-                    let (expected, keyword) = match (mode, expected) {
-                        (ParameterMode::Ref, TypeSymbol::ByRef(referent)) => (&**referent, "ref "),
-                        (ParameterMode::Out, TypeSymbol::ByRef(referent)) => (&**referent, "out "),
-                        _ => (expected, ""),
-                    };
-                    if !written_ty.is_error() && &written_ty != expected {
+                    if !written_ty.is_error() && &written_ty != expected && !recover_anonymous_modes {
                         if !anonymous_method {
                             self.report(Diagnostic::new(
                                 DiagnosticKind::LambdaParameterTypesDoNotMatch {
                                     type_name: target.short_name().into(),
                                 },
-                                arrow,
+                                whole,
                             ));
-                        } else if !signature_mismatch {
+                        } else if !report_at_delegate {
                             self.report(Diagnostic::new(
                                 DiagnosticKind::AnonymousMethodParameterTypesDoNotMatch(
                                     target.short_name().into(),
                                 ),
-                                arrow,
+                                whole,
                             ));
-                            signature_mismatch = true;
+                            report_at_delegate = true;
                         }
                         self.report(Diagnostic::new(
                             DiagnosticKind::LambdaParameterTypeMismatch {
@@ -6254,6 +7638,7 @@ impl Binder {
         if is_async {
             self.check_async_lambda_parameters(parameters, &bound_parameters, &parameter_modes);
         }
+        mark_lambda_discards(expr, &mut bound_parameters);
         let declared_in = self.scope_ids.last().copied();
         self.enter_scope();
         let body_scope = self.innermost_scope_id();
@@ -6276,6 +7661,7 @@ impl Binder {
             self.check_nested_parameter_name(name, name_span(parameter));
             self.declare_local(name, ty.clone());
         }
+        self.enter_anonymous_inputs(&bound_parameters, &parameter_modes);
         // The body's `return`s and `await`s are the lambda's own. They answer to the delegate's return
         // type and to whether the lambda is async, never to the enclosing function's. The initializer
         // of a field or a property is in no function, so its lambda brings the context with it.
@@ -6309,6 +7695,9 @@ impl Binder {
         }
         let returns = LambdaReturn::of(&invoke.return_type, is_async);
         let handlers = self.enter_function_body();
+        // A `return ref` in the body answers to the delegate's return, as its `return`s answer to
+        // the delegate's return type, so the enclosing method's read-only return does not reach it.
+        let enclosing_readonly_return = core::mem::replace(&mut self.returns_readonly_ref, readonly_return);
         let bound_body = match body {
             Lambda(LambdaBody::Expression(Expr { kind: ExprKind::Throw(operand), span })) => {
                 // A lambda that returns no value requires a statement expression (ECMA-334 7th ed
@@ -6376,11 +7765,12 @@ impl Binder {
                 {
                     let type_name = target.short_name().into();
                     let kind = if anonymous_method {
+                        report_at_delegate = true;
                         DiagnosticKind::AnonymousMethodNotAllPathsReturn(type_name)
                     } else {
                         DiagnosticKind::LambdaNotAllPathsReturn { type_name }
                     };
-                    self.report(Diagnostic::new(kind, arrow));
+                    self.report(Diagnostic::new(kind, whole));
                 }
                 BoundLambdaBody::Block(bound)
             }
@@ -6388,10 +7778,11 @@ impl Binder {
         if matches!(returns, LambdaReturn::NotATask) && !self.errors_since(before_parameters_and_body) {
             self.report(Diagnostic::new(
                 DiagnosticKind::AsyncLambdaNeedsTask { type_name: target.short_name().into() },
-                arrow,
+                whole,
             ));
         }
         self.exit_function_body(handlers);
+        self.returns_readonly_ref = enclosing_readonly_return;
         self.current_method = enclosing_method;
         let frame = self.pop_function_frame();
         self.exit_scope();
@@ -6401,11 +7792,19 @@ impl Binder {
             frame.captured_functions,
             frame.this_position,
         );
-        if !self.type_parameters_in_scope.is_empty() {
+        // An anonymous method can use both sets of type parameters in
+        // the enclosing body (ECMA-334 4th ed 25.6, Generic methods).
+        if !anonymous_method && !self.type_parameters_in_scope.is_empty() {
             self.gate_feature(Feature::LambdaInGenericScope, expr.span);
-        } else if !captures.is_empty() {
+        }
+        if !captures.is_empty() {
             let refused = if anonymous_method {
-                self.report_unhoistable_captures_at(&captures, &frame.capture_spans)
+                self.report_anonymous_captures(
+                    &captures,
+                    &frame.capture_spans,
+                    &frame.repeated_parameter_uses,
+                    before_parameters_and_body,
+                )
             } else {
                 self.report_unhoistable_captures(&captures, expr.span)
             };
@@ -6413,25 +7812,20 @@ impl Binder {
                 .iter()
                 .filter(|capture| !refused.contains(&capture.name))
                 .collect();
-            if !hoisted.is_empty() {
+            if !anonymous_method && !hoisted.is_empty() {
                 let from_body_scope = hoisted
                     .iter()
                     .all(|capture| self.is_method_body_scope(capture.scope));
-                if anonymous_method {
-                    if !from_body_scope {
-                        return self.refuse_anonymous_method(expr);
-                    }
-                } else if from_body_scope {
+                if from_body_scope {
                     self.gate_feature(Feature::LambdaCapturingLocals, expr.span);
                 } else {
                     self.gate_feature(Feature::LambdaCapturingNestedScope, expr.span);
                 }
             }
-        } else if !anonymous_method && captures_this && self.current_type_is_value_type() {
-            self.report(Diagnostic::new(
-                DiagnosticKind::LambdaCapturesStructThis,
-                expr.span,
-            ));
+        }
+        if let Some(modes) = hidden_modes {
+            bound_parameters = Self::anonymous_parameter_slots(&invoke);
+            parameter_modes = modes;
         }
         BoundExpr {
             ty: target.clone(),
@@ -6440,6 +7834,11 @@ impl Binder {
                 invoke: Box::new(invoke),
                 parameters: bound_parameters,
                 parameter_modes,
+                anonymous_output_site: match body {
+                    Method(_) if report_at_delegate => Some(whole),
+                    Method(block) => Some(block.span),
+                    Lambda(_) => None,
+                },
                 body: Box::new(bound_body),
                 captures,
                 captures_this,
@@ -6488,7 +7887,7 @@ impl Binder {
             return;
         };
         // The task itself, where its result was meant.
-        if is_async && self.canonicalize(&value.ty) == returns && !self.assignable(value, result) {
+        if is_async && value.ty == returns && !self.assignable(value, result) {
             let result = result.to_string().into();
             self.report(Diagnostic::new(DiagnosticKind::AsyncReturnOfTask { result }, span));
             return;
@@ -6498,12 +7897,27 @@ impl Binder {
         if self.errors_since(before) {
             let kind = if is_async {
                 DiagnosticKind::AsyncLambdaNeedsTask { type_name: returns.short_name().into() }
-            } else if self.lambda_frames.last().is_some_and(|frame| frame.anonymous_method.is_some()) {
+            } else if self.in_anonymous_method() {
                 DiagnosticKind::AnonymousMethodReturnTypeMismatch
             } else {
                 DiagnosticKind::LambdaReturnDoesNotConvert
             };
             self.report(Diagnostic::new(kind, span));
+        }
+    }
+
+    // A forbidden capture invalidates the returned method's conversion
+    // even when the bound expression carries its target delegate type
+    // (ECMA-334 4th ed 13.5, Anonymous method conversions, and 14.5.15.2,
+    // Anonymous method blocks).
+    pub(crate) fn check_returned_capture_error(&mut self, written: Option<&Expr>, before: usize) {
+        if self.in_anonymous_method()
+            && let Some(inner) = written.and_then(anonymous_method)
+            && self.diagnostics[before..].iter().any(|d| {
+                matches!(d.kind, DiagnosticKind::LambdaCapturesByRefParameter { .. })
+            })
+        {
+            self.report(Diagnostic::new(DiagnosticKind::AnonymousMethodReturnTypeMismatch, inner.span));
         }
     }
 
@@ -6540,6 +7954,27 @@ impl Binder {
     /// Whether the innermost function being bound is a lambda, and not a local function or a member.
     fn in_lambda(&self) -> bool {
         self.lambda_frames.last().is_some_and(|frame| frame.function.is_none())
+    }
+
+    /// Whether the innermost function being bound is an anonymous method.
+    fn in_anonymous_method(&self) -> bool {
+        self.lambda_frames.last().is_some_and(|frame| frame.anonymous_method.is_some())
+    }
+
+    /// A jump cannot enter a contained anonymous method (ECMA-334 4th ed
+    /// 14.5.15.2, Anonymous method blocks). Keep its labels for diagnostics
+    /// even when the enclosing function names one before the declaration.
+    pub(crate) fn record_anonymous_label(&mut self, name: &str) {
+        if self.in_anonymous_method() {
+            self.anonymous_sites.labels.insert(name.into());
+        }
+    }
+
+    /// Point to the missing name. A jump to a visible enclosing label
+    /// keeps the diagnostic on the jump itself and never comes here.
+    pub(crate) fn record_unresolved_goto(&mut self, statement: Span, name: Span) {
+        let in_anonymous_method = self.in_anonymous_method();
+        self.anonymous_sites.jumps.insert(statement, (name, in_anonymous_method));
     }
 
     /// Builds the emission reference from the delegate signature used to check the lambda.
@@ -6591,6 +8026,12 @@ impl Binder {
     /// method (ECMA-334 4th ed 19.7, Array initializers) or a lambda
     /// (C# 3.0 spec, 12.6, Array initializers).
     fn bind_array_element_lambda(&mut self, element: &Expr, element_ty: &TypeSymbol) -> Option<BoundExpr> {
+        if self.language_version >= LanguageVersion::CSharp9 && arguments::needs_creation_target(element) {
+            return self.bind_target_typed(without_parentheses(element), element_ty);
+        }
+        if callback_tuple(element) {
+            return self.bind_target_typed(element, element_ty);
+        }
         self.bind_target_typed(anonymous_function(element)?, element_ty)
     }
 
@@ -6609,9 +8050,10 @@ impl Binder {
         reported
     }
 
-    /// An implicit array supplies its own element type (ECMA-334 fifth edition 12.7.11.5).
-    /// Bind each leaf once. Expressions with a natural type supply bounds; contextual forms
-    /// receive the inferred element type afterward, independently of the assignment target.
+    /// Each typed leaf supplies a bound for the element type, including
+    /// leaves in nested initializers (C# 3.0 spec, 7.5.10.4, Array creation
+    /// expressions). Bind each leaf once and give the inferred type to
+    /// elements that need a target.
     fn bind_implicit_array(&mut self, init: Option<&Expr>, rank: u32, span: Span) -> BoundExpr {
         self.gate_feature(Feature::ImplicitlyTypedArray, Span::empty_at(span.start));
         let Some(init) = init else {
@@ -6630,18 +8072,33 @@ impl Binder {
         }) {
             return error_expr();
         }
-        let inferred = if elements
-            .iter()
-            .filter_map(ImplicitArrayElement::bound)
-            .any(|element| element.ty == TypeSymbol::Special(SpecialType::Void))
-        {
+        let values = elements.iter().filter_map(ImplicitArrayElement::bound);
+        let inferred = if values.clone().any(|value| value.ty.is_void()) {
             None
         } else {
-            self.best_common_type(elements.iter().filter_map(ImplicitArrayElement::bound).filter(|element| {
-                own_type(&element.ty).is_some()
-            }))
+            infer3::common_type(self, values.clone().map(|value| &value.ty))
         };
         let Some(element_ty) = inferred else {
+            // If the only candidate needs an ambiguous operator, report
+            // CS0457 on each affected element (C# 3.0 spec, 6.4.4,
+            // User-defined implicit conversions). Use that candidate
+            // only for diagnostics.
+            if self.language_version == LanguageVersion::CSharp3
+                && let Some(target) = self.best_common_type(values.filter(|v| supplies_natural_type(&v.ty)))
+            {
+                let mut ambiguous = false;
+                for (element, syntax) in elements.iter().zip(&leaves) {
+                    if let Some(value) = element.bound()
+                        && let Some(kind) = self.ambiguous_implicit_conversion(value, &target)
+                    {
+                        self.report(Diagnostic::new(kind, syntax.span));
+                        ambiguous = true;
+                    }
+                }
+                if ambiguous {
+                    return error_expr();
+                }
+            }
             self.report(Diagnostic::new(
                 DiagnosticKind::NoBestTypeForImplicitArray,
                 span,
@@ -6674,7 +8131,25 @@ impl Binder {
     /// supply the conditional's own type; two contextual arms wait for the array's type.
     fn bind_implicit_array_element(&mut self, syntax: &Expr, in_arm: bool) -> ImplicitArrayElement {
         let expr = without_parentheses(syntax);
-        if matches!(expr.kind, ExprKind::DefaultValue(None) | ExprKind::ObjectCreation { target: None, .. }) {
+        // Bind an anonymous function after the other elements supply its
+        // delegate type (C# 3.0 spec, 7.4.2.13, Finding the best common
+        // type of a set of expressions). The array has its own version
+        // check, so we can still check an anonymous method in C# 2.
+        let deferred = match expr.kind {
+            ExprKind::AnonymousMethod { .. } => self.language_version >= LanguageVersion::CSharp2,
+            ExprKind::Lambda { .. } | ExprKind::Tuple { .. } => {
+                self.language_version >= LanguageVersion::CSharp3 && self.needs_callback_target(expr)
+            }
+            _ => false,
+        };
+        if deferred {
+            return ImplicitArrayElement::Callback;
+        }
+        if matches!(expr.kind, ExprKind::DefaultValue(None) | ExprKind::ObjectCreation { target: None, .. })
+            || (self.language_version >= LanguageVersion::CSharp9
+                && matches!(expr.kind, ExprKind::Tuple { .. })
+                && arguments::needs_creation_target(expr))
+        {
             return ImplicitArrayElement::Contextual;
         }
         if let ExprKind::Conditional { condition, when_true, when_false } = &expr.kind
@@ -6738,7 +8213,12 @@ impl Binder {
         match element {
             ImplicitArrayElement::Bound(value) => self.convert_at(value, syntax, target),
             ImplicitArrayElement::Contextual => self.bind_target_typed(without_parentheses(syntax), target)
-                .expect("a default literal or implicit object creation takes its target"),
+                .expect("a contextual element takes its inferred array element type"),
+            ImplicitArrayElement::Callback => {
+                arguments::CallTrials::default().with_nested_trials(self, |binder| {
+                    binder.bind_tuple_element(syntax, target, false)
+                })
+            }
             ImplicitArrayElement::Conditional { condition, when_true, when_false } => {
                 let ExprKind::Conditional { when_true: true_syntax, when_false: false_syntax, .. } = &without_parentheses(syntax).kind else {
                     unreachable!("a deferred conditional retains its syntax");
@@ -7122,15 +8602,19 @@ impl Binder {
     }
 
     fn has_open_type_parameter(&self, ty: &TypeSymbol) -> bool {
+        Self::first_open_type_parameter(ty).is_some()
+    }
+
+    pub(crate) fn first_open_type_parameter(ty: &TypeSymbol) -> Option<&str> {
         match ty {
-            TypeSymbol::Parameter(_) => true,
-            TypeSymbol::Instantiation { arguments, .. } => arguments
-                .iter()
-                .any(|argument| self.has_open_type_parameter(argument)),
+            TypeSymbol::Parameter(parameter) => Some(&parameter.name),
+            TypeSymbol::Instantiation { arguments, .. } => {
+                arguments.iter().find_map(Self::first_open_type_parameter)
+            }
             TypeSymbol::Array { element, .. }
             | TypeSymbol::Pointer(element)
-            | TypeSymbol::ByRef(element) => self.has_open_type_parameter(element),
-            _ => false,
+            | TypeSymbol::ByRef(element) => Self::first_open_type_parameter(element),
+            _ => None,
         }
     }
 
@@ -7234,13 +8718,14 @@ impl Binder {
     /// Brings a namespace into scope for unqualified type-name resolution (a
     /// `using` directive, 16.3).
     pub fn import_namespace(&mut self, namespace: &str) {
-        self.add_type_import("", namespace.into());
+        self.add_type_import("", namespace.into(), false);
     }
 
-    fn add_type_import(&mut self, declared_in: &str, target: Box<str>) {
+    fn add_type_import(&mut self, declared_in: &str, target: Box<str>, is_static: bool) {
         self.imported_namespaces.push(NamespaceScope::Import {
             declared_in: declared_in.into(),
             target,
+            is_static,
         });
     }
 
@@ -7251,7 +8736,7 @@ impl Binder {
 
     /// Brings a `using X = N.T;` alias into the global namespace's scope (16.3.1).
     pub fn import_alias(&mut self, name: &str, target: TypeSymbol) {
-        self.aliases.push(UsingAlias { name: name.into(), target, namespace: "".into() });
+        self.aliases.push(UsingAlias { name: name.into(), target, namespace: "".into(), is_extern: false });
     }
 
     /// Brings a `using static N.T;` import into scope: `T`'s directly declared static members and
@@ -7263,7 +8748,7 @@ impl Binder {
 
     fn import_static_type_in(&mut self, ty: TypeSymbol, namespace: &str) {
         if let Some(target) = Self::type_scope_key(&ty) {
-            self.add_type_import(namespace, target);
+            self.add_type_import(namespace, target, true);
         }
         if self.imported_static_types.contains(&ty) {
             return;
@@ -7319,6 +8804,31 @@ impl Binder {
                 qualified.extend(parts.iter().cloned());
                 return TypeSymbol::Named(qualified.into());
             }
+            // The using directives of the scopes around the directive bring the types of a namespace
+            // into scope, and no namespaces (ECMA-334 2nd ed 16.3.2, Using namespace directives).
+            let mut imported: Option<(&TypeInfo, &str)> = None;
+            for entry in &self.imported_namespaces {
+                let NamespaceScope::Import { declared_in, target: namespace, .. } = entry else { continue };
+                if **declared_in != *scope {
+                    continue;
+                }
+                let found = if namespace.starts_with("<extern:") {
+                    self.model.rooted_types(namespace, first).next()
+                } else {
+                    self.model.get(namespace, first)
+                        .filter(|_| self.type_is_accessible_here(&type_symbol_in(namespace, first)))
+                };
+                let Some(info) = found else { continue };
+                // Two types of the name are ambiguous. The name stays as it is written, and the check
+                // of the directive reports it.
+                if imported.is_some_and(|(other, _)| !core::ptr::eq(other, info)) {
+                    return target.clone();
+                }
+                imported = Some((info, namespace));
+            }
+            if let Some((_, namespace)) = imported {
+                return TypeSymbol::Named(namespace.split('.').map(Box::from).chain(parts.iter().cloned()).collect());
+            }
             if scope.is_empty() {
                 return target.clone();
             }
@@ -7333,9 +8843,14 @@ impl Binder {
         let imports = self.imported_namespaces.iter().position(|entry| {
             matches!(entry, NamespaceScope::Import { declared_in, .. } if declared_in.as_ref() == namespace)
         });
-        let aliases = self.aliases.iter().position(|alias| alias.namespace.as_ref() == namespace);
+        let aliases = self.aliases.iter().position(|alias| !alias.is_extern && alias.namespace.as_ref() == namespace);
         let peer_imports = imports.map(|i| self.imported_namespaces.split_off(i)).unwrap_or_default();
         let peer_aliases = aliases.map(|i| self.aliases.split_off(i)).unwrap_or_default();
+        // Global using aliases can precede the file's externs. Keep those
+        // externs visible while resolving another directive in that file
+        // (ECMA-334 4th ed 16.4, Using directives).
+        let base = self.aliases.len();
+        self.aliases.extend(peer_aliases.iter().filter(|alias| alias.is_extern).cloned());
         let current_type = self.current_type.take();
         let type_parameters = core::mem::take(&mut self.type_parameters_in_scope);
         self.enter_lookup_namespace(namespace);
@@ -7344,6 +8859,7 @@ impl Binder {
         self.current_type = current_type;
         self.type_parameters_in_scope = type_parameters;
         self.imported_namespaces.extend(peer_imports);
+        self.aliases.truncate(base);
         self.aliases.extend(peer_aliases);
         result
     }
@@ -7366,10 +8882,14 @@ impl Binder {
     ) -> TypeSymbol {
         let named = TypeSymbol::Named(name.parts.clone().into());
         self.as_using_directive(namespace, |binder| {
-            binder
+            let target = binder
                 .without_alias_qualifier(&named)
                 .or_else(|| binder.expand_leading_alias(&name.parts))
-                .unwrap_or_else(|| binder.qualify_using_alias_target(&named, namespace))
+                .unwrap_or_else(|| binder.qualify_using_alias_target(&named, namespace));
+            match binder.extern_definition(&target) {
+                Some(Ok(ty)) => ty,
+                _ => target,
+            }
         })
     }
 
@@ -7395,23 +8915,28 @@ impl Binder {
         match kind {
             UsingKind::Namespace(name) => {
                 let target = self.using_directive_target(name, namespace);
-                self.add_type_import(namespace, target.to_string().into());
+                self.add_type_import(namespace, target.to_string().into(), false);
             }
             UsingKind::Static(name) => {
                 let target = self.using_directive_target(name, namespace);
                 self.import_static_type_in(target, namespace);
             }
             UsingKind::Alias { name, target, name_span } => {
+                let is_extern = matches!(target, UsingAliasTarget::Extern(_));
                 let target = match target {
                     UsingAliasTarget::Name(target) => self.using_directive_target(target, namespace),
                     UsingAliasTarget::Constructed(ty) => {
                         self.quietly(|binder| binder.constructed_using_alias(ty, namespace, *name_span))
+                    }
+                    UsingAliasTarget::Extern(_) => {
+                        TypeSymbol::Named([alloc::format!("<extern:{name}>").into()].into())
                     }
                 };
                 self.aliases.push(UsingAlias {
                     name: name.clone(),
                     target,
                     namespace: namespace.into(),
+                    is_extern,
                 });
             }
         }
@@ -7426,8 +8951,35 @@ impl Binder {
         self.aliases
             .iter()
             .rev()
-            .find(|alias| &*alias.name == name && Some(&*alias.namespace) != excluded)
+            .find(|alias| &*alias.name == name && (alias.is_extern || Some(&*alias.namespace) != excluded))
             .map(|alias| &alias.target)
+    }
+
+    // Extern and using aliases must be unique in their declaration space
+    // (ECMA-334 4th ed 16.4.1, Using alias directives). If an extern
+    // conflicts, diagnose the use instead of picking the last alias.
+    // A using directive excludes its peers (16.4, Using directives).
+    fn extern_alias_ambiguity(&self, name: &str, excluded: Option<&str>) -> Option<DiagnosticKind> {
+        let mut candidates = self.aliases.iter().rev().filter(|alias| {
+            alias.name.as_ref() == name && (alias.is_extern || Some(&*alias.namespace) != excluded)
+        });
+        let nearest = candidates.next()?;
+        let second = candidates.find(|alias| {
+            alias.namespace == nearest.namespace && (alias.is_extern || nearest.is_extern)
+        })?;
+        let other = if nearest.is_extern { second } else { nearest };
+        let target = if other.is_extern {
+            "<global namespace>".into()
+        } else if let Some(namespace) = self.aliased_namespace(&other.target) {
+            Self::namespace_display(&namespace)
+        } else {
+            self.short_type_display(&other.target)
+        };
+        Some(DiagnosticKind::AmbiguousReference {
+            name: name.into(),
+            first: "<global namespace>".into(),
+            second: target,
+        })
     }
 
     /// Checks whether a member declaration in a nearer scope hides an alias.
@@ -7437,10 +8989,73 @@ impl Binder {
         self.visible_alias(name).map(|alias| alias.target.clone())
     }
 
+    // A complete type name must denote a type (ECMA-334 2nd ed 10.8,
+    // Namespace and type names). A namespace alias can still qualify
+    // a longer name. Callers that build signatures keep the error type
+    // and leave the diagnostic to the pass that has the source position.
+    fn type_alias_target(&self, name: &str) -> Option<Result<TypeSymbol, DiagnosticKind>> {
+        let alias = self.visible_alias(name)?;
+        Some(if self.aliased_namespace(&alias.target).is_some() {
+            Err(DiagnosticKind::AliasUsedLikeType(name.into()))
+        } else {
+            Ok(self.aliased_type(&alias.target).fold_builtin())
+        })
+    }
+
+    /// The type that an alias stands for. Its target can end in a nested type that the type before it
+    /// inherits, and then it is the type of the base class that declares it.
+    fn aliased_type(&self, target: &TypeSymbol) -> TypeSymbol {
+        self.absolute_nested_type(target).and_then(Result::ok).unwrap_or_else(|| target.clone())
+    }
+
+    // A using directive can see an extern alias even in its own namespace
+    // body. Check the first identifier for ambiguity before expanding it
+    // (ECMA-334 4th ed 16.4, Using directives, and 10.8, Namespace and type names).
+    pub(crate) fn extern_import_conflict(&mut self, kind: &UsingKind, namespace: &str) -> Option<Diagnostic> {
+        let name = match kind {
+            UsingKind::Namespace(name) | UsingKind::Static(name)
+            | UsingKind::Alias { target: UsingAliasTarget::Name(name), .. } => name,
+            // Constructed types go through the ordinary type resolver.
+            UsingKind::Alias { .. } => return None,
+        };
+        let head = name.parts.first()?;
+        if let Some(alias) = lamella_syntax::ast::alias_qualifier(head) {
+            if alias == "global" {
+                return None;
+            }
+            let alias = alias.strip_prefix('@').unwrap_or(alias);
+            let kind = self.extern_alias_ambiguity(alias, Some(namespace))?;
+            self.gate_feature(Feature::NamespaceAlias, Span::empty_at(name.span.start));
+            return Some(Diagnostic::new(kind, name.part_spans.first().copied().unwrap_or(name.span)));
+        }
+        if !self.aliases.iter().any(|alias| alias.is_extern && alias.name == *head) {
+            return None;
+        }
+        self.as_using_directive(namespace, |binder| {
+            let alias = binder.visible_alias(head).filter(|alias| alias.is_extern)?;
+            let kind = binder.extern_alias_ambiguity(head, None).or_else(|| binder.alias_conflict(alias))?;
+            Some(Diagnostic::new(kind, name.part_spans.first().copied().unwrap_or(name.span)))
+        })
+    }
+
     fn visible_alias(&self, name: &str) -> Option<&UsingAlias> {
         let alias = self.aliases.iter().rev().find(|alias| &*alias.name == name)?;
         for (scope, imported) in self.type_lookup_scopes(name) {
             if !imported && scope == alias.namespace {
+                // Keep both meanings for the ambiguity check (ECMA-334 4th ed
+                // 10.8, Namespace and type names, and 14.5.2, Simple names).
+                if alias.is_extern
+                    && !(LanguageVersion::CSharp2..LanguageVersion::CSharp8).contains(&self.language_version)
+                {
+                    let member = if self.model.get(&scope, name).is_some() {
+                        self.type_is_accessible_here(&type_symbol_in(&scope, name))
+                    } else {
+                        self.model.is_namespace(&namespace_member(&scope, name))
+                    };
+                    if member {
+                        return None;
+                    }
+                }
                 break;
             }
             if self.model.get(&scope, name).is_some()
@@ -7545,7 +9160,9 @@ impl Binder {
         let hidden: Vec<BTreeMap<String, LocalDeclaration>> =
             self.scopes.iter_mut().map(core::mem::take).collect();
         let names = core::mem::take(&mut self.simple_names);
+        let outputs = core::mem::take(&mut self.output_declarations);
         let result = bind(self);
+        self.output_declarations = outputs;
         self.simple_names = names;
         for (scope, names) in self.scopes.iter_mut().zip(hidden) {
             *scope = names;
@@ -7709,15 +9326,31 @@ impl Binder {
         Some(self.type_in_declaring_scope(&scope, name, enclosing, written))
     }
 
+    /// Use the arguments of the type that declares the nested type. For example,
+    /// if `D` derives from `B<int>`, `D.N` denotes `B<int>.N` (ECMA-334 4th ed 14.3,
+    /// Member lookup, and 25.1.11, Nested types in generic classes).
     fn nested_type_member(
         &self,
         qualifier: &TypeSymbol,
         name: &str,
         written: &[TypeSymbol],
     ) -> Option<TypeSymbol> {
+        self.lookup_nested_type(qualifier, name, written, self.access_from_enclosing_type)
+    }
+
+    fn lookup_nested_type(
+        &self,
+        qualifier: &TypeSymbol,
+        name: &str,
+        written: &[TypeSymbol],
+        filter_access: bool,
+    ) -> Option<TypeSymbol> {
         let mut inaccessible = self.nested_type_declared_in(qualifier, name, written);
+        // In a member access, only an accessible declaration can hide an
+        // inherited type (ECMA-334 2nd ed 14.3, Member lookup). Keep the
+        // first inaccessible match for CS0122 if the search finds no other.
         if let Some(direct) = &inaccessible
-            && !self.inaccessible_in_type_header(direct)
+            && (!filter_access || self.type_is_accessible_here(direct))
         {
             return inaccessible;
         }
@@ -7773,38 +9406,6 @@ impl Binder {
             .collect();
         definition.push(unmangled_type_name(name));
         TypeSymbol::Instantiation { definition: definition.into(), arguments: arguments.into() }
-    }
-
-    /// The declaring scope of a nested type that expression binding can name by metadata alone.
-    fn nested_type_scope(&self, enclosing: &str, name: &str) -> Option<Box<str>> {
-        let mut inaccessible = None;
-        if self.model.get(enclosing, name).is_some() {
-            if !self.inaccessible_in_type_header(&type_symbol_in(enclosing, name)) {
-                return Some(enclosing.into());
-            }
-            inaccessible = Some(enclosing.into());
-        }
-        let qualifier = self.model.get_by_symbol(&named_symbol_from_dotted(enclosing))?;
-        // This metadata-name path can retain an inherited type's identity without an
-        // argument projection when neither the qualifier nor the declaring type is generic.
-        if !qualifier.type_parameters.is_empty() {
-            return inaccessible;
-        }
-        for scope in self.inherited_type_scopes(enclosing) {
-            if self.model.get(&scope, name).is_some() {
-                let declaring = self.model.get_by_symbol(&named_symbol_from_dotted(&scope))?;
-                if !declaring.type_parameters.is_empty() {
-                    return inaccessible;
-                }
-                if self.type_is_accessible_here(&type_symbol_in(&scope, name)) {
-                    return Some(scope);
-                }
-                // Preserve an inaccessible declaration for diagnostics when no base supplies
-                // an accessible type of this name.
-                inaccessible.get_or_insert(scope);
-            }
-        }
-        inaccessible
     }
 
     /// When a nested type and a non-type member share a name, selects the nested type if
@@ -7967,14 +9568,22 @@ impl Binder {
             }
             let before = scopes.len();
             for entry in &self.imported_namespaces {
-                if let NamespaceScope::Import { declared_in, target } = entry
-                    && *declared_in == scope && self.model.get(target, name).is_some()
-                {
+                let NamespaceScope::Import { declared_in, target, .. } = entry else { continue };
+                if *declared_in != scope {
+                    continue;
+                }
+                let mut consider = |info: &TypeInfo| {
+                    let target = &info.namespace;
                     if self.type_is_accessible_here(&type_symbol_in(target, name)) {
                         scopes.push((target.clone(), true));
                     } else {
                         inaccessible.push((target.clone(), true));
                     }
+                };
+                if target.starts_with("<extern:") {
+                    self.model.rooted_types(target, name).for_each(consider);
+                } else if let Some(info) = self.model.get(target, name) {
+                    consider(info);
                 }
             }
             if scopes.len() != before {
@@ -8026,23 +9635,43 @@ impl Binder {
     }
 
     pub(crate) fn ambiguous_import(&self, key: &str) -> Option<DiagnosticKind> {
-        if self.aliases.is_empty() && self.imported_namespaces.len() < 2 {
+        let single = self.imported_namespaces.len() < 2 && self.model.reference_roots.is_empty();
+        if self.aliases.is_empty() && single {
             return None;
         }
         if self.lookup_type_parameter(key).is_some() {
             return None;
         }
         if let Some(alias) = self.visible_alias(key) {
-            return self.alias_conflict(alias);
+            return self.extern_alias_ambiguity(key, None).or_else(|| self.alias_conflict(alias));
         }
-        if self.imported_namespaces.len() < 2 {
+        if single {
             return None;
         }
         let hits = self.type_namespaces_containing(key);
         let [(first, true), (second, true), ..] = hits.as_slice() else { return None };
-        let first = type_symbol_in(first, key);
-        if !self.type_is_accessible_here(&first) {
+        if !self.type_is_accessible_here(&type_symbol_in(first, key)) {
             return None;
+        }
+        Some(self.ambiguous_imported_type(key, first, second))
+    }
+
+    fn ambiguous_imported_type(&self, key: &str, first: &str, second: &str) -> DiagnosticKind {
+        let visible = |namespace: &str| {
+            let name = self.declaring_display_name(&type_symbol_in(namespace, key));
+            match crate::reference::unscoped_namespace(&name) {
+                Some(path) => Box::from(path),
+                None => name,
+            }
+        };
+        if first != second
+            && crate::reference::unscoped_namespace(first).unwrap_or(first)
+                == crate::reference::unscoped_namespace(second).unwrap_or(second)
+            && let Some(a) = self.model.get(first, key)
+            && let Some(b) = self.model.get(second, key)
+            && a.assembly.is_some() && b.assembly.is_some()
+        {
+            return Self::assembly_conflict(key, a, b);
         }
         let arity = crate::symbols::mangled_arity(key);
         let mut name = crate::symbols::unmangled_type_name(key).into_string();
@@ -8051,11 +9680,11 @@ impl Binder {
             name.push_str(&",".repeat(arity - 1));
             name.push('>');
         }
-        Some(DiagnosticKind::AmbiguousReference {
+        DiagnosticKind::AmbiguousReference {
             name: name.into(),
-            first: self.declaring_display_name(&first),
-            second: self.declaring_display_name(&type_symbol_in(second, key)),
-        })
+            first: visible(first),
+            second: visible(second),
+        }
     }
 
     /// Whether the simple name `name`, in code OUTSIDE the program's top-level statements, names
@@ -8096,6 +9725,35 @@ impl Binder {
     /// [`Binder::next_method_ref_parameters`] for why the parameter list itself cannot say.
     pub fn set_next_method_ref_parameters(&mut self, names: Vec<Box<str>>) {
         self.next_method_ref_parameters = names;
+    }
+
+    /// Supplies the input parameters and the return mode for the next
+    /// body. A constructor initializer takes only the input names.
+    pub fn set_next_inputs(&mut self, names: Vec<Box<str>>, returns_readonly_ref: bool) {
+        self.next_inputs = names;
+        self.next_returns_readonly_ref = returns_readonly_ref;
+    }
+
+    fn enter_inputs(&mut self) {
+        self.returns_readonly_ref = core::mem::take(&mut self.next_returns_readonly_ref);
+        for name in core::mem::take(&mut self.next_inputs) {
+            self.record_input(name);
+        }
+    }
+
+    fn enter_anonymous_inputs(&mut self, parameters: &[(Box<str>, TypeSymbol)], modes: &[ParameterMode]) {
+        for ((name, _), mode) in parameters.iter().zip(modes) {
+            if *mode == ParameterMode::In {
+                self.record_input(name.clone());
+            }
+        }
+    }
+
+    fn record_input(&mut self, name: Box<str>) {
+        if let Some(local) = self.declared_here(&name) {
+            local.input = true;
+            self.record_fixed_input(name);
+        }
     }
 
     /// A struct instance constructor starts with an output parameter for
@@ -8160,6 +9818,38 @@ impl Binder {
         )
     }
 
+    /// Constructors have writable storage. An async method has a copy under
+    /// ECMA-334 7th ed 12.8.13, This access. From C# 8 a read-only member
+    /// also restricts writes in an async body (C# 8.0 proposal, Readonly
+    /// Instance Members, Design). An init accessor can initialize the struct
+    /// (C# 9.0 proposal, Init Only Setters, Readonly structs).
+    fn readonly_this_context(&mut self, body: Span) -> bool {
+        let (Some(ty), Some(method)) = (&self.current_type, &self.current_method) else {
+            return false;
+        };
+        if method.is_static || &*method.name == ".ctor"
+            || self.language_version < LanguageVersion::CSharp7_2
+            || method.is_async && self.language_version < LanguageVersion::CSharp8
+        {
+            return false;
+        }
+        let Some(info) = self.type_info_of(&definition_of(ty)) else { return false };
+        let access = info.readonly.bodies.get(&(self.source_unit, body.start)).copied().unwrap_or_default();
+        let readonly = if self.language_version < LanguageVersion::CSharp8 {
+            info.readonly.is_struct
+        } else {
+            access.receiver.unwrap_or(info.readonly.is_struct)
+        };
+        if readonly && access.result {
+            self.returns_readonly_ref = true;
+        }
+        readonly
+    }
+
+    fn readonly_this(&self, target: &BoundExpr) -> bool {
+        self.readonly_receiver && self.lambda_frames.is_empty() && matches!(target.kind, BoundExprKind::This)
+    }
+
     /// Binds a body against its resolved signature. A global type can share its name with
     /// a parameter in this scope, so its symbol passes directly into the body's local declarations.
     pub fn bind_resolved_method(
@@ -8211,6 +9901,9 @@ impl Binder {
         for (parameter, ty) in parameters {
             self.declare_local(parameter, ty.clone());
         }
+        self.enter_inputs();
+        let readonly = self.readonly_this_context(body_span);
+        let outer_receiver = core::mem::replace(&mut self.readonly_receiver, readonly);
         self.method_body_scopes = [
             self.scope_ids.last().copied(),
             matches!(body.kind, lamella_syntax::ast::StmtKind::Block(_))
@@ -8268,7 +9961,7 @@ impl Binder {
             constructor,
             initializer.as_ref(),
         );
-        self.diagnostics.extend(unassigned);
+        self.input_flow_span(unassigned);
         let unused_functions = self.unused_local_functions(first_local_function);
         self.diagnostics.extend(crate::flow::check_unused_locals(
             &bound,
@@ -8288,6 +9981,7 @@ impl Binder {
         self.current_method = None;
         self.method_body_scopes = [None, None];
         self.current_type = outer_type;
+        self.readonly_receiver = outer_receiver;
         bound
     }
 
@@ -8506,6 +10200,7 @@ impl Binder {
             // argument referencing a parameter has the same type as the target signature.
             self.declare_local(name, self.canonicalize(ty));
         }
+        self.enter_inputs();
         let outer_initializer = core::mem::replace(&mut self.in_constructor_initializer, true);
         let result = self.bind_constructor_chain_inner(enclosing, initializer);
         self.in_constructor_initializer = outer_initializer;
@@ -8522,17 +10217,9 @@ impl Binder {
         enclosing: &TypeSymbol,
         initializer: &lamella_syntax::ast::ConstructorInitializer,
     ) -> Option<(MethodReference, Vec<BoundExpr>, Vec<BoundExpr>)> {
-        let arguments: Vec<BoundExpr> = initializer
-            .arguments
-            .iter()
-            .map(|argument| self.bind_argument_expression(&argument.value))
-            .collect();
-        if arguments.iter().any(|argument| {
-            argument.ty.is_error()
-                && !matches!(argument.kind, BoundExprKind::MethodGroup { .. })
-        }) {
-            return None;
-        }
+        let rewritten = self.rewrite_out_discards(&initializer.arguments);
+        let syntax = rewritten.as_deref().unwrap_or(&initializer.arguments);
+        let (mut arguments, inferred, trials) = self.bind_chain_arguments(syntax, rewritten.is_some())?;
         let (target, parameterless_default) = match initializer.kind {
             // A generic class is its instance type inside its own declaration (ECMA-334 4th ed
             // 25.1.2, The instance type), so the call names a constructor of `C<T>`.
@@ -8550,9 +10237,8 @@ impl Binder {
         let constructors = self.type_info_of(&target)?.constructors.clone();
         let argument_types: Vec<TypeSymbol> =
             arguments.iter().map(argument_type).collect();
-        let arg_constants: Vec<ArgumentConstant> =
-            arguments.iter().map(|value| self.argument_constant(value)).collect();
-        let names = argument_names(&initializer.arguments);
+        let arg_constants = self.written_argument_facts(&arguments, syntax);
+        let names = argument_names(syntax);
         // Only a constructor the initializer can access is a candidate, judged from the
         // constructor's own class: `base(...)` reaches a protected constructor, `this(...)`
         // a private one (10.5). One that alone would resolve is CS0122, as for `new T(...)`.
@@ -8562,10 +10248,16 @@ impl Binder {
             .collect();
         let has_method_group = arguments.iter()
             .any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
+        let deferred = !inferred.is_empty() || !trials.is_empty();
         let chosen = if parameterless_default
             && let Some(exact) = accessible.iter().find(|ctor| ctor.parameters.is_empty())
         {
             exact.clone()
+        } else if deferred {
+            self.resolve_constructor_arguments(
+                &target, &accessible, &constructors, &mut arguments,
+                &names, &inferred, &trials, initializer.span,
+            )?
         } else if has_method_group {
             self.resolve_with_method_groups(
                 ".ctor", &target, &accessible, &arguments, &names, &[], initializer.span,
@@ -8610,6 +10302,9 @@ impl Binder {
                         ));
                         return None;
                     }
+                    if self.check_input_match(&failure, &accessible, &argument_types, &arg_constants, &names) {
+                        return None;
+                    }
                     let span = match &failure {
                         OverloadResult::BadArgument { index, .. } => initializer
                             .arguments
@@ -8624,15 +10319,17 @@ impl Binder {
                 }
             }
         };
-        if !has_method_group {
+        if !deferred && !has_method_group {
             self.check_call_conversions(
                 &chosen, &argument_types, &arg_constants, &names, &arguments, initializer.span,
             );
         }
-        self.report_target_typed_arguments(&initializer.arguments, &arguments);
+        if self.chain_reads.is_some() || !inferred.is_empty() {
+            self.check_chain_callbacks(&chosen, &mut arguments, &names, &inferred, initializer.span);
+        }
+        self.report_target_typed_arguments(syntax, &arguments);
         self.report_ignored_names_in_call(&chosen, &initializer.arguments);
         self.check_obsolete_call(&target, &chosen, None, initializer.call_span, &|_, other| *other == chosen);
-        let mut arguments = arguments;
         // The constructor prologue carries the spill separately from its parameter-order
         // arguments, so conversions and ref/out addresses evaluate in source order.
         let mut chain_named = false;
@@ -8649,7 +10346,7 @@ impl Binder {
             );
             chain_named = true;
         }
-        let omitted: Vec<(TypeSymbol, Literal)> = if chain_named {
+        let omitted: Vec<(TypeSymbol, DefaultLiteral)> = if chain_named {
             Vec::new()
         } else {
             chosen.omitted_defaults(arguments.len())
@@ -8658,12 +10355,8 @@ impl Binder {
             let filled = self.default_argument(&parameter_ty, &literal);
             arguments.push(filled);
         }
-        let reference = MethodReference {
-            declaring_instantiation: self.declaring_instantiation_of(
-                &target,
-                ".ctor",
-                &chosen.parameters,
-            ),
+        let mut reference = MethodReference {
+            declaring_instantiation: self.chosen_declaring_instantiation(&target, &chosen, None),
             declaring_type: target,
             name: ".ctor".into(),
             is_vararg: chosen.is_vararg,
@@ -8672,6 +10365,7 @@ impl Binder {
             is_static: false,
             instantiation: None,
         };
+        Self::record_declaration_key(&mut reference);
         let arguments = if chosen.is_params {
             self.bind_params_arguments(&reference, arguments)
         } else if !chosen.is_vararg && arguments.len() == chosen.parameters.len() {
@@ -8700,8 +10394,20 @@ impl Binder {
     ) {
         let diagnostics_before = self.diagnostics.len();
         let unresolved_before = self.unresolved_constant_reads.len();
-        let value = self.bind_initializer_value(&enclosing, field_type, initializer);
+        let target = if is_const {
+            constant_creation_target(initializer, field_type)
+        } else {
+            field_type
+        };
+        let outer = self.anonymous_constant_context(constant_required.then_some(diagnostics_before));
+        let value = self.bind_initializer_value(&enclosing, target, initializer);
+        self.anonymous_constant_context(outer);
         let failed_constant_read = self.read_failed_constant(unresolved_before);
+        if is_const && matches!(field_type, TypeSymbol::Parameter(_)) {
+            let name = alloc::format!("{}.{field_name}", self.declaring_display_name(&enclosing));
+            self.check_parameter_constant(&name, field_type, initializer.span);
+            return;
+        }
         // A const field skips the value-dependent narrowing check when a failed
         // or unresolved constant supplies no value. An implicit constant expression
         // conversion requires a value in range (ECMA-334 2nd ed 13.1.6, 4th ed 13.1.7,
@@ -8712,15 +10418,37 @@ impl Binder {
                 && self.is_unresolved_constant_expression(&value)));
         self.current_type = Some(enclosing.clone());
         let was_in_initializer = core::mem::replace(&mut self.in_field_initializer, true);
-        if !defer_narrowing {
-            self.with_delegate_conversion_span(initializer.span, Some(initializer), |binder| {
-                binder.check_assignable(&value, field_type, initializer.span)
+        let native_constant = constant_required
+            && matches!(field_type, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt));
+        let span = if native_constant {
+            initializer_conversion_span(self, &value.ty, field_type, initializer, initializer.span)
+        } else {
+            initializer.span
+        };
+        // A target-typed conditional can already have reported the failed conversion.
+        if !defer_narrowing && !(native_constant && self.errors_since(diagnostics_before)) {
+            let operand = if native_constant && value.ty == TypeSymbol::Special(SpecialType::Null) {
+                look_through_conversions(&value)
+            } else {
+                &value
+            };
+            self.with_delegate_conversion_span(span, Some(initializer), |binder| {
+                binder.check_assignable(operand, field_type, span)
             });
         }
         self.in_field_initializer = was_in_initializer;
         self.current_type = None;
         if !is_const {
             self.mark_body_phase(diagnostics_before);
+        } else {
+            // Keep the errors from constant evaluation.
+            self.diagnostics
+                .extract_if(diagnostics_before.., |d| matches!(d.kind,
+                    DiagnosticKind::LiftedResultAlwaysNull(_)
+                    | DiagnosticKind::OrderingWithNull(_)
+                    | DiagnosticKind::ValueComparedWithNull { .. }
+                ))
+                .for_each(drop);
         }
         // A constant field initializer must be a constant expression (ECMA-334 2nd ed 17.3;
         // 4th ed 17.3; C# 3.0 spec, 10.4; C# 4.0 spec, 10.4; ECMA-334 5th ed 15.4;
@@ -8738,7 +10466,15 @@ impl Binder {
         };
         let non_null_reference =
             constant_required && self.non_null_reference_constant(&value, field_type);
-        if constant_required && !initializer_failed && (non_null_reference || folded.is_none()) {
+        let missing_constant = if initializer_failed {
+            native_constant && self.unresolved_constant_reads.len() == unresolved_before
+                && self.native_field_constant_failed(
+                    &value, field_type, folded.as_ref(), diagnostics_before, span,
+                )
+        } else {
+            non_null_reference || folded.is_none()
+        };
+        if constant_required && missing_constant {
             let field = alloc::format!("{enclosing}.{field_name}");
             let kind = if non_null_reference {
                 DiagnosticKind::NonNullReferenceConstant {
@@ -8819,6 +10555,179 @@ impl Binder {
         value
     }
 
+    /// Resolve aliases in the declaring type before checking the element type.
+    /// The width is in bytes (C# 3.0 spec, 18.7.1, Fixed size buffer declarations,
+    /// and 18.5.8, The sizeof operator).
+    pub(crate) fn resolve_buffer_element(
+        &mut self,
+        enclosing: &TypeSymbol,
+        ty: &TypeRef,
+    ) -> Option<(SpecialType, u32)> {
+        use SpecialType::*;
+        let outer = self.current_type.replace(enclosing.clone());
+        let resolved = self.canonicalize(&bind_type(ty)).fold_builtin();
+        self.current_type = outer;
+        match as_special(&resolved) {
+            Some(t @ (Boolean | SByte | Byte)) => Some((t, 1)),
+            Some(t @ (Char | Int16 | UInt16)) => Some((t, 2)),
+            Some(t @ (Int32 | UInt32 | Single)) => Some((t, 4)),
+            Some(t @ (Int64 | UInt64 | Double)) => Some((t, 8)),
+            _ => {
+                self.report(Diagnostic::new(DiagnosticKind::InvalidBufferElement, ty.span));
+                None
+            }
+        }
+    }
+
+    /// A buffer has one positive constant length convertible to `int`
+    /// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations). Check the conversion
+    /// before reading the value so a small constant of type `long` still fails.
+    pub(crate) fn evaluate_buffer_length(
+        &mut self,
+        enclosing: &TypeSymbol,
+        name: &str,
+        size: &lamella_syntax::ast::BufferSize,
+        element: Option<(SpecialType, u32)>,
+    ) -> Option<u32> {
+        let expr = size.dimensions.first()?;
+        let before = self.diagnostics.len();
+        if size.dimensions.len() != 1 {
+            self.report(Diagnostic::new(DiagnosticKind::BufferDimensions, size.span));
+        }
+        let target = TypeSymbol::Special(SpecialType::Int32);
+        let value = self.bind_buffer_length(enclosing, name, &target, expr)?;
+        let mark = self.diagnostics.len();
+        self.check_assignable(&value, &target, expr.span);
+        if self.errors_since(mark) {
+            return None;
+        }
+        let folded = self.required_constant(expr, &value);
+        let Some(count) = folded.as_ref().and_then(literal_int_value) else {
+            let field = format!("{}.{name}", self.declaring_display_name(enclosing)).into();
+            self.report(Diagnostic::new(
+                DiagnosticKind::NonConstantFieldInitializer { field },
+                expr.span,
+            ));
+            return None;
+        };
+        if count <= 0 {
+            self.report(Diagnostic::new(DiagnosticKind::NonPositiveBufferLength, expr.span));
+            return None;
+        }
+        let (element, width) = element?;
+        let length = count as u32;
+        if length > i32::MAX as u32 / width {
+            self.report(Diagnostic::new(
+                DiagnosticKind::BufferTooLarge { length, element: element.keyword() },
+                expr.span,
+            ));
+            return None;
+        }
+        (!self.errors_since(before)).then_some(length)
+    }
+
+    /// Use the declaring type for explicit receivers so that lookup and
+    /// conversion errors take precedence over the constant check. A value
+    /// read through an instance cannot supply the buffer's length
+    /// (C# 3.0 spec, 7.18, Constant expressions).
+    fn bind_buffer_length(
+        &mut self,
+        enclosing: &TypeSymbol,
+        name: &str,
+        target: &TypeSymbol,
+        expr: &Expr,
+    ) -> Option<BoundExpr> {
+        let outer = self.buffer_length.replace(BufferLengthContext::default());
+        let method = self.current_method.replace(MethodContext {
+            name: name.into(),
+            return_type: TypeSymbol::Special(SpecialType::Void),
+            is_static: false,
+            is_vararg: false,
+            is_async: false,
+            ref_parameter_names: Vec::new(),
+            out_parameter_names: Vec::new(),
+            parameter_names: Vec::new(),
+        });
+        let mark = self.diagnostics.len();
+        let (value, failed) = self.bind_parameter_default(enclosing, target, expr);
+        self.current_method = method;
+        self.buffer_length = outer;
+        if failed {
+            let errors = &mut self.diagnostics[mark..];
+            for diagnostic in errors.iter_mut() {
+                Self::locate_buffer_length_error(expr, diagnostic);
+            }
+            // An overflowing cast leaves a typed operand. If the rest of
+            // the expression contains a call, it also fails the constant
+            // check independently (C# 3.0 spec, 7.18, Constant expressions).
+            if !errors.iter().any(|d| {
+                matches!(d.kind, DiagnosticKind::CheckedConstantConversionOverflow { .. })
+            }) || value.ty.is_error() || self.is_unresolved_constant_expression(&value)
+            {
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    /// Use the span of the whole cast for an overflow and the identifier
+    /// for a missing member. Follow only the operand containing the error.
+    fn locate_buffer_length_error(mut expr: &Expr, diagnostic: &mut Diagnostic) {
+        use DiagnosticKind::{
+            CheckedConstantConversionOverflow, MemberNotFound, MemberNotFoundOnExpression,
+        };
+        if !matches!(
+            diagnostic.kind,
+            CheckedConstantConversionOverflow { .. }
+                | MemberNotFound { .. }
+                | MemberNotFoundOnExpression { .. }
+        ) {
+            return;
+        }
+        let span = diagnostic.span;
+        while expr.span.start <= span.start && span.end <= expr.span.end {
+            expr = match &expr.kind {
+                ExprKind::Cast { target, .. } if target.span == span => {
+                    diagnostic.span = expr.span;
+                    return;
+                }
+                ExprKind::MemberAccess { receiver, name } if expr.span == span => {
+                    diagnostic.span = name.span;
+                    if matches!(receiver.kind, ExprKind::Base)
+                        && let MemberNotFoundOnExpression { type_name, member } = &diagnostic.kind
+                    {
+                        diagnostic.kind = MemberNotFound {
+                            type_name: type_name.clone(),
+                            member: member.clone(),
+                        };
+                    }
+                    return;
+                }
+                ExprKind::Parenthesized(inner) | ExprKind::Checked(inner) | ExprKind::Unchecked(inner)
+                | ExprKind::Cast { operand: inner, .. } | ExprKind::Unary { operand: inner, .. }
+                | ExprKind::MemberAccess { receiver: inner, .. } => inner,
+                ExprKind::Binary { left, right, .. } | ExprKind::NullCoalescing { left, right } => {
+                    if span.start < right.span.start { left } else { right }
+                }
+                ExprKind::Conditional { condition, when_true, when_false } => {
+                    if span.start < when_true.span.start {
+                        condition
+                    } else if span.start < when_false.span.start {
+                        when_true
+                    } else {
+                        when_false
+                    }
+                }
+                ExprKind::Invocation { receiver, arguments, .. }
+                | ExprKind::ElementAccess { receiver, arguments } => arguments.iter()
+                    .map(|arg| &arg.value)
+                    .find(|arg| arg.span.start <= span.start && span.end <= arg.span.end)
+                    .unwrap_or(receiver),
+                _ => return,
+            };
+        }
+    }
+
     /// Binds an enum member's initializer in the enum's own scope. Sibling members resolve
     /// by bare name (ECMA-334 2nd ed 21.3; 4th ed 21.3).
     /// Returns the expression and whether its binding error or failed constant
@@ -8838,7 +10747,12 @@ impl Binder {
         self.in_field_initializer = true;
         let diagnostics_before = self.diagnostics.len();
         let unresolved_before = self.unresolved_constant_reads.len();
-        let value = self.bind_expression(initializer);
+        let outer = self.anonymous_constant_context(Some(diagnostics_before));
+        let value = match self.enum_underlying_type(enclosing) {
+            Some(ty) => self.bind_constant_initializer(initializer, &ty),
+            None => self.bind_expression(initializer),
+        };
+        self.anonymous_constant_context(outer);
         self.in_field_initializer = was_in_initializer;
         self.exit_scope();
         self.current_type = previous_type;
@@ -8871,10 +10785,18 @@ impl Binder {
     /// so the literal has no target type: it binds as one standing alone, and that is `CS8716` at
     /// the literal, inside any parentheses, as csc reports it at 7.1, 7.2 and 7.3.
     pub(crate) fn bind_thrown_value(&mut self, operand: &Expr) -> BoundExpr {
-        if is_default_literal(operand) && self.language_version() >= LanguageVersion::CSharp8 {
+        let method = anonymous_method(operand).is_some();
+        if method && self.language_version() < LanguageVersion::CSharp8 {
+            self.report(Diagnostic::new(DiagnosticKind::CaughtTypeMustBeException, operand.span));
+            return error_expr();
+        }
+        if method || (is_default_literal(operand) && self.language_version() >= LanguageVersion::CSharp8)
+            || (self.language_version() >= LanguageVersion::CSharp9 && implicit_array_new_arm(operand))
+        {
             let exception = TypeSymbol::Named(["System".into(), "Exception".into()].into());
             let exception = self.canonicalize(&exception);
-            return self.default_literal(&exception, operand.span);
+            return self.bind_target_typed(without_parentheses(operand), &exception)
+                .expect("the thrown operand takes the exception type");
         }
         self.bind_expression(operand)
     }
@@ -8900,13 +10822,22 @@ impl Binder {
         self.enter_scope();
         let diagnostics_before = self.diagnostics.len();
         let unresolved_before = self.unresolved_constant_reads.len();
-        let bound = match self.bind_target_typed(value, parameter_type) {
+        let target = constant_creation_target(value, parameter_type);
+        let bound = match self.bind_target_typed(value, target) {
             Some(bound) => bound,
             None => self.bind_expression(value),
         };
         self.exit_scope();
         self.current_type = previous_type;
-        let failed = self.suppress_constant_diagnostic(
+        // Keep the check for a constant when the creation itself is
+        // invalid. An error in one of its arguments still stands alone.
+        let invalid_creation = target_typed_creation(value)
+            && self.diagnostics[diagnostics_before..].iter().any(|error| {
+                error.span == without_parentheses(value).span
+                    && matches!(error.kind, DiagnosticKind::NoConstructor { .. }
+                        | DiagnosticKind::InvalidNewTarget(_))
+            });
+        let failed = !invalid_creation && self.suppress_constant_diagnostic(
             &bound, diagnostics_before, self.read_failed_constant(unresolved_before),
         );
         (bound, failed)
@@ -9010,7 +10941,14 @@ impl Binder {
         if bound.ty.is_error() {
             return None;
         }
-        let value = bound.clone();
+        // `new int()` is the zero of its type, as `default(int)` is (C# 4.0 spec, 4.1.2, Default constructors).
+        let value = match &bound.kind {
+            BoundExprKind::ObjectCreation { .. } if self.is_zero_initialization(bound) => BoundExpr {
+                kind: BoundExprKind::DefaultValue(bound.ty.clone()),
+                ty: bound.ty.clone(),
+            },
+            _ => bound.clone(),
+        };
         let underlying = crate::conversion::nullable_underlying(parameter_type);
         for target in underlying.into_iter().chain(core::iter::once(parameter_type)) {
             if let Some(constant) = self.constant_value(&self.convert(value.clone(), target)) {
@@ -9221,6 +11159,18 @@ impl Binder {
         self.partial_type_attributes.insert((declaring.to_string(), class.to_string()))
     }
 
+    /// Type parameters combine their attributes across parts by position (ECMA-334 4th ed
+    /// 24.2, Attribute specification, and 25.7, Constraints). Compare the resolved classes
+    /// because each part can use a different alias.
+    pub(crate) fn record_partial_parameter_attribute(
+        &mut self,
+        declaring: &TypeSymbol,
+        index: usize,
+        class: &TypeSymbol,
+    ) -> bool {
+        self.partial_parameter_attributes.insert((declaring.to_string(), index, class.to_string()))
+    }
+
     /// A constructor failure normally points at the attribute. For a failed
     /// conversion, use the argument number to identify the offending expression.
     pub(crate) fn locate_attribute_argument_error(&mut self, first: usize, positional: &[&Expr]) {
@@ -9279,7 +11229,7 @@ impl Binder {
                 }
             }
             Some(Namespace(namespace)) => {
-                if self.model.get(namespace, name).is_none() {
+                let Some(info) = self.lookup_namespace_type(namespace, name)? else {
                     let nested = namespace_member(namespace, name);
                     if self.model.is_namespace(&nested) {
                         return Ok(Namespace(nested.into()));
@@ -9287,10 +11237,10 @@ impl Binder {
                     return Err(if namespace.is_empty() {
                         DiagnosticKind::GlobalNamespaceMemberNotFound { name: name.into() }
                     } else {
-                        DiagnosticKind::NamespaceMemberNotFound { namespace: namespace.clone(), name: name.into() }
+                        DiagnosticKind::NamespaceMemberNotFound { namespace: Self::namespace_display(namespace), name: name.into() }
                     });
-                }
-                type_symbol_in(namespace, name).fold_builtin()
+                };
+                type_symbol_in(&info.namespace, name).fold_builtin()
             }
             Some(Type(owner)) => self.nested_type_member(owner, name, &[]).ok_or_else(|| {
                 DiagnosticKind::NestedTypeNotFound {
@@ -9366,6 +11316,7 @@ impl Binder {
                             return missing;
                         }
                         Err(kind @ (DiagnosticKind::Inaccessible { .. } | DiagnosticKind::AmbiguousReference { .. }
+                            | DiagnosticKind::TypeInTwoAssemblies { .. }
                             | DiagnosticKind::AliasConflictsWithMember { .. })) => {
                             self.report(Diagnostic::new(kind, at));
                             return missing;
@@ -9546,7 +11497,7 @@ impl Binder {
                 ),
             };
             self.check_obsolete_attribute_argument(&declaring, name, is_field, identifier.span);
-            let ty = self.resolve_type(&ty);
+            let ty = self.declared_type(&ty);
             let bound = match self.bind_target_typed(value, &ty) {
                 Some(bound) => bound,
                 None => self.bind_expression(value),
@@ -9632,7 +11583,7 @@ impl Binder {
     /// actual type's FieldOrPropType before the unboxed value. Numeric and enum conversions
     /// still determine that value's type and width.
     fn attribute_value(&self, value: &BoundExpr, ty: &TypeSymbol) -> Option<AttributeValue> {
-        let ty = self.resolve_type(ty);
+        let ty = self.declared_type(ty);
         if let TypeSymbol::Array { element, rank: 1 } = &ty {
             if matches!(self.constant_value(value), Some(Literal::Null)) {
                 return Some(AttributeValue::Array(None));
@@ -9652,7 +11603,7 @@ impl Binder {
             if matches!(self.constant_value(operand), Some(Literal::Null)) {
                 return Some(AttributeValue::Constant(Literal::Null));
             }
-            let own = self.resolve_type(&operand.ty);
+            let own = self.declared_type(&operand.ty);
             if own == TypeSymbol::Special(SpecialType::Object)
                 || !crate::program::is_attribute_serialization_type(&self.model, &own)
             {
@@ -9738,7 +11689,7 @@ impl Binder {
                 )),
                 Some(expr)
                     if !expr.ty.is_error()
-                        && self.canonicalize(&expr.ty) == method.return_type
+                        && expr.ty == method.return_type
                         && !self.assignable(expr, result) =>
                 {
                     self.diagnostics.push(Diagnostic::new(
@@ -9801,9 +11752,18 @@ impl Binder {
         };
         if let Some(ExprKind::RefArgument { operand: written, .. }) =
             syntax.map(|e| &without_parentheses(e).kind)
-            && self.check_ref_identity(&operand.ty, referent, written, RefPosition::Return)
         {
-            self.check_returnable_by_reference(operand, without_parentheses(written));
+            let variable = without_parentheses(written);
+            // An input can escape only by read-only reference (ECMA-334
+            // 7th ed 9.7.2.3, Parameter ref safe context).
+            if !self.returns_readonly_ref
+                && self.reject_writable_alias(operand, variable.span, RefPosition::Return)
+            {
+                return;
+            }
+            if self.check_ref_identity(&operand.ty, referent, variable, RefPosition::Return) {
+                self.check_returnable_by_reference(operand, variable);
+            }
         }
     }
 
@@ -9836,12 +11796,17 @@ impl Binder {
     /// Reports a reference return whose storage cannot escape the method
     /// (ECMA-334 7th ed 9.7.2.1, General).
     fn check_returnable_by_reference(&mut self, operand: &BoundExpr, syntax: &Expr) {
+        if let Some(storage) = self.restricted_ref_storage(operand) {
+            let member = matches!(operand.kind, BoundExprKind::FieldAccess { .. });
+            self.report_ref_storage(storage, member, syntax);
+        } else if let Some(limit) = self.limited_ref_call(operand, false) {
+            self.report_ref_call_limit(limit, syntax);
+        }
+    }
+
+    fn report_ref_storage(&mut self, storage: RestrictedRefStorage<'_>, member: bool, syntax: &Expr) {
         use RestrictedRefStorage::*;
 
-        let Some(storage) = self.restricted_ref_storage(operand) else {
-            return;
-        };
-        let member = matches!(operand.kind, BoundExprKind::FieldAccess { .. });
         let kind = match (storage, member) {
             (StructReceiver, _) => {
                 self.report(Diagnostic::new(
@@ -9911,8 +11876,28 @@ impl Binder {
 
     /// Records what a `ref` local's declaration decided, for the rules a use site cannot answer.
     pub(crate) fn declare_ref_local(&mut self, name: &str, returnable: bool, is_readonly: bool) {
+        self.declare_ref_local_from_initializer(name, returnable, is_readonly, None);
+    }
+
+    pub(crate) fn declare_ref_local_from_initializer(
+        &mut self, name: &str, returnable: bool, is_readonly: bool, initializer: Option<&BoundExpr>,
+    ) {
+        let depth = match initializer.map(|expr| &expr.kind) {
+            Some(BoundExprKind::Ref { operand, .. }) => self.ref_safe_depth(operand),
+            _ => self.ref_block_depth(self.scope_ids.len() - 1),
+        };
+        let returnable = returnable && (!is_readonly || depth == 0);
         if let Some(local) = self.declared_here(name) {
-            local.reference = Some(RefLocal { returnable, is_readonly });
+            local.reference = Some(RefLocal { returnable, is_readonly, depth });
+        }
+    }
+
+    /// Records a `ref` local whose initializer drew an error. Nothing is known of what the local
+    /// refers to, so it takes the caller's context, the widest, and returning it adds no second
+    /// error to the first.
+    pub(crate) fn declare_refused_ref_local(&mut self, name: &str, is_readonly: bool) {
+        if let Some(local) = self.declared_here(name) {
+            local.reference = Some(RefLocal { returnable: true, is_readonly, depth: 0 });
         }
     }
 
@@ -9938,7 +11923,289 @@ impl Binder {
     /// 9.7.2.2, Local variable ref safe context). Record it at the declaration so
     /// a later return can be checked at the use of the local.
     pub(crate) fn storage_outlives_frame(&self, operand: &BoundExpr) -> bool {
-        self.restricted_ref_storage(operand).is_none()
+        self.restricted_ref_storage(operand).is_none() && self.limited_ref_call(operand, false).is_none()
+    }
+
+    /// Zero denotes the caller, one the function member, and larger
+    /// depths denote nested blocks (ECMA-334 7th ed 9.7.2.1, General).
+    fn ref_block_depth(&self, depth: usize) -> usize {
+        let scope = self.canonical_scope(self.scope_ids[depth]);
+        if self.language_version >= LanguageVersion::CSharp8
+            && (self.is_method_body_scope(scope) || self.scope_is_function(scope))
+        {
+            return 1;
+        }
+        2 + self.scope_ids[..depth].iter().position(|id| *id == scope).unwrap_or(depth)
+    }
+
+    /// A local inherits the context of its initializer. A call takes the
+    /// narrowest context among its reference arguments, including any
+    /// temporary supplied for an input (ECMA-334 7th ed 9.7.2.2, Local
+    /// variable ref safe context, and 9.7.2.6, Function invocation).
+    fn ref_safe_depth(&self, source: &BoundExpr) -> usize {
+        let (root, _) = self.ref_storage_root(source);
+        if let BoundExprKind::Local(name) = &root.kind
+            && let Some(reference) = self.ref_local(name)
+        {
+            return reference.depth;
+        }
+        if let Some(storage) = self.restricted_ref_storage(root) {
+            if let RestrictedRefStorage::Local(name) = storage
+                && let Some((depth, _)) = self.local_declaration(name)
+            {
+                return self.ref_block_depth(depth);
+            }
+            return 1;
+        }
+        // Stack memory lives in the function member, so a reference into it goes no further out.
+        let stack = usize::from(self.refers_to_stack_memory(root));
+        if let Some((_, arguments, saved)) = Self::ref_call_parts(root) {
+            return self.ref_call_sources(arguments, saved)
+                .map(|(_, _, argument)| self.ref_safe_depth(argument))
+                .max().unwrap_or(0).max(stack);
+        }
+        if stack > 0 {
+            return stack;
+        }
+        if !self.readable_ref_source(root) || matches!(root.kind, BoundExprKind::This)
+            || matches!(&root.kind, BoundExprKind::FieldAccess { field: Some(f), .. }
+                if f.constant.is_some())
+        {
+            return self.ref_block_depth(self.scope_ids.len() - 1);
+        }
+        0
+    }
+
+    /// Whether the reference that a call or a property returns can point into a `stackalloc`: the values
+    /// of all arguments limit it, the receiver's included (ECMA-334 7th ed 9.7.2.6, Function
+    /// invocation), and a span over stack memory is such a value.
+    fn refers_to_stack_memory(&self, root: &BoundExpr) -> bool {
+        let BoundExprKind::Dereference { operand } = &root.kind else { return false };
+        let (call, saved) = match &operand.kind {
+            BoundExprKind::Sequence { spilled, value } => (&**value, spilled.as_slice()),
+            _ => (&**operand, &[][..]),
+        };
+        let limits = |value: &BoundExpr| self.stack_bound_culprit(Self::written_operand(value, saved)).is_some();
+        match &call.kind {
+            BoundExprKind::PropertyAccess { receiver, .. } => limits(receiver),
+            BoundExprKind::Call { callee, arguments, .. } => {
+                let output = |value: &BoundExpr| {
+                    self.language_version >= LanguageVersion::CSharp8
+                        && matches!(value.kind, BoundExprKind::Ref { out: true, .. })
+                };
+                matches!(&callee.kind, BoundExprKind::MethodGroup { receiver, .. } if limits(receiver))
+                    || arguments.iter().any(|value| !output(value) && limits(value))
+            }
+            _ => false,
+        }
+    }
+
+    /// The argument or receiver as it is written, also where the call saves it, or its address, before
+    /// the arguments after it run.
+    fn written_operand<'a>(value: &'a BoundExpr, saved: &'a [BoundExpr]) -> &'a BoundExpr {
+        let through = |value: &'a BoundExpr| match &value.kind {
+            BoundExprKind::Ref { operand, .. } => &**operand,
+            _ => value,
+        };
+        let value = through(value);
+        let slot = match &value.kind {
+            BoundExprKind::Dereference { operand } => &**operand,
+            _ => value,
+        };
+        match slot.kind {
+            BoundExprKind::Temp(index) => saved.get(index as usize).map_or(value, through),
+            _ => value,
+        }
+    }
+
+    fn ref_call_parts(root: &BoundExpr) -> Option<(&MethodReference, &[BoundExpr], &[BoundExpr])> {
+        let BoundExprKind::Dereference { operand } = &root.kind else { return None };
+        let (call, saved) = match &operand.kind {
+            BoundExprKind::Sequence { spilled, value } => (&**value, spilled.as_slice()),
+            _ => (&**operand, &[][..]),
+        };
+        let BoundExprKind::Call { arguments, method: Some(method), .. } = &call.kind else {
+            return None;
+        };
+        Some((method, arguments, saved))
+    }
+
+    /// Keep both the source position for diagnostics and the parameter
+    /// position for the selected signature.
+    fn ref_call_sources<'a>(
+        &self, arguments: &'a [BoundExpr], saved: &'a [BoundExpr],
+    ) -> impl Iterator<Item = (usize, usize, &'a BoundExpr)> + 'a {
+        let scoped_output = self.language_version >= LanguageVersion::CSharp8;
+        arguments.iter().enumerate().filter_map(move |(parameter, argument)| {
+            let BoundExprKind::Ref { out, operand } = &argument.kind else { return None };
+            if *out && scoped_output {
+                return None;
+            }
+            let (position, argument) = Self::ref_call_argument(operand, parameter, saved);
+            (!argument.ty.is_error()).then_some((position, parameter, argument))
+        })
+    }
+
+    /// A reference returned by a call can designate any of the variables
+    /// passed by reference. A value supplied for an input lives only in
+    /// the caller's frame (ECMA-334 7th ed 9.7.2.6, Function invocation).
+    /// Follow ordinary reference arguments on either side of an input call.
+    fn limited_ref_call<'a>(
+        &self, source: &'a BoundExpr, through_input: bool,
+    ) -> Option<RefCallLimit<'a>> {
+        let (root, member) = self.ref_storage_root(source);
+        if through_input {
+            if let Some(storage) = self.restricted_ref_storage(root) {
+                return Some(RefCallLimit::Variable(storage, member));
+            }
+            if matches!(root.kind, BoundExprKind::This) {
+                return Some(RefCallLimit::Receiver);
+            }
+            if !self.readable_ref_source(root)
+                || matches!(&root.kind, BoundExprKind::FieldAccess { field: Some(f), .. }
+                    if f.constant.is_some())
+            {
+                return Some(RefCallLimit::Temporary);
+            }
+        }
+        let (method, arguments, saved) = Self::ref_call_parts(root)?;
+        // as_input_reference gives an input the type of its address. A
+        // writable reference argument keeps the type of its referent.
+        let through_input = through_input || arguments.iter().any(|a| {
+            matches!(a.kind, BoundExprKind::Ref { .. }) && matches!(a.ty, TypeSymbol::ByRef(_))
+        });
+        let mut first = usize::MAX;
+        let mut limit = None;
+        for (position, parameter, argument) in self.ref_call_sources(arguments, saved) {
+            if position >= first {
+                continue;
+            }
+            if let Some(inner) = self.limited_ref_call(argument, through_input) {
+                first = position;
+                limit = Some(RefCallLimit::Call {
+                    method, parameter, member, inner: Box::new(inner),
+                });
+            }
+        }
+        limit
+    }
+
+    /// A field of a struct shares its receiver's storage. Stop at an
+    /// object or a static field (ECMA-334 7th ed 9.7.2.4, Field ref safe context).
+    fn ref_storage_root<'a>(&self, mut value: &'a BoundExpr) -> (&'a BoundExpr, bool) {
+        let mut member = false;
+        loop {
+            match &value.kind {
+                BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => value = inner,
+                BoundExprKind::FieldAccess { receiver, field: Some(field), .. }
+                    if !field.is_static && self.is_value_type(&receiver.ty) =>
+                {
+                    member = true;
+                    value = receiver;
+                }
+                _ => return (value, member),
+            }
+        }
+    }
+
+    /// When named arguments move, spill_named_operand saves their original
+    /// addresses in source order. Check written arguments before defaults.
+    fn ref_call_argument<'a>(
+        operand: &'a BoundExpr, parameter: usize, saved: &'a [BoundExpr],
+    ) -> (usize, &'a BoundExpr) {
+        if let BoundExprKind::Dereference { operand } = &operand.kind
+            && let BoundExprKind::Temp(slot) = operand.kind
+            && let Some(BoundExpr { kind: BoundExprKind::Ref { operand, .. }, .. }) = saved.get(slot as usize)
+        {
+            return (slot as usize, operand);
+        }
+        (saved.len() + parameter, operand)
+    }
+
+    /// Report the variable first and then each call that can expose it.
+    fn report_ref_call_limit(&mut self, limit: RefCallLimit<'_>, syntax: &Expr) {
+        let (method, slot, member, inner) = match limit {
+            RefCallLimit::Variable(storage, member) => {
+                return self.report_ref_storage(storage, member, syntax);
+            }
+            RefCallLimit::Receiver => {
+                self.report(Diagnostic::new(DiagnosticKind::CannotReturnStructReceiverByReference, syntax.span));
+                return;
+            }
+            RefCallLimit::Temporary => {
+                self.report(Diagnostic::new(DiagnosticKind::ExpressionCannotBeReturnedByReference, syntax.span));
+                return;
+            }
+            RefCallLimit::Call { method, parameter, member, inner } => (method, parameter, member, inner),
+        };
+        let mut call = address_place_syntax(syntax);
+        while let Some(receiver) = member_access_receiver(call) {
+            call = address_place_syntax(receiver);
+        }
+        let arguments = match &call.kind {
+            ExprKind::Invocation { arguments, .. } | ExprKind::ElementAccess { arguments, .. } =>
+                arguments.as_slice(),
+            _ => &[],
+        };
+        let indexer = matches!(call.kind, ExprKind::ElementAccess { .. });
+        let (method, parameter) = self.ref_call_display(method, slot, indexer);
+        let written = arguments.iter().enumerate().find(|(index, a)| {
+            a.name.as_ref().map_or(*index == slot, |name| name.text == parameter)
+        }).map_or(call, |(_, a)| match &a.value.kind {
+            ExprKind::RefArgument { operand, .. } => address_place_syntax(operand),
+            _ => address_place_syntax(&a.value),
+        });
+        self.report_ref_call_limit(*inner, written);
+        self.report(Diagnostic::new(DiagnosticKind::RefCallEscape {
+            method, parameter, member,
+        }, syntax.span));
+    }
+
+    /// Look up names only for the diagnostic. The selected signature and
+    /// the converted arguments determine the lifetime even without names.
+    fn ref_call_display(
+        &self, method: &MethodReference, slot: usize, indexer: bool,
+    ) -> (Box<str>, Box<str>) {
+        let local = crate::local_function::LocalFunctionId::of(method)
+            .and_then(|id| self.local_functions.iter().find(|f| f.id == id));
+        let info = self.type_info_of(&method.declaring_type);
+        let signature = local.map(|f| &f.method).or_else(|| {
+            let parameters = method.instantiation.as_ref().map_or(&method.parameters, |open| &open.parameters);
+            info.as_ref()?.methods.iter().find(|m| {
+                m.name == method.name && &m.parameters == parameters
+                    && m.is_generic() == method.instantiation.is_some()
+            })
+        });
+        let mut name = match local {
+            Some(f) => f.name.to_string(),
+            None if indexer => format!("{}.this", method.declaring_type),
+            None => format!("{}.{}", method.declaring_type, method.name),
+        };
+        if let Some(open) = &method.instantiation {
+            name.push('<');
+            for (i, ty) in open.arguments.iter().enumerate() {
+                if i != 0 { name.push_str(", "); }
+                name.push_str(&ty.to_string());
+            }
+            name.push('>');
+        }
+        name.push(if indexer { '[' } else { '(' });
+        for (i, ty) in method.parameters.iter().enumerate() {
+            if i != 0 { name.push_str(", "); }
+            match signature.and_then(|m| m.parameter_mode(i)) {
+                Some(ParameterMode::In) => name.push_str("in "),
+                Some(ParameterMode::Out) => name.push_str("out "),
+                _ if matches!(ty, TypeSymbol::ByRef(_)) => name.push_str("ref "),
+                _ if signature.is_some_and(|m| m.is_params && i + 1 == method.parameters.len()) =>
+                    name.push_str("params "),
+                _ => {}
+            }
+            name.push_str(&strip_byref(ty));
+        }
+        name.push(if indexer { ']' } else { ')' });
+        let parameter = signature.and_then(|m| m.parameter_name(slot))
+            .map_or_else(|| (slot + 1).to_string().into(), Box::from);
+        (name.into(), parameter)
     }
 
     /// Finds the variable that limits how far a reference can escape. An instance field
@@ -9947,21 +12214,21 @@ impl Binder {
     /// 7th ed 9.7.2.3, Parameter ref safe context).
     fn restricted_ref_storage<'a>(
         &self,
-        mut storage: &'a BoundExpr,
+        storage: &'a BoundExpr,
     ) -> Option<RestrictedRefStorage<'a>> {
-        while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &storage.kind
-            && !field.is_static
-            && self.is_value_type(&receiver.ty)
-        {
-            storage = receiver;
-        }
+        let (storage, _) = self.ref_storage_root(storage);
         match &storage.kind {
             BoundExprKind::This if self.is_value_type(&storage.ty) => {
                 Some(RestrictedRefStorage::StructReceiver)
             }
             BoundExprKind::Local(name) => {
-                if let Some(local) = self.ref_local(name) {
-                    return (!local.returnable).then_some(RestrictedRefStorage::RefLocal(name));
+                if let Some((_, local)) = self.local_declaration(name) {
+                    if local.input {
+                        return None;
+                    }
+                    if let Some(reference) = local.reference {
+                        return (!reference.returnable).then_some(RestrictedRefStorage::RefLocal(name));
+                    }
                 }
                 if let Some(method) = &self.current_method {
                     if method.parameter_has_caller_context(name, self.language_version) {
@@ -9980,13 +12247,9 @@ impl Binder {
         }
     }
 
-    /// Binds a ref REASSIGNMENT, `r = ref e` (C# 7.3): points `r` at different storage rather than
-    /// writing through it.
-    ///
-    /// **THE TARGET MUST ALREADY HOLD A REFERENCE**, which is `CS8373` when it does not -- a plain
-    /// local or a by-value parameter has no address to rebind. A `ref` LOCAL and a `ref`/`out`
-    /// PARAMETER both qualify, measured; and a `ref readonly` local qualifies too, because
-    /// rebinding is not writing THROUGH it.
+    /// A ref assignment replaces the reference held by a local or by a
+    /// ref, out or in parameter. The destination keeps its permission to
+    /// write through that reference (ECMA-334 7th ed 12.21.3, Ref assignment).
     ///
     fn bind_ref_reassignment(
         &mut self,
@@ -9994,10 +12257,22 @@ impl Binder {
         value_expr: &Expr,
         span: Span,
     ) -> BoundExpr {
+        let readonly_target = match &target.kind {
+            BoundExprKind::Local(name)
+                if self.local_declaration(name).is_some_and(|(_, d)| d.input)
+                    || self.writes_through_readonly_ref(&target) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
+        let previous = core::mem::replace(&mut self.readonly_reassignment, readonly_target.is_some());
+        let before = self.diagnostic_count();
         let value = self.bind_expression(value_expr);
+        self.readonly_reassignment = previous;
         let holds_reference = match &target.kind {
             BoundExprKind::Local(name) => {
-                self.ref_local(name).is_some()
+                readonly_target.is_some() || self.ref_local(name).is_some()
                     || self
                         .current_method
                         .as_ref()
@@ -10011,14 +12286,24 @@ impl Binder {
         if !target.ty.is_error() && !holds_reference {
             self.diagnostics
                 .push(Diagnostic::new(DiagnosticKind::RefAssignTargetNotRef, span));
-        } else if let BoundExprKind::Ref { operand, .. } = &value.kind {
-            if !target.ty.is_error() && !operand.ty.is_error() && operand.ty != target.ty {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::RefAssignTypeMismatch {
-                        ty: target.ty.to_string().into(),
-                    },
-                    value_expr.span,
-                ));
+        } else if let BoundExprKind::Ref { operand, .. } = &value.kind
+            && let ExprKind::RefArgument { operand: written, .. } = &value_expr.kind
+        {
+            let variable = address_place_syntax(written);
+            if let Some(name) = readonly_target {
+                if !self.errors_since(before) {
+                    self.check_readonly_reassignment(name, &target.ty, operand, variable, span);
+                }
+            } else if !target.ty.is_error() && !operand.ty.is_error() {
+                let denied = self.reject_writable_alias(operand, variable.span, RefPosition::Reassignment);
+                if !denied && operand.ty != target.ty {
+                    self.diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::RefAssignTypeMismatch {
+                            ty: target.ty.to_string().into(),
+                        },
+                        value_expr.span,
+                    ));
+                }
             }
         }
         let ty = target.ty.clone();
@@ -10033,10 +12318,173 @@ impl Binder {
         }
     }
 
+    /// A new referent must last at least as long as the initial one.
+    /// An input has caller context (ECMA-334 7th ed 9.7.2.3, Parameter ref
+    /// safe context, and 9.7.2.9, Limitations on reference variables).
+    fn check_readonly_reassignment(
+        &mut self,
+        name: &str,
+        ty: &TypeSymbol,
+        operand: &BoundExpr,
+        written: &Expr,
+        span: Span,
+    ) {
+        if ty.is_error() || operand.ty.is_error() {
+            return;
+        }
+        let same = self.check_ref_identity(&operand.ty, ty, written, RefPosition::Reassignment);
+        let converted = !same && self.language_version >= LanguageVersion::CSharp8
+            && can_cast(&self.model, &operand.ty, ty);
+        let target_depth = self.ref_local(name).map_or(0, |local| local.depth);
+        let source_depth = if converted {
+            self.ref_block_depth(self.scope_ids.len() - 1)
+        } else {
+            self.ref_safe_depth(operand)
+        };
+        if source_depth > target_depth {
+            self.report(Diagnostic::new(DiagnosticKind::NarrowerRefAssignment {
+                source: Self::ref_source_name(written),
+                target: name.into(),
+            }, span));
+        }
+    }
+
+    fn ref_source_name(expr: &Expr) -> Box<str> {
+        match &expr.kind {
+            ExprKind::Name { name, verbatim: true } => alloc::format!("@{name}").into(),
+            ExprKind::Name { name, .. } => name.clone(),
+            ExprKind::This => "this".into(),
+            ExprKind::MemberAccess { receiver, name } => {
+                alloc::format!("{}.{}", Self::ref_source_name(receiver), name.text).into()
+            }
+            ExprKind::Parenthesized(inner) => alloc::format!("({})", Self::ref_source_name(inner)).into(),
+            _ => "expression".into(),
+        }
+    }
+
+    /// An explicit input needs a variable even if the expression could
+    /// convert to the parameter type (ECMA-334 7th ed 15.6.2.3, Input parameters).
+    fn bind_input_argument(&mut self, written: &Expr, syntax: &Expr) -> BoundExpr {
+        let syntax = without_parentheses(syntax);
+        if is_default_literal(syntax) {
+            self.report(Diagnostic::new(Self::no_storage_code(RefPosition::InputArgument), syntax.span));
+            return error_expr();
+        }
+        let before = self.diagnostic_count();
+        let operand = self.bind_expression(syntax);
+        if !self.errors_since(before) {
+            match &operand.kind {
+                BoundExprKind::MethodGroup { name, .. } => self.report(Diagnostic::new(
+                    DiagnosticKind::ReadonlyLocalWrite {
+                        name: name.clone(),
+                        kind: "method group",
+                        member: false,
+                        write: WriteUse::Reference,
+                    },
+                    syntax.span,
+                )),
+                BoundExprKind::TypeReference(ty) => {
+                    let name = self.short_type_display(ty);
+                    if matches!(written.kind, ExprKind::Parenthesized(_) | ExprKind::Checked(_) | ExprKind::Unchecked(_)) {
+                        self.report(Diagnostic::new(
+                            DiagnosticKind::TypeUsedAsValue { type_name: name.clone() },
+                            syntax.span,
+                        ));
+                    }
+                    self.report(Diagnostic::new(
+                        DiagnosticKind::TypeUsedLikeVariable(name),
+                        syntax.span,
+                    ));
+                }
+                _ => self.check_ref_operand(&operand, syntax, RefPosition::InputArgument),
+            }
+        }
+        if operand.ty.is_error() || self.errors_since(before) {
+            return error_expr();
+        }
+        self.warn_volatile_input(&operand, syntax.span);
+        Self::as_input_reference(operand)
+    }
+
+    /// The callee can read the field through its address without treating
+    /// it as volatile (ECMA-334 7th ed 12.6.2.1, General).
+    fn warn_volatile_input(&mut self, operand: &BoundExpr, span: Span) {
+        if let Some(field) = Self::volatile_field(operand) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::VolatileReferenceArgument(qualified_field(field)),
+                span,
+            ));
+        }
+    }
+
+    fn volatile_field(mut operand: &BoundExpr) -> Option<&FieldReference> {
+        while let BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) = &operand.kind {
+            operand = inner;
+        }
+        match &operand.kind {
+            BoundExprKind::FieldAccess { field: Some(field), .. } if field.is_volatile => Some(field),
+            _ => None,
+        }
+    }
+
+    /// An operator can receive the field itself, even when the operator
+    /// converts the field to a different type for a value parameter. A
+    /// standard conversion before the operator gives it a copy instead
+    /// (ECMA-334 7th ed 10.5.3, Evaluation of user-defined conversions,
+    /// and 12.6.2.3, Run-time evaluation of argument lists).
+    fn warn_operator_input(&mut self, value: &BoundExpr, parameter: &TypeSymbol, span: Span) {
+        if self.language_version > LanguageVersion::CSharp7_3 || Self::volatile_field(value).is_none() {
+            return;
+        }
+        let target = input_element(parameter);
+        let passed_by_address = if &value.ty == target {
+            matches!(parameter, TypeSymbol::ByRef(_))
+        } else {
+            !self.builtin_implicit_conversion(&value.ty, target)
+                && self.user_conversion(&value.ty, target, "op_Implicit").is_some_and(|method| {
+                    matches!(&method.parameters[0], TypeSymbol::ByRef(ty) if ty.as_ref() == &value.ty)
+                })
+        };
+        if passed_by_address {
+            self.warn_volatile_input(value, span);
+        }
+    }
+
+    fn as_input_reference(operand: BoundExpr) -> BoundExpr {
+        BoundExpr {
+            ty: TypeSymbol::ByRef(Box::new(operand.ty.clone())),
+            kind: BoundExprKind::Ref { out: false, operand: Box::new(operand) },
+        }
+    }
+
+    /// A read-only alias of a covariant array element needs the same
+    /// address as an input argument. A writable alias still requires the
+    /// element type check (ECMA-334 7th ed 17.6, Array covariance, and
+    /// ECMA-335 3rd ed III.2.3, readonly. (prefix) - following instruction
+    /// returns a controlled-mutability managed pointer).
+    fn readonly_array_reference(&self, operand: &BoundExpr, position: RefPosition) -> bool {
+        let readonly = match position {
+            RefPosition::ReadOnlyInitializer => true,
+            RefPosition::Return => self.returns_readonly_ref,
+            RefPosition::Reassignment => self.readonly_reassignment,
+            _ => false,
+        };
+        let BoundExprKind::ElementAccess { receiver, .. } = &operand.kind else { return false };
+        if !readonly || !matches!(receiver.ty, TypeSymbol::Array { .. }) {
+            return false;
+        }
+        match self.constraints_of_type_parameter(&operand.ty) {
+            Some(constraints) => !constraints.value_type,
+            None => crate::conversion::is_reference_type(&self.model, &operand.ty),
+        }
+    }
+
     /// Checks whether an operand names storage usable in its reference position.
     ///
     ///
-    /// The three codes are not interchangeable and each was measured at 7.2:
+    /// A writable reference argument or local initializer uses these diagnostics
+    /// (ECMA-334 7th ed 12.21.3, Ref assignment, and 13.6.2.4, Ref local variable
+    /// declarations).
     ///
     /// | operand | code |
     /// |---|---|
@@ -10063,9 +12511,26 @@ impl Binder {
             } if self.field_is_constant(&field.declaring_type, &field.name) => {
                 Self::no_storage_code(position)
             }
+            // An input, a read-only local and a read-only return need no write
+            // permission on the variable or its receiver (ECMA-334 7th ed
+            // 12.6.2.3, Run-time evaluation of argument lists, 13.6.2.4, Ref
+            // local variable declarations, and 13.10.5, The return statement).
+            _ if (matches!(position, RefPosition::InputArgument | RefPosition::ReadOnlyInitializer)
+                    || position == RefPosition::Return && self.returns_readonly_ref)
+                && self.readable_ref_source(if position == RefPosition::InputArgument {
+                    self.ref_storage_root(operand).0
+                } else {
+                    operand
+                })
+                && !matches!(operand.kind, BoundExprKind::This) => return,
             BoundExprKind::FieldAccess { field: Some(_), .. }
             | BoundExprKind::Local(_)
-            | BoundExprKind::ElementAccess { .. } => {
+            | BoundExprKind::ElementAccess { .. }
+            | BoundExprKind::Dereference { .. } => {
+                self.check_variable(operand, syntax, WritePosition::Reference(position));
+                return;
+            }
+            _ if self.buffer_element_root(operand).is_some() => {
                 self.check_variable(operand, syntax, WritePosition::Reference(position));
                 return;
             }
@@ -10082,7 +12547,7 @@ impl Binder {
             BoundExprKind::This if !self.is_value_type(&operand.ty) => {
                 let kind = match position {
                     RefPosition::Argument => DiagnosticKind::ReadOnlyThisByReference,
-                    RefPosition::Return | RefPosition::ReadOnlyInitializer => {
+                    RefPosition::InputArgument | RefPosition::Return | RefPosition::ReadOnlyInitializer => {
                         DiagnosticKind::CannotReturnThisByReference
                     }
                     RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
@@ -10091,8 +12556,13 @@ impl Binder {
                 self.report(Diagnostic::new(kind, without_parentheses(syntax).span));
                 return;
             }
+            BoundExprKind::This if position == RefPosition::Argument => {
+                self.check_variable(operand, syntax, WritePosition::Reference(position));
+                return;
+            }
+            // A struct instance method receives `this` as a managed pointer
+            // to the unboxed value (ECMA-335 1st ed I.7.9.7, Value Type Definition).
             BoundExprKind::FieldAccess { field: None, .. }
-            | BoundExprKind::Dereference { .. }
             | BoundExprKind::RefValue { .. }
             | BoundExprKind::This => return,
             _ => Self::no_storage_code(position),
@@ -10100,17 +12570,15 @@ impl Binder {
         self.diagnostics.push(Diagnostic::new(kind, span));
     }
 
-    /// The code for an operand that names NO STORAGE -- a literal, a constant, an arithmetic
-    /// result, a call to a method that does not return by reference. Measured at 7.3:
-    /// `CS1510` where the reference is passed or bound, `CS8156` where it is RETURNED, because a
-    /// return additionally asks the storage to outlive the frame and csc says so in one message.
+    /// Selects the diagnostic for a value that has no storage.
     fn no_storage_code(position: RefPosition) -> DiagnosticKind {
         match position {
             RefPosition::Argument
-            | RefPosition::ReadOnlyInitializer
             | RefPosition::ByValueInitializer
             | RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
-            RefPosition::Return => DiagnosticKind::ExpressionCannotBeReturnedByReference,
+            RefPosition::InputArgument | RefPosition::ReadOnlyInitializer | RefPosition::Return => {
+                DiagnosticKind::ExpressionCannotBeReturnedByReference
+            }
         }
     }
 
@@ -10122,11 +12590,10 @@ impl Binder {
     /// expression distinguishes them -- only the position does.
     fn non_ref_property_code(position: RefPosition) -> DiagnosticKind {
         match position {
-            RefPosition::Argument
-            | RefPosition::ReadOnlyInitializer
-            | RefPosition::ByValueInitializer => DiagnosticKind::RefOperandNonRefProperty,
-            RefPosition::Reassignment => DiagnosticKind::RefOperandNotAssignable,
-            RefPosition::Return => DiagnosticKind::ExpressionCannotBeReturnedByReference,
+            RefPosition::Argument | RefPosition::ByValueInitializer => {
+                DiagnosticKind::RefOperandNonRefProperty
+            }
+            _ => Self::no_storage_code(position),
         }
     }
 
@@ -10192,6 +12659,9 @@ impl Binder {
         position: WritePosition,
     ) -> bool {
         let syntax = without_parentheses(syntax);
+        if let Some(writable) = self.check_readonly_target(target, syntax, position) {
+            return writable;
+        }
         match &target.kind {
             BoundExprKind::Local(name) => {
                 let Some(kind) = self.readonly_local_kind(name) else {
@@ -10490,10 +12960,14 @@ impl Binder {
     /// codes wherever the write stands, and points them at the receiver; `syntax` is the whole
     /// target.
     fn check_setter_receiver(&mut self, receiver: &BoundExpr, syntax: &Expr) -> bool {
+        let receiver = Self::readonly_getter_receiver(receiver);
         if !self.is_value_type(&receiver.ty) {
             return true;
         }
         let access = without_parentheses(syntax);
+        if self.reject_readonly_write(receiver, access.span, true, WriteUse::Assign) {
+            return false;
+        }
         let receiver_syntax = match &access.kind {
             ExprKind::MemberAccess { receiver, .. } | ExprKind::ElementAccess { receiver, .. } => {
                 Some(without_parentheses(receiver))
@@ -10818,6 +13292,7 @@ impl Binder {
             method: self.current_method.clone(),
             loop_depth: core::mem::take(&mut self.loop_depth),
             switch_depth: core::mem::take(&mut self.switch_depth),
+            returns_readonly_ref: self.returns_readonly_ref,
         };
         if let Some(context) = self.current_method.as_mut() {
             use crate::symbols::ParameterMode;
@@ -10837,6 +13312,8 @@ impl Binder {
             context.out_parameter_names = named(ParameterMode::Out);
             context.parameter_names = symbol.parameters.iter().map(|(name, _)| name.clone()).collect();
         }
+        crate::program::queue_source_inputs(self, &function.parameters, Some(&function.return_type));
+        self.enter_inputs();
         self.record_fixed_reference_parameters();
         self.merge_next_scope_into_current();
         outer
@@ -10848,6 +13325,7 @@ impl Binder {
         self.current_method = outer.method;
         self.loop_depth = outer.loop_depth;
         self.switch_depth = outer.switch_depth;
+        self.returns_readonly_ref = outer.returns_readonly_ref;
     }
 
     fn record_nonlocal_name(&mut self, name: &str, span: Span) {
@@ -10901,6 +13379,7 @@ impl Binder {
             self.forget_switch_scope(scope);
             self.finish_iterator_locals(scope);
             self.finish_fixed_addresses(scope);
+            self.output_declarations.remove(&scope);
         }
         if let (Some(names), Some(id)) = (self.scopes.last(), self.scope_ids.last().copied()) {
             if !names.is_empty() {
@@ -11065,9 +13544,9 @@ impl Binder {
         self.finally_floor.last().map_or(0, |boundary| boundary.first_label_scope)
     }
 
-    /// Declares a variable introduced INSIDE an expression -- an `out` variable declaration, and
-    /// the designator of a declaration pattern (C# 7.0) -- in the enclosing block's scope.
-    ///
+    /// Declares an out variable or a pattern variable in the current scope
+    /// (ECMA-334 7th ed 9.2.9, Local variables). The statement binder
+    /// opens a separate scope for a loop condition or iterator.
     pub(crate) fn declare_expression_variable(&mut self, name: &str, ty: TypeSymbol, span: Span) {
         self.check_variable_name_available(name, span);
         if let Some(scope) = self.innermost_scope_id() {
@@ -11336,11 +13815,15 @@ impl Binder {
 
     /// The innermost declaration of `name`, with the depth of the scope that holds it.
     fn local_declaration(&self, name: &str) -> Option<(usize, &LocalDeclaration)> {
-        self.scopes
+        let found = self.scopes
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, local)))
+            .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, local)));
+        if let Some((depth, _)) = found && let Some(trials) = &self.nested_trials {
+            trials.note_scope(depth);
+        }
+        found
     }
 
     /// Looks a name up through the scope stack, innermost first.
@@ -11369,6 +13852,29 @@ impl Binder {
         }
         let positions = declarators.iter().skip(1)
             .map(|d| (d.name.clone(), d.span.start))
+            .collect();
+        self.for_declarators.push((self.scopes.len() - 1, positions));
+        let result = bind(self);
+        self.for_declarators.pop();
+        result
+    }
+
+    /// The body precedes every declaration in the do condition. Use the
+    /// same lookup as for a later for-initializer so an early reference
+    /// reports CS0841 (ECMA-334 7th ed 7.7.1, General).
+    pub(crate) fn with_do_condition_names<R>(
+        &mut self,
+        condition: &Expr,
+        bind: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if self.language_version < LanguageVersion::CSharp7 {
+            return bind(self);
+        }
+        let mut names = alloc::collections::BTreeSet::new();
+        crate::top_level::expression_variables(condition, &mut names);
+        let positions = names.into_iter()
+            .filter(|name| &**name != "_")
+            .map(|name| (name, condition.span.start))
             .collect();
         self.for_declarators.push((self.scopes.len() - 1, positions));
         let result = bind(self);
@@ -11489,6 +13995,35 @@ impl Binder {
         {
             uses.insert(span);
         }
+        // The operand of nameof is resolved but never evaluated
+        // (ECMA-334 6th ed 11.7.20, Nameof expressions). It needs
+        // neither a read nor storage in a closure.
+        if self.in_nameof {
+            return;
+        }
+        if self.nested_trials.is_some()
+            && self.lambda_frames.last().is_some_and(|frame| depth < frame.scope_floor)
+        {
+            self.callback_scopes.insert(span, scope);
+        }
+        if !self.lambda_frames.is_empty()
+            && let Some(reads) = &mut self.chain_reads
+        {
+            reads.insert(span, name.into());
+        }
+        // Report each use before the capture list combines repeated reads
+        // (ECMA-334 7th ed 9.7.2.9, Limitations on reference variables).
+        let input = self.lambda_frames.last().is_some_and(|frame| depth < frame.scope_floor)
+            && self.scopes[depth].get(name).is_some_and(|local| local.input);
+        if input {
+            if self.in_nameof {
+                return;
+            }
+            self.report(Diagnostic::new(
+                DiagnosticKind::LambdaCapturesByRefParameter { name: name.into() },
+                span,
+            ));
+        }
         let mut static_reported = false;
         for frame in &mut self.lambda_frames {
             if depth >= frame.scope_floor {
@@ -11501,7 +14036,13 @@ impl Binder {
                     span,
                 ));
             }
-            if frame.captures.iter().any(|seen| &*seen.name == name) {
+            if input {
+                continue;
+            }
+            if let Some(seen) = frame.captures.iter_mut().find(|seen| &*seen.name == name) {
+                if let Some(reads) = &mut seen.callback_reads {
+                    reads.insert(span);
+                }
                 continue;
             }
             self.fixed_addresses
@@ -11514,13 +14055,42 @@ impl Binder {
                 name: Box::from(name),
                 ty: ty.clone(),
                 scope,
+                callback_reads: self.nested_trials.as_ref().map(|_| [span].into_iter().collect()),
             });
             frame.capture_spans.push(span);
         }
     }
 
+    /// An assignment target or an output argument can name the same
+    /// capture as a read in the same expression. Exclude just the write
+    /// (ECMA-334 4th ed 12.3.3.21, Invocation expressions and object creation
+    /// expressions, and 12.3.3.22, Simple assignment expressions).
+    fn exclude_callback_write(&mut self, target: &BoundExpr, syntax: &Expr) {
+        if self.lambda_frames.is_empty() && self.anonymous_sites.reads.is_empty() {
+            return;
+        }
+        let BoundExprKind::Local(name) = &target.kind else { return };
+        let span = without_parentheses(syntax).span;
+        self.anonymous_sites.reads.remove(&span);
+        self.callback_scopes.remove(&span);
+        if let Some(reads) = &mut self.chain_reads {
+            reads.remove(&span);
+        }
+        for frame in &mut self.lambda_frames {
+            if let Some(capture) = frame.captures.iter_mut().find(|c| c.name == *name)
+                && let Some(reads) = &mut capture.callback_reads
+            {
+                reads.remove(&span);
+            }
+        }
+    }
+
     /// Records that `this` was read, in every lambda frame currently open.
     ///
+    /// Report a forbidden receiver at the access, once even if it passes
+    /// through several nested functions. A lambda cannot read the struct
+    /// instance even when it captures other variables (C# 3.0 spec, 7.14.2,
+    /// Anonymous function bodies).
     fn note_this_capture(&mut self, span: Span) {
         let mut reported = false;
         let in_struct = self.current_type_is_value_type();
@@ -11531,7 +14101,7 @@ impl Binder {
                 frame.captures_this = true;
                 frame.this_position.get_or_insert(frame.captures.len());
             }
-            if reported || (frame.function.is_none() && frame.anonymous_method.is_none()) {
+            if reported {
                 continue;
             }
             if frame.is_static {
@@ -11586,6 +14156,82 @@ impl Binder {
     pub(crate) fn is_method_body_scope(&self, scope: ScopeId) -> bool {
         let canonical = self.canonical_scope(scope);
         self.method_body_scopes.iter().any(|body| *body == Some(canonical))
+    }
+
+    /// Storage needs one entry per variable. An anonymous method needs a
+    /// diagnostic at each access to an outer ref or out parameter (ECMA-334
+    /// 4th ed 14.5.15.2, Anonymous method blocks).
+    fn record_anonymous_reference(&mut self, name: &str, depth: usize, span: Span) {
+        if self.in_nameof || (self.lambda_frames.is_empty() && self.anonymous_sites.captured.is_empty()) {
+            return;
+        }
+        let Some(&scope) = self.scope_ids.get(depth) else { return };
+        // Each enclosing anonymous function needs the sites where its body
+        // can read the variable. Start the set at the first reference.
+        // note_capture adds later references and exclude_callback_write
+        // removes assignments and output arguments.
+        for frame in &mut self.lambda_frames {
+            if frame.function.is_none() && frame.capture_spans.last() == Some(&span)
+                && let Some(capture) = frame.captures.last_mut()
+                && capture.scope == scope && &*capture.name == name
+            {
+                capture.callback_reads.get_or_insert_with(|| [span].into_iter().collect());
+                self.anonymous_sites.captured.entry(scope).or_default().insert(name.into());
+            }
+        }
+        let local = self.lambda_frames.last().is_none_or(|frame| depth >= frame.scope_floor);
+        if self.in_anonymous_method()
+            || (!local && self.in_lambda())
+            || (local && self.anonymous_sites.captured.get(&scope).is_some_and(|names| names.contains(name)))
+        {
+            self.callback_scopes.insert(span, scope);
+            if local {
+                self.anonymous_sites.reads.insert(span, name.into());
+            }
+        }
+        if self.in_anonymous_method() && self.is_by_reference_parameter(name)
+            && let Some(frame) = self.lambda_frames.last_mut()
+            && depth < frame.scope_floor
+            && let Some(index) = frame.captures.iter().position(|c| c.scope == scope && &*c.name == name)
+            && frame.capture_spans[index] != span
+        {
+            frame.repeated_parameter_uses.push((index, span));
+        }
+    }
+
+    fn report_anonymous_captures(
+        &mut self,
+        captures: &[Capture],
+        spans: &[Span],
+        repeated: &[(usize, Span)],
+        before: usize,
+    ) -> Vec<Box<str>> {
+        // A nested use reaches each enclosing capture list. Its innermost
+        // method has already reported the error at that position.
+        let mut reported: alloc::collections::BTreeSet<_> = self.diagnostics[before..].iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::LambdaCapturesByRefParameter { .. }))
+            .map(|d| d.span)
+            .collect();
+        let refused = if reported.is_empty() {
+            self.report_unhoistable_captures_at(captures, spans)
+        } else {
+            let mut refused = Vec::new();
+            for (capture, &span) in captures.iter().zip(spans) {
+                if reported.contains(&span) {
+                    refused.push(capture.name.clone());
+                } else {
+                    refused.extend(self.report_unhoistable_captures(core::slice::from_ref(capture), span));
+                }
+            }
+            refused
+        };
+        for &(index, span) in repeated {
+            let capture = &captures[index];
+            if refused.contains(&capture.name) && reported.insert(span) {
+                self.report_unhoistable_captures(core::slice::from_ref(capture), span);
+            }
+        }
+        refused
     }
 
     /// [`Self::report_unhoistable_captures`] for a local function, at each capture's first
@@ -11697,7 +14343,11 @@ impl Binder {
     /// csc refuses it: `null` (CS8183) and a call that returns nothing (CS8209).
     fn bind_discard_assignment(&mut self, target: &Expr, value: &Expr) -> BoundExpr {
         self.gate_feature(Feature::Discards, target.span);
-        if matches!(value.kind, ExprKind::Literal(Literal::Null)) || is_default_literal(value) {
+        if matches!(value.kind, ExprKind::Literal(Literal::Null))
+            || is_default_literal(value)
+            || anonymous_method(value).is_some()
+            || callback_tuple(value)
+        {
             self.report(Diagnostic::new(DiagnosticKind::DiscardWithoutType, target.span));
             return error_expr();
         }
@@ -11744,20 +14394,108 @@ impl Binder {
             || self.for_declarators.iter().any(|(depth, names)| {
                 (floor..innermost).contains(depth) && names.contains_key(name)
             })
+            || (floor == 0 && self.hides_enclosing_output(name))
     }
 
     /// A namespace can qualify a member but cannot supply a value
     /// (ECMA-334 2nd ed 14.1, Expression classifications). Member lookup
     /// binds the qualifier directly so it can still see the namespace.
     pub fn bind_expression(&mut self, expr: &Expr) -> BoundExpr {
+        if let Some(error) = self.bind_anonymous_operator(expr) {
+            return error;
+        }
+        if let Some(tuple) = self.bind_tuple_lambda_cast(expr) {
+            return tuple;
+        }
+        let mark = self.diagnostics.len();
+        let outer = self.assignment_value_span;
+        if let ExprKind::Assignment { operator: AssignmentOperator::Assign, value, .. } = &expr.kind {
+            self.assignment_value_span = Some((expr.span, address_place_syntax(value).span));
+        }
         let bound = self.bind_checked_expression(expr);
+        self.assignment_value_span = outer;
+        // A written pointer argument fails while binding the group
+        // (ECMA-334 4th ed 25.7, Constraints). Locate that failure on the
+        // cast until constraints become part of applicability (ECMA-334
+        // 7th ed 12.6.4.2, Applicable function member).
+        if self.diagnostics.len() > mark
+            && self.language_version < LanguageVersion::CSharp7_3
+            && let ExprKind::Cast { operand, .. } = &expr.kind
+            && let group = without_parentheses(operand)
+            && matches!(group.kind, ExprKind::ConstructedType { .. })
+            && self.is_delegate_type(&bound.ty)
+        {
+            for diagnostic in &mut self.diagnostics[mark..] {
+                if diagnostic.span == group.span
+                    && matches!(diagnostic.kind, DiagnosticKind::PointerTypeArgument(_))
+                {
+                    diagnostic.span = expr.span;
+                }
+            }
+        }
+        if !self.in_nameof && matches!(bound.kind, BoundExprKind::Error) {
+            self.native_name_in_value_context(expr, mark);
+        }
         if !self.in_nameof && let BoundExprKind::NamespaceReference(namespace) = bound.kind {
             self.report(Diagnostic::new(
                 DiagnosticKind::NamespaceUsedLikeVariable { namespace }, expr.span,
             ));
             return error_expr();
         }
+        if let Some(constant) = self.fold_native_null_equality(expr, &bound) {
+            return constant;
+        }
+        if let ExprKind::TypeTest { operation: TypeTestOperation::Is, target: Pattern::Type(_), operand } = &expr.kind {
+            self.check_native_type_test(operand, &bound, expr.span);
+        }
         bound
+    }
+
+    /// Numeric conversions do not affect a type test (ECMA-334 2nd ed
+    /// 14.9.9, The is operator). A compatible nullable operand must also
+    /// have a value (ECMA-334 4th ed 14.9.10, is operator).
+    fn check_native_type_test(&mut self, syntax: &Expr, test: &BoundExpr, span: Span) {
+        use crate::conversion::nullable_underlying;
+        let BoundExprKind::TypeTest { operand, target, .. } = &test.kind else { return };
+        let nullable = nullable_underlying(&operand.ty);
+        let from = nullable.unwrap_or(&operand.ty);
+        let to = nullable_underlying(target).unwrap_or(target);
+        let native = |ty: &TypeSymbol| matches!(ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt));
+        if !(native(from) || native(to)) || from.is_error() || to.is_error()
+            || self.has_open_type_parameter(from) || self.has_open_type_parameter(to)
+        {
+            return;
+        }
+
+        let value = self.is_value_type(from);
+        let always = if value {
+            let compatible = from == to
+                || (!self.is_value_type(to) && self.builtin_implicit_conversion(from, to));
+            if compatible && nullable.is_some() {
+                if !self.native_null_operand(operand)
+                    || !matches!(attribute_value_operand(syntax).kind, ExprKind::Literal(Literal::Null))
+                {
+                    return;
+                }
+                false
+            } else {
+                compatible
+            }
+        } else {
+            if self.builtin_implicit_conversion(to, from)
+                && !matches!(self.constant_value(operand), Some(Literal::Null))
+            {
+                return;
+            }
+            false
+        };
+        let name = self.short_type_display(target);
+        let kind = if always {
+            DiagnosticKind::TypeTestAlwaysTrue(name)
+        } else {
+            DiagnosticKind::TypeTestAlwaysFalse(name)
+        };
+        self.report(Diagnostic::new(kind, span));
     }
 
     /// A type name cannot stand for a value of that type
@@ -11803,6 +14541,7 @@ impl Binder {
         if matches!(expr.kind, ExprKind::Name { .. } | ExprKind::MemberAccess { .. }) {
             self.check_obsolete_member_use(&bound, expr);
             self.check_property_read(&bound, expr.span);
+            return self.readonly_property_read(bound, expr.span);
         }
         bound
     }
@@ -11846,13 +14585,34 @@ impl Binder {
         if self.in_nameof {
             return;
         }
+        if Self::volatile_field(bound).is_some() {
+            self.volatile_read = Some(span);
+        }
         let property = match &bound.kind {
             BoundExprKind::Dereference { operand } => operand.as_ref(),
             _ if self.property_place == Some(span) => return,
             _ => bound,
         };
+        if self.buffer_length.as_ref().and_then(|size| size.implicit_receiver) == Some(span) {
+            self.check_buffer_length_receiver(property, span);
+        }
         if let BoundExprKind::PropertyAccess { receiver, declaring_type, name, .. } = &property.kind {
             self.check_property_use(receiver, declaring_type, name, true, span);
+        }
+    }
+
+    /// An unqualified field or property read needs an instance. An explicit
+    /// receiver can be bound normally and checked for a constant result
+    /// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    fn check_buffer_length_receiver(&mut self, value: &BoundExpr, span: Span) {
+        match &value.kind {
+            BoundExprKind::FieldAccess { field: Some(field), name, .. } => {
+                self.report_no_object_reference(&field.declaring_type, name, false, span);
+            }
+            BoundExprKind::PropertyAccess { declaring_type, name, .. } => {
+                self.report_no_object_reference(declaring_type, name, false, span);
+            }
+            _ => {}
         }
     }
 
@@ -12135,6 +14895,7 @@ impl Binder {
                     return self.bind_implicit_array(initializer.as_deref(), *rank, expr.span);
                 };
                 let mut ty = self.resolve_type_ref(element);
+                self.check_static_operand(expr, element, &ty);
                 if !ty.is_error() {
                     for &extra in extra_ranks.iter().rev() {
                         ty = ty.into_array(extra);
@@ -12197,6 +14958,12 @@ impl Binder {
                 right,
             } => self.bind_binary(*operator, left, right, expr.span),
             ExprKind::Unary { operator, operand } => self.bind_unary(*operator, operand, expr.span),
+            ExprKind::IndexFromEnd { operand, .. } => self.bind_from_end(operand, expr.span),
+            ExprKind::AnonymousObject(members) => self.bind_anonymous_object(members, expr.span),
+            ExprKind::With { receiver, keyword, initializers } => {
+                self.bind_with_expression(receiver, *keyword, initializers)
+            }
+            ExprKind::Range { start, end, .. } => self.bind_range(start.as_deref(), end.as_deref(), expr.span),
             ExprKind::Await(operand) => self.bind_await(operand, expr.span),
             ExprKind::DeclarationExpression { ty, name, name_span } => {
                 let ty = if self.is_implicitly_typed(ty) {
@@ -12217,10 +14984,16 @@ impl Binder {
             } => {
                 let enclosed = variable_in_overflow_context(operand);
                 let syntax = enclosed.as_ref().unwrap_or(operand);
+                if *position == RefPosition::InputArgument {
+                    return self.bind_input_argument(operand, syntax);
+                }
                 let before = self.diagnostic_count();
                 let operand = self.bind_expression(syntax);
                 if !self.errors_since(before) {
                     self.check_ref_operand(&operand, syntax, *position);
+                }
+                if self.readonly_array_reference(&operand, *position) {
+                    return Self::as_input_reference(operand);
                 }
                 let ty = operand.ty.clone();
                 BoundExpr {
@@ -12236,25 +15009,30 @@ impl Binder {
             }
             ExprKind::Cast { target, operand } if is_default_literal(operand) => {
                 let ty = self.resolve_type_ref(target);
+                if self.check_static_operand(expr, target, &ty) {
+                    return error_expr();
+                }
                 self.default_literal(&ty, operand.span)
             }
-            // A cast gives a lambda the delegate type it names: a conversion from an expression
-            // without a type is one of those a cast performs (ECMA-334 7th ed 12.9.7, Cast
-            // expressions; 10.7.1, General).
-            ExprKind::Cast { target, operand } if lambda_through_parentheses(operand).is_some() => {
+            // A cast can use the implicit conversion to a compatible delegate
+            // (ECMA-334 4th ed 13.2, Explicit conversions, and 13.5, Anonymous
+            // method conversions). Pass the target through any parentheses.
+            ExprKind::Cast { target, operand }
+                if anonymous_function(operand).is_some()
+                    || (self.language_version >= LanguageVersion::CSharp9 && target_typed_creation(operand)) =>
+            {
                 let ty = self.resolve_type_ref(target);
+                self.check_static_operand(expr, target, &ty);
                 self.bind_target_typed(operand, &ty).unwrap_or_else(error_expr)
             }
             ExprKind::Cast { target, operand } => {
-                if let Some(method) = anonymous_method(operand)
-                    && let ExprKind::AnonymousMethod { parameters: Some(parameters), body } = &method.kind
-                {
-                    let ty = self.resolve_type_ref(target);
-                    return self.bind_anonymous_method(method, parameters, body, &ty);
-                }
                 let operand_syntax = operand;
+                let before = self.diagnostic_count();
                 let operand = self.bind_convertible(operand);
                 let ty = self.resolve_type_ref(target);
+                if !self.errors_since(before) && self.check_static_operand(expr, target, &ty) {
+                    return Self::spilling(error_expr(), alloc::vec![operand]);
+                }
                 if is_tuple_expression(&operand.ty) {
                     return self.bind_tuple_expression_cast(operand, operand_syntax, &ty, target.span);
                 }
@@ -12267,7 +15045,8 @@ impl Binder {
                 // (ECMA-334 2nd ed 14.15; 4th ed 14.16). Numeric steps inside a
                 // user-defined or nullable conversion retain their run-time overflow
                 // context (2nd ed 14.5.12; 4th ed 14.5.13).
-                if !self.check_constant_cast_range(&operand, &ty, target.span) {
+                let site = Self::native_cast_site(&operand.ty, &ty, expr.span, target.span);
+                if !self.check_constant_cast_range(&operand, &ty, site) {
                     return BoundExpr {
                         kind: BoundExprKind::Error,
                         ty,
@@ -12283,7 +15062,7 @@ impl Binder {
                             TypeSymbol::Special(SpecialType::Single | SpecialType::Double)
                         ));
                 let bound = self.with_delegate_conversion_span(target.span, Some(expr), |binder| {
-                    binder.bind_cast(operand, ty, target.span)
+                    binder.bind_cast(operand, ty, site)
                 });
                 // Constant subexpressions evaluate at compile time even outside
                 // constant declarations (ECMA-334 2nd ed 14.15; 4th ed 14.16).
@@ -12359,9 +15138,18 @@ impl Binder {
                     self.report(Diagnostic::new(DiagnosticKind::InvalidTypeTestOperand, expr.span));
                     return error_expr();
                 }
+                // Where a method group is permitted there, it has no value to test, and the result is false (C# 4.0
+                // spec, 7.10.10, The is operator; ECMA-334 5th ed 12.11.11; 6th ed 11.11.11).
+                if matches!(operand.kind, BoundExprKind::MethodGroup { .. }) {
+                    return BoundExpr {
+                        kind: BoundExprKind::Literal(Literal::Boolean(false)),
+                        ty: TypeSymbol::Special(SpecialType::Boolean),
+                    };
+                }
                 let annotated_as = matches!(operation, TypeTestOperation::As)
                     && self.is_top_level_annotation(target);
                 let resolved = self.resolve_type_ref(target);
+                self.check_static_operand(expr, target, &resolved);
                 // Pointers participate in neither boxing nor reference type tests
                 // (second-edition 25.2 and fourth-edition 27.2).
                 if matches!(operand.ty, TypeSymbol::Pointer(_))
@@ -12555,6 +15343,8 @@ impl Binder {
             }
             ExprKind::SizeOf(target) => {
                 let target_ty = self.resolve_type_ref(target);
+                self.check_static_operand(expr, target, &target_ty);
+                self.check_storage_type(&target_ty, expr.span, false);
                 // C# 1 requires an unsafe context even for constant sizes
                 // (ECMA-334 2nd ed 25.5, Pointers in expressions).
                 // C# 2 permits the predefined sizes in safe code (ECMA-334 4th ed
@@ -12591,17 +15381,17 @@ impl Binder {
             ExprKind::DefaultValue(Some(target)) => {
                 self.gate_feature(Feature::DefaultOperator, expr.span);
                 let target_ty = self.resolve_type_ref(target);
+                self.check_static_operand(expr, target, &target_ty);
                 BoundExpr {
                     kind: BoundExprKind::DefaultValue(target_ty.clone()),
                     ty: target_ty,
                 }
             }
-            ExprKind::MakeRef(operand) => {
-                let operand = self.bind_expression(operand);
-                if !operand.ty.is_error() && !is_lvalue(&operand) {
-                    self.diagnostics
-                        .push(Diagnostic::new(DiagnosticKind::NotAssignable, expr.span));
-                }
+            ExprKind::MakeRef(operand_syntax) => {
+                // `__makeref(x)` pairs the address of x with its static type in a TypedReference. It takes x by
+                // reference, as a `ref` argument does, so x is storage that a `ref` argument may name.
+                let operand = self.bind_expression(operand_syntax);
+                self.check_ref_operand(&operand, operand_syntax, RefPosition::Argument);
                 BoundExpr {
                     kind: BoundExprKind::MakeRef(Box::new(operand)),
                     ty: typed_reference(),
@@ -12714,37 +15504,7 @@ impl Binder {
             ExprKind::ConstructedType {
                 name,
                 type_arguments,
-            } => {
-                let Some(parts) = dotted_name_parts(name) else {
-                    return BoundExpr {
-                        kind: BoundExprKind::Error,
-                        ty: TypeSymbol::Error,
-                    };
-                };
-                let arguments: Vec<TypeSymbol> = type_arguments
-                    .iter()
-                    .map(|argument| self.bind_annotated_type(argument, true))
-                    .collect();
-                let constructed = TypeSymbol::Instantiation {
-                    definition: parts.into(),
-                    arguments: arguments.into(),
-                };
-                // Each failing type argument is reported where it is written, as in a written type.
-                let deferred = matches!(self.constraint_report, ConstraintReport::AtType);
-                if deferred {
-                    self.constraint_report = ConstraintReport::Deferred;
-                }
-                let ty = self.resolve_named_type(&constructed, expr.span);
-                if deferred {
-                    self.constraint_report = ConstraintReport::AtType;
-                    let written: Vec<&TypeRef> = type_arguments.iter().collect();
-                    self.check_written_arguments(&written, &ty, expr.span);
-                }
-                BoundExpr {
-                    kind: BoundExprKind::TypeReference(ty.clone()),
-                    ty,
-                }
-            }
+            } => self.bind_type_or_group(name, type_arguments, expr.span),
             ExprKind::AnonymousMethod { .. } => self.refuse_anonymous_method(expr),
             ExprKind::Lambda { .. } => {
                 self.report(Diagnostic::new(
@@ -12774,6 +15534,256 @@ impl Binder {
             }
         }
         bound
+    }
+
+    fn bind_type_or_group(&mut self, name: &Expr, type_arguments: &[TypeRef], span: Span) -> BoundExpr {
+        let arity = type_arguments.len();
+        if let ExprKind::Name { name: id, .. } = &name.kind
+            && let Some(group) = self.explicit_name_lookup(id, name.span, arity)
+        {
+            if !matches!(group.kind, BoundExprKind::MethodGroup { .. }) {
+                return group;
+            }
+            self.record_constructor_receiver(name, &group);
+            return self.bind_group_arguments(group, type_arguments, span);
+        }
+        if let ExprKind::MemberAccess { receiver, name: id } = &name.kind {
+            let mark = self.diagnostics.len();
+            let mut value = self.bind_native_receiver(receiver, mark);
+            if let Some(ty) = self.color_color_type_receiver(receiver, &value, id) {
+                self.diagnostics.truncate(mark);
+                value = ty;
+            }
+            if !matches!(value.kind, BoundExprKind::NamespaceReference(_)) {
+                if value.ty.is_error() {
+                    return error_expr();
+                }
+                let matching = |method: &MethodSymbol| method.type_parameters.len() == arity;
+                let ordinary = self.invocable_method_tiers(
+                    &value.ty, id, self.receiver_member_walk(&value.ty),
+                );
+                if ordinary.iter().any(|(_, methods)| methods.iter().any(matching))
+                    || (self.extension_group_receiver(&value, true)
+                        && self.extension_scopes(id).iter().flatten()
+                            .any(|(_, methods)| methods.iter().any(matching)))
+                {
+                    let group = BoundExpr {
+                        kind: BoundExprKind::MethodGroup {
+                            receiver: Box::new(value),
+                            name: id.text.clone(),
+                            receiver_is_explicit: true,
+                        },
+                        ty: TypeSymbol::Error,
+                    };
+                    return self.bind_group_arguments(group, type_arguments, span);
+                }
+                if let BoundExprKind::TypeReference(owner) = &value.kind {
+                    return self.bind_nested_generic_type(owner, id, type_arguments, ordinary.first());
+                }
+                if let Some((owner, methods)) = ordinary.first() {
+                    self.report_method_arity(owner, methods, id.span);
+                    return error_expr();
+                }
+                return self.member_access_at(value, id, span, id.span, Some(arity));
+            }
+        }
+        let Some(parts) = dotted_name_parts(name) else { return error_expr() };
+        let arguments: Vec<TypeSymbol> = type_arguments
+            .iter()
+            .map(|argument| self.bind_annotated_type(argument, true))
+            .collect();
+        let constructed = TypeSymbol::Instantiation {
+            definition: parts.into(),
+            arguments: arguments.into(),
+        };
+        // Each failing type argument is reported where it is written, as in a written type.
+        let deferred = matches!(self.constraint_report, ConstraintReport::AtType);
+        if deferred {
+            self.constraint_report = ConstraintReport::Deferred;
+        }
+        let ty = self.resolve_named_type(&constructed, span);
+        if deferred {
+            self.constraint_report = ConstraintReport::AtType;
+            let written: Vec<&TypeRef> = type_arguments.iter().collect();
+            self.check_written_arguments(&written, &ty, span);
+        }
+        BoundExpr {
+            kind: BoundExprKind::TypeReference(ty.clone()),
+            ty,
+        }
+    }
+
+    /// With a nonempty argument list, start at the enclosing type. A local
+    /// variable of the same name cannot supply a method group here
+    /// (ECMA-334 4th ed 14.5.2, Simple names).
+    fn explicit_name_lookup(&mut self, name: &str, span: Span, arity: usize) -> Option<BoundExpr> {
+        let mut scope = self.current_type.clone();
+        let mut wrong_arity = None;
+        while let Some(owner) = scope {
+            let methods = self.methods_in_chain(&owner, name);
+            let mut matching = methods.iter().filter(|m| m.type_parameters.len() == arity).peekable();
+            if matching.peek().is_some() {
+                if Some(&owner) != self.current_type.as_ref() {
+                    return self.member_expr_on_type(&owner, name, span, MemberResolution::MethodGroup);
+                }
+                return Some(BoundExpr {
+                    kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
+                        receiver: Box::new(self.implicit_receiver(matching.any(|m| !m.is_static), span)),
+                        name: name.into(),
+                    },
+                    ty: TypeSymbol::Error,
+                });
+            }
+            scope = self.type_info_of(&owner)?.enclosing.as_deref().map(named_symbol_from_dotted);
+            if !methods.is_empty() && wrong_arity.is_none() {
+                wrong_arity = Some((owner, methods));
+            }
+        }
+        if wrong_arity.is_some() || !self.imported_static_types.is_empty() || self.local_is_visible(name) {
+            let key = crate::symbols::metadata_type_name(name, arity);
+            let hits = self.type_namespaces_containing(&key);
+            if let Some(Ok((owner, MemberResolution::MethodGroup))) = self.lookup_imported_static(name, &hits) {
+                let methods = self.methods_in_chain(&owner, name);
+                if methods.iter().any(|m| m.type_parameters.len() == arity) {
+                    return self.member_expr_on_type(&owner, name, span, MemberResolution::MethodGroup);
+                }
+                wrong_arity.get_or_insert((owner, methods));
+            }
+            if !hits.is_empty() {
+                return None;
+            }
+            if let Some(ty) = self.lookup_local(name) {
+                let kind = DiagnosticKind::TypeArgumentsOnNonGenericName {
+                    kind: NonGenericName::Variable,
+                    name: self.local_name_for_diagnostic(name, ty),
+                };
+                // Keep the ordinary read for flow analysis. The error type
+                // prevents a second attempt to invoke a delegate variable.
+                let mut local = self.bind_name(name, span, None);
+                if !local.ty.is_error() {
+                    self.report(Diagnostic::new(kind, span));
+                    local.ty = TypeSymbol::Error;
+                }
+                return Some(local);
+            }
+            if let Some((owner, methods)) = wrong_arity {
+                self.report_method_arity(&owner, &methods, span);
+                return Some(error_expr());
+            }
+        }
+        None
+    }
+
+    /// Resolve the type first (ECMA-334 4th ed 25.5.1, Type arguments).
+    /// A local can explain a missing type without hiding a visible type.
+    fn resolve_method_type_argument(&mut self, written: &TypeRef) -> TypeSymbol {
+        let first = self.diagnostics.len();
+        let ty = self.resolve_type_ref(written);
+        if ty.is_error()
+            && let TypeRefKind::Name(parts) = &written.kind
+            && let [name] = &parts[..]
+            && self.local_is_visible(name)
+            && let [diagnostic] = &mut self.diagnostics[first..]
+            && matches!(diagnostic.kind, DiagnosticKind::TypeNotFound { .. })
+            && diagnostic.span == written.span
+        {
+            diagnostic.kind = DiagnosticKind::VariableUsedLikeType(name.clone());
+        }
+        ty
+    }
+
+    /// Parentheses preserve the method group's type arguments (ECMA-334 4th ed
+    /// 14.5.3, Parenthesized expressions). In a call such as `(p.F<object>)(x)`,
+    /// use those arguments when selecting candidates (14.5.5.1, Method invocations).
+    fn invocation_type_arguments(&mut self, callee: &BoundExpr, written: &[TypeRef]) -> Vec<TypeSymbol> {
+        if written.is_empty()
+            && matches!(callee.kind, BoundExprKind::MethodGroup { .. })
+            && let Some(arguments) = explicit_group_arguments(&callee.ty)
+        {
+            return arguments.to_vec();
+        }
+        written.iter().map(|argument| self.resolve_method_type_argument(argument)).collect()
+    }
+
+    fn bind_group_arguments(&mut self, mut group: BoundExpr, written: &[TypeRef], span: Span) -> BoundExpr {
+        let arguments: Vec<_> = written.iter().map(|t| self.resolve_method_type_argument(t)).collect();
+        let mut invalid = arguments.iter().any(TypeSymbol::is_error);
+        for argument in &arguments {
+            if matches!(argument, TypeSymbol::Pointer(_)) {
+                let kind = DiagnosticKind::PointerTypeArgument(self.short_type_display(argument));
+                self.report_type_argument_error(kind, span);
+                invalid = true;
+            }
+        }
+        if invalid {
+            return error_expr();
+        }
+        group.ty = TypeSymbol::Instantiation {
+            definition: [Box::from("method group")].into(),
+            arguments: arguments.into(),
+        };
+        group
+    }
+
+    /// Look up a nested type by the number of parameters it declares.
+    /// The enclosing arguments come from the selected declaring type
+    /// (ECMA-334 4th ed 14.3, Member lookup, and 25.1.11, Nested types in generic classes).
+    fn bind_nested_generic_type(
+        &mut self,
+        owner: &TypeSymbol,
+        name: &Identifier,
+        written: &[TypeRef],
+        wrong_arity: Option<&(TypeSymbol, Vec<MethodSymbol>)>,
+    ) -> BoundExpr {
+        if owner.is_error() {
+            return error_expr();
+        }
+        let arguments: Vec<_> = written.iter().map(|t| self.resolve_type_ref(t)).collect();
+        let key = crate::symbols::metadata_type_name(name, arguments.len());
+        let Some(ty) = self.lookup_nested_type(owner, &key, &arguments, true) else {
+            if let Some((declaring, methods)) = wrong_arity {
+                self.report_method_arity(declaring, methods, name.span);
+            } else {
+                self.report(Diagnostic::new(self.missing_nested_member(owner, name), name.span));
+            }
+            return error_expr();
+        };
+        if let TypeSymbol::Instantiation { arguments, .. } = &ty
+            && matches!(self.constraint_report, ConstraintReport::AtType)
+        {
+            let first = arguments.len() - written.len();
+            self.check_type_argument_constraints_at(&ty, first, &|i| written[i - first].span);
+        }
+        self.named_type_reference(ty, name.span)
+    }
+
+    fn missing_nested_member(&self, owner: &TypeSymbol, name: &str) -> DiagnosticKind {
+        for declaring in core::iter::once(owner.clone()).chain(self.inherited_types(owner)) {
+            let Some(scope) = Self::type_scope_key(&declaring) else { continue };
+            let candidates = self.world.candidates(&scope, name);
+            if candidates.is_empty() {
+                continue;
+            }
+            let outer = self.short_type_display(&declaring);
+            if let Some(&(required, parameters)) = candidates.iter().find(|&&(arity, _)| arity != 0) {
+                let own = &parameters[parameters.len().saturating_sub(required)..];
+                let inner = crate::resolve::quote_candidate(name, required, own);
+                return DiagnosticKind::GenericArityMismatch {
+                    candidate: alloc::format!("{outer}.{inner}").into(),
+                    required,
+                    member: GenericMember::Type,
+                };
+            }
+            return DiagnosticKind::NonGenericTypeWithTypeArguments {
+                name: alloc::format!("{outer}.{name}").into(),
+                member: GenericMember::Type,
+            };
+        }
+        DiagnosticKind::MemberNotFound {
+            type_name: self.short_type_display(owner),
+            member: name.into(),
+        }
     }
 
     /// Indirection yields a variable of the pointer's referent type. A void pointer has
@@ -12818,10 +15828,14 @@ impl Binder {
         while let BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) = &storage.kind {
             storage = inner;
         }
+        if let Some(address) = self.bind_buffer_address(storage, place.span, span, fixed_initializer) {
+            return address;
+        }
         if let Some(error) = self.address_operand_error(place, storage) {
             self.report(error);
             return error_expr();
         }
+        self.check_pointer_referent(&storage.ty, span);
         if !fixed_initializer {
             self.check_address_storage(storage, span, false);
         }
@@ -12914,6 +15928,28 @@ impl Binder {
         Some(Diagnostic::new(DiagnosticKind::AddressRequiresVariable, at))
     }
 
+    // The parser reads (nint)-x as subtraction. If ordinary lookup finds
+    // a variable, that reading stands. Only a type used as the left operand
+    // needs the cast diagnostic (ECMA-334 2nd ed 14.6.6, Cast expressions,
+    // and C# 9.0 proposal, Native-sized integers, Design).
+    fn native_negative_cast(&mut self, left: &Expr, mark: usize) {
+        let ExprKind::Parenthesized(inner) = &left.kind else { return };
+        let Some(name) = inner.contextual_keyword() else { return };
+        if Self::native_type_name(name, Some((inner.span, false))).is_none() {
+            return;
+        }
+        for diagnostic in &mut self.diagnostics[mark..] {
+            if diagnostic.span == inner.span
+                && matches!(&diagnostic.kind, DiagnosticKind::TypeUsedAsValue { type_name }
+                    if &**type_name == name)
+            {
+                diagnostic.kind = DiagnosticKind::NegativeCastOperand;
+                diagnostic.span = left.span;
+                break;
+            }
+        }
+    }
+
     fn bind_binary(
         &mut self,
         operator: BinaryOperator,
@@ -12946,6 +15982,12 @@ impl Binder {
             }
             return error_expr();
         }
+        if self.language_version >= LanguageVersion::CSharp2
+            && let Some(index) = [left_expr, right_expr].iter().position(|e| anonymous_method(e).is_some())
+        {
+            return self.bind_anonymous_operands(operator, [left_expr, right_expr], index, span);
+        }
+        let mark = self.diagnostics.len();
         let (left, right) = match (left_is_default, right_is_default) {
             (true, true) => {
                 self.report(Diagnostic::new(
@@ -12987,6 +16029,9 @@ impl Binder {
             }
             (false, false) => (self.bind_expression(left_expr), self.bind_expression(right_expr)),
         };
+        if operator == BinaryOperator::Subtract && matches!(left.kind, BoundExprKind::Error) {
+            self.native_negative_cast(left_expr, mark);
+        }
         // A type name cannot supply a value for either operand (ECMA-334
         // 2nd ed 14.1, Expression classifications). Check both names before
         // a delegate conversion can hide the source of the error.
@@ -13069,9 +16114,12 @@ impl Binder {
         syntax: &Expr,
         target: Option<&TypeSymbol>,
     ) -> BoundExpr {
+        // A conditional with an anonymous method may need the operator's
+        // parameter type even to diagnose the missing conversion before
+        // C# 9 (C# 9.0 proposal, Target-typed conditional expression).
         if typeless_kind(&value.ty).is_some()
             && let Some(target) = target
-            && self.assignable(&value, target)
+            && (self.assignable(&value, target) || (has_callback_arm(&value) && has_anonymous_method_arm(syntax)))
         {
             self.check_delegate_operand_arms(&value, syntax, target);
             self.finish_typeless(value, syntax, target)
@@ -13113,12 +16161,354 @@ impl Binder {
         }
     }
 
+    /// Convert a fitting constant before lifting can move it into a temporary.
+    /// A nonnegative int can convert to nuint (C# 11.0 proposal, Numeric IntPtr,
+    /// 10.2.11 Implicit constant expression conversions). A nonnegative long can
+    /// convert to ulong (ECMA-334 2nd ed 13.1.6, Implicit constant expression conversions).
+    fn adjust_native_constant(&self, operand: &mut BoundExpr, ty: SpecialType) -> SpecialType {
+        use SpecialType::{Int32, Int64, NUInt, UInt64};
+        let target = match ty {
+            Int32 if self.int_constant_fits(operand, NUInt) => NUInt,
+            Int64 if self.constant_integral_value(operand).is_some_and(|value| value >= 0) => UInt64,
+            _ => return ty,
+        };
+        let value = core::mem::replace(operand, error_expr());
+        *operand = self.convert(value, &TypeSymbol::Special(target));
+        target
+    }
+
+    fn native_null_operand(&self, operand: &BoundExpr) -> bool {
+        let operand = look_through_conversions(operand);
+        matches!(operand.kind, BoundExprKind::Literal(Literal::Null))
+            || (crate::conversion::nullable_underlying(&operand.ty).is_some()
+                && self.is_zero_initialization(operand))
+    }
+
+    fn native_nullable_value(operand: &BoundExpr) -> Option<&BoundExpr> {
+        crate::conversion::nullable_underlying(&operand.ty)?;
+        let BoundExprKind::ObjectCreation { arguments, initializer: None, .. } =
+            &look_through_conversions(operand).kind else { return None };
+        let [value] = arguments.as_slice() else { return None };
+        Some(value)
+    }
+
+    fn native_null_promotion(
+        operator: BinaryOperator,
+        left: &TypeSymbol,
+        right: &TypeSymbol,
+    ) -> Option<TypeSymbol> {
+        use BinaryOperator as Op;
+        let decimal = TypeSymbol::Special(SpecialType::Decimal);
+        if (left == &decimal || right == &decimal)
+            && !matches!(operator, Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor)
+        {
+            return Some(decimal);
+        }
+        binary_operand_promotion(operator, left, right).map(TypeSymbol::Special)
+    }
+
+    /// A nullable cast and an empty nullable constructor can produce the
+    /// same bound value. Only a cast can contribute a constant operand
+    /// here (C# 9.0 proposal, Native-sized integers, Constants).
+    fn native_null_constant(&self, mut syntax: &Expr, operand: &BoundExpr, promoted: &TypeSymbol) -> bool {
+        let Some(ty) = crate::conversion::nullable_underlying(&operand.ty) else {
+            return self.constant_value(operand).is_some();
+        };
+        while let ExprKind::Parenthesized(inner) | ExprKind::Checked(inner) | ExprKind::Unchecked(inner) =
+            &syntax.kind
+        {
+            syntax = inner;
+        }
+        let ExprKind::Cast { operand: source, .. } = &syntax.kind else { return false };
+        if self.native_null_operand(operand) {
+            return matches!(attribute_value_operand(source).kind, ExprKind::Literal(Literal::Null));
+        }
+        ty == promoted && Self::native_nullable_value(operand)
+            .is_some_and(|value| self.constant_value(value).is_some())
+    }
+
+    /// Keep the operand evaluations until the syntax and the converted
+    /// values are both available. Discard them only for a constant comparison.
+    fn fold_native_null_equality(&self, syntax: &Expr, bound: &BoundExpr) -> Option<BoundExpr> {
+        use crate::conversion::nullable_underlying;
+        let ExprKind::Binary { operator, left, right } = &syntax.kind else { return None };
+        if !matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+            return None;
+        }
+        let BoundExprKind::Sequence { spilled, value } = &bound.kind else { return None };
+        let [a, b] = spilled.as_slice() else { return None };
+        if !matches!(value.kind, BoundExprKind::Literal(Literal::Boolean(_)))
+            || !(self.native_null_operand(a) || self.native_null_operand(b))
+        {
+            return None;
+        }
+        let x = nullable_underlying(&a.ty).unwrap_or(&a.ty);
+        let y = nullable_underlying(&b.ty).unwrap_or(&b.ty);
+        if !crate::native_integer::is_native_pair(as_special(x)?, as_special(y)?) {
+            return None;
+        }
+        let promoted = Self::native_null_promotion(*operator, x, y)?;
+        (self.native_null_constant(left, a, &promoted) && self.native_null_constant(right, b, &promoted))
+            .then(|| (**value).clone())
+    }
+
+    /// A lifted operation still evaluates the other operand when one
+    /// operand is null. Only equality depends on whether the other value
+    /// is also null (ECMA-334 4th ed 14.2.7, Lifted operators). The count
+    /// of a native shift has type int before lifting (C# 9.0 proposal,
+    /// Native-sized integers, Operators).
+    fn bind_native_null(
+        &mut self,
+        operator: BinaryOperator,
+        left: &mut BoundExpr,
+        right: &mut BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        use crate::conversion::nullable_underlying;
+        use BinaryOperator as Op;
+        use TypeSymbol::Special;
+
+        let shift = matches!(operator, Op::LeftShift | Op::RightShift);
+        let (null, other, on_right) = if self.native_null_operand(right)
+            && left.ty != Special(SpecialType::Null)
+        {
+            (right, left, true)
+        } else if self.native_null_operand(left) {
+            (left, right, false)
+        } else {
+            return None;
+        };
+        let other_ty = nullable_underlying(&other.ty).unwrap_or(&other.ty);
+        let null_ty = nullable_underlying(&null.ty).unwrap_or(&null.ty);
+        let inferred = if shift { Special(SpecialType::Int32) } else { other_ty.clone() };
+        let literal = *null_ty == Special(SpecialType::Null);
+        let null_ty = if literal { &inferred } else { null_ty };
+        let promoted = if shift {
+            let (value, count) = if on_right {
+                (other_ty, null_ty)
+            } else {
+                (null_ty, other_ty)
+            };
+            native_bitwise_or_shift(self, operator, value, count)?
+        } else {
+            Self::native_null_promotion(operator, other_ty, null_ty)?
+        };
+        let boolean = |value| BoundExpr {
+            kind: BoundExprKind::Literal(Literal::Boolean(value)),
+            ty: Special(SpecialType::Boolean),
+        };
+        if matches!(operator, Op::Equal | Op::NotEqual) {
+            let both_null = self.native_null_operand(other);
+            let result = boolean((operator == Op::Equal) == both_null);
+            if !both_null {
+                if nullable_underlying(&other.ty).is_some() && Self::native_nullable_value(other).is_none() {
+                    return None;
+                }
+                self.report(Diagnostic::new(
+                    DiagnosticKind::ValueComparedWithNull {
+                        result: operator == Op::NotEqual,
+                        value_type: promoted.to_string().into(),
+                        null_type: self.nullable_of(null_ty).to_string().into(),
+                    },
+                    span,
+                ));
+            }
+            if literal && self.constant_value(other).is_some() {
+                return Some(result);
+            }
+            let other = core::mem::replace(other, error_expr());
+            if literal {
+                return Some(Self::spilling(result, alloc::vec![other]));
+            }
+            let null = core::mem::replace(null, error_expr());
+            let operands = if on_right { alloc::vec![other, null] } else { alloc::vec![null, other] };
+            return Some(Self::spilling(result, operands));
+        }
+        let (warning, result) = match operator {
+            Op::LessThan | Op::LessThanOrEqual | Op::GreaterThan | Op::GreaterThanOrEqual => {
+                (DiagnosticKind::OrderingWithNull(self.nullable_of(null_ty).to_string().into()), boolean(false))
+            }
+            _ => {
+                let ty = self.nullable_of(&promoted);
+                let warning = DiagnosticKind::LiftedResultAlwaysNull(ty.to_string().into());
+                (warning, BoundExpr { kind: BoundExprKind::DefaultValue(ty.clone()), ty })
+            }
+        };
+        self.report(Diagnostic::new(warning, span));
+        Some(Self::spilling(result, alloc::vec![core::mem::replace(other, error_expr())]))
+    }
+
+    /// Widen a native offset before scaling it (C# 9.0 proposal, Native-sized
+    /// integers, Pointer arithmetic). An implicit conversion through a native
+    /// type can already include this widening. Keep the overflow check on the
+    /// outside so it also covers the scale factor.
+    fn promote_native_offset(&self, offset: &mut BoundExpr) {
+        use SpecialType::{Int64, NInt, NUInt, UInt64};
+        use TypeSymbol::Special;
+
+        if let Special(native @ (NInt | NUInt)) = offset.ty {
+            let wide = if native == NInt { Int64 } else { UInt64 };
+            *offset = self.convert(core::mem::replace(offset, error_expr()), &Special(wide));
+        }
+        if self.checked_context && matches!(offset.native_offset(), Some((_, false))) {
+            *offset = BoundExpr {
+                ty: offset.ty.clone(),
+                kind: BoundExprKind::Checked(Box::new(core::mem::replace(offset, error_expr()))),
+            };
+        }
+    }
+
+    fn prepare_native_binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: &mut BoundExpr,
+        right: &mut BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        use crate::conversion::nullable_underlying;
+        use crate::native_integer::{is_native_pair, native_promotion};
+        use BinaryOperator as Op;
+        if matches!(operator, Op::LogicalAnd | Op::LogicalOr) {
+            return None;
+        }
+        if matches!(operator, Op::Add | Op::Subtract) && matches!(left.ty, TypeSymbol::Pointer(_)) {
+            self.promote_native_offset(right);
+            return None;
+        }
+        if operator == Op::Add && matches!(right.ty, TypeSymbol::Pointer(_)) {
+            self.promote_native_offset(left);
+            return None;
+        }
+        let underlying = |ty: &TypeSymbol| as_special(nullable_underlying(ty).unwrap_or(ty));
+        let mut first = underlying(&left.ty)?;
+        let mut second = underlying(&right.ty)?;
+        if !is_native_pair(first, second) {
+            return None;
+        }
+        let shift = matches!(operator, Op::LeftShift | Op::RightShift);
+        if !shift && first.is_integral() && second.is_integral() {
+            if first == SpecialType::NUInt {
+                second = self.adjust_native_constant(right, second);
+            } else if second == SpecialType::NUInt {
+                first = self.adjust_native_constant(left, first);
+            }
+        }
+        if let Some(result) = self.bind_native_null(operator, left, right, span) {
+            return Some(result);
+        }
+        if shift {
+            if !matches!(left.ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt)) {
+                return None;
+            }
+            let ty = binary_result_type(self, operator, &left.ty, &right.ty)?;
+            return Some(self.binary_node(
+                operator,
+                core::mem::replace(left, error_expr()),
+                core::mem::replace(right, error_expr()),
+                ty,
+            ));
+        }
+        if !first.is_integral() || !second.is_integral() {
+            return None;
+        }
+        let promoted = native_promotion(first, second);
+        if operator == Op::Modulo
+            && promoted == Some(SpecialType::NInt)
+            && let (Some(x), Some(y)) =
+                (self.constant_integral_value(left), self.constant_integral_value(right))
+            && crate::integral_constant::native_remainder_overflows(x, y)
+        {
+            self.report_constant_overflow(x / y, &TypeSymbol::Special(SpecialType::NInt), false, span);
+        }
+        if promoted.is_some()
+            || matches!(operator, Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor)
+        {
+            return None;
+        }
+        self.report(Diagnostic::new(
+            DiagnosticKind::AmbiguousBinaryOperator {
+                operator: operator_symbol(operator).into(),
+                left: left.ty.to_string().into(),
+                right: right.ty.to_string().into(),
+            },
+            span,
+        ));
+        // Flow analysis still needs both reads when the operation is ambiguous.
+        let left = core::mem::replace(left, error_expr());
+        let right = core::mem::replace(right, error_expr());
+        Some(Self::spilling(error_expr(), alloc::vec![left, right]))
+    }
+
     /// Binds `left op right` after [`Binder::bind_binary`] supplies the operands.
     /// In C# 1-7.3, user-defined operators precede predefined operators (ECMA-334 2nd ed 14.2.4;
     /// 4th ed 14.2.4; C# 3.0 spec, 7.2.4; C# 4.0 spec, 7.3.4; ECMA-334 5th ed 12.4.5;
     /// 6th ed 11.4.5; 7th ed 12.4.5). `bind_contextual_delegate_equality` applies the
     /// version's delegate applicability rules before `bind_delegate_equality` lowers
     /// the selected operator to a call.
+    /// `CS0019` for a binary operator one of whose operands is a method group that no rule before this point
+    /// converted to a delegate. A method group is not a value (ECMA-334 2nd ed 14.1, Expression classifications), so
+    /// no operator applies to it, and the message names its type `method group`, as csc's does. An operand that
+    /// already failed has reported its own error, so nothing more is said then.
+    fn method_group_operand(
+        &mut self,
+        operator: BinaryOperator,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        let is_group = |operand: &BoundExpr| matches!(operand.kind, BoundExprKind::MethodGroup { .. });
+        if !is_group(left) && !is_group(right) {
+            return None;
+        }
+        if [left, right].iter().any(|operand| operand.ty.is_error() && !is_group(operand)) {
+            return Some(error_expr());
+        }
+        let string = TypeSymbol::Special(SpecialType::String);
+        if operator == BinaryOperator::Add
+            && self.language_version >= LanguageVersion::CSharp10
+            && (left.ty == string || right.ty == string)
+            && [left, right].iter().any(|operand| self.has_natural_function_type(operand))
+        {
+            return None;
+        }
+        let name = |operand: &BoundExpr| -> Box<str> {
+            if is_group(operand) {
+                "method group".into()
+            } else {
+                operand.ty.to_string().into()
+            }
+        };
+        self.report(Diagnostic::new(
+            DiagnosticKind::OperatorNotApplicable {
+                operator: operator_symbol(operator).into(),
+                left: name(left),
+                right: name(right),
+            },
+            span,
+        ));
+        Some(error_expr())
+    }
+
+    /// Whether `group` is a method group with a natural function type, as C# 10 gives one: a group of one method that
+    /// takes no type argument, or a local function (C# 10.0 proposal, Lambda improvements, Natural (function) type).
+    fn has_natural_function_type(&self, group: &BoundExpr) -> bool {
+        let BoundExprKind::MethodGroup { receiver, name, .. } = &group.kind else {
+            return false;
+        };
+        if let Some(id) = crate::local_function::LocalFunctionId::from_reference_name(name) {
+            return self
+                .local_functions
+                .iter()
+                .any(|function| function.id == id && function.method.type_parameters.is_empty());
+        }
+        let walk = self.receiver_member_walk(&receiver.ty);
+        let mut methods = self
+            .invocable_method_tiers(&receiver.ty, name, walk)
+            .into_iter()
+            .flat_map(|(_, tier)| tier);
+        matches!((methods.next(), methods.next()), (Some(method), None) if method.type_parameters.is_empty())
+    }
+
     fn bind_binary_operands(
         &mut self,
         operator: BinaryOperator,
@@ -13142,6 +16532,9 @@ impl Binder {
             if let Some(bound) = self.bind_nullable_null_comparison(operator, &left, &right, span) {
                 return bound;
             }
+        }
+        if let Some(bound) = self.prepare_native_binary(operator, &mut left, &mut right, span) {
+            return bound;
         }
         if let Some(bound) = self.bind_lifted_binary(operator, left.clone(), right.clone(), span) {
             return bound;
@@ -13238,6 +16631,9 @@ impl Binder {
             {
                 return self.bind_delegate_combination(operator, left, right, result);
             }
+        }
+        if let Some(bound) = self.method_group_operand(operator, &left, &right, span) {
+            return bound;
         }
         let (left, right) = self.adjust_binary_constant(operator, left, right);
         let enum_operator = if left.ty.is_error() || right.ty.is_error() {
@@ -13367,6 +16763,15 @@ impl Binder {
             return;
         };
         let (min, max) = match target {
+            SpecialType::NInt | SpecialType::NUInt => {
+                if !crate::integral_constant::fits(value, *target) {
+                    self.report(Diagnostic::new(
+                        DiagnosticKind::NativeOperationMayOverflow(ty.to_string().into()),
+                        span,
+                    ));
+                }
+                return;
+            }
             SpecialType::SByte if enum_arithmetic => (i128::from(i8::MIN), i128::from(i8::MAX)),
             SpecialType::Byte if enum_arithmetic => (0, i128::from(u8::MAX)),
             SpecialType::Int16 if enum_arithmetic => (i128::from(i16::MIN), i128::from(i16::MAX)),
@@ -13440,12 +16845,15 @@ impl Binder {
         (left, right)
     }
 
-    /// A string-concatenation operand in `String.Concat` argument form: a string stays a
-    /// string; any other type becomes `object` (a value type boxes), so concatenation
-    /// uses the `Concat(object, object)` overload and calls the operand's `ToString`.
+    /// Prefer the conversion to string over boxing for concatenation
+    /// (ECMA-334 2nd ed 14.7.4, Addition operator, and 14.4.2.3, Better
+    /// conversion). An operand passed as object uses its ToString method.
     fn to_concat_operand(&self, operand: BoundExpr) -> BoundExpr {
-        if matches!(operand.ty, TypeSymbol::Special(SpecialType::String)) {
+        let string = TypeSymbol::Special(SpecialType::String);
+        if operand.ty == string {
             operand
+        } else if matches!(self.implicit_user_conversion(&operand, &string), Ok(Some(_))) {
+            self.convert(operand, &string)
         } else {
             self.convert(operand, &TypeSymbol::Special(SpecialType::Object))
         }
@@ -13610,6 +17018,139 @@ impl Binder {
         Some(Self::spilling(assignment, spilled))
     }
 
+    /// Compare candidates before unwrapping the operands. A declared
+    /// nullable parameter receives the null value, while a lifted operator
+    /// skips its call (ECMA-334 4th ed 14.2.7, Lifted operators). On a tie
+    /// the declared form wins (ECMA-334 4th ed 14.4.2.2, Better function member).
+    fn bind_nullable_operator(
+        &mut self,
+        operator: BinaryOperator,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        use crate::conversion::nullable_underlying;
+        if matches!(operator, BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr)
+            || (nullable_underlying(&left.ty).is_none() && nullable_underlying(&right.ty).is_none())
+            || left.ty.is_error() || right.ty.is_error()
+        {
+            return None;
+        }
+        let name = operator.overload_method_name()?;
+        let owners = [&left.ty, &right.ty].map(|ty| nullable_underlying(ty).unwrap_or(ty));
+        let owners = if owners[0] == owners[1] { &owners[..1] } else { &owners[..] };
+        let chains: Vec<_> = owners.iter().copied()
+            .filter(|ty| !matches!(ty, TypeSymbol::Special(_))
+                && matches!(self.declared_kind(ty), Some(TypeKind::Class | TypeKind::Struct)))
+            .map(|ty| (ty, self.methods_in_chain_walk(ty, name, Some(2))))
+            .collect();
+        if chains.iter().flat_map(|(_, chain)| chain.iter().flatten()).any(|method| {
+            method.signature_parameter_modes().any(|mode| mode == ParameterMode::In)
+        }) {
+            return None;
+        }
+        let mut candidates: Vec<(TypeSymbol, Judged<'_>)> = Vec::new();
+        for (owner, chain) in &chains {
+            for tier in chain {
+                let mut found = false;
+                for method in tier {
+                    for form in self.applicable_operator_forms(operator, method, left, right) {
+                        found = true;
+                        let declaring = self.operator_declaring_type(owner, method);
+                        if !candidates.iter().any(|(ty, other)| *ty == declaring
+                            && same_declared_signature(other.method, method) && other.types == form.types)
+                        {
+                            candidates.push((declaring, form));
+                        }
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let arguments = [left.ty.clone(), right.ty.clone()];
+        let best = candidates.iter().find(|(_, candidate)| {
+            candidates.iter().all(|(_, other)| {
+                if candidate.types == other.types && candidate.method.parameters != other.method.parameters {
+                    return candidate.types == candidate.method.parameters;
+                }
+                core::ptr::eq(candidate, other)
+                    || candidate.is_better_than(self, other, &arguments, self.language_version)
+            })
+        });
+        let Some((declaring, best)) = best else {
+            self.report(Diagnostic::new(
+                DiagnosticKind::AmbiguousCall { method: name.into() }, span,
+            ));
+            return Some(error_expr());
+        };
+        let method = best.method;
+        let reference = MethodReference {
+            declaring_type: declaring.clone(),
+            name: name.into(),
+            parameters: method.parameters.clone(),
+            return_type: method.return_type.clone(),
+            is_static: true,
+            is_vararg: false,
+            instantiation: None,
+            declaring_instantiation: self.chosen_declaring_instantiation(declaring, method, None),
+        };
+        let mut operand = |value: &BoundExpr, index: usize| {
+            if value.ty == method.parameters[index] {
+                value.clone()
+            } else {
+                self.apply_conversion(value.clone(), &best.types[index], span)
+            }
+        };
+        let left = operand(left, 0);
+        let right = operand(right, 1);
+        if best.types != method.parameters {
+            return self.apply_lifted_binary(operator, left, right, span, Some(reference));
+        }
+        Some(BoundExpr {
+            ty: reference.return_type.clone(),
+            kind: BoundExprKind::Call {
+                callee: Box::new(error_expr()),
+                arguments: alloc::vec![left, right],
+                method: Some(reference),
+            },
+        })
+    }
+
+    fn applicable_operator_forms<'a>(
+        &self,
+        operator: BinaryOperator,
+        method: &'a MethodSymbol,
+        left: &BoundExpr,
+        right: &BoundExpr,
+    ) -> impl Iterator<Item = Judged<'a>> {
+        use BinaryOperator as Op;
+        let declared = (self.assignable(left, &method.parameters[0])
+            && self.assignable(right, &method.parameters[1]))
+            .then(|| Judged {
+                method,
+                types: method.parameters.clone(),
+                normal: true,
+                parameter_order: alloc::vec![0, 1],
+                used: 2,
+                defaulted: false,
+            });
+        // Only a comparison returning bool has a lifted form (ECMA-334
+        // 4th ed 14.2.7, Lifted operators). An ineligible form could
+        // otherwise hide an overload with a nullable parameter.
+        let lifted = match operator {
+            Op::Equal | Op::NotEqual | Op::LessThan | Op::GreaterThan
+            | Op::LessThanOrEqual | Op::GreaterThanOrEqual
+                if method.return_type != TypeSymbol::Special(SpecialType::Boolean) => None,
+            _ => self.lifted_binary_candidate(method, left, right),
+        };
+        declared.into_iter().chain(lifted)
+    }
+
     /// Resolves a binary operator using the candidates supplied by both operands
     /// (ECMA-334 2nd ed 14.2.4, Binary operator overload resolution).
     fn bind_user_binary_operator(
@@ -13619,12 +17160,39 @@ impl Binder {
         right: &BoundExpr,
         span: Span,
     ) -> Option<BoundExpr> {
+        if let Some(call) = self.bind_nullable_operator(operator, left, right, span) {
+            return Some(call);
+        }
         let bitwise = match operator {
             BinaryOperator::LogicalAnd => Some(BinaryOperator::BitwiseAnd),
             BinaryOperator::LogicalOr => Some(BinaryOperator::BitwiseOr),
             _ => None,
         };
-        let name = bitwise.unwrap_or(operator).overload_method_name()?;
+        let Ok((reference, lifted)) = self.resolve_binary_operator(
+            bitwise.unwrap_or(operator), left, right, span, bitwise.is_some(), false,
+        )? else {
+            return Some(error_expr());
+        };
+        if let Some(bitwise) = bitwise {
+            return Some(self.bind_conditional_logical_call(bitwise, reference, lifted, left, right, span));
+        }
+        Some(self.bind_binary_operator_call(operator, reference, left, right, span))
+    }
+
+    /// Compare the declared and lifted forms before unwrapping nullable operands.
+    /// The selected method keeps its input parameters by reference even though
+    /// overload resolution compares their element types (ECMA-334 7th ed
+    /// 12.4.6, Candidate user-defined operators, and 12.6.4.2, Applicable function member).
+    fn resolve_binary_operator(
+        &mut self,
+        operator: BinaryOperator,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+        compare_lifted: bool,
+        inputs_only: bool,
+    ) -> Option<Result<(MethodReference, bool), ()>> {
+        let name = operator.overload_method_name()?;
         let argument_types = [left.ty.clone(), right.ty.clone()];
         let method_group_arguments = [left, right].iter()
             .any(|operand| matches!(operand.kind, BoundExprKind::MethodGroup { .. }))
@@ -13642,7 +17210,7 @@ impl Binder {
         // C# 4.0 spec, 7.3.4-7.3.5, ECMA-334 5th ed 12.4.5-12.4.6,
         // 6th ed 11.4.5-11.4.6, 7th ed 12.4.5-12.4.6).
         let owners = argument_types.each_ref().map(|ty| {
-            if bitwise.is_some() {
+            if compare_lifted {
                 crate::conversion::nullable_underlying(ty).unwrap_or(ty)
             } else {
                 ty
@@ -13652,22 +17220,40 @@ impl Binder {
         let chains: Vec<_> = owners.iter()
             .map(|owner| self.methods_in_chain_walk(owner, name, Some(2)))
             .collect();
+        let has_inputs = chains.iter().flatten().flatten().any(|method| {
+            method.signature_parameter_modes().any(|mode| mode == ParameterMode::In)
+        });
+        if inputs_only && !has_inputs {
+            return None;
+        }
+        let facts = has_inputs.then(|| [self.argument_constant(left), self.argument_constant(right)]);
+        let facts = facts.as_ref().map_or(&[][..], |pair| &pair[..]);
         let mut candidates: Vec<(TypeSymbol, Judged<'_>)> = Vec::new();
         for (owner, chain) in owners.iter().zip(&chains) {
             for tier in chain {
-                let mut applicable = tier.iter().flat_map(|method| {
+                let operators = tier.iter().filter(|method| !has_writable_operator_parameter(method));
+                let mut applicable = operators.flat_map(|method| {
                     let declared = if let Some(arguments) = &method_group_arguments {
                         self.judge_method_group_call(method, arguments, &[None, None], &[])
                     } else if is_applicable_at(
-                        self, method, &argument_types, &[], self.language_version,
+                        self, method, &argument_types, facts, self.language_version,
                     ) {
                         Some(Judged::positional(
-                            self, method, &argument_types, &[], self.language_version,
+                            self, method, &argument_types, facts, self.language_version,
                         ))
                     } else {
                         None
                     };
-                    let lifted = bitwise.and_then(|_| self.lifted_logical_candidate(method, left, right));
+                    let lifted = if compare_lifted
+                        && (!matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual
+                            | BinaryOperator::LessThan | BinaryOperator::LessThanOrEqual
+                            | BinaryOperator::GreaterThan | BinaryOperator::GreaterThanOrEqual)
+                            || method.return_type == TypeSymbol::Special(SpecialType::Boolean))
+                    {
+                        self.lifted_binary_candidate(method, left, right)
+                    } else {
+                        None
+                    };
                     declared.into_iter().chain(lifted)
                 }).peekable();
                 if applicable.peek().is_none() {
@@ -13675,8 +17261,12 @@ impl Binder {
                 }
                 for candidate in applicable {
                     let declaring = self.operator_declaring_type(owner, candidate.method);
+                    // Both operands can reach one declaration, which counts once. Two operators of
+                    // a constructed type with the same parameter types are two declarations, which
+                    // their declared parameter types tell apart.
                     if !candidates.iter().any(|(ty, other)| {
                         *ty == declaring && other.method.parameters == candidate.method.parameters
+                            && other.method.declaration_parameters() == candidate.method.declaration_parameters()
                             && other.types == candidate.types
                     }) {
                         candidates.push((declaring, candidate));
@@ -13688,19 +17278,22 @@ impl Binder {
         if candidates.is_empty() {
             return None;
         }
+        let lifted = |candidate: &Judged<'_>| {
+            candidate.types.iter().ne(candidate.method.parameters.iter().map(input_element))
+        };
         let best = candidates.iter().find(|(_, candidate)| {
             candidates.iter().all(|(_, other)| {
-                if bitwise.is_some() && candidate.types == other.types
-                    && candidate.method.parameters != other.method.parameters
+                if compare_lifted && candidate.types == other.types
+                    && lifted(candidate) != lifted(other)
                 {
                     // Equal parameter lists favor the declared operator over a lifted form
                     // (ECMA-334 4th ed 14.4.2.2, Better function member).
-                    return candidate.types == candidate.method.parameters;
+                    return !lifted(candidate);
                 }
                 core::ptr::eq(candidate, other) || match &method_group_arguments {
                     Some(arguments) => self.better_method_group_call(candidate, other, arguments),
                     None => candidate.is_better_than(
-                        &self.model, other, &argument_types, self.language_version,
+                        self, other, &argument_types, self.language_version,
                     ),
                 }
             })
@@ -13709,12 +17302,11 @@ impl Binder {
             self.report(Diagnostic::new(
                 DiagnosticKind::AmbiguousCall { method: name.into() }, span,
             ));
-            return Some(error_expr());
+            return Some(Err(()));
         };
         let declaring_type = declaring_type.clone();
         let method = best.method.clone();
-        let declaring_instantiation =
-            self.declaring_instantiation_of(&declaring_type, name, &method.parameters);
+        let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &method, None);
         let reference = MethodReference {
             declaring_type,
             name: name.into(),
@@ -13725,10 +17317,17 @@ impl Binder {
             instantiation: None,
             declaring_instantiation,
         };
-        if let Some(bitwise) = bitwise {
-            let lifted = best.types != reference.parameters;
-            return Some(self.bind_conditional_logical_call(bitwise, reference, lifted, left, right, span));
-        }
+        Some(Ok((reference, lifted(best))))
+    }
+
+    fn bind_binary_operator_call(
+        &mut self,
+        operator: BinaryOperator,
+        reference: MethodReference,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> BoundExpr {
         // Binary operator overload resolution selects the operator, and each operand
         // converts to its parameter type (ECMA-334 2nd ed 14.2.4, 14.4.1;
         // 4th ed 14.2.4, 14.4.1; C# 3.0 spec, 7.2.4, 7.4.1;
@@ -13738,24 +17337,26 @@ impl Binder {
         // decimal conversion. Passing int32 directly to a decimal parameter violates
         // the call's stack requirements (ECMA-335 1st ed III.3.19; 4th ed III.3.19).
         // An operand already of the parameter type needs no conversion instruction.
-        self.check_assignable(left, &reference.parameters[0], span);
-        self.check_assignable(right, &reference.parameters[1], span);
+        self.check_assignable(left, input_element(&reference.parameters[0]), span);
+        self.check_assignable(right, input_element(&reference.parameters[1]), span);
+        self.warn_operator_input(left, &reference.parameters[0], span);
+        self.warn_operator_input(right, &reference.parameters[1], span);
         let left_arg = self.convert(left.clone(), &reference.parameters[0]);
         let right_arg = self.convert(right.clone(), &reference.parameters[1]);
         if is_decimal(&reference.declaring_type)
             && let Some(bound) =
                 self.bind_decimal_constant_binary(operator, &left_arg, &right_arg, span)
         {
-            return Some(bound);
+            return bound;
         }
-        Some(BoundExpr {
+        BoundExpr {
             ty: reference.return_type.clone(),
             kind: BoundExprKind::Call {
                 callee: Box::new(error_expr()),
                 arguments: alloc::vec![left_arg, right_arg],
                 method: Some(reference),
             },
-        })
+        }
     }
 
     /// Applies the version's delegate equality restrictions. Among C# 1-7.3, only C# 2
@@ -14098,7 +17699,7 @@ impl Binder {
         input: &TypeSymbol,
         method: MethodReference,
     ) -> Option<UserConversion> {
-        let parameter = &method.parameters[0];
+        let parameter = input_element(&method.parameters[0]);
         let result = &method.return_type;
         let integral = matches!(result, TypeSymbol::Special(s) if is_integral(*s));
         let nullable = self.language_version >= LanguageVersion::CSharp4
@@ -14382,7 +17983,42 @@ impl Binder {
     /// (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18; C# 4.0 spec, 7.19;
     /// ECMA-334 5th ed 12.20; 6th ed 11.20; 7th ed 12.23, covering C# 1-7.3).
     pub fn constant_value(&self, expr: &BoundExpr) -> Option<Literal> {
-        constant_value(expr, &self.model)
+        self.parameter_default_constant(expr).or_else(|| constant_value(expr, &self.model))
+    }
+
+    pub(crate) fn check_parameter_constant(&mut self, name: &str, ty: &TypeSymbol, span: Span) {
+        self.report(Diagnostic::new(
+            DiagnosticKind::TypeParameterConstant { name: name.into(), ty: ty.to_string().into() },
+            span,
+        ));
+    }
+
+    /// The binder knows the constraints on each parameter in scope.
+    /// A reference-constrained default is a null constant (ECMA-334
+    /// 4th ed 14.16, Constant expressions). The comparison can itself
+    /// be constant from ECMA-334 5th ed 12.20, Constant expressions.
+    pub(crate) fn parameter_default_constant(&self, expr: &BoundExpr) -> Option<Literal> {
+        let is_default = |value: &BoundExpr| {
+            matches!(&look_through_conversions(value).kind, BoundExprKind::DefaultValue(ty)
+                if self.is_bare_type_parameter(ty) && self.known_to_be_reference_type(ty))
+        };
+        if is_default(expr) {
+            return Some(Literal::Null);
+        }
+        if self.language_version >= LanguageVersion::CSharp5
+            && let BoundExprKind::Binary { operator, left, right, .. } = &expr.kind
+            && matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+        {
+            let is_null = |value: &BoundExpr| {
+                matches!(look_through_conversions(value).kind, BoundExprKind::Literal(Literal::Null))
+            };
+            if (is_default(left) && (is_null(right) || is_default(right)))
+                || (is_default(right) && is_null(left))
+            {
+                return Some(Literal::Boolean(*operator == BinaryOperator::Equal));
+            }
+        }
+        None
     }
 
     /// An integral constant's low 64 bits, with enum operations evaluated at their underlying type.
@@ -14489,6 +18125,41 @@ impl Binder {
         self.apply_conversion(operand, parameter, span)
     }
 
+    fn check_native_unary(
+        &mut self,
+        operator: UnaryOperator,
+        operand: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        if operator != UnaryOperator::Minus {
+            return None;
+        }
+        if crate::conversion::nullable_underlying(&operand.ty)
+            == Some(&TypeSymbol::Special(SpecialType::NUInt))
+        {
+            self.report(Diagnostic::new(
+                DiagnosticKind::AmbiguousUnaryOperator {
+                    operator: "-".into(),
+                    operand: operand.ty.to_string().into(),
+                },
+                span,
+            ));
+            return Some(error_expr());
+        }
+        // Negating the smallest 32-bit signed constant overflows only on
+        // a 32-bit target. Keep the checked subtraction until the target
+        // width is known (C# 9.0 proposal, Native-sized integers, Constants).
+        if self.checked_context
+            && operand.ty == TypeSymbol::Special(SpecialType::NInt)
+            && let Some(value) = self.constant_integral_value(operand)
+            && !crate::integral_constant::fits(-value, SpecialType::NInt)
+        {
+            self.report_constant_overflow(-value, &operand.ty, false, span);
+            return Some(self.checked_negation(operand.clone(), operand.ty.clone()));
+        }
+        None
+    }
+
     fn bind_unary(
         &mut self,
         operator: UnaryOperator,
@@ -14502,6 +18173,12 @@ impl Binder {
         }
         let before_operand = self.diagnostic_count();
         let mut operand = self.bind_expression(operand_expr);
+        if let Some(step) = self.bind_range_step(ranges::Step::Prefix(operator), &mut operand, operand_expr, before_operand, span) {
+            return step;
+        }
+        if let Some(bound) = self.check_native_unary(operator, &operand, span) {
+            return bound;
+        }
         if matches!(
             operator,
             UnaryOperator::PreIncrement | UnaryOperator::PreDecrement
@@ -14512,6 +18189,9 @@ impl Binder {
         if matches!(operator, UnaryOperator::PreIncrement | UnaryOperator::PreDecrement) {
             let name = if operator == UnaryOperator::PreIncrement { "op_Increment" } else { "op_Decrement" };
             if let Some(bound) = self.bind_indexer_step(&operand, name, false, span, operand_expr.span) {
+                return bound;
+            }
+            if let Some(bound) = self.lower_input_step(&operand, name, false, span) {
                 return bound;
             }
             if let Some(method) = self.explicit_nullable_step(&operand.ty, name) {
@@ -14572,6 +18252,23 @@ impl Binder {
         // C# 4.0 spec, 7.3.7; ECMA-334 5th ed 12.4.8; 6th ed 11.4.8; 7th ed 12.4.8.
         if let Some(bound) = self.bind_lifted_unary(operator, operand.clone(), span) {
             return bound;
+        }
+        // A method group is not a value, so no unary operator applies to it (ECMA-334 2nd ed 14.1, Expression
+        // classifications), and the message names its type `method group`, as csc's does.
+        if matches!(operand.kind, BoundExprKind::MethodGroup { .. })
+            && matches!(
+                operator,
+                UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not | UnaryOperator::Complement
+            )
+        {
+            self.diagnostics.push(Diagnostic::new(
+                DiagnosticKind::UnaryOperatorNotApplicable {
+                    operator: unary_operator_symbol(operator).into(),
+                    operand: "method group".into(),
+                },
+                span,
+            ));
+            return error_expr();
         }
         let ty = if operand.ty.is_error() {
             TypeSymbol::Error
@@ -14705,16 +18402,20 @@ impl Binder {
     /// the underlying type supplies the candidates (ECMA-334 4th ed 14.2.5, Candidate
     /// user-defined operators).
     fn bind_user_unary_operator(
-        &self,
+        &mut self,
         name: &str,
         operand: &BoundExpr,
     ) -> Result<Option<BoundExpr>, ()> {
         let owner = crate::conversion::nullable_underlying(&operand.ty).unwrap_or(&operand.ty);
         let candidates = self.unary_operators_in_chain(owner, name);
         match resolve_overload(
-            self, &candidates, core::slice::from_ref(&operand.ty), &[], &[], self.language_version,
+            self, &candidates, core::slice::from_ref(&operand.ty),
+            &[ArgumentConstant::default()], &[], self.language_version,
         ) {
             OverloadResult::Resolved(method) => {
+                if let Some(span) = self.volatile_read.take() {
+                    self.warn_operator_input(operand, &method.parameters[0], span);
+                }
                 Ok(Some(self.unary_operator_call(owner, method, operand.clone())))
             }
             OverloadResult::Ambiguous => Err(()),
@@ -14746,7 +18447,7 @@ impl Binder {
         let best = applicable.iter().find(|&candidate| {
             applicable.iter().all(|other| {
                 candidate == other
-                    || better_operand_conversion(&self.model, source, candidate, other, self.language_version)
+                    || better_operand_conversion(self, source, candidate, other, self.language_version)
                         == Better::First
             })
         });
@@ -14760,8 +18461,7 @@ impl Binder {
         operand: BoundExpr,
     ) -> BoundExpr {
         let declaring_type = self.operator_declaring_type(owner, &method);
-        let declaring_instantiation =
-            self.declaring_instantiation_of(&declaring_type, &method.name, &method.parameters);
+        let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &method, None);
         let argument = self.convert(operand, &method.parameters[0]);
         BoundExpr {
             ty: method.return_type.clone(),
@@ -14803,6 +18503,9 @@ impl Binder {
         }
         let before_operand = self.diagnostic_count();
         let mut operand = self.bind_expression(operand_expr);
+        if let Some(step) = self.bind_range_step(ranges::Step::Postfix(operator), &mut operand, operand_expr, before_operand, span) {
+            return step;
+        }
         if !self.check_step_operand(&mut operand, operand_expr, before_operand) {
             return error_expr();
         }
@@ -14811,6 +18514,9 @@ impl Binder {
             PostfixOperator::Decrement => "op_Decrement",
         };
         if let Some(bound) = self.bind_indexer_step(&operand, step_name, true, span, operand_expr.span) {
+            return bound;
+        }
+        if let Some(bound) = self.lower_input_step(&operand, step_name, true, span) {
             return bound;
         }
         let mut resolved_step = self.explicit_nullable_step(&operand.ty, step_name)
@@ -14905,6 +18611,7 @@ impl Binder {
             BoundExprKind::Postfix { operand, .. } => (operand, true),
             _ => return step,
         };
+        self.prepare_property_update(operand);
         let Some(target) = self.auto_property_step_store(operand) else {
             return step;
         };
@@ -14938,6 +18645,20 @@ impl Binder {
         Self::spilling(Self::spilling(result, alloc::vec![address]), alloc::vec![read])
     }
 
+    /// The sequence can save the receiver before the indices as well as
+    /// input addresses and other arguments in source order.
+    fn input_indexer_step<'a>(&self, operand: &'a BoundExpr) -> (&'a BoundExpr, &'a [BoundExpr]) {
+        if let BoundExprKind::Sequence { spilled, value } = &operand.kind
+            && let BoundExprKind::Call { callee, method: Some(getter), .. } = &value.kind
+            && (getter.parameters.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_)))
+                || self.readonly_indexer_receiver(callee, spilled))
+            && self.is_indexer_read(getter)
+        {
+            return (value, spilled);
+        }
+        (operand, &[])
+    }
+
     /// Saves the receiver and indices for both accessor calls. Postfix returns the getter's
     /// value and prefix returns the value passed to the setter (ECMA-334 2nd ed 14.5.9,
     /// Postfix increment and decrement operators, and 14.6.5, Prefix increment and decrement
@@ -14950,6 +18671,7 @@ impl Binder {
         span: Span,
         operand_span: Span,
     ) -> Option<BoundExpr> {
+        let (operand, saved) = self.input_indexer_step(operand);
         if let BoundExprKind::Sequence { spilled, value } = &operand.kind {
             // Keep the source-order evaluation around the whole step. The step
             // captures the receiver and indices before it reads the element.
@@ -14973,8 +18695,11 @@ impl Binder {
         {
             return Some(error_expr());
         }
+        let input = self.input_step_operator(ty, step_name);
         let mut parameter = ty.clone();
-        let operator = if let Some(method) = self.explicit_nullable_step(ty, step_name) {
+        let operator = if input.is_some() {
+            None
+        } else if let Some(method) = self.explicit_nullable_step(ty, step_name) {
             Some(method)
         } else if as_special(ty).is_some_and(SpecialType::is_numeric)
             || self.is_enum_type(ty)
@@ -15002,11 +18727,51 @@ impl Binder {
         let Some(setter) = self.paired_indexer_setter(receiver, getter, operand_span) else {
             return Some(error_expr());
         };
-        let mut captures = Vec::new();
-        let receiver = self.spill_named_receiver((**receiver).clone(), &mut captures);
-        let indices: Vec<_> = arguments.iter()
-            .map(|index| Self::spill_named_operand(index.clone(), &mut captures))
-            .collect();
+        let mut prefix = Vec::new();
+        let mut captures = saved.to_vec();
+        let capture_indices = |slots: &mut Vec<BoundExpr>| {
+            arguments.iter().map(|index| Self::spill_named_operand(index.clone(), slots)).collect()
+        };
+        let (mut receiver, indices) = if saved.is_empty() {
+            let receiver = if self.copy_indexer_receiver(receiver) {
+                Self::spill_named_operand((**receiver).clone(), &mut captures)
+            } else {
+                self.pass_saved_receiver((**receiver).clone(), &mut captures)
+            };
+            (receiver, capture_indices(&mut captures))
+        } else if let Some(original) = Self::saved_indexer_receiver(receiver, saved)
+            && self.copy_indexer_receiver(original)
+        {
+            // Keep the receiver in its original slot so reordered indices
+            // still refer to the temporaries that hold their values.
+            captures[0] = original.clone();
+            // If the getter saved only its receiver, the indices still
+            // need slots of their own for the setter to reuse.
+            let indices = if saved.len() == 1 { capture_indices(&mut captures) } else { arguments.clone() };
+            (BoundExpr { kind: BoundExprKind::Temp(0), ty: original.ty.clone() }, indices)
+        } else if self.copy_indexer_receiver(receiver) {
+            // Both accessors use the same receiver and indices (ECMA-334
+            // 2nd ed 14.5.9, Postfix increment and decrement operators, and
+            // 14.6.5, Prefix increment and decrement operators). Save the
+            // field before the indices run, outside the named argument slots.
+            let copy = Self::spill_named_operand((**receiver).clone(), &mut prefix);
+            (Self::spill_named_operand(copy, &mut captures), arguments.clone())
+        } else {
+            ((**receiver).clone(), arguments.clone())
+        };
+        if postfix && self.language_version >= LanguageVersion::CSharp8
+            && matches!(receiver.kind, BoundExprKind::Temp(0))
+            && self.is_value_type(&receiver.ty) && !self.readonly_method(getter).receiver
+        {
+            // A readonly setter can have a mutable getter (C# 8.0 proposal,
+            // Readonly Instance Members, Design). Save the address of the
+            // copy so the setter sees any change the getter makes to it.
+            let original = core::mem::replace(&mut captures[0], error_expr());
+            captures[0] = self.indexer_copy_address(original);
+            receiver.kind = BoundExprKind::Dereference {
+                operand: Box::new(BoundExpr { kind: BoundExprKind::Temp(0), ty: captures[0].ty.clone() }),
+            };
+        }
         let read = BoundExpr {
             ty: operand.ty.clone(),
             kind: BoundExprKind::Call {
@@ -15022,8 +18787,10 @@ impl Binder {
                 method: Some(getter.clone()),
             },
         };
-        Some(Self::store_step(captures, read, postfix, |current| {
-            let value = if let Some(operator) = operator {
+        let step = Self::store_step(captures, read, postfix, |current| {
+            let value = if let Some(method) = input {
+                self.input_step_value(current, method, span)
+            } else if let Some(operator) = operator {
                 let argument = self.apply_conversion(current, &operator.parameters[0], span);
                 let call = BoundExpr {
                     ty: operator.return_type.clone(),
@@ -15038,7 +18805,130 @@ impl Binder {
                 self.predefined_step_value(current, &parameter, step_name, span)
             };
             self.indexer_assignment(receiver, setter, indices, value)
+        });
+        Some(Self::spilling(step, prefix))
+    }
+
+    /// A step can take the declaring type or its nullable form. Prefer an
+    /// applicable declared nullable parameter to a lifted one (ECMA-334 4th ed
+    /// 17.9.1, Unary operators, and 14.4.2.2, Better function member).
+    fn input_step_operator(&self, ty: &TypeSymbol, name: &str) -> Option<MethodSymbol> {
+        if ty.is_error() || as_special(ty).is_some() || matches!(ty, TypeSymbol::Pointer(_)) {
+            return None;
+        }
+        let underlying = crate::conversion::nullable_underlying(ty);
+        let mut candidates = self.unary_operators_in_chain(underlying.unwrap_or(ty), name);
+        let input = |method: &MethodSymbol| method.parameter_mode(0) == Some(ParameterMode::In);
+        if !candidates.iter().any(input) {
+            return None;
+        }
+        candidates.retain(|method| !has_writable_operator_parameter(method));
+        match resolve_overload(
+            self, &candidates, core::slice::from_ref(ty),
+            &[ArgumentConstant::default()], &[], self.language_version,
+        ) {
+            OverloadResult::Resolved(method) => input(&method).then_some(method),
+            _ => {
+                let element = underlying?;
+                candidates.into_iter().find(|method| {
+                    input(method) && input_element(&method.parameters[0]) == element
+                        && &method.return_type == element
+                })
+            }
+        }
+    }
+
+    fn input_step_value(&mut self, current: BoundExpr, method: MethodSymbol, span: Span) -> BoundExpr {
+        let ty = current.ty.clone();
+        let underlying = crate::conversion::nullable_underlying(&ty);
+        if let Some(element) = underlying
+            && element == input_element(&method.parameters[0])
+        {
+            return self.lifted_unary_value(current, span, |binder, value| {
+                binder.unary_operator_call(element, method, value)
+            }).unwrap_or_else(error_expr);
+        }
+        let call = self.unary_operator_call(underlying.unwrap_or(&ty), method, current);
+        if !self.converts(&call.ty, &ty) {
+            self.report_no_implicit_conversion(&call.ty, &ty, span);
+            return error_expr();
+        }
+        self.apply_conversion(call, &ty, span)
+    }
+
+    /// Capture the location once. Postfix passes the saved value to the
+    /// operator, while prefix can pass the captured variable itself
+    /// (ECMA-334 7th ed 12.8.15, Postfix increment and decrement operators,
+    /// 12.9.6, Prefix increment and decrement operators, and 12.6.2.3,
+    /// Run-time evaluation of argument lists).
+    fn lower_input_step(
+        &mut self,
+        operand: &BoundExpr,
+        step_name: &str,
+        postfix: bool,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        let method = self.input_step_operator(&operand.ty, step_name)?;
+        if !postfix {
+            self.warn_operator_input(operand, &method.parameters[0], span);
+        }
+        let mut captures = Vec::new();
+        let read = self.capture_compound_target(operand.clone(), &mut captures);
+        let target = self.auto_property_step_store(&read).unwrap_or_else(|| read.clone());
+        Some(Self::store_step(captures, read, postfix, |current| {
+            let value = self.input_step_value(current, method, span);
+            BoundExpr {
+                ty: operand.ty.clone(),
+                kind: BoundExprKind::Assignment {
+                    operator: AssignmentOperator::Assign,
+                    target: Box::new(target),
+                    value: Box::new(value),
+                    checked: self.checked_context,
+                },
+            }
         }))
+    }
+
+    /// Prefix and postfix steps select the same operator. A prefix step
+    /// yields the new value of the operand (ECMA-334 2nd ed 14.6.5,
+    /// Prefix increment and decrement operators).
+    fn bind_converting_prefix_step(
+        &mut self,
+        operand: &BoundExpr,
+        step: &str,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        let ty = &operand.ty;
+        let operator = match self.find_converting_step(ty, step) {
+            Ok(step) => step?.operator,
+            Err(kind) => {
+                self.report(Diagnostic::new(kind, span));
+                return Some(error_expr());
+            }
+        };
+        let mut captures = Vec::new();
+        let read = self.capture_compound_target(operand.clone(), &mut captures);
+        let target = self.auto_property_step_store(&read).unwrap_or_else(|| read.clone());
+        let argument = self.apply_conversion(read, &operator.parameters[0], span);
+        let call = BoundExpr {
+            ty: operator.return_type.clone(),
+            kind: BoundExprKind::Call {
+                callee: Box::new(error_expr()),
+                arguments: alloc::vec![argument],
+                method: Some(operator),
+            },
+        };
+        let value = self.apply_conversion(call, ty, span);
+        let assignment = BoundExpr {
+            kind: BoundExprKind::Assignment {
+                operator: AssignmentOperator::Assign,
+                target: Box::new(target),
+                value: Box::new(value),
+                checked: self.checked_context,
+            },
+            ty: ty.clone(),
+        };
+        Some(Self::spilling(assignment, captures))
     }
 
     fn bind_converted_step(
@@ -15048,6 +18938,9 @@ impl Binder {
         postfix: bool,
         span: Span,
     ) -> Option<BoundExpr> {
+        if !postfix && let Some(result) = self.bind_converting_prefix_step(operand, step_name, span) {
+            return Some(result);
+        }
         let parameter = self.predefined_step_parameter(operand, step_name, span)?;
         if parameter.is_error() {
             return Some(error_expr());
@@ -15130,7 +19023,7 @@ impl Binder {
             .map(|(index, capture)| BoundExpr {
                 kind: BoundExprKind::Temp(index as u32),
                 ty: match &capture.kind {
-                    BoundExprKind::Ref { .. } => TypeSymbol::ByRef(Box::new(capture.ty.clone())),
+                    BoundExprKind::Ref { operand, .. } => TypeSymbol::ByRef(Box::new(operand.ty.clone())),
                     _ => capture.ty.clone(),
                 },
             })
@@ -15161,8 +19054,7 @@ impl Binder {
             &method.parameters[0] == ty && &method.return_type == ty
         })?;
         let declaring_type = self.operator_declaring_type(underlying, &method);
-        let declaring_instantiation =
-            self.declaring_instantiation_of(&declaring_type, step, &method.parameters);
+        let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &method, None);
         Some(MethodReference {
             declaring_type,
             name: step.into(),
@@ -15216,8 +19108,7 @@ impl Binder {
                 self.user_conversion_result(ty, &method.parameters[0], "op_Implicit")?;
             }
             let declaring_type = self.operator_declaring_type(ty, &method);
-            let declaring_instantiation =
-                self.declaring_instantiation_of(&declaring_type, step, &method.parameters);
+            let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &method, None);
             let operator = MethodReference {
                 declaring_type,
                 name: step.into(),
@@ -15335,19 +19226,30 @@ impl Binder {
         when_true: &Expr,
         when_false: &Expr,
     ) -> BoundExpr {
+        self.bind_conditional_with_destination(condition, when_true, when_false, None)
+    }
+
+    fn bind_conditional_with_destination(
+        &mut self,
+        condition: &Expr,
+        when_true: &Expr,
+        when_false: &Expr,
+        destination: Option<&TypeSymbol>,
+    ) -> BoundExpr {
         let condition = self.bind_condition(condition);
-        let (true_arm, false_arm) = if self.language_version >= LanguageVersion::CSharp4
-            && lambda_through_parentheses(when_true).is_some()
-            && lambda_through_parentheses(when_false).is_none()
-        {
-            let right = self.bind_arm(when_false);
-            (self.bind_conditional_arm(when_true, &right), right)
-        } else {
-            let left = self.bind_arm(when_true);
-            let right = self.bind_conditional_arm(when_false, &left);
-            (left, right)
+        let true_arm = self.bind_conditional_arm(when_true);
+        let false_arm = self.bind_conditional_arm(when_false);
+        // Construct the other arm's type before converting the result, as in
+        // `object o = b ? new() : 42`. Use the destination when neither
+        // arm supplies a type that converts to it (C# 9.0 proposal,
+        // Target-typed new, Specification).
+        let natural = self.conditional_natural_type(&true_arm, &false_arm);
+        let result = match destination {
+            Some(target) => Some(natural.filter(|ty| self.converts(ty, target))
+                .unwrap_or_else(|| target.clone())),
+            None => natural,
         };
-        let (true_arm, false_arm, ty) = match self.conditional_natural_type(&true_arm, &false_arm) {
+        let (true_arm, false_arm, ty) = match result {
             Some(ty) => (
                 self.finish_arm(true_arm, when_true, &ty),
                 self.finish_arm(false_arm, when_false, &ty),
@@ -15372,18 +19274,47 @@ impl Binder {
         }
     }
 
-    /// A lambda can take its delegate type from the other operand of a conditional
-    /// (C# 4.0 spec, 7.14, Conditional operator).
-    fn bind_conditional_arm(&mut self, syntax: &Expr, other: &BoundExpr) -> BoundExpr {
-        if self.language_version >= LanguageVersion::CSharp4
-            && let Some(lambda) = lambda_through_parentheses(syntax)
-            && self.is_delegate_value(other)
-        {
-            return self
-                .bind_target_typed(lambda, &other.ty)
-                .expect("a lambda takes a target");
+    /// An anonymous function can take its type from the other operand (C# 4.0
+    /// spec, 7.14, Conditional operator). Keep its place until we know
+    /// whether that operand or the surrounding expression supplies the type.
+    fn bind_conditional_arm(&mut self, syntax: &Expr) -> BoundExpr {
+        let creation = self.language_version >= LanguageVersion::CSharp9
+            && (target_typed_creation(syntax)
+                || (names_a_tuple(syntax) && arguments::needs_creation_target(syntax)));
+        let method = self.language_version >= LanguageVersion::CSharp2 && anonymous_method(syntax).is_some();
+        if creation || method || (self.language_version >= LanguageVersion::CSharp3 && callback_value(syntax)) {
+            let name = if names_a_tuple(syntax) {
+                "tuple expression"
+            } else if creation {
+                "new()"
+            } else if method {
+                "anonymous method"
+            } else {
+                "lambda expression"
+            };
+            return BoundExpr {
+                kind: BoundExprKind::Error,
+                ty: TypeSymbol::Named([Box::from(name)].into()),
+            };
         }
         self.bind_arm(syntax)
+    }
+
+    /// Binds one arm of a switch expression as far as it binds without the type the whole will
+    /// have. A lambda or an anonymous method keeps its place, as it does in
+    /// a conditional, until the other arms' common type or the switch expression's target gives it
+    /// a delegate type (C# 8.0 proposal, Recursive pattern matching, the switch expression
+    /// conversion: each arm converts to that type).
+    fn bind_switch_arm(&mut self, syntax: &Expr) -> BoundExpr {
+        let name = match &without_parentheses(syntax).kind {
+            ExprKind::Lambda { .. } => "lambda expression",
+            ExprKind::AnonymousMethod { .. } => "anonymous method",
+            _ => return self.bind_arm(syntax),
+        };
+        BoundExpr {
+            kind: BoundExprKind::Error,
+            ty: TypeSymbol::Named([Box::from(name)].into()),
+        }
     }
 
     /// Binds one ARM of a conditional or of a switch expression as far as it binds without the
@@ -15434,6 +19365,10 @@ impl Binder {
     /// returns in C# 3.0 spec, 7.5.3, Parenthesized expressions, and ends again in C# 4.0 spec,
     /// 7.6.3, Parenthesized expressions.
     fn parenthesized_result(&mut self, inner: &Expr, value: BoundExpr, span: Span) -> BoundExpr {
+        if self.readonly_this(&value) {
+            let start = self.this_copy_span(inner.span).start;
+            self.parenthesized_this.insert((self.source_unit, span.start), start);
+        }
         if matches!(self.language_version, LanguageVersion::CSharp1 | LanguageVersion::CSharp3)
             && matches!(value.kind, BoundExprKind::MethodGroup { .. })
             && !matches!(
@@ -15469,7 +19404,11 @@ impl Binder {
             {
                 continue;
             }
-            if let Some(ty) = own_type(&typed.ty) && !ty.is_error() && self.assignable(other, &ty) {
+            if !is_callback_arm(&typed.ty)
+                && let Some(ty) = own_type(&typed.ty)
+                && !ty.is_error()
+                && self.assignable(other, &ty)
+            {
                 add_type_candidate(&mut candidates, &ty);
             }
         }
@@ -15534,6 +19473,14 @@ impl Binder {
     /// nested conditional or switch expression with none is finished here, where its syntax is in
     /// hand for the diagnostics that belong to it.
     fn finish_arm(&mut self, arm: BoundExpr, syntax: &Expr, ty: &TypeSymbol) -> BoundExpr {
+        if is_callback_arm(&arm.ty) {
+            if ty.is_error() {
+                return error_expr();
+            }
+            return arguments::CallTrials::default().with_nested_trials(self, |binder| {
+                binder.bind_tuple_element(syntax, ty, false)
+            });
+        }
         if matches!(arm.kind, BoundExprKind::MethodGroup { .. }) {
             return self.convert_at(arm, syntax, ty);
         }
@@ -15561,6 +19508,12 @@ impl Binder {
         if is_tuple_expression(&value.ty) {
             return self.finish_tuple_expression(value, syntax, target);
         }
+        if has_callback_arm(&value) {
+            if matches!(value.kind, BoundExprKind::SwitchExpression { .. }) {
+                return self.complete_callback_switch(value, syntax, target);
+            }
+            return self.complete_callback_conditional(value, syntax, target);
+        }
         if self.assignable(&value, target) {
             self.report_target_typed_conditionals(&value, syntax);
             return match self.convert_implicit(value.clone(), target, true) {
@@ -15579,6 +19532,88 @@ impl Binder {
         BoundExpr {
             kind: value.kind,
             ty: TypeSymbol::Error,
+        }
+    }
+
+    /// Keep the condition and all operands that already have a type.
+    /// Only the anonymous functions still need to bind their bodies.
+    fn complete_callback_conditional(
+        &mut self,
+        value: BoundExpr,
+        syntax: &Expr,
+        target: &TypeSymbol,
+    ) -> BoundExpr {
+        let syntax = without_parentheses(syntax);
+        let (
+            BoundExprKind::Conditional { condition, when_true, when_false },
+            ExprKind::Conditional { when_true: yes, when_false: no, .. },
+        ) = (value.kind, &syntax.kind) else {
+            return error_expr();
+        };
+        let current = self.language_version;
+        let version_error = (current < LanguageVersion::CSharp9).then(|| {
+            DiagnosticKind::ConditionalNeedsTargetTyping {
+                current,
+                left: argument_display(&when_true.ty),
+                right: argument_display(&when_false.ty),
+            }
+        });
+        let before = self.diagnostics.len();
+        let when_true = self.convert_callback_arm(*when_true, yes, target);
+        let when_false = self.convert_callback_arm(*when_false, no, target);
+        let invalid = self.diagnostics[before..].iter().any(|d| {
+            d.severity() == lamella_syntax::diagnostic::Severity::Error
+                && !matches!(d.kind, DiagnosticKind::ConditionalNeedsTargetTyping { .. }
+                    | DiagnosticKind::FeatureNotInThisBuild { .. }
+                    | DiagnosticKind::FeatureRequiresLaterVersion { .. })
+        });
+        if !invalid && let Some(error) = version_error {
+            self.report(Diagnostic::new(error, syntax.span));
+        }
+        BoundExpr {
+            kind: BoundExprKind::Conditional {
+                condition,
+                when_true: Box::new(when_true),
+                when_false: Box::new(when_false),
+            },
+            ty: if invalid { TypeSymbol::Error } else { target.clone() },
+        }
+    }
+
+    fn convert_callback_arm(&mut self, arm: BoundExpr, syntax: &Expr, target: &TypeSymbol) -> BoundExpr {
+        if is_callback_arm(&arm.ty) || is_default_literal_marker(&arm.ty) || is_throw_marker(&arm.ty) {
+            self.finish_arm(arm, syntax, target)
+        } else {
+            self.convert_at(arm, syntax, target)
+        }
+    }
+
+    /// Converts to `target` a switch expression with no type of its own whose arms include a
+    /// lambda or an anonymous method waiting for a delegate type: each arm converts to `target`
+    /// (C# 8.0 proposal, Recursive pattern matching, the switch expression conversion), and an arm
+    /// that does not reports its own failure where it is written, as csc reports CS1593 or CS1660
+    /// at that lambda.
+    fn complete_callback_switch(
+        &mut self,
+        value: BoundExpr,
+        syntax: &Expr,
+        target: &TypeSymbol,
+    ) -> BoundExpr {
+        let syntax = without_parentheses(syntax);
+        let ExprKind::SwitchExpression { arms, .. } = &syntax.kind else {
+            return error_expr();
+        };
+        let before = self.diagnostics.len();
+        let finished = self.switch_arms_to(value, arms, target);
+        let invalid = self.diagnostics[before..].iter().any(|d| {
+            d.severity() == lamella_syntax::diagnostic::Severity::Error
+                && !matches!(d.kind, DiagnosticKind::FeatureNotInThisBuild { .. }
+                    | DiagnosticKind::FeatureRequiresLaterVersion { .. })
+        });
+        if invalid {
+            BoundExpr { ty: TypeSymbol::Error, ..finished }
+        } else {
+            finished
         }
     }
 
@@ -15650,7 +19685,8 @@ impl Binder {
     /// csc reports it. A call that no candidate fits reports such an argument as `CS1503` instead.
     fn report_target_typed_arguments(&mut self, syntax: &[Argument], bound: &[BoundExpr]) {
         for (written, value) in syntax.iter().zip(bound) {
-            if typeless_kind(&value.ty).is_some() {
+            // A deferred callback reports this error when its arms bind.
+            if typeless_kind(&value.ty).is_some() && !has_callback_arm(value) {
                 self.report_target_typed_conditionals(value, &written.value);
             }
         }
@@ -16036,7 +20072,7 @@ impl Binder {
                 }
             }
             guards.push(guard);
-            values.push(self.bind_arm(&arm.value));
+            values.push(self.bind_switch_arm(&arm.value));
             tests.push(self.finish_arm_test(test));
         }
         let natural = self.switch_natural_type(&values);
@@ -16121,9 +20157,10 @@ impl Binder {
     fn switch_natural_type(&self, values: &[BoundExpr]) -> Option<TypeSymbol> {
         let mut types: Vec<TypeSymbol> = Vec::new();
         for value in values {
-            // A method group needs a delegate target. Its placeholder type
-            // neither supplies a candidate nor signals a binding failure.
-            if matches!(value.kind, BoundExprKind::MethodGroup { .. }) {
+            // A method group, a lambda or an anonymous method needs a delegate target. Its
+            // placeholder type neither supplies a candidate nor signals a binding failure; it only
+            // has to convert to the type the other arms supply.
+            if matches!(value.kind, BoundExprKind::MethodGroup { .. }) || is_callback_arm(&value.ty) {
                 continue;
             }
             if value.ty.is_error() {
@@ -16417,6 +20454,33 @@ impl Binder {
         } else {
             return None;
         };
+        if let Some(call) = self.bind_nullable_operator(operator, left, right, span) {
+            return Some(call);
+        }
+        // An operator declared with nullable inputs can observe the null
+        // argument. A lifted comparison with null needs only the presence
+        // test (ECMA-334 4th ed 14.9.9, Equality operators and null, and
+        // 14.2.7, Lifted operators).
+        match self.resolve_binary_operator(operator, left, right, span, true, true) {
+            Some(Err(())) => return Some(error_expr()),
+            Some(Ok((method, false))) => {
+                return Some(self.bind_binary_operator_call(operator, method, left, right, span));
+            }
+            _ => {}
+        }
+        if let Some(ty @ TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt)) =
+            crate::conversion::nullable_underlying(&operand.ty)
+            && Self::native_nullable_value(operand).is_some()
+        {
+            self.report(Diagnostic::new(
+                DiagnosticKind::ValueComparedWithNull {
+                    result: operator == BinaryOperator::NotEqual,
+                    value_type: ty.to_string().into(),
+                    null_type: operand.ty.to_string().into(),
+                },
+                span,
+            ));
+        }
         let has_value = self.member_access_of(operand.clone(), "HasValue", span);
         if has_value.ty.is_error() {
             return None;
@@ -16693,7 +20757,9 @@ impl Binder {
             }
         };
         self.conditional_receivers.push(tested_value);
+        let outer_span = self.conditional_receiver_span.replace(without_parentheses(receiver).span);
         let access = bind_access(self);
+        self.conditional_receiver_span = outer_span;
         self.conditional_receivers.pop();
         Some(ConditionalAccessParts {
             receiver: bound,
@@ -16749,6 +20815,9 @@ impl Binder {
         if left.ty.is_error() || right.ty.is_error() {
             return None;
         }
+        if let Some(call) = self.bind_nullable_operator(operator, &left, &right, span) {
+            return Some(call);
+        }
         let null_literal = |e: &BoundExpr| matches!(e.kind, BoundExprKind::Literal(Literal::Null));
         let (left, right) = if crate::conversion::nullable_underlying(&left.ty).is_some()
             && null_literal(&right)
@@ -16771,6 +20840,24 @@ impl Binder {
         }
         let left_under = left_nullable.clone().unwrap_or_else(|| left.ty.clone());
         let right_under = right_nullable.clone().unwrap_or_else(|| right.ty.clone());
+        let user_operator_first = self.user_operator_first(operator, &left_under, &right_under);
+        let selected = if user_operator_first && !matches!(operator, Op::LogicalAnd | Op::LogicalOr) {
+            self.resolve_binary_operator(operator, &left, &right, span, true, true)
+        } else {
+            None
+        };
+        let (left, right, selected) = match selected {
+            Some(Err(())) => return Some(error_expr()),
+            Some(Ok((method, false))) => {
+                return Some(self.bind_binary_operator_call(operator, method, &left, &right, span));
+            }
+            Some(Ok((method, true))) => {
+                let first = self.nullable_of(input_element(&method.parameters[0]));
+                let second = self.nullable_of(input_element(&method.parameters[1]));
+                (self.convert(left, &first), self.convert(right, &second), Some(method))
+            }
+            None => (left, right, None),
+        };
         if !self.is_value_type(&left_under)
             || !self.is_value_type(&right_under)
             || crate::conversion::nullable_underlying(&left_under).is_some()
@@ -16789,7 +20876,9 @@ impl Binder {
         {
             return self.bind_nullable_boolean(operator, left, right, span);
         }
-        let (left, right) = if self.is_enum_type(&left_under) || self.is_enum_type(&right_under) {
+        let (left, right) = if selected.is_none()
+            && (self.is_enum_type(&left_under) || self.is_enum_type(&right_under))
+        {
             let left_value = self.nullable_value(left.clone(), span)?;
             let right_value = self.nullable_value(right.clone(), span)?;
             match self.enum_operator(operator, &left_value, &right_value) {
@@ -16811,13 +20900,27 @@ impl Binder {
         } else {
             (left, right)
         };
+        self.apply_lifted_binary(operator, left, right, span, selected)
+    }
+
+    fn apply_lifted_binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: BoundExpr,
+        right: BoundExpr,
+        span: Span,
+        selected: Option<MethodReference>,
+    ) -> Option<BoundExpr> {
+        use BinaryOperator as Op;
         let boolean = TypeSymbol::Special(SpecialType::Boolean);
         let comparison = matches!(operator, Op::Equal | Op::NotEqual);
         let relational = matches!(
             operator,
             Op::LessThan | Op::GreaterThan | Op::LessThanOrEqual | Op::GreaterThanOrEqual
         );
-        let user_operator_first = self.user_operator_first(operator, &left_under, &right_under);
+        let left_under = crate::conversion::nullable_underlying(&left.ty).unwrap_or(&left.ty);
+        let right_under = crate::conversion::nullable_underlying(&right.ty).unwrap_or(&right.ty);
+        let user_operator_first = self.user_operator_first(operator, left_under, right_under);
         let (left_ty, right_ty) = (left.ty.clone(), right.ty.clone());
         let spill = !(repeatable_operand(&left) && repeatable_operand(&right));
         let operands = [left.clone(), right.clone()];
@@ -16842,7 +20945,10 @@ impl Binder {
         } else {
             operator
         };
-        let user_first = if user_operator_first {
+        let selected_before_unwrap = selected.is_some();
+        let user_first = if let Some(method) = selected {
+            Some(self.bind_binary_operator_call(operator, method, &left_value, &right_value, span))
+        } else if user_operator_first {
             self.bind_user_binary_operator(operator, &left_value, &right_value, span)
         } else {
             None
@@ -16870,6 +20976,15 @@ impl Binder {
         };
         if inner.ty.is_error() {
             return Some(inner);
+        }
+        // Input operators compete before unwrapping. A match only on the
+        // unwrapped operands can have a result such as string or int? that
+        // prevents lifting (ECMA-334 4th ed 14.2.7, Lifted operators).
+        if !selected_before_unwrap
+            && let BoundExprKind::Call { method: Some(method), .. } = &inner.kind
+            && method.parameters.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_)))
+        {
+            return None;
         }
         if (comparison || relational) && inner.ty != boolean {
             return None;
@@ -17093,7 +21208,7 @@ impl Binder {
     ) -> bool {
         operator == UnaryOperator::Minus
             && self.checked_context
-            && matches!(ty, TypeSymbol::Special(SpecialType::Int32 | SpecialType::Int64))
+            && matches!(ty, TypeSymbol::Special(SpecialType::Int32 | SpecialType::Int64 | SpecialType::NInt))
             && self.constant_value(operand).is_none()
     }
 
@@ -17173,18 +21288,48 @@ impl Binder {
         let (underlying_result, user_operator) = if let Some(result) = predefined {
             (result, None)
         } else {
-            let candidates = self.unary_operators_in_chain(&underlying, name);
+            let mut candidates = self.unary_operators_in_chain(&underlying, name);
+            candidates.retain(|method| !has_writable_operator_parameter(method));
             // A declared operator taking T? wins when its lifted competitor has the same
             // parameter type (ECMA-334 4th ed 14.4.2.2, Better function member).
-            if let Some(direct) = candidates.iter().find(|method| method.parameters[0] == operand.ty) {
+            if let Some(direct) = candidates.iter().find(|method| {
+                input_element(&method.parameters[0]) == &operand.ty
+            }) {
                 return Some(self.unary_operator_call(&underlying, direct.clone(), operand));
             }
             let lifted = candidates.into_iter().find(|method| {
-                method.parameters[0] == underlying && !method.return_type.is_void()
+                input_element(&method.parameters[0]) == &underlying && !method.return_type.is_void()
                     && self.satisfies_value_type_constraint(&method.return_type)
             })?;
             (lifted.return_type.clone(), Some(lifted))
         };
+        self.lifted_unary_value(operand, span, |binder, value| {
+            if let Some(method) = user_operator {
+                binder.unary_operator_call(&underlying, method, value)
+            } else if binder.lowers_to_checked_negation(operator, &value, &underlying_result) {
+                binder.checked_negation(value, underlying_result)
+            } else {
+                let value = binder.promoted_negation_operand(operator, value, &underlying_result);
+                BoundExpr {
+                    kind: BoundExprKind::Unary {
+                        operator,
+                        operand: Box::new(value),
+                        checked: binder.checked_context,
+                    },
+                    ty: underlying_result,
+                }
+            }
+        })
+    }
+
+    /// Evaluate the operand once and run the operation only in the branch
+    /// where it has a value (ECMA-334 4th ed 14.2.7, Lifted operators).
+    fn lifted_unary_value(
+        &mut self,
+        operand: BoundExpr,
+        span: Span,
+        apply: impl FnOnce(&mut Self, BoundExpr) -> BoundExpr,
+    ) -> Option<BoundExpr> {
         let operand_ty = operand.ty.clone();
         let spill = !repeatable_operand(&operand);
         let spilled = if spill {
@@ -17200,22 +21345,8 @@ impl Binder {
             return None;
         }
         let value = self.nullable_value(spilled, span)?;
-        let result_ty = self.nullable_of(&underlying_result);
-        let inner = if let Some(method) = user_operator {
-            self.unary_operator_call(&underlying, method, value)
-        } else if self.lowers_to_checked_negation(operator, &value, &underlying_result) {
-            self.checked_negation(value, underlying_result)
-        } else {
-            let value = self.promoted_negation_operand(operator, value, &underlying_result);
-            BoundExpr {
-                kind: BoundExprKind::Unary {
-                    operator,
-                    operand: Box::new(value),
-                    checked: self.checked_context,
-                },
-                ty: underlying_result,
-            }
-        };
+        let inner = apply(self, value);
+        let result_ty = self.nullable_of(&inner.ty);
         let wrapped = self.convert(inner, &result_ty);
         let value = BoundExpr {
             kind: BoundExprKind::Conditional {
@@ -17378,7 +21509,7 @@ impl Binder {
         let decimal_to_integral = is_decimal(&operand.ty)
             && is_decimal(&method.declaring_type)
             && matches!(&target, TypeSymbol::Special(special) if special.is_integral());
-        let parameter = &method.parameters[0];
+        let parameter = input_element(&method.parameters[0]);
         // The null literal is the null value of the operator's pointer type (ECMA-334 5th ed 23.5,
         // Pointer conversions).
         type_null_pointer_operand(&mut operand, parameter);
@@ -17389,6 +21520,8 @@ impl Binder {
         } else {
             self.bind_cast(operand, parameter.clone(), span)
         };
+        self.warn_operator_input(&argument, &method.parameters[0], span);
+        let argument = input_operator_argument(argument, &method.parameters[0]);
         let call = BoundExpr {
             ty: method.return_type.clone(),
             kind: BoundExprKind::Call {
@@ -17413,6 +21546,102 @@ impl Binder {
         }
     }
 
+    fn native_cast_site(from: &TypeSymbol, to: &TypeSymbol, cast: Span, target: Span) -> Span {
+        if constant_cast::native_constant_target(from, to).is_some()
+            || (matches!(to, TypeSymbol::Pointer(_))
+                && matches!(crate::conversion::nullable_underlying(from),
+                    Some(TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))))
+        {
+            cast
+        } else {
+            target
+        }
+    }
+
+    fn bind_native_cast(
+        &mut self,
+        operand: &BoundExpr,
+        target: &TypeSymbol,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        use crate::conversion::nullable_underlying;
+        if operand.ty == TypeSymbol::Special(SpecialType::Null)
+            && matches!(target, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+        {
+            let Some(method) = crate::native_integer::native_from_pointer_operator(&self.model, target)
+            else {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::CannotConvertNullToValueType { to: target.to_string().into() },
+                    span,
+                ));
+                return Some(error_expr());
+            };
+            let reference = Self::native_pointer_reference(target, method);
+            let literal = look_through_conversions(operand).clone();
+            let pointer = null_as_pointer(literal, &reference.parameters[0]);
+            return Some(self.bind_user_cast(pointer, target.clone(), reference, span));
+        }
+        if let Some(wide) = crate::native_integer::native_decimal_intermediate(&operand.ty, target) {
+            let value = self.bind_cast(operand.clone(), wide, span);
+            return Some(self.bind_cast(value, target.clone(), span));
+        }
+        if matches!(operand.ty, TypeSymbol::Pointer(_))
+            && let Some(native @ TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt)) =
+                nullable_underlying(target)
+        {
+            let value = self.bind_cast(operand.clone(), native.clone(), span);
+            return Some(self.convert(value, target));
+        }
+        if matches!(target, TypeSymbol::Pointer(_)) {
+            let source = nullable_underlying(&operand.ty)?;
+            let method = crate::native_integer::native_pointer_operator(&self.model, source)?;
+            let reference = Self::native_pointer_reference(source, method);
+            return Some(self.bind_native_pointer_cast(operand, target, reference, span));
+        }
+        None
+    }
+
+    fn native_pointer_reference(native: &TypeSymbol, method: &MethodSymbol) -> MethodReference {
+        MethodReference {
+            declaring_type: native.clone(),
+            name: method.name.clone(),
+            parameters: method.parameters.clone(),
+            return_type: method.return_type.clone(),
+            is_static: true,
+            is_vararg: false,
+            instantiation: None,
+            declaring_instantiation: None,
+        }
+    }
+
+    // Save the operand once. Only the branch with a value calls the library.
+    fn bind_native_pointer_cast(
+        &mut self,
+        operand: &BoundExpr,
+        target: &TypeSymbol,
+        method: MethodReference,
+        span: Span,
+    ) -> BoundExpr {
+        let temp = BoundExpr { kind: BoundExprKind::Temp(0), ty: operand.ty.clone() };
+        let condition = self.member_access_of(temp.clone(), "HasValue", span);
+        let Some(value) = self.nullable_value(temp, span) else {
+            return error_expr();
+        };
+        let converted = self.bind_user_cast(value, target.clone(), method, span);
+        let result = BoundExpr {
+            ty: target.clone(),
+            kind: BoundExprKind::Conditional {
+                condition: Box::new(condition),
+                when_true: Box::new(converted),
+                when_false: Box::new(BoundExpr {
+                    kind: BoundExprKind::Literal(Literal::Null),
+                    ty: target.clone(),
+                }),
+            },
+        };
+        Self::spilling(result, alloc::vec![operand.clone()])
+    }
+
     /// Binds `(ty)operand` for an operand that is already bound -- the conversion half of a cast
     /// expression, separate from the syntax so that a conversion that is itself a composition can
     /// bind its second step with the same rules as the first. The operand's type must have an
@@ -17433,8 +21662,11 @@ impl Binder {
                             m.is_operator && matches!(&*m.name, "op_Explicit" | "op_Implicit")
                                 && m.parameters.len() == 1
                                 && m.return_type == ty
+                                && (!matches!(m.parameters[0], TypeSymbol::ByRef(_))
+                                    || (self.language_version >= LanguageVersion::CSharp8
+                                        && m.parameter_mode(0) == Some(ParameterMode::In)))
                                 && self
-                                    .type_info_of(&m.parameters[0])
+                                    .type_info_of(input_element(&m.parameters[0]))
                                     .is_some_and(|d| d.kind == TypeKind::Delegate)
                         })
                         .map(|m| (m.name.clone(), m.clone()))
@@ -17442,25 +21674,24 @@ impl Binder {
                 })
                 .unwrap_or_default();
             for (op_name, method) in candidates {
-                let delegate = method.parameters[0].clone();
+                let delegate = input_element(&method.parameters[0]);
                 let as_delegate = self.bind_delegate_creation(
-                    &delegate,
+                    delegate,
                     core::slice::from_ref(&operand),
                     span,
                 );
                 if matches!(as_delegate.kind, BoundExprKind::DelegateCreation { .. }) {
                     let declaring_type = self.operator_declaring_type(&ty, &method);
-                    let declaring_instantiation = self.declaring_instantiation_with_result(
+                    let declaring_instantiation = self.chosen_declaring_instantiation(
                         &declaring_type,
-                        &op_name,
-                        &method.parameters,
+                        &method,
                         Some(&method.return_type),
                     );
                     return BoundExpr {
                         ty: ty.clone(),
                         kind: BoundExprKind::Call {
                             callee: Box::new(error_expr()),
-                            arguments: alloc::vec![as_delegate],
+                            arguments: alloc::vec![input_operator_argument(as_delegate, &method.parameters[0])],
                             method: Some(MethodReference {
                                 declaring_type,
                                 name: op_name,
@@ -17481,6 +21712,9 @@ impl Binder {
             return error_expr();
         }
         if !operand.ty.is_error() && !ty.is_error() {
+            if self.parameter_conversion(&operand.ty, &ty, true) {
+                return self.bind_parameter_cast(operand, ty);
+            }
             // Predefined nullable casts precede operator lookup: Nullable<T>'s
             // implementation operators do not supply the nullable conversion's
             // null propagation (ECMA-334 4th ed 13.7.2).
@@ -17533,6 +21767,9 @@ impl Binder {
                         return self.bind_cast(value, ty, span);
                     }
                 }
+            }
+            if let Some(converted) = self.bind_native_cast(&operand, &ty, span) {
+                return converted;
             }
             if matches!(ty, TypeSymbol::Special(SpecialType::Decimal))
                 != matches!(operand.ty, TypeSymbol::Special(SpecialType::Decimal))
@@ -17648,6 +21885,27 @@ impl Binder {
         cast(operand, ty)
     }
 
+    fn bind_parameter_cast(&self, operand: BoundExpr, ty: TypeSymbol) -> BoundExpr {
+        if matches!(operand.kind, BoundExprKind::Literal(Literal::Null)) {
+            return BoundExpr { kind: BoundExprKind::DefaultValue(ty.clone()), ty };
+        }
+        if self.builtin_implicit_conversion(&operand.ty, &ty) {
+            return self.convert(operand, &ty);
+        }
+        // A box preserves the identity of a reference argument. A cast to
+        // an unrelated interface still needs the run-time check after boxing
+        // (ECMA-334 4th ed 13.2.5, Explicit type parameter conversions).
+        let value = if matches!(ty, TypeSymbol::Parameter(_)) {
+            operand
+        } else {
+            self.convert(operand, &TypeSymbol::Special(SpecialType::Object))
+        };
+        BoundExpr {
+            kind: BoundExprKind::Cast { operand: Box::new(value), checked: false },
+            ty,
+        }
+    }
+
     /// `System.Nullable<underlying>`, the type `T?` denotes (11.4).
     fn nullable_of(&self, underlying: &TypeSymbol) -> TypeSymbol {
         TypeSymbol::Instantiation {
@@ -17689,6 +21947,45 @@ impl Binder {
         }
     }
 
+    /// Only fold a native shift if both pointer sizes give the same result.
+    /// Otherwise, mask the count with the number of bits in a pointer minus one
+    /// (C# 9.0 proposal, Native-sized integers, Constants and Operators).
+    fn bind_native_shift(
+        &self,
+        operator: BinaryOperator,
+        left: BoundExpr,
+        right: BoundExpr,
+        native: SpecialType,
+    ) -> BoundExpr {
+        use BinaryOperator::{BitwiseAnd, Multiply, Subtract};
+        let ty = TypeSymbol::Special(native);
+        if let Some(x) = self.constant_integral_value(&left)
+            && let Some(count) = self.constant_integral_value(&right)
+            && let Some(value) = crate::integral_constant::binary(operator, x, count, Some(native))
+        {
+            return BoundExpr { kind: BoundExprKind::Literal(value), ty };
+        }
+        let int = TypeSymbol::Special(SpecialType::Int32);
+        let number = |value| BoundExpr {
+            kind: BoundExprKind::Literal(integer_literal(value)),
+            ty: int.clone(),
+        };
+        let size = BoundExpr {
+            kind: BoundExprKind::SizeOf(type_symbol_in("System", "IntPtr")),
+            ty: int.clone(),
+        };
+        let binary = |operator, left, right| BoundExprKind::Binary {
+            operator,
+            left: Box::new(left),
+            right: Box::new(right),
+            checked: false,
+        };
+        let arithmetic = |op, x, y| BoundExpr { kind: binary(op, x, y), ty: int.clone() };
+        let mask = arithmetic(Subtract, arithmetic(Multiply, size, number(8)), number(1));
+        let count = arithmetic(BitwiseAnd, self.convert(right, &int), mask);
+        BoundExpr { kind: binary(operator, left, count), ty }
+    }
+
     /// Builds `left OP right` from two ALREADY-BOUND operands whose result type is known: binary
     /// numeric promotion (14.2.6.2) and then the node.
     ///
@@ -17704,6 +22001,11 @@ impl Binder {
         right: BoundExpr,
         ty: TypeSymbol,
     ) -> BoundExpr {
+        if matches!(operator, BinaryOperator::LeftShift | BinaryOperator::RightShift)
+            && let TypeSymbol::Special(native @ (SpecialType::NInt | SpecialType::NUInt)) = ty
+        {
+            return self.bind_native_shift(operator, left, right, native);
+        }
         let (left, right) =
             if let Some(common) = binary_operand_promotion(operator, &left.ty, &right.ty) {
                 let target = TypeSymbol::Special(common);
@@ -17723,10 +22025,10 @@ impl Binder {
     }
 
 
-    /// Binds `left ?? right` (C# 2.0; ECMA-334 4th ed 14.13).
+    /// Binds `left ?? right` (ECMA-334 4th ed 14.12, The null coalescing operator).
     ///
     /// **THE RESULT TYPE IS A CONVERSION QUESTION, NOT A PROMOTION**, and the two directions are
-    /// asked in the order 14.13 gives: the right operand converting to the LEFT's type wins
+    /// asked in the order 14.12 gives: the right operand converting to the LEFT's type wins
     /// (`object o; o ?? 1` is `object`, the int boxed), and only then the left converting to the
     /// right's (`string s; s ?? new object()` is `object`). Both operands are then converted to the
     /// result, exactly as the conditional operator's arms are, so the two paths leave the same type
@@ -17739,9 +22041,19 @@ impl Binder {
     /// and answer `int?`. A NON-nullable value type on the left remains CS0019, measured on
     /// `int a; a ?? 2`.
     fn bind_null_coalescing(&mut self, left: &Expr, right: &Expr, span: Span) -> BoundExpr {
+        if self.is_coalescing_callback(left) {
+            return self.bind_coalescing_left(left, right, span);
+        }
+        if anonymous_method(right).is_some() {
+            self.record_coalescing_read(left);
+        }
         let right_syntax = right;
         let left_span = left.span;
         let left = self.bind_expression(left);
+        if matches!(left.kind, BoundExprKind::MethodGroup { .. }) && self.is_coalescing_callback(right) {
+            let callback = self.callback_tuple_display(right);
+            return self.coalescing_mismatch("method group".into(), callback, span);
+        }
         if let Some(underlying) = crate::conversion::nullable_underlying(&left.ty).cloned() {
             return self.bind_nullable_coalescing(left, &underlying, right, span);
         }
@@ -17774,7 +22086,7 @@ impl Binder {
                 ty,
             };
         }
-        let right = self.bind_convertible(right);
+        let right = self.bind_coalescing_right(right, &left.ty, span);
         if left.ty.is_error() || right.ty.is_error() {
             return BoundExpr {
                 kind: BoundExprKind::NullCoalescing {
@@ -17783,6 +22095,9 @@ impl Binder {
                 },
                 ty: TypeSymbol::Error,
             };
+        }
+        if let Some(result) = self.coalesce_to_right(&left, &right, span) {
+            return result;
         }
         let mismatch = |binder: &mut Self, left: &BoundExpr, right: &BoundExpr| {
             binder.diagnostics.push(Diagnostic::new(
@@ -17833,6 +22148,242 @@ impl Binder {
         self.apply_conversion(right, ty, syntax.span)
     }
 
+    /// Test the reference before converting it. The conversion may return
+    /// null even for a non-null argument (ECMA-334 4th ed 14.12, The null
+    /// coalescing operator).
+    fn coalesce_to_right(
+        &mut self,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        if left.ty == TypeSymbol::Special(SpecialType::Null) {
+            if self.language_version < LanguageVersion::CSharp4 {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::OperatorNotApplicable {
+                        operator: "??".into(),
+                        left: argument_display(&left.ty),
+                        right: argument_display(&right.ty),
+                    },
+                    span,
+                ));
+                return Some(error_expr());
+            }
+            return None;
+        }
+        if self.is_value_type(&left.ty)
+            || !supplies_natural_type(&right.ty)
+            || self.builtin_implicit_conversion(&left.ty, &right.ty)
+            || self.assignable(right, &left.ty)
+            || !self.assignable(left, &right.ty)
+        {
+            return None;
+        }
+        let temp = BoundExpr { kind: BoundExprKind::Temp(0), ty: left.ty.clone() };
+        let null = BoundExpr {
+            kind: BoundExprKind::Literal(Literal::Null),
+            ty: TypeSymbol::Special(SpecialType::Null),
+        };
+        let condition = self.binary_node(
+            BinaryOperator::NotEqual, temp.clone(), null, TypeSymbol::Special(SpecialType::Boolean),
+        );
+        let converted = self.apply_conversion(temp, &right.ty, span);
+        let value = BoundExpr {
+            kind: BoundExprKind::Conditional {
+                condition: Box::new(condition),
+                when_true: Box::new(converted),
+                when_false: Box::new(right.clone()),
+            },
+            ty: right.ty.clone(),
+        };
+        Some(BoundExpr {
+            kind: BoundExprKind::Sequence {
+                spilled: alloc::vec![left.clone()],
+                value: Box::new(value),
+            },
+            ty: right.ty.clone(),
+        })
+    }
+
+    fn is_coalescing_callback(&self, operand: &Expr) -> bool {
+        (self.language_version >= LanguageVersion::CSharp2 && anonymous_method(operand).is_some())
+            || (self.language_version >= LanguageVersion::CSharp3 && callback_value(operand))
+    }
+
+    // Flow analysis checks both operands (ECMA-334 4th ed 12.3.3.29,
+    // ?? expressions). Keep the location of the local next to the
+    // anonymous method so that an unassigned read points to its name.
+    fn record_coalescing_read(&mut self, operand: &Expr) {
+        let operand = without_parentheses(operand);
+        if !self.in_nameof
+            && let ExprKind::Name { name, .. } = &operand.kind
+            && let Some((depth, _)) = self.lookup_local_depth(name)
+            && let Some(&scope) = self.scope_ids.get(depth)
+        {
+            self.callback_scopes.insert(operand.span, scope);
+            self.anonymous_sites.reads.insert(operand.span, name.clone());
+        }
+    }
+
+    /// The left operand can convert to the type of the right operand even
+    /// when it has no type (ECMA-334 6th ed 11.14, The null coalescing
+    /// operator). Converting a lambda produces a delegate instance (10.7.2,
+    /// Evaluation of anonymous function conversions to delegate types).
+    /// Converting a tuple expression produces a value of a struct type
+    /// (ECMA-334 7th ed 12.8.6, Tuple expressions, and 8.3.11, Tuple types).
+    /// Both results are non-null, so evaluation skips the right operand.
+    fn bind_coalescing_left(&mut self, left: &Expr, right: &Expr, span: Span) -> BoundExpr {
+        if self.is_coalescing_callback(right) {
+            let callback = self.callback_tuple_display(left);
+            let other = self.callback_tuple_display(right);
+            return self.coalescing_mismatch(callback, other, span);
+        }
+        if anonymous_method(left).is_some() {
+            self.record_coalescing_read(right);
+        }
+        let value = self.bind_arm(right);
+        let group = matches!(value.kind, BoundExprKind::MethodGroup { .. });
+        let bound = if !group && value.ty.is_error() {
+            error_expr()
+        } else if !group && supplies_natural_type(&value.ty)
+            && (LanguageVersion::CSharp6..LanguageVersion::CSharp8).contains(&self.language_version)
+            && let Some(bound) = self.coalescing_callback(left, &value.ty)
+        {
+            bound
+        } else {
+            let other = if group {
+                "method group".into()
+            } else if matches!(value.ty, TypeSymbol::Special(SpecialType::Null)) {
+                "<null>".into()
+            } else if !supplies_natural_type(&value.ty) {
+                argument_display(&value.ty)
+            } else {
+                self.tuple_target_display(&value.ty, true)
+            };
+            let callback = self.callback_tuple_display(left);
+            self.coalescing_mismatch(callback, other, span)
+        };
+        // Store the tuple first so assignments in its elements reach both
+        // arms (ECMA-334 7th ed 9.4.4.29, ?? expressions). Store the test
+        // too. A constant true condition makes every variable count as
+        // assigned on the false branch (9.4.4.21, General rules for constant
+        // expressions).
+        let ty = bound.ty.clone();
+        if !ty.is_error() && callback_tuple(left) {
+            let mut spilled = Vec::new();
+            let tuple = Self::spill_named_operand(bound, &mut spilled);
+            let present = BoundExpr {
+                kind: BoundExprKind::Literal(Literal::Boolean(true)),
+                ty: TypeSymbol::Special(SpecialType::Boolean),
+            };
+            let result = BoundExpr {
+                kind: BoundExprKind::Conditional {
+                    condition: Box::new(Self::spill_named_operand(present, &mut spilled)),
+                    when_true: Box::new(tuple),
+                    when_false: Box::new(value),
+                },
+                ty,
+            };
+            return Self::spilling(result, spilled);
+        }
+        BoundExpr {
+            kind: BoundExprKind::NullCoalescing {
+                left: Box::new(bound),
+                right: Box::new(value),
+            },
+            ty,
+        }
+    }
+
+    /// Try the underlying type first for a nullable left operand. A
+    /// delegate target can come from the left operand itself (ECMA-334
+    /// 4th ed 14.12, The null coalescing operator).
+    fn bind_coalescing_right(&mut self, right: &Expr, left: &TypeSymbol, span: Span) -> BoundExpr {
+        // Only the right operand can receive an object creation conversion
+        // (C# 9.0 proposal, Target-typed new, Miscellaneous).
+        if self.language_version >= LanguageVersion::CSharp9 && implicit_array_new_arm(right) {
+            if left.is_error() {
+                return error_expr();
+            }
+            let underlying = crate::conversion::nullable_underlying(left);
+            if underlying.is_none()
+                && (self.is_value_type(left)
+                    || matches!(left, TypeSymbol::Pointer(_) | TypeSymbol::Special(SpecialType::Null)))
+            {
+                let name = if matches!(left, TypeSymbol::Special(SpecialType::Null)) {
+                    "<null>".into()
+                } else {
+                    self.tuple_target_display(left, true)
+                };
+                return self.coalescing_mismatch(name, "new()".into(), span);
+            }
+            if let Some(value) = self.bind_target_typed(right, underlying.unwrap_or(left)) {
+                return value;
+            }
+        }
+        if !self.is_coalescing_callback(right) {
+            let value = self.bind_convertible(right);
+            // A method group has no type of its own. Try the delegate
+            // conversion before the caller checks for an error type
+            // (ECMA-334 4th ed 13.6, Method group conversions, and 14.12,
+            // The null coalescing operator).
+            if matches!(value.kind, BoundExprKind::MethodGroup { .. })
+                && self.language_version >= LanguageVersion::CSharp2
+                && self.is_delegate_type(left)
+            {
+                let Err(kind) = self.method_group_conversion_target(&value, left) else {
+                    return self.apply_conversion(value, left, right.span);
+                };
+                // From C# 7.3 the receiver also determines applicability
+                // (ECMA-334 7th ed 12.6.4.2, Applicable function member).
+                let wrong_receiver = self.language_version >= LanguageVersion::CSharp7_3
+                    && matches!(kind, DiagnosticKind::ObjectReferenceRequired { .. }
+                        | DiagnosticKind::StaticMemberViaInstance { .. });
+                if wrong_receiver
+                    || matches!(kind, DiagnosticKind::ExtensionDelegateOnValue { .. })
+                    || !self.method_group_matches_delegate(&value, left)
+                {
+                    let name = self.tuple_target_display(left, true);
+                    self.coalescing_mismatch(name, "method group".into(), span);
+                } else {
+                    self.check_assignable(&value, left, right.span);
+                }
+                // Keep the receiver visible to flow analysis. The group
+                // already carries the error type that stops conversion.
+                return value;
+            }
+            if has_callback_arm(&value) {
+                let target = crate::conversion::nullable_underlying(left).unwrap_or(left);
+                return self.finish_typeless(value, right, target);
+            }
+            return value;
+        }
+        if left.is_error() {
+            return error_expr();
+        }
+        let underlying = crate::conversion::nullable_underlying(left);
+        if (underlying.is_some() || !self.is_value_type(left))
+            && let Some(bound) = self.coalescing_callback(right, underlying.unwrap_or(left))
+        {
+            return bound;
+        }
+        let other = if matches!(left, TypeSymbol::Special(SpecialType::Null)) {
+            "<null>".into()
+        } else {
+            self.tuple_target_display(left, true)
+        };
+        let callback = self.callback_tuple_display(right);
+        self.coalescing_mismatch(other, callback, span)
+    }
+
+    fn coalescing_mismatch(&mut self, left: Box<str>, right: Box<str>, span: Span) -> BoundExpr {
+        self.report(Diagnostic::new(
+            DiagnosticKind::OperatorNotApplicable { operator: "??".into(), left, right },
+            span,
+        ));
+        error_expr()
+    }
+
     /// `a ?? b` where `a` is a NULLABLE VALUE TYPE (ECMA-334 4th ed 14.12).
     ///
     /// **THE RESULT TYPE IS `A0`, `A` OR `B` IN THAT ORDER OF PREFERENCE, AND THE ORDER IS THE
@@ -17858,7 +22409,7 @@ impl Binder {
             let bound = self.bind_throw_expression(operand, underlying.clone());
             (bound, underlying.clone())
         } else {
-            let bound = self.bind_convertible(right);
+            let bound = self.bind_coalescing_right(right, &left_ty, span);
             if bound.ty.is_error() {
                 return BoundExpr {
                     kind: BoundExprKind::NullCoalescing {
@@ -17873,8 +22424,10 @@ impl Binder {
             } else if self.assignable(&bound, &left_ty) {
                 left_ty.clone()
             } else if let Some(own) = own_type(&bound.ty)
-                && (crate::conversion::converts(&self.model, underlying, &own)
-                    || self.tuple_type_converts(underlying, &own))
+                && self.converts(
+                    if self.language_version == LanguageVersion::CSharp4 { &left_ty } else { underlying },
+                    &own,
+                )
             {
                 own
             } else {
@@ -17923,7 +22476,7 @@ impl Binder {
                     ty: TypeSymbol::Error,
                 };
             };
-            self.convert(value, &ty)
+            self.apply_conversion(value, &ty, span)
         };
         let has_value = self.member_access_of(spilled, "HasValue", span);
         let when_false = self.convert_coalesced(right, right_syntax, &ty);
@@ -18055,15 +22608,20 @@ impl Binder {
         &mut self,
         event: &EventSymbol,
         declaring: &TypeSymbol,
-        name_span: Span,
+        target: &Expr,
         operator: AssignmentOperator,
         value_expr: &Expr,
         receiver: impl FnOnce(&mut Self) -> BoundExpr,
     ) -> BoundExpr {
         // The event's accessibility governs both accessors (ECMA-334 2nd ed 17.7, Events).
+        let name_span = match &target.kind {
+            ExprKind::MemberAccess { name, .. } => name.span,
+            _ => target.span,
+        };
         let before = self.diagnostics.len();
         self.check_accessible(declaring, event.accessibility, &event.name, name_span);
         let receiver = if self.diagnostics.len() == before { receiver(self) } else { error_expr() };
+        let receiver = self.prepare_event_receiver(receiver, event, declaring, operator, target.span);
         let value = match anonymous_function(value_expr) {
             Some(handler) => self
                 .bind_target_typed(handler, &event.ty)
@@ -18168,6 +22726,20 @@ impl Binder {
         value_expr: &Expr,
         span: Span,
     ) -> BoundExpr {
+        if let Some(method) = anonymous_method(target_expr) {
+            self.report(Diagnostic::new(DiagnosticKind::NotAssignable, method.span));
+            let value = self.bind_target_typed(value_expr, &TypeSymbol::Error)
+                .unwrap_or_else(|| self.bind_expression(value_expr));
+            return BoundExpr {
+                kind: BoundExprKind::Assignment {
+                    operator,
+                    target: Box::new(error_expr()),
+                    value: Box::new(value),
+                    checked: self.checked_context,
+                },
+                ty: TypeSymbol::Error,
+            };
+        }
         if operator == AssignmentOperator::Assign && self.names_a_discard(target_expr) {
             return self.bind_discard_assignment(target_expr, value_expr);
         }
@@ -18178,10 +22750,10 @@ impl Binder {
         // 14.13.2, Compound assignment). Probe the target in a separate scope
         // so declarations in its receiver or indices stay with the real bind.
         let previous = self.compound_delegate_target.take();
-        if self.language_version >= LanguageVersion::CSharp8
-            && matches!(operator, AssignmentOperator::Add | AssignmentOperator::Subtract)
+        if matches!(operator, AssignmentOperator::Add | AssignmentOperator::Subtract)
             && let rhs = without_parentheses(value_expr)
             && matches!(rhs.kind, ExprKind::Conditional { .. } | ExprKind::SwitchExpression { .. })
+            && (self.language_version >= LanguageVersion::CSharp8 || typeless_callback_value(rhs))
         {
             let target = self.quietly(|binder| {
                 binder.enter_scope();
@@ -18212,6 +22784,7 @@ impl Binder {
         } = &bound.kind
             && !target.ty.is_error()
         {
+            self.exclude_callback_write(target, target_expr);
             // A constant write alone leaves the exception variable unused.
             // Remove just the target so a read in the same expression still counts.
             if !self.catch_uses.is_empty()
@@ -18366,7 +22939,7 @@ impl Binder {
             {
                 let checkpoint = self.diagnostics.len();
                 if let Some(result) =
-                    self.bind_indexer_compound(receiver, arguments, binary_op, value_expr, span, indexed_target.span)
+                    self.bind_checked_indexer_compound(receiver, arguments, binary_op, value_expr, span, indexed_target)
                 {
                     return result;
                 }
@@ -18391,7 +22964,8 @@ impl Binder {
                     self.indexer_accessor(&bound_receiver.ty, "set_", arguments.len() + 1)
                 };
                 if let Some(setter) = setter {
-                    let indices = self.bind_index_arguments(arguments);
+                    let (indices, pending) = self.collect_index_operands(&bound_receiver.ty, arguments);
+                    self.index_operands = pending;
                     if let Some(store) = self.bind_indexer_assignment(
                         bound_receiver, &setter, indices, &argument_names(arguments), indexed_target, value_expr,
                     ) {
@@ -18420,7 +22994,7 @@ impl Binder {
             {
                 let span = indexed_target.span;
                 self.record_nonlocal_name(name, span);
-                return self.bind_event_subscription(&event, &declaring, span, operator, value_expr, |binder| {
+                return self.bind_event_subscription(&event, &declaring, indexed_target, operator, value_expr, |binder| {
                     if event.is_static || Some(&scope) != binder.current_type.as_ref() || binder.in_static_method() {
                         if !event.is_static {
                             binder.report_no_object_reference(&declaring, name, false, span);
@@ -18452,7 +23026,7 @@ impl Binder {
                         return self.bind_event_subscription(
                             &event,
                             &declaring,
-                            name.span,
+                            indexed_target,
                             operator,
                             value_expr,
                             |binder| {
@@ -18487,8 +23061,23 @@ impl Binder {
         if matches!(value_expr.kind, ExprKind::RefArgument { position: RefPosition::Reassignment, .. }) {
             return self.bind_ref_reassignment(target, value_expr, span);
         }
-        if target_in_error || !self.check_assignment_target(&target, target_expr) {
+        if let Some(store) = self.bind_range_store(
+            &target, indexed_target, operator, value_expr, span, target_in_error,
+        ) {
+            return store;
+        }
+        if !target_in_error
+            && let Some(call) = self.bind_readonly_event_field(&mut target, indexed_target, operator, value_expr)
+        {
+            return call;
+        }
+        if target_in_error || !self.check_assignment_target(&target, target_expr)
+            || matches!(target.kind, BoundExprKind::This)
+                && !self.check_variable(&target, target_expr, WritePosition::Assignment)
+        {
             target.ty = TypeSymbol::Error;
+        } else if operator != AssignmentOperator::Assign {
+            self.prepare_property_update(&mut target);
         }
         if operator == AssignmentOperator::Assign {
             let target_ty = target.ty.clone();
@@ -18547,6 +23136,10 @@ impl Binder {
             let delegate_ty = target.ty.clone();
             self.bind_target_typed(handler, &delegate_ty)
                 .unwrap_or_else(error_expr)
+        } else if let Some(binary) = compound_binary_operator(operator)
+            && self.needs_anonymous_operator(&target.ty, value_expr)
+        {
+            return self.bind_anonymous_compound_assignment(binary, target, [target_expr, value_expr], span);
         } else {
             self.bind_expression(value_expr)
         };
@@ -18644,6 +23237,9 @@ impl Binder {
             if let Some(binary_op) = compound_binary_operator(operator) {
                 // Capture the destination before the binary operator reads its value
                 // (ECMA-334 2nd ed 14.13.2, Compound assignment).
+                if let Some(bound) = self.bind_native_compound(binary_op, &target, &value, span) {
+                    return bound;
+                }
                 let delegate_null = self.null_delegate_compound(binary_op, &target, &value);
                 let converted = lifted_numeric_compound(&target.ty, &value.ty)
                     || self.converted_enum_compound(binary_op, &target.ty, &value.ty)
@@ -18775,6 +23371,49 @@ impl Binder {
             },
             ty,
         }
+    }
+
+    /// The operator can invoke the anonymous method before the store. The
+    /// method can change a variable that names the destination, so the
+    /// destination is saved first (ECMA-334 4th ed 14.14.2, Compound
+    /// assignment).
+    fn bind_anonymous_compound_assignment(
+        &mut self,
+        operator: BinaryOperator,
+        target: BoundExpr,
+        syntax: [&Expr; 2],
+        span: Span,
+    ) -> BoundExpr {
+        let mut spilled = Vec::new();
+        // Taking an element's address can reject a covariant array before
+        // the call. Save the array and indices so the store checks the
+        // result (ECMA-334 4th ed 14.14.1, Simple assignment).
+        let place = match target.kind {
+            BoundExprKind::ElementAccess { receiver, indices } => BoundExpr {
+                ty: target.ty,
+                kind: BoundExprKind::ElementAccess {
+                    receiver: Box::new(Self::spill_named_operand(*receiver, &mut spilled)),
+                    indices: indices.into_iter()
+                        .map(|index| self.capture_indexer_argument(index, &mut spilled))
+                        .collect(),
+                },
+            },
+            _ => self.capture_compound_target(target, &mut spilled),
+        };
+        let value = self.bind_anonymous_compound_value(operator, &place, syntax, span);
+        if value.ty.is_error() {
+            return Self::spilling(value, spilled);
+        }
+        let assignment = BoundExpr {
+            ty: place.ty.clone(),
+            kind: BoundExprKind::Assignment {
+                operator: AssignmentOperator::Assign,
+                target: Box::new(place),
+                value: Box::new(value),
+                checked: self.checked_context,
+            },
+        };
+        Self::spilling(assignment, spilled)
     }
 
     fn check_assignment(
@@ -19044,6 +23683,53 @@ impl Binder {
         })
     }
 
+    fn native_compound_operands(left: &TypeSymbol, right: &TypeSymbol) -> bool {
+        use crate::conversion::nullable_underlying;
+        let underlying = |ty: &TypeSymbol| as_special(nullable_underlying(ty).unwrap_or(ty));
+        let (Some(x), Some(y)) = (underlying(left), underlying(right)) else { return false };
+        crate::native_integer::is_native_pair(x, y)
+            && x.is_numeric()
+            && (y.is_numeric() || y == SpecialType::Null)
+    }
+
+    /// Capture the location before reading it. Bind the binary operation with
+    /// the original right operand so its constant value participates in
+    /// promotion (C# 9.0 proposal, Native-sized integers, Operators).
+    fn bind_native_compound(
+        &mut self,
+        operator: BinaryOperator,
+        target: &BoundExpr,
+        value: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        let pointer = matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract)
+            && matches!(target.ty, TypeSymbol::Pointer(_))
+            && matches!(value.ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt));
+        if !pointer && !Self::native_compound_operands(&target.ty, &value.ty) {
+            return None;
+        }
+        let mut spilled = Vec::new();
+        let place = if pointer {
+            self.capture_pointer_compound_target(target.clone(), &mut spilled)
+        } else {
+            self.capture_compound_target(target.clone(), &mut spilled)
+        };
+        let result = self.bind_compound_operator_value(operator, place.clone(), value.clone(), span);
+        if result.ty.is_error() {
+            return Some(result);
+        }
+        let store = BoundExpr {
+            ty: place.ty.clone(),
+            kind: BoundExprKind::Assignment {
+                operator: AssignmentOperator::Assign,
+                target: Box::new(place),
+                value: Box::new(result),
+                checked: self.checked_context,
+            },
+        };
+        Some(Self::spilling(store, spilled))
+    }
+
     /// The value that `current op operand` gives a compound assignment whose target is of `current`'s
     /// type, for any operator a binary expression can select: a user-defined one, whose result must
     /// convert implicitly to the target, and a predefined one on an enum, a pointer, a delegate, a
@@ -19074,22 +23760,34 @@ impl Binder {
         if self.user_operator_first(operator, &target, &operand.ty)
             && let Some(call) = self.bind_user_binary_operator(operator, &current, &operand, span)
         {
-            if call.ty.is_error() {
-                return call;
-            }
-            if !self.assignable(&call, &target) {
-                self.report_compound_conversion_error(&call.ty, &target, span);
-                return Self::failed_compound_result(call);
-            }
-            return self.apply_conversion(call, &target, span);
+            return self.convert_compound_call(call, &target, span);
         }
         let before = self.diagnostics.len();
+        let native = Self::native_compound_operands(&target, &operand.ty);
         let result = self.bind_binary_operands(operator, current, operand.clone(), span);
         // The message names the operator as it is written: `+=`, not `+`.
         for diagnostic in &mut self.diagnostics[before..] {
-            if let DiagnosticKind::OperatorNotApplicable { operator, .. } = &mut diagnostic.kind {
-                *operator = alloc::format!("{operator}=").into();
+            match &mut diagnostic.kind {
+                DiagnosticKind::OperatorNotApplicable { operator, .. } => {
+                    *operator = alloc::format!("{operator}=").into();
+                }
+                DiagnosticKind::AmbiguousBinaryOperator { operator, .. } if native => {
+                    *operator = alloc::format!("{operator}=").into();
+                }
+                DiagnosticKind::LiftedResultAlwaysNull(ty) if native => {
+                    *ty = target.to_string().into();
+                }
+                _ => {}
             }
+        }
+        if native
+            && !result.ty.is_error()
+            && !matches!(operator, BinaryOperator::LeftShift | BinaryOperator::RightShift)
+            && !self.converts(&result.ty, &target)
+            && !self.assignable(&operand, &target)
+        {
+            self.check_assignable(&operand, &target, span);
+            return error_expr();
         }
         if result.ty.is_error()
             || !self.check_predefined_compound_result(operator, &target, &operand, &result.ty, span)
@@ -19128,6 +23826,17 @@ impl Binder {
     /// stored. The error value prevents the indexer from binding a setter call.
     fn failed_compound_result(operation: BoundExpr) -> BoundExpr {
         Self::spilling(error_expr(), alloc::vec![operation])
+    }
+
+    fn convert_compound_call(&mut self, call: BoundExpr, target: &TypeSymbol, span: Span) -> BoundExpr {
+        if call.ty.is_error() {
+            return call;
+        }
+        if !self.assignable(&call, target) {
+            self.report_compound_conversion_error(&call.ty, target, span);
+            return Self::failed_compound_result(call);
+        }
+        self.apply_conversion(call, target, span)
     }
 
     /// A predefined compound assignment can use an explicit result conversion when its
@@ -19290,7 +23999,22 @@ impl Binder {
         }
         let operand_ty = bound.ty.clone();
         let candidates = self.methods_in_chain(&operand_ty, "GetAwaiter");
+        // An extension method can answer `t.GetAwaiter()` (ECMA-334 7th ed 12.9.8.2, Awaitable
+        // expressions), and this build looks for an instance method only: where no instance method
+        // is suitable and an extension applies, the await is refused by name, not called invalid.
+        if !candidates.iter().any(|method| {
+            !method.is_static && method.parameters.is_empty() && method.type_parameters.is_empty()
+                && self.is_accessible(&self.method_declaring_type(&operand_ty, method), method.accessibility)
+        }) && self.extension_answers(&bound, "GetAwaiter", span)
+        {
+            self.gate_feature(Feature::ExtensionGetAwaiter, span);
+            return error_expr();
+        }
         if candidates.is_empty() {
+            // Where an extension method of that name is in scope, the call of it fails with its own error.
+            if self.report_unsuitable_extension(&bound, "GetAwaiter", operand.span, span) {
+                return error_expr();
+            }
             self.report(Diagnostic::new(
                 DiagnosticKind::MemberNotFoundOnExpression {
                     type_name: operand_ty.to_string().into(),
@@ -19311,7 +24035,12 @@ impl Binder {
             ));
             return error_expr();
         };
-        let awaiter_ty = self.resolve_type(&get_awaiter_symbol.return_type);
+        let declaring = self.method_declaring_type(&operand_ty, get_awaiter_symbol);
+        if !self.is_accessible(&declaring, get_awaiter_symbol.accessibility) {
+            self.check_accessible(&declaring, get_awaiter_symbol.accessibility, "GetAwaiter", span);
+            return error_expr();
+        }
+        let awaiter_ty = self.declared_type(&get_awaiter_symbol.return_type);
         let get_awaiter_declaring = self.declaring_type_in_chain(&operand_ty, "GetAwaiter", &[]);
         let get_awaiter = MethodReference {
             declaring_instantiation: self.declaring_instantiation_of(
@@ -19394,7 +24123,7 @@ impl Binder {
             ));
             return error_expr();
         };
-        let result_ty = self.resolve_type(&get_result_symbol.return_type);
+        let result_ty = self.declared_type(&get_result_symbol.return_type);
         let get_result_declaring = self.declaring_type_in_chain(&awaiter_ty, "GetResult", &[]);
         let get_result = MethodReference {
             declaring_instantiation: self.declaring_instantiation_of(
@@ -19436,6 +24165,7 @@ impl Binder {
             is_vararg: false,
             instantiation: None,
         };
+        let bound = self.prepare_awaited(bound, &get_awaiter);
         BoundExpr {
             kind: BoundExprKind::Await {
                 operand: Box::new(bound),
@@ -19485,16 +24215,1345 @@ impl Binder {
         if implements_it { declaring } else { interface.clone() }
     }
 
+    // Only a failed simple-name lookup allows the contextual interpretation.
+    // Preserve an ambiguity, an inaccessible member or a name used before its
+    // declaration (C# 9.0 proposal, Native-sized integers, Design).
+    fn unresolved_native_name(&mut self, expr: &Expr, mark: usize) -> Option<SpecialType> {
+        let ExprKind::Name { name, verbatim } = &expr.kind else { return None };
+        let backing = Self::native_type_name(name, Some((expr.span, *verbatim)))?;
+        let [diagnostic] = self.diagnostics.get(mark..)? else { return None };
+        if diagnostic.span != expr.span
+            || !matches!(&diagnostic.kind, DiagnosticKind::NameNotFound { name: id } if id == name)
+        {
+            return None;
+        }
+        self.diagnostics.truncate(mark);
+        Some(backing)
+    }
+
+    fn native_name_in_value_context(&mut self, expr: &Expr, mark: usize) {
+        if let Some(name) = expr.contextual_keyword()
+            && let Some(backing) = self.unresolved_native_name(expr, mark)
+        {
+            let ty = self.native_integer_type(backing, expr.span, true);
+            if !ty.is_error() || !self.language_version.supports(Feature::NativeSizedIntegers) {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::TypeUsedAsValue { type_name: name.into() },
+                    expr.span,
+                ));
+            }
+        }
+    }
+
+    /// These operators supply no delegate type for an anonymous method
+    /// (ECMA-334 4th ed 14.5.15, Anonymous methods). Check the written
+    /// operand before binding it as a value would lose that distinction.
+    fn bind_anonymous_operator(&mut self, expr: &Expr) -> Option<BoundExpr> {
+        let (kind, span) = match &expr.kind {
+            ExprKind::ElementAccess { receiver, arguments } if anonymous_method(receiver).is_some() => {
+                // An invalid receiver still leaves the indices to check.
+                self.collect_index_operands(&TypeSymbol::Error, arguments);
+                (DiagnosticKind::CannotIndex { type_name: "anonymous method".into() }, expr.span)
+            }
+            ExprKind::Unary {
+                operator: UnaryOperator::PreIncrement | UnaryOperator::PreDecrement, operand,
+            } | ExprKind::PostfixUnary { operand, .. } => {
+                (DiagnosticKind::StepOperandNotAssignable, anonymous_method(operand)?.span)
+            }
+            ExprKind::Unary { operator, operand } if anonymous_method(operand).is_some() => {
+                (DiagnosticKind::UnaryOperatorNotApplicable {
+                    operator: unary_operator_symbol(*operator).into(),
+                    operand: "anonymous method".into(),
+                }, expr.span)
+            }
+            _ => return None,
+        };
+        self.report(Diagnostic::new(kind, span));
+        Some(error_expr())
+    }
+
+    fn bind_native_receiver(&mut self, expr: &Expr, mark: usize) -> BoundExpr {
+        if anonymous_method(expr).is_some() {
+            self.report(Diagnostic::new(
+                DiagnosticKind::UnaryOperatorNotApplicable {
+                    operator: ".".into(), operand: "anonymous method".into(),
+                },
+                expr.span,
+            ));
+            return error_expr();
+        }
+        let receiver = self.bind_expression_with_arity(expr, None);
+        if matches!(receiver.kind, BoundExprKind::Error)
+            && let Some(backing) = self.unresolved_native_name(expr, mark)
+        {
+            let ty = self.native_integer_type(backing, expr.span, true);
+            if !ty.is_error() {
+                return self.named_type_reference(ty, expr.span);
+            }
+        }
+        receiver
+    }
+
     fn bind_member_access(&mut self, receiver_expr: &Expr, name: &Identifier, span: Span) -> BoundExpr {
+        if callback_tuple(receiver_expr) {
+            let type_name = self.callback_tuple_display(receiver_expr);
+            self.report(Diagnostic::new(
+                DiagnosticKind::MemberNotFound { type_name, member: name.to_string().into() },
+                name.span,
+            ));
+            return error_expr();
+        }
         let mark = self.diagnostics.len();
         let naming_member = core::mem::take(&mut self.naming_member);
-        let receiver = self.bind_expression_with_arity(receiver_expr, None);
+        let receiver = self.bind_native_receiver(receiver_expr, mark);
         self.naming_member = naming_member;
         if let Some(type_receiver) = self.color_color_type_receiver(receiver_expr, &receiver, name) {
             self.diagnostics.truncate(mark);
             return self.member_access_at(type_receiver, name, span, name.span, None);
         }
+        if self.model.buffer_info_for_field(&receiver.ty, name).is_some()
+            || self.buffer_pointer_source(&receiver).is_some()
+        {
+            return self.bind_buffer_member(receiver, name, span, mark);
+        }
+        if self.has_extension_group(&receiver, name) {
+            return BoundExpr {
+                kind: BoundExprKind::MethodGroup {
+                    receiver: Box::new(receiver),
+                    name: name.text.clone(),
+                    receiver_is_explicit: true,
+                },
+                ty: TypeSymbol::Error,
+            };
+        }
         self.member_access_at(receiver, name, span, name.span, None)
+    }
+
+    fn bind_buffer_member(
+        &mut self, receiver: BoundExpr, name: &Identifier, span: Span, mark: usize,
+    ) -> BoundExpr {
+        if matches!(receiver.ty, TypeSymbol::Pointer(_)) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::MemberNotFoundOnExpression {
+                    type_name: receiver.ty.to_string().into(),
+                    member: name.text.clone(),
+                },
+                name.span,
+            ));
+            return error_expr();
+        }
+        let at = if matches!(receiver.kind, BoundExprKind::TypeReference(_)) { span } else { name.span };
+        let member = self.member_access_at(receiver, name, at, name.span, None);
+        if self.in_nameof || self.model.fixed_buffer(&member.ty).is_none() {
+            return member;
+        }
+        self.bind_buffer_access(member, span, mark)
+    }
+
+    /// A buffer in fixed storage gives a pointer to its first element
+    /// (C# 3.0 spec, 18.7.2, Fixed size buffers in expressions). Keep the
+    /// field access intact until lookup has checked the receiver and the name.
+    fn bind_buffer_access(&mut self, mut member: BoundExpr, span: Span, mark: usize) -> BoundExpr {
+        let BoundExprKind::FieldAccess { receiver, .. } = &mut member.kind else {
+            return member;
+        };
+        if self.errors_since(mark) {
+            self.check_missing_buffer_receiver(receiver, span, mark);
+            return error_expr();
+        }
+        let pin = self.buffer_initializer == Some(span);
+        self.prepare_buffer_receiver(receiver, pin);
+        if pin {
+            self.buffer_initializer = None;
+        } else {
+            let indexed = self.buffer_index == Some(span);
+            let storage = self.buffer_receiver_storage(receiver);
+            let fixed = match storage {
+                BufferReceiver::Fixed => true,
+                BufferReceiver::Local(name) => self.remember_buffer_use(name, span, indexed),
+                _ => false,
+            };
+            if !fixed {
+                if !indexed {
+                    self.report(Diagnostic::new(DiagnosticKind::UnfixedBuffer, span));
+                    return error_expr();
+                }
+                // Keep the pointer type after a version error so the index
+                // and the enclosing expression still get their own checks.
+                self.gate_feature(Feature::IndexingMovableFixedBuffers, span);
+                if matches!(storage, BufferReceiver::Value) {
+                    self.report(Diagnostic::new(DiagnosticKind::BufferOnValue, span));
+                    return error_expr();
+                }
+            }
+        }
+        Self::buffer_pointer(self.buffer_element_address(member))
+    }
+
+    // A missing instance still leaves enough information to check whether
+    // the buffer needs a pin (C# 3.0 spec, 18.7.2, Fixed size buffers in
+    // expressions). A type used as the receiver has no such storage.
+    fn check_missing_buffer_receiver(&mut self, receiver: &mut BoundExpr, span: Span, mark: usize) {
+        if self.buffer_initializer == Some(span)
+            || !matches!(receiver.kind, BoundExprKind::This | BoundExprKind::FieldAccess { .. })
+            || !self.diagnostics[mark..].iter().all(|d| matches!(
+                d.kind,
+                DiagnosticKind::ObjectReferenceRequired { .. }
+                    | DiagnosticKind::FieldInitializerReference { .. }
+            ))
+        {
+            return;
+        }
+        self.prepare_buffer_receiver(receiver, false);
+        if self.buffer_index != Some(span) {
+            self.report(Diagnostic::new(DiagnosticKind::UnfixedBuffer, span));
+        } else if self.language_version < LanguageVersion::CSharp7_3 {
+            self.gate_feature(Feature::IndexingMovableFixedBuffers, span);
+        }
+    }
+
+    /// A pointer into a buffer can read or change every struct containing
+    /// that buffer (C# 3.0 spec, 18.7.2, Fixed size buffers in expressions).
+    /// For the field warnings, a pin alone uses only the object, array and
+    /// index needed to locate the storage. Record these uses here so they
+    /// survive even if a diagnostic replaces the access with an error.
+    fn prepare_buffer_receiver(&mut self, mut receiver: &mut BoundExpr, pin: bool) {
+        let root = loop {
+            match receiver {
+                // Arithmetic in the receiver already carries its overflow context.
+                // Keep the variable itself for the address of the buffer
+                // (ECMA-334 2nd ed 14.5.12, The checked and unchecked operators).
+                BoundExpr { kind: BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner), .. } => {
+                    *receiver = core::mem::replace(inner, error_expr());
+                }
+                BoundExpr {
+                    kind: BoundExprKind::FieldAccess { receiver: parent, field: Some(field), .. },
+                    ..
+                } => {
+                    if self.language_version >= LanguageVersion::CSharp8 {
+                        field.is_readonly = false;
+                    }
+                    if !pin && let Some(key) = crate::flow::field_type_key(&field.declaring_type) {
+                        self.field_reads.insert((key.clone(), field.name.clone()));
+                        self.field_writes.insert((key, field.name.clone()));
+                    }
+                    if field.is_static {
+                        return;
+                    }
+                    receiver = parent;
+                    if !self.is_value_type(&receiver.ty) {
+                        break receiver;
+                    }
+                }
+                other => break other,
+            }
+        };
+        crate::flow::collect_field_uses(root, &mut self.field_reads, &mut self.field_writes);
+    }
+
+    /// A fixed initializer can name a buffer in moveable storage (C# 3.0
+    /// spec, 18.6, The fixed statement). Track just that name or member
+    /// access so an expression in its receiver cannot borrow the pin.
+    pub(crate) fn bind_buffer_initializer(&mut self, syntax: &Expr, target: &TypeSymbol) -> BoundExpr {
+        let outer = without_parentheses(syntax);
+        let mut source = outer;
+        while let ExprKind::Cast { operand, .. } = &source.kind {
+            source = without_parentheses(operand);
+        }
+        if !matches!(source.kind, ExprKind::Name { .. } | ExprKind::MemberAccess { .. }) {
+            return self.bind_expression(syntax);
+        }
+        let previous = self.buffer_initializer.replace(source.span);
+        let init = self.bind_expression(syntax);
+        let found_buffer = self.buffer_initializer.is_none();
+        self.buffer_initializer = previous;
+        if !found_buffer {
+            return init;
+        }
+        if matches!(outer.kind, ExprKind::Cast { .. }) {
+            self.report(Diagnostic::new(DiagnosticKind::NotFixable, outer.span));
+            return error_expr();
+        }
+        self.bind_buffer_pin(init, target, source.span)
+    }
+
+    /// Check the conversion on the pointer value. Keep the managed address
+    /// underneath it so the emitter can pin the element before converting
+    /// the address to the declared pointer type, which may be void*
+    /// (C# 3.0 spec, 18.4, Pointer conversions).
+    fn bind_buffer_pin(&mut self, init: BoundExpr, target: &TypeSymbol, span: Span) -> BoundExpr {
+        let Some(BoundExpr { kind: BoundExprKind::FieldAccess { receiver, .. }, .. }) =
+            self.buffer_pointer_source(&init)
+        else {
+            return init;
+        };
+        let compatible = self.builtin_implicit_conversion(&init.ty, target);
+        match self.buffer_receiver_storage(receiver) {
+            BufferReceiver::Value => self.report(Diagnostic::new(DiagnosticKind::BufferOnValue, span)),
+            BufferReceiver::Fixed => self.report(Diagnostic::new(DiagnosticKind::AlreadyFixedAddress, span)),
+            BufferReceiver::Local(name)
+                if self.record_buffer_pin(name, span, (!compatible).then_some((&init.ty, target))) => {}
+            _ if !compatible => self.report_no_implicit_conversion(&init.ty, target, span),
+            _ => {}
+        }
+        let BoundExprKind::Cast { operand, .. } = init.kind else {
+            unreachable!("a buffer pointer converts the address of its first element")
+        };
+        *operand
+    }
+
+    /// A struct field shares its receiver's storage. Follow the chain of
+    /// fields to find the variable that contains the buffer
+    /// (C# 3.0 spec, 18.3, Fixed and moveable variables).
+    fn buffer_receiver_storage<'a>(&self, mut receiver: &'a BoundExpr) -> BufferReceiver<'a> {
+        loop {
+            match &receiver.kind {
+                BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => receiver = inner,
+                BoundExprKind::FieldAccess { receiver: parent, field: Some(field), .. } => {
+                    if field.is_readonly && self.language_version < LanguageVersion::CSharp8
+                        && !self.in_field_constructor(field)
+                    {
+                        return BufferReceiver::Value;
+                    }
+                    if field.is_static || !self.is_value_type(&parent.ty) {
+                        return BufferReceiver::Moveable;
+                    }
+                    receiver = parent;
+                }
+                BoundExprKind::Local(name) => return BufferReceiver::Local(name),
+                BoundExprKind::Dereference { operand }
+                | BoundExprKind::ElementAccess { receiver: operand, .. }
+                    if matches!(operand.ty, TypeSymbol::Pointer(_)) => return BufferReceiver::Fixed,
+                BoundExprKind::This | BoundExprKind::RefValue { .. }
+                | BoundExprKind::Dereference { .. } | BoundExprKind::ElementAccess { .. } => {
+                    return BufferReceiver::Moveable;
+                }
+                _ => return BufferReceiver::Value,
+            }
+        }
+    }
+
+    /// Resolve the first field on the constructed storage type so both field
+    /// references carry the type arguments of the enclosing struct.
+    fn buffer_element_address(&self, member: BoundExpr) -> BoundExpr {
+        let name = "FixedElementField";
+        let MemberResolution::Field(field) = self.resolve_member(&member.ty, name) else {
+            unreachable!("buffer storage has a first element")
+        };
+        let first = BoundExpr {
+            ty: field.ty.clone(),
+            kind: BoundExprKind::FieldAccess {
+                receiver: Box::new(member), name: name.into(), field: Some(field),
+            },
+        };
+        BoundExpr {
+            ty: TypeSymbol::ByRef(Box::new(first.ty.clone())),
+            kind: BoundExprKind::AddressOf { operand: Box::new(first) },
+        }
+    }
+
+    fn buffer_pointer(address: BoundExpr) -> BoundExpr {
+        let TypeSymbol::ByRef(element) = &address.ty else {
+            unreachable!("a buffer address is a managed reference")
+        };
+        BoundExpr {
+            ty: TypeSymbol::Pointer(element.clone()),
+            kind: BoundExprKind::Cast { operand: Box::new(address), checked: false },
+        }
+    }
+
+    /// Recognize only the conversion of the first element's address. A user
+    /// cast or pointer arithmetic produces a separate expression.
+    pub(crate) fn buffer_pointer_source<'a>(&self, value: &'a BoundExpr) -> Option<&'a BoundExpr> {
+        let BoundExprKind::Cast { operand: address, .. } = &value.kind else {
+            return None;
+        };
+        self.buffer_address_member(address)
+    }
+
+    fn buffer_address_member<'a>(&self, address: &'a BoundExpr) -> Option<&'a BoundExpr> {
+        if matches!(address.ty, TypeSymbol::ByRef(_))
+            && let BoundExprKind::AddressOf { operand } = &address.kind
+            && let BoundExprKind::FieldAccess { receiver, .. } = &operand.kind
+            && self.model.fixed_buffer(&receiver.ty).is_some()
+        {
+            return Some(receiver);
+        }
+        None
+    }
+
+    /// Direct indexing permits a moveable receiver (ECMA-334 7th ed 23.8.3,
+    /// Fixed-size buffers in expressions). Keep both the base and the indexed
+    /// address as managed references. The index can trigger a collection, as
+    /// can a later argument or the right operand of an assignment.
+    fn bind_buffer_index(
+        &mut self, pointer: BoundExpr, mut indices: Vec<BoundExpr>, arguments: &[Argument], span: Span,
+    ) -> BoundExpr {
+        if arguments.iter().any(|arg| arg.name.is_some()) {
+            self.report(Diagnostic::new(DiagnosticKind::ArrayIndexNamedArgument, span));
+        }
+        let [arg] = arguments else {
+            self.report(Diagnostic::new(DiagnosticKind::PointerIndexCount, span));
+            return error_expr();
+        };
+        let value = self.require_type(indices.pop().unwrap(), &arg.value);
+        let index = self.coerce_index_or_length(value, &Self::ARRAY_INDEX_TYPES, arg.value.span);
+        let Some(BoundExpr { kind: BoundExprKind::FieldAccess { receiver, .. }, .. }) =
+            self.buffer_pointer_source(&pointer)
+        else {
+            unreachable!("a buffer pointer addresses the first field of the buffer")
+        };
+        let stable = match self.buffer_receiver_storage(receiver) {
+            BufferReceiver::Fixed => true,
+            // A later capture can move this local into a closure.
+            BufferReceiver::Local(name) => self.language_version != LanguageVersion::CSharp7_3
+                && self.buffer_local_is_fixed(name),
+            _ => false,
+        };
+        let TypeSymbol::Pointer(element) = &pointer.ty else {
+            unreachable!("a buffer supplies a pointer")
+        };
+        let ty = (**element).clone();
+        let base = if stable {
+            Box::new(pointer)
+        } else {
+            let BoundExprKind::Cast { operand, .. } = pointer.kind else {
+                unreachable!("the pointer converts a managed address")
+            };
+            operand
+        };
+        let element = BoundExpr {
+            kind: BoundExprKind::ElementAccess { receiver: base, indices: alloc::vec![index] },
+            ty: ty.clone(),
+        };
+        if stable {
+            return element;
+        }
+        let address = BoundExpr {
+            kind: BoundExprKind::AddressOf { operand: Box::new(element) },
+            ty: TypeSymbol::ByRef(Box::new(ty.clone())),
+        };
+        BoundExpr { kind: BoundExprKind::Dereference { operand: Box::new(address) }, ty }
+    }
+
+    /// Recover the struct that owns the buffer from either form of direct
+    /// indexing. Stop at any pointer operation written by the caller.
+    fn buffer_element_root<'a>(&self, target: &'a BoundExpr) -> Option<&'a BoundExpr> {
+        let element = match &target.kind {
+            BoundExprKind::Dereference { operand } if matches!(operand.ty, TypeSymbol::ByRef(_)) => {
+                let BoundExprKind::AddressOf { operand } = &operand.kind else { return None };
+                operand.as_ref()
+            }
+            _ => target,
+        };
+        let BoundExprKind::ElementAccess { receiver, .. } = &element.kind else { return None };
+        let member = self.buffer_address_member(receiver).or_else(|| self.buffer_pointer_source(receiver))?;
+        let BoundExprKind::FieldAccess { receiver, .. } = &member.kind else { return None };
+        Some(receiver)
+    }
+
+    /// Check the original receiver even when the getter saves its
+    /// address or a copy of its value before evaluating the indices.
+    pub(crate) fn saved_indexer_receiver<'a>(receiver: &BoundExpr, saved: &'a [BoundExpr]) -> Option<&'a BoundExpr> {
+        if matches!(receiver.kind, BoundExprKind::Temp(0)) {
+            return saved.first();
+        }
+        if let BoundExprKind::Dereference { operand } = &receiver.kind
+            && matches!(operand.kind, BoundExprKind::Temp(0))
+            && let BoundExprKind::Ref { operand, .. } = &saved.first()?.kind
+        {
+            return Some(operand);
+        }
+        None
+    }
+
+    /// Both accessors use one receiver (ECMA-334 7th ed 12.21.4, Compound
+    /// assignment). Keep the original while binding the indices and the
+    /// right operand. Either can contain another compound assignment.
+    fn bind_checked_indexer_compound(
+        &mut self,
+        receiver: &Expr,
+        arguments: &[Argument],
+        operator: BinaryOperator,
+        value: &Expr,
+        span: Span,
+        target: &Expr,
+    ) -> Option<BoundExpr> {
+        let outer = self.compound_indexer.replace((target.span, None));
+        let before = self.diagnostic_count();
+        let result = self.bind_indexer_compound(receiver, arguments, operator, value, span, target);
+        let current = core::mem::replace(&mut self.compound_indexer, outer);
+        if let Some((_, Some(original))) = current
+            && let Some(store) = &result
+            && !self.errors_since(before)
+        {
+            self.check_stored_indexer_receiver(store, &original, target);
+        }
+        result
+    }
+
+    /// The setter that a store through an indexer calls, inside the sequences that save its operands.
+    fn stored_indexer(mut store: &BoundExpr) -> Option<&MethodReference> {
+        while let BoundExprKind::Sequence { value, .. } = &store.kind {
+            store = value;
+        }
+        let BoundExprKind::Assignment { target, .. } = &store.kind else { return None };
+        let BoundExprKind::IndexerAccess { setter, .. } = &target.kind else { return None };
+        Some(setter)
+    }
+
+    fn check_stored_indexer_receiver(&mut self, store: &BoundExpr, original: &BoundExpr, syntax: &Expr) {
+        if let Some(setter) = Self::stored_indexer(store) {
+            let readonly = self.readonly_indexer_setter(&setter.declaring_type, &setter.name, setter.declaration_parameters());
+            self.check_indexer_write_receiver(original, syntax, readonly);
+        }
+    }
+
+    /// The declarations are asked, for two setters can have the same parameter types on a constructed type.
+    fn has_readonly_indexer_setter(&self, ty: &TypeSymbol) -> bool {
+        self.type_info_of(&definition_of(ty)).is_some_and(|info| {
+            info.readonly.is_struct || info.methods.iter().any(|m| {
+                m.name.starts_with("set_") && hiding::indexer_signature(m).is_some()
+                    && info.readonly_method(&m.name, 0, &m.parameters).receiver
+            })
+        })
+    }
+
+    /// A read-only setter can act on a saved value (C# 8.0 proposal,
+    /// Readonly Instance Members, Design). Take the address of that copy
+    /// before the first index runs. A getter can change the copy, and
+    /// the setter must see the change.
+    fn compound_receiver_copy(&mut self, receiver: BoundExpr) -> BoundExpr {
+        if !self.is_value_type(&receiver.ty) {
+            return receiver;
+        }
+        let readonly = self.readonly_receiver_storage(&receiver);
+        let copy = if self.language_version >= LanguageVersion::CSharp8 {
+            readonly || self.readonly_this_field(&receiver)
+                || !self.names_writable_storage(&receiver) && self.has_readonly_indexer_setter(&receiver.ty)
+        } else {
+            readonly && self.type_info_of(&receiver.ty).is_some_and(|info| info.readonly.is_struct)
+        };
+        // The iteration variable and the resource variable are read-only
+        // (ECMA-334 2nd ed 15.8.4, The foreach statement, and 15.13, The
+        // using statement). Let the getter use the local's address and
+        // check for writes once the binder knows which setter to call.
+        let borrow_local = self.language_version >= LanguageVersion::CSharp8
+            && matches!(&receiver.kind, BoundExprKind::Local(name) if self.readonly_local_kind(name).is_some())
+            && self.has_readonly_indexer_setter(&receiver.ty);
+        if (copy || borrow_local || readonly || self.readonly_this(&receiver))
+            && let Some((_, original)) = &mut self.compound_indexer
+        {
+            *original = Some(Box::new(receiver.clone()));
+        }
+        if !copy && !borrow_local {
+            return receiver;
+        }
+        let ty = receiver.ty.clone();
+        let address = if copy {
+            // A reordered or converted index can require another sequence.
+            // Save the reference here so that sequence can read the address
+            // as a value before it evaluates the indices.
+            let address = self.indexer_copy_address(receiver);
+            let temp = BoundExpr { kind: BoundExprKind::Temp(0), ty: address.ty.clone() };
+            Self::spilling(temp, alloc::vec![address])
+        } else {
+            BoundExpr {
+                kind: BoundExprKind::AddressOf { operand: Box::new(receiver) },
+                ty: TypeSymbol::ByRef(Box::new(ty.clone())),
+            }
+        };
+        BoundExpr { ty, kind: BoundExprKind::Dereference { operand: Box::new(address) } }
+    }
+
+    fn indexer_copy_address(&self, mut receiver: BoundExpr) -> BoundExpr {
+        self.spill_property_receiver(&mut receiver, ReceiverUse::Copy);
+        Self::as_input_reference(receiver)
+    }
+
+    fn readonly_method(&self, method: &MethodReference) -> crate::symbols::ReadOnlyMember {
+        if method.declaring_instantiation.is_some() {
+            return method.readonly_declaration(&self.model);
+        }
+        let (arity, parameters) = method.instantiation.as_ref().map_or(
+            (0, &method.parameters), |open| (open.type_parameters.len(), &open.parameters),
+        );
+        self.type_info_of(&method.declaring_type)
+            .map(|info| info.readonly_method(&method.name, arity, parameters))
+            .unwrap_or_default()
+    }
+
+    fn readonly_property(&self, declaring: &TypeSymbol, name: &str) -> crate::symbols::ReadOnlyProperty {
+        self.type_info_of(declaring).map(|info| info.readonly_property(name)).unwrap_or_default()
+    }
+
+    fn readonly_setter(&self, declaring: &TypeSymbol, name: &str) -> bool {
+        self.type_info_of(declaring).is_some_and(|info| {
+            if info.kind != TypeKind::Struct {
+                return false;
+            }
+            if self.language_version < LanguageVersion::CSharp8 {
+                // A source setter on a readonly struct already has CS8341
+                // (ECMA-334 7th ed 16.2.2, Struct modifiers). For an imported
+                // setter, keep the variable check at the assignment site
+                // (ECMA-334 7th ed 12.21.2, Simple assignment).
+                return info.readonly.is_struct && !info.is_external;
+            }
+            info.readonly.is_struct || info.readonly_property(name).setter
+        })
+    }
+
+    /// `parameters` are those of the declaration. They tell two setters apart that have the same
+    /// parameter types on a constructed type.
+    fn readonly_indexer_setter(&self, declaring: &TypeSymbol, name: &str, parameters: &[TypeSymbol]) -> bool {
+        self.language_version >= LanguageVersion::CSharp8
+            && self.type_info_of(&definition_of(declaring)).is_some_and(|info| {
+                info.kind == TypeKind::Struct
+                    && (info.readonly.is_struct || info.readonly_method(name, 0, parameters).receiver)
+            })
+    }
+
+    fn check_indexer_write_receiver(&mut self, receiver: &BoundExpr, syntax: &Expr, readonly: bool) -> bool {
+        if readonly {
+            return true;
+        }
+        if self.language_version >= LanguageVersion::CSharp8 && self.is_value_type(&receiver.ty)
+            && (self.readonly_this(receiver) || self.readonly_this_field(receiver))
+        {
+            self.report_readonly_member_write(syntax, false);
+            return false;
+        }
+        self.check_setter_receiver(receiver, syntax)
+    }
+
+    /// A step reads through the getter. Find the setter of the same
+    /// indexer before deciding whether the receiver must be writable
+    /// (C# 8.0 proposal, Readonly Instance Members, Design).
+    fn check_indexer_step_receiver(&mut self, receiver: &BoundExpr, getter: &MethodReference, syntax: &Expr) -> bool {
+        if self.language_version >= LanguageVersion::CSharp8 && self.is_value_type(&receiver.ty)
+            && let Some(name) = getter.name.strip_prefix("get_")
+            && let Some((_, declaring, Some(setter))) = self.selected_indexer_accessor(
+                &getter.declaring_type, &alloc::format!("set_{name}"), &getter.parameters,
+                getter.declaring_instantiation.as_ref().map_or(&getter.parameters, |open| &open.parameters),
+            )
+        {
+            // The store reports an inaccessible setter at the indexer access.
+            if !self.is_accessible(&declaring, setter.accessibility) {
+                return true;
+            }
+            let readonly = self.readonly_indexer_setter(&declaring, &setter.name, setter.declaration_parameters());
+            return self.check_indexer_write_receiver(receiver, syntax, readonly);
+        }
+        self.check_setter_receiver(receiver, syntax)
+    }
+
+    fn copy_indexer_receiver(&self, receiver: &BoundExpr) -> bool {
+        self.language_version >= LanguageVersion::CSharp8 && self.is_value_type(&receiver.ty)
+            && (self.readonly_receiver_storage(receiver) || self.readonly_this_field(receiver))
+    }
+
+    /// Keep the identity of the member that returned the reference.
+    /// A getter can return read-only storage even when it has a writable
+    /// receiver (ECMA-334 7th ed 15.6.1, General, and 15.7.3, Accessors).
+    fn readonly_result<'a>(&self, mut result: &'a BoundExpr) -> Option<ReadonlySource<'a>> {
+        while let BoundExprKind::Sequence { value, .. } = &result.kind {
+            result = value;
+        }
+        match &result.kind {
+            BoundExprKind::Call { method: Some(method), .. } if self.readonly_method(method).result => {
+                if method.name.starts_with("get_") && self.is_indexer_read(method) {
+                    Some(ReadonlySource::Property("this"))
+                } else {
+                    Some(ReadonlySource::Method(&method.name))
+                }
+            }
+            BoundExprKind::PropertyAccess { declaring_type, name, .. }
+                if self.readonly_property(declaring_type, name).getter.result =>
+            {
+                Some(ReadonlySource::Property(name))
+            }
+            _ => None,
+        }
+    }
+
+    fn readonly_receiver_storage(&self, mut receiver: &BoundExpr) -> bool {
+        let mut through_field = false;
+        loop {
+            match &receiver.kind {
+                BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => receiver = inner,
+                BoundExprKind::FieldAccess { receiver: parent, field: Some(field), .. } => {
+                    if field.is_readonly && !self.readonly_field_is_variable(field, parent) {
+                        return field.constant.is_none();
+                    }
+                    if field.is_static || !self.is_value_type(&parent.ty) {
+                        return false;
+                    }
+                    through_field = true;
+                    receiver = parent;
+                }
+                BoundExprKind::Local(name) => {
+                    // The variable of a foreach or a using statement is a
+                    // read-only variable (ECMA-334 2nd ed 15.8.4, The foreach
+                    // statement, and 15.13, The using statement), and a struct
+                    // field of a variable is a variable (2nd ed 14.5.4, Member
+                    // access). A call copies a receiver that is no variable
+                    // (2nd ed 14.4.3, Function member invocation), and also an
+                    // input parameter, a readonly field and a readonly reference
+                    // (7th ed 12.6.6.1, General). So through C# 7.3 a call on
+                    // such a field runs on the field itself, and from C# 8 on a
+                    // copy of it. A call on the variable itself makes no copy.
+                    return self.writes_through_readonly_ref(receiver)
+                        || self.readonly_origin(receiver).is_some()
+                        || through_field && self.language_version >= LanguageVersion::CSharp8
+                            && self.readonly_local_kind(name).is_some();
+                }
+                BoundExprKind::Dereference { operand } => return self.readonly_result(operand).is_some(),
+                _ => return false,
+            }
+        }
+    }
+
+    // A readonly member also protects its own instance and the struct
+    // fields it contains (C# 8.0 proposal, Readonly Instance Members, Summary).
+    pub(crate) fn readonly_call_storage(&self, receiver: &BoundExpr) -> bool {
+        self.readonly_receiver_storage(receiver) || self.readonly_this(receiver) || self.readonly_this_field(receiver)
+    }
+
+    /// A mutable struct gets its own copy before any argument runs
+    /// (ECMA-334 7th ed 12.6.6.1, General). A read-only member can use the
+    /// original address (C# 8.0 proposal, Readonly Instance Members, Design).
+    fn receiver_use(&self, receiver: &BoundExpr, readonly: impl FnOnce() -> bool) -> ReceiverUse {
+        if !self.readonly_call_storage(receiver)
+            || !(self.is_value_type(&receiver.ty)
+                || self.is_bare_type_parameter(&receiver.ty) && !self.known_to_be_reference_type(&receiver.ty))
+        {
+            return ReceiverUse::Original;
+        }
+        if self.type_info_of(&receiver.ty).is_some_and(|info| info.readonly.is_struct)
+            || self.language_version >= LanguageVersion::CSharp8 && readonly()
+        {
+            ReceiverUse::Address
+        } else {
+            ReceiverUse::Copy
+        }
+    }
+
+    fn spill_call_receiver(
+        &self, receiver: &mut BoundExpr, usage: ReceiverUse, reordered: bool, spilled: &mut Vec<BoundExpr>,
+    ) {
+        // The async lowering can keep an object and indices across an await,
+        // but it cannot keep a managed address. Leave the field on the call.
+        // With named arguments the sequence evaluates the location first.
+        // Through C# 7.3 a mutable call takes its copy before argument
+        // evaluation (ECMA-334 7th ed 12.6.6.1, General).
+        if self.in_async_function() {
+            // Around a plain field path, `checked` and `unchecked` select the
+            // context of no arithmetic (ECMA-334 7th ed 12.8.19, The checked and
+            // unchecked operators), so the path takes the same exception.
+            while let BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) = &receiver.kind {
+                if !Self::plain_field_path(inner) {
+                    break;
+                }
+                let inner = (**inner).clone();
+                *receiver = inner;
+            }
+        }
+        if let BoundExprKind::FieldAccess { field: Some(field), .. } = &receiver.kind
+            && self.in_async_function()
+            && (matches!(usage, ReceiverUse::Address)
+                || matches!(usage, ReceiverUse::Copy) && field.is_readonly && !reordered
+                    && self.language_version >= LanguageVersion::CSharp8)
+        {
+            if reordered {
+                self.spill_field_location(receiver, spilled);
+            }
+            return;
+        }
+        self.spill_receiver(receiver, usage, reordered, spilled);
+    }
+
+    /// Whether `place` is a chain of fields over a local, `this` or a type, with no index or call.
+    fn plain_field_path(mut place: &BoundExpr) -> bool {
+        loop {
+            match &place.kind {
+                BoundExprKind::FieldAccess { receiver, field: Some(_), .. } => place = receiver,
+                BoundExprKind::Local(_) | BoundExprKind::This | BoundExprKind::TypeReference(_) => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    fn spill_receiver(
+        &self, receiver: &mut BoundExpr, usage: ReceiverUse, reordered: bool, spilled: &mut Vec<BoundExpr>,
+    ) {
+        let save = match usage {
+            ReceiverUse::Original => reordered,
+            ReceiverUse::Copy => true,
+            // A path through mutable struct fields of this keeps the same
+            // address even if an argument replaces the value. A temporary
+            // ref would make the field look written by a read-only call
+            // (C# 8.0 proposal, Readonly Instance Members, Design).
+            ReceiverUse::Address if matches!(receiver.kind, BoundExprKind::FieldAccess { .. })
+                && self.readonly_this_field(receiver) => false,
+            ReceiverUse::Address => reordered || !matches!(receiver.kind,
+                BoundExprKind::Local(_) | BoundExprKind::Dereference { .. } | BoundExprKind::This),
+        };
+        if !save {
+            return;
+        }
+        let original = core::mem::replace(receiver, error_expr());
+        *receiver = match usage {
+            ReceiverUse::Copy => Self::spill_named_operand(original, spilled),
+            ReceiverUse::Address => {
+                let stored = Self::spill_named_operand(Self::as_input_reference(original), spilled);
+                let BoundExprKind::Ref { operand, .. } = stored.kind else { unreachable!() };
+                *operand
+            }
+            ReceiverUse::Original => self.spill_named_receiver(original, spilled),
+        };
+    }
+
+    fn spill_field_location(&self, place: &mut BoundExpr, spilled: &mut Vec<BoundExpr>) {
+        let mut save = |part: &mut BoundExpr| {
+            *part = Self::spill_named_operand(core::mem::replace(part, error_expr()), spilled);
+        };
+        match &mut place.kind {
+            BoundExprKind::FieldAccess { receiver, field: Some(field), .. } => {
+                if !field.is_static {
+                    if self.is_value_type(&receiver.ty) {
+                        self.spill_field_location(receiver, spilled);
+                    } else {
+                        save(receiver);
+                    }
+                }
+            }
+            BoundExprKind::Local(_) | BoundExprKind::This => {}
+            BoundExprKind::ElementAccess { receiver, indices } => {
+                save(receiver);
+                for index in indices {
+                    save(index);
+                }
+            }
+            _ => save(place),
+        }
+    }
+
+    fn this_copy_span(&self, mut span: Span) -> Span {
+        if let Some(&start) = self.parenthesized_this.get(&(self.source_unit, span.start)) {
+            span.start = start;
+        }
+        span
+    }
+
+    // A copy of a field leaves its containing instance in place. CS8656
+    // identifies a call that copies this (C# 8.0 proposal, Readonly
+    // Instance Members, Summary).
+    fn warn_this_copy(
+        &mut self, receiver: &BoundExpr, usage: &ReceiverUse, span: Span, member: impl FnOnce(&Self) -> Box<str>,
+    ) {
+        if matches!(usage, ReceiverUse::Copy) && self.readonly_this(receiver) && !self.in_nameof {
+            self.report(Diagnostic::new(DiagnosticKind::ReadonlyReceiverCopy(member(self)), self.this_copy_span(span)));
+        }
+    }
+
+    fn prepare_call_receiver(
+        &mut self, callee: &mut BoundExpr, method: &MethodReference, span: Span,
+        reordered: bool, spilled: &mut Vec<BoundExpr>,
+    ) {
+        if !method.is_static && let BoundExprKind::MethodGroup { receiver, .. } = &mut callee.kind {
+            // A direct call to a delegate property binds the getter as
+            // the receiver of Invoke, outside the usual property read.
+            if &*method.name == "Invoke" {
+                self.prepare_readonly_receiver(receiver, false, span);
+            }
+            let usage = self.receiver_use(receiver, || method.has_readonly_receiver(&self.model));
+            if method.declaring_type == receiver.ty {
+                self.warn_this_copy(receiver, &usage, span, |binder| binder.ref_call_display(method, 0, false).0);
+            }
+            self.spill_call_receiver(receiver, usage, reordered, spilled);
+        }
+    }
+
+    /// The collection of a `foreach` as the receiver of its `GetEnumerator`, which is called as any
+    /// other method is: a read-only struct variable keeps its value, so a method that is not
+    /// `readonly` runs on a copy ([`Self::receiver_use`]). The call has no argument to run between its
+    /// receiver and itself, so a `readonly` method needs no saved address.
+    pub(crate) fn prepare_enumerable(
+        &mut self, mut receiver: BoundExpr, method: &MethodReference, span: Span,
+    ) -> BoundExpr {
+        let mut usage = self.receiver_use(&receiver, || method.has_readonly_receiver(&self.model));
+        // The statement calls the method of `((C)(x))`, which is a value (ECMA-334 2nd ed 15.8.4, The
+        // foreach statement), so a struct field of a read-only local is copied at every version.
+        if matches!(usage, ReceiverUse::Original) && self.is_value_type(&receiver.ty)
+            && self.value_field_root(&receiver).is_some_and(|(root, member)| {
+                member && matches!(&root.kind, BoundExprKind::Local(name) if self.readonly_local_kind(name).is_some())
+            })
+        {
+            usage = ReceiverUse::Copy;
+        }
+        if matches!(usage, ReceiverUse::Copy) {
+            if method.declaring_type == receiver.ty {
+                self.warn_this_copy(&receiver, &usage, span, |binder| binder.ref_call_display(method, 0, false).0);
+            }
+            self.spill_property_receiver(&mut receiver, usage);
+        }
+        receiver
+    }
+
+    /// The operand of an `await` as the receiver of its `GetAwaiter`, which is called as any other method
+    /// is: a method that is not `readonly` runs on a copy of a read-only struct variable
+    /// ([`Self::receiver_use`]).
+    fn prepare_awaited(&mut self, mut receiver: BoundExpr, method: &MethodReference) -> BoundExpr {
+        if !self.readonly_this(&receiver) && !self.readonly_this_field(&receiver)
+            && matches!(self.receiver_use(&receiver, || method.has_readonly_receiver(&self.model)), ReceiverUse::Copy)
+        {
+            self.spill_property_receiver(&mut receiver, ReceiverUse::Copy);
+        }
+        receiver
+    }
+
+    fn readonly_property_read(&mut self, mut bound: BoundExpr, span: Span) -> BoundExpr {
+        if !self.in_nameof {
+            self.prepare_readonly_receiver(&mut bound, self.property_place == Some(span), span);
+        }
+        bound
+    }
+
+    fn prepare_readonly_receiver(&mut self, bound: &mut BoundExpr, place: bool, span: Span) {
+        let (property, store, by_value) = match &mut bound.kind {
+            BoundExprKind::Dereference { operand } => (&mut **operand, false, false),
+            _ => (bound, place, true),
+        };
+        if let BoundExprKind::PropertyAccess { receiver, declaring_type, setter_declaring_type, name, .. }
+            = &mut property.kind
+        {
+            if store && !self.readonly_setter(setter_declaring_type, name) {
+                return;
+            }
+            let usage = self.receiver_use(receiver, || {
+                store || self.readonly_property(declaring_type, name).getter.receiver
+            });
+            self.warn_this_copy(receiver, &usage, span, |_| format!("{declaring_type}.{name}.get").into());
+            // A getter has no operand between its receiver and its call, so a readonly getter that
+            // returns a value keeps no saved address: its receiver is read where the call is made,
+            // and no copy it might take there can be observed.
+            if by_value && !store && matches!(usage, ReceiverUse::Address) {
+                return;
+            }
+            self.spill_property_receiver(receiver, usage);
+        }
+    }
+
+    fn spill_property_receiver(&self, receiver: &mut BoundExpr, usage: ReceiverUse) {
+        let mut saved = Vec::new();
+        self.spill_call_receiver(receiver, usage, false, &mut saved);
+        if !saved.is_empty() {
+            let value = match &mut receiver.kind {
+                BoundExprKind::Dereference { operand } => &mut **operand,
+                _ => receiver,
+            };
+            *value = Self::spilling(core::mem::replace(value, error_expr()), saved);
+        }
+    }
+
+    /// A step or compound assignment uses one receiver for both accessors.
+    /// Keep a read-only field or reference's value across the getter and the
+    /// right operand. Either can change the original through a separate alias
+    /// (C# 8.0 proposal, Readonly Instance Members, Design).
+    fn prepare_property_update(&self, target: &mut BoundExpr) {
+        let BoundExprKind::PropertyAccess { receiver, setter_declaring_type, name, .. } = &mut target.kind else {
+            return;
+        };
+        if matches!(receiver.kind, BoundExprKind::Sequence { .. } | BoundExprKind::TypeReference(_))
+            || !self.readonly_setter(setter_declaring_type, name)
+        {
+            return;
+        }
+        let original = Self::readonly_getter_receiver(receiver);
+        if self.readonly_receiver_storage(original) || self.readonly_this_field(original) {
+            self.spill_property_receiver(receiver, ReceiverUse::Copy);
+        }
+    }
+
+    /// A compound assignment or step also needs a setter. Check the
+    /// original storage even when the getter needs a copy.
+    pub(crate) fn readonly_getter_receiver(receiver: &BoundExpr) -> &BoundExpr {
+        let value = match &receiver.kind {
+            BoundExprKind::Dereference { operand } => &**operand,
+            _ => receiver,
+        };
+        if let BoundExprKind::Sequence { spilled, value } = &value.kind
+            && matches!(value.kind, BoundExprKind::Temp(0))
+            && let [original] = spilled.as_slice()
+        {
+            return match &original.kind {
+                BoundExprKind::Ref { operand, .. } => operand,
+                _ => original,
+            };
+        }
+        receiver
+    }
+
+    fn readonly_indexer_receiver(&self, callee: &BoundExpr, saved: &[BoundExpr]) -> bool {
+        let BoundExprKind::MethodGroup { receiver, .. } = &callee.kind else { return false };
+        let original = Self::saved_indexer_receiver(receiver, saved).unwrap_or(receiver);
+        self.is_value_type(&original.ty) && self.readonly_call_storage(original)
+    }
+
+    /// Follow fields that share storage with their receiver. An object
+    /// field or array element has independent storage. A readonly field
+    /// has its own write check (ECMA-334 7th ed 9.7.2.4, Field ref safe
+    /// context, 15.6.1, General, and 15.6.2.3, Input parameters).
+    pub(crate) fn value_field_root<'a>(&self, mut target: &'a BoundExpr) -> Option<(&'a BoundExpr, bool)> {
+        let mut member = false;
+        if let Some(owner) = self.buffer_element_root(target) {
+            target = owner;
+            member = true;
+        }
+        while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &target.kind {
+            if field.is_static || field.is_readonly || !self.is_value_type(&receiver.ty) {
+                return None;
+            }
+            member = true;
+            target = receiver;
+        }
+        Some((target, member))
+    }
+
+    fn readonly_this_field(&self, target: &BoundExpr) -> bool {
+        self.readonly_receiver && self.value_field_root(target)
+            .is_some_and(|(root, member)| member && self.readonly_this(root))
+    }
+
+    fn readonly_origin<'a>(&self, target: &'a BoundExpr) -> Option<ReadOnlyOrigin<'a>> {
+        let (mut target, mut member) = self.value_field_root(target)?;
+        if let BoundExprKind::Dereference { operand } = &target.kind {
+            return Some(ReadOnlyOrigin { source: self.readonly_result(operand)?, member });
+        }
+        while let BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) = &target.kind {
+            let (root, field) = self.value_field_root(inner)?;
+            target = root;
+            member |= field;
+        }
+        let BoundExprKind::Local(name) = &target.kind else { return None };
+        let (depth, local) = self.local_declaration(name)?;
+        // A nested function reports the capture at the use of the name.
+        if !local.input || self.lambda_frames.last().is_some_and(|frame| depth < frame.scope_floor) {
+            return None;
+        }
+        Some(ReadOnlyOrigin { source: ReadonlySource::Input(name), member })
+    }
+
+    fn reject_readonly_write(
+        &mut self, target: &BoundExpr, span: Span, through_member: bool, write: WriteUse,
+    ) -> bool {
+        let Some(origin) = self.readonly_origin(target) else { return false };
+        self.report_readonly_write(origin.source, span, through_member || origin.member, write);
+        true
+    }
+
+    fn report_readonly_write(
+        &mut self, source: ReadonlySource<'_>, span: Span, member: bool, write: WriteUse,
+    ) {
+        let kind = match source {
+            ReadonlySource::Input(name) => {
+                DiagnosticKind::ReadonlyVariableWrite { name: name.into(), member, write }
+            }
+            ReadonlySource::Method(name) => DiagnosticKind::ReadonlyResultWrite {
+                subject: alloc::format!("method '{name}'").into(), member, write,
+            },
+            ReadonlySource::Property(name) => DiagnosticKind::ReadonlyResultWrite {
+                subject: alloc::format!("property '{name}'").into(), member, write,
+            },
+        };
+        self.report(Diagnostic::new(kind, span));
+    }
+
+    /// A read-only local cannot supply a writable reference, even when
+    /// its referent is writable (ECMA-334 7th ed 13.6.2.4, Ref local
+    /// variable declarations, and 12.21.3, Ref assignment).
+    fn reject_writable_alias(
+        &mut self, source: &BoundExpr, span: Span, position: RefPosition,
+    ) -> bool {
+        if self.readonly_this(source) || self.readonly_this_field(source) {
+            let kind = match position {
+                RefPosition::Argument => DiagnosticKind::ReadOnlyThisByReference,
+                RefPosition::Return => DiagnosticKind::CannotReturnThisByReference,
+                _ => Self::no_storage_code(position),
+            };
+            self.report(Diagnostic::new(kind, span));
+            return true;
+        }
+        if self.writes_through_readonly_ref(source) {
+            self.report(Diagnostic::new(Self::no_storage_code(position), span));
+            return true;
+        }
+        self.reject_readonly_write(source, span, false, WritePosition::Reference(position).readonly_use())
+    }
+
+    fn readonly_member_name(expr: &Expr) -> Box<str> {
+        match &expr.kind {
+            ExprKind::ElementAccess { receiver, arguments } => {
+                let indices = arguments.iter().map(|arg| Self::readonly_member_name(&arg.value))
+                    .collect::<Vec<_>>();
+                alloc::format!("{}[{}]", Self::ref_source_name(receiver), indices.join(", ")).into()
+            }
+            ExprKind::Literal(Literal::Integer { value, .. }) => value.to_string().into(),
+            ExprKind::Binary { left, operator, right } => alloc::format!(
+                "{} {} {}", Self::readonly_member_name(left), operator_symbol(*operator),
+                Self::readonly_member_name(right)
+            ).into(),
+            _ => Self::ref_source_name(expr),
+        }
+    }
+
+    fn report_readonly_member_write(&mut self, syntax: &Expr, reference: bool) {
+        let subject = Self::readonly_member_name(syntax);
+        self.report(Diagnostic::new(DiagnosticKind::ReadonlyMemberWrite { subject, reference }, syntax.span));
+    }
+
+    /// A read-only setter can run on a value. A writable setter needs
+    /// permission to change the receiver, even for an implicit access
+    /// through this (C# 8.0 proposal, Readonly Instance Members, Design).
+    fn check_readonly_property_write(&mut self, target: &BoundExpr, syntax: &Expr) -> Option<bool> {
+        let BoundExprKind::PropertyAccess { receiver, setter_declaring_type, name, .. } = &target.kind else {
+            return None;
+        };
+        let receiver = Self::readonly_getter_receiver(receiver);
+        if matches!(receiver.kind, BoundExprKind::TypeReference(_)) || !self.is_value_type(&receiver.ty) {
+            return None;
+        }
+        let readonly = self.readonly_setter(setter_declaring_type, name);
+        if !readonly && !self.readonly_this(receiver) && !self.readonly_this_field(receiver) {
+            return None;
+        }
+        if !self.property_has_setter(setter_declaring_type, name) || self.property_is_init(setter_declaring_type, name) {
+            return None;
+        }
+        let before = self.diagnostic_count();
+        self.check_property_use(receiver, setter_declaring_type, name, false, syntax.span);
+        if self.errors_since(before) {
+            return Some(false);
+        }
+        if !readonly {
+            self.report_readonly_member_write(syntax, false);
+        }
+        Some(readonly)
+    }
+
+    /// Save a mutable struct reached through a read-only reference before
+    /// evaluating the handler (ECMA-334 7th ed 12.6.6.1, General, and
+    /// 12.21.5, Event assignment). In source the readonly modifier covers
+    /// both accessors (C# 8.0 proposal, Readonly Instance Members, Design).
+    fn prepare_event_receiver(
+        &mut self, mut receiver: BoundExpr, event: &EventSymbol, declaring: &TypeSymbol,
+        operator: AssignmentOperator, span: Span,
+    ) -> BoundExpr {
+        if event.is_static || self.language_version < LanguageVersion::CSharp7_2 {
+            return receiver;
+        }
+        let accessor = if operator == AssignmentOperator::Add { "add" } else { "remove" };
+        let usage = self.receiver_use(&receiver, || {
+            let Some(info) = self.type_info_of(declaring) else { return false };
+            if !info.is_external {
+                return info.readonly.events.contains(&event.name);
+            }
+            let method = format!("{accessor}_{}", event.name);
+            info.declares_readonly_method(&method, 0, core::slice::from_ref(&event.ty))
+        });
+        self.warn_this_copy(&receiver, &usage, span, |_| {
+            format!("{declaring}.{}.{accessor}", event.name).into()
+        });
+        // The emitter already copies a readonly field when it needs a value.
+        if matches!(usage, ReceiverUse::Copy)
+            && let BoundExprKind::FieldAccess { field: Some(field), receiver: parent, .. } = &receiver.kind
+            && field.is_readonly && !self.readonly_field_is_variable(field, parent)
+        {
+            return receiver;
+        }
+        self.spill_property_receiver(&mut receiver, usage);
+        receiver
+    }
+
+    fn readonly_event_field(&self, receiver: &BoundExpr, field: &FieldReference) -> Option<EventSymbol> {
+        if self.language_version < LanguageVersion::CSharp5 || field.is_static
+            || !matches!(self.receiver_use(receiver, || false), ReceiverUse::Copy)
+        {
+            return None;
+        }
+        self.type_info_of(&field.declaring_type)?.find_event(&field.name).cloned()
+    }
+
+    /// From C# 5, even inside the declaring type, `+=` and `-=` call the
+    /// event accessor. Save the receiver before evaluating the handler
+    /// (ECMA-334 5th ed 12.7.5.1, General, and 12.18.4, Event assignment).
+    fn bind_readonly_event_field(
+        &mut self, target: &mut BoundExpr, syntax: &Expr, operator: AssignmentOperator, value: &Expr,
+    ) -> Option<BoundExpr> {
+        let accessor = match operator {
+            AssignmentOperator::Add => "add",
+            AssignmentOperator::Subtract => "remove",
+            _ => return None,
+        };
+        let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &mut target.kind else {
+            return None;
+        };
+        let event = self.readonly_event_field(receiver, field)?;
+        let declaring = &field.declaring_type;
+        self.warn_this_copy(receiver, &ReceiverUse::Copy, syntax.span, |_| {
+            format!("{declaring}.{}.{accessor}", event.name).into()
+        });
+        Some(self.bind_event_subscription(&event, declaring, syntax, operator, value, |binder| {
+            binder.spill_property_receiver(receiver, ReceiverUse::Copy);
+            core::mem::replace(receiver, error_expr())
+        }))
+    }
+
+    fn check_readonly_target(
+        &mut self, target: &BoundExpr, syntax: &Expr, position: WritePosition,
+    ) -> Option<bool> {
+        let span = syntax.span;
+        if matches!(position, WritePosition::Assignment | WritePosition::Step) {
+            if self.readonly_this(target) {
+                self.report(Diagnostic::new(DiagnosticKind::ReadonlyThisAssignment, span));
+                return Some(false);
+            }
+            if let Some(writable) = self.check_readonly_property_write(target, syntax) {
+                return Some(writable);
+            }
+            if position == WritePosition::Step && self.language_version >= LanguageVersion::CSharp8
+                && let BoundExprKind::Call { callee, method: Some(getter), .. } = &target.kind
+                && self.is_indexer_read(getter)
+                && let BoundExprKind::MethodGroup { receiver, .. } = &callee.kind
+                && self.is_value_type(&receiver.ty)
+            {
+                return Some(self.check_indexer_step_receiver(receiver, getter, syntax));
+            }
+        }
+        if self.readonly_reassignment && position == WritePosition::Reference(RefPosition::Reassignment)
+            && self.readable_ref_source(target)
+        {
+            return Some(true);
+        }
+        let writes = matches!(
+            position,
+            WritePosition::Assignment | WritePosition::Step | WritePosition::Reference(RefPosition::Argument)
+        );
+        let Some(mut root) = self.buffer_element_root(target) else {
+            if writes && let ExprKind::MemberAccess { name, .. } = &syntax.kind
+                && let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &target.kind
+                && let Some(event) = self.readonly_event_field(receiver, field)
+            {
+                if self.readonly_this_field(target) {
+                    self.report(Diagnostic::new(DiagnosticKind::ReadonlyMemberWrite {
+                        subject: event.name, reference: matches!(position, WritePosition::Reference(_)),
+                    }, name.span));
+                    return Some(false);
+                }
+                return Some(!self.reject_readonly_write(target, name.span, false, position.readonly_use())
+                    && self.check_receiver_is_variable(receiver, member_access_receiver(syntax), name.span, position));
+            }
+            if writes && self.readonly_this_field(target) {
+                self.report_readonly_member_write(syntax, matches!(position, WritePosition::Reference(_)));
+                return Some(false);
+            }
+            if position == WritePosition::Reference(RefPosition::Argument) {
+                return self.reject_writable_alias(target, span, RefPosition::Argument).then_some(false);
+            }
+            return (writes && self.reject_readonly_write(target, span, false, position.readonly_use()))
+                .then_some(false);
+        };
+        // The address uses the field in place. Consult the declaration for
+        // write permission because that access suppresses a defensive copy.
+        while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &root.kind {
+            if self.language_version >= LanguageVersion::CSharp8
+                && let MemberResolution::Field(declared) =
+                    self.resolve_member(&field.declaring_type, &field.name)
+                && declared.is_readonly && !self.readonly_field_is_variable(&declared, receiver)
+            {
+                self.report(Diagnostic::new(DiagnosticKind::ReadonlyFieldWrite {
+                    field: qualified_field(&declared),
+                    is_static: declared.is_static,
+                    member: true,
+                    write: position.readonly_use(),
+                }, span));
+                return Some(false);
+            }
+            if field.is_static || !self.is_value_type(&receiver.ty) {
+                return Some(true);
+            }
+            root = receiver;
+        }
+        if writes && self.readonly_this(root) {
+            self.report_readonly_member_write(syntax, matches!(position, WritePosition::Reference(_)));
+            return Some(false);
+        }
+        if writes && self.reject_readonly_write(root, span, true, position.readonly_use()) {
+            return Some(false);
+        }
+        Some(self.check_receiver_is_variable(root, None, span, position))
+    }
+
+    /// A read-only reference can designate a field in a variable, even
+    /// when the field or the receiver forbids writes. A field in a temporary
+    /// still needs the receiver check (ECMA-334 7th ed 12.21.3, Ref assignment).
+    /// A character of a string shares the element access node with an array
+    /// element, but it is the value the indexer's get accessor returns, so it
+    /// is no variable (7th ed 12.8.11.3, Indexer access) and its ref-safe-context
+    /// is the nearest enclosing context (7th ed 9.7.2.7, Values).
+    fn readable_ref_source(&self, mut source: &BoundExpr) -> bool {
+        while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &source.kind {
+            if field.is_static || !self.is_value_type(&receiver.ty) {
+                return true;
+            }
+            source = receiver;
+        }
+        match &source.kind {
+            BoundExprKind::ElementAccess { receiver, .. } => {
+                receiver.ty != TypeSymbol::Special(SpecialType::String)
+            }
+            BoundExprKind::Local(_) | BoundExprKind::This | BoundExprKind::Dereference { .. }
+                | BoundExprKind::RefValue { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// A direct index can use a captured local in C# 7.3. Taking its address
+    /// still requires the original storage check (ECMA-334 7th ed 12.19.6.2,
+    /// Captured outer variables, and 23.6.5, The address-of operator).
+    fn bind_buffer_address(
+        &mut self, storage: &BoundExpr, place: Span, span: Span, pinning: bool,
+    ) -> Option<BoundExpr> {
+        if self.language_version >= LanguageVersion::CSharp8 && self.buffer_pointer_source(storage).is_some() {
+            return Some(Self::buffer_pointer_temporary(storage.clone()));
+        }
+        if self.language_version != LanguageVersion::CSharp7_3 {
+            return None;
+        }
+        let root = self.buffer_element_root(storage)?;
+        let BufferReceiver::Local(name) = self.buffer_receiver_storage(root) else { return None };
+        if !self.buffer_local_is_fixed(name) {
+            return None;
+        }
+        self.check_address_storage(root, if pinning { span } else { place }, pinning);
+        Some(BoundExpr {
+            kind: BoundExprKind::AddressOf { operand: Box::new(storage.clone()) },
+            ty: TypeSymbol::Pointer(Box::new(storage.ty.clone())),
+        })
+    }
+
+    /// Give the pointer its own local so assigning through the resulting
+    /// double pointer leaves the buffer contents intact.
+    fn buffer_pointer_temporary(value: BoundExpr) -> BoundExpr {
+        let address = BoundExpr {
+            ty: TypeSymbol::ByRef(Box::new(value.ty.clone())),
+            kind: BoundExprKind::Temp(0),
+        };
+        let capture = BoundExpr {
+            ty: value.ty.clone(),
+            kind: BoundExprKind::Ref { out: false, operand: Box::new(value) },
+        };
+        Self::spilling(Self::buffer_pointer(address), alloc::vec![capture])
     }
 
     fn color_color_type_receiver(
@@ -19561,10 +25620,7 @@ impl Binder {
             MemberResolution::MethodGroup => {
                 self.methods_in_chain(ty, name).iter().any(|m| m.is_static)
             }
-            MemberResolution::NoSuchMember(_) => matches!(
-                ty,
-                TypeSymbol::Named(parts) if self.model.get(&parts.join("."), name).is_some()
-            ),
+            MemberResolution::NoSuchMember(_) => self.lookup_nested_type(ty, name, &[], true).is_some(),
             MemberResolution::Unknown => false,
         }
     }
@@ -19611,6 +25667,18 @@ impl Binder {
             return self.bind_qualified_name(&namespace, name, span);
         }
         if receiver.ty.is_error() {
+            return error_expr();
+        }
+        if let BoundExprKind::TypeReference(parameter) = &receiver.kind
+            && self.is_bare_type_parameter(parameter)
+        {
+            let parameter = parameter.clone();
+            return self.type_parameter_member_access(&parameter, name, span);
+        }
+        if let BoundExprKind::TypeReference(interface) = &receiver.kind
+            && self.is_static_virtual_member_of_interface(interface, name)
+        {
+            self.report(Diagnostic::new(DiagnosticKind::StaticVirtualMemberThroughInterface, span));
             return error_expr();
         }
         if let BoundExprKind::TypeReference(TypeSymbol::Special(special)) = &receiver.kind {
@@ -19759,13 +25827,10 @@ impl Binder {
             MemberResolution::NoSuchMember(type_name) => {
                 // Member access through a type can name a nested type
                 // (ECMA-334 2nd ed 14.5.4, Member access).
-                if let BoundExprKind::TypeReference(TypeSymbol::Named(parts)) = &receiver.kind
-                    && let Some(enclosing) = self.nested_type_scope(&parts.join("."), name)
+                if let BoundExprKind::TypeReference(qualifier) = &receiver.kind
+                    && let Some(nested) = self.lookup_nested_type(qualifier, name, &[], true)
                 {
-                    return self.named_type_reference(
-                        type_symbol_in(&enclosing, name),
-                        member_name_span(span, name),
-                    );
+                    return self.named_type_reference(nested, name_span);
                 }
                 let unreadable = self
                     .model
@@ -19774,6 +25839,13 @@ impl Binder {
                         info.undecodable_members.iter().any(|m| &**m == name)
                     });
                 let on_a_type = matches!(receiver.kind, BoundExprKind::TypeReference(_));
+                // A scoped reference has a private prefix in the model.
+                // Show the source type and underline the member name.
+                let (type_name, span) = if !self.model.reference_roots.is_empty() && type_name.contains("<ref:") {
+                    (self.short_type_display(&receiver.ty).into_string(), name_span)
+                } else {
+                    (type_name, span)
+                };
                 let kind = if unreadable {
                     DiagnosticKind::MemberSignatureNotSupported {
                         type_name: type_name.into(),
@@ -19800,18 +25872,54 @@ impl Binder {
     /// Looks up an invocable member. A method group keeps its value receiver
     /// and any alternative type receiver until overload resolution
     /// (ECMA-334 2nd ed 14.5.4.1, Identical simple names and type names).
-    fn bind_call_target(&mut self, target: &Expr, arity: usize) -> (BoundExpr, Option<BoundExpr>) {
+    fn bind_call_target(
+        &mut self,
+        target: &Expr,
+        arity: usize,
+        extensions: Option<&mut Vec<extension_methods::ExtensionTier>>,
+    ) -> (BoundExpr, Option<BoundExpr>) {
+        // A call requires a method group or a delegate value. The call
+        // itself supplies no delegate type for an anonymous method
+        // (ECMA-334 4th ed 14.5.5, Invocation expressions, and 14.5.15,
+        // Anonymous methods).
+        if anonymous_method(target).is_some() {
+            self.report(Diagnostic::new(DiagnosticKind::MethodNameExpected, target.span));
+            return (error_expr(), None);
+        }
+        if has_anonymous_method_arm(target) {
+            let value = self.bind_convertible(target);
+            if has_callback_arm(&value) {
+                self.report(Diagnostic::new(DiagnosticKind::MethodNameExpected, target.span));
+                return (error_expr(), None);
+            }
+            return (value, None);
+        }
         let ExprKind::MemberAccess { receiver, name } = &target.kind else {
+            if let Some(error) = self.bind_anonymous_operator(target) {
+                return (error, None);
+            }
             return (self.bind_expression_with_arity(target, Some(arity)), None);
         };
         let mark = self.diagnostics.len();
-        let recv = self.bind_expression_with_arity(receiver, None);
+        let recv = self.bind_native_receiver(receiver, mark);
         if let BoundExprKind::NamespaceReference(namespace) = &recv.kind {
             let namespace = namespace.clone();
             return (self.bind_qualified_name(&namespace, name, target.span), None);
         }
         if recv.ty.is_error() {
             return (self.member_access_of(recv, name, target.span), None);
+        }
+        if let BoundExprKind::TypeReference(parameter) = &recv.kind
+            && self.is_bare_type_parameter(parameter)
+        {
+            let parameter = parameter.clone();
+            return (self.type_parameter_member_access(&parameter, &name.text, target.span), None);
+        }
+        if let BoundExprKind::TypeReference(interface) = &recv.kind
+            && self.is_static_virtual_member_of_interface(interface, &name.text)
+        {
+            self.report(Diagnostic::new(DiagnosticKind::StaticVirtualMemberThroughInterface, target.span));
+            return (error_expr(), None);
         }
         let receiver_ty = match &recv.kind {
             BoundExprKind::TypeReference(ty) => ty.clone(),
@@ -19826,7 +25934,17 @@ impl Binder {
         };
         if !self.invocation_keeps_value(&resolution, arity) {
             let methods = self.methods_in_chain(&receiver_ty, name);
-            if !methods.is_empty() {
+            // A type parameter's methods come from its constraints, which the chain above does not walk: member
+            // lookup found them, so the call is no extension call.
+            let pending = methods.is_empty()
+                && !matches!(resolution, MemberResolution::MethodGroup)
+                && self.extension_call_target(&recv)
+                && self.color_color_type_receiver(receiver, &recv, name).is_none()
+                && extensions.is_some_and(|tiers| {
+                    *tiers = self.extension_scopes(&name.text);
+                    !tiers.is_empty()
+                });
+            if pending || !methods.is_empty() {
                 let type_receiver = self
                     .identically_named_type_receiver(receiver, &recv)
                     .filter(|_| methods.iter().any(|m| m.is_static));
@@ -20286,14 +26404,14 @@ impl Binder {
         error_expr()
     }
 
-    /// Binds one call ARGUMENT's value, refusing a LAMBDA by name.
-    ///
-    /// A lambda takes its type from the parameter it converts to, and in an argument position that
-    /// parameter is chosen by overload resolution, which runs after the arguments are bound. The
-    /// refusal is `LAM0001` naming the position, with the replacement this build compiles: a local
-    /// of the delegate type, passed in the lambda's place.
+    /// Binds an argument that can be checked without a parameter type.
+    /// `CallTrials` keeps a lambda until it can check the conversion to each
+    /// candidate's parameter type (C# 3.0 spec, 7.4.3.1, Applicable function member).
+    /// A lambda that reaches this point still needs a diagnostic.
     fn bind_argument_value(&mut self, value: &Expr) -> BoundExpr {
-        if let Some(lambda) = lambda_through_parentheses(value) {
+        if self.language_version < LanguageVersion::CSharp3
+            && let Some(lambda) = lambda_through_parentheses(value)
+        {
             self.gate_feature(Feature::LambdaArgument, lambda.span);
             return error_expr();
         }
@@ -20316,11 +26434,16 @@ impl Binder {
         // too: it converts to whichever parameter every one of its arms converts to, and takes
         // that parameter's type once overload resolution has chosen it.
         let argument = self.bind_convertible(value);
+        if let ExprKind::RefArgument { operand: syntax, out: true, .. } = &value.kind
+            && let BoundExprKind::Ref { operand, .. } = &argument.kind
+        {
+            self.exclude_callback_write(operand, syntax);
+        }
         // C# 1 forbids passing a volatile field by reference or as an output argument
         // (ECMA-334 2nd ed 14.4.1, Argument lists). C# 2 requires a warning at that
         // field access (ECMA-334 4th ed 14.4.1, Argument lists).
         if self.language_version <= LanguageVersion::CSharp7_3
-            && let ExprKind::RefArgument { operand: syntax, .. } = &value.kind
+            && let ExprKind::RefArgument { operand: syntax, position: RefPosition::Argument, .. } = &value.kind
             && let BoundExprKind::Ref { operand, .. } = &argument.kind
             && let BoundExprKind::FieldAccess { field: Some(field), .. } = &operand.kind
             && field.is_volatile
@@ -20347,9 +26470,10 @@ impl Binder {
             }))
     }
 
-    /// The seventh edition accepts a unique instance call (ECMA-334 7th ed 12.7,
-    /// Deconstruction). From C# 8 the selected method must also return void and take
-    /// exactly one parameter per output.
+    /// The seventh edition accepts a unique instance or extension method (ECMA-334 7th ed 12.7,
+    /// Deconstruction). From C# 8 the selected method must also return void and take exactly one
+    /// parameter per argument: one per output, and for an extension method the value first, so
+    /// `count` counts the arguments of the call as it was selected.
     fn valid_deconstructor_signature(&self, method: &MethodSymbol, count: usize) -> bool {
         self.language_version <= LanguageVersion::CSharp7_3
             || (method.return_type.is_void() && method.parameters.len() == count)
@@ -20415,7 +26539,10 @@ impl Binder {
         let rewritten = self.rewrite_out_discards(argument_exprs);
         let argument_exprs = rewritten.as_deref().unwrap_or(argument_exprs);
         let mark = self.diagnostics.len();
-        let (callee, type_receiver) = self.bind_call_target(receiver_expr, type_argument_refs.len());
+        let mut extensions = Vec::new();
+        let (callee, mut type_receiver) = self.bind_call_target(
+            receiver_expr, type_argument_refs.len(), Some(&mut extensions),
+        );
         let value_diagnostics = mark..self.diagnostics.len();
         // A direct delegate invocation uses its signature (ECMA-334 edition 4, 22.3).
         // Its synthesized Invoke method has that signature (ECMA-335 edition 4, I.8.9.3).
@@ -20442,37 +26569,12 @@ impl Binder {
         } else {
             callee
         };
-        let inferred_out: Vec<usize> = argument_exprs
+        let mut inferred_out = self.inferred_output_indices(argument_exprs);
+        let mut trials = arguments::CallTrials::default();
+        let mut arguments: Vec<BoundExpr> = argument_exprs
             .iter()
             .enumerate()
-            .filter_map(|(index, argument)| {
-                let ExprKind::RefArgument { out: true, operand, .. } = &argument.value.kind else {
-                    return None;
-                };
-                let ExprKind::DeclarationExpression { ty, .. } = &operand.kind else {
-                    return None;
-                };
-                self.is_implicitly_typed(ty).then_some(index)
-            })
-            .collect();
-        // An anonymous method contributes no type argument at ISO-2 (ECMA-334 4th ed 25.6.4,
-        // Inference of type arguments). Other arguments can still determine every type parameter.
-        let infer_without_anonymous_methods = self.language_version == LanguageVersion::CSharp2
-            && type_argument_refs.is_empty()
-            && matches!(callee.kind, BoundExprKind::MethodGroup { .. });
-        let mut deferred_method = None;
-        let arguments: Vec<BoundExpr> = argument_exprs
-            .iter()
-            .map(|argument| {
-                if infer_without_anonymous_methods
-                    && let Some(method) = anonymous_method(&argument.value)
-                {
-                    deferred_method.get_or_insert(method);
-                    error_expr()
-                } else {
-                    self.bind_argument_value(&argument.value)
-                }
-            })
+            .map(|(index, argument)| trials.bind_argument(self, index, &argument.value))
             .collect();
         let group = match &callee.kind {
             BoundExprKind::MethodGroup { receiver, name, .. } => {
@@ -20486,7 +26588,7 @@ impl Binder {
             _ => None,
         };
         let mut params_method = false;
-        let mut omitted: Vec<(TypeSymbol, Literal)> = Vec::new();
+        let mut omitted: Vec<(TypeSymbol, DefaultLiteral)> = Vec::new();
         let mut named_fill: Option<Vec<NamedSlot>> = None;
         let has_method_group = arguments
             .iter()
@@ -20495,23 +26597,20 @@ impl Binder {
             argument.ty.is_error()
                 && !matches!(argument.kind, BoundExprKind::MethodGroup { .. })
                 && !inferred_out.contains(&index)
-                && (deferred_method.is_none()
-                    || anonymous_method(&argument_exprs[index].value).is_none())
+                && !trials.pending(index)
         });
-        if real_error && let Some(method) = deferred_method {
-            return self.refuse_anonymous_method(method);
-        }
-        let type_arguments: Vec<TypeSymbol> = type_argument_refs
-            .iter()
-            .map(|argument| self.resolve_type_ref(argument))
-            .collect();
+        let type_arguments = self.invocation_type_arguments(&callee, type_argument_refs);
+        let real_error = real_error || type_arguments.iter().any(TypeSymbol::is_error);
         let argument_types: Vec<TypeSymbol> = arguments.iter().map(argument_type).collect();
-        let names = argument_names(argument_exprs);
+        let extension_syntax;
+        let mut names = argument_names(argument_exprs);
         let mut valid_deconstructor = false;
+        // Whether the deconstructor chosen is an extension method, whose first argument is the value
+        // itself rather than an output.
+        let mut deconstructor_receiver = false;
         let resolved = match group {
-            Some((receiver_ty, name)) if !real_error => {
-                let gather_constants: Vec<ArgumentConstant> =
-                    arguments.iter().map(|value| self.argument_constant(value)).collect();
+            Some((mut receiver_ty, name)) if !real_error => {
+                let gather_constants = self.written_argument_facts(&arguments, argument_exprs);
                 let named = names.iter().any(Option::is_some);
                 // ISO-2 takes no inference from a method group (ECMA-334 4th ed 25.6.4,
                 // Inference of type arguments). Later inference uses the selected method's return
@@ -20519,46 +26618,96 @@ impl Binder {
                 let inference = InferenceArguments {
                     types: &argument_types,
                     names: &names,
-                    expressions_for_output: (has_method_group && self.language_version >= LanguageVersion::CSharp3)
-                        .then_some(arguments.as_slice()),
+                    arguments: &arguments,
+                    inferred_out: &inferred_out,
+                    trials: &trials,
+                    group_output: has_method_group && self.language_version >= LanguageVersion::CSharp3,
+                    static_import: self.is_imported_group(&callee),
                 };
-                let applies = |binder: &Self, method: &MethodSymbol| {
-                    if deconstruction.is_some() {
+                let static_import = inference.static_import;
+                let applies_to = |binder: &Self, method: &MethodSymbol, arguments: &[BoundExpr],
+                                  names: &WrittenArguments<'_>, inferred_out: &[usize],
+                                  trials: &arguments::CallTrials<'_>| {
+                    if static_import && Self::is_extension_method(method) {
+                        false
+                    } else if deconstruction.is_some() {
                         binder.deconstructor_applies(method, arguments.len())
-                    } else if has_method_group || !inferred_out.is_empty() {
-                        binder.judge_method_group_call(method, &arguments, &names, &inferred_out).is_some()
+                    } else if has_method_group || !inferred_out.is_empty() || !trials.is_empty()
+                        || trials.is_extension() || Self::has_input_receiver(method)
+                    {
+                        binder.judge_call(method, arguments, names, inferred_out, trials).is_some()
                     } else if named {
-                        reorder_for(method, &argument_types, &gather_constants, &names).is_some_and(
+                        reorder_for(method, &argument_types, &gather_constants, names).is_some_and(
                             |(types, constants)| named_candidate_applies(
                                 binder, method, (&types, &constants), (&argument_types, &gather_constants),
-                                &names, binder.language_version,
+                                names, binder.language_version,
                             ),
                         )
                     } else {
                         is_applicable_at(binder, method, &argument_types, &gather_constants, binder.language_version)
                     }
                 };
-                let set = self.invocation_candidates_for_call(
-                    receiver_expr, &callee, &receiver_ty, &name, &type_arguments, &inference, span, applies,
+                let applicable = |binder: &Self, method: &MethodSymbol| {
+                    applies_to(binder, method, &arguments, &names, &inferred_out, &trials)
+                };
+                let lookup = |binder: &mut Self| binder.invocation_candidates_for_call(
+                    receiver_expr, &callee, &receiver_ty, &name, &type_arguments, &inference, span, applicable,
                 );
-                let set = match set {
+                let missing = !extensions.is_empty();
+                let lookup_start = self.diagnostics.len();
+                let mut candidates = if missing {
+                    Ok(CandidateSet::default())
+                } else {
+                    trials.candidates(self, &arguments, &names, &inferred_out, lookup)
+                };
+                if !missing && explicitly_qualified {
+                    extensions = self.extension_fallback(&callee, type_receiver.is_some(), &candidates, applicable);
+                }
+                let mut extension_method = None;
+                if !extensions.is_empty() {
+                    match self.select_extension(
+                        &extensions, receiver_expr, &type_arguments, &mut callee, &mut arguments,
+                        argument_exprs, &mut inferred_out, &mut trials, lookup_start, span,
+                    ) {
+                        Ok(Some(selection)) => {
+                            extension_syntax = selection.syntax;
+                            names = argument_names(&extension_syntax);
+                            receiver_ty = selection.owner;
+                            type_receiver = None;
+                            candidates = Ok(selection.set);
+                            extension_method = Some(selection.method);
+                        }
+                        Ok(None) if missing => self.restore_call_target(&mut callee, receiver_expr, type_arguments.len()),
+                        Ok(None) => {}
+                        Err(()) => {
+                            // No extension takes the value either, and the search has said why; a tie between
+                            // extensions that do take it is the call's own error alone.
+                            if let Some(ty) = deconstruction
+                                && !matches!(
+                                    self.diagnostics.last(),
+                                    Some(Diagnostic { kind: DiagnosticKind::AmbiguousCall { .. }, .. })
+                                )
+                            {
+                                self.report_missing_deconstructor(ty, argument_exprs.len(), span);
+                            }
+                            return error_expr();
+                        }
+                    }
+                }
+                let set = match candidates {
                     Ok(set) => set,
                     Err(kind) => {
                         let at = match &receiver_expr.kind {
                             ExprKind::MemberAccess { name, .. } => name.span,
                             _ => receiver_expr.span,
                         };
+                        if matches!(kind, DiagnosticKind::PointerTypeArgument(_)) {
+                            return self.failed_pointer_call(kind, span, at, callee, arguments);
+                        }
                         self.report(Diagnostic::new(kind, at));
                         return error_expr();
                     }
                 };
-                if let Some(method) = deferred_method {
-                    if set.candidates.is_empty() && let Some(candidate) = set.uninferable.first() {
-                        self.report_failed_inference(&receiver_ty, candidate, span);
-                        return error_expr();
-                    }
-                    return self.refuse_anonymous_method(method);
-                }
                 let overload_span = if set.interface_owners.windows(2).any(|pair| pair[0] != pair[1]) {
                     let at = match &receiver_expr.kind {
                         ExprKind::MemberAccess { name, .. } => name.span,
@@ -20572,7 +26721,7 @@ impl Binder {
                 } else {
                     span
                 };
-                let deconstructor = if deconstruction.is_some() && &*name == "Deconstruct" {
+                let deconstructor = if deconstruction.is_some() && &*name == "Deconstruct" && extension_method.is_none() {
                     match self.select_deconstructor(&set, &receiver_ty, &gather_constants, span) {
                         Ok(method) => method,
                         Err(()) => return error_expr(),
@@ -20580,46 +26729,39 @@ impl Binder {
                 } else {
                     None
                 };
-                let chosen = if let Some(method) = deconstructor {
+                let chosen = if missing || extension_method.is_some() {
+                    if deconstruction.is_some() && let Some(method) = &extension_method {
+                        deconstructor_receiver = true;
+                        valid_deconstructor = self.valid_deconstructor_signature(method, arguments.len());
+                    }
+                    extension_method
+                } else if let Some(method) = deconstructor {
                     valid_deconstructor = self.valid_deconstructor_signature(&method, arguments.len());
                     let declaring = self.method_declaring_type(&receiver_ty, &method);
                     self.check_accessible(&declaring, method.accessibility, &name, span);
                     Some(method)
-                } else if has_method_group {
-                    self.resolve_with_method_groups(
-                        &name,
-                        &receiver_ty,
-                        &set.candidates,
-                        &arguments,
-                        &names,
-                        &inferred_out,
-                        overload_span,
-                    )
-                } else if !inferred_out.is_empty()
-                    && !(deconstruction.is_some() && set.candidates.is_empty() && !set.uninferable.is_empty())
+                } else if !trials.is_empty() || has_method_group
+                    || set.candidates.iter().any(Self::has_input_receiver)
+                    || (!inferred_out.is_empty()
+                        && !(deconstruction.is_some() && set.candidates.is_empty() && !set.uninferable.is_empty()))
                 {
-                    self.resolve_call_with_inferred_out(
-                        &name,
-                        &receiver_ty,
-                        &set.candidates,
-                        &argument_types,
-                        &gather_constants,
-                        &names,
-                        &arguments,
-                        &inferred_out,
-                        overload_span,
-                    )
+                    trials.set_invocation_receiver(self, receiver_expr, &callee, has_method_group);
+                    trials.resolve(self, &name, &receiver_ty, &set, &mut arguments, &names, &inferred_out, overload_span)
                 } else {
                     self.resolve_call_or_uninferable(
                         &name,
                         &receiver_ty,
                         &set,
+                        type_arguments.is_empty(),
                         &argument_types,
                         &gather_constants,
                         &names,
                         &arguments,
                         overload_span,
                     )
+                };
+                let applies = |binder: &Self, method: &MethodSymbol| {
+                    applies_to(binder, method, &arguments, &names, &inferred_out, &trials)
                 };
                 chosen.map(|method| {
                     params_method = method.is_params;
@@ -20703,6 +26845,10 @@ impl Binder {
                     }
                 })
             }
+            _ if !extensions.is_empty() => {
+                self.restore_call_target(&mut callee, receiver_expr, type_arguments.len());
+                None
+            }
             _ => None,
         };
         if !matches!(callee.kind, BoundExprKind::MethodGroup { .. }) {
@@ -20761,54 +26907,31 @@ impl Binder {
             }
         }
         if resolved.is_some() {
-            self.report_target_typed_arguments(argument_exprs, &arguments);
+            self.report_target_typed_arguments(names.syntax, &arguments);
         }
         if let Some(ty) = deconstruction
             && (!valid_deconstructor || self.diagnostics[mark..].iter().any(|d| {
                 d.severity() == lamella_syntax::diagnostic::Severity::Error
             }))
         {
-            self.report_missing_deconstructor(ty, arguments.len(), span);
+            self.report_missing_deconstructor(ty, arguments.len() - usize::from(deconstructor_receiver), span);
             return error_expr();
         }
-        let mut arguments = arguments;
+        if resolved.is_none() && !trials.is_empty() && !trials.recover_conditions(self, &mut arguments) {
+            return error_expr();
+        }
         if let Some(method) = resolved.as_ref() {
-            for &index in &inferred_out {
-                // Type the original local before its address is stored in a temporary.
-                let parameter = match &named_fill {
-                    Some(fill) => fill.iter().position(|slot| {
-                        matches!(slot, NamedSlot::Argument(source) if *source == index)
-                    }),
-                    None => Some(index),
-                };
-                let (Some(parameter), Some(argument)) =
-                    (parameter.and_then(|slot| method.parameters.get(slot)), arguments.get_mut(index))
-                else {
-                    continue;
-                };
-                let declared = match parameter {
-                    TypeSymbol::ByRef(inner) => (**inner).clone(),
-                    other => other.clone(),
-                };
-                if let BoundExprKind::Ref { operand, .. } = &mut argument.kind {
-                    if let BoundExprKind::Local(name) = &operand.kind {
-                        let name = name.clone();
-                        self.declare_local(&name, declared.clone());
-                        operand.ty = declared.clone();
-                    }
-                }
-                argument.ty = declared;
-            }
+            self.finish_inferred_outputs(
+                &mut arguments, &inferred_out, &method.parameters, named_fill.as_deref(),
+            );
         }
         let mut spilled = Vec::new();
+        if let Some(method) = resolved.as_ref() {
+            let reordered = named_fill.as_deref().is_some_and(Self::slots_move);
+            self.prepare_call_receiver(&mut callee, method, receiver_expr.span, reordered, &mut spilled);
+        }
         if let (Some(fill), Some(method)) = (named_fill.as_ref(), resolved.as_ref()) {
             omitted.clear();
-            if Self::slots_move(fill) && !method.is_static
-                && let BoundExprKind::MethodGroup { receiver, .. } = &mut callee.kind
-            {
-                let original = core::mem::replace(&mut **receiver, error_expr());
-                **receiver = self.spill_named_receiver(original, &mut spilled);
-            }
             (arguments, spilled) = self.apply_named_slots(
                 fill,
                 arguments,
@@ -20962,15 +27085,19 @@ impl Binder {
         if !is_local {
             return None;
         }
+        Some(self.local_name_for_diagnostic(name, &callee.ty))
+    }
+
+    fn local_name_for_diagnostic(&self, name: &str, ty: &TypeSymbol) -> Box<str> {
         let is_parameter = self
             .current_method
             .as_ref()
-            .is_some_and(|method| method.parameter_names.iter().any(|p| p == name));
-        Some(if is_parameter {
-            alloc::format!("{} {name}", self.short_type_display(&callee.ty)).into()
+            .is_some_and(|method| method.parameter_names.iter().any(|p| &**p == name));
+        if is_parameter {
+            alloc::format!("{} {name}", self.short_type_display(ty)).into()
         } else {
-            name.clone()
-        })
+            name.into()
+        }
     }
 
     /// `ty` as csc quotes it in a member lookup's diagnostics (CS1955, CS0307, CS0117, CS1061):
@@ -21184,21 +27311,24 @@ impl Binder {
     fn spill_named_operand(value: BoundExpr, spilled: &mut Vec<BoundExpr>) -> BoundExpr {
         let ty = value.ty.clone();
         let byref = match &value.kind {
-            BoundExprKind::Ref { out, .. } => Some(*out),
+            BoundExprKind::Ref { out, operand } => Some((*out, operand.ty.clone())),
             _ => None,
         };
         let temp = BoundExpr {
             kind: BoundExprKind::Temp(spilled.len() as u32),
-            ty: if byref.is_some() { TypeSymbol::ByRef(Box::new(ty.clone())) } else { ty.clone() },
+            ty: match &byref {
+                Some((_, element)) => TypeSymbol::ByRef(Box::new(element.clone())),
+                None => ty.clone(),
+            },
         };
         spilled.push(value);
         match byref {
-            Some(out) => BoundExpr {
-                ty: ty.clone(),
+            Some((out, element)) => BoundExpr {
+                ty,
                 kind: BoundExprKind::Ref {
                     out,
                     operand: Box::new(BoundExpr {
-                        ty,
+                        ty: element,
                         kind: BoundExprKind::Dereference { operand: Box::new(temp) },
                     }),
                 },
@@ -21234,6 +27364,7 @@ impl Binder {
     /// its address, including a field in a struct array element or ref-returned struct. A property
     /// keeps its receiver: a struct variable by address, and a reference-type receiver by value.
     fn capture_compound_target(&self, mut target: BoundExpr, spilled: &mut Vec<BoundExpr>) -> BoundExpr {
+        self.prepare_property_update(&mut target);
         if let BoundExprKind::PropertyAccess { receiver, .. } = &mut target.kind {
             if !matches!(receiver.kind, BoundExprKind::TypeReference(_)) {
                 let original = core::mem::replace(&mut **receiver, error_expr());
@@ -21291,9 +27422,12 @@ impl Binder {
     /// declared default, as an expression of the parameter's own type.
     ///
     ///
-    fn default_argument(&mut self, parameter_ty: &TypeSymbol, literal: &Literal) -> BoundExpr {
+    fn default_argument(&mut self, parameter_ty: &TypeSymbol, default: &DefaultLiteral) -> BoundExpr {
+        if let TypeSymbol::ByRef(element) = parameter_ty {
+            return Self::as_input_reference(self.default_argument(element, default));
+        }
         let type_parameter = matches!(parameter_ty, TypeSymbol::Parameter(_));
-        if matches!(literal, Literal::Null) && (type_parameter || self.is_value_type(parameter_ty)) {
+        if matches!(default.value, Literal::Null) && (type_parameter || self.is_value_type(parameter_ty)) {
             return BoundExpr {
                 kind: BoundExprKind::DefaultValue(parameter_ty.clone()),
                 ty: parameter_ty.clone(),
@@ -21303,13 +27437,45 @@ impl Binder {
         let ty = if self.is_enum_type(value_ty) {
             value_ty.clone()
         } else {
-            literal_type(literal)
+            Self::default_constant_type(default, value_ty)
         };
         let bound = BoundExpr {
-            kind: BoundExprKind::Literal(literal.clone()),
+            kind: BoundExprKind::Literal(default.value.clone()),
             ty,
         };
+        // Below C# 9 a library's native integer is a `System.IntPtr` or `System.UIntPtr`, which takes
+        // its constant by the structure's own explicit conversion.
+        if matches!(value_ty, TypeSymbol::Named(parts)
+            if matches!(&**parts, [system, name] if &**system == "System" && matches!(&**name, "IntPtr" | "UIntPtr")))
+        {
+            let native = self.bind_cast(bound, value_ty.clone(), Span::HIDDEN);
+            return self.convert(native, parameter_ty);
+        }
         self.convert(bound, parameter_ty)
+    }
+
+    /// The type of the constant that stands for an omitted argument. A constant is held as 64 bits,
+    /// so a negative number says what it is only together with its type: read as a number that the
+    /// source writes, it would be the `ulong` of the same bits (ECMA-334 2nd ed 9.4.4.2, Integer
+    /// literals). The declaration has converted a default to its parameter's type, or to the type
+    /// under a nullable one (C# 4.0 spec, 10.6.1, Method parameters), so an integer type of the
+    /// parameter is the answer, whatever suffix the literal had. For any other type, such as the
+    /// `object` of a referenced library, the constant's own row is.
+    fn default_constant_type(default: &DefaultLiteral, parameter_ty: &TypeSymbol) -> TypeSymbol {
+        use SpecialType::{Byte, Int16, Int32, Int64, NInt, NUInt, SByte, UInt16, UInt32, UInt64};
+        if !matches!(default.value, Literal::Integer { .. }) {
+            return literal_type(&default.value);
+        }
+        match parameter_ty {
+            TypeSymbol::Special(SByte | Byte | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64) => {
+                parameter_ty.clone()
+            }
+            // A native integer's constant is an `int` or a `uint` (C# 9.0 proposal, Native-sized
+            // integers, Constants).
+            TypeSymbol::Special(NInt) => TypeSymbol::Special(Int32),
+            TypeSymbol::Special(NUInt) => TypeSymbol::Special(UInt32),
+            _ => default.ty.map_or_else(|| literal_type(&default.value), TypeSymbol::Special),
+        }
     }
 
     /// Binds the arguments of a call to a `params` method: an array supplied directly
@@ -21391,6 +27557,139 @@ impl Binder {
         }
     }
 
+    /// Report each bad input at its operand. A name selects the parameter, but
+    /// the diagnostic numbers the arguments in the order in which they appear.
+    fn check_input_match(
+        &mut self,
+        failure: &OverloadResult,
+        candidates: &[MethodSymbol],
+        arguments: &[TypeSymbol],
+        facts: &[ArgumentConstant],
+        names: &[Option<(&str, Span)>],
+    ) -> bool {
+        let OverloadResult::BadArgument { index, from, to } = failure else { return false };
+        if self.report_input_mismatch(candidates, arguments, facts, names) {
+            return true;
+        }
+        // If inference fails in the expanded form, the diagnostic can
+        // still describe the parameter array in the normal form (ECMA-334
+        // 4th ed 25.6.4, Inference of type arguments). Map its position
+        // back to the argument even when a name puts that argument first.
+        for method in candidates {
+            if method.is_params && method.uninstantiated_parameters.is_some()
+                && *index + 1 == method.parameters.len() && method.parameters.last() == Some(to)
+                && crate::infer::has_input_parameters(method)
+                && let Some(slots) = map_arguments(method, names)
+                && let Some(i) = slots[*index]
+                && arguments.get(i) == Some(from)
+                && let Some(span) = facts.get(i).and_then(|fact| fact.span)
+            {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::ArgumentConversion {
+                        index: i as u32 + 1,
+                        from: argument_display(from),
+                        to: alloc::format!("params {}", self.short_type_display(to)).into(),
+                    },
+                    span,
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn report_input_mismatch(
+        &mut self,
+        candidates: &[MethodSymbol],
+        arguments: &[TypeSymbol],
+        facts: &[ArgumentConstant],
+        names: &[Option<(&str, Span)>],
+    ) -> bool {
+        if !facts.iter().any(|arg| arg.mode != ParameterMode::Value)
+            && !candidates.iter().any(|m| m.signature_parameter_modes().any(|mode| mode == ParameterMode::In))
+        {
+            return false;
+        }
+        for method in candidates {
+            let names = if method.is_vararg {
+                if names.len() != method.parameters.len() + 1
+                    || !arguments.last().is_some_and(is_arglist_marker)
+                {
+                    continue;
+                }
+                &names[..method.parameters.len()]
+            } else {
+                names
+            };
+            let Some(slots) = map_arguments(method, names) else { continue };
+            let mut errors = Vec::new();
+            for (parameter, slot) in slots.into_iter().enumerate() {
+                let Some(i) = slot else { continue };
+                let Some(fact) = facts.get(i) else { continue };
+                let Some(span) = fact.span else { continue };
+                if let Some(kind) = self.mode_mismatch_diagnostic(
+                    method, parameter, i as u32 + 1, *fact, &arguments[i],
+                ) {
+                    errors.push((i, Diagnostic::new(kind, span)));
+                }
+            }
+            if errors.is_empty() {
+                return false;
+            }
+            errors.sort_unstable_by_key(|(i, _)| *i);
+            self.diagnostics.extend(errors.into_iter().map(|(_, error)| error));
+            return true;
+        }
+        false
+    }
+
+    fn mode_mismatch_diagnostic(
+        &self,
+        method: &MethodSymbol,
+        parameter: usize,
+        index: u32,
+        fact: ArgumentConstant,
+        argument: &TypeSymbol,
+    ) -> Option<DiagnosticKind> {
+        use ParameterMode::{In, Out, Ref, Value};
+        let mode = method.signature_parameter_modes().nth(parameter).unwrap_or(Value);
+        Some(match (fact.mode, mode) {
+            (Value, In) => {
+                let TypeSymbol::ByRef(to) = &method.parameters[parameter] else { return None };
+                if arg_applicable(self, argument, fact, to, self.language_version) {
+                    return None;
+                }
+                DiagnosticKind::ArgumentConversion {
+                    index,
+                    from: if matches!(argument, TypeSymbol::Special(SpecialType::Null)) {
+                        "<null>".into()
+                    } else {
+                        argument_display(argument)
+                    },
+                    to: alloc::format!("in {}", self.short_type_display(to)).into(),
+                }
+            }
+            (Ref, In) => DiagnosticKind::RefArgumentForInput { index, current: self.language_version },
+            (Out, In) => DiagnosticKind::ArgumentModeForbidden { index, keyword: "out".into() },
+            (In, Value) => DiagnosticKind::ArgumentModeForbidden { index, keyword: "in".into() },
+            (In, Out) => DiagnosticKind::ArgumentModeRequired { index, keyword: "out".into() },
+            (In, Ref) => DiagnosticKind::ArgumentModeRequired { index, keyword: "ref".into() },
+            (Out, Ref) if !has_written_ref_modifier(method, parameter) => {
+                DiagnosticKind::ArgumentModeRequired { index, keyword: "ref".into() }
+            }
+            (In, In) if argument != &method.parameters[parameter] => {
+                let (TypeSymbol::ByRef(from), TypeSymbol::ByRef(to)) =
+                    (argument, &method.parameters[parameter]) else { return None };
+                DiagnosticKind::ArgumentConversion {
+                    index,
+                    from: alloc::format!("in {}", self.short_type_display(from)).into(),
+                    to: alloc::format!("in {}", self.short_type_display(to)).into(),
+                }
+            }
+            _ => return None,
+        })
+    }
+
     /// The diagnostic for a call that failed ONLY because of by-reference modifiers -- csc's
     /// `CS1620` (the parameter wants a keyword the argument did not write) and `CS1615` (the
     /// argument wrote one the parameter does not take).
@@ -21426,7 +27725,8 @@ impl Binder {
             let argument_is_byref = is_byref(argument);
             if same_arity
                 .iter()
-                .any(|candidate| is_byref(&candidate.parameters[index]) == argument_is_byref)
+                .any(|candidate| is_byref(&candidate.parameters[index]) == argument_is_byref
+                    || candidate.parameter_mode(index) == Some(ParameterMode::In))
             {
                 continue;
             }
@@ -21505,6 +27805,8 @@ impl Binder {
         arguments.iter().zip(constraints).take(parameters.len()).all(|(argument, bounds)| {
             let bounds = bounds.substituted(parameters, arguments);
             !self.type_is_by_ref_like(argument)
+                && !matches!(argument, TypeSymbol::Pointer(_))
+                && !self.is_static_class(argument)
                 && (!bounds.reference_type || self.satisfies_reference_type_constraint(argument))
                 && (!bounds.value_type || self.satisfies_value_type_constraint(argument))
                 && (!bounds.unmanaged
@@ -21582,6 +27884,15 @@ impl Binder {
         receiver_ty: &TypeSymbol,
         span: Span,
     ) -> CandidateSet {
+        // A hidden extension cannot supply a generic arity or participate
+        // in inference (ECMA-334 6th ed 13.5.4, Using static directives).
+        let ordinary: Vec<_>;
+        let candidates = if inference.static_import && candidates.iter().any(Self::is_extension_method) {
+            ordinary = candidates.iter().filter(|m| !Self::is_extension_method(m)).cloned().collect();
+            ordinary.as_slice()
+        } else {
+            candidates
+        };
         if type_arguments.is_empty() {
             return self.candidates_by_inference(candidates, inference);
         }
@@ -21605,6 +27916,7 @@ impl Binder {
                         Some(ClosedFrom {
                             definition,
                             arguments: type_arguments.to_vec(),
+                            inferred: false,
                         })
                     })
                     .collect(),
@@ -21612,6 +27924,11 @@ impl Binder {
                 ..CandidateSet::default()
             };
         }
+        self.report_method_arity(receiver_ty, candidates, span);
+        CandidateSet::default()
+    }
+
+    fn report_method_arity(&mut self, receiver_ty: &TypeSymbol, candidates: &[MethodSymbol], span: Span) {
         if let Some(generic) = candidates
             .iter()
             .find(|candidate| !candidate.type_parameters.is_empty())
@@ -21633,7 +27950,6 @@ impl Binder {
                 span,
             ));
         }
-        CandidateSet::default()
     }
 
     /// Keeps a generic method when inference succeeds. Inference tries a parameter array
@@ -21653,15 +27969,26 @@ impl Binder {
                 set.origins.push(None);
                 continue;
             }
-            let mapping = (named || inference.expressions_for_output.is_some())
+            let mapping = (named || inference.group_output)
                 .then(|| map_arguments(candidate, inference.names))
                 .flatten();
-            let inferred = inference.infer_for(self, candidate, mapping.as_deref());
+            let inferred = inference.infer_for_diagnostics(self, candidate, mapping.as_deref());
             let Some(arguments) = inferred else {
-                // A valid named mapping can omit optional parameters without providing enough
-                // information to infer every type argument. Keep that failure for CS0411, just
-                // as for an uninferable positional call with the declared argument count.
-                if candidate.parameters.len() == argument_types.len() || (named && mapping.is_some()) {
+                if let Some(guard) = inference.trials.infer_with_delegates(self, candidate, inference) {
+                    set.candidates.push(guard);
+                    set.origins.push(None);
+                    continue;
+                }
+                // Keep the inference failure for CS0411 even when expansion
+                // or omitted defaults change the number of arguments
+                // (ECMA-334 4th ed 14.4.2.1, Applicable function member,
+                // and C# 4.0 spec, 7.5.3.1, Applicable function member).
+                let count_matches = if named {
+                    mapping.is_some() || candidate.parameters.len() == argument_types.len()
+                } else {
+                    self.accepts_argument_count_at_version(candidate, argument_types.len())
+                };
+                if count_matches {
                     set.uninferable.push(candidate.clone());
                 }
                 continue;
@@ -21673,9 +28000,35 @@ impl Binder {
             set.origins.push(Some(ClosedFrom {
                 definition: candidate.clone(),
                 arguments,
+                inferred: true,
             }));
         }
+        // An inference failure removes the method before it can hide a
+        // base method (C# 4.0 spec, 7.5.2, Type inference).
+        if (LanguageVersion::CSharp4..=LanguageVersion::CSharp7_3).contains(&self.language_version) {
+            set.exclude_inferred_pointers(|method| self.judge_call(
+                method, inference.arguments, inference.names, inference.inferred_out, inference.trials,
+            ).is_some());
+        }
         set
+    }
+
+    // Flow analysis still needs the receiver and the arguments, including
+    // the variables passed by reference, when inference rejects the call.
+    fn failed_pointer_call(
+        &mut self,
+        kind: DiagnosticKind,
+        span: Span,
+        name_span: Span,
+        callee: BoundExpr,
+        arguments: Vec<BoundExpr>,
+    ) -> BoundExpr {
+        let at = if self.language_version < LanguageVersion::CSharp7_3 { span } else { name_span };
+        self.report(Diagnostic::new(kind, at));
+        BoundExpr {
+            kind: BoundExprKind::Call { callee: Box::new(callee), arguments, method: None },
+            ty: TypeSymbol::Error,
+        }
     }
 
     /// The open definition `chosen` was closed from, as a [`MethodInstantiation`] emission can mint
@@ -21709,6 +28062,14 @@ impl Binder {
             return None;
         }
         let origin = origin.as_ref()?;
+        // ISO-2 and C# 3 forbid the type argument on the selected
+        // method (ECMA-334 4th ed 25.7, Constraints, and C# 3.0 spec,
+        // 4.4.1, Type arguments).
+        if let Some(pointer) = origin.pointer_error() {
+            let at = if self.language_version < LanguageVersion::CSharp7_3 { span } else { name_span };
+            self.report(Diagnostic::new(DiagnosticKind::PointerTypeArgument(pointer), at));
+            return None;
+        }
         let before = self.diagnostics.len();
         // csc removes a method from the candidates when a constructed parameter type fails its
         // constraints, at every level, and when its own type arguments fail them, from C# 7.3; a
@@ -21748,9 +28109,10 @@ impl Binder {
         name: &str,
         declaring: &TypeSymbol,
         set: &CandidateSet,
+        inferred: bool,
         argument_types: &[TypeSymbol],
         arg_constants: &[ArgumentConstant],
-        names: &[Option<(&str, Span)>],
+        names: &WrittenArguments<'_>,
         arguments: &[BoundExpr],
         span: Span,
     ) -> Option<MethodSymbol> {
@@ -21770,7 +28132,8 @@ impl Binder {
             self.report_failed_inference(declaring, &set.uninferable[0], span);
             return None;
         }
-        self.resolve_call(
+        let mark = self.diagnostics.len();
+        let result = self.resolve_call(
             name,
             declaring,
             &set.candidates,
@@ -21780,7 +28143,26 @@ impl Binder {
             names.len(),
             arguments,
             span,
-        )
+        );
+        self.locate_scoped_argument(mark, span, names.syntax);
+        // A failed conversion to the array names a parameter slot. Recover
+        // the written argument even when the caller named it first
+        // (C# 4.0 spec, 7.5.1.1, Corresponding parameters).
+        if result.is_none() && inferred && self.language_version >= LanguageVersion::CSharp3
+            && let [Some(origin)] = set.origins.as_slice()
+            && origin.definition.is_params
+            && names.len() <= origin.definition.parameters.len()
+            && let Some(error) = self.diagnostics.get_mut(mark)
+            && let DiagnosticKind::ArgumentConversion { index, to, .. } = &mut error.kind
+            && *index as usize == origin.definition.parameters.len()
+            && let Some(filled) = map_arguments(&origin.definition, names)
+            && let Some(&Some(source)) = filled.last()
+        {
+            error.span = names.syntax[source].value.span;
+            *index = source as u32 + 1;
+            *to = format!("params {to}").into();
+        }
+        result
     }
 
     fn report_failed_inference(&mut self, declaring: &TypeSymbol, method: &MethodSymbol, span: Span) {
@@ -21792,112 +28174,53 @@ impl Binder {
         ));
     }
 
-    /// Resolves a call some of whose arguments are IMPLICITLY TYPED OUT VARIABLES (`M(out var x)`),
-    /// whose types are the winning candidate's parameters and so cannot be inputs to the choice.
-    ///
-    ///
-    /// So each distinct tuple of by-reference parameter types at those positions is FILLED IN and
-    /// the ordinary resolution runs against it, betterness and all. A candidate whose own
-    /// parameters disagree with the fill is not applicable under it and drops out by itself, which
-    /// is why every fill is offered the whole candidate set.
-    ///
-    ///
-    /// ```text
-    ///     M(out int) / M(out string)              M(out var a)      CS0121  -- nothing else decides
-    ///     M(int, out int) / M(string, out string) M(5, out var v)   OK      -- the FIRST argument does
-    /// ```
-    fn resolve_call_with_inferred_out(
-        &mut self,
-        name: &str,
-        declaring: &TypeSymbol,
-        candidates: &[MethodSymbol],
-        argument_types: &[TypeSymbol],
-        arg_constants: &[ArgumentConstant],
-        names: &[Option<(&str, Span)>],
-        arguments: &[BoundExpr],
-        inferred: &[usize],
-        span: Span,
-    ) -> Option<MethodSymbol> {
-        let mut fills: Vec<Vec<TypeSymbol>> = Vec::new();
-        for candidate in candidates {
-            let fill: Option<Vec<TypeSymbol>> = inferred
-                .iter()
-                .map(|&index| match candidate.parameters.get(index) {
-                    Some(parameter @ TypeSymbol::ByRef(_)) => Some(parameter.clone()),
-                    _ => None,
-                })
-                .collect();
-            if let Some(fill) = fill {
-                if !fills.contains(&fill) {
-                    fills.push(fill);
-                }
-            }
+    /// Remember the variable before converting it or saving a named argument.
+    /// It must be assigned at the read, even if another argument passes the
+    /// same variable as an output (ECMA-334 7th ed 9.2.8, Input parameters).
+    fn input_call_sites(&mut self, argument: &BoundExpr, fact: &ArgumentConstant) {
+        let Some(span) = fact.span else { return };
+        if self.current_method.is_none() {
+            return;
         }
-        let filled_types = |fill: &[TypeSymbol]| -> Vec<TypeSymbol> {
-            let mut types = argument_types.to_vec();
-            for (parameter, &index) in fill.iter().zip(inferred) {
-                if let Some(slot) = types.get_mut(index) {
-                    *slot = parameter.clone();
-                }
-            }
-            types
+        let mut operand = match (&argument.kind, fact.mode) {
+            (BoundExprKind::Ref { operand, .. }, ParameterMode::In) => operand.as_ref(),
+            (_, ParameterMode::Value) => argument,
+            _ => return,
         };
-        let mut winners: Vec<(MethodSymbol, Vec<TypeSymbol>)> = Vec::new();
-        for fill in &fills {
-            let types = filled_types(fill);
-            if let OverloadResult::Resolved(method) =
-                resolve_overload(
-                    self,
-                    candidates,
-                    &types,
-                    arg_constants,
-                    names,
-                    self.language_version,
-                )
-            {
-                if !winners
-                    .iter()
-                    .any(|(won, _)| won.name == method.name && won.parameters == method.parameters)
-                {
-                    winners.push((method, types));
-                }
+        while let BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) = &operand.kind {
+            operand = inner;
+        }
+        let (root, field) = self.ref_storage_root(operand);
+        let BoundExprKind::Local(local) = &root.kind else { return };
+        let name = match &operand.kind {
+            BoundExprKind::FieldAccess { field: Some(member), .. } => &member.name,
+            _ => local,
+        };
+        self.input_sites.insert(span, InputSite { name: name.clone(), field });
+    }
+
+    /// Flow reports the statement that reads an unassigned variable. Match
+    /// each such read to its written input inside that statement. Consume a
+    /// site once so two fields with the same name get separate locations.
+    fn input_flow_span(&mut self, mut diagnostics: Vec<Diagnostic>) {
+        let mut sites = core::mem::take(&mut self.input_sites);
+        for diagnostic in &mut diagnostics {
+            let (name, field) = match &diagnostic.kind {
+                DiagnosticKind::UseOfUnassignedLocal { name } => (name, false),
+                DiagnosticKind::UseOfPossiblyUnassignedField { name } => (name, true),
+                _ => continue,
+            };
+            let statement = diagnostic.span;
+            let start = Span::empty_at(statement.start);
+            let end = Span::empty_at(statement.end);
+            if let Some((&span, _)) = sites.range(start..end).find(|(span, site)| {
+                span.end <= statement.end && site.field == field && &site.name == name
+            }) {
+                diagnostic.span = span;
+                sites.remove(&span);
             }
         }
-        match winners.len() {
-            1 => {
-                let (method, types) = winners.remove(0);
-                self.check_call_conversions(&method, &types, arg_constants, names, arguments, span);
-                let declaring_type = self.method_declaring_type(declaring, &method);
-                self.check_accessible(&declaring_type, method.accessibility, name, span);
-                Some(method)
-            }
-            0 => {
-                let types = fills.first().map_or_else(
-                    || argument_types.to_vec(),
-                    |fill| filled_types(fill),
-                );
-                self.resolve_call(
-                    name,
-                    declaring,
-                    candidates,
-                    &types,
-                    arg_constants,
-                    names,
-                    names.len(),
-                    arguments,
-                    span,
-                )
-            }
-            _ => {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::AmbiguousCall {
-                        method: name.into(),
-                    },
-                    span,
-                ));
-                None
-            }
-        }
+        self.diagnostics.extend(diagnostics);
     }
 
     /// Validates supplied conversions after selecting a call, in source argument order.
@@ -21918,10 +28241,33 @@ impl Binder {
         } else {
             Judged::positional(self, method, argument_types, arg_constants, self.language_version)
         };
-        for (argument, target) in arguments.iter().zip(&judged.types) {
-            if !matches!(target, TypeSymbol::ByRef(_))
-                && !matches!(argument.kind, BoundExprKind::MethodGroup { .. })
+        for (index, (argument, target)) in arguments.iter().zip(&judged.types).enumerate() {
+            if matches!(target, TypeSymbol::ByRef(_))
+                && let Some(fact) = arg_constants.get(index)
             {
+                self.input_call_sites(argument, fact);
+            }
+            if !matches!(argument.kind, BoundExprKind::MethodGroup { .. } | BoundExprKind::Ref { .. }) {
+                let target = match target {
+                    TypeSymbol::ByRef(element) => {
+                        // An implicit input passes the field itself only for an
+                        // identity conversion (ECMA-334 7th ed 12.6.2.3, Run-time
+                        // evaluation of argument lists).
+                        if self.language_version <= LanguageVersion::CSharp7_3
+                            && &argument.ty == element.as_ref()
+                            && let Some(fact) = arg_constants.get(index)
+                            && input_value_argument(method, fact)
+                        {
+                            self.warn_volatile_input(argument, fact.span.unwrap_or(span));
+                        }
+                        element.as_ref()
+                    }
+                    _ => target,
+                };
+                if &argument.ty != target {
+                    let at = arg_constants.get(index).and_then(|fact| fact.span).unwrap_or(span);
+                    self.warn_operator_input(argument, target, at);
+                }
                 self.check_assignable(argument, target, span);
             }
         }
@@ -21973,6 +28319,9 @@ impl Binder {
             }
         }
         if matches!(resolution, OverloadResult::BadArgument { .. }) {
+            if self.check_input_match(&resolution, candidates, argument_types, arg_constants, names) {
+                return None;
+            }
             if let Some(kind) = self.modifier_mismatch(candidates, argument_types, arguments) {
                 self.diagnostics.push(Diagnostic::new(kind, span));
                 return None;
@@ -22067,6 +28416,29 @@ impl Binder {
         }
     }
 
+    /// Check an ordinary argument while a method group awaits its target.
+    /// An explicit input carries the address type. Only an argument without
+    /// a modifier can convert to the element type (ECMA-334 7th ed 12.6.4.2,
+    /// Applicable function member).
+    fn input_peer_applicable(
+        &self,
+        judged: &Judged<'_>,
+        index: usize,
+        argument: &BoundExpr,
+    ) -> Option<bool> {
+        let TypeSymbol::ByRef(element) = &judged.types[index] else { return None };
+        let input = judged.method.parameter_mode(judged.parameter_order[index]) == Some(ParameterMode::In);
+        match &argument.kind {
+            BoundExprKind::MethodGroup { .. } => None,
+            BoundExprKind::Ref { .. } if matches!(argument.ty, TypeSymbol::ByRef(_)) => {
+                Some(input && argument.ty == judged.types[index])
+            }
+            BoundExprKind::Ref { .. } if input => Some(false),
+            _ if input => Some(self.assignable(argument, element)),
+            _ => None,
+        }
+    }
+
     fn resolve_with_method_groups(
         &mut self,
         name: &str,
@@ -22077,53 +28449,30 @@ impl Binder {
         inferred: &[usize],
         span: Span,
     ) -> Option<MethodSymbol> {
-        let mut applicable: Vec<Judged<'_>> = candidates.iter()
-            .filter_map(|candidate| self.judge_method_group_call(candidate, arguments, names, inferred))
-            .collect();
-        // If every conversion needs an unavailable receiver, keep the targets
-        // for check_assignable to diagnose at the written method names.
-        if applicable.is_empty() && arguments.iter().any(|a| self.initializer_needs_static_method(a)) {
-            applicable.extend(candidates.iter().filter_map(|candidate| {
-                self.judge_method_group_arguments(candidate, arguments, names, inferred, true)
-            }));
-        }
-        let best = applicable.iter().find(|candidate| {
-            applicable.iter().all(|other| {
-                core::ptr::eq(*candidate, other)
-                    || self.better_method_group_call(candidate, other, arguments)
-            })
-        });
-        if let Some(judged) = best {
-            let method = judged.method.clone();
-            for ((argument, target), written) in arguments.iter().zip(&judged.types).zip(names.syntax)
-            {
-                if !matches!(target, TypeSymbol::ByRef(_)) {
-                    self.with_delegate_conversion_span(span, Some(&written.value), |binder| {
-                        binder.check_assignable(argument, target, span)
-                    });
-                }
-            }
-            let declaring_type = self.method_declaring_type(declaring, &method);
-            self.check_accessible(&declaring_type, method.accessibility, name, span);
-            return Some(method);
-        }
-        if applicable.is_empty() {
-            self.report_method_group_call_failure(name, declaring, candidates, arguments, names, inferred, span);
-        } else {
-            self.report(Diagnostic::new(DiagnosticKind::AmbiguousCall { method: name.into() }, span));
-        }
-        None
+        arguments::CallTrials::default()
+            .select(self, name, declaring, candidates, arguments, names, inferred, span)
+            .map(|judged| judged.method.clone())
     }
 
-    /// Binds the expressions between the brackets of an element access
-    /// (ECMA-334 2nd ed 14.5.6, Element access). Each index supplies a value.
-    fn bind_index_arguments(&mut self, arguments: &[Argument]) -> Vec<BoundExpr> {
+    /// An indexer can take an input argument (ECMA-334 7th ed 12.6.2.1,
+    /// General). Built-in indices still take values (ECMA-334 2nd ed
+    /// 14.5.6, Element access).
+    fn bind_index_values(
+        &mut self,
+        arguments: &[Argument],
+        mut bind: impl FnMut(&mut Self, &Expr) -> BoundExpr,
+    ) -> Vec<BoundExpr> {
+        let input_indexer = core::mem::take(&mut self.input_indexer);
         arguments.iter().enumerate().map(|(index, argument)| {
-            let value = if let ExprKind::RefArgument { out, operand, .. } = &argument.value.kind {
+            let value = if let ExprKind::RefArgument { out, operand, position } = &argument.value.kind {
+                let input = *position == RefPosition::InputArgument;
+                if input_indexer {
+                    return self.bind_argument_expression(if input { &argument.value } else { operand });
+                }
                 self.report(Diagnostic::new(
                     DiagnosticKind::ArgumentModeForbidden {
                         index: index as u32 + 1,
-                        keyword: if *out { "out" } else { "ref" }.into(),
+                        keyword: if input { "in" } else if *out { "out" } else { "ref" }.into(),
                     },
                     operand.span,
                 ));
@@ -22131,19 +28480,29 @@ impl Binder {
             } else {
                 &argument.value
             };
-            self.bind_argument_expression(value)
+            bind(self, value)
         }).collect()
     }
 
     /// Both reads and writes need an instance before the binder can look
     /// up an indexer (ECMA-334 2nd ed 14.5.6.2, Indexer access).
     fn bind_index_receiver(&mut self, expr: &Expr, span: Span) -> BoundExpr {
+        let previous = self.buffer_index.replace(expr.span);
         let receiver = self.bind_value_operand(expr);
+        self.buffer_index = previous;
+        self.input_indexer = self.has_input_indexer(&receiver.ty);
+        if self.buffer_pointer_source(&receiver).is_some() && !self.in_unsafe_context(expr.span) {
+            // The member access already reports the unsafe use.
+            return error_expr();
+        }
         if matches!(receiver.kind, BoundExprKind::MethodGroup { .. }) {
             self.report(Diagnostic::new(
                 DiagnosticKind::CannotIndex { type_name: "method group".into() }, span,
             ));
             return error_expr();
+        }
+        if self.compound_indexer.as_ref().is_some_and(|(target, _)| *target == span) {
+            return self.compound_receiver_copy(receiver);
         }
         receiver
     }
@@ -22155,7 +28514,13 @@ impl Binder {
         span: Span,
     ) -> BoundExpr {
         let receiver = self.bind_index_receiver(receiver_expr, span);
-        let indices = self.bind_index_arguments(argument_exprs);
+        let (indices, pending) = self.collect_index_operands(&receiver.ty, argument_exprs);
+        if self.buffer_pointer_source(&receiver).is_some() {
+            return self.bind_buffer_index(receiver, indices, argument_exprs, span);
+        }
+        if let Some(bound) = self.bind_range_access(&receiver, argument_exprs, &indices, span) {
+            return bound;
+        }
         // A pointer's element access is an unsafe-context operator (ECMA-334 2nd ed 25.5, Pointers
         // in expressions).
         if matches!(receiver.ty, TypeSymbol::Pointer(_)) {
@@ -22207,18 +28572,14 @@ impl Binder {
             return error_expr();
         }
         let Some(getter) = self.indexer_accessor(&receiver.ty, "get_", indices.len()) else {
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::CannotIndex {
-                    type_name: receiver.ty.to_string().into(),
-                },
-                span,
-            ));
+            self.diagnostics.push(pending.missing_indexer(self, &receiver.ty, span));
             return error_expr();
         };
         let typeless_indices = indices
             .iter()
             .any(|index| typeless_kind(&index.ty).is_some())
             .then(|| indices.clone());
+        self.index_operands = pending;
         let bound = self.bind_indexer_call(
             receiver,
             &getter,
@@ -22226,8 +28587,12 @@ impl Binder {
             &argument_names(argument_exprs),
             span,
         );
-        if let (Some(_), Some(indices)) = (&bound, typeless_indices) {
-            self.report_target_typed_arguments(argument_exprs, &indices);
+        if let Some(indices) = typeless_indices {
+            if bound.is_some() {
+                self.report_target_typed_arguments(argument_exprs, &indices);
+            } else if indices.iter().any(has_callback_arm) {
+                return Self::spilling(error_expr(), indices);
+            }
         }
         bound.unwrap_or_else(error_expr)
     }
@@ -22241,14 +28606,15 @@ impl Binder {
         &mut self,
         receiver: &mut BoundExpr,
         accessor: &str,
-        arguments: Vec<BoundExpr>,
-        names: &[Option<(&str, Span)>],
+        mut arguments: Vec<BoundExpr>,
+        names: &WrittenArguments<'_>,
         span: Span,
     ) -> Option<(MethodReference, Vec<BoundExpr>, Vec<BoundExpr>)> {
         let receiver_type = receiver.ty.clone();
         let receiver_ty = &receiver_type;
         let written = names.len();
-        if receiver_ty.is_error() || arguments.iter().any(|argument| argument.ty.is_error()) {
+        let pending = core::mem::take(&mut self.index_operands);
+        if receiver_ty.is_error() || pending.index_error(&arguments) {
             return None;
         }
         let is_setter = accessor.starts_with("set_");
@@ -22256,7 +28622,17 @@ impl Binder {
         let interface = matches!(walk, MemberLookupWalk::Interfaces { .. });
         let mut tiers = self.declaration_tiers(receiver_ty, accessor, None, walk, true);
         let argument_types: Vec<TypeSymbol> = arguments.iter().map(argument_type).collect();
-        let arg_constants: Vec<ArgumentConstant> = arguments.iter().map(|value| self.argument_constant(value)).collect();
+        let arg_constants = if names.syntax.is_empty()
+            || !tiers.iter().any(|(_, methods)| methods.iter().any(Self::takes_input_index))
+        {
+            arguments.iter().map(|value| self.argument_constant(value)).collect()
+        } else {
+            let facts = self.written_argument_facts(&arguments, names.syntax);
+            if self.reject_writable_indices(&tiers, &facts, names) {
+                return None;
+            }
+            facts
+        };
         let named = names.iter().any(Option::is_some);
         let applies = |candidate: &MethodSymbol| {
             if named {
@@ -22271,7 +28647,8 @@ impl Binder {
         // An applicable indexer hides all indexers on its base interfaces. An
         // unrelated interface can still contribute candidates (ECMA-334 2nd ed
         // 14.5.6.2, Indexer access).
-        let survivors = if interface && tiers.len() > 1 {
+        let callbacks = pending.index_trials(self, &arguments);
+        let survivors = if callbacks.is_none() && interface && tiers.len() > 1 {
             let eligible = tiers.iter().filter_map(|(owner, methods)| {
                 let applicable: Vec<_> = methods.iter().filter(|m| applies(m)).cloned().collect();
                 (!applicable.is_empty()).then(|| (owner.clone(), applicable))
@@ -22280,7 +28657,9 @@ impl Binder {
         } else {
             Vec::new()
         };
-        let (owners, indexing): (Vec<_>, Vec<_>) = if let Some((first, _)) = survivors.first() {
+        let (owners, indexing): (Vec<_>, Vec<_>) = if let Some((trials, syntax)) = &callbacks {
+            trials.indexer_candidates(self, tiers, interface, &arguments, syntax)
+        } else if let Some((first, _)) = survivors.first() {
             // C# 1 requires a single declaring type (ECMA-334 2nd ed 14.5.6.2,
             // Indexer access). C# 2 ranks all surviving indexers together
             // (ECMA-334 4th ed 14.5.6.2, Indexer access).
@@ -22296,43 +28675,57 @@ impl Binder {
         } else {
             (Vec::new(), tiers.into_iter().flat_map(|(_, tier)| tier).collect())
         };
-        let method = self.resolve_call(
-            accessor,
-            receiver_ty,
-            &indexing,
-            &argument_types,
-            &arg_constants,
-            names,
-            written,
-            &arguments,
-            span,
-        )?;
+        let method = if let Some((trials, syntax)) = &callbacks {
+            trials.resolve_indexer_arguments(self, accessor, receiver_ty, &indexing, &mut arguments, syntax, span)?
+        } else {
+            self.resolve_call(
+                accessor, receiver_ty, &indexing, &argument_types, &arg_constants,
+                names, written, &arguments, span,
+            )?
+        };
         let lookup = owners.iter().zip(&indexing)
             .find(|(_, candidate)| **candidate == method).map_or(receiver_ty, |(owner, _)| owner);
+        let declared_indices = method.declaration_parameters().to_vec();
         if is_setter
             && matches!(method.return_type, TypeSymbol::ByRef(_))
-            && self.selected_indexer_accessor(lookup, accessor, &method.parameters)?.2.is_none()
+            && self.selected_indexer_accessor(lookup, accessor, &method.parameters, &declared_indices)?.2.is_none()
         {
             // A ref-valued indexer supplies the variable for the ordinary assignment
             // (ECMA-334 7th ed 15.7.5, Accessibility).
             return None;
         }
         let (declaring_type, declared) = self.declared_indexer_accessor(
-            receiver, lookup, accessor, &method.parameters, Some(method.accessibility), span,
+            receiver, lookup, accessor, &method.parameters, &declared_indices, Some(method.accessibility), span,
         )?;
-        let (arguments, spilled) = match named_slots(&method, names) {
-            Some(fill) if names.iter().any(Option::is_some) => {
-                let mut prefix = Vec::new();
-                if Self::slots_move(&fill) {
-                    let original = core::mem::replace(receiver, error_expr());
-                    *receiver = self.spill_named_receiver(original, &mut prefix);
-                }
+        let fill = named_slots(&method, names).filter(|_| names.iter().any(Option::is_some));
+        let mut prefix = Vec::new();
+        let usage = if is_setter {
+            if self.readonly_indexer_setter(&declaring_type, &declared.name, declared.declaration_parameters()) {
+                self.receiver_use(receiver, || true)
+            } else {
+                ReceiverUse::Original
+            }
+        } else {
+            self.receiver_use(receiver, || {
+                self.type_info_of(&definition_of(&declaring_type)).is_some_and(|info| {
+                    info.readonly_method(&declared.name, 0, declared.declaration_parameters()).receiver
+                })
+            })
+        };
+        let reordered = fill.as_deref().is_some_and(Self::slots_move);
+        if !self.compound_indexer.as_ref().is_some_and(|(target, _)| *target == span) {
+            self.warn_this_copy(receiver, &usage, span, |_| {
+                format!("{declaring_type}.{}.get", indexer_display(&method.parameters)).into()
+            });
+        }
+        self.spill_call_receiver(receiver, usage, reordered, &mut prefix);
+        let (arguments, spilled) = match fill {
+            Some(fill) => {
                 self.apply_named_slots(&fill, arguments, &method.parameters, method.is_params, prefix)
             }
-            _ => (arguments, Vec::new()),
+            None => (arguments, prefix),
         };
-        let declaring_instantiation =
-            self.declaring_instantiation_of(&declaring_type, &declared.name, &declared.parameters);
+        let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &declared, None);
         let params_accessor = method.is_params;
         let omitted = method.omitted_defaults(arguments.len());
         let method_ref = MethodReference {
@@ -22361,28 +28754,73 @@ impl Binder {
         } else {
             arguments
         };
-        let method_ref = MethodReference {
+        let mut method_ref = MethodReference {
             parameters: declared.parameters,
             ..method_ref
         };
+        // Keyed by the accessor's declaration, as a call is: named arguments can reach both of two
+        // indexers of a constructed type whose index types read alike, and one program can use both.
+        Self::record_declaration_key(&mut method_ref);
         Some((method_ref, arguments, spilled))
+    }
+
+    /// A setter reuses the arguments already selected and converted for the getter.
+    fn positional_indices(count: usize) -> WrittenArguments<'static> {
+        WrittenArguments { syntax: &[], names: alloc::vec![None; count] }
+    }
+
+    /// Neither writable mode is legal in an element access (ECMA-334
+    /// 7th ed 12.8.11.1, General). A reference argument for an input
+    /// parameter has its own diagnostic.
+    fn reject_writable_indices(
+        &mut self,
+        tiers: &[(TypeSymbol, Vec<MethodSymbol>)],
+        facts: &[ArgumentConstant],
+        names: &WrittenArguments<'_>,
+    ) -> bool {
+        let mut rejected = false;
+        for (i, fact) in facts.iter().enumerate() {
+            if !matches!(fact.mode, ParameterMode::Ref | ParameterMode::Out) {
+                continue;
+            }
+            let Some(span) = fact.span else { continue };
+            let index = i as u32 + 1;
+            let output = fact.mode == ParameterMode::Out;
+            let input = !output && tiers.iter().flat_map(|(_, methods)| methods).any(|method| {
+                map_arguments(method, names).is_some_and(|slots| slots.iter().enumerate().any(|(p, slot)| {
+                    *slot == Some(i) && method.parameter_mode(p) == Some(ParameterMode::In)
+                }))
+            });
+            let kind = if input {
+                DiagnosticKind::RefArgumentForInput { index, current: self.language_version }
+            } else {
+                DiagnosticKind::ArgumentModeForbidden {
+                    index, keyword: if output { "out" } else { "ref" }.into(),
+                }
+            };
+            self.report(Diagnostic::new(kind, span));
+            rejected = true;
+        }
+        rejected
     }
 
     /// The accessor `accessor` of the indexer that `lookup` has for the index types `indices`, with the
     /// type that declares it. Reports an indexer without that accessor, and one whose accessor cannot be
-    /// called here. `asked` is the accessibility that the choice of the indexer has asked already.
+    /// called here. `asked` is the accessibility that the choice of the indexer has asked already, and
+    /// `declared_indices` the declared index types of the chosen indexer.
     fn declared_indexer_accessor(
         &mut self,
         receiver: &BoundExpr,
         lookup: &TypeSymbol,
         accessor: &str,
         indices: &[TypeSymbol],
+        declared_indices: &[TypeSymbol],
         asked: Option<Accessibility>,
         span: Span,
     ) -> Option<(TypeSymbol, MethodSymbol)> {
         let is_setter = accessor.starts_with("set_");
         let (property_owner, declaring_type, declared) =
-            self.selected_indexer_accessor(lookup, accessor, indices)?;
+            self.selected_indexer_accessor(lookup, accessor, indices, declared_indices)?;
         let property = || format!("{property_owner}.{}", indexer_display(indices)).into();
         let Some(declared) = declared else {
             // A write-only indexer cannot supply the variable that `&` requires
@@ -22435,11 +28873,18 @@ impl Binder {
             .type_info_of(&getter.declaring_type)
             .is_some_and(|info| info.kind == TypeKind::Interface);
         let lookup = if in_interface { &getter.declaring_type } else { &receiver.ty };
-        let (declaring_type, declared) =
-            self.declared_indexer_accessor(receiver, lookup, &accessor, &getter.parameters, None, span)?;
-        let declaring_instantiation =
-            self.declaring_instantiation_of(&declaring_type, &declared.name, &declared.parameters);
-        let setter = MethodReference {
+        // The getter's declared index types, which its open declaration on a constructed type
+        // carries, choose the setter of the same indexer.
+        let declared_indices = getter
+            .declaring_instantiation
+            .as_ref()
+            .map_or(&getter.parameters, |open| &open.parameters)
+            .clone();
+        let (declaring_type, declared) = self.declared_indexer_accessor(
+            receiver, lookup, &accessor, &getter.parameters, &declared_indices, None, span,
+        )?;
+        let declaring_instantiation = self.chosen_declaring_instantiation(&declaring_type, &declared, None);
+        let mut setter = MethodReference {
             declaring_type,
             is_vararg: declared.is_vararg,
             name: declared.name,
@@ -22449,15 +28894,17 @@ impl Binder {
             instantiation: None,
             declaring_instantiation,
         };
+        Self::record_declaration_key(&mut setter);
         self.check_base_indexer(receiver, &setter, span);
         Some(setter)
     }
 
     /// Finds the requested accessor on the selected indexer. A partial override can inherit
     /// its other accessor (ECMA-334 2nd ed 17.6.3, Virtual, sealed, override, and abstract
-    /// accessors, and 17.8, Indexers).
+    /// accessors, and 17.8, Indexers). `declared` holds the declared index types of the selected
+    /// indexer, which choose between two indexers of one constructed type with the same index types.
     fn selected_indexer_accessor(
-        &self, receiver: &TypeSymbol, accessor: &str, parameters: &[TypeSymbol],
+        &self, receiver: &TypeSymbol, accessor: &str, parameters: &[TypeSymbol], declared: &[TypeSymbol],
     ) -> Option<(TypeSymbol, TypeSymbol, Option<MethodSymbol>)> {
         let (_, name) = accessor.split_once('_')?;
         let mut selected = None;
@@ -22466,11 +28913,11 @@ impl Binder {
             let mut accessible = false;
             let mut overrides = false;
             let mut found = None;
-            let mut matches = indexer_methods(&info, name).filter(|(_, indices)| *indices == parameters).peekable();
-            if matches.peek().is_none() {
+            let matches = indexer_methods_for(&info, name, parameters, declared);
+            if matches.is_empty() {
                 continue;
             }
-            for (method, _) in matches {
+            for method in matches {
                 accessible |= self.is_accessible(&owner, method.accessibility);
                 overrides |= method.is_override;
                 if &*method.name == accessor {
@@ -22512,7 +28959,7 @@ impl Binder {
         mut receiver: BoundExpr,
         accessor: &str,
         arguments: Vec<BoundExpr>,
-        names: &[Option<(&str, Span)>],
+        names: &WrittenArguments<'_>,
         span: Span,
     ) -> Option<BoundExpr> {
         let (method_ref, arguments, spilled) =
@@ -22542,6 +28989,23 @@ impl Binder {
         }
     }
 
+    fn takes_input_index(method: &MethodSymbol) -> bool {
+        (0..method.parameters.len()).any(|i| method.parameter_mode(i) == Some(ParameterMode::In))
+    }
+
+    fn has_input_indexer(&self, ty: &TypeSymbol) -> bool {
+        if ty.is_error() || matches!(ty,
+            TypeSymbol::Array { .. } | TypeSymbol::Pointer(_) | TypeSymbol::Special(SpecialType::String))
+        {
+            return false;
+        }
+        self.member_lookup_walk(&self.lookup_type_of(ty), false).any(|(_, info)| {
+            info.methods.iter().any(|method| {
+                hiding::indexer_signature(method).is_some() && Self::takes_input_index(method)
+            })
+        })
+    }
+
     /// Binds the getter and setter of a compound assignment to the same receiver
     /// and indices. Evaluating an index includes its conversion to the parameter
     /// type (ECMA-334 2nd ed 14.4.1, Argument lists, and 14.13.2, Compound assignment).
@@ -22555,8 +29019,9 @@ impl Binder {
         binary_op: BinaryOperator,
         value_expr: &lamella_syntax::ast::Expr,
         span: Span,
-        target_span: Span,
+        target: &Expr,
     ) -> Option<BoundExpr> {
+        let target_span = target.span;
         let mut read_receiver = self.bind_index_receiver(receiver, target_span);
         if read_receiver.ty.is_error()
             || matches!(
@@ -22577,8 +29042,14 @@ impl Binder {
         {
             return None;
         }
-        let bound_indices = self.bind_index_arguments(arguments);
+        let (bound_indices, pending) = self.collect_index_operands(&read_receiver.ty, arguments);
+        if let core::ops::ControlFlow::Break(result) = self.bind_pattern_compound(
+            &read_receiver, arguments, &bound_indices, binary_op, value_expr, span, target,
+        ) {
+            return result;
+        }
         let names = argument_names(arguments);
+        self.index_operands = pending;
         let Some((getter, indices, named_spills)) = self.resolve_indexer_accessor(
             &mut read_receiver, &getter, bound_indices, &names, target_span,
         ) else {
@@ -22593,7 +29064,11 @@ impl Binder {
             BinaryOperator::Subtract => Some(AssignmentOperator::Subtract),
             _ => None,
         };
-        let operand = if let Some(operator) = combination
+        let deferred = self.needs_anonymous_operator(&getter.return_type, value_expr);
+        let operand = if deferred {
+            // The getter supplies the left operand for overload resolution below.
+            error_expr()
+        } else if let Some(operator) = combination
             && self.is_delegate_type(&getter.return_type)
             && !is_delegate_base_class(&getter.return_type)
         {
@@ -22606,7 +29081,8 @@ impl Binder {
         let mut spilled = Vec::new();
         // Each temporary belongs to the innermost sequence. Capture the outer
         // sequence's values together with any arrays or conversions they feed.
-        let capture_all = numeric || !named_spills.is_empty();
+        let capture_all = deferred || numeric || !named_spills.is_empty()
+            || getter.parameters.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_)));
         let receiver = if capture_all {
             self.spill_named_receiver(read_receiver, &mut spilled)
         } else if self.is_value_type(&read_receiver.ty) {
@@ -22630,7 +29106,9 @@ impl Binder {
             .collect();
         let current = Self::indexer_get(receiver.clone(), getter.clone(), indices.clone());
 
-        let combined = if self.null_delegate_compound(binary_op, &current, &operand) {
+        let combined = if deferred {
+            self.bind_anonymous_compound_value(binary_op, &current, [target, value_expr], span)
+        } else if self.null_delegate_compound(binary_op, &current, &operand) {
             self.bind_binary_operands(binary_op, current, operand, span)
         } else if (self.converted_enum_compound(binary_op, &current.ty, &operand.ty)
             || self.converted_pointer_compound(binary_op, &current.ty, &operand.ty)
@@ -22729,19 +29207,62 @@ impl Binder {
         mut receiver: BoundExpr,
         accessor: &str,
         indices: Vec<BoundExpr>,
-        names: &[Option<(&str, Span)>],
+        names: &WrittenArguments<'_>,
         target_expr: &Expr,
         value_expr: &Expr,
     ) -> Option<BoundExpr> {
-        let writable = self.check_setter_receiver(&receiver, target_expr);
+        let early = (self.language_version < LanguageVersion::CSharp8)
+            .then(|| self.check_setter_receiver(&receiver, target_expr));
+        let before = self.diagnostic_count();
+        // The deferred index operands are this indexer's. A pattern write calls its own indexer with
+        // an `int` offset, which must not take them. It is chosen before the setter, so it checks the
+        // receiver here.
+        let pending = core::mem::take(&mut self.index_operands);
+        if let core::ops::ControlFlow::Break(result) =
+            self.bind_pattern_setter(&receiver, &indices, target_expr, value_expr)
+        {
+            if early.is_none() {
+                match &result {
+                    Some(store) if Self::stored_indexer(store).is_some() => {
+                        self.check_stored_indexer_receiver(store, &receiver, target_expr);
+                    }
+                    _ => {
+                        self.check_setter_receiver(&receiver, target_expr);
+                    }
+                }
+            }
+            return result;
+        }
+        self.index_operands = pending;
         let (setter, indices, spilled) =
             self.resolve_indexer_accessor(&mut receiver, accessor, indices, names, target_expr.span)?;
         self.check_base_indexer(&receiver, &setter, target_expr.span);
+        let writable = early.unwrap_or_else(|| {
+            let original = Self::saved_indexer_receiver(&receiver, &spilled).unwrap_or(&receiver);
+            let readonly = self.readonly_indexer_setter(&setter.declaring_type, &setter.name, setter.declaration_parameters());
+            // A conditional index whose operands have no common type is an error of the index. It
+            // leaves the target as it is, so the value is still judged against the element type.
+            let refused = self.diagnostics[before..].iter().any(|diagnostic| {
+                diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                    && !matches!(
+                        diagnostic.kind,
+                        DiagnosticKind::ConditionalNeedsTargetTyping { .. }
+                            | DiagnosticKind::FeatureRequiresLaterVersion { .. }
+                    )
+            });
+            !refused && self.check_indexer_write_receiver(original, target_expr, readonly)
+        });
         // No conversion is judged for a target that is refused.
         let element_ty = match setter.parameters.last() {
             Some(ty) if writable => ty.clone(),
             _ => TypeSymbol::Error,
         };
+        if self.language_version >= LanguageVersion::CSharp10
+            && self.needs_callback_target(value_expr)
+            && self.tuple_inferred_delegate(value_expr, &element_ty, None)
+        {
+            return Some(error_expr());
+        }
         let value = match self.bind_target_typed(value_expr, &element_ty) {
             Some(value) => value,
             None => {
@@ -22800,36 +29321,78 @@ impl Binder {
         }
         match initializer {
             Initializer::Collection(elements) => {
-                if !self.implements_enumerable(target_ty) {
-                    self.report(Diagnostic::new(
-                        DiagnosticKind::NotACollectionInitializerTarget {
-                            type_name: target_ty.to_string().into(),
-                        },
-                        elements.first().map_or(span, |element| element.initializer_brace),
-                    ));
-                } else if self.methods_in_chain(target_ty, "Add").is_empty() {
-                    self.report(Diagnostic::new(
-                        DiagnosticKind::MemberNotFoundOnExpression {
-                            type_name: target_ty.to_string().into(),
-                            member: "Add".into(),
-                        },
-                        span,
-                    ));
-                }
-                BoundInitializer::Collection(
+                let enumerable = self.implements_enumerable(target_ty);
+                let (missing, resolve_as_call) = if enumerable {
+                    let methods = self.methods_in_chain(target_ty, "Add");
+                    (methods.is_empty(), methods.iter().any(Self::add_resolves_as_a_call))
+                } else {
+                    (false, false)
+                };
+                let before = self.diagnostics.len();
+                let mut callbacks = false;
+                let collection = BoundExpr {
+                    kind: BoundExprKind::DefaultValue(target_ty.clone()),
+                    ty: target_ty.clone(),
+                };
+                let mut extension_adds = false;
+                let bound = BoundInitializer::Collection(
                     elements
                         .iter()
                         .map(|element| {
-                            // Each element is an argument to `Add`, and binds as one: a `default`
-                            // literal or a conditional with no type of its own takes the type of
-                            // the parameter the chosen `Add` declares.
+                            // Each element has its own overload choice and its own set of
+                            // conversions (C# 3.0 spec, 7.5.10.3, Collection initializers).
+                            let start = self.diagnostics.len();
+                            let mut trials = arguments::CallTrials::default();
                             let mut arguments: Vec<BoundExpr> = element
                                 .arguments
                                 .iter()
-                                .map(|argument| self.bind_argument_expression(argument))
+                                .enumerate()
+                                .map(|(i, expr)| trials.bind_argument(self, i, expr))
                                 .collect();
-                            let resolved_add =
-                                self.resolve_collection_add(target_ty, &arguments, element.span);
+                            let group = arguments.iter().any(|arg| {
+                                matches!(arg.kind, BoundExprKind::MethodGroup { .. })
+                            });
+                            let callback = group || trials.has_deferred();
+                            callbacks |= callback;
+                            let extension_trials = trials.with_receiver();
+                            let element_failed = self.errors_since(start);
+                            let mark = self.diagnostics.len();
+                            let resolved_add = if resolve_as_call || callback {
+                                if enumerable && !missing {
+                                    trials.resolve_element_add(
+                                        self, target_ty, &element.arguments, &mut arguments, group, element.span,
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                self.resolve_collection_add(target_ty, &arguments, element.span)
+                            };
+                            // Where no accessible instance `Add` applies, an extension method can answer the
+                            // element's (ECMA-334 7th ed 12.8.16.4, Collection initializers). This build calls
+                            // an instance method only, so it refuses the initializer by name.
+                            let inaccessible = self.diagnostics[mark..]
+                                .iter()
+                                .any(|d| matches!(d.kind, DiagnosticKind::Inaccessible { .. }));
+                            if enumerable
+                                && (resolved_add.is_none() || inaccessible)
+                                && !self.static_add_ends_the_search(mark)
+                                && !element_failed
+                                && self.extension_answers_call(
+                                    &collection, "Add", &element.arguments, &arguments, &extension_trials, element.span,
+                                )
+                            {
+                                self.diagnostics.truncate(mark);
+                                extension_adds = true;
+                            } else if enumerable
+                                && resolved_add.is_none()
+                                && !(resolve_as_call || callback)
+                                && self.diagnostics.len() > mark
+                            {
+                                let tiers =
+                                    self.invocable_method_tiers(target_ty, "Add", self.receiver_member_walk(target_ty));
+                                self.report_element_add_error(target_ty, &tiers, element, mark);
+                            }
                             let (add, omitted, params_add) = match resolved_add {
                                 Some((add, omitted, params_add)) => (Some(add), omitted, params_add),
                                 None => (None, Vec::new(), false),
@@ -22870,14 +29433,49 @@ impl Binder {
                             BoundCollectionElement { arguments, add }
                         })
                         .collect(),
-                )
+                );
+                if !enumerable {
+                    let at = elements.first().map_or(span, |first| first.initializer_brace);
+                    self.diagnostics.insert(before, Diagnostic::new(
+                        DiagnosticKind::NotACollectionInitializerTarget {
+                            type_name: target_ty.to_string().into(),
+                        },
+                        at,
+                    ));
+                } else if extension_adds && let Some(kind) = self.feature_error(Feature::ExtensionCollectionAdd) {
+                    self.diagnostics.insert(before, Diagnostic::new(kind, span));
+                } else if missing {
+                    let error = |at| Diagnostic::new(
+                        DiagnosticKind::MemberNotFoundOnExpression {
+                            type_name: target_ty.to_string().into(),
+                            member: "Add".into(),
+                        },
+                        at,
+                    );
+                    if callbacks {
+                        self.diagnostics.splice(before..before, elements.iter().map(|e| error(e.span)));
+                    } else {
+                        self.diagnostics.insert(before, error(span));
+                    }
+                }
+                bound
             }
-            Initializer::Object(members) => BoundInitializer::Object(
-                members
-                    .iter()
-                    .map(|member| self.bind_member_initializer(target_ty, member))
-                    .collect(),
-            ),
+            Initializer::Object(members) => {
+                self.check_repeated_callbacks(members);
+                let mut bound = Vec::with_capacity(members.len());
+                for member in members {
+                    let entry = self.bind_member_initializer(target_ty, member);
+                    if let BoundInitializerTarget::Property { setter_declaring_type, .. } = &entry.target
+                        && matches!(entry.value, BoundMemberInitializerValue::Expression(_))
+                        && entry.value.uses_lambda()
+                        && self.property_is_init(setter_declaring_type, &entry.name)
+                    {
+                        self.gate_feature(Feature::InitOnlySetters, member.span);
+                    }
+                    Self::expand_callback_members(entry, &mut bound);
+                }
+                BoundInitializer::Object(bound)
+            }
         }
     }
 
@@ -22888,16 +29486,12 @@ impl Binder {
     /// declare several -- `Add(int)` and `Add(string)` -- and `new C { 1, "x" }` calls a different
     /// one per element, so this is per element and not per initializer.
     ///
-    ///
-    /// `declaring_instantiation_of` is what makes a REFERENCED generic collection work: the row
-    /// for `List<int>::Add` needs a `TypeSpec` parent and the open signature, and neither can be
-    /// recovered from the substituted form at emission.
     fn resolve_collection_add(
         &mut self,
         target_ty: &TypeSymbol,
         arguments: &[BoundExpr],
         span: Span,
-    ) -> Option<(MethodReference, Vec<(TypeSymbol, Literal)>, bool)> {
+    ) -> Option<(MethodReference, Vec<(TypeSymbol, DefaultLiteral)>, bool)> {
         let argument_types: Vec<TypeSymbol> = arguments.iter().map(|a| a.ty.clone()).collect();
         let constants: Vec<ArgumentConstant> = arguments.iter().map(|value| self.argument_constant(value)).collect();
         let tiers = self.methods_in_chain_tiered(target_ty, "Add");
@@ -22918,23 +29512,137 @@ impl Binder {
             arguments,
             span,
         )?;
-        let omitted = method.omitted_defaults(arguments.len());
         let declaring_type = self.declaring_type_in_chain(target_ty, "Add", &method.parameters);
+        Some(self.collection_add_reference(method, declaring_type, None, arguments.len()))
+    }
+
+    /// Whether an element that this `Add` might take is resolved as a written call is: a generic one infers its type
+    /// arguments from the element, and a static one is an error, or gives way to a method that applies through a value.
+    fn add_resolves_as_a_call(method: &MethodSymbol) -> bool {
+        method.is_static || !method.type_parameters.is_empty()
+    }
+
+    /// Whether the search for an element's `Add` ended, with the errors reported since `mark`, at a static method. Before
+    /// C# 7.3 it does: the receiver decides nothing about which methods apply, so no extension method is looked for
+    /// (C# 3.0 spec, 7.5.5.1, Method invocations; ECMA-334 7th ed 12.6.4.2, Applicable function member).
+    fn static_add_ends_the_search(&self, mark: usize) -> bool {
+        self.language_version < LanguageVersion::CSharp7_3
+            && self.diagnostics[mark..].iter().any(|d| matches!(d.kind, DiagnosticKind::StaticCollectionAdd(_)))
+    }
+
+    /// Keep the open signature of Add alongside the substituted parameter
+    /// types. The emitter needs both for a referenced generic collection.
+    fn collection_add_reference(
+        &mut self,
+        method: MethodSymbol,
+        declaring_type: TypeSymbol,
+        instantiation: Option<Box<MethodInstantiation>>,
+        written: usize,
+    ) -> (MethodReference, Vec<(TypeSymbol, DefaultLiteral)>, bool) {
+        let omitted = method.omitted_defaults(written);
         let reference = MethodReference {
-            declaring_instantiation: self.declaring_instantiation_of(
-                &declaring_type,
-                "Add",
-                &method.parameters,
-            ),
+            declaring_instantiation: match instantiation.as_deref() {
+                Some(open) => self.method_declaring_instantiation(&declaring_type, "Add", &method.parameters, Some(open)),
+                None => self.chosen_declaring_instantiation(&declaring_type, &method, None),
+            },
             declaring_type,
-            name: method.name.clone(),
-            parameters: method.parameters.clone(),
-            return_type: method.return_type.clone(),
+            name: method.name,
+            parameters: method.parameters,
+            return_type: method.return_type,
             is_static: false,
             is_vararg: false,
-            instantiation: None,
+            instantiation,
         };
-        Some((reference, omitted, method.is_params))
+        (reference, omitted, method.is_params)
+    }
+
+    /// Each nested assignment or Add call evaluates its own receiver
+    /// (C# 3.0 spec, 7.5.10.2, Object initializers). Keep the reads separate
+    /// because an await can suspend the function between the assignments
+    /// (ECMA-334 5th ed 12.8.8, Await expressions).
+    fn expand_callback_members(member: BoundMemberInitializer, output: &mut Vec<BoundMemberInitializer>) {
+        if !member.value.uses_lambda() {
+            output.push(member);
+            return;
+        }
+        let one = |nested| BoundMemberInitializer {
+            name: member.name.clone(),
+            target: member.target.clone(),
+            value: BoundMemberInitializerValue::Nested(nested),
+        };
+        match member.value {
+            BoundMemberInitializerValue::Nested(BoundInitializer::Object(members)) if members.len() > 1 => {
+                output.extend(members.into_iter().map(|m| one(BoundInitializer::Object(alloc::vec![m]))));
+            }
+            BoundMemberInitializerValue::Nested(BoundInitializer::Collection(elements)) if elements.len() > 1 => {
+                output.extend(elements.into_iter().map(|e| one(BoundInitializer::Collection(alloc::vec![e]))));
+            }
+            _ => output.push(member),
+        }
+    }
+
+    /// An anonymous function and another value cannot both initialize
+    /// the same member (C# 3.0 spec, 7.5.10.2, Object initializers).
+    fn check_repeated_callbacks(&mut self, members: &[MemberInitializer]) {
+        let callback = |member: &MemberInitializer| {
+            matches!(&member.value, MemberInitializerValue::Expression(e) if callback_value(e))
+        };
+        if members.len() < 2 || !members.iter().any(callback) {
+            return;
+        }
+        let mut seen = BTreeMap::new();
+        for member in members {
+            let is_callback = callback(member);
+            if let Some(previous) = seen.insert(&member.name, is_callback)
+                && (previous || is_callback)
+            {
+                self.report(Diagnostic::new(
+                    DiagnosticKind::DuplicateMemberInitializer(member.name.clone()),
+                    member.span,
+                ));
+            }
+        }
+    }
+
+    /// A field or property supplies the target type for an anonymous
+    /// function in its initializer (C# 3.0 spec, 7.5.10.2, Object
+    /// initializers, and 6.5, Anonymous function conversions).
+    fn bind_member_value(
+        &mut self,
+        receiver: &TypeSymbol,
+        member: &MemberInitializer,
+        resolution: &MemberResolution,
+        expression: &Expr,
+    ) -> BoundExpr {
+        let creation = self.language_version >= LanguageVersion::CSharp9
+            && arguments::needs_creation_target(expression);
+        if !creation && !callback_value(expression) {
+            return self.bind_convertible(expression);
+        }
+        let (owner, access, ty) = match resolution {
+            MemberResolution::Field(field) => {
+                (&field.declaring_type, field.accessibility, &field.ty)
+            }
+            MemberResolution::Property { declaring_type, accessibility, ty, .. } => {
+                (declaring_type, *accessibility, ty)
+            }
+            _ => return error_expr(),
+        };
+        // A failed assignment supplies no target for the function body.
+        if self.diagnostics.last().is_some_and(|d| {
+            d.span == member.span && d.severity() == lamella_syntax::diagnostic::Severity::Error
+        }) {
+            return error_expr();
+        }
+        let before = self.diagnostics.len();
+        self.check_accessible(owner, access, &member.name, member.span);
+        self.check_protected_qualifier(
+            owner, access, false, Receiver::Instance, receiver, &member.name, None, member.span,
+        );
+        if self.diagnostics.len() != before {
+            return error_expr();
+        }
+        self.bind_target_typed(expression, ty).unwrap_or_else(error_expr)
     }
 
     /// Binds one `name = value`, resolving `name` against `target_ty` and reporting the measured
@@ -22974,6 +29682,9 @@ impl Binder {
                 } else {
                     self.bind_event_value(declaring_type, &member.name, member.span);
                 }
+            }
+            MemberResolution::Field(reference) if self.model.fixed_buffer(&reference.ty).is_some() => {
+                self.report(Diagnostic::new(DiagnosticKind::UnfixedBuffer, member.span));
             }
             MemberResolution::Field(reference) => {
                 if reference.is_static {
@@ -23047,7 +29758,7 @@ impl Binder {
         }
         let value = match &member.value {
             MemberInitializerValue::Expression(expression) => {
-                let bound = self.bind_convertible(expression);
+                let bound = self.bind_member_value(target_ty, member, &resolution, expression);
                 let bound = match &expected {
                     Some(ty) if typeless_kind(&bound.ty).is_some() => {
                         self.finish_typeless(bound, expression, ty)
@@ -23221,7 +29932,7 @@ impl Binder {
     /// Unknown answers `false`, the opposite direction from
     /// [`Self::property_has_setter`](Self::property_has_setter)'s permissiveness and for the same
     /// reason: each declines to invent a diagnostic about a type outside the model.
-    fn property_is_init(&self, declaring_type: &TypeSymbol, name: &str) -> bool {
+    pub fn property_is_init(&self, declaring_type: &TypeSymbol, name: &str) -> bool {
         self.type_info_of(declaring_type)
             .and_then(|info| info.find_property(name).map(|property| property.is_init))
             .unwrap_or(false)
@@ -23294,7 +30005,39 @@ impl Binder {
             ));
             return error_expr();
         }
-        self.bind_object_creation_of(target_ty, argument_exprs, initializer, span)
+        // The C# 1 modifier check applies only to source declarations
+        // (ECMA-334 2nd ed 17.1.1, Class modifiers).
+        // An imported static class still has no instance constructors
+        // (ECMA-334 4th ed 17.1.1.3, Static classes).
+        if self.type_info_of(&definition_of(&target_ty)).is_some_and(|info| {
+            info.is_static_class
+                && (info.assembly.is_some() || self.language_version() >= LanguageVersion::CSharp2)
+        }) {
+            return self.bind_invalid_static_creation(&target_ty, argument_exprs, span);
+        }
+        self.bind_object_creation_of(target_ty, argument_exprs, initializer, span, target.span)
+    }
+
+    fn bind_invalid_static_creation(
+        &mut self,
+        ty: &TypeSymbol,
+        arguments: &[Argument],
+        span: Span,
+    ) -> BoundExpr {
+        // Keep the arguments for definite assignment analysis after the error.
+        let rewritten = self.rewrite_out_discards(arguments);
+        let values = rewritten.as_deref().unwrap_or(arguments).iter()
+            .map(|argument| self.bind_argument_value(&argument.value))
+            .collect();
+        self.report(Diagnostic::new(
+            DiagnosticKind::CannotCreateStaticClass(self.short_type_display(ty)),
+            span,
+        ));
+        Self::spilling(error_expr(), values)
+    }
+
+    pub(crate) fn is_static_class(&self, ty: &TypeSymbol) -> bool {
+        self.type_info_of(&definition_of(ty)).is_some_and(|info| info.is_static_class)
     }
 
     /// The same construction from a type ALREADY RESOLVED, which is what a target-typed `new()`
@@ -23312,6 +30055,7 @@ impl Binder {
         argument_exprs: &[Argument],
         initializer: Option<&Initializer>,
         span: Span,
+        constructor_span: Span,
     ) -> BoundExpr {
         let rewritten = self.rewrite_out_discards(argument_exprs);
         let argument_exprs = rewritten.as_deref().unwrap_or(argument_exprs);
@@ -23326,24 +30070,25 @@ impl Binder {
                 .bind_target_typed(function, &target_ty)
                 .unwrap_or_else(error_expr);
         }
-        let arguments: Vec<BoundExpr> = argument_exprs
+        let inferred_out = self.inferred_output_indices(argument_exprs);
+        let mut trials = arguments::CallTrials::default();
+        let arguments = argument_exprs
             .iter()
-            .map(|argument| self.bind_argument_value(&argument.value))
+            .enumerate()
+            .map(|(index, argument)| trials.bind_argument(self, index, &argument.value))
             .collect();
-        // The constructor is processed before the object initializer (ECMA-334 7th ed 12.8.16.2,
-        // Object creation expressions), so the initializer is bound after the arguments, and a
-        // variable an `out` argument declares (7th ed 12.17, Declaration expressions) is the one its
-        // names find.
-        let bound_initializer =
-            initializer.map(|initializer| self.bind_initializer(&target_ty, initializer, span));
+        let mark = self.diagnostics.len();
         let creation = self.bind_object_creation_from(
             target_ty,
             argument_exprs,
             arguments,
+            &inferred_out,
+            &trials,
             initializer,
-            bound_initializer,
             span,
+            constructor_span,
         );
+        self.locate_scoped_argument(mark, span, argument_exprs);
         self.initialize_nested_parameters(creation, initializer)
     }
 
@@ -23358,10 +30103,20 @@ impl Binder {
         target_ty: TypeSymbol,
         argument_exprs: &[Argument],
         arguments: Vec<BoundExpr>,
+        inferred_out: &[usize],
+        trials: &arguments::CallTrials<'_>,
         initializer: Option<&Initializer>,
-        bound_initializer: Option<BoundInitializer>,
         span: Span,
+        constructor_span: Span,
     ) -> BoundExpr {
+        // An initializer can read variables declared inside a deferred argument,
+        // such as a tuple element. Wait for those declarations as well as the
+        // types of direct output arguments (ECMA-334 7th ed 12.8.16.2, Object
+        // creation expressions).
+        let defer_initializer = !inferred_out.is_empty() || trials.has_deferred();
+        let mut bound_initializer = initializer
+            .filter(|_| !defer_initializer)
+            .map(|init| self.bind_initializer(&target_ty, init, span));
         // The type of an object creation is a class type or a value type (ECMA-334 2nd ed
         // 14.5.10.1, Object creation expressions), or from C# 2 a type parameter too (4th ed
         // 14.5.10.1, Object creation expressions), and a pointer type is none of them (2nd ed 25.2,
@@ -23423,8 +30178,11 @@ impl Binder {
         let has_method_group = arguments
             .iter()
             .any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
-        let real_error = arguments.iter().any(|argument| {
-            argument.ty.is_error() && !matches!(argument.kind, BoundExprKind::MethodGroup { .. })
+        let real_error = arguments.iter().enumerate().any(|(index, argument)| {
+            argument.ty.is_error()
+                && !matches!(argument.kind, BoundExprKind::MethodGroup { .. })
+                && !trials.pending(index)
+                && !inferred_out.contains(&index)
         });
         let mut constructor = None;
         let mut ctor_sets_required_members = false;
@@ -23456,7 +30214,14 @@ impl Binder {
                         })
                         .cloned()
                         .collect();
-                    let chosen = if has_method_group {
+                    let chosen = if !inferred_out.is_empty() || !trials.is_empty()
+                        || names.iter().any(Option::is_some)
+                    {
+                        self.resolve_constructor_arguments(
+                            &target_ty, &accessible, &constructors, &mut arguments,
+                            &names, inferred_out, trials, constructor_span,
+                        )
+                    } else if has_method_group {
                         let candidates = self.accessible_overloads(&target_ty, &constructors);
                         self.resolve_with_method_groups(
                             ".ctor",
@@ -23470,8 +30235,7 @@ impl Binder {
                     } else {
                         let argument_types: Vec<TypeSymbol> =
                             arguments.iter().map(argument_type).collect();
-                        let arg_constants: Vec<ArgumentConstant> =
-                            arguments.iter().map(|value| self.argument_constant(value)).collect();
+                        let arg_constants = self.written_argument_facts(&arguments, argument_exprs);
                         self.check_constructor(
                             &target_ty,
                             &accessible,
@@ -23490,9 +30254,15 @@ impl Binder {
                         ctor_sets_required_members = chosen.sets_required_members;
                         self.report_target_typed_arguments(argument_exprs, &arguments);
                         self.report_ignored_names_in_call(&chosen, argument_exprs);
-                        if names.iter().any(Option::is_some)
-                            && let Some(fill) = named_slots(&chosen, &names)
-                        {
+                        let fill = if names.iter().any(Option::is_some) {
+                            named_slots(&chosen, &names)
+                        } else {
+                            None
+                        };
+                        self.finish_inferred_outputs(
+                            &mut arguments, inferred_out, &chosen.parameters, fill.as_deref(),
+                        );
+                        if let Some(fill) = fill {
                             let (ordered, operands) = self.apply_named_slots(
                                 &fill,
                                 core::mem::take(&mut arguments),
@@ -23503,11 +30273,11 @@ impl Binder {
                             arguments = ordered;
                             ctor_spill = operands;
                         }
-                        let ctor_ref = MethodReference {
-                            declaring_instantiation: self.declaring_instantiation_of(
+                        let mut ctor_ref = MethodReference {
+                            declaring_instantiation: self.chosen_declaring_instantiation(
                                 &target_ty,
-                                ".ctor",
-                                &chosen.parameters,
+                                &chosen,
+                                None,
                             ),
                             declaring_type: target_ty.clone(),
                             name: ".ctor".into(),
@@ -23517,6 +30287,9 @@ impl Binder {
                             is_vararg: chosen.is_vararg,
                             instantiation: None,
                         };
+                        // Keyed by the constructor's declaration: named arguments can reach both
+                        // constructors of a constructed type whose parameter types read alike.
+                        Self::record_declaration_key(&mut ctor_ref);
                         arguments = self.constructor_call_arguments(
                             &chosen,
                             &ctor_ref,
@@ -23528,6 +30301,9 @@ impl Binder {
             }
             target_ty
         };
+        if defer_initializer {
+            bound_initializer = initializer.map(|init| self.bind_initializer(&ty, init, span));
+        }
         if !ctor_sets_required_members
             && !self
                 .type_info_of(&ty)
@@ -23641,7 +30417,7 @@ impl Binder {
                         .zip(&target_invoke.parameters)
                         .all(|(operand, target)| self.delegate_signature_conversion(target, operand))
                 {
-                    let operand_ty = self.resolve_type(&argument.ty);
+                    let operand_ty = argument.ty.clone();
                     if self.language_version.delegate_value_copies_invocation_list() {
                         // Clone keeps the operand's runtime type. A referenced delegate may
                         // declare variant parameters (ECMA-335 3rd ed II.9.5, Generics variance).
@@ -23662,7 +30438,7 @@ impl Binder {
                                     !invariant && !value_type
                                 })
                         });
-                        if operand_ty != self.resolve_type(delegate_ty) || may_vary {
+                        if operand_ty != *delegate_ty || may_vary {
                             let mut diagnostic = Diagnostic::new(
                                 DiagnosticKind::FeatureNotInThisBuild {
                                     feature: "delegate invocation-list copying that requires runtime retyping".into(),
@@ -23788,9 +30564,9 @@ impl Binder {
         bound
     }
 
-    /// Lowers a validated method-group conversion using the same target selection
-    /// as assignment and call applicability. A static target carries no receiver;
-    /// an instance target keeps its receiver.
+    /// A delegate keeps the instance of an instance method or the first
+    /// argument of an extension method named through a value (C# 3.0 spec,
+    /// 6.6, Method group conversions).
     fn bind_delegate_creation(
         &self,
         delegate_ty: &TypeSymbol,
@@ -23812,7 +30588,26 @@ impl Binder {
         let Ok((declaring, target)) = self.method_group_conversion_target(argument, delegate_ty) else {
             return recover;
         };
-        let bound_receiver = if target.is_static {
+        // A generic method takes its type arguments from the delegate. A method of a constructed type keeps its open
+        // parameters too, and has none to take.
+        let instantiation = if target.uninstantiated_parameters.as_ref().is_some_and(|open| !open.type_parameters.is_empty()) {
+            let Some(site) = self.delegate_target_instantiation(argument, delegate_ty) else {
+                return recover;
+            };
+            Some(site)
+        } else {
+            None
+        };
+        let bound_receiver = if self.is_reduced_extension(argument, &target) {
+            let value = self.convert(*receiver.clone(), &target.parameters[0]);
+            // C# 4 limits the null check to instance methods (C# 4.0
+            // spec, 6.6, Method group conversions).
+            Some(Box::new(if self.language_version == LanguageVersion::CSharp3 {
+                non_null_delegate(value)
+            } else {
+                value
+            }))
+        } else if target.is_static {
             None
         } else {
             Some(receiver.clone())
@@ -23820,23 +30615,27 @@ impl Binder {
         if let Some(id) = crate::local_function::LocalFunctionId::from_reference_name(name) {
             self.converted_local_functions.borrow_mut().insert(id);
         }
+        let mut reference = MethodReference {
+            declaring_instantiation: match instantiation.as_deref() {
+                Some(open) => self.generic_method_declaring_instantiation(&declaring, &target.name, open),
+                None => self.chosen_declaring_instantiation(&declaring, &target, None),
+            },
+            declaring_type: declaring,
+            is_vararg: target.is_vararg,
+            name: target.name.clone(),
+            parameters: target.parameters.clone(),
+            return_type: target.return_type,
+            is_static: target.is_static,
+            instantiation,
+        };
+        // Keyed by the member's declaration, as a call of the member is. Otherwise two members whose
+        // parameter types read alike on a constructed type share one reference, whichever of them
+        // emission meets first.
+        Self::record_declaration_key(&mut reference);
         BoundExpr {
             kind: BoundExprKind::DelegateCreation {
                 delegate_type: delegate_ty.clone(),
-                target: MethodReference {
-                    declaring_instantiation: self.declaring_instantiation_of(
-                        &declaring,
-                        &target.name,
-                        &target.parameters,
-                    ),
-                    declaring_type: declaring,
-                    is_vararg: target.is_vararg,
-                    name: target.name.clone(),
-                    parameters: target.parameters.clone(),
-                    return_type: target.return_type,
-                    is_static: target.is_static,
-                    instantiation: None,
-                },
+                target: reference,
                 receiver: bound_receiver,
                 virtual_slot: target.is_virtual || target.is_abstract || target.is_override,
             },
@@ -23891,20 +30690,29 @@ impl Binder {
         span: Span,
     ) -> Option<MethodSymbol> {
         let constructors = accessible;
-        if names.iter().any(Option::is_some)
-            && let Some(judged) = constructors.first().cloned()
-            && self.check_named_arguments(&simple_type_name(target), &judged, names, names.len())
-        {
-            return None;
-        }
-        let failure = match resolve_overload(
+        let resolution = resolve_overload(
             self,
             constructors,
             argument_types,
             arg_constants,
             names,
             self.language_version,
-        ) {
+        );
+        // The names are judged against the constructor that the creation reached, or else against
+        // the first one, as the names of a method call are: a name that only a later constructor
+        // declares chooses that constructor (ECMA-334 7th ed 12.6.2.2, Corresponding parameters).
+        if names.iter().any(Option::is_some) {
+            let judged = match &resolution {
+                OverloadResult::Resolved(constructor) => Some(constructor.clone()),
+                _ => constructors.first().cloned(),
+            };
+            if let Some(judged) = judged
+                && self.check_named_arguments(&simple_type_name(target), &judged, names, names.len())
+            {
+                return None;
+            }
+        }
+        let failure = match resolution {
             OverloadResult::Resolved(constructor) => {
                 self.check_call_conversions(
                     &constructor, argument_types, arg_constants, names, arguments, span,
@@ -23934,6 +30742,9 @@ impl Binder {
                 },
                 span,
             ));
+            return None;
+        }
+        if self.check_input_match(&failure, constructors, argument_types, arg_constants, names) {
             return None;
         }
         self.report_constructor_failure(target, constructors, argument_types, span, failure);
@@ -24549,6 +31360,64 @@ impl Binder {
         self.member_lookup_walk(&lookup, true)
     }
 
+    /// A member access whose left side is a type parameter, as in `T.Read()` or `T.Zero`. Member
+    /// lookup in a type parameter is not defined (ECMA-334 4th ed 14.5.4, Member access), so csc
+    /// reports CS0704 at the access, whether the member is an instance member or a static member of
+    /// a constraint. C# 11 makes one exception: a static abstract or static virtual member of one of
+    /// the parameter's interfaces, whose access through the parameter belongs to that feature. Its
+    /// call needs the `constrained.` prefix, which this build does not emit, so from C# 11 it is
+    /// refused by name. Below C# 11 a member of a referenced interface draws the feature's version
+    /// error here, as csc's does, while a member this compilation declares draws it only at its
+    /// declaration.
+    fn type_parameter_member_access(&mut self, parameter: &TypeSymbol, name: &str, span: Span) -> BoundExpr {
+        let feature = Feature::StaticAbstractMembersInInterfaces;
+        match self.static_virtual_member_through(parameter, name) {
+            Some(false) if !self.language_version.supports(feature) => {}
+            Some(_) => self.gate_feature(feature, span),
+            None => self.report(Diagnostic::new(
+                DiagnosticKind::TypeParameterMemberLookup { type_parameter: parameter.to_string().into() },
+                span,
+            )),
+        }
+        error_expr()
+    }
+
+    /// Whether an interface that the type parameter `parameter` is constrained to, or one of their
+    /// base interfaces, declares a static abstract or static virtual member named `name`: `Some(true)`
+    /// when that interface comes from a referenced assembly, `Some(false)` when this compilation
+    /// declares it, and `None` when there is no such member.
+    fn static_virtual_member_through(&self, parameter: &TypeSymbol, name: &str) -> Option<bool> {
+        Self::static_virtual_member_in(self.receiver_member_walk(parameter), name)
+    }
+
+    /// Whether `ty` is an interface that declares, or inherits from a base interface, a static
+    /// abstract or static virtual member named `name`. Named through the interface, such a member is
+    /// csc's CS8926 at every version.
+    fn is_static_virtual_member_of_interface(&self, ty: &TypeSymbol, name: &str) -> bool {
+        self.declared_kind(ty) == Some(TypeKind::Interface)
+            && Self::static_virtual_member_in(self.member_lookup_walk(ty, true), name).is_some()
+    }
+
+    /// The first interface of `walk` that declares a static abstract or static virtual member named
+    /// `name`, as whether it comes from a referenced assembly.
+    fn static_virtual_member_in(walk: MemberLookupWalk<'_>, name: &str) -> Option<bool> {
+        let overridable = |is_static: bool, is_abstract: bool, is_virtual: bool| {
+            is_static && (is_abstract || is_virtual)
+        };
+        walk.filter(|(_, info)| info.kind == TypeKind::Interface)
+            .find(|(_, info)| {
+                info.methods.iter().any(|method| {
+                    &*method.name == name && overridable(method.is_static, method.is_abstract, method.is_virtual)
+                }) || info.properties.iter().any(|property| {
+                    &*property.name == name
+                        && overridable(property.is_static, property.is_abstract, property.is_virtual)
+                }) || info.events.iter().any(|event| {
+                    &*event.name == name && overridable(event.is_static, event.is_abstract, event.is_virtual)
+                })
+            })
+            .map(|(_, info)| info.is_external)
+    }
+
     /// Looks a member up on a type, walking the base-class chain -- or, for an interface, the base
     /// interfaces and then `object` -- most derived first (14.3, 14.5.4).
     pub(crate) fn resolve_member(&self, ty: &TypeSymbol, name: &str) -> MemberResolution {
@@ -24759,7 +31628,7 @@ impl Binder {
                     declaring_instantiation: self.field_instantiation_of(&named, &field.name),
                     declaring_type: named.clone(),
                     name: field.name.clone(),
-                    ty: self.resolve_type(&field.ty),
+                    ty: self.declared_type(&field.ty),
                     is_static: field.is_static,
                     is_readonly: field.is_readonly,
                     is_volatile: field.is_volatile,
@@ -24773,7 +31642,7 @@ impl Binder {
             return Some((
                 MemberResolution::Property {
                     declaring_type: named.clone(),
-                    ty: self.resolve_type(&property.ty),
+                    ty: self.declared_type(&property.ty),
                     accessibility: property.accessibility,
                     is_static: property.is_static,
                 },
@@ -24879,7 +31748,7 @@ impl Binder {
                 MemberResolution::Event { event, .. } => event.is_static,
                 MemberResolution::Property { is_static, .. } => *is_static,
                 MemberResolution::MethodGroup => {
-                    info.methods_named(name).any(|method| method.is_static)
+                    self.imports_static_method(&ty, &info, name)
                 }
                 _ => false,
             };
@@ -25156,11 +32025,14 @@ impl Binder {
         let interfaces = self.transitive_interfaces(class_ty);
         crate::program::check_explicit_member_headers(self, declaration, class_ty, &interfaces);
         for interface in interfaces {
+            // A static member that is not abstract needs no implementation: a static virtual member
+            // has a body of its own, and any other static member cannot be implemented at all.
+            let wanted = |is_static: bool, is_abstract: bool| !is_static || is_abstract;
             let (members, properties, events) = match self.model.get_by_symbol(&interface) {
                 Some(info) => (
-                    info.methods.clone(),
-                    info.properties.clone(),
-                    info.events.clone(),
+                    info.methods.iter().filter(|m| wanted(m.is_static, m.is_abstract)).cloned().collect::<Vec<_>>(),
+                    info.properties.iter().filter(|p| wanted(p.is_static, p.is_abstract)).cloned().collect::<Vec<_>>(),
+                    info.events.iter().filter(|e| wanted(e.is_static, e.is_abstract)).cloned().collect::<Vec<_>>(),
                 ),
                 None => continue,
             };
@@ -25411,7 +32283,7 @@ impl Binder {
                 }
                 _ => continue,
             };
-            let interface = self.canonicalize(&self.resolve_type(&crate::bind::bind_type(interface_ref)));
+            let interface = self.canonicalize(&crate::bind::bind_type(interface_ref));
             let Some(info) = self.model.get_by_symbol(&interface) else {
                 continue;
             };
@@ -26015,7 +32887,9 @@ impl Binder {
         for special in accepted {
             let target = TypeSymbol::Special(*special);
             if self.assignable(&value, &target) {
-                return self.apply_conversion(value, &target, span);
+                let mut index = self.apply_conversion(value, &target, span);
+                self.promote_native_offset(&mut index);
+                return index;
             }
         }
         self.check_assignable(&value, &TypeSymbol::Special(accepted[0]), span);
@@ -26885,39 +33759,26 @@ impl Binder {
         interface: &TypeSymbol,
         name: &str,
     ) -> bool {
-        let wanted = self.canonicalize(interface);
+        // Both names are resolved already, each where it is written ([`Self::explicitly_implements`]).
         self.model.get_by_symbol(class_ty).is_some_and(|info| {
-            info.properties.iter().any(|declared| {
-                &*declared.name == name
-                    && declared
-                        .explicit_interface
-                        .as_ref()
-                        .is_some_and(|written| self.canonicalize(written) == wanted)
-            })
+            info.properties.iter()
+                .any(|declared| &*declared.name == name && declared.explicit_interface.as_ref() == Some(interface))
         })
     }
 
-    /// Whether `class_ty` declares an explicit implementation of an EVENT named `name` for
-    /// `interface`.
-    ///
-    /// An explicit event is registered under its mangled `I.E` name and carries no qualifier
-    /// symbol, so the interface is matched on its last segment. That is weaker than the method
-    /// path and weak in the safe direction: failing to recognize one leaves the plain member
-    /// unmarked, which is a missing vtable slot rather than a stolen one.
+    /// Whether `class_ty` declares an explicit implementation of the event `name` of `interface`. Such
+    /// an event has the interface in its name, as `I.E`. Two interfaces can have one simple name, so
+    /// the interface itself is compared.
     fn event_is_explicitly_implemented(
         &self,
         class_ty: &TypeSymbol,
         interface: &TypeSymbol,
         name: &str,
     ) -> bool {
-        let simple = simple_type_name(interface);
         self.model.get_by_symbol(class_ty).is_some_and(|info| {
             info.events.iter().any(|declared| {
-                declared
-                    .name
-                    .strip_suffix(name)
-                    .and_then(|head| head.strip_suffix('.'))
-                    .is_some_and(|qualifier| qualifier.rsplit('.').next() == Some(&*simple))
+                declared.explicit_interface.as_ref() == Some(interface)
+                    && declared.name.strip_suffix(name).is_some_and(|head| head.ends_with('.'))
             })
         })
     }
@@ -27509,7 +34370,7 @@ impl Binder {
         let mut seen = Vec::new();
         let mut result = Vec::new();
         while let Some(current) = pending.pop() {
-            let current = self.resolve_type(&current);
+            let current = self.declared_type(&current);
             if seen.contains(&current) {
                 continue;
             }
@@ -28124,7 +34985,9 @@ impl Binder {
         &self, ty: &TypeSymbol, name: &str, walk: MemberLookupWalk<'_>,
     ) -> Vec<(TypeSymbol, Vec<MethodSymbol>)> {
         let interfaces = !matches!(walk, MemberLookupWalk::Classes(_));
-        let mut tiers = self.collect_declaration_tiers(ty, name, None, walk, false, interfaces);
+        let mut tiers = self.collect_method_tiers(
+            ty, name, None, walk, false, interfaces, MethodSymbol::same_signature_parameters,
+        );
         if interfaces && self.language_version == LanguageVersion::CSharp1 && tiers.len() > 1 {
             // A matching signature hides a base method during member lookup (ECMA-334
             // 2nd ed 14.3, Member lookup). From ISO-2, lookup keeps base methods until
@@ -28153,13 +35016,31 @@ impl Binder {
         walk: MemberLookupWalk<'_>, indexing: bool,
     ) -> Vec<(TypeSymbol, Vec<MethodSymbol>)> {
         let constrained = matches!(walk, MemberLookupWalk::Constrained(_));
-        self.collect_declaration_tiers(ty, name, operator_arity, walk, indexing, constrained)
+        self.collect_method_tiers(
+            ty, name, operator_arity, walk, indexing, constrained, MethodSymbol::same_signature_parameters,
+        )
     }
 
+    // A direct call retains the chosen symbol through method_declaring_type.
+    // Lookup and dispatch must agree on which parameters are inputs. Callers
+    // that recover the declaring type from parameter types alone cannot
+    // distinguish two methods with the same by-reference types.
     fn collect_declaration_tiers<'model>(
         &self, ty: &TypeSymbol, name: &str, operator_arity: Option<usize>,
         walk: impl Iterator<Item = (TypeSymbol, alloc::borrow::Cow<'model, TypeInfo>)>,
         indexing: bool, keep_interface_owners: bool,
+    ) -> Vec<(TypeSymbol, Vec<MethodSymbol>)> {
+        self.collect_method_tiers(
+            ty, name, operator_arity, walk, indexing, keep_interface_owners,
+            |a, b| a.same_signature_parameters(b) && a.input_parameter_indices().eq(b.input_parameter_indices()),
+        )
+    }
+
+    fn collect_method_tiers<'model>(
+        &self, ty: &TypeSymbol, name: &str, operator_arity: Option<usize>,
+        walk: impl Iterator<Item = (TypeSymbol, alloc::borrow::Cow<'model, TypeInfo>)>,
+        indexing: bool, keep_interface_owners: bool,
+        same_parameters: impl Fn(&MethodSymbol, &MethodSymbol) -> bool,
     ) -> Vec<(TypeSymbol, Vec<MethodSymbol>)> {
         if !indexing && operator_arity.is_none() && let Some(method) = self.local_function_candidate(name) {
             return alloc::vec![(ty.clone(), alloc::vec![method])];
@@ -28191,7 +35072,7 @@ impl Binder {
                 }
                 let conversion_operator = matches!(name, "op_Implicit" | "op_Explicit");
                 let same = |kept: &MethodSymbol| {
-                    kept.same_signature_parameters(method)
+                    same_parameters(kept, method)
                         && (!conversion_operator || kept.return_type == method.return_type)
                 };
                 let accessible = self.is_accessible(&declaring, method.accessibility);
@@ -28388,11 +35269,12 @@ impl Binder {
 
     fn method_declaring_type(&self, receiver: &TypeSymbol, method: &MethodSymbol) -> TypeSymbol {
         self.declaring_type_matching(receiver, &method.name, |candidate| {
-            if let Some(open) = &method.uninstantiated_parameters {
+            let same_types = if let Some(open) = &method.uninstantiated_parameters {
                 candidate.type_parameters == open.type_parameters && candidate.parameters == open.parameters
             } else {
                 candidate.type_parameters == method.type_parameters && candidate.parameters == method.parameters
-            }
+            };
+            same_types && candidate.input_parameter_indices().eq(method.input_parameter_indices())
         })
     }
 
@@ -28474,6 +35356,32 @@ impl Binder {
             .next().map(OpenMethod::into_instantiation)
     }
 
+    /// The [`TypeInstantiation`] for `chosen`, a member of the constructed type `declaring` that
+    /// overload resolution chose, with `result` as in [`Self::declaring_instantiation_with_result`].
+    ///
+    /// Two members of a generic type can have the same parameter types once its type arguments are
+    /// given: on `Box<int>`, `Get(T)` and `Get(int)` of `Box<T>` both take an `int`, and both remain
+    /// members (ECMA-334 4th ed 25.5.4, Members of a constructed type). The open declaration is then
+    /// the one whose declared parameter types are the chosen member's. `None` when no open declaration
+    /// has them, so that emission refuses the member rather than naming the other one.
+    pub(crate) fn chosen_declaring_instantiation(
+        &self,
+        declaring: &TypeSymbol,
+        chosen: &MethodSymbol,
+        result: Option<&TypeSymbol>,
+    ) -> Option<Box<TypeInstantiation>> {
+        let matches: Vec<OpenMethod<'_>> = self
+            .model
+            .matching_open_members(declaring, &chosen.name, &chosen.parameters, result)?
+            .collect();
+        let declared = chosen.declaration_parameters();
+        let several = matches.len() > 1;
+        matches
+            .into_iter()
+            .find(|open| !several || open.method.parameters == declared)
+            .map(OpenMethod::into_instantiation)
+    }
+
     fn method_declaring_instantiation(
         &mut self,
         declaring: &TypeSymbol,
@@ -28498,6 +35406,25 @@ impl Binder {
         }))
     }
 
+    /// The open declaration of the generic method `name` of the constructed type `declaring`, whose method instantiation a
+    /// delegate's target carries: the candidate whose parameter types, with `declaring`'s type arguments put in, are the
+    /// instantiation's. `None` for a type that is not constructed.
+    fn generic_method_declaring_instantiation(
+        &self,
+        declaring: &TypeSymbol,
+        name: &str,
+        method: &MethodInstantiation,
+    ) -> Option<Box<TypeInstantiation>> {
+        let (type_parameters, open) =
+            self.model.open_member_with_arity(declaring, name, method.type_parameters.len(), &method.parameters)?;
+        Some(Box::new(TypeInstantiation {
+            type_parameters,
+            parameters: open.parameters,
+            return_type: open.return_type,
+            return_required_modifiers: open.return_required_modifiers,
+        }))
+    }
+
     /// The [`FieldInstantiation`] for a field named through an instantiated generic type --
     /// `None` for a field of an ordinary type, and for one whose open declaration is not in reach
     /// (emission then refuses rather than naming the definition's shared cell).
@@ -28513,10 +35440,13 @@ impl Binder {
         }))
     }
 
-    /// Binds a simple name (ECMA-334 2nd ed 14.5.2, Simple names). Invocation
-    /// affects member lookup only after local declarations have had priority
-    /// (C# 3.0 spec, 7.3, Member lookup).
+    /// A simple name selects a local declaration first (ECMA-334 2nd ed
+    /// 14.5.2, Simple names). A written type argument list excludes local
+    /// variables, parameters and constants (ECMA-334 4th ed 14.5.2, Simple names).
     fn bind_name(&mut self, name: &str, span: Span, invoked_arity: Option<usize>) -> BoundExpr {
+        if self.anonymous_self_reference(name, span) {
+            return error_expr();
+        }
         // The `alias::` of `global::System.Console` -- the receiver the parser gives `System` -- is
         // the namespace the alias denotes, and no variable, type or namespace in scope is asked.
         if let Some(alias) = lamella_syntax::ast::alias_qualifier(name) {
@@ -28536,6 +35466,16 @@ impl Binder {
                 return self.local_function_group(id, depth);
             }
         }
+        if let Some(arity) = invoked_arity
+            && arity != 0
+            && self.local_is_visible(name)
+            && let Some(group) = self.explicit_name_lookup(name, span, arity)
+        {
+            return group;
+        }
+        if self.invalid_output_reference(name, span) {
+            return error_expr();
+        }
         if let Some((depth, local)) = self.local_declaration(name) {
             let ty = local.ty.clone();
             // A constant is its value, so a nested function that names one captures nothing.
@@ -28552,6 +35492,8 @@ impl Binder {
                 return BoundExpr { kind, ty };
             }
             self.note_capture(name, &ty, depth, span);
+            self.record_anonymous_reference(name, depth, span);
+            self.record_fixed_initializer_uses(name, depth, span);
             return BoundExpr {
                 kind: BoundExprKind::Local(name.into()),
                 ty,
@@ -28689,17 +35631,17 @@ impl Binder {
             return BoundExpr { kind: BoundExprKind::TypeReference(ty.clone()), ty };
         }
         if let Some(alias) = self.visible_alias(name) {
-            if let Some(kind) = self.alias_conflict(alias) {
+            if let Some(kind) = self.extern_alias_ambiguity(name, None).or_else(|| self.alias_conflict(alias)) {
                 self.report(Diagnostic::new(kind, span));
                 return error_expr();
             }
-            let target = alias.target.clone();
-            if let Some(namespace) = self.aliased_namespace(&target) {
+            if let Some(namespace) = self.aliased_namespace(&alias.target) {
                 return BoundExpr {
                     kind: BoundExprKind::NamespaceReference(namespace.into()),
                     ty: TypeSymbol::Error,
                 };
             }
+            let target = self.aliased_type(&alias.target);
             return BoundExpr {
                 kind: BoundExprKind::TypeReference(target.clone()),
                 ty: target,
@@ -28714,14 +35656,18 @@ impl Binder {
             if !ambiguous_import {
                 return self.named_type_reference(type_symbol_in(namespace, name), span);
             }
-            self.diagnostics.push(Diagnostic::new(
+            let kind = if crate::reference::is_scoped_namespace(namespace)
+                || crate::reference::is_scoped_namespace(&hits[1].0)
+            {
+                self.ambiguous_imported_type(name, namespace, &hits[1].0)
+            } else {
                 DiagnosticKind::AmbiguousReference {
                     name: name.into(),
-                    first: full_type_name(&hits[0].0, name),
+                    first: full_type_name(namespace, name),
                     second: full_type_name(&hits[1].0, name),
-                },
-                span,
-            ));
+                }
+            };
+            self.diagnostics.push(Diagnostic::new(kind, span));
             return error_expr();
         }
         if self.model.is_namespace(name) {
@@ -28787,27 +35733,42 @@ impl Binder {
     }
 
     fn bind_implicit_field(&mut self, field: FieldReference, name: &str, span: Span) -> BoundExpr {
+        let mark = self.diagnostics.len();
         if !field.is_static && self.in_static_method() {
             self.report_no_object_reference(&field.declaring_type, name, false, span);
         } else if !field.is_static && self.in_field_initializer {
             self.report_field_initializer_reference(&field.declaring_type, name, false, span);
         }
-        BoundExpr {
+        let member = BoundExpr {
             ty: self.field_reference_type(&field),
             kind: BoundExprKind::FieldAccess {
                 receiver: Box::new(self.implicit_receiver(!field.is_static, span)),
                 name: name.into(),
                 field: Some(field),
             },
+        };
+        if !self.in_nameof && self.model.fixed_buffer(&member.ty).is_some() {
+            if self.buffer_length.as_ref().and_then(|size| size.implicit_receiver) == Some(span) {
+                self.check_buffer_length_receiver(&member, span);
+            }
+            return self.bind_buffer_access(member, span, mark);
         }
+        member
     }
 
     /// Resolves `namespace.name`: a nested namespace, a type, or `CS0234` -- `CS0400` where
     /// `namespace` is the global one, `""`, which only `global::` names.
     fn bind_qualified_name(&mut self, namespace: &str, name: &str, span: Span) -> BoundExpr {
-        if self.model.get(namespace, name).is_some() {
+        let candidate = match self.lookup_namespace_type(namespace, name) {
+            Ok(candidate) => candidate,
+            Err(kind) => {
+                self.report(Diagnostic::new(kind, span));
+                return error_expr();
+            }
+        };
+        if let Some(info) = candidate {
             return self.named_type_reference(
-                type_symbol_in(namespace, name),
+                type_symbol_in(&info.namespace, name),
                 member_name_span(span, name),
             );
         }
@@ -28822,7 +35783,7 @@ impl Binder {
             DiagnosticKind::GlobalNamespaceMemberNotFound { name: name.into() }
         } else {
             DiagnosticKind::NamespaceMemberNotFound {
-                namespace: namespace.into(),
+                namespace: Self::namespace_display(namespace),
                 name: name.into(),
             }
         };
@@ -28877,6 +35838,9 @@ impl Binder {
     /// would move a lambda that needs no instance onto the enclosing type, or, inside a static
     /// method, ask for a `this` that does not exist.
     fn implicit_receiver(&mut self, instance_member: bool, span: Span) -> BoundExpr {
+        if instance_member && let Some(size) = &mut self.buffer_length {
+            size.implicit_receiver = Some(span);
+        }
         if let Some(name) = self.session_receiver.clone() {
             return BoundExpr {
                 kind: BoundExprKind::Local(name),
@@ -29004,6 +35968,21 @@ fn null_as_pointer(mut expr: BoundExpr, pointer: &TypeSymbol) -> BoundExpr {
     expr
 }
 
+fn native_bitwise_or_shift(
+    binder: &Binder,
+    operator: BinaryOperator,
+    left: &TypeSymbol,
+    right: &TypeSymbol,
+) -> Option<TypeSymbol> {
+    if matches!(operator, BinaryOperator::LeftShift | BinaryOperator::RightShift) {
+        let count = TypeSymbol::Special(SpecialType::Int32);
+        return (matches!(left, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+            && binder.builtin_implicit_conversion(right, &count))
+            .then(|| left.clone());
+    }
+    binary_operand_promotion(operator, left, right).map(TypeSymbol::Special)
+}
+
 fn is_delegate_base_class(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Named(parts)
         if matches!(&**parts, [ns, name]
@@ -29049,6 +36028,11 @@ fn binary_result_type(
         Op::LogicalAnd | Op::LogicalOr => {
             let name = if operator == Op::LogicalAnd { "op_BitwiseAnd" } else { "op_BitwiseOr" };
             binder.boolean_conditional_operator_applies(name, left, right).then_some(bool_type)
+        }
+        Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor | Op::LeftShift | Op::RightShift
+            if crate::native_integer::is_native_pair(left_special?, right_special?) =>
+        {
+            native_bitwise_or_shift(binder, operator, left, right)
         }
         Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => {
             let boolean = Some(SpecialType::Boolean);
@@ -29132,7 +36116,7 @@ fn binary_operand_promotion(
         | Op::GreaterThanOrEqual
         | Op::Equal
         | Op::NotEqual => binary_numeric_promotion(left, right),
-        Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => (is_integral(left) && is_integral(right))
+        Op::BitwiseAnd | Op::BitwiseOr | Op::BitwiseXor => (left.is_integral() && right.is_integral())
             .then(|| binary_numeric_promotion(left, right))
             .flatten(),
         Op::LeftShift | Op::RightShift | Op::LogicalAnd | Op::LogicalOr => None,
@@ -29665,18 +36649,48 @@ fn push_signed_decimal(out: &mut String, value: i32) {
     push_decimal(out, value.unsigned_abs() as usize);
 }
 
-fn anonymous_method(expr: &Expr) -> Option<&Expr> {
+pub(crate) fn anonymous_method(expr: &Expr) -> Option<&Expr> {
     let expr = without_parentheses(expr);
     matches!(expr.kind, ExprKind::AnonymousMethod { .. }).then_some(expr)
 }
 
-/// Finds a lambda or an anonymous method with a written parameter list
-/// where the surrounding expression supplies a delegate type.
+fn has_anonymous_method_arm(expr: &Expr) -> bool {
+    let ExprKind::Conditional { when_true, when_false, .. } = &without_parentheses(expr).kind else {
+        return false;
+    };
+    [when_true, when_false].iter().any(|arm| anonymous_method(arm).is_some() || has_anonymous_method_arm(arm))
+}
+
+/// Finds a lambda or an anonymous method where the surrounding
+/// expression supplies a delegate type.
 fn anonymous_function(expr: &Expr) -> Option<&Expr> {
     let inner = without_parentheses(expr);
     match inner.kind {
-        ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { parameters: Some(_), .. } => Some(inner),
+        ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. } => Some(inner),
         _ => None,
+    }
+}
+
+const LAMBDA_DISCARD_PREFIX: &str = "<lambda-discard>";
+
+/// A discard introduces no name (C# 9.0 proposal, Lambda discard parameters).
+/// Give each slot a name the source cannot spell so that assignment analysis
+/// and the fields of an async state machine can distinguish the slots.
+fn mark_lambda_discards(expr: &Expr, parameters: &mut [(Box<str>, TypeSymbol)]) {
+    if let ExprKind::Lambda { discard_parameters, .. } = &expr.kind {
+        for &index in discard_parameters.iter() {
+            parameters[index].0 = alloc::format!("{LAMBDA_DISCARD_PREFIX}{index}").into();
+        }
+    }
+}
+
+/// Returns the source name for a bound lambda parameter, including a discard.
+#[must_use]
+pub fn lambda_parameter_name(name: &str) -> &str {
+    if name.starts_with(LAMBDA_DISCARD_PREFIX) {
+        "_"
+    } else {
+        name
     }
 }
 
@@ -29686,6 +36700,54 @@ fn lambda_through_parentheses(expr: &Expr) -> Option<&Expr> {
         ExprKind::Lambda { .. } => Some(expr),
         ExprKind::Parenthesized(inner) => lambda_through_parentheses(inner),
         _ => None,
+    }
+}
+
+pub(crate) fn callback_tuple(expr: &Expr) -> bool {
+    matches!(&without_parentheses(expr).kind, ExprKind::Tuple { elements }
+        if elements.iter().any(|element| typeless_callback_value(&element.value)))
+}
+
+fn callback_value(expr: &Expr) -> bool {
+    matches!(without_parentheses(expr).kind, ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. })
+        || callback_tuple(expr)
+}
+
+/// A tuple needs a target when a conditional element cannot get
+/// a type from either operand. Leave a typed operand available to inference.
+fn typeless_callback_value(expr: &Expr) -> bool {
+    callback_needs_target(expr, &mut |_| false)
+}
+
+fn callback_needs_target(expr: &Expr, group: &mut impl FnMut(&Expr) -> bool) -> bool {
+    let (yes, no) = match &without_parentheses(expr).kind {
+        ExprKind::Lambda { .. } | ExprKind::AnonymousMethod { .. } => return true,
+        ExprKind::Tuple { elements } => {
+            return elements.iter().any(|element| callback_needs_target(&element.value, group));
+        }
+        ExprKind::Conditional { when_true, when_false, .. } => (when_true, when_false),
+        _ => return false,
+    };
+    let left = callback_needs_target(yes, group);
+    let right = callback_needs_target(no, group);
+    let peer = match (left, right) {
+        (true, false) => without_parentheses(no),
+        (false, true) => without_parentheses(yes),
+        _ => return left,
+    };
+    match peer.kind {
+        ExprKind::Literal(Literal::Null) | ExprKind::DefaultValue(None) | ExprKind::Throw(_) => true,
+        ExprKind::Name { .. } | ExprKind::MemberAccess { .. } => group(peer),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a tuple literal, looking through any parentheses around it.
+fn names_a_tuple(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Tuple { .. } => true,
+        ExprKind::Parenthesized(inner) => names_a_tuple(inner),
+        _ => false,
     }
 }
 
@@ -29849,6 +36911,29 @@ fn address_place_syntax(mut expr: &Expr) -> &Expr {
             ExprKind::Checked(inner) | ExprKind::Unchecked(inner) => expr = inner,
             _ => return expr,
         }
+    }
+}
+
+/// Point conversion errors involving native integers, indexes, ranges or
+/// anonymous types at the value inside any parentheses, `checked` or `unchecked`.
+pub(crate) fn initializer_conversion_span(
+    binder: &Binder,
+    from: &TypeSymbol,
+    to: &TypeSymbol,
+    written: &Expr,
+    declarator: Span,
+) -> Span {
+    use crate::conversion::nullable_underlying;
+    let use_value = |ty: &TypeSymbol| match nullable_underlying(ty).unwrap_or(ty) {
+        TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt) => true,
+        TypeSymbol::Named(parts) => matches!(&parts[..], [ns, name]
+            if &**ns == "System" && matches!(&**name, "Index" | "Range")),
+        _ => false,
+    };
+    if use_value(from) || use_value(to) || binder.anonymous_conversion(from, to) {
+        address_place_syntax(written).span
+    } else {
+        declarator
     }
 }
 
@@ -30267,7 +37352,11 @@ fn constant_value_in(
                     return integral_constant::literal(value, target);
                 }
                 if let Literal::Real { bits, .. } = inner {
-                    return integral_constant::literal(f64::from_bits(bits) as i128, target);
+                    let real = f64::from_bits(bits);
+                    if matches!(target, SpecialType::NInt | SpecialType::NUInt) && !real.is_finite() {
+                        return None;
+                    }
+                    return integral_constant::literal(real as i128, target);
                 }
             }
             if let (Some(value), TypeSymbol::Special(target)) =
@@ -30425,11 +37514,11 @@ pub fn literal_int_value(literal: &Literal) -> Option<i64> {
     }
 }
 
-/// The implicit constant expression conversion (13.1.7), by the type of the constant: "A
-/// constant-expression of type int can be converted to type sbyte, byte, short, ushort, uint, or
-/// ulong, provided the value of the constant-expression is within the range of the destination
-/// type", and "A constant-expression of type long can be converted to type ulong, provided the value
-/// of the constant-expression is not negative". Nothing else converts this way.
+/// An int constant may narrow if its value fits. A long constant can only
+/// convert this way to ulong (ECMA-334 2nd ed 13.1.6, Implicit constant
+/// expression conversions). The numeric conversion from int to nint already
+/// covers every int. Only nuint needs a range check here (C# 11.0 proposal,
+/// Numeric IntPtr, 10.2.11, Implicit constant expression conversions).
 fn constant_converts(source: SpecialType, value: i64, target: SpecialType) -> bool {
     match source {
         SpecialType::Int32 => constant_fits(value, target),
@@ -30448,22 +37537,23 @@ fn constant_converts_to(source: &TypeSymbol, constant: Option<i64>, target: &Typ
     }
 }
 
-/// The source and target types for implicit constant expression conversions
-/// (ECMA-334 2nd ed 13.1.6, 4th ed 13.1.7, C# 3.0 spec, 6.1.8,
-/// C# 4.0 spec, 6.1.9, ECMA-334 5th ed 11.2.10, 6th ed 10.2.11 and 7th ed 10.2.11).
+/// Selects the target whose range determines whether to report CS0031.
+/// Check the destination range for integral constants (ECMA-334 2nd ed
+/// 13.1.6, Implicit constant expression conversions). For `nuint`, use
+/// the range of `uint` (C# 9.0 proposal, Native-sized integers, Constants).
 pub(crate) fn constant_narrowing_target(source: &TypeSymbol, target: &TypeSymbol) -> Option<SpecialType> {
     use SpecialType as S;
     match (source, target) {
         (TypeSymbol::Special(S::Int32), TypeSymbol::Special(
-            target @ (S::SByte | S::Byte | S::Int16 | S::UInt16 | S::UInt32 | S::UInt64),
+            target @ (S::SByte | S::Byte | S::Int16 | S::UInt16 | S::UInt32 | S::NUInt | S::UInt64),
         )) => Some(*target),
         (TypeSymbol::Special(S::Int64), TypeSymbol::Special(S::UInt64)) => Some(S::UInt64),
         _ => None,
     }
 }
 
-/// Whether the constant `value` is in range of the integral `target` (13.1.7). `char`
-/// is excluded: an int constant needs an explicit cast to `char`.
+/// Tests the destination range for [`constant_converts`]. A nuint constant
+/// has the range of uint (C# 9.0 proposal, Native-sized integers, Constants).
 fn constant_fits(value: i64, target: SpecialType) -> bool {
     use SpecialType as S;
     match target {
@@ -30471,7 +37561,7 @@ fn constant_fits(value: i64, target: SpecialType) -> bool {
         S::Byte => u8::try_from(value).is_ok(),
         S::Int16 => i16::try_from(value).is_ok(),
         S::UInt16 => u16::try_from(value).is_ok(),
-        S::UInt32 => u32::try_from(value).is_ok(),
+        S::UInt32 | S::NUInt => u32::try_from(value).is_ok(),
         S::UInt64 => value >= 0,
         _ => false,
     }
@@ -30500,18 +37590,99 @@ enum OverloadResult {
 /// argument is a byref (`T&`), so it matches only a parameter of the identical
 /// passing mode and type; any other argument contributes its expression type.
 fn argument_type(argument: &BoundExpr) -> TypeSymbol {
-    if matches!(argument.kind, BoundExprKind::Ref { .. }) {
-        TypeSymbol::ByRef(Box::new(argument.ty.clone()))
+    if matches!(argument.kind, BoundExprKind::MethodGroup { .. })
+        && explicit_group_arguments(&argument.ty).is_some()
+    {
+        return TypeSymbol::Error;
+    }
+    if let BoundExprKind::Ref { operand, .. } = &argument.kind {
+        TypeSymbol::ByRef(Box::new(operand.ty.clone()))
     } else {
         argument.ty.clone()
     }
 }
 
-/// Constant facts retained while arguments are reordered and candidates are ranked.
+/// Check the modes before building a method reference. Only an input
+/// parameter can pass an operator's operand by reference
+/// (ECMA-334 7th ed 15.10.1, General).
+fn has_writable_operator_parameter(method: &MethodSymbol) -> bool {
+    method.signature_parameter_modes().any(|mode| matches!(mode, ParameterMode::Ref | ParameterMode::Out))
+}
+
+/// An input parameter contributes its element type to operator selection.
+/// Keep the reference in the signature so the call can pass the address
+/// after converting the operand (ECMA-334 7th ed 10.5.3, Evaluation of
+/// user-defined conversions, and 12.6.2.3, Run-time evaluation of argument lists).
+fn input_element(parameter: &TypeSymbol) -> &TypeSymbol {
+    match parameter {
+        TypeSymbol::ByRef(element) => element,
+        _ => parameter,
+    }
+}
+
+fn input_operator_argument(value: BoundExpr, parameter: &TypeSymbol) -> BoundExpr {
+    if matches!(parameter, TypeSymbol::ByRef(_)) {
+        Binder::as_input_reference(value)
+    } else {
+        value
+    }
+}
+
+/// The implicit Add call has a span for the whole collection element. Each
+/// expression in that element still supplies a value argument (C# 3.0 spec,
+/// 7.5.10.3, Collection initializers). An operator operand can also supply
+/// an input without a written modifier (ECMA-334 7th ed 12.6.2.1, General).
+fn input_value_argument(method: &MethodSymbol, fact: &ArgumentConstant) -> bool {
+    fact.mode == ParameterMode::Value
+        && (fact.span.is_some() || method.is_operator || (!method.is_static && &*method.name == "Add"))
+}
+
+/// Source declarations record the modifier directly. For a reference inferred
+/// from an imported signature, report a mismatch while the binder can still
+/// map each parameter to its argument in source order.
+fn has_written_ref_modifier(method: &MethodSymbol, index: usize) -> bool {
+    method.parameter_info.get(index).is_some_and(|p| p.mode == ParameterMode::Ref)
+}
+
+/// The type alone cannot distinguish a written input from a writable reference
+/// (ECMA-334 7th ed 12.6.4.2, Applicable function member). An imported byref
+/// can also lack a recorded mode. Its signature still identifies a reference.
+fn parameter_accepts_argument(
+    binder: &Binder,
+    method: &MethodSymbol,
+    index: usize,
+    argument: &TypeSymbol,
+    facts: &[ArgumentConstant],
+    version: LanguageVersion,
+) -> bool {
+    use ParameterMode::{In, Out, Ref, Value};
+    let parameter = &method.parameters[index];
+    let fact = facts.get(index).copied().unwrap_or_default();
+    if let TypeSymbol::ByRef(element) = parameter
+        && method.parameter_mode(index) == Some(In)
+        && !matches!(argument, TypeSymbol::ByRef(_))
+        && facts.get(index).is_some_and(|value| input_value_argument(method, value))
+    {
+        return arg_applicable(binder, argument, fact, element, version);
+    }
+    if fact.mode != Value && matches!(parameter, TypeSymbol::ByRef(_)) {
+        let mode = method.signature_parameter_modes().nth(index);
+        if fact.mode == In || mode == Some(In)
+            || (fact.mode == Out && mode == Some(Ref) && !has_written_ref_modifier(method, index))
+        {
+            return mode == Some(fact.mode) && argument == parameter;
+        }
+    }
+    arg_applicable(binder, argument, fact, parameter, version)
+}
+
+/// Facts retained while arguments are reordered and candidates are ranked.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ArgumentConstant {
     integer: Option<i64>,
     enum_zero: bool,
+    mode: ParameterMode,
+    span: Option<Span>,
 }
 
 impl ArgumentConstant {
@@ -30536,7 +37707,7 @@ impl ArgumentConstant {
                 _ => false,
             }
         };
-        Self { integer: constant.and_then(literal_int_value), enum_zero }
+        Self { integer: constant.and_then(literal_int_value), enum_zero, ..Self::default() }
     }
 }
 
@@ -30576,7 +37747,7 @@ fn arg_applicable(
     }
     let model = &binder.model;
     if binder.builtin_implicit_conversion(arg_ty, param)
-        || user_conversion_exists(model, arg_ty, param, version)
+        || user_conversion_exists(binder, arg_ty, param)
     {
         return true;
     }
@@ -30650,45 +37821,6 @@ fn map_arguments(method: &MethodSymbol, names: &[Option<(&str, Span)>]) -> Optio
         }
     }
     Some(filled)
-}
-
-/// Infer from supplied arguments and their corresponding parameters. The projection is used only
-/// for inference; applicability and emission retain the original signature, names, and defaults.
-fn infer_named_type_arguments(
-    binder: &Binder,
-    method: &MethodSymbol,
-    arguments: &[TypeSymbol],
-    filled: &[Option<usize>],
-) -> Option<Vec<TypeSymbol>> {
-    let mut supplied = method.clone();
-    let last = method.parameters.len().checked_sub(1)?;
-    let mut ordered: Vec<(usize, TypeSymbol)> = filled
-        .iter()
-        .enumerate()
-        .filter_map(|(parameter, argument)| {
-            argument.map(|index| (index, method.parameters[parameter.min(last)].clone()))
-        })
-        .collect();
-    ordered.sort_by_key(|(index, _)| *index);
-    supplied.parameters = ordered.into_iter().map(|(_, ty)| ty).collect();
-    supplied.parameter_info.clear();
-    supplied.is_params = false;
-    // Extra positional arguments force expansion even when each happens to be an array.
-    let normal = (arguments.len() <= method.parameters.len())
-        .then(|| infer_method_type_arguments(binder, &supplied, arguments))
-        .flatten();
-    normal.or_else(|| {
-        if !method.is_params {
-            return None;
-        }
-        let TypeSymbol::Array { element, rank: 1 } = &method.parameters[last] else {
-            return None;
-        };
-        for argument in filled.iter().skip(last).flatten() {
-            supplied.parameters[*argument] = (**element).clone();
-        }
-        infer_method_type_arguments(binder, &supplied, arguments)
-    })
 }
 
 /// The first parameter a named call leaves unfilled with nothing to fall back on.
@@ -30787,7 +37919,7 @@ fn resolve_overload_named(
     let best = judged.iter().find(|candidate| {
         judged.iter().all(|other| {
             core::ptr::eq(candidate.method, other.method)
-                || candidate.is_better_than(&binder.model, other, arguments, version)
+                || candidate.is_better_than(binder, other, arguments, version)
         })
     });
     if let Some(best) = best {
@@ -30813,7 +37945,7 @@ enum NamedSlot {
     /// The argument at this SOURCE position fills the parameter.
     Argument(usize),
     /// The call left the parameter out; its own default fills it.
-    Default(TypeSymbol, Literal),
+    Default(TypeSymbol, DefaultLiteral),
 }
 
 /// Which of `method`'s parameters each argument of a NAMED call fills, ready to apply.
@@ -30841,7 +37973,7 @@ fn named_slots(method: &MethodSymbol, names: &[Option<(&str, Span)>]) -> Option<
                 Some(index) => NamedSlot::Argument(*index),
                 None => NamedSlot::Default(
                     method.parameters[parameter].clone(),
-                    method.parameter_default(parameter).cloned().unwrap_or(Literal::Null),
+                    method.omitted_default(parameter).unwrap_or(DefaultLiteral { value: Literal::Null, ty: None }),
                 ),
             })
             .collect(),
@@ -30857,6 +37989,14 @@ fn without_trailing_parameter(method: &MethodSymbol) -> MethodSymbol {
     trimmed.parameters.pop();
     if !trimmed.parameter_info.is_empty() {
         trimmed.parameter_info.pop();
+    }
+    // The declared parameters lose the same last one, so that a setter's index list is compared by
+    // its declared types too, as a getter's is.
+    if let Some(open) = &mut trimmed.uninstantiated_parameters {
+        open.parameters.pop();
+        if let Some(declared) = &mut open.declaring_parameters {
+            declared.pop();
+        }
     }
     trimmed
 }
@@ -31069,13 +38209,7 @@ fn first_bad_normal(
         .zip(&method.parameters)
         .enumerate()
         .find_map(|(index, (argument, parameter))| {
-            (!arg_applicable(
-                binder,
-                argument,
-                arg_constants.get(index).copied().unwrap_or_default(),
-                parameter,
-                version,
-            ))
+            (!parameter_accepts_argument(binder, method, index, argument, arg_constants, version))
             .then(|| OverloadResult::BadArgument {
                 index,
                 from: argument.clone(),
@@ -31103,23 +38237,22 @@ fn first_bad_expanded(
     let TypeSymbol::Array { element, .. } = &method.parameters[fixed] else {
         return None;
     };
-    arguments.iter().enumerate().find_map(|(index, argument)| {
-        let parameter = if index < fixed {
-            &method.parameters[index]
-        } else {
-            &**element
-        };
+    let supplied = arguments.len().min(fixed);
+    if let Some(error) = first_bad_normal(binder, method, &arguments[..supplied], arg_constants, version) {
+        return Some(error);
+    }
+    arguments.iter().enumerate().skip(fixed).find_map(|(index, argument)| {
         (!arg_applicable(
             binder,
             argument,
             arg_constants.get(index).copied().unwrap_or_default(),
-            parameter,
+            element,
             version,
         ))
         .then(|| OverloadResult::BadArgument {
             index,
             from: argument.clone(),
-            to: parameter.clone(),
+            to: element.as_ref().clone(),
         })
     })
 }
@@ -31197,16 +38330,9 @@ fn is_normal_applicable(
             && method.parameters.len() == fixed.len()
             && fixed
                 .iter()
-                .zip(&method.parameters)
                 .enumerate()
-                .all(|(i, (argument, parameter))| {
-                    arg_applicable(
-                        binder,
-                        argument,
-                        arg_constants.get(i).copied().unwrap_or_default(),
-                        parameter,
-                        version,
-                    )
+                .all(|(i, argument)| {
+                    parameter_accepts_argument(binder, method, i, argument, arg_constants, version)
                 });
     }
     if !method.accepts_normal_count(arguments.len()) {
@@ -31214,10 +38340,9 @@ fn is_normal_applicable(
     }
     arguments
         .iter()
-        .zip(&method.parameters)
         .enumerate()
-        .all(|(i, (argument, parameter))| {
-            arg_applicable(binder, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
+        .all(|(i, argument)| {
+            parameter_accepts_argument(binder, method, i, argument, arg_constants, version)
         })
 }
 
@@ -31237,11 +38362,8 @@ fn is_applicable_expanded(
     let supplied = arguments.len().min(fixed);
     if !arguments[..supplied]
         .iter()
-        .zip(&method.parameters[..supplied])
         .enumerate()
-        .all(|(i, (argument, parameter))| {
-            arg_applicable(binder, argument, arg_constants.get(i).copied().unwrap_or_default(), parameter, version)
-        })
+        .all(|(i, argument)| parameter_accepts_argument(binder, method, i, argument, arg_constants, version))
     {
         return false;
     }
@@ -31302,6 +38424,7 @@ fn argument_parameter_types(
                 element
             }
         })
+        .map(|ty| if method.is_operator { input_element(ty) } else { ty })
         .cloned()
         .collect()
 }
@@ -31380,11 +38503,13 @@ impl<'a> Judged<'a> {
             .filter_map(|argument| {
                 let parameter = parameter_of(argument)?;
                 if parameter >= params_slot && element.is_some() {
-                    element.cloned()
+                    element
                 } else {
-                    method.parameters.get(parameter).cloned()
+                    method.parameters.get(parameter)
                 }
             })
+            .map(|ty| if method.is_operator { input_element(ty) } else { ty })
+            .cloned()
             .collect();
         let fixed = if normal { declared } else { params_slot };
         let expanded_elements = filled.iter().skip(params_slot).flatten().count();
@@ -31407,9 +38532,24 @@ impl<'a> Judged<'a> {
     /// Optional parameters that were omitted cannot decide specificity. Through C# 7, the
     /// unexpanded array participates even when it takes no elements; later versions compare
     /// only the parameters that received arguments.
-    fn specificity_types(&self, open: &[TypeSymbol], version: LanguageVersion) -> Vec<TypeSymbol> {
+    fn specificity_types(&self, open: &[TypeSymbol], version: LanguageVersion, inputs: bool) -> Vec<TypeSymbol> {
         let mut types: Vec<TypeSymbol> = self.parameter_order.iter()
-            .filter_map(|&parameter| open.get(parameter).cloned())
+            .filter_map(|&parameter| {
+                let ty = open.get(parameter)?;
+                if !inputs {
+                    return Some(ty.clone());
+                }
+                // Compare the declared types before substitution. The seventh
+                // edition removes ref and out parameters from this list
+                // (ECMA-334 7th ed 12.6.4.3, Better function member).
+                if version < LanguageVersion::CSharp8
+                    && matches!(ty, TypeSymbol::ByRef(_))
+                    && self.method.parameter_mode(parameter) != Some(ParameterMode::In)
+                {
+                    return None;
+                }
+                Some(input_element(ty).clone())
+            })
             .collect();
         if version < LanguageVersion::CSharp8
             && self.method.is_params
@@ -31430,8 +38570,10 @@ impl<'a> Judged<'a> {
         {
             return None;
         }
-        let left = self.specificity_types(self.method.declaration_parameters(), version);
-        let right = other.specificity_types(other.method.declaration_parameters(), version);
+        let inputs = [self.method, other.method].iter()
+            .any(|method| method.signature_parameter_modes().any(|mode| mode == ParameterMode::In));
+        let left = self.specificity_types(self.method.declaration_parameters(), version, inputs);
+        let right = other.specificity_types(other.method.declaration_parameters(), version, inputs);
         if more_specific(&left, &right) {
             Some(true)
         } else if more_specific(&right, &left) {
@@ -31464,14 +38606,44 @@ impl<'a> Judged<'a> {
     /// `Join<char>` and print `s,o,l,o`.
     fn is_better_than(
         &self,
-        model: &Model,
+        binder: &Binder,
         other: &Judged<'_>,
         arguments: &[TypeSymbol],
         version: LanguageVersion,
     ) -> bool {
         self.is_better_by(other, arguments.len(), version, |index, first, second| {
-            better_conversion(model, &arguments[index], first, second, version)
+            better_conversion(binder, &arguments[index], first, second, version)
         })
+    }
+
+    /// Compare conversions to the input's element type while retaining the
+    /// reference in the call signature (ECMA-334 7th ed
+    /// 12.6.4.3, Better function member).
+    fn input_comparison_type(&self, index: usize) -> &TypeSymbol {
+        let ty = &self.types[index];
+        if let Some(&parameter) = self.parameter_order.get(index)
+            && self.method.parameter_mode(parameter) == Some(ParameterMode::In)
+        {
+            return input_element(ty);
+        }
+        ty
+    }
+
+    /// A value parameter wins the last tie only if no other argument
+    /// favors the other method (ECMA-334 7th ed 12.6.4.4, Better
+    /// parameter-passing mode).
+    fn better_passing_mode(&self, other: &Judged<'_>) -> bool {
+        use ParameterMode::In;
+        let mut better = false;
+        for (&left, &right) in self.parameter_order.iter().zip(&other.parameter_order) {
+            match (self.method.parameter_mode(left), other.method.parameter_mode(right)) {
+                (Some(In), Some(In)) => {}
+                (Some(In), _) => return false,
+                (_, Some(In)) => better = true,
+                _ => {}
+            }
+        }
+        better
     }
 
     /// Expression-specific conversion comparisons feed the same edition-dependent tie rules.
@@ -31482,17 +38654,51 @@ impl<'a> Judged<'a> {
         version: LanguageVersion,
         mut compare: impl FnMut(usize, &TypeSymbol, &TypeSymbol) -> Better,
     ) -> bool {
+        self.is_better_by_priority(other, argument_count, version, |index, p, q| {
+            (compare(index, p, q), false)
+        })
+    }
+
+    /// A comparison marked as a fallback counts only when no other
+    /// argument favors either member.
+    fn is_better_by_priority(
+        &self,
+        other: &Judged<'_>,
+        argument_count: usize,
+        version: LanguageVersion,
+        mut compare: impl FnMut(usize, &TypeSymbol, &TypeSymbol) -> (Better, bool),
+    ) -> bool {
         let (mut better, mut worse) = (false, false);
+        let mut fallback = (false, false);
+        let mut equivalent = self.types.len() == other.types.len();
         for (index, (p1, p2)) in self.types.iter().zip(&other.types).enumerate() {
             if p1 == p2 {
                 continue;
             }
-            match compare(index, p1, p2) {
-                Better::First => better = true,
-                Better::Second => worse = true,
-                Better::Neither => {}
-                Better::NotJudged => return false,
+            let p1 = self.input_comparison_type(index);
+            let p2 = other.input_comparison_type(index);
+            if p1 == p2 {
+                continue;
             }
+            // An inferred output has no input conversion to compare. Omit the
+            // output parameters when testing equivalence as well (ECMA-334
+            // 7th ed 12.6.4.3, Better function member).
+            if matches!((p1, p2), (TypeSymbol::ByRef(_), TypeSymbol::ByRef(_))) {
+                equivalent &= version < LanguageVersion::CSharp8;
+                continue;
+            }
+            equivalent = false;
+            match compare(index, p1, p2) {
+                (Better::First, false) => better = true,
+                (Better::Second, false) => worse = true,
+                (Better::First, true) => fallback.0 = true,
+                (Better::Second, true) => fallback.1 = true,
+                (Better::Neither, _) => {}
+                (Better::NotJudged, _) => return false,
+            }
+        }
+        if !better && !worse {
+            (better, worse) = fallback;
         }
         if better != worse {
             return better;
@@ -31503,7 +38709,7 @@ impl<'a> Judged<'a> {
             }
             return self.used == argument_count;
         }
-        if better || self.types != other.types {
+        if better || !equivalent {
             return false;
         }
         if version < LanguageVersion::CSharp2 && self.normal != other.normal {
@@ -31519,7 +38725,7 @@ impl<'a> Judged<'a> {
         }
         if version < LanguageVersion::CSharp2 {
             // The second edition has no arity or specificity tie-break.
-            return false;
+            return self.better_passing_mode(other);
         }
         if self.normal != other.normal {
             return self.normal;
@@ -31533,7 +38739,8 @@ impl<'a> Judged<'a> {
             if self.defaulted != other.defaulted {
                 return !self.defaulted;
             }
-            return self.compare_specificity(other, version).unwrap_or(false);
+            return self.compare_specificity(other, version)
+                .unwrap_or_else(|| self.better_passing_mode(other));
         }
         // From C# 8, absence of defaults precedes specificity, even at equal used counts.
         if version >= LanguageVersion::CSharp8 && self.defaulted != other.defaulted {
@@ -31547,7 +38754,10 @@ impl<'a> Judged<'a> {
         if let Some(better) = self.compare_specificity(other, version) {
             return better;
         }
-        self.defaulted != other.defaulted && !self.defaulted
+        if self.defaulted != other.defaulted {
+            return !self.defaulted;
+        }
+        self.better_passing_mode(other)
     }
 }
 
@@ -31561,7 +38771,7 @@ fn is_better(
     version: LanguageVersion,
 ) -> bool {
     Judged::positional(binder, c1, arguments, arg_constants, version).is_better_than(
-        &binder.model,
+        binder,
         &Judged::positional(binder, c2, arguments, arg_constants, version),
         arguments,
         version,
@@ -31586,7 +38796,7 @@ enum Better {
 /// 14.4.2.3, the C# 4.0 specification 7.5.3.3 and 7.5.3.5): the type that is the argument's own,
 /// else the better conversion target.
 fn better_conversion(
-    model: &Model,
+    binder: &Binder,
     argument: &TypeSymbol,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
@@ -31599,7 +38809,9 @@ fn better_conversion(
     if version == LanguageVersion::CSharp3 && matches!(argument, TypeSymbol::Special(SpecialType::Null)) {
         return Better::Neither;
     }
-    let tuple = tuple_expression_type(argument);
+    // A tuple expression offers the tuple type its elements give it; a conditional or switch expression with no type of its
+    // own offers nothing, whatever its arms are.
+    let tuple = is_tuple_expression(argument).then(|| tuple_expression_type(argument)).flatten();
     let argument = tuple.as_ref().unwrap_or(argument);
     if !is_default_literal_marker(argument) && typeless_kind(argument).is_none() {
         if argument == p1 {
@@ -31609,7 +38821,16 @@ fn better_conversion(
             return Better::Second;
         }
     }
-    better_target(model, p1, p2, version)
+    // For an invalid conditional, compare the delegate results to choose
+    // a target for the version diagnostic.
+    if version < LanguageVersion::CSharp8
+        && typeless_kind(argument) == Some(Typeless::Conditional)
+        && let TypeSymbol::Instantiation { arguments, .. } = argument
+        && arguments.iter().any(is_callback_arm)
+    {
+        return better_target(binder, p1, p2, LanguageVersion::CSharp8);
+    }
+    better_target(binder, p1, p2, version)
 }
 
 /// The better conversion of one operand to the parameters of two predefined operators.
@@ -31620,13 +38841,13 @@ fn better_conversion(
 /// nullable types only from ECMA-334 6th ed 11.6.4.6, Better conversion target, and without them the sum
 /// of two values that convert to `byte` would be ambiguous in C# 2 to 5.
 fn better_operand_conversion(
-    model: &Model,
+    binder: &Binder,
     operand: &TypeSymbol,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
     version: LanguageVersion,
 ) -> Better {
-    match better_conversion(model, operand, p1, p2, version) {
+    match better_conversion(binder, operand, p1, p2, version) {
         Better::Neither if *operand != TypeSymbol::Special(SpecialType::Null) => {
             if signed_preferred(p1, p2, LanguageVersion::CSharp6) {
                 Better::First
@@ -31641,20 +38862,20 @@ fn better_operand_conversion(
 }
 
 /// The better conversion target, including numeric and recursive result-type preferences.
-fn better_target(model: &Model, p1: &TypeSymbol, p2: &TypeSymbol, version: LanguageVersion) -> Better {
-    better_target_at_depth(model, p1, p2, version, 0)
+fn better_target(binder: &Binder, p1: &TypeSymbol, p2: &TypeSymbol, version: LanguageVersion) -> Better {
+    better_target_at_depth(binder, p1, p2, version, 0)
 }
 
 fn better_target_at_depth(
-    model: &Model,
+    binder: &Binder,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
     version: LanguageVersion,
     depth: u32,
 ) -> Better {
     match (
-        implicit_conversion_exists(model, p1, p2, version),
-        implicit_conversion_exists(model, p2, p1, version),
+        implicit_conversion_exists(binder, p1, p2, version),
+        implicit_conversion_exists(binder, p2, p1, version),
     ) {
         (Some(true), Some(false)) => Better::First,
         (Some(false), Some(true)) => Better::Second,
@@ -31665,11 +38886,11 @@ fn better_target_at_depth(
             } else if signed_preferred(p2, p1, version) {
                 Better::Second
             } else {
-                let task = better_task_result(model, p1, p2, version, depth);
+                let task = better_task_result(binder, p1, p2, version, depth);
                 if task != Better::Neither {
                     task
                 } else {
-                    better_delegate_result(model, p1, p2, version, depth)
+                    better_delegate_result(binder, p1, p2, version, depth)
                 }
             }
         }
@@ -31680,7 +38901,7 @@ fn better_target_at_depth(
 /// `Task<S1>` over `Task<S2>` when `S1` is the better conversion target than `S2`, in the 6th edition
 /// 11.6.4.6 and the 7th 12.6.4.7, and no earlier.
 fn better_task_result(
-    model: &Model,
+    binder: &Binder,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
     version: LanguageVersion,
@@ -31691,14 +38912,14 @@ fn better_task_result(
     }
     match (task_result(p1), task_result(p2)) {
         (Some(s1), Some(s2)) if s1 == s2 => Better::Neither,
-        (Some(s1), Some(s2)) => better_projected_target(model, s1, s2, version, depth),
+        (Some(s1), Some(s2)) => better_projected_target(binder, s1, s2, version, depth),
         _ => Better::Neither,
     }
 }
 
 /// Result projections share a recursion budget so recursive delegate signatures terminate.
 fn better_projected_target(
-    model: &Model,
+    binder: &Binder,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
     version: LanguageVersion,
@@ -31707,14 +38928,14 @@ fn better_projected_target(
     if version >= LanguageVersion::CSharp8 && depth >= 101 {
         Better::Neither
     } else {
-        better_target_at_depth(model, p1, p2, version, depth + 1)
+        better_target_at_depth(binder, p1, p2, version, depth + 1)
     }
 }
 
 /// From C# 8, delegate and expression-tree targets compare their return types independently
 /// of their parameter lists. This preference does not create a conversion between the targets.
 fn better_delegate_result(
-    model: &Model,
+    binder: &Binder,
     p1: &TypeSymbol,
     p2: &TypeSymbol,
     version: LanguageVersion,
@@ -31723,7 +38944,7 @@ fn better_delegate_result(
     if version < LanguageVersion::CSharp8 {
         return Better::Neither;
     }
-    let (Some(r1), Some(r2)) = (delegate_result(model, p1), delegate_result(model, p2)) else {
+    let (Some(r1), Some(r2)) = (delegate_result(&binder.model, p1), delegate_result(&binder.model, p2)) else {
         return Better::Neither;
     };
     let is_void = |ty: &TypeSymbol| matches!(ty, TypeSymbol::Special(SpecialType::Void));
@@ -31731,7 +38952,7 @@ fn better_delegate_result(
         (false, true) => Better::First,
         (true, false) => Better::Second,
         (true, true) => Better::Neither,
-        (false, false) => better_projected_target(model, &r1, &r2, version, depth),
+        (false, false) => better_projected_target(binder, &r1, &r2, version, depth),
     }
 }
 
@@ -31767,31 +38988,33 @@ fn task_result(ty: &TypeSymbol) -> Option<&TypeSymbol> {
 /// and so admits what the emitter lowers; this is the wider relation the better-conversion rules are
 /// written over, and nothing is converted by it.
 fn implicit_conversion_exists(
-    model: &Model,
+    binder: &Binder,
     from: &TypeSymbol,
     to: &TypeSymbol,
     version: LanguageVersion,
 ) -> Option<bool> {
-    if !type_is_modeled(model, from) || !type_is_modeled(model, to) {
+    let model = &binder.model;
+    let modeled = |ty| type_is_modeled(model, ty) || binder.is_bare_type_parameter(ty);
+    if !modeled(from) || !modeled(to) {
         return None;
     }
-    if crate::conversion::converts_at_version(model, from, to, version) {
-        return Some(true);
-    }
-    if user_conversion_exists(model, from, to, version) {
+    if crate::conversion::converts_at_version(model, from, to, version)
+        || binder.parameter_conversion(from, to, false)
+        || user_conversion_exists(binder, from, to)
+    {
         return Some(true);
     }
     // Nullable target ranking recurses through the underlying relation, including
     // tuple conversions. This query emits no nullable value conversion.
     if let Some(target) = crate::conversion::nullable_underlying(to) {
         let source = crate::conversion::nullable_underlying(from).unwrap_or(from);
-        return implicit_conversion_exists(model, source, target, version);
+        return implicit_conversion_exists(binder, source, target, version);
     }
     match (from, to) {
         (TypeSymbol::Pointer(_), TypeSymbol::Pointer(target)) => {
             Some(matches!(**target, TypeSymbol::Special(SpecialType::Void)))
         }
-        (_, TypeSymbol::Instantiation { .. }) => tuple_conversion_exists(model, from, to, version),
+        (_, TypeSymbol::Instantiation { .. }) => tuple_conversion_exists(binder, from, to, version),
         _ => Some(false),
     }
 }
@@ -31820,55 +39043,11 @@ fn null_to_pointer_is_standard(version: LanguageVersion) -> bool {
     version >= LanguageVersion::CSharp5
 }
 
-/// A user-defined implicit conversion (the C# 4.0 specification 6.4.4): an operator on the source
-/// type's or the target type's class chain whose parameter the source standard-converts to and whose
-/// result standard-converts to the target, or its lifted form between two nullable types.
-fn user_conversion_exists(
-    model: &Model,
-    from: &TypeSymbol,
-    to: &TypeSymbol,
-    version: LanguageVersion,
-) -> bool {
-    if crate::conversion::no_conversion_operator_can_exist(model, from, to) {
-        return false;
-    }
-    let standard = |source: &TypeSymbol, target: &TypeSymbol| {
-        if matches!(source, TypeSymbol::Special(SpecialType::Null))
-            && matches!(target, TypeSymbol::Pointer(_))
-        {
-            return null_to_pointer_is_standard(version);
-        }
-        source == target
-            || crate::conversion::converts_at_version(model, source, target, version)
-    };
-    let from_value = crate::conversion::nullable_underlying(from);
-    let to_value = crate::conversion::nullable_underlying(to);
-    [from_value.unwrap_or(from), to_value.unwrap_or(to)].into_iter().any(|owner| {
-        let mut stack = alloc::vec![owner.clone()];
-        let mut seen: Vec<TypeSymbol> = Vec::new();
-        while let Some(ty) = stack.pop() {
-            if seen.contains(&ty) {
-                continue;
-            }
-            if let Some(info) = model.get_by_symbol(&ty) {
-                let found = info.methods.iter().any(|method| {
-                    if !method.is_operator || &*method.name != "op_Implicit" || method.parameters.len() != 1 {
-                        return false;
-                    }
-                    let (parameter, result) = (&method.parameters[0], &method.return_type);
-                    (standard(from, parameter) && standard(result, to))
-                        || matches!((from_value, to_value), (Some(source), Some(target))
-                            if standard(source, parameter) && standard(result, target))
-                });
-                if found {
-                    return true;
-                }
-                stack.extend(info.bases.iter().cloned());
-            }
-            seen.push(ty);
-        }
-        false
-    })
+/// Applicability needs to know whether the set of conversion operators
+/// is empty (ECMA-334 2nd ed 13.4.3, User-defined implicit conversions).
+/// Leave ambiguity to the diagnostic at the conversion site.
+fn user_conversion_exists(binder: &Binder, from: &TypeSymbol, to: &TypeSymbol) -> bool {
+    !matches!(binder.find_user_conversion(from, to, "op_Implicit", false, None), Ok(None))
 }
 
 fn is_tuple_definition(definition: &[Box<str>]) -> bool {
@@ -31906,7 +39085,7 @@ fn tuple_elements(ty: &TypeSymbol, version: LanguageVersion) -> Option<Vec<&Type
 
 /// A tuple conversion, element by element, from C# 7 (7th edition 10.2.13).
 fn tuple_conversion_exists(
-    model: &Model,
+    binder: &Binder,
     from: &TypeSymbol,
     to: &TypeSymbol,
     version: LanguageVersion,
@@ -31925,7 +39104,7 @@ fn tuple_conversion_exists(
         if source == target {
             continue;
         }
-        match implicit_conversion_exists(model, source, target, version) {
+        match implicit_conversion_exists(binder, source, target, version) {
             Some(true) => {}
             Some(false) => return Some(false),
             None => answer = None,
@@ -31934,14 +39113,21 @@ fn tuple_conversion_exists(
     answer
 }
 
-/// The signed/unsigned better-conversion special cases (14.4.2.3): a signed integral
-/// target is better than a wider-or-equal unsigned one when neither converts to the
-/// other (`sbyte` over byte/ushort/uint/ulong; `short` over ushort/uint/ulong; `int`
-/// over uint/ulong; `long` over ulong). This is what makes `Console.WriteLine(byte)`
-/// resolve to the `int` overload rather than report a spurious CS0121.
+/// The signed target wins for these pairs when neither target converts to
+/// the other (ECMA-334 2nd ed 14.4.2.3, Better conversion). Either target
+/// can be nullable from C# 6 (ECMA-334 6th ed 11.6.4.6, Better conversion target).
 ///
 /// "T1 is S1 or S1? where S1 is a signed integral type" is the 6th edition 11.6.4.6's and the 7th's
 /// 12.6.4.7; every earlier text lists only the plain types, so `int?` over `uint?` starts at C# 6.
+///
+/// From C# 8, which no edition describes, any signed integral type is the better target beside any
+/// unsigned one, nullable or not, as csc takes it: `int` over `byte?`, `long` over `uint?`. Through
+/// C# 7.3 the text's list decides, and a call that only those pairs could settle is ambiguous. From C# 9,
+/// `nint` is one of the signed types and `nuint` one of the unsigned ones.
+///
+/// Check conversions before stripping the nullable types. For example,
+/// `byte` converts to `nint`, but `byte?` does not, so `nint` wins against
+/// `byte?` (C# 11.0 proposal, Numeric IntPtr, 12.6.4.7 Better conversion target).
 fn signed_preferred(p1: &TypeSymbol, p2: &TypeSymbol, version: LanguageVersion) -> bool {
     use SpecialType as S;
     let (p1, p2) = if version >= LanguageVersion::CSharp6 {
@@ -31955,12 +39141,18 @@ fn signed_preferred(p1: &TypeSymbol, p2: &TypeSymbol, version: LanguageVersion) 
     let (Some(a), Some(b)) = (as_special(p1), as_special(p2)) else {
         return false;
     };
+    if version >= LanguageVersion::CSharp8 {
+        return matches!(a, S::SByte | S::Int16 | S::Int32 | S::Int64 | S::NInt)
+            && matches!(b, S::Byte | S::UInt16 | S::UInt32 | S::UInt64 | S::NUInt);
+    }
     matches!(
         (a, b),
         (S::SByte, S::Byte | S::UInt16 | S::UInt32 | S::UInt64)
             | (S::Int16, S::UInt16 | S::UInt32 | S::UInt64)
             | (S::Int32, S::UInt32 | S::UInt64)
             | (S::Int64, S::UInt64)
+            | (S::NInt, S::Byte | S::UInt16 | S::UInt32 | S::NUInt | S::UInt64)
+            | (S::SByte | S::Int16 | S::Int32 | S::Int64, S::NUInt)
     )
 }
 
@@ -32105,6 +39297,40 @@ fn indexer_methods<'a>(
     })
 }
 
+/// The index parameter types that the indexer of `accessor` declares, before the type arguments of
+/// a constructed type replace its type parameters: a getter's parameters, and a setter's without
+/// the value. On `Box<int>`, `this[T]` and `this[int]` of `Box<T>` both take an `int`, and only
+/// these tell the two indexers apart (ECMA-334 4th ed 25.5.4, Members of a constructed type).
+fn declared_indices(accessor: &MethodSymbol) -> &[TypeSymbol] {
+    let declared = accessor.declaration_parameters();
+    match declared.split_last() {
+        Some((_, indices)) if accessor.name.starts_with("set_") => indices,
+        _ => declared,
+    }
+}
+
+/// The indexer accessors of `info` named `name` whose index types are `indices`. When two indexers
+/// of a constructed type have those index types, only the accessors of the indexer whose declared
+/// index types are `declared`.
+fn indexer_methods_for<'a>(
+    info: &'a TypeInfo,
+    name: &'a str,
+    indices: &[TypeSymbol],
+    declared: &[TypeSymbol],
+) -> Vec<&'a MethodSymbol> {
+    let mut matches: Vec<&MethodSymbol> = indexer_methods(info, name)
+        .filter(|(_, written)| *written == indices)
+        .map(|(method, _)| method)
+        .collect();
+    let several = matches
+        .split_first()
+        .is_some_and(|(first, rest)| rest.iter().any(|other| declared_indices(other) != declared_indices(first)));
+    if several {
+        matches.retain(|method| declared_indices(method) == declared);
+    }
+    matches
+}
+
 /// Each indexer competes once with its index parameters and its declared accessibility.
 /// The selected accessor supplies the parameter names for that use
 /// (ECMA-334 4th ed 17.6.2, Accessors, and 17.8, Indexers).
@@ -32121,7 +39347,14 @@ fn indexer_signatures(info: &TypeInfo, accessor: &str) -> Vec<MethodSymbol> {
             signature.name = accessor.into();
             signature
         };
-        if let Some(existing) = signatures.iter_mut().find(|s| s.parameters == indices) {
+        // One indexer's two accessors compete as one candidate. Two indexers whose index types are
+        // the same only once a constructed type's arguments replace its type parameters are two
+        // candidates, and the declared index types tell them apart.
+        let declared = declared_indices(method);
+        if let Some(existing) = signatures
+            .iter_mut()
+            .find(|s| s.parameters == indices && s.declaration_parameters() == declared)
+        {
             let accessibility = if crate::program::is_more_restrictive_than(existing.accessibility, method.accessibility) {
                 method.accessibility
             } else {
@@ -32136,6 +39369,13 @@ fn indexer_signatures(info: &TypeInfo, accessor: &str) -> Vec<MethodSymbol> {
         }
     }
     signatures
+}
+
+/// Whether two members have the same parameter types both as given and as declared, so that two
+/// members of a constructed type whose parameter types only read alike stay two (ECMA-334 4th ed
+/// 25.5.4, Members of a constructed type).
+fn same_declared_signature(left: &MethodSymbol, right: &MethodSymbol) -> bool {
+    left.parameters == right.parameters && left.declaration_parameters() == right.declaration_parameters()
 }
 
 fn property_accessor_signature(method: &MethodSymbol) -> Option<(&str, bool, &TypeSymbol)> {
@@ -32165,6 +39405,49 @@ fn restricted_indexer_accessor(info: &TypeInfo, method: &MethodSymbol) -> Option
             && hiding::indexer_signature(other) == Some((indices, element))
     });
     public.then(|| (indexer_display(indices), accessor))
+}
+
+/// Find the interface member named by a repeated explicit declaration.
+/// An invalid declaration can still duplicate another declaration without
+/// supplying an implementation (ECMA-334 2nd ed 20.4.1, Explicit interface
+/// member implementations, and 20.4.2, Interface mapping).
+pub(crate) fn explicit_implementation_target(
+    interface: &TypeSymbol,
+    info: &TypeInfo,
+    member: &lamella_syntax::ast::Member,
+    indices: &[TypeSymbol],
+    slots: &[TypeParameterSymbol],
+    result: &TypeSymbol,
+) -> Option<Box<str>> {
+    use lamella_syntax::ast::Member;
+
+    let same_result = |ty: &TypeSymbol| ty.same_signature_type(result, &[], &[]);
+    match member {
+        Member::Method { name, parameters, .. } => {
+            let modes = crate::program::parameter_modes(parameters);
+            let method = info.methods_named(name).find(|m| {
+                !m.is_static && !m.is_accessor && !m.is_operator
+                    && crate::symbols::same_parameter_list(&m.parameters, &m.type_parameters, indices, slots)
+                    && m.signature_parameter_modes().eq(modes.iter().copied())
+                    && m.return_type.same_signature_type(result, &m.type_parameters, slots)
+            })?;
+            Some(qualified_method_with_modes(interface, name, method))
+        }
+        Member::Property { name, .. } => {
+            let property = info.find_property(name)?;
+            (!property.is_static && same_result(&property.ty)).then(|| format!("{interface}.{name}").into())
+        }
+        Member::Event { name, .. } => {
+            let event = info.find_event(name)?;
+            (!event.is_static && same_result(&event.ty)).then(|| format!("{interface}.{name}").into())
+        }
+        Member::Indexer { .. } => info.methods.iter().find_map(|method| {
+            let (args, element) = hiding::indexer_signature(method)?;
+            (!method.is_static && crate::symbols::same_parameter_list(args, &[], indices, &[])
+                && same_result(element)).then(|| format!("{interface}.{}", indexer_display(args)).into())
+        }),
+        _ => None,
+    }
 }
 
 /// Identify an accessor that an explicit method attempts to implement.
@@ -32280,6 +39563,27 @@ fn is_arglist_marker(ty: &TypeSymbol) -> bool {
     matches!(ty, TypeSymbol::Named(parts) if parts.len() == 1 && &*parts[0] == "__arglist")
 }
 
+fn is_callback_arm(ty: &TypeSymbol) -> bool {
+    matches!(ty, TypeSymbol::Named(parts) if parts.len() == 1
+        && matches!(&*parts[0], "lambda expression" | "anonymous method" | "tuple expression" | "new()"))
+}
+
+/// Whether `value` is a conditional or a switch expression with no type of its own that holds an
+/// arm (or a nested arm) waiting for its target: a lambda, an anonymous method, a target-typed
+/// `new()` or such a tuple.
+fn has_callback_arm(value: &BoundExpr) -> bool {
+    match (typeless_kind(&value.ty), &value.kind) {
+        (Some(Typeless::Conditional), BoundExprKind::Conditional { when_true, when_false, .. }) => {
+            is_callback_arm(&when_true.ty) || is_callback_arm(&when_false.ty)
+                || has_callback_arm(when_true) || has_callback_arm(when_false)
+        }
+        (Some(Typeless::Switch), BoundExprKind::SwitchExpression { arms, .. }) => {
+            arms.iter().any(|arm| is_callback_arm(&arm.value.ty) || has_callback_arm(&arm.value))
+        }
+        _ => false,
+    }
+}
+
 /// The pseudo-type of a THROW EXPRESSION that is an arm of a conditional or a switch expression,
 /// while the whole expression's type is not yet settled. It converts to every type, and the arm
 /// takes the type the expression settles on. Spelled `<throw expression>`, which is how csc names
@@ -32390,6 +39694,7 @@ fn typeless_arm_types(ty: &TypeSymbol) -> Option<Vec<(TypeSymbol, ArgumentConsta
             (arguments[0].clone(), ArgumentConstant {
                 integer: definition[1].parse::<i64>().ok(),
                 enum_zero: &*definition[2] == "enum-zero",
+                ..ArgumentConstant::default()
             })
         }
         other => (other.clone(), ArgumentConstant::default()),
@@ -32397,11 +39702,23 @@ fn typeless_arm_types(ty: &TypeSymbol) -> Option<Vec<(TypeSymbol, ArgumentConsta
     Some(arguments.iter().map(decode).collect())
 }
 
+/// A method group carries its written type arguments until a delegate
+/// selects a method (ECMA-334 4th ed 25.6.5, Using a generic method with a
+/// delegate). The space in this marker keeps it distinct from a type name.
+fn explicit_group_arguments(ty: &TypeSymbol) -> Option<&[TypeSymbol]> {
+    match ty {
+        TypeSymbol::Instantiation { definition, arguments }
+            if definition.len() == 1 && &*definition[0] == "method group" => Some(arguments),
+        _ => None,
+    }
+}
+
 /// Whether `ty` is one of the pseudo-types an expression with NO TYPE OF ITS OWN carries: a
 /// `default` literal, a throw expression whose arm is not settled, or a [`Typeless`] expression.
 /// Type inference infers nothing from such an argument, as it infers nothing from `null`.
 pub(crate) fn has_no_type_of_its_own(ty: &TypeSymbol) -> bool {
     is_default_literal_marker(ty) || is_throw_marker(ty) || typeless_kind(ty).is_some()
+        || explicit_group_arguments(ty).is_some()
 }
 
 /// Tests a single operand as a candidate for type inference. [`Binder::conditional_candidates`]
@@ -32710,11 +40027,8 @@ fn spill_unless_repeatable(operand: BoundExpr, spilled: &mut Vec<BoundExpr>) -> 
     }
 }
 
-/// What a `ref` local's DECLARATION decided, for the two rules that cannot be answered at the use.
-///
-/// **BOTH FACTS ARE ABOUT THE INITIALIZER AND NEITHER IS RECOVERABLE FROM THE USE SITE**, which is
-/// the whole reason this record exists rather than a test at each `return`/assignment.
-#[derive(Debug, Clone, Copy)]
+/// A ref local's permissions and the lifetime of its initial referent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RefLocal {
     /// Whether `return ref r` is legal -- true when the storage it was bound to outlives the frame
     /// (a field, a static, an array element, a `ref` parameter, a ref-returning call). csc's
@@ -32723,6 +40037,25 @@ pub(crate) struct RefLocal {
     returnable: bool,
     /// Whether it was declared `ref readonly` (C# 7.2), which refuses a write THROUGH it.
     is_readonly: bool,
+    /// A read-only alias can inherit this depth through a writable local.
+    depth: usize,
+}
+
+struct ReadOnlyOrigin<'a> {
+    source: ReadonlySource<'a>,
+    member: bool,
+}
+
+enum ReadonlySource<'a> {
+    Input(&'a str),
+    Method(&'a str),
+    Property(&'a str),
+}
+
+enum ReceiverUse {
+    Original,
+    Address,
+    Copy,
 }
 
 /// Identifies the variable to name when a returned reference would escape its scope.
@@ -32732,6 +40065,19 @@ enum RestrictedRefStorage<'a> {
     ScopedParameter(&'a str),
     ValueParameter(&'a str),
     Local(&'a str),
+}
+
+/// The path from a returned reference to the argument that limits its lifetime.
+enum RefCallLimit<'a> {
+    Variable(RestrictedRefStorage<'a>, bool),
+    Receiver,
+    Temporary,
+    Call {
+        method: &'a MethodReference,
+        parameter: usize,
+        member: bool,
+        inner: Box<Self>,
+    },
 }
 
 /// Where a write happens. Whether its target is a variable is one rule
@@ -32757,7 +40103,8 @@ impl WritePosition {
             | WritePosition::Step
             | WritePosition::Reference(RefPosition::Reassignment) => WriteUse::Assign,
             WritePosition::Reference(
-                RefPosition::Argument | RefPosition::ReadOnlyInitializer | RefPosition::ByValueInitializer,
+                RefPosition::Argument | RefPosition::InputArgument
+                | RefPosition::ReadOnlyInitializer | RefPosition::ByValueInitializer,
             ) => WriteUse::Reference,
             WritePosition::Reference(RefPosition::Return) => WriteUse::Return,
         }
@@ -32865,8 +40212,9 @@ fn assignment_symbol(operator: AssignmentOperator) -> &'static str {
     }
 }
 
-/// Binary numeric promotion (14.2.6.2): the common type of two numeric operands,
-/// or `None` if either is not numeric (or `decimal` is mixed with floating point).
+/// Finds a common numeric type when the operands have one (ECMA-334 2nd ed
+/// 14.2.6.2, Binary numeric promotions, and C# 9.0 proposal, Native-sized
+/// integers, Binary numeric promotions).
 fn binary_numeric_promotion(left: SpecialType, right: SpecialType) -> Option<SpecialType> {
     use SpecialType::{Decimal, Double, Int16, Int32, Int64, SByte, Single, UInt32, UInt64};
     if !left.is_numeric() || !right.is_numeric() {
@@ -32879,6 +40227,8 @@ fn binary_numeric_promotion(left: SpecialType, right: SpecialType) -> Option<Spe
         Double
     } else if has(Single) {
         Single
+    } else if crate::native_integer::is_native_pair(left, right) {
+        return crate::native_integer::native_promotion(left, right);
     } else if has(UInt64) {
         UInt64
     } else if has(Int64) {
@@ -32982,6 +40332,21 @@ fn target_typed_arm(expr: &Expr, at_initializer: bool) -> bool {
         ExprKind::StackAlloc { .. } => at_initializer,
         _ => false,
     }
+}
+
+pub(crate) fn target_typed_creation(expr: &Expr) -> bool {
+    matches!(without_parentheses(expr).kind, ExprKind::ObjectCreation { target: None, .. })
+}
+
+/// Fold a creation before wrapping the underlying value in a nullable
+/// (C# 9.0 proposal, Target-typed new, Specification).
+fn constant_creation_target<'a>(expr: &Expr, declared: &'a TypeSymbol) -> &'a TypeSymbol {
+    if target_typed_creation(expr)
+        && let Some(underlying) = crate::conversion::nullable_underlying(declared)
+    {
+        return underlying;
+    }
+    declared
 }
 
 /// Whether a conditional array element has a `new()` arm, including nested conditionals.
@@ -33091,7 +40456,7 @@ fn unary_result_type(operator: UnaryOperator, operand: &TypeSymbol) -> Option<Ty
             .is_numeric()
             .then_some(TypeSymbol::Special(unary_numeric_promote(special))),
         UnaryOperator::Minus => match special {
-            UInt64 => None,
+            UInt64 | SpecialType::NUInt => None,
             SpecialType::Decimal => None,
             UInt32 => Some(TypeSymbol::Special(Int64)),
             other if other.is_numeric() => Some(TypeSymbol::Special(unary_numeric_promote(other))),
@@ -33099,7 +40464,7 @@ fn unary_result_type(operator: UnaryOperator, operand: &TypeSymbol) -> Option<Ty
         },
         UnaryOperator::Not => (special == Boolean).then_some(TypeSymbol::Special(Boolean)),
         UnaryOperator::Complement => {
-            is_integral(special).then_some(TypeSymbol::Special(unary_numeric_promote(special)))
+            special.is_integral().then_some(TypeSymbol::Special(unary_numeric_promote(special)))
         }
         UnaryOperator::PreIncrement | UnaryOperator::PreDecrement => {
             special.is_numeric().then_some(operand.clone())
@@ -34718,7 +42083,6 @@ mod tests {
             let wanted = named_symbol_from_dotted(expected);
             let actual = [
                 bound_in_scope(&mut binder, "Pick"),
-                binder.resolve_type(&name),
                 binder.canonicalize(&name),
                 binder.resolve_named_type(&name, Span::empty_at(0)),
                 binder.simple_name_as_type("Pick").expect("a type"),

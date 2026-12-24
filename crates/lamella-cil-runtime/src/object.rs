@@ -6,7 +6,7 @@ use crate::value::Location;
 use crate::value::Value;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, TryReserveError};
 use alloc::vec::Vec;
 #[cfg(feature = "gc")]
 use core::num::NonZeroUsize;
@@ -76,6 +76,29 @@ fn encode_string(units: &[u16]) -> Result<StrStore, UnencodableChar> {
     Ok(units.into())
 }
 
+/// [`encode_string`] with the store's memory asked for fallibly: `Ok(None)` when it cannot be had.
+#[cfg(not(any(feature = "string-utf8", feature = "string-utf8-wtf8")))]
+fn try_encode_string(units: &[u16]) -> Result<Option<StrStore>, UnencodableChar> {
+    let mut store = Vec::new();
+    if store.try_reserve_exact(units.len()).is_err() {
+        return Ok(None);
+    }
+    store.extend_from_slice(units);
+    Ok(Some(store.into_boxed_slice()))
+}
+
+/// [`encode_string`] on a byte tier with the store's memory asked for fallibly, once, at the exact
+/// length `encoded_bytes` gives, so the store is not moved after: `Ok(None)` when it cannot be had.
+#[cfg(any(feature = "string-utf8", feature = "string-utf8-wtf8"))]
+fn try_encode_string(units: &[u16]) -> Result<Option<StrStore>, UnencodableChar> {
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(encoded_bytes(units)).is_err() {
+        return Ok(None);
+    }
+    encode_into(units, &mut bytes)?;
+    Ok(Some(bytes.into_boxed_slice()))
+}
+
 /// Decodes little-endian UTF-16 bytes (the `ldstr` pool's on-disk shape) into code units.
 fn decode_le_units(bytes: &[u8]) -> Vec<u16> {
     bytes
@@ -100,6 +123,20 @@ fn decode_le_units(bytes: &[u8]) -> Vec<u16> {
 #[cfg(all(feature = "string-utf8", not(feature = "string-utf8-wtf8")))]
 fn encode_string(units: &[u16]) -> Result<StrStore, UnencodableChar> {
     let mut bytes = Vec::new();
+    encode_into(units, &mut bytes)?;
+    Ok(bytes.into_boxed_slice())
+}
+
+/// The bytes [`encode_into`] writes for `units` on the UTF-8 tier: a lone surrogate counts nothing,
+/// since the encoder refuses it.
+#[cfg(all(feature = "string-utf8", not(feature = "string-utf8-wtf8")))]
+fn encoded_bytes(units: &[u16]) -> usize {
+    core::char::decode_utf16(units.iter().copied()).map(|scalar| scalar.map_or(0, char::len_utf8)).sum()
+}
+
+/// [`encode_string`]'s work on the UTF-8 tier, appending to `bytes`.
+#[cfg(all(feature = "string-utf8", not(feature = "string-utf8-wtf8")))]
+fn encode_into(units: &[u16], bytes: &mut Vec<u8>) -> Result<(), UnencodableChar> {
     let mut buf = [0u8; 4];
     let mut index = 0u32;
     for scalar in core::char::decode_utf16(units.iter().copied()) {
@@ -116,7 +153,7 @@ fn encode_string(units: &[u16]) -> Result<StrStore, UnencodableChar> {
             }
         }
     }
-    Ok(bytes.into_boxed_slice())
+    Ok(())
 }
 
 /// Decodes the backing [`StrStore`] to UTF-16 code units, .NET `String` semantics
@@ -153,9 +190,16 @@ use lamella_wtf8::{next_code_point, push_code_point};
 #[cfg(feature = "string-utf8-wtf8")]
 fn encode_string(units: &[u16]) -> Result<StrStore, UnencodableChar> {
     let mut bytes = Vec::new();
+    encode_into(units, &mut bytes)?;
+    Ok(bytes.into_boxed_slice())
+}
+
+/// The code points of `units` on the WTF-8 tier, a surrogate pair as one ([`encode_string`]).
+#[cfg(feature = "string-utf8-wtf8")]
+fn wtf8_code_points(units: &[u16]) -> impl Iterator<Item = u32> + '_ {
     let mut i = 0;
-    while i < units.len() {
-        let unit = u32::from(units[i]);
+    core::iter::from_fn(move || {
+        let unit = u32::from(*units.get(i)?);
         let code = if (0xD800..=0xDBFF).contains(&unit)
             && i + 1 < units.len()
             && (0xDC00..=0xDFFF).contains(&u32::from(units[i + 1]))
@@ -167,9 +211,30 @@ fn encode_string(units: &[u16]) -> Result<StrStore, UnencodableChar> {
             i += 1;
             unit
         };
-        push_code_point(code, &mut bytes);
+        Some(code)
+    })
+}
+
+/// The bytes [`encode_into`] writes for `units` on the WTF-8 tier.
+#[cfg(feature = "string-utf8-wtf8")]
+fn encoded_bytes(units: &[u16]) -> usize {
+    wtf8_code_points(units)
+        .map(|code| match code {
+            0..=0x7F => 1,
+            0x80..=0x7FF => 2,
+            0x800..=0xFFFF => 3,
+            _ => 4,
+        })
+        .sum()
+}
+
+/// [`encode_string`]'s work on the WTF-8 tier, appending to `bytes`.
+#[cfg(feature = "string-utf8-wtf8")]
+fn encode_into(units: &[u16], bytes: &mut Vec<u8>) -> Result<(), UnencodableChar> {
+    for code in wtf8_code_points(units) {
+        push_code_point(code, bytes);
     }
-    Ok(bytes.into_boxed_slice())
+    Ok(())
 }
 
 /// Decodes WTF-8 bytes to UTF-16 code units, the inverse of [`encode_string`].
@@ -257,13 +322,10 @@ pub enum Object {
         /// The boxed value (a copy of the value-type value).
         value: Value,
     },
-    /// A delegate (II.14.6): an invocation list of bound methods -- each a `(target,
-    /// method)` where the target is a `Value::Object` for an instance method or
-    /// `Value::Null` for a static one. A single-cast delegate has one entry; `Combine`
-    /// concatenates lists for multicast. `Invoke` calls them in order.
+    /// A delegate (ECMA-335 6th ed II.14.6): what a call of it runs, and its type.
     Delegate {
-        /// The bound methods, called in order; the last one's result is the delegate's.
-        invocations: Vec<(Value, u32)>,
+        /// What a call of it runs.
+        bound: Bound,
         /// The delegate TYPE this object is an instance of, as a module type id -- recorded at
         /// `newobj` from the constructor's declaring type, because nothing else about a delegate
         /// carries its identity. `None` when no loader recorded one (an image baked before the
@@ -295,6 +357,29 @@ pub enum Object {
         target: Value,
     },
 }
+
+/// What a call of a delegate runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bound {
+    /// One method. `new D(...)` makes such a delegate.
+    Method {
+        /// The object that an instance method is called on, which is a box for a struct's method, and
+        /// `Value::Null` for a static method.
+        target: Value,
+        /// The method's id. `u32::MAX`, which no method has, says that `target` is a delegate too and that a
+        /// call runs what that one runs: the program made this delegate from it, with `new D(d)`.
+        method: u32,
+    },
+    /// The delegates that `Combine` put together, two or more, called in this order; the result of the
+    /// last one is the delegate's. Each of them is bound to one method, and is the object that the program
+    /// combined.
+    List(Vec<ObjectRef>),
+}
+
+/// What stands for a method's id in a delegate that was made from another one, `new D(d)`: its target is `d`, and a
+/// call of it calls `d` (ECMA-334 5th ed 12.7.11.6, Delegate creation expressions). `Invoke` has no id of its own that
+/// could stand there, because the runtime supplies it. No method has this id: ids are given in order from 0.
+pub(crate) const INVOKE_OF_TARGET: u32 = u32::MAX;
 
 /// The primitive element kind of a packed array: which .NET element type family the packed
 /// bytes encode, fixing the byte width, the integer sign-extension a whole-value read applies
@@ -542,6 +627,38 @@ fn encode_packed(kind: PrimKind, value: &Value, chunk: &mut [u8]) -> bool {
 #[cfg(feature = "gc")]
 const INITIAL_GC_THRESHOLD: usize = 64;
 
+/// The free slots the object table keeps past an object a program allocates: an array, an instance of
+/// a class, a boxed value ([`Heap::object_room`]).
+///
+/// The table grows by moving to a larger block, and on a full heap no such block may be left. An
+/// object that would leave less room than this is refused instead, so the objects made after the heap
+/// has refused one -- the `OutOfMemoryException`, its message, and what the program's handler makes
+/// before it lets go of what filled the heap -- find their slots without the table growing. From the
+/// `OutOfMemoryException` until a collection has run and the table has this much room again, an object
+/// keeps a quarter as many free ([`Heap::open_reserved_slots`]): the handler's own objects can take the
+/// rest, and the objects made without asking for room, such as the runtime's strings, still find slots.
+/// Where the table must grow for this room, it grows to twice the room, so that the objects made
+/// meanwhile do not have it grow again soon after.
+const RESERVED_SLOTS: usize = 32;
+
+/// The bytes the heap holds back while a program allocates objects, and gives back as an
+/// `OutOfMemoryException` is thrown: its message, the strings its handler builds and the rest of what
+/// they allocate are small requests, and on a heap that the program's objects filled, no memory would be
+/// left for them. An object is refused while this much cannot be held back, so it is there to give;
+/// it is held back again once a collection has run since.
+const RESERVED_BYTES: usize = 4096;
+
+/// The blocks [`RESERVED_BYTES`] is held back in. Small ones, because the board's heap never merges
+/// freed blocks: the handler's small requests split a block into pieces that never make one again, and
+/// a collection frees the program's objects as blocks of their own sizes, from which small blocks can be
+/// had again where one large block could not.
+const RESERVED_BLOCKS: usize = 8;
+
+/// The memory an allocation asked for cannot be had. The instruction that asked answers it with the
+/// program's `OutOfMemoryException`, after one collection ([`crate::interp`]'s `refused_allocation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refused;
+
 /// The managed heap: an arena of [`Object`]s. With the `gc` feature, the collector
 /// compacts it; without it, an append-only arena that leaks (the no-GC profile).
 #[derive(Debug)]
@@ -570,6 +687,9 @@ pub struct Heap {
     /// at an instruction boundary; see [`Heap::collection_check_pending`].
     #[cfg(feature = "gc")]
     collection_check_pending: bool,
+    /// How many collections have run, wrapping; see [`Heap::collections`].
+    #[cfg(feature = "gc")]
+    collections: u32,
     /// The identity hash of each object that has been ASKED for one, as `(object index, hash)`
     /// sorted by index -- the storage behind `Object.GetHashCode`.
     ///
@@ -603,6 +723,21 @@ pub struct Heap {
     /// the OutOfMemoryException itself); when a collection cannot bring the count under it, the
     /// VES raises a catchable `Trap::OutOfMemory` rather than letting the allocator fail hard.
     object_budget: Option<usize>,
+    /// Whether an array may take most of the object table's reserved slots ([`RESERVED_SLOTS`]): from
+    /// an `OutOfMemoryException` until a collection has run and the table has that much room again.
+    reserved_slots_open: bool,
+    /// The collection count when the reserved slots were last opened; see
+    /// [`Heap::open_reserved_slots`].
+    #[cfg(feature = "gc")]
+    opened_at: u32,
+    /// Memory held back while the reserved slots are closed and given back as they open: the room
+    /// that an `OutOfMemoryException` and its handler allocate in ([`RESERVED_BYTES`]), in
+    /// [`RESERVED_BLOCKS`] blocks. A block not held has no capacity.
+    reserve: [Vec<u8>; RESERVED_BLOCKS],
+    /// The memory a collection works in, held between collections and grown with `objects`; see
+    /// [`CollectionSpace`].
+    #[cfg(feature = "gc")]
+    space: CollectionSpace,
     /// Parallel to `objects`: whether each object is registered for finalization (its
     /// type has a `Finalize` and it has not been finalized or suppressed). The collector
     /// promotes an unreachable registered object to the f-reachable set instead of
@@ -625,7 +760,12 @@ impl Default for Heap {
             allocations_since_collection: 0,
             move_every_survivor: false,
             collection_check_pending: true,
+            collections: 0,
             object_budget: None,
+            reserved_slots_open: false,
+            opened_at: 0,
+            reserve: Default::default(),
+            space: CollectionSpace::default(),
             #[cfg(feature = "finalizers")]
             finalize_registered: Vec::new(),
         }
@@ -699,6 +839,9 @@ impl Heap {
         {
             self.allocations_since_collection = self.allocations_since_collection.saturating_add(1);
             self.note_collection_check();
+            if !self.space.covers(self.objects.capacity()) {
+                let _ = self.space.cover(self.objects.capacity());
+            }
         }
         ObjectRef(index)
     }
@@ -769,6 +912,73 @@ impl Heap {
     pub fn intern_string_le(&mut self, bytes: &[u8]) -> Result<ObjectRef, UnencodableChar> {
         let units = decode_le_units(bytes);
         self.intern_string(&units)
+    }
+
+    /// [`Heap::alloc_string`] when the memory for the string can be had, and `Ok(None)` when it
+    /// cannot: the string's slot in the object table and its storage are had before anything
+    /// changes. A string the heap cannot hold is the program's `OutOfMemoryException`, which the
+    /// caller raises, as `newobj` raises one for an object (ECMA-335 6th ed III.4.21).
+    ///
+    /// # Errors
+    ///
+    /// As [`Heap::alloc_string`].
+    pub(crate) fn try_alloc_string(&mut self, units: &[u16]) -> Result<Option<ObjectRef>, UnencodableChar> {
+        if self.object_room().is_none() {
+            return Ok(None);
+        }
+        Ok(try_encode_string(units)?.map(|store| self.alloc(Object::Str(store))))
+    }
+
+    /// [`Heap::alloc_text`] when the memory for the string can be had, and `None` when it cannot,
+    /// as [`Heap::try_alloc_string`] answers.
+    pub(crate) fn try_alloc_text(&mut self, text: &str) -> Option<ObjectRef> {
+        self.object_room()?;
+        #[cfg(not(any(feature = "string-utf8", feature = "string-utf8-wtf8")))]
+        let store: StrStore = {
+            let mut units = Vec::new();
+            units.try_reserve_exact(text.encode_utf16().count()).ok()?;
+            units.extend(text.encode_utf16());
+            units.into_boxed_slice()
+        };
+        #[cfg(any(feature = "string-utf8", feature = "string-utf8-wtf8"))]
+        let store: StrStore = {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(text.len()).ok()?;
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.into_boxed_slice()
+        };
+        Some(self.alloc(Object::Str(store)))
+    }
+
+    /// A new string of the strings `parts` joined in order, a part that is `None` or not a string
+    /// standing for the empty string, when the memory for it can be had; `None` when it cannot, as
+    /// [`Heap::try_alloc_string`] answers. The new string's storage is asked for once, and no part
+    /// is copied anywhere else on the way.
+    pub(crate) fn try_alloc_joined(&mut self, parts: &[Option<ObjectRef>]) -> Option<ObjectRef> {
+        self.object_room()?;
+        let stores = || parts.iter().filter_map(|part| match self.get((*part)?) {
+            Some(Object::Str(store)) => Some(store),
+            _ => None,
+        });
+        #[cfg(any(feature = "string-utf8", feature = "string-utf8-wtf8"))]
+        {
+            let mut units = Vec::new();
+            units.try_reserve_exact(stores().map(|store| decode_string(store).len()).sum()).ok()?;
+            for store in stores() {
+                units.extend_from_slice(&decode_string(store));
+            }
+            let store = try_encode_string(&units).ok()??;
+            Some(self.alloc(Object::Str(store)))
+        }
+        #[cfg(not(any(feature = "string-utf8", feature = "string-utf8-wtf8")))]
+        {
+            let mut units = Vec::new();
+            units.try_reserve_exact(stores().map(|store| store.len()).sum()).ok()?;
+            for store in stores() {
+                units.extend_from_slice(store);
+            }
+            Some(self.alloc(Object::Str(units.into_boxed_slice())))
+        }
     }
 
     /// The canonical interned `System.String` for `chars` IF one already exists, without
@@ -926,6 +1136,14 @@ impl Heap {
         self.alloc_typed_array(elements, 0)
     }
 
+    /// [`Heap::alloc_array`] when the object table has room for the array, and `None` when the memory
+    /// for that room cannot be had, as [`Heap::try_alloc_string`] answers. `elements` becomes the
+    /// array's storage, so nothing is copied.
+    pub(crate) fn try_alloc_array(&mut self, elements: Vec<Value>) -> Option<ObjectRef> {
+        self.object_room()?;
+        Some(self.alloc_array(elements))
+    }
+
     /// Allocates a boxed-value array tagged with its `newarr` element-type token (what a
     /// covariant `stelem.ref` checks against) -- the `newarr` path for a reference or
     /// value-type element.
@@ -960,6 +1178,78 @@ impl Heap {
             element_type,
             element_width: Some(kind.byte_width()),
         })
+    }
+
+    /// Room in the object table for one more object and [`RESERVED_SLOTS`] past it, with
+    /// [`RESERVED_BYTES`] held back; or, while the reserved slots are open, a quarter as many slots
+    /// past it and nothing held back. `None` when the memory for that room cannot be had. An
+    /// instruction that allocates an object asks for this room before it changes anything, so that
+    /// a refusal can run it again whole.
+    pub(crate) fn object_room(&mut self) -> Option<()> {
+        #[cfg(feature = "gc")]
+        let collected = self.collections != self.opened_at;
+        #[cfg(not(feature = "gc"))]
+        let collected = false;
+        if self.reserved_slots_open && collected && self.objects.capacity() - self.objects.len() > RESERVED_SLOTS {
+            self.reserved_slots_open = false;
+        }
+        if !self.reserved_slots_open || collected {
+            for block in &mut self.reserve {
+                if block.capacity() == 0 {
+                    block.try_reserve_exact(RESERVED_BYTES / RESERVED_BLOCKS).ok()?;
+                }
+            }
+        }
+        let kept = if self.reserved_slots_open { RESERVED_SLOTS / 4 } else { RESERVED_SLOTS };
+        if !room_past(&mut self.objects, kept) {
+            return None;
+        }
+        #[cfg(feature = "gc")]
+        self.space.cover(self.objects.capacity())?;
+        #[cfg(feature = "finalizers")]
+        if !room_past(&mut self.finalize_registered, kept) {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Lets an object take all but a quarter of the object table's reserved slots, and gives back the
+    /// memory held back for this moment ([`RESERVED_BYTES`]), as an `OutOfMemoryException` is thrown,
+    /// until a collection has run and the table has its reserved slots free again ([`RESERVED_SLOTS`]).
+    /// The handler of the exception runs on the heap that refused, so its own objects find room in the
+    /// slots kept for it, and the last quarter is kept for the objects made without asking for room,
+    /// such as the runtime's strings.
+    pub(crate) fn open_reserved_slots(&mut self) {
+        self.reserve = Default::default();
+        self.reserved_slots_open = true;
+        #[cfg(feature = "gc")]
+        {
+            self.opened_at = self.collections;
+        }
+    }
+
+    /// [`Heap::alloc_packed_array`] when the memory for the array can be had, and `None` when it
+    /// cannot, a length whose bytes no address can reach among them. This is what `newarr` asks for:
+    /// an array the heap cannot hold is the program's `OutOfMemoryException` (ECMA-335 6th ed
+    /// III.4.20), not the end of the program.
+    pub(crate) fn try_alloc_packed_array(&mut self, kind: PrimKind, length: usize, element_type: u64) -> Option<ObjectRef> {
+        self.object_room()?;
+        let store = packed_store(kind, length)?;
+        Some(self.alloc(Object::Array { store, element_type, element_width: Some(kind.byte_width()) }))
+    }
+
+    /// [`Heap::alloc_array_with_element_width`] over `length` copies of `zero`, when the memory for
+    /// them can be had, and `None` when it cannot, as [`Heap::try_alloc_packed_array`] answers.
+    pub(crate) fn try_alloc_array_of(
+        &mut self,
+        zero: &Value,
+        length: usize,
+        element_type: u64,
+        element_width: Option<usize>,
+    ) -> Option<ObjectRef> {
+        self.object_room()?;
+        let store = ArrayStorage::Values(values_store(zero, length)?);
+        Some(self.alloc(Object::Array { store, element_type, element_width }))
     }
 
     /// Allocates a packed array directly from its little-endian element `bytes` (which must
@@ -1039,6 +1329,56 @@ impl Heap {
         Some(self.alloc(copy))
     }
 
+    /// [`Heap::clone_object`] with every allocation fallible: `Err(Refused)` when the memory for the copy
+    /// or its slot in the object table cannot be had, which the caller answers with the program's
+    /// `OutOfMemoryException`, and `Ok(None)` when `reference` names no object.
+    pub(crate) fn try_clone_object(&mut self, reference: ObjectRef) -> Result<Option<ObjectRef>, Refused> {
+        if self.get(reference).is_none() {
+            return Ok(None);
+        }
+        self.object_room().ok_or(Refused)?;
+        let copy = self.get(reference).and_then(try_clone_value).ok_or(Refused)?;
+        Ok(Some(self.alloc(copy)))
+    }
+
+    /// [`Heap::clone_array`] with every allocation fallible, as [`Heap::try_clone_object`] answers;
+    /// `Ok(None)` when `reference` is not an array.
+    pub(crate) fn try_clone_array(&mut self, reference: ObjectRef) -> Result<Option<ObjectRef>, Refused> {
+        match self.get(reference) {
+            Some(Object::Array { .. } | Object::MdArray { .. }) => self.try_clone_object(reference),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Heap::clone_array_range`] with every allocation fallible, as [`Heap::try_clone_object`] answers;
+    /// `Ok(None)` when `reference` is no one-dimensional array or the elements asked for are not all in it.
+    pub(crate) fn try_clone_array_range(
+        &mut self,
+        reference: ObjectRef,
+        start: usize,
+        count: usize,
+    ) -> Result<Option<ObjectRef>, Refused> {
+        let Some(end) = start.checked_add(count) else {
+            return Ok(None);
+        };
+        if !matches!(self.get(reference), Some(Object::Array { store, .. }) if end <= store.len()) {
+            return Ok(None);
+        }
+        self.object_room().ok_or(Refused)?;
+        let Some(Object::Array { store, element_type, element_width }) = self.get(reference) else {
+            return Ok(None);
+        };
+        let store = match store {
+            ArrayStorage::Values(elements) => ArrayStorage::Values(try_copy_values(&elements[start..end]).ok_or(Refused)?),
+            ArrayStorage::Packed { bytes, kind } => {
+                let width = kind.byte_width();
+                ArrayStorage::Packed { bytes: try_copy_slice(&bytes[start * width..end * width]).ok_or(Refused)?, kind: *kind }
+            }
+        };
+        let copy = Object::Array { store, element_type: *element_type, element_width: *element_width };
+        Ok(Some(self.alloc(copy)))
+    }
+
     /// Allocates a boxed value type tagged with the asm-folded `type_token` and returns a
     /// reference.
     pub fn alloc_boxed(&mut self, type_token: u64, value: Value) -> ObjectRef {
@@ -1076,7 +1416,7 @@ impl Heap {
         }
     }
 
-    /// Allocates a delegate binding `target` to `method` and returns a reference.
+    /// Allocates a delegate bound to `method`, to be called on `target`, and returns a reference.
     pub fn alloc_delegate(
         &mut self,
         target: Value,
@@ -1084,21 +1424,56 @@ impl Heap {
         type_id: Option<u32>,
     ) -> ObjectRef {
         self.alloc(Object::Delegate {
-            invocations: alloc::vec![(target, method)],
+            bound: Bound::Method { target, method },
             type_id,
         })
     }
 
-    /// Allocates a (multicast) delegate with the given invocation list.
-    pub fn alloc_multicast(
+    /// [`Heap::alloc_delegate`] when the object table has room for the delegate, and `None` when the
+    /// memory for that room cannot be had.
+    pub(crate) fn try_alloc_delegate(&mut self, target: Value, method: u32, type_id: Option<u32>) -> Option<ObjectRef> {
+        self.object_room()?;
+        Some(self.alloc_delegate(target, method, type_id))
+    }
+
+    /// Allocates the delegate that calls the delegates `list` in turn, when the object table has room for it,
+    /// and answers `None` when the memory for that room cannot be had. Each delegate in `list` is bound to one
+    /// method. `list` becomes the new delegate's own, so nothing is copied.
+    pub(crate) fn try_alloc_delegate_list(&mut self, list: Vec<ObjectRef>, type_id: Option<u32>) -> Option<ObjectRef> {
+        self.object_room()?;
+        Some(self.alloc(Object::Delegate {
+            bound: Bound::List(list),
+            type_id,
+        }))
+    }
+
+    #[cfg(any(feature = "text", test))]
+    /// [`Heap::alloc_packed_from_bytes`] when the object table has room for the array, and `None` when the
+    /// memory for that room cannot be had. `bytes` becomes the array's storage, so nothing is copied.
+    pub(crate) fn try_alloc_packed_from_bytes(&mut self, kind: PrimKind, bytes: Vec<u8>, element_type: u64) -> Option<ObjectRef> {
+        self.object_room()?;
+        Some(self.alloc_packed_from_bytes(kind, bytes, element_type))
+    }
+
+    /// A delegate that calls the methods `invocations` in turn, each on its target, as `Combine` makes one:
+    /// each method has a delegate of its own, and where there is one method, that is the whole of it.
+    #[cfg(test)]
+    pub(crate) fn alloc_multicast(
         &mut self,
         invocations: Vec<(Value, u32)>,
         type_id: Option<u32>,
     ) -> ObjectRef {
-        self.alloc(Object::Delegate {
-            invocations,
-            type_id,
-        })
+        let list: Vec<ObjectRef> = invocations
+            .into_iter()
+            .map(|(target, method)| self.alloc_delegate(target, method, type_id))
+            .collect();
+        match list[..] {
+            [single] => single,
+            _ => self.alloc(Object::Delegate {
+                bound: Bound::List(list),
+                type_id,
+            }),
+        }
     }
 
     /// Allocates a `System.Text.StringBuilder` seeded with `initial` code units and an
@@ -1153,13 +1528,72 @@ impl Heap {
         }
     }
 
-    /// The invocation list of the delegate at `reference`, if it is a delegate.
+    /// How many entries the invocation list of the delegate at `reference` has, or `None` when the object is
+    /// no delegate.
     #[must_use]
-    pub fn delegate_invocations(&self, reference: ObjectRef) -> Option<&[(Value, u32)]> {
+    pub fn delegate_length(&self, reference: ObjectRef) -> Option<usize> {
         match self.get(reference)? {
-            Object::Delegate { invocations, .. } => Some(invocations),
+            Object::Delegate { bound: Bound::Method { .. }, .. } => Some(1),
+            Object::Delegate { bound: Bound::List(list), .. } => Some(list.len()),
             _ => None,
         }
+    }
+
+    /// The entry at `index` of the invocation list of the delegate at `reference`: a delegate bound to one
+    /// method, which is the delegate itself when it is bound to one.
+    #[must_use]
+    pub fn delegate_entry(&self, reference: ObjectRef, index: usize) -> Option<ObjectRef> {
+        match self.get(reference)? {
+            Object::Delegate { bound: Bound::Method { .. }, .. } => (index == 0).then_some(reference),
+            Object::Delegate { bound: Bound::List(list), .. } => list.get(index).copied(),
+            _ => None,
+        }
+    }
+
+    /// The target and the method of the delegate at `reference`, when it is bound to one method.
+    #[must_use]
+    pub fn delegate_method(&self, reference: ObjectRef) -> Option<(&Value, u32)> {
+        match self.get(reference)? {
+            Object::Delegate { bound: Bound::Method { target, method }, .. } => Some((target, *method)),
+            _ => None,
+        }
+    }
+
+    /// Every method that a call of the delegate at `reference` runs, with its target, in the order in which
+    /// they run, or `None` when the object is no delegate. A delegate made from another delegate stands for
+    /// the methods of that one.
+    ///
+    /// # Errors
+    /// The memory for the list cannot be had.
+    pub fn delegate_invocations(&self, reference: ObjectRef) -> Result<Option<Vec<(Value, u32)>>, TryReserveError> {
+        let mut invocations = Vec::new();
+        let mut waiting = Vec::new();
+        waiting.try_reserve(1)?;
+        waiting.push(reference);
+        while let Some(at) = waiting.pop() {
+            let Some(Object::Delegate { bound, .. }) = self.get(at) else {
+                return Ok(None);
+            };
+            match bound {
+                Bound::Method { target: Value::Object(delegate), method: INVOKE_OF_TARGET } => waiting.push(*delegate),
+                Bound::Method { target, method } => {
+                    invocations.try_reserve(1)?;
+                    invocations.push((target.clone(), *method));
+                }
+                Bound::List(list) => {
+                    waiting.try_reserve(list.len())?;
+                    waiting.extend(list.iter().rev());
+                }
+            }
+        }
+        Ok(Some(invocations))
+    }
+
+    /// Whether the delegates at `a` and `b`, each bound to one method, are bound alike: to the same method, on
+    /// the same object or on none.
+    #[must_use]
+    pub(crate) fn bound_alike(&self, a: ObjectRef, b: ObjectRef) -> bool {
+        a == b || matches!((self.delegate_method(a), self.delegate_method(b)), (Some(a), Some(b)) if a == b)
     }
 
     /// The delegate type at `reference`, if it is a delegate and a loader recorded its type.
@@ -1608,6 +2042,23 @@ impl Heap {
         })
     }
 
+    /// [`Heap::alloc_md_array_of`] when the memory for the array can be had, and `None` when it
+    /// cannot, an element count past every address included. This is what a rectangular array's
+    /// constructor asks for, through `newobj` (ECMA-335 6th ed III.4.21).
+    pub(crate) fn try_alloc_md_array_of(&mut self, dims: Vec<i32>, zero: &Value, array_type: u64) -> Option<ObjectRef> {
+        self.object_room()?;
+        let store = ArrayStorage::Values(values_store(zero, md_element_count(&dims)?)?);
+        Some(self.alloc(Object::MdArray { dims: dims.into_boxed_slice(), store, array_type }))
+    }
+
+    /// [`Heap::alloc_md_array_packed`] when the memory for the array can be had, and `None` when it
+    /// cannot, as [`Heap::try_alloc_md_array_of`] answers.
+    pub(crate) fn try_alloc_md_array_packed(&mut self, dims: Vec<i32>, kind: PrimKind, array_type: u64) -> Option<ObjectRef> {
+        self.object_room()?;
+        let store = packed_store(kind, md_element_count(&dims)?)?;
+        Some(self.alloc(Object::MdArray { dims: dims.into_boxed_slice(), store, array_type }))
+    }
+
     /// The rank and cast-shape handle of a rectangular array, or `None` for any other object.
     #[must_use]
     pub fn md_array_type(&self, reference: ObjectRef) -> Option<(u32, u64)> {
@@ -1801,30 +2252,68 @@ impl Heap {
         start: usize,
         len: usize,
     ) -> Option<Vec<u16>> {
+        let (store, end) = self.utf16_range(reference, start, len)?;
+        let mut units = Vec::with_capacity(len);
+        extend_utf16_units(store, start, end, &mut units);
+        Some(units)
+    }
+
+    /// [`Heap::array_utf16_units`] with the units' memory asked for fallibly: `Some(None)` when it
+    /// cannot be had.
+    pub(crate) fn try_array_utf16_units(&self, reference: ObjectRef, start: usize, len: usize) -> Option<Option<Vec<u16>>> {
+        let (store, end) = self.utf16_range(reference, start, len)?;
+        let mut units = Vec::new();
+        if units.try_reserve_exact(len).is_err() {
+            return Some(None);
+        }
+        extend_utf16_units(store, start, end, &mut units);
+        Some(Some(units))
+    }
+
+    /// The storage of the single-dimensional array at `reference` and the end of `start..start + len`,
+    /// if the range is in it.
+    fn utf16_range(&self, reference: ObjectRef, start: usize, len: usize) -> Option<(&ArrayStorage, usize)> {
         let Object::Array { store, .. } = self.get(reference)? else {
             return None;
         };
         let end = start.checked_add(len).filter(|&end| end <= store.len())?;
-        Some(match store {
-            ArrayStorage::Values(elements) => elements[start..end]
-                .iter()
-                .map(|unit| match unit {
-                    Value::Int32(code) => *code as u16,
-                    _ => 0,
-                })
-                .collect(),
-            ArrayStorage::Packed { bytes, kind } => {
-                let width = kind.byte_width();
-                bytes[start * width..end * width]
-                    .chunks_exact(width)
-                    .map(|chunk| match width {
-                        1 => u16::from(chunk[0]),
-                        2 => u16::from_le_bytes([chunk[0], chunk[1]]),
-                        _ => u16::from_le_bytes([chunk[0], chunk[1]]),
-                    })
-                    .collect()
+        Some((store, end))
+    }
+
+    /// A new string of `units`, which become its storage where the tier stores code units and `units`
+    /// holds no spare room, so nothing is copied; `Ok(None)` when the memory for it cannot be had, as
+    /// [`Heap::try_alloc_string`] answers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Heap::alloc_string`].
+    pub(crate) fn try_alloc_units(&mut self, units: Vec<u16>) -> Result<Option<ObjectRef>, UnencodableChar> {
+        #[cfg(not(any(feature = "string-utf8", feature = "string-utf8-wtf8")))]
+        if units.len() == units.capacity() {
+            if self.object_room().is_none() {
+                return Ok(None);
             }
-        })
+            return Ok(Some(self.alloc(Object::Str(units.into_boxed_slice()))));
+        }
+        self.try_alloc_string(&units)
+    }
+}
+
+/// Appends the elements `start..end` of an array's `store` to `units` as UTF-16 code units: each
+/// element's low 16 bits ([`Heap::array_utf16_units`]).
+fn extend_utf16_units(store: &ArrayStorage, start: usize, end: usize, units: &mut Vec<u16>) {
+    match store {
+        ArrayStorage::Values(elements) => units.extend(elements[start..end].iter().map(|unit| match unit {
+            Value::Int32(code) => *code as u16,
+            _ => 0,
+        })),
+        ArrayStorage::Packed { bytes, kind } => {
+            let width = kind.byte_width();
+            units.extend(bytes[start * width..end * width].chunks_exact(width).map(|chunk| match width {
+                1 => u16::from(chunk[0]),
+                _ => u16::from_le_bytes([chunk[0], chunk[1]]),
+            }));
+        }
     }
 }
 
@@ -1842,6 +2331,118 @@ fn md_flat_index(dims: &[i32], indices: &[i32]) -> Option<usize> {
         flat = flat * (dim as usize) + (index as usize);
     }
     Some(flat)
+}
+
+/// Whether `values` has room for one more value and `kept` past it, growing it where it has less: as
+/// it grows by itself, to twice its size or to twice that room, or, where the memory for that cannot
+/// be had, to the room alone; false where neither can be had.
+fn room_past<T>(values: &mut Vec<T>, kept: usize) -> bool {
+    values.capacity() - values.len() > kept
+        || values.try_reserve(2 * (kept + 1)).is_ok()
+        || values.try_reserve_exact(kept + 1).is_ok()
+}
+
+/// The number of elements of a rectangular array whose lengths are `dims`, a negative length counting
+/// as none, or `None` when the count is past every address.
+fn md_element_count(dims: &[i32]) -> Option<usize> {
+    dims.iter().try_fold(1usize, |count, &dim| count.checked_mul(usize::try_from(dim).unwrap_or(0)))
+}
+
+/// A packed store of `length` zeroed elements of `kind`, or `None` when the memory for its bytes
+/// cannot be had.
+fn packed_store(kind: PrimKind, length: usize) -> Option<ArrayStorage> {
+    let size = length.checked_mul(kind.byte_width())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).ok()?;
+    bytes.resize(size, 0);
+    Some(ArrayStorage::Packed { bytes, kind })
+}
+
+/// `length` copies of `zero`, or `None` when the memory for them cannot be had.
+fn values_store(zero: &Value, length: usize) -> Option<Vec<Value>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(length).ok()?;
+    if matches!(zero, Value::Struct(_)) {
+        for _ in 0..length {
+            values.push(try_copy(zero)?);
+        }
+    } else {
+        values.resize(length, zero.clone());
+    }
+    Some(values)
+}
+
+/// Copies of `values`, in order, or `None` when the memory for them cannot be had: what an instance's
+/// fields start as, copied from its type's defaults.
+pub(crate) fn try_copy_values(values: &[Value]) -> Option<Vec<Value>> {
+    let mut copies = Vec::new();
+    copies.try_reserve_exact(values.len()).ok()?;
+    for value in values {
+        copies.push(try_copy(value)?);
+    }
+    Some(copies)
+}
+
+/// A copy of `value`, or `None` when the memory that a struct's copy takes cannot be had: a struct's
+/// fields are copied into storage of their own, and every other value is copied whole.
+pub(crate) fn try_copy(value: &Value) -> Option<Value> {
+    let Value::Struct(fields) = value else {
+        return Some(value.clone());
+    };
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(fields.len()).ok()?;
+    for field in fields.iter() {
+        copy.push(try_copy(field)?);
+    }
+    Some(Value::Struct(copy.into_boxed_slice()))
+}
+
+/// Copies of `items`, in order, in memory asked for fallibly at their exact length: `None` when it
+/// cannot be had.
+fn try_copy_slice<T: Copy>(items: &[T]) -> Option<Vec<T>> {
+    let mut copies = Vec::new();
+    copies.try_reserve_exact(items.len()).ok()?;
+    copies.extend_from_slice(items);
+    Some(copies)
+}
+
+/// A copy of an array's storage, each element copied as [`try_copy`] copies it, in memory asked for
+/// fallibly: `None` when it cannot be had.
+fn try_copy_storage(store: &ArrayStorage) -> Option<ArrayStorage> {
+    Some(match store {
+        ArrayStorage::Values(elements) => ArrayStorage::Values(try_copy_values(elements)?),
+        ArrayStorage::Packed { bytes, kind } => ArrayStorage::Packed { bytes: try_copy_slice(&bytes[..])?, kind: *kind },
+    })
+}
+
+/// A copy of `object`, of its kind and its type, as [`Object`]'s `Clone` makes it, a reference copied as
+/// the reference, with every allocation fallible: `None` when the memory for it cannot be had.
+fn try_clone_value(object: &Object) -> Option<Object> {
+    Some(match object {
+        Object::Str(store) => Object::Str(try_copy_slice(&store[..])?.into_boxed_slice()),
+        Object::Instance { type_id, fields } => Object::Instance { type_id: *type_id, fields: try_copy_values(fields)? },
+        Object::Array { store, element_type, element_width } => Object::Array {
+            store: try_copy_storage(store)?,
+            element_type: *element_type,
+            element_width: *element_width,
+        },
+        Object::MdArray { dims, store, array_type } => Object::MdArray {
+            dims: try_copy_slice(&dims[..])?.into_boxed_slice(),
+            store: try_copy_storage(store)?,
+            array_type: *array_type,
+        },
+        Object::Boxed { type_token, value } => Object::Boxed { type_token: *type_token, value: try_copy(value)? },
+        Object::Delegate { bound, type_id } => Object::Delegate {
+            bound: match bound {
+                Bound::Method { target, method } => Bound::Method { target: try_copy(target)?, method: *method },
+                Bound::List(list) => Bound::List(try_copy_slice(list)?),
+            },
+            type_id: *type_id,
+        },
+        Object::StringBuilder { buf, capacity } => Object::StringBuilder { buf: try_copy_slice(&buf[..])?, capacity: *capacity },
+        #[cfg(feature = "gc")]
+        Object::Weak { target } => Object::Weak { target: target.clone() },
+    })
 }
 
 /// The mark-compact garbage collector (the `gc` feature -- `surface.gc = collected`).
@@ -1911,6 +2512,13 @@ impl Heap {
         self.collection_check_pending
     }
 
+    /// How many collections have run on this heap, wrapping at `u32::MAX`: two readings that differ
+    /// have a collection between them.
+    #[must_use]
+    pub(crate) fn collections(&self) -> u32 {
+        self.collections
+    }
+
     /// Marks the collection triggers as changed, to be weighed at the next instruction boundary.
     pub(crate) fn note_collection_check(&mut self) {
         self.collection_check_pending = true;
@@ -1941,122 +2549,351 @@ impl Heap {
 
     /// Reclaims every object unreachable from the roots and compacts the survivors,
     /// returning the objects promoted for finalization (the f-reachable set) at their new
-    /// positions -- always empty without the `finalizers` feature.
-    pub fn collect<R>(&mut self, mut enumerate_roots: R) -> Vec<ObjectRef>
+    /// positions -- always empty without the `finalizers` feature. When the memory a collection
+    /// works in cannot be had ([`Heap::collection_space`]), nothing is collected and nothing moves.
+    pub fn collect<R>(&mut self, enumerate_roots: R) -> Vec<ObjectRef>
     where
         R: FnMut(&mut dyn FnMut(&mut Value)),
     {
+        match self.collection_space() {
+            Some(space) => self.collect_in(space, enumerate_roots, &mut ()),
+            None => Vec::new(),
+        }
+    }
+
+    /// The memory one collection of this heap works in, had before the collection changes anything,
+    /// or `None` when it cannot be had. A collection is asked for when memory runs short, and one that
+    /// ran out of memory part way would have to end the program. The heap holds this memory between
+    /// collections and grows it with its object table ([`CollectionSpace`]), so a collection on a heap
+    /// that the program has filled finds it already had; only the objects promoted for finalization
+    /// are counted out here.
+    pub(crate) fn collection_space(&mut self) -> Option<CollectionSpace> {
         let count = self.objects.len();
-        let mut live = alloc::vec![false; count];
-        let mut work: Vec<usize> = Vec::new();
+        self.space.cover(count)?;
+        #[cfg(feature = "finalizers")]
+        {
+            let registered = self.finalize_registered.iter().filter(|&&registered| registered).count();
+            self.space.promoted.clear();
+            self.space.promoted.try_reserve_exact(registered).ok()?;
+        }
+        let mut space = core::mem::take(&mut self.space);
+        space.marks.clear();
+        space.marks.resize(count.div_ceil(64), 0);
+        space.ranks.clear();
+        space.stack.clear();
+        Some(space)
+    }
+
+    /// [`Heap::collect`] in `space`, which [`Heap::collection_space`] had for this heap as it is now, with the
+    /// entries of `tables` lasting as long as the objects they are keyed by. The space goes back to the heap at the
+    /// end, for the next collection.
+    pub(crate) fn collect_in<R>(
+        &mut self,
+        space: CollectionSpace,
+        mut enumerate_roots: R,
+        tables: &mut dyn SideTables,
+    ) -> Vec<ObjectRef>
+    where
+        R: FnMut(&mut dyn FnMut(&mut Value)),
+    {
+        let CollectionSpace {
+            mut marks,
+            mut ranks,
+            mut stack,
+            #[cfg(feature = "finalizers")]
+            mut promoted,
+        } = space;
+        let count = self.objects.len();
+        let mut overflowed = false;
         enumerate_roots(&mut |value| {
             collect_refs(value, &mut |reference| {
-                let index = reference.0 as usize;
-                if index < count && !live[index] {
-                    live[index] = true;
-                    work.push(index);
-                }
+                mark(&mut marks, &mut stack, &mut overflowed, reference.0 as usize, count);
             });
         });
         for reference in self.intern.values() {
-            let index = reference.0 as usize;
-            if index < count && !live[index] {
-                live[index] = true;
-                work.push(index);
+            mark(&mut marks, &mut stack, &mut overflowed, reference.0 as usize, count);
+        }
+        loop {
+            trace(&self.objects, &mut marks, &mut stack, &mut overflowed);
+            if !mark_held(tables, count, &mut marks, &mut stack, &mut overflowed) {
+                break;
             }
         }
-        trace(&self.objects, &mut live, &mut work);
 
         #[cfg(feature = "finalizers")]
-        let finalizable: Vec<usize> = {
-            let mut promoted = Vec::new();
+        {
             #[allow(clippy::needless_range_loop)]
             for index in 0..count {
-                if !live[index] && self.finalize_registered[index] {
-                    live[index] = true;
+                if !is_marked(&marks, index) && self.finalize_registered[index] {
                     self.finalize_registered[index] = false;
-                    work.push(index);
-                    promoted.push(index);
+                    mark(&mut marks, &mut stack, &mut overflowed, index, count);
+                    promoted.push(ObjectRef(index as u32));
                 }
             }
-            trace(&self.objects, &mut live, &mut work);
-            promoted
-        };
+            loop {
+                trace(&self.objects, &mut marks, &mut stack, &mut overflowed);
+                if !mark_held(tables, count, &mut marks, &mut stack, &mut overflowed) {
+                    break;
+                }
+            }
+        }
 
-        let padding = if self.move_every_survivor { front_padding(&live) } else { 0 };
-        let mut remap: Vec<Option<u32>> = alloc::vec![None; count];
-        let mut next = padding;
-        for (slot, &alive) in remap.iter_mut().zip(live.iter()) {
+        let padding = if self.move_every_survivor { front_padding(&marks, count) } else { 0 };
+        let mut before = 0u32;
+        for &word in &marks {
+            ranks.push(before);
+            before += word.count_ones();
+        }
+        let remap = Remap { marks: &marks, ranks: &ranks, padding };
+        let mut index = 0;
+        self.objects.retain_mut(|object| {
+            let alive = remap.marked(index);
+            index += 1;
             if alive {
-                *slot = Some(next);
-                next += 1;
+                remap_object(object, &remap);
             }
-        }
-        let old = core::mem::take(&mut self.objects);
+            alive
+        });
+        pad_front(&mut self.objects, padding, || Object::Str(StrStore::default()));
         #[cfg(feature = "finalizers")]
-        let old_registered = core::mem::take(&mut self.finalize_registered);
-        for _ in 0..padding {
-            self.objects.push(Object::Str(StrStore::default()));
-            #[cfg(feature = "finalizers")]
-            self.finalize_registered.push(false);
-        }
-        for (index, mut object) in old.into_iter().enumerate() {
-            if live[index] {
-                remap_object(&mut object, &remap);
-                self.objects.push(object);
-                #[cfg(feature = "finalizers")]
-                self.finalize_registered.push(old_registered[index]);
-            }
+        {
+            let mut index = 0;
+            self.finalize_registered.retain(|_| {
+                let alive = remap.marked(index);
+                index += 1;
+                alive
+            });
+            pad_front(&mut self.finalize_registered, padding, || false);
         }
         enumerate_roots(&mut |value| remap_value(value, &remap));
         for reference in self.intern.values_mut() {
-            if let Some(new_index) = remap[reference.0 as usize] {
+            if let Some(new_index) = remap.get(reference.0 as usize) {
                 *reference = ObjectRef(new_index);
             }
         }
-        self.identity_hashes.retain_mut(|(index, _)| match remap[*index as usize] {
+        self.identity_hashes.retain_mut(|(index, _)| match remap.get(*index as usize) {
             Some(moved) => {
                 *index = moved;
                 true
             }
             None => false,
         });
-        self.images.relocate(&remap);
+        self.images.relocate(|index| remap.get(index as usize));
+        tables.relocate(&|reference| remap.get(reference.0 as usize).map(ObjectRef));
         self.gc_threshold = self
             .objects
             .len()
             .saturating_mul(2)
             .max(INITIAL_GC_THRESHOLD);
         self.allocations_since_collection = 0;
+        self.collections = self.collections.wrapping_add(1);
         self.note_collection_check();
 
         #[cfg(feature = "finalizers")]
-        let result = finalizable
-            .iter()
-            .filter_map(|&index| remap[index].map(ObjectRef))
-            .collect();
+        promoted.retain_mut(|reference| match remap.get(reference.0 as usize) {
+            Some(moved) => {
+                reference.0 = moved;
+                true
+            }
+            None => false,
+        });
+        self.space = CollectionSpace {
+            marks,
+            ranks,
+            stack,
+            #[cfg(feature = "finalizers")]
+            promoted: Vec::new(),
+        };
+        #[cfg(feature = "finalizers")]
+        {
+            promoted
+        }
         #[cfg(not(feature = "finalizers"))]
-        let result = Vec::new();
-        result
+        Vec::new()
     }
 }
 
-/// Drains the mark worklist: traces every reference out of each marked object, marking
-/// and enqueuing newly reached objects. Shared by the root mark and the finalizer-promotion
-/// re-trace.
+/// Tables that the virtual machine keeps beside the heap, each entry keyed by an object and lasting as long as that
+/// object ([`Heap::collect_in`]): the object an entry holds lives while the entry's key does, and after the collection
+/// each entry moves with its key, or goes with it. A key alone keeps nothing alive.
 #[cfg(feature = "gc")]
-fn trace(objects: &[Object], live: &mut [bool], work: &mut Vec<usize>) {
-    while let Some(index) = work.pop() {
-        let mut children: Vec<usize> = Vec::new();
-        object_refs(&objects[index], &mut |reference| {
-            children.push(reference.0 as usize);
-        });
-        for child in children {
-            if child < live.len() && !live[child] {
-                live[child] = true;
-                work.push(child);
+pub(crate) trait SideTables {
+    /// Calls `held` with the key of each entry that holds an object, and that object.
+    fn held(&self, held: &mut dyn FnMut(ObjectRef, ObjectRef));
+    /// Moves each entry's key, and the object it holds, to the place `moved` gives the object after the collection,
+    /// and removes each entry whose key `moved` gives no place: the collection took that object.
+    fn relocate(&mut self, moved: &dyn Fn(ObjectRef) -> Option<ObjectRef>);
+}
+
+/// No side tables: a collection of the heap alone ([`Heap::collect`]).
+#[cfg(feature = "gc")]
+impl SideTables for () {
+    fn held(&self, _held: &mut dyn FnMut(ObjectRef, ObjectRef)) {}
+    fn relocate(&mut self, _moved: &dyn Fn(ObjectRef) -> Option<ObjectRef>) {}
+}
+
+/// Marks the object each entry of `tables` holds where the entry's key is marked and that object is not, of a table
+/// of `count` objects, and answers whether it marked any. What it marked is still to be traced ([`trace`]), and what
+/// that reaches can be the key of another entry, as the exception that a type initializer's exception wraps is the key
+/// of its own message: so the collector traces and calls this again until it answers `false`.
+#[cfg(feature = "gc")]
+fn mark_held(
+    tables: &dyn SideTables,
+    count: usize,
+    marks: &mut [u64],
+    stack: &mut Vec<u32>,
+    overflowed: &mut bool,
+) -> bool {
+    let mut more = false;
+    tables.held(&mut |key, held| {
+        let index = held.0 as usize;
+        if is_marked(marks, key.0 as usize) && index < count && !is_marked(marks, index) {
+            mark(marks, stack, overflowed, index, count);
+            more = true;
+        }
+    });
+    more
+}
+
+/// The most objects the collector's mark stack holds at once. An object marked while the stack is
+/// full is traced by a later pass over the marked objects ([`trace`]), so the stack needs no room for
+/// each object, and a table of any size is collected in this much.
+#[cfg(feature = "gc")]
+const MARK_STACK: usize = 256;
+
+/// The memory a collection works in ([`Heap::collection_space`]): a mark for each object, a bit each;
+/// the number of objects marked before each word of marks, from which a survivor's place after the
+/// compaction is counted ([`Remap`]); the mark stack; and the objects promoted for finalization.
+///
+/// The heap holds it between collections and grows it as its object table grows, about a fifth of a
+/// byte for each object and the stack's fixed room: a collection is asked for when the memory runs
+/// short, and on a heap that the program has filled there may be no memory left to have.
+#[cfg(feature = "gc")]
+#[derive(Debug, Default)]
+pub(crate) struct CollectionSpace {
+    marks: Vec<u64>,
+    ranks: Vec<u32>,
+    stack: Vec<u32>,
+    #[cfg(feature = "finalizers")]
+    promoted: Vec<ObjectRef>,
+}
+
+#[cfg(feature = "gc")]
+impl CollectionSpace {
+    /// Grows the space to serve a table of `objects` objects, or answers `None` where the memory for
+    /// that cannot be had.
+    fn cover(&mut self, objects: usize) -> Option<()> {
+        let words = objects.div_ceil(64);
+        if self.marks.capacity() < words {
+            self.marks.try_reserve_exact(words - self.marks.len()).ok()?;
+        }
+        if self.ranks.capacity() < words {
+            self.ranks.try_reserve_exact(words - self.ranks.len()).ok()?;
+        }
+        if self.stack.capacity() < MARK_STACK {
+            self.stack.try_reserve_exact(MARK_STACK - self.stack.len()).ok()?;
+        }
+        Some(())
+    }
+
+    /// Whether the space serves a table of `objects` objects as it is.
+    fn covers(&self, objects: usize) -> bool {
+        let words = objects.div_ceil(64);
+        self.marks.capacity() >= words && self.ranks.capacity() >= words && self.stack.capacity() >= MARK_STACK
+    }
+}
+
+/// Where a collection moves each object ([`Heap::collect_in`]): a survivor's new index is the number of
+/// placeholders put in front, of survivors in the words of marks before its own, and of survivors before
+/// it in its own word. An object the collection reclaims has none.
+#[cfg(feature = "gc")]
+pub(crate) struct Remap<'a> {
+    marks: &'a [u64],
+    ranks: &'a [u32],
+    padding: u32,
+}
+
+#[cfg(feature = "gc")]
+impl Remap<'_> {
+    /// Whether the object at `index` survives the collection.
+    fn marked(&self, index: usize) -> bool {
+        is_marked(self.marks, index)
+    }
+
+    /// The index the object at `index` moves to, or `None` when the collection reclaims it.
+    pub(crate) fn get(&self, index: usize) -> Option<u32> {
+        let word = *self.marks.get(index / 64)?;
+        let bit = 1u64 << (index % 64);
+        if word & bit == 0 {
+            return None;
+        }
+        Some(self.padding + self.ranks[index / 64] + (word & (bit - 1)).count_ones())
+    }
+}
+
+/// Whether the object at `index` is marked.
+#[cfg(feature = "gc")]
+fn is_marked(marks: &[u64], index: usize) -> bool {
+    marks.get(index / 64).is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+}
+
+/// Marks the object at `index` and puts it on the mark stack, or, when the stack is full, notes that
+/// a marked object is left to trace ([`trace`]). An index past the table's `count` objects, or an
+/// object marked already, is left as it is.
+#[cfg(feature = "gc")]
+fn mark(marks: &mut [u64], stack: &mut Vec<u32>, overflowed: &mut bool, index: usize, count: usize) {
+    if index >= count {
+        return;
+    }
+    let (word, bit) = (index / 64, 1u64 << (index % 64));
+    if marks[word] & bit != 0 {
+        return;
+    }
+    marks[word] |= bit;
+    if stack.len() < stack.capacity() {
+        stack.push(index as u32);
+    } else {
+        *overflowed = true;
+    }
+}
+
+/// Puts `count` values made by `placeholder` in front of what `values` holds.
+#[cfg(feature = "gc")]
+fn pad_front<T>(values: &mut Vec<T>, count: u32, placeholder: impl Fn() -> T) {
+    if count > 0 {
+        values.extend((0..count).map(|_| placeholder()));
+        values.rotate_right(count as usize);
+    }
+}
+
+/// Traces every reference out of each object on the mark stack, marking newly reached objects, until
+/// the stack is empty. Where the stack was full when an object was marked, every marked object is
+/// traced again afterwards, until a pass marks no object the stack could not hold: a pass that leaves
+/// one such object has marked it, and the marked objects only grow, so the passes end. A stack that
+/// never fills needs no pass. Shared by the root mark and the finalizer-promotion re-trace.
+#[cfg(feature = "gc")]
+fn trace(objects: &[Object], marks: &mut [u64], stack: &mut Vec<u32>, overflowed: &mut bool) {
+    let count = objects.len();
+    drain(objects, marks, stack, overflowed, count);
+    while core::mem::take(overflowed) {
+        for index in 0..count {
+            if is_marked(marks, index) {
+                object_refs(&objects[index], &mut |reference| {
+                    mark(marks, stack, overflowed, reference.0 as usize, count);
+                });
+                drain(objects, marks, stack, overflowed, count);
             }
         }
+    }
+}
+
+/// Empties the mark stack, tracing each object taken from it ([`trace`]).
+#[cfg(feature = "gc")]
+fn drain(objects: &[Object], marks: &mut [u64], stack: &mut Vec<u32>, overflowed: &mut bool, count: usize) {
+    while let Some(index) = stack.pop() {
+        object_refs(&objects[index as usize], &mut |reference| {
+            mark(marks, stack, overflowed, reference.0 as usize, count);
+        });
     }
 }
 
@@ -2069,11 +2906,11 @@ fn trace(objects: &[Object], live: &mut [bool], work: &mut Vec<usize>) {
 /// it. It is at most one more than the objects reclaimed, and after a collection that put
 /// placeholders down it is zero, since every survivor then has them below it.
 #[cfg(feature = "gc")]
-fn front_padding(live: &[bool]) -> u32 {
+fn front_padding(marks: &[u64], count: usize) -> u32 {
     let mut reclaimed_below = 0u32;
     let mut padding = 0u32;
-    for &alive in live {
-        if !alive {
+    for index in 0..count {
+        if !is_marked(marks, index) {
             reclaimed_below += 1;
         } else if reclaimed_below == padding {
             padding += 1;
@@ -2139,9 +2976,8 @@ fn object_refs<F: FnMut(ObjectRef)>(object: &Object, visit: &mut F) {
             ..
         } => elements.iter().for_each(|e| collect_refs(e, visit)),
         Object::Boxed { value, .. } => collect_refs(value, visit),
-        Object::Delegate { invocations, .. } => invocations
-            .iter()
-            .for_each(|(target, _)| collect_refs(target, visit)),
+        Object::Delegate { bound: Bound::Method { target, .. }, .. } => collect_refs(target, visit),
+        Object::Delegate { bound: Bound::List(list), .. } => list.iter().for_each(|entry| visit(*entry)),
         Object::Weak { .. } => {}
         Object::Str(_) | Object::StringBuilder { .. } => {}
     }
@@ -2150,7 +2986,7 @@ fn object_refs<F: FnMut(ObjectRef)>(object: &Object, visit: &mut F) {
 /// Rewrites each heap reference inside a managed-pointer location, recursing through a
 /// nested value-type field address.
 #[cfg(feature = "gc")]
-fn remap_location(location: &mut Location, remap: &[Option<u32>]) {
+fn remap_location(location: &mut Location, remap: &Remap<'_>) {
     match location {
         Location::Field { object, .. } | Location::Boxed { object } => remap_ref(object, remap),
         Location::Element { array, .. } => remap_ref(array, remap),
@@ -2168,7 +3004,7 @@ fn remap_location(location: &mut Location, remap: &[Option<u32>]) {
 
 /// Rewrites each heap reference inside a value to its compacted position.
 #[cfg(feature = "gc")]
-fn remap_value(value: &mut Value, remap: &[Option<u32>]) {
+fn remap_value(value: &mut Value, remap: &Remap<'_>) {
     match value {
         Value::Object(reference) => remap_ref(reference, remap),
         Value::ByRef(location) => remap_location(location, remap),
@@ -2181,7 +3017,7 @@ fn remap_value(value: &mut Value, remap: &[Option<u32>]) {
 
 /// Rewrites each heap reference inside an object to its compacted position.
 #[cfg(feature = "gc")]
-fn remap_object(object: &mut Object, remap: &[Option<u32>]) {
+fn remap_object(object: &mut Object, remap: &Remap<'_>) {
     match object {
         Object::Instance { fields, .. } => fields.iter_mut().for_each(|f| remap_value(f, remap)),
         Object::Array {
@@ -2201,12 +3037,11 @@ fn remap_object(object: &mut Object, remap: &[Option<u32>]) {
             ..
         } => elements.iter_mut().for_each(|e| remap_value(e, remap)),
         Object::Boxed { value, .. } => remap_value(value, remap),
-        Object::Delegate { invocations, .. } => invocations
-            .iter_mut()
-            .for_each(|(target, _)| remap_value(target, remap)),
+        Object::Delegate { bound: Bound::Method { target, .. }, .. } => remap_value(target, remap),
+        Object::Delegate { bound: Bound::List(list), .. } => list.iter_mut().for_each(|entry| remap_ref(entry, remap)),
         Object::Weak { target } => {
             let cleared = if let Value::Object(reference) = target {
-                match remap.get(reference.0 as usize).copied().flatten() {
+                match remap.get(reference.0 as usize) {
                     Some(new) => {
                         reference.0 = new;
                         false
@@ -2226,9 +3061,9 @@ fn remap_object(object: &mut Object, remap: &[Option<u32>]) {
 
 /// Rewrites one reference via the compaction map (left unchanged if its target is gone).
 #[cfg(feature = "gc")]
-fn remap_ref(reference: &mut ObjectRef, remap: &[Option<u32>]) {
-    if let Some(Some(new)) = remap.get(reference.0 as usize) {
-        reference.0 = *new;
+fn remap_ref(reference: &mut ObjectRef, remap: &Remap<'_>) {
+    if let Some(new) = remap.get(reference.0 as usize) {
+        reference.0 = new;
     }
 }
 
@@ -2305,6 +3140,38 @@ mod gc_tests {
         assert!(!heap.should_collect());
     }
 
+    /// An array that reaches more objects than the mark stack holds at once: the objects marked while
+    /// the stack was full are traced by the pass over the marked objects, so what only they reach
+    /// survives too, and every reference is rewritten to where its object moved.
+    #[test]
+    fn a_collection_keeps_what_an_array_wider_than_the_mark_stack_reaches() {
+        let mut heap = Heap::new();
+        let count = 3 * MARK_STACK + 7;
+        let mut elements = Vec::new();
+        for index in 0..count {
+            heap.alloc_text("garbage");
+            let text = heap.alloc_text(&alloc::format!("element {index}"));
+            elements.push(Value::Object(heap.alloc_instance(0, alloc::vec![Value::Object(text)])));
+        }
+        let array = heap.alloc_array(elements);
+        let mut roots = alloc::vec![Value::Object(array)];
+        heap.collect(|visit| roots.iter_mut().for_each(visit));
+        assert_eq!(heap.object_count(), 1 + 2 * count, "the array, each element and the text only it holds survive; no garbage");
+        let Value::Object(array) = roots[0] else {
+            panic!("the root is no longer an object: {:?}", roots[0]);
+        };
+        for index in 0..count {
+            let Some(Value::Object(element)) = heap.array_get(array, index) else {
+                panic!("element {index} is no longer an object");
+            };
+            let Some(Value::Object(text)) = heap.instance_field(element, 0) else {
+                panic!("element {index}'s field is no longer an object");
+            };
+            let read = heap.as_string(text).map(|units| alloc::string::String::from_utf16_lossy(&units));
+            assert_eq!(read.as_deref(), Some(alloc::format!("element {index}").as_str()), "element {index}");
+        }
+    }
+
     /// Collects once and answers, for each root, whether its index changed, after checking that it
     /// still names the text it named before.
     fn collect_moving(heap: &mut Heap, roots: &mut [Value]) -> Vec<bool> {
@@ -2358,7 +3225,15 @@ mod gc_tests {
 
     #[test]
     fn the_front_padding_is_the_smallest_count_no_survivor_has_reclaimed_below_it() {
-        let padding = |pattern: &str| front_padding(&pattern.chars().map(|kind| kind == 'L').collect::<Vec<_>>());
+        let padding = |pattern: &str| {
+            let mut marks = alloc::vec![0u64; pattern.len().div_ceil(64)];
+            for (index, kind) in pattern.chars().enumerate() {
+                if kind == 'L' {
+                    marks[index / 64] |= 1 << (index % 64);
+                }
+            }
+            front_padding(&marks, pattern.len())
+        };
         assert_eq!(padding(""), 0);
         assert_eq!(padding("xxx"), 0);
         assert_eq!(padding("LLL"), 1);
@@ -2482,6 +3357,76 @@ mod gc_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strings_made_where_memory_can_be_refused_equal_the_strings_made_where_it_cannot() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let mut heap = Heap::new();
+        let left = heap.alloc_text("left \u{1F600}");
+        let right = heap.alloc_string(&units("right")).expect("encodes");
+        let not_a_string = heap.alloc_boxed(0, Value::Int32(7));
+        let joined = heap.try_alloc_joined(&[Some(left), None, Some(not_a_string), Some(right)]).expect("the heap holds it");
+        assert_eq!(heap.as_string(joined).as_deref(), Some(units("left \u{1F600}right").as_slice()));
+        let empty = heap.try_alloc_joined(&[None, None]).expect("the heap holds it");
+        assert_eq!(heap.as_string(empty).as_deref(), Some(&[][..]));
+        let text = heap.try_alloc_text("text \u{1F600}").expect("the heap holds it");
+        let expected = heap.alloc_text("text \u{1F600}");
+        assert_eq!(heap.as_string(text), heap.as_string(expected));
+        let made = heap.try_alloc_string(&units("made")).expect("encodes").expect("the heap holds it");
+        assert_eq!(heap.as_string(made).as_deref(), Some(units("made").as_slice()));
+        let mut spare = Vec::with_capacity(16);
+        spare.extend_from_slice(&units("spare"));
+        let spare = heap.try_alloc_units(spare).expect("encodes").expect("the heap holds it");
+        assert_eq!(heap.as_string(spare).as_deref(), Some(units("spare").as_slice()));
+        let exact = heap.try_alloc_units(units("exact")).expect("encodes").expect("the heap holds it");
+        assert_eq!(heap.as_string(exact).as_deref(), Some(units("exact").as_slice()));
+        let packed = heap.alloc_packed_from_bytes(PrimKind::U2, [0x41u8, 0, 0x42, 0, 0x43, 0].to_vec(), 0);
+        let slots = heap.alloc_array(alloc::vec![Value::Int32(0x41), Value::Int32(0x42), Value::Int32(0x43)]);
+        for array in [packed, slots] {
+            assert_eq!(heap.try_array_utf16_units(array, 1, 2), Some(heap.array_utf16_units(array, 1, 2)));
+            assert_eq!(heap.try_array_utf16_units(array, 1, 2), Some(Some(alloc::vec![0x42, 0x43])));
+            assert_eq!(heap.try_array_utf16_units(array, 2, 2), None);
+        }
+        let array = heap.try_alloc_array(alloc::vec![Value::Object(made)]).expect("the heap holds it");
+        assert_eq!(heap.array_get(array, 0), Some(Value::Object(made)));
+    }
+
+    #[test]
+    fn a_copy_made_where_memory_can_be_refused_equals_the_copy_made_where_it_cannot() {
+        let mut heap = Heap::new();
+        let text = heap.alloc_text("text");
+        let nested = Value::Struct(alloc::vec![Value::Int32(2), Value::Object(text)].into_boxed_slice());
+        let instance = heap.alloc_instance(3, alloc::vec![Value::Int32(1), nested]);
+        let packed = heap.alloc_packed_from_bytes(PrimKind::I4, [1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0].to_vec(), 7);
+        let slots = heap.alloc_array(alloc::vec![Value::Object(text), Value::Null, Value::Int32(5)]);
+        let rectangular = heap.alloc_md_array_packed(alloc::vec![2, 2], PrimKind::I4, 9);
+        let boxed = heap.alloc_boxed(11, Value::Int32(42));
+        let delegate = heap.alloc_delegate(Value::Object(instance), 8, Some(1));
+        let combined = heap.alloc_multicast(alloc::vec![(Value::Null, 7), (Value::Object(instance), 8)], Some(1));
+        for original in [text, instance, packed, slots, rectangular, boxed, delegate, combined] {
+            let copy = heap.try_clone_object(original).expect("the heap holds it").expect("an object");
+            let expected = heap.clone_object(original).expect("an object");
+            assert_ne!(copy, original);
+            assert_eq!(heap.get(copy), heap.get(expected));
+        }
+        assert_eq!(heap.try_clone_object(ObjectRef(9999)), Ok(None));
+        assert_eq!(heap.try_clone_array(text), Ok(None));
+        let array = heap.try_clone_array(rectangular).expect("the heap holds it").expect("an array");
+        assert_eq!(heap.get(array), heap.get(rectangular));
+        for array in [packed, slots] {
+            let part = heap.try_clone_array_range(array, 1, 2).expect("the heap holds it").expect("in range");
+            let expected = heap.clone_array_range(array, 1, 2).expect("in range");
+            assert_eq!(heap.get(part), heap.get(expected));
+            assert_eq!(heap.try_clone_array_range(array, 2, 2), Ok(None));
+        }
+        let expected = heap.alloc_delegate(Value::Null, 5, Some(2));
+        let single = heap.try_alloc_delegate(Value::Null, 5, Some(2)).expect("the heap holds it");
+        assert_eq!(heap.get(single), heap.get(expected));
+        let list = heap.try_alloc_delegate_list(alloc::vec![single, expected], Some(2)).expect("the heap holds it");
+        assert_eq!((heap.delegate_length(list), heap.delegate_entry(list, 1)), (Some(2), Some(expected)));
+        let chars = heap.try_alloc_packed_from_bytes(PrimKind::U2, [0x41u8, 0].to_vec(), 0).expect("the heap holds it");
+        assert_eq!(heap.array_utf16_units(chars, 0, 1), Some(alloc::vec![0x41]));
+    }
 
     #[test]
     fn clearing_an_element_that_points_at_a_variable_leaves_the_null_pointer() {

@@ -8,9 +8,11 @@ namespace System.Reflection
         private MethodInfo _add;
         private MethodInfo _remove;
         private Type _declaringType;
+        private Type _askedOf;
 
-        internal EventInfo(MethodInfo add, MethodInfo remove)
+        internal EventInfo(Type askedOf, MethodInfo add, MethodInfo remove)
         {
+            _askedOf = askedOf;
             MethodInfo accessor = (object)add != null ? add : remove;
             _name = accessor.Name.Substring((object)add != null ? 4 : 7);
             _add = add;
@@ -77,6 +79,28 @@ namespace System.Reflection
             MemberInfo row = _declaringType.GetEventRow(_name);
             return (object)row != null && row.IsDefined(attributeType, inherit);
         }
+
+        /// <summary>Whether <paramref name="obj"/> is the same event, found through the same type.</summary>
+        /// <param name="obj">The object to compare with this event.</param>
+        /// <returns>True when both are one event of one type.</returns>
+        public override bool Equals(object obj)
+        {
+            EventInfo other = obj as EventInfo;
+            return (object)other != null && (object)_add == (object)other._add && (object)_remove == (object)other._remove
+                && _askedOf.Equals(other._askedOf);
+        }
+
+        /// <summary>A hash code for the event, equal for equal events.</summary>
+        /// <returns>The hash code.</returns>
+        public override int GetHashCode() { return _name.GetHashCode(); }
+
+#if LAMELLA_SURFACE_NETFX_4_0
+        /// <summary>Whether two references are to the same event, or both are null.</summary>
+        public static bool operator ==(EventInfo left, EventInfo right) { return Same(left, right); }
+
+        /// <summary>Whether two references are to different events, or one of them is null.</summary>
+        public static bool operator !=(EventInfo left, EventInfo right) { return !Same(left, right); }
+#endif
     }
 }
 #endif

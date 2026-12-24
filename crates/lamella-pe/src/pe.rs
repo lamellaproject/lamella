@@ -60,21 +60,32 @@ pub fn write_image(text: &[u8], is_dll: bool) -> Vec<u8> {
     write_image_with_debug(text, is_dll, &[])
 }
 
-/// Builds one `IMAGE_DEBUG_DIRECTORY` entry of the given `kind` (2 = CodeView, 17 = Embedded
-/// Portable PDB, 19 = PDB checksum), addressing its record by both RVA and file offset.
+/// Builds one `IMAGE_DEBUG_DIRECTORY` entry for `record`, of the given `kind` (2 = CodeView, 17 =
+/// Embedded Portable PDB, 19 = PDB checksum), addressing the record by both RVA and file offset.
+///
+/// Each kind has the version its format gives it (Portable PDB format, PE/COFF specification). A
+/// reader takes a CodeView record for a Portable PDB's only by the entry's version, and it matches the
+/// PDB by the record's GUID together with the entry's stamp, the last four bytes of the PDB's id.
 fn debug_directory_entry(
     kind: u32,
+    record: &[u8],
     address_of_raw_data: u32,
     pointer_to_raw_data: u32,
-    size_of_data: u32,
 ) -> [u8; DEBUG_DIRECTORY_SIZE as usize] {
     let mut entry = [0u8; DEBUG_DIRECTORY_SIZE as usize];
-    if kind == 17 {
-        put_u16(&mut entry, 8, 0x0100);
-        put_u16(&mut entry, 10, 0x0100);
-    }
+    let (major, minor) = match kind {
+        2 => {
+            entry[4..8].copy_from_slice(&record[20..24]);
+            (0x0100, 0x504D)
+        }
+        17 => (0x0100, 0x0100),
+        19 => (1, 0),
+        _ => (0, 0),
+    };
+    put_u16(&mut entry, 8, major);
+    put_u16(&mut entry, 10, minor);
     put_u32(&mut entry, 12, kind);
-    put_u32(&mut entry, 16, size_of_data);
+    put_u32(&mut entry, 16, record.len() as u32);
     put_u32(&mut entry, 20, address_of_raw_data);
     put_u32(&mut entry, 24, pointer_to_raw_data);
     entry
@@ -100,9 +111,9 @@ pub fn write_image_with_debug(text: &[u8], is_dll: bool, debug_entries: &[(u32, 
         for (kind, record) in debug_entries {
             let entry = debug_directory_entry(
                 *kind,
+                record,
                 TEXT_RVA + record_offset,
                 size_of_headers + record_offset,
-                record.len() as u32,
             );
             array.extend_from_slice(&entry);
             records.extend_from_slice(record);
@@ -178,6 +189,21 @@ pub fn write_image_with_debug(text: &[u8], is_dll: bool, debug_entries: &[(u32, 
 /// its file offset). Used to verify the embedded-PDB emission.
 #[cfg(test)]
 pub(crate) fn read_debug_directory(image: &[u8]) -> alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)> {
+    read_debug_entries(image).into_iter().map(|entry| (entry.kind, entry.record)).collect()
+}
+
+/// One entry of the debug directory, as a reader sees it.
+#[cfg(test)]
+pub(crate) struct DebugEntry {
+    pub(crate) kind: u32,
+    pub(crate) stamp: u32,
+    pub(crate) version: (u16, u16),
+    pub(crate) record: alloc::vec::Vec<u8>,
+}
+
+/// [`read_debug_directory`] with each entry's stamp and version.
+#[cfg(test)]
+pub(crate) fn read_debug_entries(image: &[u8]) -> alloc::vec::Vec<DebugEntry> {
     let read_u32 = |offset: usize| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap());
     let opt = (PE_OFFSET + 4 + 20) as usize;
     let dir_rva = read_u32(opt + 0x60 + 6 * 8);
@@ -189,10 +215,15 @@ pub(crate) fn read_debug_directory(image: &[u8]) -> alloc::vec::Vec<(u32, alloc:
     let mut cursor =
         (dir_rva - TEXT_RVA + read_u32(opt + 0x3C)) as usize;
     for _ in 0..dir_size / DEBUG_DIRECTORY_SIZE {
-        let kind = read_u32(cursor + 12);
         let size = read_u32(cursor + 16) as usize;
         let file_offset = read_u32(cursor + 24) as usize;
-        entries.push((kind, image[file_offset..file_offset + size].to_vec()));
+        let version = read_u32(cursor + 8);
+        entries.push(DebugEntry {
+            kind: read_u32(cursor + 12),
+            stamp: read_u32(cursor + 4),
+            version: (version as u16, (version >> 16) as u16),
+            record: image[file_offset..file_offset + size].to_vec(),
+        });
         cursor += DEBUG_DIRECTORY_SIZE as usize;
     }
     entries

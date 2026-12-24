@@ -1,7 +1,7 @@
 //! Lowering a bound method body to a CIL instruction stream (ECMA-335 1st ed,
 //! Partition III).
 
-use crate::expr::{EmitError, emit_expression, emit_local, emit_ref_argument};
+use crate::expr::{EmitError, emit_argument, emit_expression, emit_local};
 use crate::frame::{Frame, Slot};
 use crate::tokens::Tokens;
 use alloc::boxed::Box;
@@ -605,6 +605,19 @@ fn is_lowered_statement(block: &BoundStmt) -> bool {
     )
 }
 
+/// The initializer pins the first buffer element (C# 3.0 spec, 18.6,
+/// The fixed statement) or the variable returned by `GetPinnableReference`
+/// (ECMA-334 7th ed 23.7, The fixed statement). Keep its element type on
+/// the pinned local (ECMA-335 1st ed II.7.1.2, pinned) even when the
+/// pointer in the source has type `void*`.
+fn pinned_address_type(init: &BoundExpr, element: &TypeSymbol) -> Option<TypeSymbol> {
+    match &init.ty {
+        TypeSymbol::ByRef(_) => Some(init.ty.clone()),
+        TypeSymbol::Pointer(_) => Some(TypeSymbol::ByRef(Box::new(element.clone()))),
+        _ => None,
+    }
+}
+
 fn emit_statement(
     stmt: &BoundStmt,
     frame: &mut Frame,
@@ -689,11 +702,11 @@ fn emit_statement(
                                 ));
                             }
                         }
-                    } else if let BoundExprKind::Ref { operand, .. } = &initializer.kind {
-                        crate::expr::emit_ref_argument(operand, frame, tokens, out)?;
-                        store_to(frame, &declarator.name, out)?;
                     } else {
-                        emit_expression(initializer, frame, tokens, out)?;
+                        // Store the value or the address in the slot itself.
+                        // Keep the whole initializer so emit_argument can
+                        // distinguish a read-only address from a writable one.
+                        emit_argument(initializer, frame, tokens, out)?;
                         store_to(frame, &declarator.name, out)?;
                     }
                 }
@@ -702,21 +715,14 @@ fn emit_statement(
         BoundStmtKind::Expression(expr) => emit_statement_expression(expr, frame, tokens, out)?,
         BoundStmtKind::Return(value) => {
             if let Some(value) = value {
-                if matches!(value.kind, BoundExprKind::Ref { .. }) {
-                    let BoundExprKind::Ref { operand, .. } = &value.kind else {
-                        unreachable!("just matched")
-                    };
-                    emit_ref_argument(operand, frame, tokens, out)?;
-                } else {
-                    emit_expression(value, frame, tokens, out)?;
-                }
+                emit_argument(value, frame, tokens, out)?;
             }
             match labels.epilogue {
                 Some(Epilogue { label, return_slot }) => {
                     if let Some(slot) = return_slot {
                         out.push(Instruction::new(Opcode::Stloc, Operand::Variable(slot)));
                     }
-                    labels.branch(Opcode::Leave, label, out);
+                    labels.statement_branch(label, 0, out);
                 }
                 None => out.push(Instruction::simple(Opcode::Ret)),
             }
@@ -802,9 +808,8 @@ fn emit_statement(
             body,
         } => {
             frame.rebind_decl(stmt.span, name);
-            let (pinned, pinned_by_ref) = if matches!(&init.ty, TypeSymbol::Pointer(_)) {
-                let slot =
-                    frame.reserve_pinned_local(&TypeSymbol::ByRef(Box::new(element.clone())));
+            let (pinned, pinned_by_ref) = if let Some(pin_type) = pinned_address_type(init, element) {
+                let slot = frame.reserve_pinned_local(&pin_type);
                 emit_expression(init, frame, tokens, out)?;
                 out.push(Instruction::new(Opcode::Stloc, Operand::Variable(slot)));
                 out.push(Instruction::new(Opcode::Ldloc, Operand::Variable(slot)));
@@ -1557,8 +1562,8 @@ pub(crate) fn emit_statement_expression(
             ..
         } => {
             if let BoundExprKind::Local(name) = &target.kind {
-                if let BoundExprKind::Ref { operand, .. } = &value.kind {
-                    crate::expr::emit_ref_argument(operand, frame, tokens, out)?;
+                if matches!(value.kind, BoundExprKind::Ref { .. }) {
+                    emit_argument(value, frame, tokens, out)?;
                     return store_to(frame, name, out);
                 }
                 if let Some((slot, element)) = frame.byref(name) {
@@ -1889,11 +1894,17 @@ pub(crate) fn emit_compound(
         }
         BoundExprKind::ElementAccess { receiver, indices } if indices.len() == 1 => {
             if matches!(receiver.ty, TypeSymbol::Pointer(_)) {
-                emit_expression(receiver, frame, tokens, out)?;
-                emit_expression(&indices[0], frame, tokens, out)?;
-                crate::expr::emit_sizeof(&target.ty, tokens, out)?;
-                out.push(Instruction::simple(Opcode::Mul));
-                out.push(Instruction::simple(Opcode::Add));
+                if indices[0].native_offset().is_some() {
+                    crate::expr::emit_pointer_element_address(
+                        &target.ty, receiver, &indices[0], frame, tokens, out,
+                    )?;
+                } else {
+                    emit_expression(receiver, frame, tokens, out)?;
+                    emit_expression(&indices[0], frame, tokens, out)?;
+                    crate::expr::emit_sizeof(&target.ty, tokens, out)?;
+                    out.push(Instruction::simple(Opcode::Mul));
+                    out.push(Instruction::simple(Opcode::Add));
+                }
                 let address = frame.reserve_local(&receiver.ty);
                 out.push(Instruction::new(Opcode::Stloc, Operand::Variable(address)));
                 out.push(Instruction::new(Opcode::Ldloc, Operand::Variable(address)));
@@ -1917,8 +1928,13 @@ pub(crate) fn emit_compound(
             emit_expression(receiver, frame, tokens, out)?;
             let array = frame.reserve_local(&receiver.ty);
             out.push(Instruction::new(Opcode::Stloc, Operand::Variable(array)));
-            emit_expression(&indices[0], frame, tokens, out)?;
-            let index = frame.reserve_local(&TypeSymbol::Special(SpecialType::Int32));
+            crate::expr::emit_native_index(&indices[0], frame, tokens, out)?;
+            let index_ty = if crate::expr::native_index_conversion(&indices[0]).is_some() {
+                SpecialType::NInt
+            } else {
+                SpecialType::Int32
+            };
+            let index = frame.reserve_local(&TypeSymbol::Special(index_ty));
             out.push(Instruction::new(Opcode::Stloc, Operand::Variable(index)));
             if tokens.is_struct(&target.ty) || tokens.is_enum(&target.ty) {
                 let token = tokens
@@ -1966,11 +1982,13 @@ pub(crate) fn emit_compound(
         BoundExprKind::ElementAccess { receiver, indices }
             if indices.len() > 1
                 && matches!(receiver.ty, TypeSymbol::Array { .. })
-                && rhs.is_none()
-                && lamella_binder::nullable_underlying(&target.ty).is_some() =>
+                && ((rhs.is_none()
+                    && (matches!(target.ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+                        || lamella_binder::nullable_underlying(&target.ty).is_some()))
+                    || indices.iter().any(|i| crate::expr::native_index_conversion(i).is_some())) =>
         {
-            // The rectangular array's Address method evaluates the receiver and indices
-            // once. Keep that address across the nullable step, including a user operator.
+            // Keep the address across the update, including a user operator.
+            // This evaluates the receiver and each index conversion once.
             crate::expr::emit_value_type_receiver(target, frame, tokens, out)?;
             out.push(Instruction::simple(Opcode::Dup));
             crate::expr::emit_load_indirect(&target.ty, tokens, out)?;
@@ -2284,6 +2302,25 @@ mod tests {
         let last = emitted.sequence_points.last().expect("a closing point");
         assert_eq!(last.1, Some(Span::new(block_span.end - 1, block_span.end)));
         assert_eq!(emitted.code.last().unwrap().opcode, Opcode::Ret);
+    }
+
+    #[test]
+    fn a_return_outside_every_protected_region_reaches_the_epilogue_by_br() {
+        let lower = |source: &str| -> Vec<Opcode> {
+            let body = parse_statement(source).statement;
+            let bound = Binder::new().bind_method(None, "M", int(), &[], &[], false, false, &body);
+            emit_body(&[], &[], &bound, &Tokens::new(), 0, &int(), None, Some(source.as_bytes()), "Main", None)
+                .expect("should lower")
+                .code
+                .iter()
+                .map(|instruction| instruction.opcode)
+                .collect()
+        };
+        let plain = lower("{ int x = 1; return x; }");
+        assert!(!plain.contains(&Opcode::Leave), "no protected region, so no leave: {plain:?}");
+        assert!(plain.contains(&Opcode::Br), "the return branches to the epilogue: {plain:?}");
+        let guarded = lower("{ try { return 1; } finally { } }");
+        assert!(guarded.contains(&Opcode::Leave), "a return in a try leaves it: {guarded:?}");
     }
 
     #[test]

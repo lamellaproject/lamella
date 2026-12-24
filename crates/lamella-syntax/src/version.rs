@@ -849,6 +849,13 @@ pub enum Feature {
     /// the same reason: the declaration is well-formed and the enclosing type's kind is what
     /// makes it late.
     ParameterlessStructConstructor,
+    /// A STATIC member of an interface that is `abstract` or `virtual`, which a type implements with
+    /// a static member of its own and a generic method reaches through its type parameter, as in
+    /// `T.Parse(text)` under `where T : IParsable<T>`. Introduced in **C# 11.0**, and gated in the
+    /// binder: at the member's declaration, at an explicit implementation declared `static`, and at
+    /// the access through the type parameter, which is refused by name until its call, which needs
+    /// the `constrained.` prefix, is built.
+    StaticAbstractMembersInInterfaces,
     /// An async function -- the `async` modifier and the `await` operator (ECMA-334 5th ed,
     /// 12.8.8 and 15.15). Introduced in C# 5.0, and unlike `var` this rung IS ECMA-standardized.
     ///
@@ -1063,6 +1070,57 @@ pub enum Feature {
     /// This feature covers async iterators and `await foreach` statements
     /// (C# 8.0 proposal, Async Streams, Async Iterators and foreach).
     AsyncStreams,
+    /// The contextual type names `nint` and `nuint` require C# 9.0
+    /// (C# 9.0 proposal, Native-sized integers, Design).
+    NativeSizedIntegers,
+    /// The prefix caret counts from the end (C# 8.0 proposal, Ranges, System.Index).
+    IndexOperator,
+    /// Two dots separate the endpoints (C# 8.0 proposal, Ranges, System.Range).
+    RangeOperator,
+    /// The binder checks this feature on the receiver of an anonymous copy.
+    WithOnAnonymousTypes,
+    /// This feature gates discard parameters in a lambda (C# 9.0 proposal,
+    /// Lambda discard parameters).
+    LambdaDiscardParameters,
+    /// A function type supplies a delegate type for an argument
+    /// (C# 10.0 proposal, Lambda improvements, Natural (function) type).
+    InferredDelegateType,
+    /// This gate covers both `ref` and `in` receivers
+    /// (ECMA-334 7th ed 15.6.10, Extension methods).
+    RefExtensionMethods,
+    /// An extension method that answers an awaited expression's `GetAwaiter` (ECMA-334 7th ed
+    /// 12.9.8.2, Awaitable expressions: the expression `t.GetAwaiter()`, which an extension method
+    /// can answer). `await` looks for an instance method only, so it refuses the extension by name.
+    ExtensionGetAwaiter,
+    /// An extension method that answers a `foreach` collection's `GetEnumerator` (C# 9.0 proposal,
+    /// Extension GetEnumerator support for foreach loops). The enumerator pattern looks for an
+    /// instance method only, so it refuses the extension by name.
+    ExtensionGetEnumerator,
+    /// An extension method that answers a collection initializer's `Add` (ECMA-334 7th ed 12.8.16.4,
+    /// Collection initializers: each element is an invocation of `Add`, which an extension method
+    /// can answer). The initializer looks for an instance method only, so it refuses the extension
+    /// by name.
+    ExtensionCollectionAdd,
+    /// An extension method that answers a `fixed` statement's `GetPinnableReference` (C# 7.3
+    /// proposal, Pattern-based fixed statement). The pinnable pattern looks for an instance method
+    /// only, so it refuses the extension by name.
+    ExtensionGetPinnableReference,
+    /// Fixed-size buffers in structs (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    FixedSizeBuffers,
+    /// C# 7.3 permits indexing a buffer in moveable storage without a pin
+    /// (ECMA-334 7th ed 23.8.3, Fixed-size buffers in expressions).
+    IndexingMovableFixedBuffers,
+    /// A struct receiver has its own version check at the start of the
+    /// receiver (C# 10.0 proposal, Record structs, Allow `with` expression on structs).
+    WithOnStructs,
+    /// An extension `Deconstruct` that takes the value by `ref`, so that it can change the variable a
+    /// deconstruction or a positional pattern reads (ECMA-334 7th ed 12.7, Deconstruction, and
+    /// 15.6.10, Extension methods). Both take a copy of the value apart, so they refuse the method by
+    /// name.
+    RefExtensionDeconstruct,
+    /// The `extern alias` directive names an external namespace
+    /// (ECMA-334 4th ed 16.3, Extern alias directives).
+    ExternAlias,
 }
 
 impl Feature {
@@ -1139,13 +1197,14 @@ impl Feature {
             Feature::AnonymousMethods => true,
             Feature::MethodGroupConversion => true,
             Feature::SwitchOnBool => true,
-            Feature::AnonymousObjectCreation
-            | Feature::RecordStructs
+            Feature::AnonymousObjectCreation => true,
+            Feature::RecordStructs
             | Feature::RecordInheritance
             | Feature::DefaultInterfaceImplementation
             | Feature::ParameterlessStructConstructor
-            | Feature::RefFields
-            | Feature::ExtensibleFixedStatement => false,
+            | Feature::StaticAbstractMembersInInterfaces
+            | Feature::RefFields => false,
+            Feature::ExtensibleFixedStatement => true,
             Feature::ReadOnlyReferences => true,
             Feature::ByRefLocalsAndReturns => true,
             Feature::RefReassignment => true,
@@ -1161,7 +1220,8 @@ impl Feature {
             | Feature::CallerInfoAttribute => false,
             Feature::LambdaCapturingThis => true,
             Feature::LambdaCapturingLocals => true,
-            Feature::LambdaCapturingNestedScope | Feature::LambdaInGenericScope => false,
+            Feature::LambdaCapturingNestedScope => true,
+            Feature::LambdaInGenericScope => true,
             Feature::NameOf => true,
             Feature::InterpolatedStrings => true,
             Feature::ConstantInterpolatedStrings => true,
@@ -1172,16 +1232,15 @@ impl Feature {
             Feature::ImplicitlyTypedArray => true,
             Feature::InterfaceConstraintMember => true,
             Feature::Iterators => true,
-            Feature::ExtensionMethod
-            | Feature::WithExpression
-            | Feature::LambdaArgument
-            | Feature::GenericLocalFunction
+            Feature::LambdaArgument => true,
+            Feature::ExtensionMethod => true,
+            Feature::GenericLocalFunction
             | Feature::LocalFunctionInGenericScope
             | Feature::ExternLocalFunction
             | Feature::LocalFunctionAttributes
-            | Feature::ReadOnlyRefLocalFunction
-            | Feature::TypeParameterAttributes
-            | Feature::LocalFunctionDelegateNestedCapture => false,
+            | Feature::ReadOnlyRefLocalFunction => false,
+            Feature::TypeParameterAttributes => true,
+            Feature::LocalFunctionDelegateNestedCapture => true,
             Feature::MixedDeconstruction => true,
             Feature::StructFieldInitializers => true,
             Feature::ListPattern => false,
@@ -1196,6 +1255,23 @@ impl Feature {
             Feature::OpenTypePattern => true,
             Feature::SpanStringPattern => true,
             Feature::AsyncStreams => false,
+            Feature::NativeSizedIntegers => true,
+            Feature::IndexOperator => true,
+            Feature::RangeOperator => true,
+            Feature::WithOnAnonymousTypes => true,
+            Feature::LambdaDiscardParameters => true,
+            Feature::InferredDelegateType => false,
+            Feature::RefExtensionMethods => true,
+            Feature::ExtensionGetAwaiter => false,
+            Feature::ExtensionGetEnumerator => false,
+            Feature::ExtensionCollectionAdd => false,
+            Feature::ExtensionGetPinnableReference => false,
+            Feature::FixedSizeBuffers => true,
+            Feature::IndexingMovableFixedBuffers => true,
+            Feature::WithExpression => true,
+            Feature::WithOnStructs => false,
+            Feature::RefExtensionDeconstruct => false,
+            Feature::ExternAlias => true,
         }
     }
 
@@ -1211,7 +1287,7 @@ impl Feature {
     /// Two things keep this honest and they are both compiler-enforced, not remembered: the
     /// exhaustive `match` in `every_feature_is_in_all` fails to compile when a variant is added,
     /// and the length assertion beside it fails until the variant is added HERE too.
-    pub const ALL: [Feature; 119] = [
+    pub const ALL: [Feature; 136] = [
         Feature::Generics,
         Feature::StaticClasses,
         Feature::AnonymousMethods,
@@ -1284,6 +1360,7 @@ impl Feature {
         Feature::TargetTypedNew,
         Feature::DefaultInterfaceImplementation,
         Feature::ParameterlessStructConstructor,
+        Feature::StaticAbstractMembersInInterfaces,
         Feature::AsyncFunction,
         Feature::AsyncMain,
         Feature::DefaultLiteral,
@@ -1331,6 +1408,22 @@ impl Feature {
         Feature::OpenTypePattern,
         Feature::SpanStringPattern,
         Feature::AsyncStreams,
+        Feature::NativeSizedIntegers,
+        Feature::IndexOperator,
+        Feature::RangeOperator,
+        Feature::WithOnAnonymousTypes,
+        Feature::LambdaDiscardParameters,
+        Feature::InferredDelegateType,
+        Feature::RefExtensionMethods,
+        Feature::ExtensionGetAwaiter,
+        Feature::ExtensionGetEnumerator,
+        Feature::ExtensionCollectionAdd,
+        Feature::ExtensionGetPinnableReference,
+        Feature::FixedSizeBuffers,
+        Feature::IndexingMovableFixedBuffers,
+        Feature::WithOnStructs,
+        Feature::RefExtensionDeconstruct,
+        Feature::ExternAlias,
     ];
 
     /// The first language version in which this feature is available.
@@ -1408,6 +1501,7 @@ impl Feature {
             Feature::RelaxedShiftOperators => LanguageVersion::CSharp11,
             Feature::DefaultInterfaceImplementation => LanguageVersion::CSharp8,
             Feature::ParameterlessStructConstructor => LanguageVersion::CSharp10,
+            Feature::StaticAbstractMembersInInterfaces => LanguageVersion::CSharp11,
             Feature::AsyncFunction => LanguageVersion::CSharp5,
             Feature::AsyncMain | Feature::DefaultLiteral => LanguageVersion::CSharp7_1,
             Feature::AsyncTaskOfT | Feature::AsyncGenericMethod => LanguageVersion::CSharp5,
@@ -1447,6 +1541,22 @@ impl Feature {
             Feature::OpenTypePattern => LanguageVersion::CSharp7_1,
             Feature::SpanStringPattern => LanguageVersion::CSharp11,
             Feature::AsyncStreams => LanguageVersion::CSharp8,
+            Feature::NativeSizedIntegers => LanguageVersion::CSharp9,
+            Feature::IndexOperator => LanguageVersion::CSharp8,
+            Feature::RangeOperator => LanguageVersion::CSharp8,
+            Feature::WithOnAnonymousTypes => LanguageVersion::CSharp10,
+            Feature::LambdaDiscardParameters => LanguageVersion::CSharp9,
+            Feature::InferredDelegateType => LanguageVersion::CSharp10,
+            Feature::RefExtensionMethods => LanguageVersion::CSharp7_2,
+            Feature::ExtensionGetAwaiter => LanguageVersion::CSharp5,
+            Feature::ExtensionGetEnumerator => LanguageVersion::CSharp9,
+            Feature::ExtensionCollectionAdd => LanguageVersion::CSharp3,
+            Feature::ExtensionGetPinnableReference => LanguageVersion::CSharp7_3,
+            Feature::FixedSizeBuffers => LanguageVersion::CSharp3,
+            Feature::IndexingMovableFixedBuffers => LanguageVersion::CSharp7_3,
+            Feature::WithOnStructs => LanguageVersion::CSharp10,
+            Feature::RefExtensionDeconstruct => LanguageVersion::CSharp7_2,
+            Feature::ExternAlias => LanguageVersion::CSharp2,
         }
     }
 
@@ -1535,6 +1645,7 @@ impl Feature {
             Feature::TargetTypedNew => "target-typed object creation",
             Feature::DefaultInterfaceImplementation => "default interface implementation",
             Feature::ParameterlessStructConstructor => "parameterless struct constructors",
+            Feature::StaticAbstractMembersInInterfaces => "static abstract members in interfaces",
             Feature::AsyncFunction => "async function",
             Feature::PartialTypes => "partial types",
             Feature::AsyncMain => "async main",
@@ -1586,6 +1697,22 @@ impl Feature {
             Feature::OpenTypePattern => "pattern matching with open types",
             Feature::SpanStringPattern => "pattern matching ReadOnly/Span<char> on constant string",
             Feature::AsyncStreams => "async streams",
+            Feature::NativeSizedIntegers => "native-sized integers",
+            Feature::IndexOperator => "index operator",
+            Feature::RangeOperator => "range operator",
+            Feature::WithOnAnonymousTypes => "with on anonymous types",
+            Feature::LambdaDiscardParameters => "lambda discard parameters",
+            Feature::InferredDelegateType => "inferred delegate type",
+            Feature::RefExtensionMethods => "ref extension methods",
+            Feature::ExtensionGetAwaiter => "extension GetAwaiter",
+            Feature::ExtensionGetEnumerator => "extension GetEnumerator",
+            Feature::ExtensionCollectionAdd => "extension Add in a collection initializer",
+            Feature::ExtensionGetPinnableReference => "extension GetPinnableReference",
+            Feature::FixedSizeBuffers => "fixed size buffers",
+            Feature::IndexingMovableFixedBuffers => "indexing movable fixed buffers",
+            Feature::WithOnStructs => "with on structs",
+            Feature::RefExtensionDeconstruct => "extension Deconstruct with a ref receiver",
+            Feature::ExternAlias => "extern alias",
         }
     }
 
@@ -1767,7 +1894,8 @@ mod tests {
         assert!(!LanguageVersion::CSharp1.supports(Feature::Generics));
 
         assert!(LanguageVersion::CSharp3.supports(Feature::AnonymousObjectCreation));
-        assert!(!Feature::AnonymousObjectCreation.is_implemented());
+        assert!(Feature::AnonymousObjectCreation.is_implemented());
+        assert!(!LanguageVersion::CSharp2.supports(Feature::AnonymousObjectCreation));
 
         let permitted_but_unbuilt = Feature::ALL
             .into_iter()
@@ -1901,6 +2029,7 @@ mod tests {
                 | Feature::TargetTypedNew
                 | Feature::DefaultInterfaceImplementation
                 | Feature::ParameterlessStructConstructor
+                | Feature::StaticAbstractMembersInInterfaces
                 | Feature::AsyncFunction
                 | Feature::AsyncMain
                 | Feature::DefaultLiteral
@@ -1948,11 +2077,27 @@ mod tests {
                 Feature::OpenTypePattern => {}
                 Feature::SpanStringPattern => {}
                 Feature::AsyncStreams => {}
+                Feature::NativeSizedIntegers => {}
+                Feature::IndexOperator => {}
+                Feature::RangeOperator => {}
+                Feature::WithOnAnonymousTypes => {}
+                Feature::LambdaDiscardParameters => {}
+                Feature::InferredDelegateType => {}
+                Feature::RefExtensionMethods => {}
+                Feature::ExtensionGetAwaiter => {}
+                Feature::ExtensionGetEnumerator => {}
+                Feature::ExtensionCollectionAdd => {}
+                Feature::ExtensionGetPinnableReference => {}
+                Feature::FixedSizeBuffers => {}
+                Feature::IndexingMovableFixedBuffers => {}
+                Feature::WithOnStructs => {}
+                Feature::RefExtensionDeconstruct => {}
+                Feature::ExternAlias => {}
             }
         }
         assert_eq!(
             Feature::ALL.len(),
-            119,
+            136,
             "a Feature variant was added without being added to Feature::ALL"
         );
     }
@@ -2223,13 +2368,7 @@ mod tests {
                 required: "9.0"
             })
         );
-        assert_eq!(
-            Feature::WithExpression.gate_against(LanguageVersion::CSharp11),
-            Some(FeatureGate::NotInThisBuild {
-                feature: "with expression",
-                instead: None
-            })
-        );
+        assert_eq!(Feature::WithExpression.gate_against(LanguageVersion::CSharp11), None);
         assert_eq!(
             Feature::PatternCaseLabel.gate_against(LanguageVersion::CSharp6),
             Some(FeatureGate::RequiresLaterVersion {

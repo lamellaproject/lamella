@@ -8,6 +8,11 @@ namespace System.Reflection
 
         public object Invoke(object obj, object[] parameters)
         {
+            if (IsOpen)
+            {
+                throw new InvalidOperationException(
+                    "Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true.");
+            }
             if (!IsStatic)
             {
                 if ((object)obj == null)
@@ -66,6 +71,8 @@ namespace System.Reflection
 
         [Lamella.Runtime.RuntimeProvided] internal MemberInfo GetParameterRow(int position) { return null; }
 
+        internal bool IsOpen { [Lamella.Runtime.RuntimeProvided] get { return false; } }
+
         public bool IsPublic { [Lamella.Runtime.RuntimeProvided] get { return false; } }
 
         public bool IsStatic { [Lamella.Runtime.RuntimeProvided] get { return false; } }
@@ -75,6 +82,14 @@ namespace System.Reflection
         public bool IsVirtual { [Lamella.Runtime.RuntimeProvided] get { return false; } }
 
         public bool IsAbstract { [Lamella.Runtime.RuntimeProvided] get { return false; } }
+
+#if LAMELLA_SURFACE_NETFX_4_0
+        /// <summary>Whether two references are to the same method or constructor, or both are null.</summary>
+        public static bool operator ==(MethodBase left, MethodBase right) { return Same(left, right); }
+
+        /// <summary>Whether two references are to different methods or constructors, or one of them is null.</summary>
+        public static bool operator !=(MethodBase left, MethodBase right) { return !Same(left, right); }
+#endif
     }
 }
 #endif

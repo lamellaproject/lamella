@@ -297,10 +297,9 @@ pub(crate) fn explicit_delegate_variance(
     })
 }
 
-/// Explicit conversions involving pointers (unsafe, 18.4): any pointer to/from any other pointer,
-/// and a pointer to/from an integer type. The integer set is exactly sbyte/byte/short/ushort/int/
-/// uint/long/ulong -- NOT char, floating-point, bool, or decimal, each of which csc rejects
-/// (CS0030). Using `is_numeric` here wrongly accepted `(char)p`/`(float)p` and their inverses.
+/// A pointer can be cast to another pointer or to one of the integer types
+/// listed for pointer conversions. The reverse casts are also valid
+/// (ECMA-334 2nd ed 25.4, Pointer conversions).
 fn pointer_cast(from: &TypeSymbol, to: &TypeSymbol) -> bool {
     let from_ptr = matches!(from, TypeSymbol::Pointer(_));
     let to_ptr = matches!(to, TypeSymbol::Pointer(_));
@@ -308,9 +307,9 @@ fn pointer_cast(from: &TypeSymbol, to: &TypeSymbol) -> bool {
         || (to_ptr && (from_ptr || is_pointer_integer(from)))
 }
 
-/// The integer types a pointer converts to/from (18.4): sbyte/byte/short/ushort/int/uint/long/
-/// ulong. Unlike [`SpecialType::is_integral`], `char` is NOT included -- 18.4 lists only the eight
-/// signed/unsigned integer types.
+/// The list excludes `char` (ECMA-334 2nd ed 25.4, Pointer conversions).
+/// It includes both native integers when the library supports them
+/// (C# 11.0 proposal, Numeric IntPtr, 23.5.1, General).
 fn is_pointer_integer(ty: &TypeSymbol) -> bool {
     matches!(
         ty,
@@ -321,6 +320,8 @@ fn is_pointer_integer(ty: &TypeSymbol) -> bool {
                 | SpecialType::UInt16
                 | SpecialType::Int32
                 | SpecialType::UInt32
+                | SpecialType::NInt
+                | SpecialType::NUInt
                 | SpecialType::Int64
                 | SpecialType::UInt64
         )
@@ -568,7 +569,7 @@ fn reference_conversion_inner(
 }
 
 /// The vector's generic interfaces, including their base interfaces, by edition.
-fn array_interface(model: &Model, definition: &[Box<str>], version: LanguageVersion) -> bool {
+pub(crate) fn array_interface(model: &Model, definition: &[Box<str>], version: LanguageVersion) -> bool {
     let name_matches = matches!(definition, [a, b, c, name]
         if &**a == "System" && &**b == "Collections" && &**c == "Generic"
             && ((version >= LanguageVersion::CSharp2
@@ -707,6 +708,9 @@ pub fn has_implicit_conversion(from: &TypeSymbol, to: &TypeSymbol) -> bool {
 /// The implicit numeric conversions (13.1.2): widening between the numeric types,
 /// including the integer-to-floating conversions (which may lose precision).
 fn implicit_numeric(from: SpecialType, to: SpecialType) -> bool {
+    if let Some(conversion) = crate::native_conversion(from, to) {
+        return conversion.implicit;
+    }
     use SpecialType::{
         Byte, Char, Decimal, Double, Int16, Int32, Int64, SByte, Single, UInt16, UInt32, UInt64,
     };
@@ -889,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_integer_casts_are_exactly_the_eight_integer_types() {
+    fn pointer_casts_exclude_char_and_nonintegral_types() {
         let model = Model::new();
         let ptr = TypeSymbol::Pointer(alloc::boxed::Box::new(t(SpecialType::Byte)));
         let other_ptr = TypeSymbol::Pointer(alloc::boxed::Box::new(t(SpecialType::Int32)));
@@ -901,6 +905,8 @@ mod tests {
             SpecialType::UInt16,
             SpecialType::Int32,
             SpecialType::UInt32,
+            SpecialType::NInt,
+            SpecialType::NUInt,
             SpecialType::Int64,
             SpecialType::UInt64,
         ] {

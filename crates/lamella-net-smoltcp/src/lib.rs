@@ -20,13 +20,16 @@ use lamella_net_core::wifi::{WifiControl, WifiLink};
 use lamella_net_core::{
     IfaceKind, Interest, InterfaceInfo, Interests, NetBackend, NetResult, OperStatus, SocketHandle,
 };
-use smoltcp::iface::{Config, Interface, SocketHandle as SmolHandle, SocketSet};
-use smoltcp::phy::Device;
+use smoltcp::iface::{
+    Config, Interface, PollIngressSingleResult, PollResult, SocketHandle as SmolHandle, SocketSet,
+};
+use smoltcp::phy::{Device, DeviceCapabilities, PacketMeta, RxToken};
 use smoltcp::socket::{Socket, dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, HardwareAddress, IPV4_HEADER_LEN, IpAddress, IpCidr, IpEndpoint,
-    IpListenEndpoint, Ipv4Address, UDP_HEADER_LEN,
+    DHCP_CLIENT_PORT, DhcpMessageType, DhcpPacket, DhcpRepr, DnsQueryType, EthernetAddress, EthernetFrame,
+    EthernetProtocol, HardwareAddress, IPV4_HEADER_LEN, Icmpv4Message, Icmpv4Packet, IpAddress, IpCidr, IpEndpoint,
+    IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, UDP_HEADER_LEN, UdpPacket,
 };
 
 /// How long [`NetBackend::resolve`] drives the DNS query before giving up, in milliseconds.
@@ -169,6 +172,8 @@ pub struct SmoltcpNet<D: Device> {
     /// ([`SmoltcpNet::reap_closed`]).
     closing: Vec<Closing>,
     dhcp: Option<SmolHandle>,
+    /// When the lease of the board's address runs out, by the last DHCP message that granted one.
+    lease_ends: Option<Instant>,
     dns: SmolHandle,
     dns_servers: Vec<IpAddress>,
     /// The current IPv4 default gateway (the static config's, or the last DHCP lease's router), kept
@@ -195,6 +200,105 @@ struct Seen {
     ipv4: Option<[u8; 4]>,
     availability_changes: u32,
     addressing_changes: u32,
+}
+
+/// The link as the interface reads it: a ping for an address other than the board's own arrives as an
+/// empty frame, which the interface drops. So the board answers the pings for itself, and leaves
+/// unanswered one for a broadcast address, which every board of the network would answer at once.
+struct OwnPings<'a, D> {
+    link: &'a mut D,
+    /// The board's address, once it has one and for as long as its lease runs.
+    own: Option<Ipv4Address>,
+    /// The hardware address for which the stack asks a DHCP server for a lease, when it does.
+    client: Option<EthernetAddress>,
+    /// How long the lease runs that the frame just read grants to `client`.
+    granted: Option<Duration>,
+}
+
+impl<D: Device> Device for OwnPings<'_, D> {
+    type RxToken<'t>
+        = OwnPing<'t, D::RxToken<'t>>
+    where
+        Self: 't;
+    type TxToken<'t>
+        = D::TxToken<'t>
+    where
+        Self: 't;
+
+    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let (frame, answer) = self.link.receive(timestamp)?;
+        Some((OwnPing { frame, own: self.own, client: self.client, granted: &mut self.granted }, answer))
+    }
+
+    fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        self.link.transmit(timestamp)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.link.capabilities()
+    }
+}
+
+/// A received frame that [`OwnPings`] hands on, or an empty one in its place.
+struct OwnPing<'a, T> {
+    frame: T,
+    own: Option<Ipv4Address>,
+    client: Option<EthernetAddress>,
+    granted: &'a mut Option<Duration>,
+}
+
+impl<T: RxToken> RxToken for OwnPing<'_, T> {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, read: F) -> R {
+        let OwnPing { frame, own, client, granted } = self;
+        frame.consume(|frame| {
+            *granted = client.and_then(|client| lease_granted(frame, client));
+            read(if is_ping_for_others(frame, own) { &[] } else { frame })
+        })
+    }
+
+    fn meta(&self) -> PacketMeta {
+        self.frame.meta()
+    }
+}
+
+/// Whether `frame` carries an ICMP echo request for an address other than `own`.
+fn is_ping_for_others(frame: &[u8], own: Option<Ipv4Address>) -> bool {
+    let Ok(frame) = EthernetFrame::new_checked(frame) else { return false };
+    if frame.ethertype() != EthernetProtocol::Ipv4 {
+        return false;
+    }
+    let Ok(packet) = Ipv4Packet::new_checked(frame.payload()) else { return false };
+    if packet.next_header() != IpProtocol::Icmp || Some(packet.dst_addr()) == own {
+        return false;
+    }
+    Icmpv4Packet::new_checked(packet.payload())
+        .is_ok_and(|message| message.msg_type() == Icmpv4Message::EchoRequest)
+}
+
+/// How long the stack keeps an address that a DHCP server leases without saying for how long, in seconds.
+const UNSTATED_LEASE_SECONDS: u32 = 120;
+
+/// How long the lease runs that `frame` grants to `client`: `None` for a frame that is not a DHCP server's
+/// acknowledgement for it.
+fn lease_granted(frame: &[u8], client: EthernetAddress) -> Option<Duration> {
+    let frame = EthernetFrame::new_checked(frame).ok()?;
+    if frame.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let packet = Ipv4Packet::new_checked(frame.payload()).ok()?;
+    if packet.next_header() != IpProtocol::Udp {
+        return None;
+    }
+    let datagram = UdpPacket::new_checked(packet.payload()).ok()?;
+    if datagram.dst_port() != DHCP_CLIENT_PORT {
+        return None;
+    }
+    let message = DhcpPacket::new_checked(datagram.payload()).ok()?;
+    let message = DhcpRepr::parse(&message).ok()?;
+    if message.message_type != DhcpMessageType::Ack || message.client_hardware_address != client {
+        return None;
+    }
+    Some(Duration::from_secs(message.lease_duration.unwrap_or(UNSTATED_LEASE_SECONDS).into()))
 }
 
 /// The `IpAddress` for 4 address bytes in network order; `None` for any other length
@@ -309,6 +413,7 @@ impl<D: Device> SmoltcpNet<D> {
                 let mut retry = dhcpv4::RetryConfig::default();
                 retry.discover_timeout = Duration::from_secs(4);
                 socket.set_retry_config(retry);
+                socket.set_receive_packet_buffer(&mut []);
                 dhcp = Some(sockets.add(socket));
             }
             IpSetup::Static { addr, prefix_len, gateway, dns } => {
@@ -336,6 +441,7 @@ impl<D: Device> SmoltcpNet<D> {
             armed: BTreeMap::new(),
             closing: Vec::new(),
             dhcp,
+            lease_ends: None,
             dns,
             dns_servers,
             gateway: gateway_addr,
@@ -405,12 +511,34 @@ impl<D: Device> SmoltcpNet<D> {
     /// this so the stack advances even when the caller never parks (see the module docs).
     fn drive(&mut self) {
         let timestamp = self.now();
-        let _ = self.iface.poll(timestamp, &mut self.device, &mut self.sockets);
+        self.read_frames(timestamp);
+        while self.iface.poll_egress(timestamp, &mut self.device, &mut self.sockets) != PollResult::None {}
         self.follow_link();
         self.service_dhcp();
         self.reap_closed(timestamp);
         self.top_up_listeners();
         self.count_changes();
+    }
+
+    /// Reads every waiting frame, each with the address that the board has by then: one behind a DHCP message that
+    /// leases an address to the board or takes it back is read with what that message left.
+    fn read_frames(&mut self, now: Instant) {
+        loop {
+            let leased = self.lease_ends.is_none_or(|end| now < end);
+            let client = self.dhcp.map(|_| EthernetAddress(self.config.mac));
+            let own = self.iface.ipv4_addr().filter(|_| leased);
+            let mut link = OwnPings { link: &mut self.device, own, client, granted: None };
+            let read = self.iface.poll_ingress_single(now, &mut link, &mut self.sockets);
+            let granted = link.granted;
+            if read == PollIngressSingleResult::None {
+                return;
+            }
+            if self.service_dhcp()
+                && let Some(length) = granted
+            {
+                self.lease_ends = Some(now + length);
+            }
+        }
     }
 
     /// Counts a change of availability, and of the interface's state or address, since the last
@@ -509,16 +637,20 @@ impl<D: Device> SmoltcpNet<D> {
         }
     }
 
-    /// Applies a DHCP configure/deconfigure event to the interface, routes, and DNS list.
-    fn service_dhcp(&mut self) {
-        let Some(handle) = self.dhcp else { return };
+    /// Applies a DHCP configure/deconfigure event to the interface, routes, and DNS list. Returns whether the
+    /// DHCP server granted a lease, a new one or more time for the one that runs.
+    fn service_dhcp(&mut self) -> bool {
+        let Some(handle) = self.dhcp else { return false };
         match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
-            None => {}
+            None => false,
             Some(dhcpv4::Event::Configured(lease)) => {
-                self.iface.update_ip_addrs(|addrs| {
-                    addrs.clear();
-                    let _ = addrs.push(IpCidr::Ipv4(lease.address));
-                });
+                let address = IpCidr::Ipv4(lease.address);
+                if self.iface.ip_addrs() != [address] {
+                    self.iface.update_ip_addrs(|addrs| {
+                        addrs.clear();
+                        let _ = addrs.push(address);
+                    });
+                }
                 match lease.router {
                     Some(router) => {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(router);
@@ -532,11 +664,13 @@ impl<D: Device> SmoltcpNet<D> {
                     lease.dns_servers.iter().map(|s| IpAddress::Ipv4(*s)).collect();
                 self.dns_servers.truncate(3);
                 self.sockets.get_mut::<dns::Socket>(self.dns).update_servers(&self.dns_servers);
+                true
             }
             Some(dhcpv4::Event::Deconfigured) => {
                 self.iface.update_ip_addrs(|addrs| addrs.clear());
                 self.iface.routes_mut().remove_default_ipv4_route();
                 self.gateway = None;
+                false
             }
         }
     }

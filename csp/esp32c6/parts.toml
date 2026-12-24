@@ -1,4 +1,4 @@
-# PARTS table for the esp32c6 family. PARTIAL.
+# PARTS table for the esp32c6 family.
 #
 # part id: the family-generic chip name, deliberately -- a board carries the chip
 # inside a module (e.g. ESP32-C6-WROOM-1) whose exact order code (and the bare chip's) is
@@ -14,8 +14,11 @@ family = "esp32c6"
 
 [[parts]]
 part = "esp32c6"
-package = "module-carried (order code lands with the module CSP)"
+package = "QFN40, module-carried (order code lands with the module CSP)"
 flash = 0
 ram = 0x80000
-pins = ["GPIO16", "GPIO17"]
-source = "ESP32-C6 TRM ch 4 (internal memory: 512 KB HP SRAM) -- the pin list is PARTIAL rather than the package's full set"
+pins = ["GPIO0-GPIO13", "GPIO15-GPIO30"]
+pins_complete = true
+# The chip has no flash of its own, so every board gives it one on these pads.
+reserved = { GPIO24 = "spi flash", GPIO25 = "spi flash", GPIO26 = "spi flash", GPIO27 = "spi flash", GPIO28 = "spi flash", GPIO29 = "spi flash", GPIO30 = "spi flash" }
+source = "ESP32-C6 TRM ch 4 (internal memory: 512 KB HP SRAM). The pads: ESP32-C6 Series Datasheet, Table 2-1 QFN40 Pin Overview -- 30 GPIOs in this package, every line of GPIO0 to GPIO30 but GPIO14, which only the QFN32 package brings out (Table 2-2). SPICS0, SPIQ, SPIWP, VDD_SPI, SPIHD, SPICLK and SPID, GPIO24 to GPIO30, connect the flash outside the chip."

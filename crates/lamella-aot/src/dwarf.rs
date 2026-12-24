@@ -65,10 +65,11 @@ pub enum LocalPlace {
     /// In the frame, this many bytes above the stack pointer.
     ///
     /// A frame slot rather than a register, and that is the whole of what this backend will claim.
-    /// See `arm32::SpilledHomes`: a spilled slot belongs to one value for the length of the
-    /// function, while a register is handed on to the next value the moment the first one dies --
-    /// so a register-homed local would read correct until it went dead and then confidently
-    /// report somebody else's number.
+    /// See `arm32::SpilledHomes`: the lowering knows where each spilled slot holds each value, the
+    /// whole function for a value that keeps its slot and the value's span for one that takes turns
+    /// in a slot, and a range is claimed only there. A register is handed on to the next value the
+    /// moment the first one dies, and nothing records where -- so a register-homed local would read
+    /// correct until it went dead and then confidently report somebody else's number.
     Frame(u16),
     /// Stored nowhere, and holding zero: a local the method has not yet stored to, which its
     /// `localsinit` flag zeroed. Every bit of the value is zero, whatever its width, so a reader

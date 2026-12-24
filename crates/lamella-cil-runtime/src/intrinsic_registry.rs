@@ -136,11 +136,13 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(decimal_to_double),
     entry!(delegate_clone),
     entry!(delegate_combine),
+    entry!(delegate_entries),
     entry!(delegate_equals),
     entry!(delegate_equals_object),
     entry!(delegate_get_hash_code),
     entry!(delegate_not_equals),
     entry!(delegate_remove),
+    entry!(delegate_target),
     entry!(dns_resolve_host),
     #[cfg(feature = "float")]
     entry!(double_parse),
@@ -339,6 +341,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(method_is_abstract),
     #[cfg(feature = "reflection")]
     entry!(method_is_final),
+    #[cfg(feature = "reflection")]
+    entry!(method_is_open),
     #[cfg(feature = "reflection")]
     entry!(method_get_parameter_row),
     #[cfg(feature = "reflection")]

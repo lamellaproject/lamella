@@ -22,6 +22,16 @@ namespace Lamella.Generated
         /// name a driver; and a uart is a different register map on every family, so the kind does
         /// not either. Derived from the bound instance's block, so it cannot be transcribed wrongly.
         public const string UART0_DRIVER_FAMILY = "esp32c6-uart";
+        public const string I2C0_DRIVER_FAMILY = "esp32c6-i2c";
+        public const string SPI2_DRIVER_FAMILY = "esp32c6-spi";
+
+        /// chip selects: `SpiConnectionSettings.ChipSelectLine` is an index into a bus's chip
+        /// selects, as dotnet/iot means it on Linux. Line n selects the pin in the bus's
+        /// `_CHIP_SELECTn` constant, numbered as this family's GPIO driver numbers its pins; -1
+        /// selects none; and a line at or past the bus's `_CHIP_SELECT_COUNT` names no select. Entry
+        /// 0 is the chip select the binding names, and a binding that names none has no entries.
+        public const uint SPI2_CHIP_SELECT_COUNT = 1;
+        public const uint SPI2_CHIP_SELECT0 = 18;
 
         // -- UART0: an esp32c6 hp-uart binding descriptor --
         public const uint UART0_BASE = 0x60000000;
@@ -31,7 +41,33 @@ namespace Lamella.Generated
         public const uint UART0_IO_MUX_RX = 0x60090048;
         public const uint UART0_MCU_SEL = 0;
         public const uint UART0_SCLK_HZ = 40000000;
-        public const uint DEVICE_COUNT = 0;
+
+        // -- I2C0: an esp32c6 i2c binding descriptor, its lines as GPIO numbers --
+        public const uint I2C0_BASE = 0x60004000;
+        public const uint I2C0_PCR_CONF = 0x60096020;
+        public const uint I2C0_PCR_SCLK_CONF = 0x60096024;
+        public const uint I2C0_SDA = 23;
+        public const uint I2C0_SCL = 22;
+
+        // -- SPI2: an esp32c6 spi binding descriptor, its lines as GPIO numbers --
+        public const uint SPI2_BASE = 0x60081000;
+        public const uint SPI2_PCR_CONF = 0x600960C0;
+        public const uint SPI2_PCR_CLKM_CONF = 0x600960C4;
+        public const uint SPI2_SCK = 21;
+        public const uint SPI2_MOSI = 19;
+        public const uint SPI2_MISO = 20;
+        public const uint SPI2_MODULE_HZ = 40000000;
+        public const uint DEVICE_COUNT = 2;
+
+        // -- on-board devices: PORT group base + pin index + mask --
+        public const uint USB_DM_PORT_BASE = 0x60091000;
+        public const uint USB_DM_PIN = 12;
+        public const uint USB_DM_BANK = 0;
+        public const uint USB_DM_MASK = 0x1000;
+        public const uint USB_DP_PORT_BASE = 0x60091000;
+        public const uint USB_DP_PIN = 13;
+        public const uint USB_DP_BANK = 0;
+        public const uint USB_DP_MASK = 0x2000;
 
         /// -- memory regions the board fits: SIZE is what a program may reach, which a device's own
         /// size may exceed; a region with a CONTROLLER does not exist until that instance is brought

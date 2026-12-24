@@ -181,13 +181,34 @@ impl Binder {
     /// the scope the block has just opened (13.6.4: in scope throughout the block).
     ///
     pub(crate) fn declare_local_functions(&mut self, statements: &[Stmt]) {
+        // A block records its output variables before its functions are declared. The sections of
+        // a switch are not one statement list, so `declare_switch_local_functions` records none.
+        if let Some(scope) = self.innermost_scope_id() {
+            self.collect_block_outputs(scope, statements);
+        }
+        self.declare_local_functions_of(&[statements]);
+    }
+
+    /// Declares every local function written directly in a section of a switch, in the scope the switch has just opened.
+    /// A declaration written directly in a section's statement list belongs to the enclosing switch block (ECMA-334 7th
+    /// ed 7.3, Declarations), and a local function is in scope throughout the block that declares it, before its
+    /// declaration too (13.6.4, Local function declarations), so a call in any section of the switch reaches it.
+    pub(crate) fn declare_switch_local_functions(&mut self, sections: &[lamella_syntax::ast::SwitchSection]) {
+        let lists: Vec<&[Stmt]> = sections.iter().map(|section| section.statements.as_slice()).collect();
+        self.declare_local_functions_of(&lists);
+    }
+
+    /// [`Self::declare_local_functions`] for a block written as several statement lists, in source order.
+    fn declare_local_functions_of(&mut self, lists: &[&[Stmt]]) {
         let mut found = Vec::new();
-        block_local_functions(statements, &mut found);
+        let mut constants = Vec::new();
+        for statements in lists {
+            block_local_functions(statements, &mut found);
+            block_constants(statements, &mut constants);
+        }
         let Some(scope) = self.innermost_scope_id() else {
             return;
         };
-        let mut constants = Vec::new();
-        block_constants(statements, &mut constants);
         for (function, declaration) in found {
             if self
                 .local_functions
@@ -272,11 +293,12 @@ impl Binder {
         let mut parameter_info = Vec::new();
         let mut parameters = Vec::new();
         let mut seen_optional = false;
-        for parameter in &function.parameters {
+        for (index, parameter) in function.parameters.iter().enumerate() {
             let ty = self.resolve_type_ref(&parameter.ty);
             let mode = match parameter.modifier {
                 Some(ParameterModifier::Ref) => ParameterMode::Ref,
                 Some(ParameterModifier::Out) => ParameterMode::Out,
+                Some(ParameterModifier::In) => ParameterMode::In,
                 _ => ParameterMode::Value,
             };
             let judged = crate::program::check_default_shape(self, parameter, &mut seen_optional);
@@ -284,7 +306,7 @@ impl Binder {
                 let mark = self.diagnostic_count();
                 let (bound, failed) = self.bind_parameter_default(&enclosing, &ty, value);
                 if !failed && judged.is_some() {
-                    crate::program::check_default_value(self, parameter, value, &bound, &ty);
+                    crate::program::check_default_value(self, parameter, index == 0, value, &bound, &ty);
                 }
                 let refused = judged.is_some()
                     && self.diagnostics()[mark..].iter().any(|diagnostic| {
@@ -300,9 +322,11 @@ impl Binder {
             });
             parameter_info.push(ParameterInfo {
                 expansion: None,
+                is_receiver: false,
                 name: parameter.name.clone(),
                 mode,
                 default,
+                default_type: None,
             });
             parameters.push((parameter.name.clone(), ty));
         }
@@ -593,7 +617,7 @@ impl Binder {
         for (parameter, (_, ty)) in function.parameters.iter().zip(&symbol.parameters) {
             let by_reference = matches!(
                 parameter.modifier,
-                Some(ParameterModifier::Ref | ParameterModifier::Out)
+                Some(ParameterModifier::In | ParameterModifier::Ref | ParameterModifier::Out)
             );
             if by_reference {
                 self.report(Diagnostic::new(DiagnosticKind::AsyncByRefParameter, parameter.name_span));
@@ -619,6 +643,7 @@ impl Binder {
                 TypeSymbol::ByRef(inner) => {
                     let mode = match symbol.method.parameter_mode(index) {
                         Some(ParameterMode::Out) => "out ",
+                        Some(ParameterMode::In) => "in ",
                         _ => "ref ",
                     };
                     text.push_str(mode);
@@ -631,12 +656,15 @@ impl Binder {
         text.into()
     }
 
-    /// Check whether a delegate, a lambda or a state machine needs a display
-    /// class in a nested scope. Follow calls to other local functions because
-    /// the caller also needs access to the variables they capture.
+    /// Check whether a local function converted to a delegate, reached from a lambda, declared
+    /// `async` or written as an iterator captures a variable of a nested scope, itself or through
+    /// the local functions it calls, whose variables it must keep alive as well. Where the feature
+    /// for delegates and async functions is provided, only an iterator is refused for it.
     ///
     /// Run once the method is bound, because a conversion may follow the declaration.
     pub(crate) fn gate_local_function_closures(&mut self, first: u32) {
+        let feature = Feature::LocalFunctionDelegateNestedCapture;
+        let lowered = feature.gate_against(self.language_version()).is_none();
         let converted = self.converted_local_functions.borrow().clone();
         let functions = &self.method_local_functions;
         let mut refused = Vec::new();
@@ -644,7 +672,7 @@ impl Binder {
             let async_or_delegate = root.is_async
                 || converted.contains(&root.id)
                 || self.lambda_captured_local_functions.contains(&root.id);
-            if !async_or_delegate && !root.is_iterator {
+            if !(async_or_delegate && !lowered) && !root.is_iterator {
                 continue;
             }
             let mut seen = alloc::vec![root.id];
@@ -676,8 +704,8 @@ impl Binder {
         // Report the diagnostics in declaration order.
         refused.sort_unstable_by_key(|&(id, ..)| id);
         for (_, span, async_or_delegate) in refused {
-            if async_or_delegate {
-                self.gate_feature(Feature::LocalFunctionDelegateNestedCapture, span);
+            if async_or_delegate && !lowered {
+                self.gate_feature(feature, span);
             } else {
                 self.iterator_refusal(
                     span, "iterator local function capturing a variable from a nested scope",

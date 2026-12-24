@@ -14,6 +14,9 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
 
+mod first_fit;
+pub use first_fit::FirstFitHeap;
+
 /// The number of size classes. The class table spans the interpreter's whole allocation
 /// range with a fit tight enough that internal fragmentation stays small even for the
 /// large TLS record buffers (~16 KiB), while keeping the class count low.

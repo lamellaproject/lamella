@@ -19,7 +19,8 @@ use crate::target::falls_through;
 pub use crate::resolver::DescQualifiers;
 pub use crate::stackmaps::AssemblyStatics;
 use crate::stackmaps::{
-    encode_stackmap_record, pinned_values, STACKMAP_MODE_METHOD_SLOTS, STACKMAP_MODE_STATICS,
+    encode_stackmap_record, pinned_values, type_statics_place, NamedTypeRegions, STACKMAP_MODE_METHOD_SLOTS,
+    STACKMAP_MODE_STATICS, TYPE_STATICS_PAYLOAD,
 };
 
 /// Why a function could not be lowered to RV32IM.
@@ -722,8 +723,8 @@ const DESC_SYMBOL_FLAG: u32 = 0x4000_0000;
 
 /// A `desc_relocs` target standing for a statics-region base (`__lamella_statics_<hash>`, laid by
 /// the linker in the machine's RAM window). The low bits carry which region: 0 = this assembly's
-/// OWN, `ordinal + 1` = the reference at that ordinal in the build's reference list (the ARM
-/// encoding). Matched by TOP BYTE, which no other target can wear: an `EXTERN_SYMBOL_FLAG` /
+/// OWN, `ordinal + 1` = the reference at that ordinal in the build's reference list, and with
+/// [`TYPE_STATICS_PAYLOAD`] a constructed type's (the ARM encoding). Matched by TOP BYTE, which no other target can wear: an `EXTERN_SYMBOL_FLAG` /
 /// `DESC_SYMBOL_FLAG` target's own flag bit puts it far above, and a plain function index far
 /// below.
 const STATICS_BASE_SYMBOL_FLAG: u32 = 0x1000_0000;
@@ -1822,6 +1823,13 @@ fn lower_object_relocatable(
         .collect();
     let region_name = statics.map(AssemblyStatics::region_symbol);
     let smstat_name = statics.map(AssemblyStatics::record_symbol);
+    let type_regions = NamedTypeRegions::new(
+        statics,
+        desc_relocs
+            .iter()
+            .filter(|&&(_, target, _)| target >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24)
+            .filter_map(|&(_, target, _)| type_statics_place(target & 0x00ff_ffff)),
+    );
     let mut symbols: Vec<lamella_elf::Symbol> = (0..program.len())
         .map(|i| {
             let end = offsets.get(i + 1).copied().unwrap_or(code_end);
@@ -1931,7 +1939,7 @@ fn lower_object_relocatable(
             continue;
         }
         let payload = target & 0x00ff_ffff;
-        if payload == 0 {
+        if payload == 0 || type_statics_place(payload).is_some() {
             continue;
         }
         let ordinal = payload - 1;
@@ -1952,6 +1960,7 @@ fn lower_object_relocatable(
         });
         ref_statics_index.insert(ordinal, index);
     }
+    let type_region_index = type_regions.add_symbols(&mut symbols);
     let eh_tag_index = desc_relocs
         .iter()
         .any(|&(_, target, _)| target == EH_TAG_SYMBOL_FLAG)
@@ -2013,13 +2022,15 @@ fn lower_object_relocatable(
                 addend,
             )
         } else if target >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24 {
-            match target & 0x00ff_ffff {
-                0 => (
+            let payload = target & 0x00ff_ffff;
+            match (payload, type_statics_place(payload)) {
+                (0, _) => (
                     statics_index
                         .expect("a statics-flagged relocation requires a threaded statics region"),
                     addend,
                 ),
-                payload => (ref_statics_index[&(payload - 1)], addend),
+                (_, Some(place)) => (type_region_index[&place], addend),
+                (payload, None) => (ref_statics_index[&(payload - 1)], addend),
             }
         } else {
             (target, addend)
@@ -2093,6 +2104,13 @@ fn lower_object_relocatable(
             addend: 0,
         });
     }
+    type_regions.add_records(
+        &type_region_index,
+        lamella_elf::riscv::R_RISCV_32,
+        &mut text,
+        &mut symbols,
+        &mut relocations,
+    );
     let dispatch_records = crate::dispatch::record_names(&program, names, descriptors, qualifiers);
     symbols.extend(
         dispatch_records
@@ -2364,7 +2382,7 @@ fn lower_function_body(
     let has_statics = relocate
         && func.blocks.iter().any(|b| {
             b.insts.iter().any(|(_, i)| {
-                matches!(i, Inst::StaticLoad { .. } | Inst::StaticStore { .. })
+                matches!(i, Inst::StaticLoad { .. } | Inst::StaticStore { .. } | Inst::StaticAddr { .. })
             })
         });
     let has_homeless_ref = relocate
@@ -5350,8 +5368,10 @@ fn emit_descriptors(
 /// the linker's RAM-window placement and any `--gc-sections` re-layout stay authoritative.
 /// A REFERENCE-owned static (`StaticOwner::Reference`) addresses the OWNER's region -- the same
 /// `__lamella_statics_<ownerhash>` symbol the owner's own object defines, at the owner's dense
-/// slot -- so one placed region serves both sides of the link. It exists only on the object path;
-/// the flat path has no second region to name, so it rejects there.
+/// slot -- so one placed region serves both sides of the link. A constructed type's static
+/// (`StaticOwner::Constructed`) addresses the type's own region, which every object that uses the type
+/// names alike. Both exist only on the object path; the flat path has no second region to name, so it
+/// rejects there.
 /// `tmp` must differ from `dst`; both are caller-scratch at the call sites.
 fn emit_static_addr(
     enc: &mut Encoder,
@@ -5368,7 +5388,7 @@ fn emit_static_addr(
                 enc.li(dst, (STATIC_FIELD_BASE + offset) as i32);
                 Ok(())
             }
-            StaticOwner::Reference(_) => Err(LowerError::Unsupported),
+            StaticOwner::Reference(_) | StaticOwner::Constructed(_) => Err(LowerError::Unsupported),
         };
     }
     let key = match owner {
@@ -5389,6 +5409,10 @@ fn emit_static_addr(
                 offset as i32,
             )
         }
+        StaticOwner::Constructed(place) => (
+            STATICS_BASE_SYMBOL_FLAG | TYPE_STATICS_PAYLOAD | u32::from(*place),
+            offset as i32,
+        ),
     };
     let word = match statics_ptr_pool.iter().find(|(k, _)| *k == key) {
         Some((_, l)) => *l,
@@ -6468,9 +6492,11 @@ mod tests {
         };
         assert!(lamella_ir::verify(&func).is_ok());
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: "deadbeef".into(),
             region_bytes: 12,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let obj = lower_object_profile_statics(
             &[func],
@@ -6521,9 +6547,11 @@ mod tests {
         };
         assert!(lamella_ir::verify(&func).is_ok());
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: "0badf00d".into(),
             region_bytes: 4,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let obj = lower_object_profile_statics_references(
             &[func],
@@ -6947,12 +6975,14 @@ mod tests {
     #[test]
     fn statics_rows_emit_the_mode2_record() {
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("0badf00d"),
             region_bytes: 12,
             roots: vec![
                 STACKMAP_KIND_MANAGED_PTR << 14,
                 2 | (STACKMAP_KIND_OBJECT_REF << 14),
             ],
+            unrecorded: None,
         };
         let obj = lamella_elf::read_object(
             &lower_object_profile_statics(

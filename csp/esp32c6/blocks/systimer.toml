@@ -1,0 +1,31 @@
+# BLOCK layout: the ESP32-C6 system timer, the part of it that reads UNIT0's count. A driver times its
+# waits against it. The firmware starts the unit at boot. Offsets are instance-base-relative; the base
+# lives in ../instances.toml.
+
+[table]
+kind = "block"
+family = "esp32c6"
+block = "systimer"
+sources = ["ESP32-C6 TRM v1.2 ch 13 (System Timer)", "espressif/svd esp32c6.svd (bit positions)"]
+notes = [
+    "The count is 52 bits wide and rises 16 times a microsecond on average, from the 40 MHz crystal through a fractional divider (13.3).",
+    "It is read in three steps: write UPDATE, wait for VALUE_VALID, then read the two halves (13.5.1).",
+]
+
+[registers.UNIT0_OP]
+offset = 0x4
+width = 32
+fields = { VALUE_VALID = [29, 1], UPDATE = [30, 1] }
+
+[registers.UNIT0_VALUE_HI]
+offset = 0x40
+width = 32
+fields = { VALUE = [0, 20] }
+
+[registers.UNIT0_VALUE_LO]
+offset = 0x44
+width = 32
+fields = { VALUE = [0, 32] }
+
+[constants]
+TICKS_PER_US = 16

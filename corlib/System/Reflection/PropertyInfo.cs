@@ -9,9 +9,11 @@ namespace System.Reflection
         private MethodInfo _setter;
         private Type _propertyType;
         private Type _declaringType;
+        private Type _askedOf;
 
-        internal PropertyInfo(MethodInfo getter, MethodInfo setter)
+        internal PropertyInfo(Type askedOf, MethodInfo getter, MethodInfo setter)
         {
+            _askedOf = askedOf;
             MethodInfo accessor = (object)getter != null ? getter : setter;
             _name = accessor.Name.Substring(4);
             _getter = getter;
@@ -91,6 +93,28 @@ namespace System.Reflection
             }
             _setter.Invoke(obj, args);
         }
+
+        /// <summary>Whether <paramref name="obj"/> is the same property, found through the same type.</summary>
+        /// <param name="obj">The object to compare with this property.</param>
+        /// <returns>True when both are one property of one type.</returns>
+        public override bool Equals(object obj)
+        {
+            PropertyInfo other = obj as PropertyInfo;
+            return (object)other != null && (object)_getter == (object)other._getter && (object)_setter == (object)other._setter
+                && _askedOf.Equals(other._askedOf);
+        }
+
+        /// <summary>A hash code for the property, equal for equal properties.</summary>
+        /// <returns>The hash code.</returns>
+        public override int GetHashCode() { return _name.GetHashCode(); }
+
+#if LAMELLA_SURFACE_NETFX_4_0
+        /// <summary>Whether two references are to the same property, or both are null.</summary>
+        public static bool operator ==(PropertyInfo left, PropertyInfo right) { return Same(left, right); }
+
+        /// <summary>Whether two references are to different properties, or one of them is null.</summary>
+        public static bool operator !=(PropertyInfo left, PropertyInfo right) { return !Same(left, right); }
+#endif
     }
 }
 #endif

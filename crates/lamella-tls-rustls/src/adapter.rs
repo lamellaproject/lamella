@@ -15,8 +15,8 @@ use rustls::{
 };
 
 use crate::{
-    AllocateBuffer, Area, Device, HandshakeKind, NamedGroup, RSA_CLIENT_KEYS, RootLookup,
-    SelectArea,
+    AllocateBuffer, Area, Device, HandshakeKind, NamedGroup, RSA_CLIENT_KEYS, RecordQueues,
+    RootLookup, SelectArea,
     client::{Client, Platform, Settings, State},
     memory::Memory,
     trust::{Pin, Trust},
@@ -71,6 +71,7 @@ impl RustlsDevice {
                 clock: Clock::new(clock),
                 lookup: None,
                 crypto: memory.private(|| Arc::new(device.provider())),
+                queues: RecordQueues::LONGEST,
             },
             clock_policy: ClockPolicy::Require,
             versions: TlsVersionRange::default(),
@@ -82,6 +83,13 @@ impl RustlsDevice {
     /// Resolve bundled issuers on demand at verification time.
     pub fn set_system_roots(&mut self, lookup: RootLookup) {
         self.platform.lookup = Some(lookup);
+    }
+
+    /// Size the queues of each session started after this call. Without a
+    /// call, a session has room for every handshake message that rustls
+    /// accepts.
+    pub fn set_record_queues(&mut self, queues: RecordQueues) {
+        self.platform.queues = queues;
     }
 
     /// Select how new sessions handle certificate validity windows.

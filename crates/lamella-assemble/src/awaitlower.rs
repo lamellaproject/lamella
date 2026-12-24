@@ -2329,7 +2329,13 @@ impl Rewriter<'_> {
     ) -> Result<BoundExpr, EmitError> {
         let mut temps = Vec::with_capacity(spilled.len());
         for operand in spilled {
-            if matches!(operand.kind, BoundExprKind::Ref { .. }) {
+            if let BoundExprKind::Ref { operand: place, .. } = &operand.kind {
+                // An address cannot be kept across an await. The variable that it points to is a field of the
+                // machine or a static field, so its address is taken again where it is used.
+                if self.is_fixed_variable(place) {
+                    temps.push(operand.kind.clone());
+                    continue;
+                }
                 return Err(EmitError::Unsupported(
                     "an await beside an address the compiler holds is not lowered yet",
                 ));
@@ -2341,6 +2347,20 @@ impl Rewriter<'_> {
             });
         }
         Ok(with_temps(value, &temps))
+    }
+
+    /// Whether `place` is one variable however often it is named: a local, `this`, a static field, or a field of
+    /// such a structure.
+    fn is_fixed_variable(&self, place: &BoundExpr) -> bool {
+        match &place.kind {
+            BoundExprKind::Local(_) | BoundExprKind::This => true,
+            BoundExprKind::FieldAccess { receiver, field: Some(field), .. } => {
+                field.is_static
+                    || matches!(receiver.kind, BoundExprKind::This)
+                    || self.binder.is_value_type(&receiver.ty) && self.is_fixed_variable(receiver)
+            }
+            _ => false,
+        }
     }
 
     /// A switch expression with an await in an arm: each arm is an `if` around its own awaits, and the one that runs
@@ -2856,19 +2876,28 @@ fn is_null(value: BoundExpr) -> BoundExpr {
 /// A sequence's `value` with each of its temporaries replaced by the expression in `temps` that keeps it. A nested
 /// sequence's operands may name them too; its value names its own.
 fn with_temps(value: &BoundExpr, temps: &[BoundExprKind]) -> BoundExpr {
-    map_expr(value, &mut |node| match &node.kind {
-        BoundExprKind::Temp(index) => temps.get(*index as usize).map(|kept| BoundExpr {
-            kind: kept.clone(),
-            ty: node.ty.clone(),
-        }),
-        BoundExprKind::Sequence { spilled, value } => Some(BoundExpr {
-            kind: BoundExprKind::Sequence {
-                spilled: spilled.iter().map(|operand| with_temps(operand, temps)).collect(),
-                value: value.clone(),
-            },
-            ty: node.ty.clone(),
-        }),
-        _ => None,
+    map_expr(value, &mut |node| {
+        // The variable behind an address that was kept is that variable itself.
+        if let BoundExprKind::Dereference { operand } = &node.kind
+            && let BoundExprKind::Temp(index) = operand.kind
+            && let Some(BoundExprKind::Ref { operand: place, .. }) = temps.get(index as usize)
+        {
+            return Some((**place).clone());
+        }
+        match &node.kind {
+            BoundExprKind::Temp(index) => temps.get(*index as usize).map(|kept| BoundExpr {
+                kind: kept.clone(),
+                ty: node.ty.clone(),
+            }),
+            BoundExprKind::Sequence { spilled, value } => Some(BoundExpr {
+                kind: BoundExprKind::Sequence {
+                    spilled: spilled.iter().map(|operand| with_temps(operand, temps)).collect(),
+                    value: value.clone(),
+                },
+                ty: node.ty.clone(),
+            }),
+            _ => None,
+        }
     })
 }
 

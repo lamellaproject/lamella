@@ -285,19 +285,4 @@ impl Binder {
             instantiation: None,
         }
     }
-
-    /// Interface calls on a generic enumerator must address its original storage (25.7.3).
-    /// Recognizing the pattern does not authorize lowering those calls through boxed copies.
-    pub(crate) fn foreach_needs_generic_interface_calls(
-        &self,
-        enumerator: &TypeSymbol,
-        move_next: &MethodReference,
-        current: &MethodReference,
-    ) -> bool {
-        self.is_bare_type_parameter(enumerator)
-            && [move_next, current].iter().any(|method| {
-                self.type_info_of(&method.declaring_type)
-                    .is_some_and(|info| info.kind == TypeKind::Interface)
-            })
-    }
 }

@@ -65,6 +65,8 @@
 //! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
 //!        --target thumbv8m.main-none-eabihf
 //!        --features serve,rp2350,usb,pico-plus-2-w,tls-rustls-rsa-client-keys
+//! Build: cargo build -p lamella-serve-rp2350 --bin rp2350-csharp-interpreter --profile flash-speed
+//!        --target thumbv8m.main-none-eabi --features serve,rp2350,usb,cyw43,tls-rustls
 //! The fourth is the Pimoroni Pico Plus 2 W: the third's radio and serve, with that board's own
 //! board file and identity. The fifth is the Pimoroni Pico Plus 2: the Pico 2's firmware, with no
 //! radio, and likewise that board's own board file and identity. Each build's deploy window runs
@@ -92,10 +94,13 @@
 //! PSRAM, the Adafruit Metro RP2350, with and without PSRAM, and the SparkFun IoT RedBoard - RP2350.
 //! The LiPo 2 XL W's runs its radio, which is on the Pico 2 W's four lines. The RedBoard's has no
 //! Wi-Fi: its radio is on GP24, GP36, GP37 and GP38, which the driver does not run.
-//! The last three are the Pico Plus 2 W's with the rustls client: the soft-float build, the hard-float
-//! build, and the hard-float build that also accepts client certificates with RSA keys. No released
-//! firmware accepts those; that build is listed so that a build gate compiles the RSA signing code for
-//! the chip.
+//! The three before the last are the Pico Plus 2 W's with the rustls client: the soft-float build, the
+//! hard-float build, and the hard-float build that also accepts client certificates with RSA keys. No
+//! released firmware accepts those; that build is listed so that a build gate compiles the RSA signing
+//! code for the chip.
+//! The last is the Pico 2 W's released firmware, with the rustls client. That board has no PSRAM, so
+//! the end of its SRAM heap holds the TLS engine's own allocations, its record buffers and its
+//! certificate copies, and each session's record queues are smaller.
 //! The PSRAM of the two Plus 2s, the two LiPo 2s and the RedBoard joins the heap at boot.
 //! With tls-rustls its start holds the TLS engine's record buffers and certificate copies.
 //! The two Adafruit boards with PSRAM run from the flash and the chip's SRAM, since no document of their
@@ -295,9 +300,6 @@ mod rp2350_usb;
 #[cfg(all(target_os = "none", feature = "cyw43"))]
 #[path = "../../../lamella-serve-core/src/rp2350_trng.rs"]
 mod rp2350_trng;
-
-#[cfg(all(feature = "tls-rustls", not(feature = "psram-heap")))]
-compile_error!("The device rustls client requires a board with a PSRAM heap");
 
 #[cfg(all(feature = "tls-rustls", any(target_os = "none", test)))]
 #[path = "../rp2350_tls_heap.rs"]
@@ -1039,13 +1041,18 @@ mod serve {
         static DEVICE: Device =
             Device::new(trng_fill, ExchangeStack::Lent(crate::tls_heap::lend_exchange_stack));
         if !ALLOCATOR.ready() {
+            #[cfg(feature = "psram-heap")]
             narrate("[lamella] TLS unavailable because PSRAM is unavailable");
+            #[cfg(not(feature = "psram-heap"))]
+            narrate("[lamella] TLS unavailable because the heap has no room to keep for it");
             return;
         }
         vm.set_wall_clock_sink(tls_clock_set);
         let mut client = RustlsDevice::with_allocator(
             &DEVICE, tls_clock_now, |area| ALLOCATOR.select(area), tls_buffer,
         );
+        #[cfg(not(feature = "psram-heap"))]
+        client.set_record_queues(crate::tls_heap::SRAM_QUEUES);
         client.set_system_roots(|issuer, index| lamella_tls_roots::roots_for_issuer(issuer).nth(index));
         vm.set_tls_backend(alloc::boxed::Box::new(client));
     }
@@ -1058,8 +1065,14 @@ mod serve {
         write_register(SCB_VTOR, 0x1000_0000);
         guard_stack();
         let (start, bytes) = heap();
+        #[cfg(not(all(feature = "tls-rustls", not(feature = "psram-heap"))))]
         unsafe {
             ALLOCATOR.init(start, bytes);
+        }
+        // A board without PSRAM keeps the end of its SRAM heap for the rustls client.
+        #[cfg(all(feature = "tls-rustls", not(feature = "psram-heap")))]
+        unsafe {
+            ALLOCATOR.init_without_psram(start, bytes);
         }
         #[cfg(feature = "usb")]
         rp2350_usb::detach_at_boot();
@@ -1161,7 +1174,7 @@ mod serve {
                 match lamella_runner::load_deployed(artifact, resident_corlib()) {
                     Ok((module, entry)) => {
                         narrate("[lamella] running the deployed artifact");
-                        let _ = run_deployed_with(&mut transport, &module, entry, &mut configure_vm);
+                        let _ = run_deployed_with(&mut transport, &flash, &module, entry, &mut configure_vm);
                         crate::rp2350_pin_events::disarm_every_pin();
                         radio_at_program_end(&transport);
                     }

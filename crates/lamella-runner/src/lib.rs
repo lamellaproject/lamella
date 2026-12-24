@@ -944,9 +944,11 @@ static RESIDENT_SURFACE_HI: core::sync::atomic::AtomicU32 = core::sync::atomic::
 
 /// Records the resident corlib a serve path was handed, so the advertisement can describe it.
 ///
-/// Called at the entry of every serve path that answers a `HELLO`, which is what makes the identity
-/// correct on the FIRST frame of a session -- a `HELLO` is often the first frame, and an identity that
-/// gained the corlib only afterwards would advertise two different surfaces for one firmware.
+/// Called by everything that answers a `HELLO`, before it answers: at the entry of every serve path, and
+/// in the run of a stored program ([`run_deployed_with`]), because a host that takes the board back from
+/// that program sends its `HELLO` before any serve path has run. A `HELLO` is often the first frame, and
+/// an identity that gained the corlib only afterwards would advertise two different surfaces for one
+/// firmware.
 ///
 /// The metadata is read HERE rather than where the identity is built, because this is the one place
 /// that holds the bytes and it runs once: a `HELLO` is answered on the reclaim path with a host
@@ -1123,17 +1125,12 @@ pub fn set_board_identity(product_model: u16, chip_idcode: u32, chip_devid: u32)
 /// [`serve_caps`] plus the deploy tier's extras: a target with a persistent image region
 /// also debugs it in place ([`debug::DBG_ATTACH`]), and -- when the firmware declared a live
 /// window ([`set_live_window`]) -- answers the LIVE agent's memory ops while a deployed app runs.
+/// `keeps_deploys` is the sink's own word on whether it keeps one ([`FlashSink::keeps_deploys`]).
 ///
 /// The live bit is conditional on the window because the bit is a promise a host acts on: a
 /// firmware that carries the code but declares no window would refuse every request it advertised.
 #[cfg(feature = "baked-image")]
-fn deploy_caps() -> lamella_wire::Capabilities {
-    deploy_caps_for(true)
-}
-
-/// [`deploy_caps`] for a sink that keeps deploys or not ([`FlashSink::keeps_deploys`]).
-#[cfg(feature = "baked-image")]
-fn deploy_caps_for(keeps_deploys: bool) -> lamella_wire::Capabilities {
+fn deploy_caps(keeps_deploys: bool) -> lamella_wire::Capabilities {
     deploy_caps_with(serve_caps(), live_window().1, keeps_deploys)
 }
 
@@ -3170,7 +3167,7 @@ fn serve_deploy_frame(
         transport.send(lamella_wire::msg::ERROR, frame.seq, &refusal)?;
         return Ok(Served::Handled);
     }
-    let caps = deploy_caps_for(keeps_deploys);
+    let caps = deploy_caps(keeps_deploys);
     match frame.msg_type {
         deploy::DEPLOY_PE | deploy::DEPLOY_IMAGE | deploy::DEPLOY_BUNDLE => {
             let payload = &frame.payload;
@@ -3349,7 +3346,7 @@ fn serve_extended_frame(
 /// advertises: the deploy set (incl. `DEBUG_ATTACH`) plus `REPL_RUN`, in one `HELLO_ACK`.
 #[cfg(all(feature = "baked-image", feature = "repl-session"))]
 fn deploy_repl_caps() -> lamella_wire::Capabilities {
-    lamella_wire::Capabilities(deploy_caps().0 | lamella_wire::Capabilities::REPL_RUN)
+    lamella_wire::Capabilities(deploy_caps(true).0 | lamella_wire::Capabilities::REPL_RUN)
 }
 
 /// Serve one pending frame on a target that is BOTH deploy-capable and session-capable, holding
@@ -3403,15 +3400,22 @@ pub fn serve_one_deploy_repl_with(
 /// completed run returns [`Deployed::Completed`]; a `HELLO` returns [`Deployed::Interrupted`]
 /// (acknowledged), and the firmware then serves the host's next command.
 ///
+/// `flash` is the store that the firmware serves from. The `HELLO` is answered as the serve answers one:
+/// with the resident class library that the store names ([`FlashSink::resident_corlib`]), whether or not
+/// the program was loaded against it, and with a promise of deploys when the store keeps them
+/// ([`FlashSink::keeps_deploys`]). The answer goes out when the program has ended and its memory is
+/// free, behind the last of the program's output.
+///
 /// # Errors
 /// Propagates a [`TransportError`] from the carrier.
 #[cfg(feature = "baked-image")]
 pub fn run_deployed(
     transport: &mut impl Transport,
+    flash: &impl FlashSink,
     module: &lamella_cil_runtime::Module,
     entry: lamella_cil_runtime::MethodId,
 ) -> Result<Deployed, TransportError> {
-    run_deployed_with(transport, module, entry, &mut |_vm| {})
+    run_deployed_with(transport, flash, module, entry, &mut |_vm| {})
 }
 
 /// [`run_deployed`] with the firmware's [`Vm`]-configure hook (see [`run_image_with`]):
@@ -3422,6 +3426,7 @@ pub fn run_deployed(
 #[cfg(feature = "baked-image")]
 pub fn run_deployed_with(
     transport: &mut impl Transport,
+    flash: &impl FlashSink,
     module: &lamella_cil_runtime::Module,
     entry: lamella_cil_runtime::MethodId,
     configure: &mut dyn FnMut(&mut Vm),
@@ -3440,6 +3445,7 @@ pub fn run_deployed_with(
     };
     let mut carrier: Result<(), TransportError> = Ok(());
     let mut aborted = None;
+    let mut hello = None;
     let args = lamella_cil_runtime::entry_args(module, &mut vm, entry);
     let outcome = lamella_cil_runtime::run_interruptible(module, &mut vm, entry, args, &mut |vm| {
         if let Err(error) = stream_output(transport, vm) {
@@ -3454,7 +3460,11 @@ pub fn run_deployed_with(
                 return false;
             }
         };
-        match serve_mid_run(transport, &frame, deploy_caps()) {
+        if frame.msg_type == lamella_wire::msg::HELLO {
+            hello = Some(frame);
+            return false;
+        }
+        match serve_mid_run(transport, &frame, deploy_caps(flash.keeps_deploys())) {
             Ok(MidRun::KeepGoing) => true,
             Ok(MidRun::TakenBack) => false,
             Ok(MidRun::Aborted(seq)) => {
@@ -3471,6 +3481,13 @@ pub fn run_deployed_with(
     stream_output(transport, &mut vm)?;
     if let Some(seq) = aborted {
         send_stopped(transport, seq, debug::reason::ABORTED, (0, 0), None)?;
+        return Ok(Deployed::Interrupted);
+    }
+    if let Some(hello) = hello {
+        drop(outcome);
+        drop(vm);
+        note_resident_corlib(flash.resident_corlib());
+        hello_reply_caps(transport, &hello, deploy_caps(flash.keeps_deploys()))?;
         return Ok(Deployed::Interrupted);
     }
     match outcome {
@@ -4035,6 +4052,8 @@ pub fn serve_one_repl(
     let Some(frame) = transport.poll()? else {
         return Ok(false);
     };
+    #[cfg(feature = "baked-image")]
+    note_resident_corlib(corlib);
     serve_repl_frame(transport, frame, session, corlib, configure, load)?;
     Ok(true)
 }

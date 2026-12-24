@@ -13,7 +13,7 @@ use crate::symbols::{
 };
 use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use lamella_syntax::ast::{
@@ -43,7 +43,7 @@ pub fn collect_model(unit: &CompilationUnit) -> Model {
 pub fn collect_into(model: &mut Model, unit: &CompilationUnit) {
     collect_declared(model, unit);
     model.source_units += 1;
-    model.add_global_usings(&unit.global_usings);
+    model.add_scoped_global_usings(unit);
     model.link_nested_type_parameters();
 }
 
@@ -64,6 +64,29 @@ pub fn collect_types(unit: &CompilationUnit) -> TypeTable {
     collect_model(unit).type_table()
 }
 
+// Inside its enclosing type, an enum member has the enum type constructed
+// with the enclosing parameters (ECMA-334 4th ed 25.1.11, Nested types in
+// generic classes).
+fn enum_literal_type(
+    namespace: &str,
+    name: &str,
+    enclosing: &[TypeParameterSymbol],
+) -> TypeSymbol {
+    match named_symbol(namespace, name) {
+        TypeSymbol::Named(definition) if !enclosing.is_empty() => TypeSymbol::Instantiation {
+            definition,
+            arguments: enclosing.iter().map(TypeParameterSymbol::as_type).collect(),
+        },
+        ty => ty,
+    }
+}
+
+fn record_declaration_modifiers(info: &mut TypeInfo, declaration: &TypeDecl) {
+    info.is_static_class = info.kind == TypeKind::Class
+        && declaration.modifiers.contains(&Modifier::Static);
+    info.is_private_protected = crate::program::is_private_protected(&declaration.modifiers);
+}
+
 fn collect_namespace_member(
     member: &NamespaceMember,
     namespace: &str,
@@ -80,6 +103,7 @@ fn collect_namespace_member(
         }
         NamespaceMember::Type(declaration) => {
             let mut info = type_info(namespace, declaration, model.language_version, model.source_units);
+            record_declaration_modifiers(&mut info, declaration);
             let mut parameters = enclosing_parameters.to_vec();
             parameters.extend_from_slice(&info.type_parameters);
             bind_collected_parameters(&mut info, &parameters);
@@ -92,16 +116,24 @@ fn collect_namespace_member(
                 }
             }
             model.insert_type_part(info, Some((model.source_units, declaration.span.start)));
+            if declaration.modifiers.contains(&Modifier::Partial) {
+                let kinds = model.partial_kinds.entry(declared_full_name(namespace, declaration)).or_default();
+                let kind = crate::symbols::NestedTypeKind::of(declaration);
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
             collect_nested_types(declaration, namespace, &parameters, model);
         }
         NamespaceMember::Enum(declaration) => {
             let mut info = TypeInfo::new(namespace, &declaration.name, TypeKind::Enum);
             info.accessibility = accessibility_of(&declaration.modifiers);
+            info.is_private_protected = crate::program::is_private_protected(&declaration.modifiers);
             info.is_sealed = true;
             let enum_base = named_symbol("System", "Enum");
             info.bases.push(enum_base.clone());
             info.base = Some(enum_base);
-            let enum_ty = named_symbol(namespace, &declaration.name);
+            let enum_ty = enum_literal_type(namespace, &declaration.name, enclosing_parameters);
             let numbering = enum_member_numbering(&declaration.members);
             for (member, (_, value)) in declaration.members.iter().zip(numbering) {
                 info.fields.push(FieldSymbol {
@@ -126,6 +158,7 @@ fn collect_namespace_member(
             info.type_parameter_constraints =
                 constraints_by_parameter(&info.type_parameters, &declaration.constraints);
             info.accessibility = accessibility_of(&declaration.modifiers);
+            info.is_private_protected = crate::program::is_private_protected(&declaration.modifiers);
             // Delegate types are implicitly sealed (ECMA-334 2nd ed 22.1, 4th ed 22.1,
             // C# 3.0 spec, 15.1, C# 4.0 spec, 15.1, ECMA-334 5th ed 20.2,
             // 6th ed 19.2, and 7th ed 20.2).
@@ -184,16 +217,6 @@ fn collect_nested_types(
             collect_namespace_member(nested, &enclosing_full, parameters, model);
             if let Some(name) = nested_member_name(nested) {
                 model.set_enclosing(&enclosing_full, &name, &enclosing_full);
-                if let NamespaceMember::Type(ty) = nested.as_ref()
-                    && ty.modifiers.contains(&Modifier::Partial)
-                {
-                    let key = qualified_type_name(&enclosing_full, &name);
-                    let kinds = model.nested_partial_kinds.entry(key).or_default();
-                    let kind = crate::symbols::NestedTypeKind::of(ty);
-                    if !kinds.contains(&kind) {
-                        kinds.push(kind);
-                    }
-                }
             }
         }
     }
@@ -279,6 +302,36 @@ fn nested_member_name(member: &NamespaceMember) -> Option<alloc::string::String>
     }
 }
 
+// Reference loading needs the source names before the declaration pass
+// can bind any members. Use the same keys that pass will insert.
+pub(crate) fn source_type_names(units: &[CompilationUnit]) -> BTreeSet<String> {
+    fn visit_source_names(member: &NamespaceMember, scope: &str, names: &mut BTreeSet<String>) {
+        if let NamespaceMember::Namespace(ns) = member {
+            let path = join_namespace(scope, &ns.name);
+            for child in &ns.members {
+                visit_source_names(child, &path, names);
+            }
+        } else if let Some(name) = nested_member_name(member) {
+            let full = qualified_type_name(scope, &name);
+            if let NamespaceMember::Type(ty) = member {
+                for child in &ty.members {
+                    if let Member::NestedType(nested) = child {
+                        visit_source_names(nested, &full, names);
+                    }
+                }
+            }
+            names.insert(full);
+        }
+    }
+    let mut names = BTreeSet::new();
+    for unit in units {
+        for member in &unit.members {
+            visit_source_names(member, "", &mut names);
+        }
+    }
+    names
+}
+
 /// A declaration's own full name IN THE MODEL'S KEY SPACE: its namespace joined to its metadata
 /// name, so `class Box<T>` is `` Box`1 `` and not `Box` ([`declared_type_name`]). The string form
 /// of the symbol every consumer looks the declaration up by, and the scope its nested types and
@@ -339,7 +392,7 @@ pub(crate) fn qualified_type_name(namespace: &str, name: &str) -> alloc::string:
 /// Initializers needing other declarations remain unresolved until [`resolve_constants`].
 fn const_field_literal(binder: &mut Binder, expr: &Expr, target: &TypeSymbol) -> Option<Literal> {
     let diagnostics_before = binder.diagnostics().len();
-    let value = binder.bind_expression(expr);
+    let value = binder.bind_constant_initializer(expr, target);
     if binder.diagnostics()[diagnostics_before..].iter().any(|diagnostic| {
         diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
     }) || !binder.assignable(&value, target) {
@@ -809,8 +862,162 @@ pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
     for (index, unit) in units.iter().enumerate() {
         binder.set_source_unit(index);
         constant_namespace(&mut binder, &unit.usings, &unit.members, "", ConstantStep::Defaults);
+        if unit.members.iter().any(contains_fixed_buffer) {
+            resolve_buffer_declarations(&mut binder, &unit.usings, &unit.members, "");
+        }
     }
     *model = binder.into_model();
+}
+
+/// Reserve the storage name even for an invalid buffer. Using the declared
+/// element type here would make a buffer of its own containing struct look
+/// like a recursive field.
+fn collect_buffer_field(
+    namespace: &str,
+    declaration: &TypeDecl,
+    member: &Member,
+    name: &str,
+    field_ty: &TypeSymbol,
+) -> TypeSymbol {
+    if matches!(member, Member::Field { buffer: Some(_), .. }) {
+        named_symbol(&declared_full_name(namespace, declaration), &buffer_storage_name(name))
+    } else {
+        field_ty.clone()
+    }
+}
+
+fn buffer_storage_name(name: &str) -> String {
+    alloc::format!("<{name}>e__FixedBuffer")
+}
+
+fn contains_fixed_buffer(member: &NamespaceMember) -> bool {
+    match member {
+        NamespaceMember::Namespace(ns) => ns.members.iter().any(contains_fixed_buffer),
+        NamespaceMember::Type(ty) => ty.members.iter().any(|member| match member {
+            Member::Field { buffer: Some(_), .. } => true,
+            Member::NestedType(inner) => contains_fixed_buffer(inner),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Each part of a type resolves its element names and lengths under its own
+/// imports. The constants of every part are available by this point.
+fn resolve_buffer_declarations(
+    binder: &mut Binder,
+    usings: &[UsingDirective],
+    members: &[NamespaceMember],
+    namespace: &str,
+) {
+    let scope = binder.import_scope();
+    for using in usings {
+        binder.import_using_in_namespace(&using.kind, namespace);
+    }
+    binder.enter_lookup_namespace(namespace);
+    for member in members {
+        match member {
+            NamespaceMember::Namespace(ns) => {
+                let inner = join_namespace(namespace, &ns.name);
+                resolve_buffer_declarations(binder, &ns.usings, &ns.members, &inner);
+            }
+            NamespaceMember::Type(ty) => resolve_buffer_member(binder, namespace, ty),
+            _ => {}
+        }
+    }
+    binder.restore_import_scope(scope);
+}
+
+fn resolve_buffer_member(binder: &mut Binder, namespace: &str, declaration: &TypeDecl) {
+    let type_name = declared_type_name(declaration);
+    let enclosing = named_symbol(namespace, &type_name);
+    let parameters = binder.enter_declared_type_parameters(
+        &enclosing, &declaration.type_parameters, &declaration.constraints,
+    );
+    for member in &declaration.members {
+        match member {
+            Member::Field { buffer: Some(buffer), ty, declarators, .. } => {
+                let Some((element, width)) = binder.resolve_buffer_element(&enclosing, ty) else {
+                    continue;
+                };
+                for (item, size) in declarators.iter().zip(&buffer.sizes) {
+                    if let Some(length) = binder.evaluate_buffer_length(
+                        &enclosing, &item.name, size, Some((element, width)),
+                    ) {
+                        let layout = crate::symbols::FixedBufferInfo {
+                            element, length, byte_size: length * width,
+                        };
+                        register_buffer_storage(
+                            binder.model_mut(), namespace, &type_name, &item.name, layout,
+                        );
+                    }
+                }
+            }
+            Member::NestedType(nested) => {
+                if let NamespaceMember::Type(inner) = nested.as_ref() {
+                    let full = qualified_type_name(namespace, &type_name);
+                    resolve_buffer_member(binder, &full, inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    binder.exit_type_parameters(parameters);
+}
+
+/// The first field supplies the element address and alignment. The layout
+/// supplies the space for the remaining elements, which follow in sequence
+/// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+fn register_buffer_storage(
+    model: &mut Model,
+    namespace: &str,
+    type_name: &str,
+    name: &str,
+    layout: crate::symbols::FixedBufferInfo,
+) {
+    let Some(owner) = model.get_mut(namespace, type_name) else { return };
+    let storage_name = buffer_storage_name(name);
+    let Some(field) = owner.fields.iter_mut().find(|field| {
+        &*field.name == name && match &field.ty {
+            TypeSymbol::Named(parts) | TypeSymbol::Instantiation { definition: parts, .. } => {
+                parts.last().is_some_and(|part| **part == storage_name)
+            }
+            _ => false,
+        }
+    }) else { return };
+    // The enclosing name comes from the declaration. A namespace alias in
+    // the source may have changed the provisional field type during lookup.
+    let full = qualified_type_name(namespace, type_name);
+    let mut storage = TypeInfo::new(&full, &storage_name, TypeKind::Struct);
+    let definition: Box<[Box<str>]> = full.split('.').map(Box::from)
+        .chain(core::iter::once(storage.name.clone())).collect();
+    storage.enclosing = Some(full.into());
+    storage.is_sealed = true;
+    storage.type_parameters = owner.type_parameters.clone();
+    storage.type_parameter_constraints = owner.type_parameter_constraints.clone();
+    let base = named_symbol("System", "ValueType");
+    storage.bases.push(base.clone());
+    storage.base = Some(base);
+    storage.fields.push(FieldSymbol {
+        name: "FixedElementField".into(),
+        ty: TypeSymbol::Special(layout.element),
+        is_static: false,
+        is_readonly: false,
+        is_volatile: false,
+        accessibility: Accessibility::Public,
+        constant: None,
+        is_required: false,
+    });
+    field.ty = if owner.type_parameters.is_empty() {
+        TypeSymbol::Named(definition.clone())
+    } else {
+        TypeSymbol::Instantiation {
+            definition: definition.clone(),
+            arguments: owner.type_parameters.iter().map(TypeParameterSymbol::as_type).collect(),
+        }
+    };
+    model.fixed_buffers.insert(definition, layout);
+    model.insert(storage);
 }
 
 /// What one walk over the declarations does in [`resolve_constants`].
@@ -1662,6 +1869,115 @@ fn writes_accessibility(modifiers: &[Modifier]) -> bool {
     })
 }
 
+fn source_method_parameter_infos(parameters: &[Parameter]) -> Vec<crate::symbols::ParameterInfo> {
+    let mut info = crate::bind::parameter_infos(parameters);
+    if let Some(first) = info.first_mut() {
+        first.is_receiver = parameters[0].receiver.is_some();
+    }
+    info
+}
+
+/// An automatic getter and an accessor covered by a readonly modifier
+/// take a read-only receiver (C# 8.0 proposal, Readonly Instance Members,
+/// Design). An init accessor can write the struct even on a readonly
+/// property (C# 9.0 proposal, Init Only Setters, Readonly structs).
+#[must_use]
+pub fn is_readonly_accessor(
+    modifiers: &[Modifier],
+    accessor: &lamella_syntax::ast::Accessor,
+    automatic_getter: bool,
+) -> bool {
+    !accessor.is_init && (automatic_getter
+        || modifiers.contains(&Modifier::Readonly)
+        || accessor.modifiers.contains(&Modifier::Readonly))
+}
+
+fn record_body_receiver(info: &mut TypeInfo, member: &Member, unit: usize) {
+    use crate::symbols::BodyPermissions;
+    use lamella_syntax::ast::TypeRefKind;
+
+    if info.kind != TypeKind::Struct {
+        return;
+    }
+    let (modifiers, first, second, ty) = match member {
+        Member::Method { modifiers, body: Some(body), .. } => {
+            if modifiers.contains(&Modifier::Readonly) {
+                info.readonly.bodies.insert((unit, body.span.start), BodyPermissions {
+                    receiver: Some(true), result: false,
+                });
+            }
+            return;
+        }
+        Member::Property { modifiers, getter, setter, ty, .. }
+        | Member::Indexer { modifiers, getter, setter, ty, .. } => (modifiers, getter, setter, Some(ty)),
+        Member::Event { modifiers, adder, remover, .. } => (modifiers, adder, remover, None),
+        _ => return,
+    };
+    for (accessor, result_type) in [(first, ty), (second, None)] {
+        let Some(accessor) = accessor else { continue };
+        let Some(body) = &accessor.body else { continue };
+        let receiver = if accessor.is_init {
+            Some(false)
+        } else {
+            is_readonly_accessor(modifiers, accessor, false).then_some(true)
+        };
+        let result = result_type.is_some_and(|ty| {
+            matches!(ty.kind, TypeRefKind::ByRef { is_readonly: true, .. })
+        });
+        if receiver.is_some() || result {
+            info.readonly.bodies.insert((unit, body.span.start), BodyPermissions { receiver, result });
+        }
+    }
+}
+
+fn record_source_readonly(info: &mut TypeInfo, member: &Member, unit: usize) {
+    use crate::symbols::ReadOnlyMember;
+    use lamella_syntax::ast::TypeRefKind;
+
+    record_body_receiver(info, member, unit);
+    let readonly = |ty: &TypeRef| matches!(ty.kind, TypeRefKind::ByRef { is_readonly: true, .. });
+    match member {
+        Member::Method { modifiers, return_type, .. } => {
+            info.record_readonly_method(ReadOnlyMember {
+                receiver: modifiers.contains(&Modifier::Readonly),
+                result: readonly(return_type),
+            });
+        }
+        Member::Property { modifiers, getter, setter, ty, .. } => {
+            let auto = is_auto_property(
+                modifiers, getter.as_ref(), setter.as_ref(), info.kind == TypeKind::Interface,
+            );
+            let get = ReadOnlyMember {
+                receiver: getter.as_ref().is_some_and(|g| is_readonly_accessor(modifiers, g, auto)),
+                result: readonly(ty),
+            };
+            let set = setter.as_ref().is_some_and(|s| is_readonly_accessor(modifiers, s, false));
+            info.record_readonly_property(info.properties.len(), get, set);
+        }
+        Member::Event { modifiers, name, explicit_interface: None, .. }
+            if modifiers.contains(&Modifier::Readonly) =>
+        {
+            info.readonly.events.insert(name.clone());
+        }
+        Member::Indexer { modifiers, getter, setter, ty, .. } => {
+            if let Some(getter) = getter {
+                info.record_readonly_method(ReadOnlyMember {
+                    receiver: is_readonly_accessor(modifiers, getter, false),
+                    result: readonly(ty),
+                });
+            }
+            if let Some(setter) = setter {
+                let index = info.methods.len() + usize::from(getter.is_some());
+                info.record_readonly_method_at(index, ReadOnlyMember {
+                    receiver: is_readonly_accessor(modifiers, setter, false),
+                    result: false,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, unit: usize) -> TypeInfo {
     let mut info = TypeInfo::new(
         namespace,
@@ -1674,6 +1990,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
     info.type_parameter_constraints =
         constraints_by_parameter(&info.type_parameters, &declaration.constraints);
     info.accessibility = accessibility_of(&declaration.modifiers);
+    info.readonly.is_struct = info.kind == TypeKind::Struct && declaration.modifiers.contains(&Modifier::Readonly);
     info.is_partial = declaration
         .modifiers
         .iter()
@@ -1712,6 +2029,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
     prior_consts.set_language_version(version);
     prior_consts.enter_scope();
     for member in &declaration.members {
+        record_source_readonly(&mut info, member, unit);
         match member {
             Member::Field {
                 modifiers,
@@ -1737,7 +2055,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
                     }
                     info.fields.push(FieldSymbol {
                         name: declarator.name.clone(),
-                        ty: field_ty.clone(),
+                        ty: collect_buffer_field(namespace, declaration, member, &declarator.name, &field_ty),
                         is_static,
                         is_readonly: modifiers.iter().any(|m| matches!(m, Modifier::Readonly)),
                         is_volatile: modifiers.iter().any(|m| matches!(m, Modifier::Volatile)),
@@ -1825,7 +2143,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
                 explicit_interface: explicit_interface.as_ref().map(bind_type),
                 return_type: bind_type(return_type),
                 parameters: parameters.iter().map(parameter_symbol).collect(),
-                parameter_info: crate::bind::parameter_infos(parameters),
+                parameter_info: source_method_parameter_infos(parameters),
                 is_static: is_static(modifiers),
                 is_params: has_params_array(parameters),
                 is_vararg: *is_vararg,
@@ -2197,9 +2515,11 @@ fn is_sealed_member(modifiers: &[Modifier]) -> bool {
 }
 
 /// Whether a member declared with `modifiers` in a type of `kind` is abstract: an `abstract`
-/// modifier, or -- implicitly -- any member of an interface (17.2.2 / 20.2).
+/// modifier, or -- implicitly -- any instance member of an interface (17.2.2 / 20.2). A static
+/// member of an interface is abstract only when it says so, as a static abstract member does.
 fn is_abstract_member(modifiers: &[Modifier], kind: TypeKind) -> bool {
-    modifiers.contains(&Modifier::Abstract) || kind == TypeKind::Interface
+    modifiers.contains(&Modifier::Abstract)
+        || (kind == TypeKind::Interface && !modifiers.contains(&Modifier::Static))
 }
 
 /// Returns the accessor's declared accessibility. When the accessor omits a modifier, it

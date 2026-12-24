@@ -254,11 +254,10 @@ const MAX_BLOCK_MS: u64 = 16;
 /// A `Thread.Sleep` anywhere in a deployed program would hang the board outright, and the board would
 /// stop answering its host -- the loudest possible consequence of the quietest possible fault.
 ///
-/// With no live clock it returns at once, which degrades the board to the no-clock-installed
-/// behavior the runtime already defines: the scheduler computes a deadline that has already passed
-/// and the sleep returns immediately. The program runs at the wrong speed, which is bad, and it does
-/// so while remaining reachable, which is what makes it recoverable. `Capabilities::MONOTONIC_CLOCK`
-/// is what says which of the two a host is talking to.
+/// With no live clock it returns at once. The program's own sleep still does not end, because the
+/// interpreter asks the clock again before it wakes a thread. But it serves the link each time round, so
+/// the board stays reachable, which is what makes it recoverable. `Capabilities::MONOTONIC_CLOCK` is
+/// what says which of the two a host is talking to.
 pub fn sleep_ms(millis: u64) {
     if !RUNNING.load(Ordering::Relaxed) {
         return;

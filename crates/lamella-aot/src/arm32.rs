@@ -520,9 +520,9 @@ fn extend_for(enc: &mut Encoder, rd: Reg, rm: Reg, kind: ConvKind) -> Result<(),
 /// symbol plus the slot's addend, so two linked assemblies' statics can never stomp each other,
 /// and a REFERENCE-owned offset (a cross-assembly `ldsfld`/`stsfld`) resolves to the
 /// OWNING assembly's region symbol -- its slot 0 is reserved like every region's, so a reference
-/// offset is never 0 and needs no EH split. The linker-free flat path keeps the fixed
-/// `STATIC_FIELD_BASE` layout -- a self-contained single-assembly image, where another assembly's
-/// region does not exist to address.
+/// offset is never 0 and needs no EH split. A constructed type's static field resolves to the type's
+/// own region. The linker-free flat path keeps the fixed `STATIC_FIELD_BASE` layout -- a
+/// self-contained single-assembly image with one region, where neither of those exists to address.
 fn static_slot_addr(
     enc: &mut Encoder,
     pool: &mut Vec<(Label, u32)>,
@@ -534,7 +534,7 @@ fn static_slot_addr(
     if !relocate {
         return match owner {
             StaticOwner::Own => load_const_word(enc, pool, Reg::R0, STATIC_FIELD_BASE + offset),
-            StaticOwner::Reference(_) => Err(LowerError::CallUnsupported),
+            StaticOwner::Reference(_) | StaticOwner::Constructed(_) => Err(LowerError::CallUnsupported),
         };
     }
     let label = enc.new_label();
@@ -556,6 +556,10 @@ fn static_slot_addr(
                 STATICS_BASE_SYMBOL_FLAG | (u32::from(ordinal) + 1),
                 offset as i32,
             ));
+        }
+        StaticOwner::Constructed(place) => {
+            let payload = TYPE_STATICS_PAYLOAD | u32::from(place);
+            sym_pool.push((label, STATICS_BASE_SYMBOL_FLAG | payload, offset as i32));
         }
     }
     enc.ldr_literal(Reg::R0, label)
@@ -2920,14 +2924,17 @@ fn emit_string_equals(enc: &mut Encoder) -> Result<(), LowerError> {
 ///
 /// # WHY ONLY THE FULLY-SPILLED PATH REPORTS THIS
 ///
-/// On this path a value's frame slot belongs to that value ALONE for the whole function
-/// ([`spilled_slot_offsets`] hands out one slot per value and never reuses one), so a slot still
-/// holds its value at any address the function can be stopped at. The register and mixed paths give
-/// a value a home only for its LIVE INTERVAL and hand the register to the next value afterwards --
-/// so a location describing a local by its register is right while the local is live and names
-/// somebody else's value once it is dead. A dead local is exactly what a locals pane shows near the
-/// end of a method, so that would be the confidently-wrong answer rather than the missing one.
-/// Those paths report nothing, which is what this backend already did everywhere and is never wrong.
+/// On this path the lowering knows, for every value, where its frame slot holds it
+/// ([`spilled_slot_layout`]): a value that keeps a slot of its own holds it for the whole function,
+/// and a value that takes turns in a slot with others holds it over its span, from the instruction
+/// that makes it to the last one that reads it. A location is claimed only there, so a slot holds
+/// the local's value at every address the location names. The register and mixed paths give a
+/// value a home only for its LIVE INTERVAL and hand the register to the next value afterwards, and
+/// keep no record of where each interval's code lies -- so a location describing a local by its
+/// register would be right while the local is live and name somebody else's value once it is dead.
+/// A dead local is exactly what a locals pane shows near the end of a method, so that would be the
+/// confidently-wrong answer rather than the missing one. Those paths report nothing, which is never
+/// wrong.
 ///
 ///
 /// # LABELS, NOT POSITIONS
@@ -2948,6 +2955,72 @@ struct SpilledHomes {
     /// The label bound just past the last block's code, before the literal pools and string blobs.
     /// A block's extent is `[its label, the next block's label)`; the last block needs this.
     end: Label,
+    /// Where values take turns in slots, when each holds its slot; `None` where every value keeps
+    /// its own.
+    held: Option<SlotsHeld>,
+    /// Per block, where values take turns in slots and the build describes a local or an argument:
+    /// a mark at the start of each instruction's code, and the last before the terminator's. The
+    /// mark at index `i` is where instruction `i - 1`'s code ends. Empty otherwise.
+    boundaries: Vec<Vec<Label>>,
+}
+
+/// The part of block `b`'s code, `[start, end)` from the function's entry, over which `value`'s
+/// slot holds it.
+///
+/// A value that keeps a slot of its own holds it over the whole block. A value that takes turns in
+/// a slot holds it over its span ([`SlotsHeld`]): from where the instruction that makes it ends, or
+/// from the block's start for a parameter of the block or a value live into it, to where the last
+/// instruction that reads it ends, or to the block's end for a value its terminator reads or that
+/// lives past the block. `None` for a block its span leaves out, and for one whose marks were not
+/// bound, of which nothing is then said.
+fn held_in_block(
+    homes: &SpilledHomes,
+    b: usize,
+    value: ValueId,
+    (block_start, block_end): (u32, u32),
+    assembled: &lamella_asm_arm32::Assembled,
+    func_start: u32,
+) -> Option<(u32, u32)> {
+    let span = homes.held.as_ref().and_then(|held| held.spans.get(value.index()).copied().flatten());
+    let Some(span) = span else {
+        return Some((block_start, block_end));
+    };
+    let &(first, last) = homes.held.as_ref()?.blocks.get(b)?;
+    if span.end < first || span.start > last {
+        return None;
+    }
+    let mark = |point: u32| -> Option<u32> {
+        let label = *homes.boundaries.get(b)?.get((point - first) as usize)?;
+        Some(assembled.label_position(label)?.saturating_sub(func_start))
+    };
+    let start = if span.start <= first {
+        block_start
+    } else if span.start >= last {
+        return None;
+    } else {
+        mark(span.start)?
+    };
+    let end = if span.end >= last { block_end } else { mark(span.end)? };
+    (start < end).then_some((start, end))
+}
+
+/// Block `b`'s code, `[start, end)` from the function's entry: from its label to the next block's,
+/// or to the body's end for the last one. `None` where its label was not bound.
+fn block_extent(
+    homes: &SpilledHomes,
+    b: usize,
+    assembled: &lamella_asm_arm32::Assembled,
+    func_start: u32,
+    body_end: u32,
+) -> Option<(u32, u32)> {
+    let start = assembled.label_position(*homes.blocks.get(b)?)?.saturating_sub(func_start);
+    let end = homes
+        .blocks
+        .get(b + 1)
+        .and_then(|&next| assembled.label_position(next))
+        .map_or(body_end, |next| next.saturating_sub(func_start))
+        .max(start);
+    Some((start, end))
 }
 
 /// The spans of a function's code where a frame slot is reachable from r13, each paired with how
@@ -3090,6 +3163,11 @@ fn resolve_local_locations(
             let Some(&offset) = homes.slots.get(value.index()) else {
                 continue;
             };
+            let Some((from, to)) = held_in_block(homes, b, value, (block_start, block_end), assembled, func_start)
+            else {
+                continue;
+            };
+            let (at, until) = (at.max(from), until.min(to));
             if at >= until {
                 continue;
             }
@@ -3125,9 +3203,11 @@ fn resolve_local_locations(
 /// Where each ARGUMENT lives, in the same shape [`resolve_local_locations`] produces for locals.
 ///
 /// Simpler than a local by exactly one thing: an argument has no change list. Its incoming value is
-/// copied into a slot of its own by the entry sequence and nothing writes that slot again, so one
-/// range covers the whole body -- and `arg_values` has already reported `None` for the arguments
-/// where that stops being true.
+/// copied into its slot by the entry sequence, and `arg_values` has already reported `None` for the
+/// arguments the method assigns. Where the argument keeps that slot for the whole function, nothing
+/// writes it again and one range covers the whole body. Where values take turns in slots, another
+/// value can take the slot once the argument is dead, so the argument is described over its span
+/// alone, block by block ([`held_in_block`]).
 ///
 /// The range starts at the ENTRY BLOCK'S LABEL, which is bound after the entry sequence has run.
 /// Before that the slot holds whatever the frame held; the argument is in a register or in the
@@ -3162,8 +3242,24 @@ fn resolve_param_locations(
         let Some(&offset) = homes.slots.get(value.index()) else {
             continue;
         };
+        let shares = homes
+            .held
+            .as_ref()
+            .is_some_and(|held| held.spans.get(value.index()).is_some_and(Option::is_some));
+        let held: Vec<(u32, u32)> = if shares {
+            (0..func.blocks.len())
+                .filter_map(|b| {
+                    let extent = block_extent(homes, b, assembled, func_start, body_end)?;
+                    let (from, to) = held_in_block(homes, b, *value, extent, assembled, func_start)?;
+                    let (from, to) = (from.max(entry), to.min(body_end));
+                    (from < to).then_some((from, to))
+                })
+                .collect()
+        } else {
+            alloc::vec![(entry, body_end)]
+        };
         let mut ranges: Vec<crate::dwarf::LocalRange> = Vec::new();
-        for (start, end, delta) in clip_to((entry, body_end), &spans) {
+        for (start, end, delta) in held.into_iter().flat_map(|range| clip_to(range, &spans)) {
             let Ok(here) = u16::try_from(u32::from(offset) + delta) else {
                 continue;
             };
@@ -3180,11 +3276,53 @@ fn resolve_param_locations(
     located
 }
 
-/// Each value's frame-slot byte offset on the fully-spilled path, plus the total slot bytes.
-/// ONE home computation shared by the lowering ([`lower_spilled_into`]) and the per-method
-/// stack-map record builder ([`method_record_roots`]), so a record's root offsets can never
-/// drift from the offsets the emitted stores actually use.
-fn spilled_slot_offsets(func: &Function) -> (Vec<u16>, u16) {
+/// Each value's frame-slot byte offset on the fully-spilled path, plus the total slot bytes: the
+/// offsets of [`spilled_slot_layout`], which the record builder ([`method_record_roots`]) and the
+/// tests ask for.
+fn spilled_slot_offsets(func: &Function, share: bool) -> (Vec<u16>, u16) {
+    let layout = spilled_slot_layout(func, share);
+    (layout.offsets, layout.used)
+}
+
+/// Where the fully-spilled path lays a function's values.
+struct SlotLayout {
+    /// Each value's frame-slot byte offset.
+    offsets: Vec<u16>,
+    /// The bytes the slots take.
+    used: u16,
+    /// Where values take turns in slots, when each value holds its slot; `None` without sharing.
+    held: Option<SlotsHeld>,
+}
+
+/// When each value that takes turns in a slot holds it: over its span, from the point that makes it to
+/// the last point that reads it ([`crate::regalloc::slot_spans`]). Another value can be in the slot
+/// before that span or after it, never during it.
+#[derive(Clone)]
+struct SlotsHeld {
+    /// Per value, its span, or `None` for a value that keeps a slot of its own for the whole function.
+    spans: Vec<Option<crate::regalloc::Interval>>,
+    /// Per block, its entry point and its terminator's point, in the numbering of `spans`.
+    blocks: Vec<(u32, u32)>,
+}
+
+/// Each value's frame-slot byte offset on the fully-spilled path, plus the total slot bytes, and
+/// when each value holds its slot. ONE home computation shared by the lowering
+/// ([`lower_spilled_into`]) and the per-method stack-map record builder ([`method_record_roots`]),
+/// so a record's root offsets can never drift from the offsets the emitted stores actually use.
+///
+/// **With `share`, values take turns in slots.** Two values whose spans do not meet
+/// ([`crate::regalloc::slot_spans`]) take one slot when they are of one size and the collector
+/// reads them alike ([`crate::stackmaps::slot_roots`]), so a slot that holds a reference holds
+/// only references, of one kind, and the method's record stays right for every value in it. A
+/// frame then holds what is live at once, not every value the method makes, which a `Main` of
+/// many statements needs on a part with a few kilobytes of stack. Some values keep a slot of their
+/// own for the whole method, as without `share`: a struct, whose bytes a pointer can reach after
+/// its last use as a value; a member of a storage class that stays one slot; a reference turned
+/// into a raw address, which may still be in use when the reference is not; and a value of no
+/// bytes. Without `share`, which a Debug build asks for, every value keeps its own slot, so a
+/// debugger finds each local where its location says, at every point of the method. With it, a
+/// value's location holds only over its span ([`SlotLayout::held`]).
+fn spilled_slot_layout(func: &Function, share: bool) -> SlotLayout {
     let mut offsets: Vec<u16> = Vec::with_capacity(func.value_types.len());
     let out = out_args_bytes(func);
     let sret_bytes: u16 =
@@ -3207,12 +3345,42 @@ fn spilled_slot_offsets(func: &Function) -> (Vec<u16>, u16) {
         .map(|block| block.params.iter().map(|param| param.index()).collect())
         .unwrap_or_default();
     let mut laid: Vec<Option<u16>> = alloc::vec![None; func.value_types.len()];
+    let mut own = alloc::vec![!share; func.value_types.len()];
+    if share {
+        for (value, ty) in func.value_types.iter().enumerate() {
+            own[value] = matches!(ty, MirType::ValueType { .. })
+                || ty.stack_slot_bytes() == 0
+                || placeholder[value]
+                || storage.slot_owner(ValueId(value as u32)).is_some();
+        }
+        for block in &func.blocks {
+            for (_, inst) in &block.insts {
+                if let Inst::Convert { value, kind: lamella_ir::ConvKind::ToNativeInt | lamella_ir::ConvKind::RefToInt } = inst {
+                    if let Some(flag) = own.get_mut(value.index()) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+    }
+    type SlotKind = (u16, Vec<(u32, u16)>);
+    let kind_of = |value: usize| -> SlotKind {
+        let ty = func.value_types[value];
+        (ty.stack_slot_bytes() as u16, crate::stackmaps::slot_roots(ty, false).collect())
+    };
+    let mut shared: Vec<(SlotKind, Vec<(u16, u32)>)> = Vec::new();
+    let slot_spans = share.then(|| crate::regalloc::slot_spans(func));
+    let spans: &[crate::regalloc::Interval] = slot_spans.as_ref().map_or(&[], |s| &s.values);
     let order = entry_params
         .iter()
         .copied()
         .chain((0..func.value_types.len()).filter(|value| !entry_params.contains(value)));
     for value in order {
         if laid[value].is_some() {
+            continue;
+        }
+        let is_param = entry_params.contains(&value);
+        if !own[value] && !is_param {
             continue;
         }
         let owner = storage
@@ -3228,10 +3396,54 @@ fn spilled_slot_offsets(func: &Function) -> (Vec<u16>, u16) {
         }
         laid[owner] = Some(used);
         laid[value] = Some(used);
-        used = used.saturating_add(func.value_types[owner].stack_slot_bytes() as u16);
+        if share && !own[value] {
+            let kind = kind_of(value);
+            let end = spans[value].end;
+            match shared.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, slots)) => slots.push((used, end)),
+                None => shared.push((kind, alloc::vec![(used, end)])),
+            }
+        }
+        used = used.saturating_add(func.value_types[owner].stack_slot_bytes().max(4) as u16);
+    }
+    if share {
+        let mut waiting: Vec<usize> = (0..func.value_types.len()).filter(|&value| laid[value].is_none()).collect();
+        waiting.sort_by_key(|&value| (spans[value].start, value));
+        for value in waiting {
+            let kind = kind_of(value);
+            let span = spans[value];
+            let slots = match shared.iter().position(|(k, _)| *k == kind) {
+                Some(at) => &mut shared[at].1,
+                None => {
+                    shared.push((kind.clone(), Vec::new()));
+                    &mut shared.last_mut().expect("just pushed").1
+                }
+            };
+            let free = slots.iter_mut().filter(|(_, end)| *end < span.start).min_by_key(|(offset, _)| *offset);
+            match free {
+                Some(slot) => {
+                    laid[value] = Some(slot.0);
+                    slot.1 = span.end;
+                }
+                None => {
+                    laid[value] = Some(used);
+                    slots.push((used, span.end));
+                    used = used.saturating_add(kind.0);
+                }
+            }
+        }
     }
     offsets.extend(laid.into_iter().map(|offset| offset.unwrap_or(used)));
-    (offsets, used)
+    let held = slot_spans.map(|slot_spans| SlotsHeld {
+        spans: slot_spans
+            .values
+            .iter()
+            .zip(&own)
+            .map(|(&span, &own)| (!own).then_some(span))
+            .collect(),
+        blocks: slot_spans.blocks,
+    });
+    SlotLayout { offsets, used, held }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3315,6 +3527,7 @@ fn lower_spilled_into(
     blob_table: Option<&[Box<[u16]>]>,
     runtime: RuntimeSymbols,
     string_header: Option<(u32, i32)>,
+    share_slots: bool,
 ) -> Result<(), LowerError> {
     let local_memory = if func.uses_local_memory() {
         Some(runtime.local_memory.ok_or(LowerError::CallUnsupported)?)
@@ -3353,7 +3566,7 @@ fn lower_spilled_into(
     let saved_bytes = prologue_bytes(saved_mask, true);
     let pushed = if has_calls { saved_bytes } else { 0 };
     let returns_big_struct = matches!(func.ret, Some(MirType::ValueType { size, .. }) if size > 4);
-    let (offsets, mut used) = spilled_slot_offsets(func);
+    let SlotLayout { offsets, mut used, held } = spilled_slot_layout(func, share_slots);
     let result_ptr_off = out_args_bytes(func);
     let max_call_argc = func
         .blocks
@@ -3464,7 +3677,14 @@ fn lower_spilled_into(
 
     if has_calls {
         let entry_params = &entry_block.params;
-        let ref_slots: Vec<u16> = func
+        let param_words: Vec<u16> = entry_params
+            .iter()
+            .flat_map(|&param| {
+                let words = func.value_type(param).map_or(1, |t| (t.stack_slot_bytes() / 4).max(1)) as u16;
+                (0..words).map(move |w| slot(param) + w * 4)
+            })
+            .collect();
+        let mut ref_slots: Vec<u16> = func
             .value_types
             .iter()
             .enumerate()
@@ -3475,7 +3695,16 @@ fn lower_spilled_into(
                     .map(move |(offset, _)| base + offset as u16)
                     .collect::<Vec<_>>()
             })
+            .filter(|word| !param_words.contains(word))
             .collect();
+        let mut seen = Vec::with_capacity(ref_slots.len());
+        ref_slots.retain(|word| {
+            let first = !seen.contains(word);
+            if first {
+                seen.push(*word);
+            }
+            first
+        });
         if !ref_slots.is_empty() {
             enc.movs_imm(Reg::R0, 0)
                 .map_err(|_| LowerError::TooManyValues)?;
@@ -3511,6 +3740,16 @@ fn lower_spilled_into(
             at.into_iter().map(|index| (index, enc.new_label())).collect()
         })
         .collect();
+    let describes = source.local_changes.iter().any(|changes| !changes.is_empty())
+        || source.arg_values.iter().any(Option::is_some);
+    let boundaries: Vec<Vec<Label>> = if held.is_some() && describes {
+        func.blocks
+            .iter()
+            .map(|block| (0..=block.insts.len()).map(|_| enc.new_label()).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
     match block_labels.get(func.entry.index()) {
         Some(entry) if func.entry != BlockId(0) => enc.b(*entry),
         Some(_) => {}
@@ -3525,6 +3764,9 @@ fn lower_spilled_into(
                 if at as usize == inst_pos {
                     enc.bind_mark(label);
                 }
+            }
+            if let Some(&mark) = boundaries.get(index).and_then(|marks| marks.get(inst_pos)) {
+                enc.bind_mark(mark);
             }
             if let Some(&cil) = source.rows.get(index).and_then(|b| b.get(inst_pos)) {
                 record_row(enc, line_table, cil);
@@ -4136,6 +4378,9 @@ fn lower_spilled_into(
                 enc.bind_mark(label);
             }
         }
+        if let Some(&mark) = boundaries.get(index).and_then(|marks| marks.get(block.insts.len())) {
+            enc.bind_mark(mark);
+        }
         if let Some(&cil) = source.rows.get(index).and_then(|b| b.last()) {
             record_row(enc, line_table, cil);
         }
@@ -4280,6 +4525,8 @@ fn lower_spilled_into(
         blocks: block_labels.clone(),
         changes: change_labels,
         end: body_end,
+        held,
+        boundaries,
     });
     if !pool.is_empty() {
         enc.align_to_word();
@@ -5379,7 +5626,9 @@ pub use crate::stackmaps::{
     AssemblyStatics, STACKMAP_KIND_MANAGED_PTR, STACKMAP_KIND_OBJECT_REF, STACKMAP_KIND_PINNED,
     STACKMAP_KIND_TAGGED, STACKMAP_MODE_METHOD_SLOTS, STACKMAP_MODE_STATICS,
 };
-use crate::stackmaps::{encode_stackmap_record, pinned_values};
+use crate::stackmaps::{
+    NamedTypeRegions, TYPE_STATICS_PAYLOAD, encode_stackmap_record, pinned_values, type_statics_place,
+};
 
 /// The METHOD_SLOTS root list for one lowered function: on the fully-spilled path, EVERY ref-typed
 /// value's slot (each value has its own slot there, so enumeration is complete by construction);
@@ -5391,7 +5640,7 @@ fn method_record_roots(func: &Function, externs: &[alloc::string::String], debug
     if !matches!(prepare_as(func, debug), Ok(Assignment::Spilled)) {
         return Vec::new();
     }
-    let (offsets, _) = spilled_slot_offsets(func);
+    let (offsets, _) = spilled_slot_offsets(func, !debug);
     let pinned = pinned_values(func, externs);
     let mut roots = Vec::new();
     for (v, ty) in func.value_types.iter().enumerate() {
@@ -5453,6 +5702,7 @@ pub fn lower(func: &Function) -> Result<Vec<u8>, LowerError> {
             None,
             RuntimeSymbols::default(),
             None,
+            true,
         )?,
     }
     enc.finish()
@@ -5513,6 +5763,7 @@ pub fn lower_debug(
             None,
             RuntimeSymbols::default(),
             None,
+            true,
         )?,
     }
     let assembled = enc.finish().map_err(reach_failure)?;
@@ -5607,8 +5858,9 @@ const STRING_SYMBOL_FLAG: u32 = 0x2000_0000;
 /// region in RAM and defines the symbols. The low bits say WHOSE region: 0 = this assembly's own;
 /// k+1 = the region of reference ordinal k (a cross-assembly static, resolved to the OWNER's
 /// hash-qualified symbol via [`DescQualifiers::references`] -- the owner's own numbering, so both
-/// sides address the same slots). Bit 28, distinct from the flags above; the payload stays under
-/// bit 24, so the top-byte test in the relocation loop cannot alias a DESC value's TypeSpec bits.
+/// sides address the same slots); with [`TYPE_STATICS_PAYLOAD`], the region of a constructed type. Bit
+/// 28, distinct from the flags above; the payload stays under bit 24, so the top-byte test in the
+/// relocation loop cannot alias a DESC value's TypeSpec bits.
 const STATICS_BASE_SYMBOL_FLAG: u32 = 0x1000_0000;
 /// A backend symbol standing for the ONE VES-global in-flight exception word
 /// (`lamella_elf::EH_TAG_SYMBOL`). Every assembly's throw/catch lowering references the SAME symbol
@@ -6540,6 +6792,7 @@ fn lower_one_func(
             blob_table,
             runtime,
             string_header,
+            !debug,
         ),
     }
 }
@@ -7295,7 +7548,7 @@ fn emit_object_pass(
         .iter()
         .filter(|r| r.symbol >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24)
         .map(|r| r.symbol & 0x00ff_ffff)
-        .filter(|&payload| payload != 0)
+        .filter(|&payload| payload != 0 && type_statics_place(payload).is_none())
         .map(|payload| payload - 1)
         .collect();
     ref_region_ordinals.sort_unstable();
@@ -7310,6 +7563,14 @@ fn emit_object_pass(
             alloc::format!("{}{}", lamella_elf::STATICS_BASE_PREFIX, hash)
         })
         .collect();
+    let type_regions = NamedTypeRegions::new(
+        statics_record,
+        assembled
+            .relocs
+            .iter()
+            .filter(|r| r.symbol >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24)
+            .filter_map(|r| type_statics_place(r.symbol & 0x00ff_ffff)),
+    );
     let desc_positions: Vec<u32> = desc_syms
         .iter()
         .map(|(_, label, ..)| assembled.label_position(*label).unwrap_or(0))
@@ -7372,6 +7633,7 @@ fn emit_object_pass(
             (ordinal, index)
         })
         .collect();
+    let type_region_index = type_regions.add_symbols(&mut symbols);
     let eh_tag_index = assembled
         .relocs
         .iter()
@@ -7499,9 +7761,11 @@ fn emit_object_pass(
             _ => return Err(LowerError::CallUnsupported),
         };
         let (symbol, final_addend) = if r.symbol >> 24 == STATICS_BASE_SYMBOL_FLAG >> 24 {
-            let index = match r.symbol & 0x00ff_ffff {
-                0 => statics_base_index.ok_or(LowerError::CallUnsupported)?,
-                payload => *ref_region_index
+            let payload = r.symbol & 0x00ff_ffff;
+            let index = match (payload, type_statics_place(payload)) {
+                (0, _) => statics_base_index.ok_or(LowerError::CallUnsupported)?,
+                (_, Some(place)) => type_region_index[&place],
+                (payload, None) => *ref_region_index
                     .get(&(payload - 1))
                     .expect("the reference-region scan saw this relocation"),
             };
@@ -7603,6 +7867,13 @@ fn emit_object_pass(
             addend: 0,
         });
     }
+    type_regions.add_records(
+        &type_region_index,
+        lamella_elf::arm::R_ARM_ABS32,
+        &mut text,
+        &mut symbols,
+        &mut relocations,
+    );
     let dispatch_records = crate::dispatch::record_names(funcs, names, descriptors, qualifiers);
     symbols.extend(
         dispatch_records
@@ -7832,6 +8103,7 @@ fn lower_module_inner(
                     None,
                     RuntimeSymbols::default(),
                     None,
+                    true,
                 )?;
             }
         }
@@ -7903,10 +8175,101 @@ mod tests {
                 },
             ],
         };
-        let (offsets, used) = spilled_slot_offsets(&func);
+        let (offsets, used) = spilled_slot_offsets(&func, false);
         assert_eq!((offsets[locals as usize], offsets[locals as usize + 1]), (0, 4));
         assert_eq!(offsets[0], 8, "the first local follows the two parameters");
         assert_eq!(used, 4 * (locals as u16 + 2));
+        let (offsets, used) = spilled_slot_offsets(&func, true);
+        assert_eq!((offsets[locals as usize], offsets[locals as usize + 1]), (0, 4));
+        assert!(offsets[..locals as usize].iter().all(|&offset| offset == 0), "{:?}", &offsets[..8]);
+        assert_eq!(used, 8);
+    }
+
+    /// A VALUE OF NO BYTES STILL HAS A WORD OF ITS OWN. The lowering stores a word into every result's slot, and
+    /// a call that returns an empty struct leaves one in r0 as for any small struct; laid in no bytes, that word
+    /// fell on the next value's slot. Where values take turns in slots the next slot is the first shared one,
+    /// which `a` holds across the call here: `nullable-user-inequality-evaluation` lost a line's first word that
+    /// way, and `nullable-user-relational-evaluation` its whole run. No slot meets the empty value's word, with
+    /// sharing or without.
+    #[test]
+    fn a_value_of_no_bytes_has_a_word_no_other_value_lies_in() {
+        let i32t = MirType::I32;
+        let empty = MirType::ValueType {
+            handle: lamella_ir::TypeHandle(0),
+            refs: lamella_ir::RefWords::NONE,
+            size: 0,
+            align: 4,
+        };
+        let (a, e, b, sum) = (ValueId(0), ValueId(1), ValueId(2), ValueId(3));
+        let func = Function {
+            params: Vec::new(),
+            ret: Some(i32t),
+            value_types: alloc::vec![i32t, empty, i32t, i32t],
+            entry: BlockId(0),
+            blocks: alloc::vec![BasicBlock {
+                params: Vec::new(),
+                insts: alloc::vec![
+                    (a, Inst::ConstInt { ty: i32t, value: 1 }),
+                    (e, Inst::Call { callee: 0, args: Vec::new() }),
+                    (b, Inst::ConstInt { ty: i32t, value: 2 }),
+                    (sum, Inst::Binary { op: BinOp::Add, lhs: a, rhs: b }),
+                ],
+                terminator: Some(Terminator::Return(Some(sum))),
+            }],
+        };
+        for share in [true, false] {
+            let (offsets, used) = spilled_slot_offsets(&func, share);
+            let word = offsets[e.index()]..offsets[e.index()] + 4;
+            assert!(word.end <= used, "share {share}: the empty value's word lies outside the frame ({offsets:?})");
+            for other in [a, b, sum] {
+                let bytes = offsets[other.index()]..offsets[other.index()] + 4;
+                assert!(
+                    bytes.end <= word.start || word.end <= bytes.start,
+                    "share {share}: v{} lies in the empty value's word ({offsets:?})",
+                    other.index()
+                );
+            }
+        }
+    }
+
+    /// VALUES SHARE A SLOT BY WHEN THEY LIVE, NOT BY WHERE THEIR BLOCKS ARE NUMBERED. Block 2 runs between blocks 0
+    /// and 1, as a call's continuation, which the lowering numbers after every block of the method's CIL, runs
+    /// between two of them. `a`, made in block 0 and read in block 2, is dead before block 1 makes `c`, so the two
+    /// share a slot; `b`, made in block 2 where `a` is read, takes another.
+    #[test]
+    fn values_that_live_apart_share_a_slot_whatever_the_order_of_their_blocks() {
+        let i32t = MirType::I32;
+        let (a, b, c) = (ValueId(0), ValueId(1), ValueId(2));
+        let func = Function {
+            params: Vec::new(),
+            ret: Some(i32t),
+            value_types: alloc::vec![i32t; 3],
+            entry: BlockId(0),
+            blocks: alloc::vec![
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: alloc::vec![(a, Inst::ConstInt { ty: i32t, value: 1 })],
+                    terminator: Some(Terminator::Jump { target: BlockId(2), args: Vec::new() }),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: alloc::vec![(c, Inst::ConstInt { ty: i32t, value: 2 })],
+                    terminator: Some(Terminator::Return(Some(c))),
+                },
+                BasicBlock {
+                    params: Vec::new(),
+                    insts: alloc::vec![(b, Inst::Binary { op: BinOp::Add, lhs: a, rhs: a })],
+                    terminator: Some(Terminator::Jump { target: BlockId(1), args: Vec::new() }),
+                },
+            ],
+        };
+        let (offsets, used) = spilled_slot_offsets(&func, true);
+        assert_eq!(offsets[a.index()], offsets[c.index()], "{offsets:?}");
+        assert_ne!(offsets[a.index()], offsets[b.index()], "{offsets:?}");
+        assert_eq!(used, 8);
+        let (offsets, used) = spilled_slot_offsets(&func, false);
+        assert_eq!(offsets, alloc::vec![0, 4, 8]);
+        assert_eq!(used, 12);
     }
 
     /// A `NativeInt` base is an UNMANAGED POINTER and is dereferenced, not read as an inline struct.
@@ -12281,9 +12644,11 @@ mod tests {
         };
         let descriptors = alloc::vec![meta(foo, 0xAB, 8), meta(system_type, 0xCD, 0)];
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 0,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let qualifiers = DescQualifiers {
             type_object_class: Some(system_type.0),
@@ -12358,9 +12723,11 @@ mod tests {
         };
         let descriptors = alloc::vec![meta(foo, 0xAB, 0), meta(system_type, 0xCD, 3)];
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 0,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let qualifiers = DescQualifiers {
             type_object_class: Some(system_type.0),
@@ -13241,7 +13608,7 @@ mod tests {
             .iter()
             .map(|r| (r & 0x3FFF) * 4)
             .collect();
-        let (offsets, _) = spilled_slot_offsets(&func);
+        let (offsets, _) = spilled_slot_offsets(&func, true);
         let per_site = crate::regalloc::safepoint_roots(&func, &func.value_types);
         let mut live_sites = 0;
         for block_roots in &per_site {
@@ -13296,12 +13663,23 @@ mod tests {
             }],
         };
         assert!(matches!(prepare(&func), Ok(Assignment::Spilled)));
-        let (offsets, _) = spilled_slot_offsets(&func);
+        let (offsets, _) = spilled_slot_offsets(&func, false);
         assert_eq!(
             offsets[0],
             out_args_bytes(&func) + 4,
             "value 0 must sit above the reserved sret word"
         );
+        let record_slots: Vec<u16> = method_record_roots(&func, &[], true)
+            .iter()
+            .map(|r| (r & 0x3FFF) * 4)
+            .collect();
+        assert!(
+            record_slots.contains(&offsets[0]),
+            "v0's ref root must be recorded at its real slot {} (record {record_slots:?})",
+            offsets[0]
+        );
+        let (offsets, _) = spilled_slot_offsets(&func, true);
+        assert!(offsets.iter().all(|&offset| offset >= out_args_bytes(&func) + 4), "{offsets:?}");
         let record_slots: Vec<u16> = method_record_roots(&func, &[], false)
             .iter()
             .map(|r| (r & 0x3FFF) * 4)
@@ -13359,6 +13737,7 @@ mod tests {
                 terminator: Some(Terminator::Return(Some(ValueId(0)))),
             }],
         };
+        let (lowered_main, _) = lower_runtime_calls(&main, &mut Vec::new(), &[]);
         let obj =
             lamella_elf::read_object(&lower_object(&[main, g], &["main", "g"], &[]).unwrap())
                 .unwrap();
@@ -13377,7 +13756,8 @@ mod tests {
         assert_eq!(mode, STACKMAP_MODE_METHOD_SLOTS);
         assert!(code_size > 0);
         assert_eq!(ret_lr_word, frame_words - 1, "LR is pushed first (highest)");
-        assert_eq!(roots, vec![STACKMAP_KIND_OBJECT_REF << 14]);
+        let (offsets, _) = spilled_slot_offsets(&lowered_main, true);
+        assert_eq!(roots, vec![(offsets[0] / 4) | (STACKMAP_KIND_OBJECT_REF << 14)]);
         let main_index = obj
             .symbols
             .iter()
@@ -13592,12 +13972,14 @@ mod tests {
             }],
         };
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("0badf00d"),
             region_bytes: 12,
             roots: vec![
                 STACKMAP_KIND_MANAGED_PTR << 14,
                 2 | (STACKMAP_KIND_OBJECT_REF << 14),
             ],
+            unrecorded: None,
         };
         let obj = lamella_elf::read_object(
             &lower_object_vtables_statics(&[f], &["main"], &[], &[], &statics, &DescQualifiers::default())
@@ -13763,9 +14145,11 @@ mod tests {
             }],
         };
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 12,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let obj = lamella_elf::read_object(
             &lower_object_vtables_statics(&[f], &["main"], &[], &[], &statics, &DescQualifiers::default())
@@ -13837,9 +14221,11 @@ mod tests {
             }],
         };
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 12,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let qualifiers = DescQualifiers {
             string: None,
@@ -13925,15 +14311,28 @@ mod tests {
                 args: Vec::new(),
             },
         ));
+        let mut sum = ValueId(0);
+        for i in 1..n {
+            let next = ValueId(n + i);
+            insts.push((
+                next,
+                Inst::Binary {
+                    op: BinOp::Add,
+                    lhs: sum,
+                    rhs: ValueId(i),
+                },
+            ));
+            sum = next;
+        }
         Function {
             params: Vec::new(),
             ret: Some(MirType::I32),
-            value_types: vec![MirType::I32; n as usize + 1],
+            value_types: vec![MirType::I32; 2 * n as usize],
             entry: BlockId(0),
             blocks: vec![BasicBlock {
                 params: Vec::new(),
                 insts,
-                terminator: Some(Terminator::Return(Some(ValueId(0)))),
+                terminator: Some(Terminator::Return(Some(sum))),
             }],
         }
     }
@@ -14163,9 +14562,11 @@ mod tests {
             }],
         };
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("11223344"),
             region_bytes: 256,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let object = lower_object_vtables_statics(
             &[f],
@@ -14443,9 +14844,11 @@ mod tests {
         let funcs = [body(1), body(2)];
         let names = ["first", "second"];
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("0badf00d"),
             region_bytes: 0,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let maps = [
             crate::cil::CilSourceMap { rows: vec![vec![7]], local_changes: vec![Vec::new()], arg_values: Vec::new(), zero_until_stored: Vec::new() },
@@ -14702,9 +15105,11 @@ mod tests {
             };
             let methods = [method("T.first"), method("T.second")];
             let statics = AssemblyStatics {
+            constructed: Vec::new(),
                 suffix: alloc::string::String::from("0badf00d"),
                 region_bytes: 0,
                 roots: Vec::new(),
+                unrecorded: None,
             };
             let debug = crate::debugmap::ObjectDebug {
                 source_maps: &maps,
@@ -14821,9 +15226,11 @@ mod tests {
             params: &[],
         }];
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("0badf00d"),
             region_bytes: 0,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let debug = crate::debugmap::ObjectDebug {
             source_maps: &maps,
@@ -14850,6 +15257,235 @@ mod tests {
             lamella_elf::read_object(&plain).unwrap().text,
             "a debug build must emit the code the plain build does"
         );
+    }
+
+    /// An object's `.debug_*` sections with every relocation resolved as a link at address 0 resolves
+    /// it, for a DWARF reader.
+    fn debug_sections_at_zero(object: &lamella_elf::Object) -> Vec<(alloc::string::String, Vec<u8>)> {
+        object
+            .sections
+            .iter()
+            .filter(|section| section.name.starts_with(".debug_"))
+            .map(|section| {
+                let mut data = section.data.clone();
+                for relocation in &section.relocations {
+                    assert_eq!(relocation.kind, lamella_elf::arm::R_ARM_ABS32, "{}", section.name);
+                    assert!(!relocation.implicit_addend, "{}: a relocation without its addend", section.name);
+                    let symbol = &object.symbols[relocation.symbol as usize];
+                    let value = match symbol.kind {
+                        lamella_elf::SymbolType::Func => symbol.value & !1,
+                        lamella_elf::SymbolType::NoType | lamella_elf::SymbolType::Section => symbol.value,
+                    };
+                    let at = relocation.offset as usize;
+                    data[at..at + 4].copy_from_slice(&value.wrapping_add_signed(relocation.addend).to_le_bytes());
+                }
+                (section.name.clone(), data)
+            })
+            .collect()
+    }
+
+    /// A LOCAL IS DESCRIBED ONLY WHILE ITS VALUE HOLDS ITS SLOT, where values take turns in slots. Local `x`
+    /// takes v1, which the first add reads last; local `y` takes v3, made after that add, and v3 takes v1's
+    /// slot. Described past the add, `x` would read `y`'s value out of the slot: a debugger would show a
+    /// plausible number for the wrong variable. So no address describes both at one place, and each is
+    /// described somewhere.
+    #[test]
+    fn a_local_is_described_only_while_its_value_holds_a_shared_slot() {
+        let i32t = MirType::I32;
+        let func = Function {
+            params: Vec::new(),
+            ret: Some(i32t),
+            value_types: vec![MirType::I64, i32t, i32t, i32t, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: Vec::new(),
+                insts: vec![
+                    (ValueId(0), Inst::ConstInt { ty: MirType::I64, value: 0 }),
+                    (ValueId(1), Inst::ConstInt { ty: i32t, value: 5 }),
+                    (ValueId(2), Inst::Binary { op: BinOp::Add, lhs: ValueId(1), rhs: ValueId(1) }),
+                    (ValueId(3), Inst::ConstInt { ty: i32t, value: 7 }),
+                    (ValueId(4), Inst::Binary { op: BinOp::Add, lhs: ValueId(2), rhs: ValueId(3) }),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(4)))),
+            }],
+        };
+        let (offsets, _) = spilled_slot_offsets(&func, true);
+        assert_eq!(offsets[1], offsets[3], "the case this test needs: v3 takes v1's slot ({offsets:?})");
+        let maps = [crate::cil::CilSourceMap {
+            rows: vec![vec![0, 2, 4, 6, 8]],
+            local_changes: vec![vec![(2, 0, Some(ValueId(1))), (4, 1, Some(ValueId(3)))]],
+            arg_values: Vec::new(),
+            zero_until_stored: Vec::new(),
+        }];
+        let points = [(0u32, 10u32, 9u32), (2, 11, 9), (4, 12, 9), (6, 13, 9), (8, 14, 9)];
+        let locals = [
+            crate::debugmap::LocalSlot { slot: 0, name: alloc::string::String::from("x"), ty: None },
+            crate::debugmap::LocalSlot { slot: 1, name: alloc::string::String::from("y"), ty: None },
+        ];
+        let methods = [crate::debugmap::MethodSource {
+            name: "T.f",
+            file: "t.cs",
+            points: &points,
+            locals: &locals,
+            params: &[],
+        }];
+        let statics = AssemblyStatics {
+            constructed: Vec::new(),
+            suffix: alloc::string::String::from("0badf00d"),
+            region_bytes: 0,
+            roots: Vec::new(),
+            unrecorded: None,
+        };
+        let debug = crate::debugmap::ObjectDebug {
+            source_maps: &maps,
+            methods: &methods,
+            unit_name: "t.cs",
+            producer: "test",
+        };
+        let funcs = [func];
+        let (with_debug, _) = lower_object_vtables_statics_debug(
+            &funcs,
+            &["f"],
+            &[],
+            &[],
+            &statics,
+            &DescQualifiers::default(),
+            &debug,
+        )
+        .unwrap();
+        let plain =
+            lower_object_vtables_statics(&funcs, &["f"], &[], &[], &statics, &DescQualifiers::default())
+                .unwrap();
+        let object = lamella_elf::read_object(&with_debug).unwrap();
+        assert_eq!(
+            object.text,
+            lamella_elf::read_object(&plain).unwrap().text,
+            "the marks a debug build binds must move no code"
+        );
+        let sections = debug_sections_at_zero(&object);
+        let mut dwarf = lamella_dwarf::Sections::default();
+        for (name, data) in &sections {
+            dwarf.set(name, data);
+        }
+        let all = lamella_dwarf::Locals::parse(&dwarf).expect("the locals parse");
+        let f = all
+            .subprograms()
+            .iter()
+            .find(|s| s.name == Some(&b"T.f"[..]))
+            .expect("f is described");
+        let local = |name: &str| {
+            f.locals
+                .iter()
+                .find(|l| l.name == Some(name.as_bytes()))
+                .unwrap_or_else(|| panic!("{name} is described"))
+        };
+        let (x, y) = (local("x"), local("y"));
+        assert!(!x.ranges().is_empty() && !y.ranges().is_empty(), "both locals have a location");
+        for address in (f.low_pc..f.high_pc).step_by(2) {
+            let (at_x, at_y) = (x.place_at(address), y.place_at(address));
+            assert!(
+                at_x == lamella_dwarf::Place::Nowhere || at_x != at_y,
+                "x and y are both described at {at_x:?} at {address:#x}: x {:?}, y {:?}",
+                x.ranges(),
+                y.ranges()
+            );
+        }
+    }
+
+    /// AN ARGUMENT IS DESCRIBED ONLY WHILE ITS VALUE HOLDS ITS SLOT, where values take turns in slots. `p` is
+    /// read once, by the first add; local `y` takes v3, made after it, and v3 takes `p`'s slot. Described to the
+    /// body's end, `p` would read `y`'s value.
+    #[test]
+    fn an_argument_is_described_only_while_its_value_holds_a_shared_slot() {
+        let i32t = MirType::I32;
+        let func = Function {
+            params: vec![i32t],
+            ret: Some(i32t),
+            value_types: vec![i32t, MirType::I64, i32t, i32t, i32t],
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: vec![ValueId(0)],
+                insts: vec![
+                    (ValueId(1), Inst::ConstInt { ty: MirType::I64, value: 0 }),
+                    (ValueId(2), Inst::Binary { op: BinOp::Add, lhs: ValueId(0), rhs: ValueId(0) }),
+                    (ValueId(3), Inst::ConstInt { ty: i32t, value: 7 }),
+                    (ValueId(4), Inst::Binary { op: BinOp::Add, lhs: ValueId(2), rhs: ValueId(3) }),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(4)))),
+            }],
+        };
+        let (offsets, _) = spilled_slot_offsets(&func, true);
+        assert_eq!(offsets[0], offsets[3], "the case this test needs: v3 takes p's slot ({offsets:?})");
+        let maps = [crate::cil::CilSourceMap {
+            rows: vec![vec![0, 2, 4, 6]],
+            local_changes: vec![vec![(3, 0, Some(ValueId(3)))]],
+            arg_values: vec![Some(ValueId(0))],
+            zero_until_stored: Vec::new(),
+        }];
+        let points = [(0u32, 10u32, 9u32), (2, 11, 9), (4, 12, 9), (6, 13, 9)];
+        let params = [crate::debugmap::LocalSlot { slot: 0, name: alloc::string::String::from("p"), ty: None }];
+        let locals = [crate::debugmap::LocalSlot { slot: 0, name: alloc::string::String::from("y"), ty: None }];
+        let methods = [crate::debugmap::MethodSource {
+            name: "T.g",
+            file: "t.cs",
+            points: &points,
+            locals: &locals,
+            params: &params,
+        }];
+        let statics = AssemblyStatics {
+            constructed: Vec::new(),
+            suffix: alloc::string::String::from("0badf00d"),
+            region_bytes: 0,
+            roots: Vec::new(),
+            unrecorded: None,
+        };
+        let debug = crate::debugmap::ObjectDebug {
+            source_maps: &maps,
+            methods: &methods,
+            unit_name: "t.cs",
+            producer: "test",
+        };
+        let funcs = [func];
+        let (with_debug, _) = lower_object_vtables_statics_debug(
+            &funcs,
+            &["g"],
+            &[],
+            &[],
+            &statics,
+            &DescQualifiers::default(),
+            &debug,
+        )
+        .unwrap();
+        let object = lamella_elf::read_object(&with_debug).unwrap();
+        let sections = debug_sections_at_zero(&object);
+        let mut dwarf = lamella_dwarf::Sections::default();
+        for (name, data) in &sections {
+            dwarf.set(name, data);
+        }
+        let all = lamella_dwarf::Locals::parse(&dwarf).expect("the locals parse");
+        let g = all
+            .subprograms()
+            .iter()
+            .find(|s| s.name == Some(&b"T.g"[..]))
+            .expect("g is described");
+        let named = |name: &str| {
+            g.locals
+                .iter()
+                .find(|l| l.name == Some(name.as_bytes()))
+                .unwrap_or_else(|| panic!("{name} is described"))
+        };
+        let (p, y) = (named("p"), named("y"));
+        assert!(p.is_parameter && !y.is_parameter);
+        assert!(!p.ranges().is_empty() && !y.ranges().is_empty(), "both have a location");
+        for address in (g.low_pc..g.high_pc).step_by(2) {
+            let (at_p, at_y) = (p.place_at(address), y.place_at(address));
+            assert!(
+                at_p == lamella_dwarf::Place::Nowhere || at_p != at_y,
+                "p and y are both described at {at_p:?} at {address:#x}: p {:?}, y {:?}",
+                p.ranges(),
+                y.ranges()
+            );
+        }
     }
 
     #[test]
@@ -14903,9 +15539,11 @@ mod tests {
             params: &[],
         }];
         let statics = AssemblyStatics {
+            constructed: Vec::new(),
             suffix: alloc::string::String::from("0badf00d"),
             region_bytes: 0,
             roots: Vec::new(),
+            unrecorded: None,
         };
         let debug = crate::debugmap::ObjectDebug {
             source_maps: &maps,

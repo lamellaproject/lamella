@@ -90,10 +90,15 @@ impl Binder {
         }
         let types: Vec<_> = arguments.iter().map(|arg| arg.ty.clone()).collect();
         let constants: Vec<_> = arguments.iter().map(|arg| self.argument_constant(arg)).collect();
+        let trials = super::arguments::CallTrials::default();
         let inference = InferenceArguments {
             types: &types,
             names: &[],
-            expressions_for_output: None,
+            arguments,
+            group_output: false,
+            static_import: false,
+            inferred_out: &[],
+            trials: &trials,
         };
         let version = self.language_version;
         let set = self.invocation_candidates(
@@ -141,11 +146,13 @@ impl Binder {
         tiers: Option<&[(TypeSymbol, Vec<MethodSymbol>)]>,
         element: &CollectionElement,
     ) -> BoundCollectionElement {
+        let start = self.diagnostic_count();
         let mut arguments: Vec<_> = element
             .arguments
             .iter()
             .map(|expr| self.bind_argument_expression(expr))
             .collect();
+        let element_failed = self.errors_since(start);
         let Some(tiers) = tiers else {
             return BoundCollectionElement { arguments, add: None };
         };
@@ -157,10 +164,40 @@ impl Binder {
             }
         };
         let mark = self.diagnostic_count();
-        let Some((add, omitted, params)) =
+        // As on a class receiver, a generic or static Add is resolved as a written
+        // call is (C# 3.0 spec, 7.5.10.3, Collection initializers, and 7.5.5.1,
+        // Method invocations).
+        let resolve_as_call = tiers.iter().any(|(_, methods)| methods.iter().any(Self::add_resolves_as_a_call));
+        let resolved = if resolve_as_call {
+            let group = arguments.iter().any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
+            super::arguments::CallTrials::default().resolve_element_add(
+                self,
+                &owner,
+                &element.arguments,
+                &mut arguments,
+                group,
+                element.span,
+            )
+        } else {
             self.resolve_collection_add(&owner, &arguments, element.span)
-        else {
-            self.report_parameter_add_error(ty, tiers, element, mark);
+        };
+        let Some((add, omitted, params)) = resolved else {
+            // As on a class receiver: an extension method can answer the element's
+            // Add (ECMA-334 7th ed 12.8.16.4, Collection initializers), and this
+            // build calls an instance method only, so it refuses the element by name.
+            let collection = BoundExpr { kind: BoundExprKind::DefaultValue(ty.clone()), ty: ty.clone() };
+            let trials = super::arguments::CallTrials::default().with_receiver();
+            if !element_failed
+                && !self.static_add_ends_the_search(mark)
+                && self.extension_answers_call(
+                    &collection, "Add", &element.arguments, &arguments, &trials, element.span,
+                )
+            {
+                self.truncate_diagnostics(mark);
+                self.gate_feature(Feature::ExtensionCollectionAdd, element.span);
+            } else {
+                self.report_element_add_error(ty, tiers, element, mark);
+            }
             return BoundCollectionElement { arguments, add: None };
         };
         self.check_parameter_add(ty, tiers, &add, element.span);
@@ -191,11 +228,20 @@ impl Binder {
         add: &MethodReference,
         span: Span,
     ) {
+        // A generic Add is found by its declared parameters, before the
+        // element's type arguments replaced its own type parameters.
+        let generic = add.instantiation.as_deref().filter(|open| !open.type_parameters.is_empty());
         let Some(method) = tiers
             .iter()
             .filter(|(owner, _)| *owner == add.declaring_type)
             .flat_map(|(_, methods)| methods)
-            .find(|method| method.parameters == add.parameters)
+            .find(|method| match generic {
+                Some(open) => {
+                    method.type_parameters.len() == open.type_parameters.len()
+                        && method.parameters == open.parameters
+                }
+                None => method.type_parameters.is_empty() && method.parameters == add.parameters,
+            })
         else {
             return;
         };
@@ -223,7 +269,7 @@ impl Binder {
     // Keep the ordinary overload diagnostic for a wrong argument count.
     // If a conversion fails, report CS1950 at the element and the
     // conversion error at the argument, as .NET's compilers do.
-    fn report_parameter_add_error(
+    pub(super) fn report_element_add_error(
         &mut self,
         ty: &TypeSymbol,
         tiers: &[(TypeSymbol, Vec<MethodSymbol>)],

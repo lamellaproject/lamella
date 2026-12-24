@@ -79,6 +79,14 @@ internal sealed class Nrf51GpioDriver : GpioDriver
         Mmio.Write32(PinCnfAddress(pinNumber), config);
     }
 
+    // The output register keeps a level while the pin is no output, so the level goes there first and the pin never drives
+    // the other one.
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && !IsReserved(pinNumber)) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         // Read from the hardware rather than from a record of what was set, so a pin configured by

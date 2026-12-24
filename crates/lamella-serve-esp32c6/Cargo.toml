@@ -1,0 +1,85 @@
+[package]
+name = "lamella-serve-esp32c6"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Interpreter firmware for ESP32-C6 boards (the ESP32-C6-DevKitC-1): it runs the C# interpreter, takes programs from the lamella CLI over the chip's USB Serial/JTAG controller, and boots directly from flash with no bootloader."
+publish = false
+
+[dependencies]
+lamella-cil-runtime = { path = "../lamella-cil-runtime", default-features = false }
+# The protocol to the host, and the part of the firmware that loads and runs a program.
+lamella-wire = { path = "../lamella-wire", optional = true }
+lamella-runner = { path = "../lamella-runner", optional = true, default-features = false, features = [
+    "baked-image",
+] }
+# The Python interpreter. Its optional parts are features of this crate, such as `python-float`.
+lamella-py-runtime = { path = "../lamella-py-runtime", optional = true, default-features = false }
+# The heap of both firmwares. Memory that a program no longer uses goes back to it.
+lamella-heap = { path = "../lamella-heap", optional = true }
+
+[features]
+# The C# interpreter firmware, which takes programs from the `lamella` CLI. Build it with `serve,esp32c6`.
+serve = ["dep:lamella-wire", "dep:lamella-runner"]
+# The ESP32-C6, for riscv32imac-unknown-none-elf. The code runs from flash, so the RAM is free for data,
+# and the firmware talks to the host over the chip's USB Serial/JTAG controller.
+esp32c6 = ["lamella-runner?/profile-full", "dep:lamella-heap"]
+# The class library stays in flash, and a deployed program is its own assembly alone. Without this feature a
+# program has to bring the class library along, and then it does not fit into the board's buffer for programs.
+# It takes `corlib-lazy` with it: the firmware loads a member of the class library when a program first uses
+# it, because the whole class library does not fit into RAM.
+resident-corlib = ["lamella-runner?/corlib-lazy"]
+# The image holds a program of its own, which `LAMELLA_APP_IMAGE` names when it is built, and runs it at every
+# boot. Such an image keeps no deployed program, but a host can still load one into RAM. With
+# `resident-corlib` the program is its own assembly alone.
+baked-app = []
+# For checking the board's clock: the firmware runs no program and reports its own time to the host, which
+# compares it with the PC's clock. Flash the normal firmware again afterwards.
+clock-selfcheck = []
+# The Python interpreter firmware, which runs programs that the host has compiled. Build it with
+# `python,esp32c6`.
+python = ["dep:lamella-py-runtime", "python-gc-engine", "dep:lamella-heap"]
+# Python's `float`. A firmware without it refuses an operation that needs one, such as `1 / 3`.
+python-float = ["lamella-py-runtime?/float"]
+# Python's `complex`, which needs `float`.
+python-complex = ["python-float", "lamella-py-runtime?/complex"]
+# Python's `dir()`.
+python-reflection = ["lamella-py-runtime?/reflection"]
+# The modules of Python's standard library that are written in Python, as source in the image. A program that
+# the host has compiled brings its modules along and does not need them.
+python-stdlib = ["lamella-py-runtime?/bundled-stdlib"]
+# The parts of `asyncio` that coordinate tasks: `Lock`, `Event`, `Semaphore`, `BoundedSemaphore`, `Queue`,
+# `wait_for` and `timeout`. They take room in the heap as soon as a program imports the module. The event
+# loop, tasks, `sleep`, `gather` and `run` work without this feature.
+python-asyncio-sync = ["python-stdlib", "lamella-py-runtime?/asyncio-sync"]
+# The streams of `asyncio`.
+python-asyncio-streams = ["python-stdlib", "lamella-py-runtime?/asyncio-streams"]
+# The garbage collector of the Python interpreter.
+python-gc-engine = ["lamella-py-runtime?/gc-collect"]
+# The module `_thread`, on which Python's `threading` is built. In a firmware without it `import _thread` raises
+# `ModuleNotFoundError`. It takes room in flash whether a program uses it or not.
+python-threading = ["lamella-py-runtime?/threading"]
+
+[build-dependencies]
+# build.rs encodes the routines with which the firmware writes its own flash (store/routines.rs).
+lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
+lamella-esp-chip = { path = "../lamella-esp-chip" }
+lamella-esp-usb-jtag = { path = "../lamella-esp-usb-jtag" }
+
+# The tests run on the host alone.
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+# They encode the routines that write the flash,
+lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
+lamella-esp-chip = { path = "../lamella-esp-chip" }
+# and run them against a model of the chip.
+lamella-esp-usb-jtag = { path = "../lamella-esp-usb-jtag", features = ["flash-model"] }
+lamella-probe-core = { path = "../lamella-probe-core" }
+
+# Named here, so that a build without these features leaves the firmware out.
+[[bin]]
+name = "esp32c6-csharp-interpreter"
+path = "src/bin/esp32c6-csharp-interpreter.rs"
+required-features = ["serve", "esp32c6"]
+

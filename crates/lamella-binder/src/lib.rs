@@ -17,6 +17,8 @@ pub mod flow;
 mod infer;
 mod integral_constant;
 pub mod local_function;
+mod native_integer;
+mod partial_parts;
 pub mod program;
 pub mod reference;
 pub mod resolve;
@@ -48,6 +50,7 @@ pub use declaration::{
 };
 pub use diagnostic::{CodeNamespace, Diagnostic, DiagnosticKind};
 pub use flow::{always_exits, check_definite_assignment, is_const_true, switch_section_reachability};
+pub use native_integer::{NativeConversion, NativeConversionStep, native_conversion};
 pub use program::{
     BindOptions, bind_compilation_unit, bind_compilation_unit_with_model, bind_compilation_unit_with_references, bind_compilation_unit_with_dialect, bind_compilation_unit_with_options, bind_compilation_unit_with_reference_model, bind_compilation_unit_with_references_and_options,
     bind_compilation_units_with_options, bind_compilation_units_with_reference_model, bind_compilation_units_with_references, bind_compilation_units_with_references_and_options,

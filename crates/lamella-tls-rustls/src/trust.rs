@@ -91,6 +91,9 @@ pub(crate) struct Verifier {
     pub tolerate_dates: bool,
     pub memory: Memory,
     pub findings: OnceBox<Findings>,
+    // The most bytes of certificates the server may send, which is the
+    // longest handshake message the session's queues have room for.
+    pub longest_chain: usize,
 }
 
 impl fmt::Debug for Verifier {
@@ -226,6 +229,17 @@ impl ServerCertVerifier for Verifier {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        // A longer chain can still arrive when its records happen to fit the
+        // queues. Refuse it before it is checked, because checking it would
+        // take more of the engine's own memory than a board keeps for it.
+        let chain_bytes = intermediates
+            .iter()
+            .fold(end.len(), |sum, c| sum.saturating_add(c.len()));
+        if chain_bytes > self.longest_chain {
+            return Err(Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
         let cert = EndEntityCert::try_from(end).map_err(certificate_error)?;
         let chain = self.chain(end, &cert, intermediates, now);
         let subject = cert.verify_is_valid_for_subject_name(name);

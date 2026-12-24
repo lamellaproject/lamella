@@ -572,18 +572,24 @@ impl Parser {
     }
 
     /// Only a direct list element can start with two adjacent dots
-    /// (C# 11.0 proposal, List patterns, Detailed design).
+    /// (C# 11.0 proposal, List patterns, Detailed design). The scanner reads
+    /// them as the range operator's one token, `..`.
     fn parse_slice_pattern(&mut self) -> Pattern {
         let first = self.current().span;
-        if self.current_punctuator() != Some(Punctuator::Dot)
-            || !self.next_is(Punctuator::Dot)
-            || self.tokens[self.position + 1].span.start != first.end
+        let dots = if self.current_punctuator() == Some(Punctuator::DotDot) {
+            self.bump();
+            first
+        } else if self.current_punctuator() == Some(Punctuator::Dot)
+            && self.next_is(Punctuator::Dot)
+            && self.tokens[self.position + 1].span.start == first.end
         {
+            self.bump();
+            let dots = first.cover(self.current().span);
+            self.bump();
+            dots
+        } else {
             return self.parse_pattern_or(PatternPosition::Nested);
-        }
-        self.bump();
-        let dots = first.cover(self.current().span);
-        self.bump();
+        };
         let child = if self.pattern_terminator() {
             None
         } else {
@@ -1021,6 +1027,35 @@ impl Parser {
         )
     }
 
+    /// A member path holds a name between each two dots, so `{ Next..N: 3 }`, which the scanner
+    /// reads with the range operator's `..`, is `Next.`, a missing identifier and `.N`. csc reports
+    /// the missing identifier (CS1001) at the second dot and does not read the path as a range.
+    /// Looks ahead only: nothing is consumed.
+    fn report_empty_path_segments(&mut self) {
+        let mut index = self.position;
+        let mut doubled = Vec::new();
+        while matches!(self.tokens[index].kind, TokenKind::Identifier(_)) && index + 1 < self.tokens.len() {
+            index += 1;
+            match &self.tokens[index].kind {
+                TokenKind::Punctuator(Punctuator::Dot) => index += 1,
+                TokenKind::Punctuator(Punctuator::DotDot) => {
+                    doubled.push(self.tokens[index].span);
+                    index += 1;
+                }
+                TokenKind::Punctuator(Punctuator::Colon) => {
+                    for dots in doubled {
+                        self.report(DiagnosticKind::IdentifierExpected, Span::new(dots.start + 1, dots.end));
+                    }
+                    return;
+                }
+                _ => return,
+            }
+            if index >= self.tokens.len() {
+                return;
+            }
+        }
+    }
+
     fn parse_property_element(&mut self) -> PatternElement {
         let start = self.position;
         let before = self.diagnostics.len();
@@ -1032,6 +1067,7 @@ impl Parser {
                 self.tokens[self.position + 1].span,
             );
         }
+        self.report_empty_path_segments();
         let element = self.parse_pattern_element();
         if let Some(member) = &element.member {
             // Earlier versions can stop at the recursive or relational

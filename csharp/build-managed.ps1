@@ -57,10 +57,11 @@ $DefaultSurface = @(
     'LAMELLA_SURFACE_GENERICS',
     'LAMELLA_SURFACE_NETFX_1_1',
     'LAMELLA_SURFACE_NETFX_2_0',
+    'LAMELLA_SURFACE_NETFX_3_5',
     'LAMELLA_SURFACE_NETFX_4_0',
     'LAMELLA_SURFACE_NETFX_4_5',
     # The rung above 4.5: members .NET Core 2.0 introduced, each gated where it was introduced, like
-    # the four eras below it. It takes no language version of its own. It requires
+    # the .NET Framework eras below it. It takes no language version of its own. It requires
     # LAMELLA_SURFACE_STRING_COMPARISON as well: OSPlatform compares names through StringComparison.
     'LAMELLA_SURFACE_NETCORE_2_0',
     # The rung above it: what .NET Core 2.1 introduced, such as System.Buffers.Binary.BinaryPrimitives.
@@ -71,6 +72,9 @@ $DefaultSurface = @(
     # The rung above that: what .NET 5.0 introduced, such as X509Certificate2.CreateFromPem. It stands
     # on .NET Core 3.0, the rung below it.
     'LAMELLA_SURFACE_NET_5_0',
+    # And what .NET 7 introduced, such as GCCollectionMode.Aggressive. It stands on .NET 5.0, the rung
+    # below it.
+    'LAMELLA_SURFACE_NET_7_0',
     'LAMELLA_SURFACE_FILE_IO',
     'LAMELLA_SURFACE_SERIAL',
     'LAMELLA_SURFACE_STRING_COMPARISON',
@@ -123,10 +127,11 @@ if (-not $Define) { $Define = $DefaultSurface }
 # into "you get told why". One dependency is not in this table: `Lamella.Hardware` names
 # `IReadOnlyList<T>`, so a surface without `LAMELLA_SURFACE_NETFX_4_5` stops at that library's compile.
 $SurfaceRequires = [ordered]@{
-    # A .NET Framework rung stands on the one below it: 2.0's members without 1.1's, 4.0's without
-    # 2.0's, or 4.5's without 4.0's describe no .NET Framework that ever shipped.
+    # A .NET Framework rung stands on the one below it: 2.0's members without 1.1's, 3.5's without
+    # 2.0's, 4.0's without 3.5's, or 4.5's without 4.0's describe no .NET Framework that ever shipped.
     'LAMELLA_SURFACE_NETFX_2_0' = @('LAMELLA_SURFACE_GENERICS', 'LAMELLA_SURFACE_NETFX_1_1')
-    'LAMELLA_SURFACE_NETFX_4_0' = @('LAMELLA_SURFACE_NETFX_2_0')
+    'LAMELLA_SURFACE_NETFX_3_5' = @('LAMELLA_SURFACE_NETFX_2_0')
+    'LAMELLA_SURFACE_NETFX_4_0' = @('LAMELLA_SURFACE_NETFX_3_5')
     'LAMELLA_SURFACE_NETFX_4_5' = @('LAMELLA_SURFACE_NETFX_4_0')
     'LAMELLA_SURFACE_SERIAL'    = @('LAMELLA_SURFACE_NETFX_2_0')
     'LAMELLA_SURFACE_SPAN'      = @('LAMELLA_SURFACE_GENERICS')
@@ -140,6 +145,8 @@ $SurfaceRequires = [ordered]@{
     'LAMELLA_SURFACE_NETCORE_3_0' = @('LAMELLA_SURFACE_NETCORE_2_1')
     # And .NET 5.0 without the .NET Core rungs below it describes none.
     'LAMELLA_SURFACE_NET_5_0' = @('LAMELLA_SURFACE_NETCORE_3_0')
+    # And .NET 7 without .NET 5.0 describes none.
+    'LAMELLA_SURFACE_NET_7_0' = @('LAMELLA_SURFACE_NET_5_0')
 }
 foreach ($symbol in $SurfaceRequires.Keys) {
     if ($Define -notcontains $symbol) { continue }

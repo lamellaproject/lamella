@@ -32,7 +32,9 @@ namespace Lamella.Hardware
         {
             return "this System.Device.Gpio carries no board's drivers: build the program for its board,"
                 + " with --board or <LamellaTargetBoard>, or construct new Lamella.Hardware.TargetBoard()"
-                + " before opening a bus";
+                + " before opening a bus. If neither helps, Lamella has no "
+                + (kind == BoardBuses.Gpio ? "GPIO" : kind == BoardBuses.I2c ? "I2C" : "SPI")
+                + " support for this board yet";
         }
     }
 }

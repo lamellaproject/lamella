@@ -215,7 +215,7 @@ fn generic_definition_parts<'a>(
 pub fn parameter_symbol(parameter: &Parameter) -> TypeSymbol {
     let ty = bind_type(&parameter.ty);
     match parameter.modifier {
-        Some(ParameterModifier::Ref | ParameterModifier::Out) => {
+        Some(ParameterModifier::In | ParameterModifier::Ref | ParameterModifier::Out) => {
             TypeSymbol::ByRef(alloc::boxed::Box::new(ty))
         }
         _ => ty,
@@ -238,16 +238,19 @@ pub fn parameter_infos(parameters: &[Parameter]) -> alloc::vec::Vec<crate::symbo
         .iter()
         .map(|parameter| ParameterInfo {
             expansion: None,
+            is_receiver: false,
             name: parameter.name.clone(),
             mode: match parameter.modifier {
                 Some(ParameterModifier::Ref) => ParameterMode::Ref,
                 Some(ParameterModifier::Out) => ParameterMode::Out,
+                Some(ParameterModifier::In) => ParameterMode::In,
                 _ => ParameterMode::Value,
             },
             default: parameter
                 .default_value
                 .as_ref()
                 .and_then(crate::declaration::fold_parameter_default),
+            default_type: None,
         })
         .collect()
 }

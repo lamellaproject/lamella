@@ -495,7 +495,6 @@ impl Session {
             }
             SHIM_CLOSED => {
                 self.closed = true;
-                self.write_closed = true;
                 PlainRead::Closed
             }
             _ => {

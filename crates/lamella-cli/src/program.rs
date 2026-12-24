@@ -4,7 +4,7 @@ use crate::args::{self, Positional, Spec};
 use crate::ending::Ended;
 use crate::folders::{Folders, REF_DIR, RUNTIME_SUPPORT_DIR};
 use lamella_catalog::{self as catalog, BOARD_PYTHON};
-use lamella_bsp_gen::fit::fit;
+use lamella_bsp_gen::fit::{fit, fit_program_store};
 use lamella_wire_host::debug::reason;
 use lamella_wire_host::engine::{
     LcscCompiler, LoopbackLink, ReplError, install_host_clock,
@@ -980,12 +980,15 @@ Run it here with lamella run, or on a board with lamella run --device <device> o
             return ExitCode::FAILURE;
         }
     };
-    if let Some(over) = fit.as_ref().and_then(FitAnswer::over) {
+    if let Some(answer) = &fit
+        && let Some(over) = answer.over()
+    {
         eprintln!(
-            "lamella build: the {} does not fit {}: it is {over} B more than the board's flash holds.\n\
+            "lamella build: the {} does not fit {}: it is {over} B more than {} holds.\n\
              Nothing was written.",
             built.what,
-            parsed.value("--board").unwrap_or_default()
+            parsed.value("--board").unwrap_or_default(),
+            answer.place()
         );
         return ExitCode::FAILURE;
     }
@@ -2135,21 +2138,32 @@ fn no_carrier_refusal(
 struct FitAnswer {
     /// The verdict about the artifact's size on the board the build was for.
     verdict: lamella_bsp_gen::fit::FitVerdict,
+    /// The same against the flash in which the board's C# firmware keeps a program, for a baked image and
+    /// a board that states how much that is. It is then the answer: the whole flash holds the firmware too.
+    store: Option<lamella_bsp_gen::fit::Fit>,
 }
 
 impl FitAnswer {
-    /// By how many bytes the artifact is too large for the board, when it is.
+    /// By how many bytes the artifact is too large for [`Self::place`], when it is.
     fn over(&self) -> Option<i64> {
-        match self.verdict.flash_fit {
-            lamella_bsp_gen::fit::Fit::Exceeds { over } => Some(over),
+        match self.store.as_ref().unwrap_or(&self.verdict.flash_fit) {
+            lamella_bsp_gen::fit::Fit::Exceeds { over } => Some(*over),
             _ => None,
         }
+    }
+
+    /// What the artifact is measured against, as a sentence names it.
+    fn place(&self) -> &'static str {
+        if self.store.is_some() { "the firmware's program store" } else { "the board's flash" }
     }
 
     /// The answer as `build` prints it about `built`, in one line: the full assumptions and limits
     /// are `lamella fit`'s, where they are asked for.
     fn summary(&self, built: &Built) -> String {
-        match &self.verdict.flash_fit {
+        if let Some(lamella_bsp_gen::fit::Fit::Fits { headroom }) = &self.store {
+            return format!("{headroom} B to spare in {}.", self.place());
+        }
+        match self.store.as_ref().unwrap_or(&self.verdict.flash_fit) {
             lamella_bsp_gen::fit::Fit::Fits { headroom } if built.loaded_into_firmware => {
                 format!("at most {headroom} B to spare; resident interpreter firmware is not counted.")
             }
@@ -2172,7 +2186,8 @@ fn fit_of(board_id: &str, built: &Built) -> Result<FitAnswer, String> {
     if let Some(refusal) = no_carrier_refusal(board_id, &board, built) {
         return Err(refusal);
     }
-    Ok(FitAnswer { verdict: fit(&board, &part, image_bytes) })
+    let store = if built.what == BAKED_FLASH_IMAGE { fit_program_store(&board, image_bytes) } else { None };
+    Ok(FitAnswer { verdict: fit(&board, &part, image_bytes), store })
 }
 
 /// Read a source file and decide its language.
@@ -2698,6 +2713,36 @@ mod tests {
             note: None,
             loaded_into_firmware,
         }
+    }
+
+    /// **THE ROOM A PROGRAM HAS IS THE ROOM THE FIRMWARE GIVES IT.** On a board that states how much flash
+    /// its C# firmware keeps a program in, a baked image is measured against that, so the figure is the
+    /// image's own and one too large for the firmware is refused, though the whole flash would hold it. A
+    /// Python bundle is not that firmware's program, and is measured against the whole flash.
+    #[test]
+    fn a_baked_image_is_measured_against_the_boards_program_store() {
+        const BOARD: &str = "espressif-esp32-c6-devkitc-1";
+        let Ok((board, _)) = catalog::resolve(BOARD) else {
+            return;
+        };
+        assert_eq!(board.interpreter.and_then(|record| record.program_store), Some(0x10_0000));
+        let answer = |what: &'static str, bytes: usize| {
+            let built = Built { bytes: vec![0; bytes], ..artifact(what, true) };
+            let fit = fit_of(BOARD, &built).expect("a verdict");
+            (fit.over(), fit.place(), fit.summary(&built))
+        };
+        let store = "the firmware's program store";
+        assert_eq!(
+            answer(BAKED_FLASH_IMAGE, 0x10_0000 - 16),
+            (None, store, String::from("16 B to spare in the firmware's program store."))
+        );
+        assert_eq!(answer(BAKED_FLASH_IMAGE, 0x10_0000 + 16), (Some(16), store, String::from("16 B over.")));
+        let (over, place, summary) = answer(PYTHON_BUNDLE, 0x10_0000 + 16);
+        assert_eq!((over, place), (None, "the board's flash"));
+        assert_eq!(
+            summary,
+            format!("at most {} B to spare; resident interpreter firmware is not counted.", 0x80_0000 - 0x10_0000 - 16)
+        );
     }
 
     /// **A BOARD THAT CAN NEVER RUN THE ARTIFACT IS NOT ASKED WHETHER IT FITS.** For this board and

@@ -355,6 +355,7 @@ const HEAP_MIN_BYTES: usize = 12;
 ///
 /// A request that does not fit runs a collection and retries. On exhaustion the entry saves
 /// the requested and available bytes for the startup code and returns null to the managed caller.
+/// The stress build (feature `gc-stress`) also runs a collection before every request.
 #[no_mangle]
 extern "C" fn lamella_gc_alloc_impl(payload_size: u32, type_desc: *const u32) -> *mut u8 {
     unsafe {
@@ -362,6 +363,10 @@ extern "C" fn lamella_gc_alloc_impl(payload_size: u32, type_desc: *const u32) ->
             record_heap_failure(block_bytes(payload_size), 0);
             return core::ptr::null_mut();
         }
+        // The stress build collects here, whether or not the request fits. A collection that
+        // declines leaves every object where it was, so the request goes on either way.
+        #[cfg(feature = "gc-stress")]
+        lamella_gc::lamella_gc_device_collect_now();
         let payload = lamella_gc::lamella_gc_alloc_impl(
             payload_size,
             type_desc as *const lamella_gc::DeviceTypeDesc,

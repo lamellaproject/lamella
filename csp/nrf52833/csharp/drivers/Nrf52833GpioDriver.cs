@@ -79,6 +79,12 @@ internal sealed class Nrf52833GpioDriver : GpioDriver
         Mmio.Write32(PinCnfAddress(pinNumber), CNF_INPUT);
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && !IsReserved(pinNumber)) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         uint cnf = Mmio.Read32(PinCnfAddress(pinNumber));

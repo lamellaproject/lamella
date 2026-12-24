@@ -44,21 +44,6 @@ pub enum LinkError {
         /// The window's capacity in bytes.
         cap: u32,
     },
-    /// THE IMAGE CARRIES MORE GENERIC INSTANTIATIONS THAN THE CODE MODEL BUDGETS FOR.
-    ///
-    /// The code model is *monomorphize value types, cap 7*, and **the cap means REFUSE, not
-    /// degrade** -- past it there is no fallback, because the alternative (sharing, which boxes) is
-    /// exactly what the RAM measurement disqualified. See [`INSTANTIATION_CAP`].
-    InstantiationCapExceeded {
-        /// How many distinct instantiations the image carries.
-        count: usize,
-        /// The budget.
-        cap: usize,
-        /// Their handles, ascending -- the identity a `__lamella_typedesc_<handle>` symbol carries.
-        /// Handles rather than spellings because the linker reads symbols, not metadata; the AOT's
-        /// descriptor dump maps one to the other.
-        handles: Vec<u32>,
-    },
     /// An object carries initialized RAM data ([`lamella_elf::Object::data`]), from the section
     /// named, and this link builds an image whose startup copies none: placed and never copied, it
     /// would run as whatever RAM held at reset. Only [`link_gc_with_archives_ram_and_data`] links
@@ -176,11 +161,6 @@ impl core::fmt::Display for LinkError {
                 f,
                 "the managed statics need {needed} bytes against a {cap}-byte window"
             ),
-            LinkError::InstantiationCapExceeded { count, cap, handles } => write!(
-                f,
-                "the image carries {count} generic instantiations against a cap of {cap} \
-                 (handles: {handles:?})"
-            ),
             LinkError::InitializedDataNotCopied(section) => write!(
                 f,
                 "an object carries initialized RAM data, in `{section}`, and this image's startup \
@@ -189,18 +169,6 @@ impl core::fmt::Display for LinkError {
         }
     }
 }
-
-/// **THE INSTANTIATION BUDGET, AND IT IS WHOLE-IMAGE.** Not per definition: the flash and RAM the
-/// spike measured are properties of the image, so eight instantiations of one definition and one
-/// each of eight definitions cost the same and are budgeted the same.
-///
-/// 7, from the spike (`(M-S)(N) = 1,625.9*N - 4,983` over the value-type segment): monomorphizing
-/// is a net saving below N = 3.06 and first costs 5% of a 128 KB slot at N = 7.10.
-///
-/// It is a constant in this crate rather than a capability-profile knob: the profile does not reach
-/// the linker, and a number carried somewhere nothing enforces it is worth less than one in the
-/// wrong file.
-pub const INSTANTIATION_CAP: usize = 7;
 
 /// On ARM, a Thumb function symbol carries the Thumb state in its value's low bit (`answer` =
 /// `offset | 1`). The linker normalizes to the even byte offset for layout + reach math (BL keeps a
@@ -301,6 +269,7 @@ pub use lamella_elf::TYPE_DESC_PREFIX;
 /// around the gathered pointer table.
 pub use lamella_elf::{
     STACKMAP_END_SYMBOL, STACKMAP_RECORD_PREFIX, STACKMAP_START_SYMBOL, STACKMAP_STATICS_PREFIX,
+    STACKMAP_TYPE_STATICS_PREFIX,
 };
 
 /// Re-exported return-address stack-map names (see [`lamella_elf`]): the backend contributes
@@ -314,7 +283,7 @@ pub use lamella_elf::{STACKMAP_BLOB_SYMBOL, STACKMAP_GCMAP_SECTION, TEXT_BASE_SY
 /// EH word by them; this linker lays the regions out in a RAM window, defines every symbol, and
 /// brackets the span for a boot stub's zero loop.
 pub use lamella_elf::{
-    EH_TAG_SYMBOL, STATICS_BASE_PREFIX, STATICS_END_SYMBOL, STATICS_START_SYMBOL,
+    EH_TAG_SYMBOL, STATICS_BASE_PREFIX, STATICS_END_SYMBOL, STATICS_START_SYMBOL, TYPE_STATICS_PREFIX,
 };
 
 /// Re-exported data-run names (see [`lamella_elf::DATA_LOAD_SYMBOL`]): this linker lays every
@@ -325,16 +294,13 @@ pub use lamella_elf::{DATA_END_SYMBOL, DATA_LOAD_SYMBOL, DATA_START_SYMBOL};
 /// Every generic instantiation the given objects CARRY, by handle, ascending.
 ///
 /// **THE COUNT IS OF WHAT THE IMAGE CONTAINS, WHICH IS WHY IT IS TAKEN HERE AND NOT IN THE AOT.**
-/// A compile-time count -- the collector's closed set -- is an UPPER BOUND, and measured on a
-/// program that monomorphizes it overstates by 4x: eight instantiations declared, two reached, six
-/// dead-stripped to nothing. Budgeting against the compile-time number would refuse programs that
-/// pay for two, and an ordinary program writing `new List<T>()` eight times closes over 104
-/// instantiations while linking a handful.
+/// A compile-time count, the collector's closed set, is an UPPER BOUND, and it overstates by far on a
+/// program that monomorphizes: eight instantiations declared, two reached, six dead-stripped to
+/// nothing. A caller who dead-stripped first is counted on the survivors, and one who did not is
+/// counted on everything, which is right too, because that caller's image really does carry
+/// everything. There is no phase to get wrong, because the question is about bytes and not about intent.
 ///
-/// Asking it of the objects has the property that makes it correct in both directions: a caller who
-/// dead-stripped first is counted on the survivors, and one who did not is counted on everything --
-/// which is right, because that caller's image really does carry everything. There is no phase to
-/// get wrong, because the question is about bytes rather than about intent.
+/// **IT IS A COUNT AND NO LIMIT.** What limits a program is its board's flash and RAM.
 ///
 /// An instantiation is SELF-IDENTIFYING in a symbol table: its descriptor is
 /// `__lamella_typedesc_<handle>` and its handle's table byte is
@@ -343,9 +309,7 @@ pub use lamella_elf::{DATA_END_SYMBOL, DATA_LOAD_SYMBOL, DATA_START_SYMBOL};
 ///
 /// **SCOPE, STATED BECAUSE A SILENT BOUND READS AS COVERAGE:** an instantiation with no
 /// descriptor is not counted. That is every INTERFACE instantiation -- around half the closed set
-/// of a real program -- which costs a tag and an itable entry and NO body. Whether the budget the
-/// spike calibrated (1,694 B per instantiation, measured on body-bearing value instantiations)
-/// should charge for those has not been measured, so they are excluded rather than guessed at.
+/// of a real program -- which costs a tag and an itable entry and NO body.
 #[must_use]
 pub fn image_instantiations(objects: &[Object]) -> Vec<u32> {
     let mut handles: BTreeSet<u32> = BTreeSet::new();
@@ -366,25 +330,6 @@ pub fn image_instantiations(objects: &[Object]) -> Vec<u32> {
         }
     }
     handles.into_iter().collect()
-}
-
-/// Refuses an image carrying more than `cap` generic instantiations. See [`image_instantiations`]
-/// for what is counted and [`INSTANTIATION_CAP`] for the budget.
-///
-/// **REFUSE, NOT DEGRADE.** Past the cap there is no fallback to switch to: the spike disqualified
-/// sharing on RAM (shared boxing crosses the 8 KB arena between N = 4 and N = 6), so a program over
-/// budget has no second code model waiting for it. A build that cannot fit its instantiations has to
-/// say so.
-pub fn check_instantiation_cap(objects: &[Object], cap: usize) -> Result<(), LinkError> {
-    let handles = image_instantiations(objects);
-    if handles.len() > cap {
-        return Err(LinkError::InstantiationCapExceeded {
-            count: handles.len(),
-            cap,
-            handles,
-        });
-    }
-    Ok(())
 }
 
 /// Function-level `--gc-sections`: builds the cross-object reference graph from `entry` -- following each
@@ -947,7 +892,7 @@ fn keeps_its_target(machine: Machine, kind: u32) -> bool {
 /// same set**, so [`garbage_collect`] seeds the walk from this predicate instead of restating it.
 fn kept_regardless(obj: &Object, sections: &[Option<usize>], i: usize) -> bool {
     let s = &obj.symbols[i];
-    if s.name.starts_with(STACKMAP_RECORD_PREFIX) {
+    if s.name.starts_with(STACKMAP_RECORD_PREFIX) || s.name.starts_with(STACKMAP_TYPE_STATICS_PREFIX) {
         return false;
     }
     if !s.bss
@@ -1010,6 +955,9 @@ fn trim_object(obj: &Object, reachable: &BTreeSet<String>) -> Object {
             }
             if let Some(func) = s.name.strip_prefix(STACKMAP_RECORD_PREFIX) {
                 return reachable.contains(func);
+            }
+            if let Some(of) = s.name.strip_prefix(STACKMAP_TYPE_STATICS_PREFIX) {
+                return reachable.contains(&alloc::format!("{TYPE_STATICS_PREFIX}{of}"));
             }
             reachable.contains(&s.name) || kept_regardless(obj, &sections, i)
         })
@@ -1350,7 +1298,6 @@ fn link_with_base_ram(
     ram: Option<(u32, u32)>,
     data_init: DataInit,
 ) -> Result<LinkedImage, LinkError> {
-    check_instantiation_cap(objects, INSTANTIATION_CAP)?;
     let synthetic: Vec<Object> = stackmap_table_object(objects)
         .into_iter()
         .chain(gcmap_blob_object(objects))
@@ -1553,7 +1500,8 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
         .filter(|s| {
             s.defined
                 && (s.name.starts_with(STACKMAP_RECORD_PREFIX)
-                    || s.name.starts_with(STACKMAP_STATICS_PREFIX))
+                    || s.name.starts_with(STACKMAP_STATICS_PREFIX)
+                    || s.name.starts_with(STACKMAP_TYPE_STATICS_PREFIX))
         })
         .map(|s| s.name.clone())
         .collect();
@@ -1760,6 +1708,7 @@ fn link_with_base_inner(
     }
 
     let mut regions: Vec<(String, u32)> = Vec::new();
+    let mut type_regions: Vec<(String, u32)> = Vec::new();
     let mut eh_referenced = false;
     let mut brackets_referenced = false;
     for obj in objects {
@@ -1767,7 +1716,9 @@ fn link_with_base_inner(
             if s.defined || s.name.is_empty() {
                 continue;
             }
-            if statics_region_suffix(&s.name).is_some() {
+            let of_a_type = s.name.starts_with(TYPE_STATICS_PREFIX);
+            if of_a_type || statics_region_suffix(&s.name).is_some() {
+                let regions = if of_a_type { &mut type_regions } else { &mut regions };
                 match regions.iter_mut().find(|(n, _)| *n == s.name) {
                     Some(r) => r.1 = r.1.max(s.size),
                     None => regions.push((s.name.clone(), s.size)),
@@ -1780,12 +1731,14 @@ fn link_with_base_inner(
         }
     }
     regions.retain(|(n, _)| resolve(&defined, n).is_none());
+    type_regions.retain(|(n, _)| resolve(&defined, n).is_none());
     let (ram_base, ram_cap) = ram.unwrap_or(match machine {
         Machine::Arm => (0x2000_1000, 0x1000),
         Machine::RiscV => (0x8030_0000, 0x1000),
     });
     let mut cursor = ram_base;
-    let statics_live = !regions.is_empty() || eh_referenced || brackets_referenced;
+    let statics_live =
+        !regions.is_empty() || !type_regions.is_empty() || eh_referenced || brackets_referenced;
     if statics_live {
         if let Some(entry_region) = objects
             .iter()
@@ -1803,12 +1756,20 @@ fn link_with_base_inner(
             }
         }
         let base = text_base.ok_or(LinkError::AbsoluteNeedsBase)?;
-        for (name, size) in &regions {
-            defined.push((name.clone(), cursor.wrapping_sub(base), false));
-            cursor += (*size).max(4).next_multiple_of(4);
+        let laid = regions.iter().chain(&type_regions).map(|(_, size)| u64::from((*size).max(4)).next_multiple_of(4)).sum::<u64>();
+        let wanted = laid + 8 + u64::from(bss_total) + u64::from(bss_align);
+        if u64::from(ram_base) + wanted > u64::from(u32::MAX) {
+            return Err(LinkError::StaticsOverflow {
+                needed: u32::try_from(laid + u64::from(bss_total)).unwrap_or(u32::MAX),
+                cap: ram_cap,
+            });
         }
         if regions.is_empty() {
-            cursor += 4;
+            cursor += if type_regions.is_empty() { 4 } else { 8 };
+        }
+        for (name, size) in regions.iter().chain(&type_regions) {
+            defined.push((name.clone(), cursor.wrapping_sub(base), false));
+            cursor += (*size).max(4).next_multiple_of(4);
         }
     }
 
@@ -3603,6 +3564,107 @@ mod tests {
             img.symbols
                 .iter()
                 .any(|(n, _)| n == "__lamella_statics_aaaaaaaa")
+        );
+    }
+
+    /// A constructed type's static fields are one region, however many objects name it, as large as the largest of them says. The
+    /// assemblies' regions stand before it, the entry's first: the exception word is that region's own first word, and a
+    /// constructed type's region has no word to spare for it.
+    #[test]
+    fn a_constructed_types_region_is_laid_once_behind_the_assemblies() {
+        const BOX: &str = "__lamella_typestatics_cccccccc.Box`1[System.Int32]";
+        let word = |offset: u32, symbol: u32, addend: i32| Relocation {
+            offset,
+            symbol,
+            kind: arm::R_ARM_ABS32,
+            addend,
+        };
+        let lib = obj_arm(
+            &[0x70, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[func("g", 1, 4), undef_sized(BOX, 12), undef_sized("__lamella_statics_bbbbbbbb", 8)],
+            &[word(4, 1, 4), word(8, 2, 0)],
+        );
+        let prog = obj_arm(
+            &[0x70, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[
+                func("f0", 1, 4),
+                undef_sized(BOX, 8),
+                undef_sized("__lamella_statics_aaaaaaaa", 12),
+                undef("__lamella_eh_tag"),
+            ],
+            &[word(4, 1, 4), word(8, 2, 8), word(12, 3, 0)],
+        );
+        let base = 0x100u32;
+        let img = link_at_base(&[lib, prog], "f0", base).unwrap();
+        let addr = |name: &str| {
+            let (_, offset) = img.symbols.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is defined"));
+            offset.wrapping_add(base)
+        };
+        assert_eq!(addr("__lamella_statics_aaaaaaaa"), 0x2000_1000, "the entry's region first");
+        assert_eq!(addr(EH_TAG_SYMBOL), 0x2000_1000);
+        assert_eq!(addr("__lamella_statics_bbbbbbbb"), 0x2000_100C);
+        assert_eq!(addr(BOX), 0x2000_1014, "behind the assemblies' regions");
+        assert_eq!(addr(STATICS_END_SYMBOL), 0x2000_1020, "12 bytes, the larger of the two sizes");
+        let at = |off: usize| u32::from_le_bytes(img.text[off..off + 4].try_into().unwrap());
+        assert_eq!((at(4), at(12 + 4)), (0x2000_1018, 0x2000_1018), "one field, from both objects");
+    }
+
+    /// A link that names a constructed type's region and no assembly's: the exception's pair of words still has room of its own.
+    #[test]
+    fn a_constructed_types_region_never_holds_the_exception() {
+        const BOX: &str = "__lamella_typestatics_cccccccc.Box`1[System.Int32]";
+        let word = |offset: u32, symbol: u32| Relocation { offset, symbol, kind: arm::R_ARM_ABS32, addend: 0 };
+        let prog = obj_arm(
+            &[0x70, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[func("f0", 1, 4), undef_sized(BOX, 8), undef("__lamella_eh_tag")],
+            &[word(4, 1), word(8, 2)],
+        );
+        let img = link_at_base(&[prog], "f0", 0x100).unwrap();
+        let addr = |name: &str| img.symbols.iter().find(|(n, _)| n == name).unwrap().1.wrapping_add(0x100);
+        assert_eq!(addr(EH_TAG_SYMBOL), 0x2000_1000);
+        assert_eq!(addr(BOX), 0x2000_1008, "past the exception's two words");
+    }
+
+    /// The collector's record of a constructed type's region is kept with the code that names the region, and dropped with it: such a
+    /// type's object can stand in a library that a program uses for something else, and the record alone would keep the region's RAM.
+    #[test]
+    fn a_constructed_types_record_lives_with_the_code_that_names_its_region() {
+        const BOX: &str = "__lamella_typestatics_cccccccc.Box`1[System.Int32]";
+        const RECORD: &str = "__lamella_smtype_cccccccc.Box`1[System.Int32]";
+        let mut text = vec![0x70, 0x47, 0, 0, 0x70, 0x47, 0, 0, 0, 0, 0, 0];
+        text.extend_from_slice(&smrec_bytes(8, 1));
+        let word = |offset: u32| Relocation { offset, symbol: 3, kind: arm::R_ARM_ABS32, addend: 0 };
+        let o = obj_arm(
+            &text,
+            &[func("f0", 1, 4), func("user", 5, 8), weak_data(RECORD, 12, 16), undef_sized(BOX, 8)],
+            &[word(8), word(12)],
+        );
+        let kept = |entry: &str| {
+            let trimmed = garbage_collect(core::slice::from_ref(&o), entry);
+            let record = trimmed[0].symbols.iter().any(|s| s.defined && s.name == RECORD);
+            let img = link_at_base(&trimmed, entry, 0x100).unwrap();
+            let laid = |name: &str| img.symbols.iter().any(|(n, _)| n == name);
+            (record, laid(BOX), laid(STACKMAP_START_SYMBOL))
+        };
+        assert_eq!(kept("user"), (true, true, true), "the code names the region, so the collector gets its record");
+        assert_eq!(kept("f0"), (false, false, false), "nothing kept names it");
+    }
+
+    /// Regions that together pass 4 GiB are refused as too large. Their sizes are the program's to choose, and a sum in 32
+    /// bits comes back round to a small one.
+    #[test]
+    fn statics_past_the_address_space_are_refused_and_do_not_wrap() {
+        let text = [0x70, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let word = |offset: u32, symbol: u32| Relocation { offset, symbol, kind: arm::R_ARM_ABS32, addend: 0 };
+        let o = obj_arm(
+            &text,
+            &[func("f0", 1, 12), undef_sized("__lamella_statics_aaaaaaaa", 0x7800_0000), undef_sized("__lamella_statics_bbbbbbbb", 0x7800_0000)],
+            &[word(4, 1), word(8, 2)],
+        );
+        let refused = link_with_base_ram(core::slice::from_ref(&o), "f0", Some(0x100), &[], Some((0x2000_0200, 0x1E00)), DataInit::Refused);
+        assert!(
+            matches!(refused, Err(LinkError::StaticsOverflow { needed: 0xF000_0000, cap: 0x1E00 })),
+            "{refused:?}"
         );
     }
 

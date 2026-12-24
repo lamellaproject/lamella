@@ -47,14 +47,14 @@ namespace Lamella.Generated
         /// <summary>How many pins the pin table numbers, from 0.</summary>
         internal static int PinCount
         {
-            get { return 0; }
+            get { return 31; }
         }
 
         /// <summary>The pin table, by pin number: six chars a pin, its functions, then its I2C bus, SPI bus, PWM
         /// chip, PWM channel and converter channel, each stored plus one, 0 for none.</summary>
         internal static string Pins
         {
-            get { return ""; }
+            get { return "\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0081\u0000\u0000\u0000\u0000\u0000\u0101\u0000\u0000\u0000\u0000\u0000A\u0000\u0003\u0000\u0000\u0000\u0011\u0000\u0003\u0000\u0000\u0000!\u0000\u0003\u0000\u0000\u0000\u0009\u0000\u0003\u0000\u0000\u0000\u0005\u0001\u0000\u0000\u0000\u0000\u0003\u0001\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000"; }
         }
 
         /// <summary>The label table, by pin number: a pin's labels separated by spaces, the pins separated by
@@ -68,7 +68,7 @@ namespace Lamella.Generated
         /// plus one.</summary>
         internal static string I2cBuses
         {
-            get { return ""; }
+            get { return "\u0000\u0018\u0017"; }
         }
 
         /// <summary>The SPI bus table: each bus's number, its clock, out and in pins, its chip-select count and
@@ -76,7 +76,7 @@ namespace Lamella.Generated
         /// of 15 bits, high first.</summary>
         internal static string SpiBuses
         {
-            get { return ""; }
+            get { return "\u0002\u0016\u0014\u0015\u0001\u0013\u0001\u1896\u04C4\u5A00"; }
         }
 
         /// <summary>Whether the board keeps the GPIO line <paramref name="pin"/> for a part of its own.</summary>

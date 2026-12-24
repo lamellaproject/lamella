@@ -23,7 +23,7 @@ namespace System.Device.Spi
             _busId = busId;
             _chipSelectLine = chipSelectLine;
             _chipSelectLineActiveState = System.Device.Gpio.PinValue.Low;
-            _clockFrequency = 1000000;
+            _clockFrequency = 500000;
             _dataBitLength = 8;
             _dataFlow = DataFlow.MsbFirst;
             _mode = SpiMode.Mode0;
@@ -53,28 +53,30 @@ namespace System.Device.Spi
             set { _chipSelectLineActiveState = value; }
         }
 
-        /// <summary>The frequency, in hertz, at which data is transferred.</summary>
+        /// <summary>The frequency, in hertz, at which data is transferred. 500,000 by
+        /// default.</summary>
         public int ClockFrequency
         {
             get { return _clockFrequency; }
             set { _clockFrequency = value; }
         }
 
-        /// <summary>The word length, in bits, of the data transferred.</summary>
+        /// <summary>The word length, in bits, of the data transferred. 8 by default.</summary>
         public int DataBitLength
         {
             get { return _dataBitLength; }
             set { _dataBitLength = value; }
         }
 
-        /// <summary>The order in which bits are transferred on the bus.</summary>
+        /// <summary>The order in which bits are transferred on the bus. The most significant bit
+        /// first by default.</summary>
         public DataFlow DataFlow
         {
             get { return _dataFlow; }
             set { _dataFlow = value; }
         }
 
-        /// <summary>The SPI mode (clock polarity and phase) being used.</summary>
+        /// <summary>The SPI mode (clock polarity and phase) being used. Mode 0 by default.</summary>
         public SpiMode Mode
         {
             get { return _mode; }

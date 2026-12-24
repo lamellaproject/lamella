@@ -2416,6 +2416,15 @@ fn is_letter_character(c: char) -> bool {
     category.is_letter() || category == lamella_unicode::GeneralCategory::LetterNumber
 }
 
+/// Checks the characters of an identifier supplied outside the source file.
+/// The caller supplies the name itself, without a verbatim prefix or escapes
+/// (ECMA-334 2nd ed 9.4.2, Identifiers).
+#[must_use]
+pub fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_identifier_start) && chars.all(is_identifier_part)
+}
+
 /// A literal identifier-start character (ECMA-334 2nd ed 9.4.2, Identifiers).
 fn is_identifier_start(c: char) -> bool {
     c == '_' || is_letter_character(c)

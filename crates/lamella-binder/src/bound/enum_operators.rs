@@ -116,7 +116,7 @@ impl<const N: usize> Candidates<'_, N> {
                         continue;
                     }
                     match better_operand_conversion(
-                        &self.binder.model,
+                        self.binder,
                         &operand.ty,
                         &candidate[i],
                         &other[i],
@@ -446,7 +446,7 @@ impl Binder {
         span: Span,
     ) -> Option<BoundExpr> {
         use BinaryOperator as Op;
-        use SpecialType::{Boolean, Object, String};
+        use SpecialType::{Boolean, Int32, NInt, NUInt, Object, String};
         if left.ty.is_error()
             || right.ty.is_error()
             || !matches!(
@@ -524,8 +524,25 @@ impl Binder {
             return None;
         }
 
+        // An implicit conversion alone cannot introduce a native operator
+        // (C# 9.0 proposal, Native-sized integers, Operators).
+        let native_operand = [&left.ty, &right.ty].into_iter().any(|ty| {
+            matches!(nullable_underlying(ty).unwrap_or(ty), TypeSymbol::Special(NInt | NUInt))
+        });
         for parameters in numeric_parameters(operator) {
             candidates.value_forms(parameters, true);
+        }
+        if native_operand {
+            let shift = matches!(operator, Op::LeftShift | Op::RightShift);
+            for special in [NInt, NUInt] {
+                candidates.value_forms(
+                    [
+                        TypeSymbol::Special(special),
+                        TypeSymbol::Special(if shift { Int32 } else { special }),
+                    ],
+                    true,
+                );
+            }
         }
         if logical || equality {
             candidates.value_forms([Boolean, Boolean].map(TypeSymbol::Special), true);

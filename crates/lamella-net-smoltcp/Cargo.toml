@@ -20,6 +20,10 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "socket-dns",
     "socket-dhcpv4",
     "alloc",
+    # Answers a ping, as every host does (RFC 1122, section 3.2.2.6).
+    "auto-icmp-echo-reply",
+    # Congestion control, which every TCP has to have (RFC 9293, section 3.8.2), by Reno's algorithm (RFC 5681).
+    "socket-tcp-reno",
 ] }
 
 [lints]

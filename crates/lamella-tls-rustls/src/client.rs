@@ -6,7 +6,7 @@ use core::ops::Range;
 use lamella_cil_runtime::tls::{TlsVersion, TlsVersionRange};
 use lamella_tls_rustls_crypto::Clock;
 use rustls::{
-    ClientConfig, Error, HandshakeKind, NamedGroup, ProtocolVersion,
+    ClientConfig, Error, HandshakeKind, NamedGroup,
     client::{Resumption, UnbufferedClientConnection},
     crypto::CryptoProvider,
     pki_types::ServerName,
@@ -19,14 +19,9 @@ use zeroize::Zeroize;
 use crate::{
     export::Exporter,
     memory::Memory,
+    queues::{FRAGMENT, OUTGOING, RecordQueues},
     trust::{Findings, RootLookup, Time, Trust, Verifier},
 };
-
-// Keep space for a fragmented handshake and the next wire record. A
-// plaintext write fits one fragment, leaving room for control traffic.
-const INCOMING: usize = 0xffff + 16_384 + 2048 + 5;
-const FRAGMENT: usize = 4096;
-const OUTGOING: usize = FRAGMENT + 128;
 
 pub(crate) struct Settings {
     pub versions: TlsVersionRange,
@@ -40,6 +35,7 @@ pub(crate) struct Platform {
     pub clock: Clock,
     pub lookup: Option<RootLookup>,
     pub crypto: Arc<CryptoProvider>,
+    pub queues: RecordQueues,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,11 +51,14 @@ struct Buffers {
     output: Vec<u8>,
     pending: Range<usize>,
     plain: VecDeque<u8>,
+    // What input and plain may hold together, which is the size of each.
+    incoming: usize,
 }
 
 impl Buffers {
-    fn new(memory: Memory) -> Option<Self> {
-        let input = memory.buffer(INCOMING)?;
+    fn new(memory: Memory, queues: RecordQueues) -> Option<Self> {
+        let incoming = queues.queue_bytes();
+        let input = memory.buffer(incoming)?;
         let mut output = memory.buffer(OUTGOING)?;
         output.resize(OUTGOING, 0);
         Some(Self {
@@ -68,7 +67,8 @@ impl Buffers {
             pending: 0..0,
             // Reserve the bounded queue up front so that reading a
             // record never needs to grow a buffer on the private heap.
-            plain: VecDeque::from(memory.buffer(INCOMING)?),
+            plain: VecDeque::from(memory.buffer(incoming)?),
+            incoming,
         })
     }
 
@@ -98,15 +98,38 @@ fn record_buffers_hold_their_limits_and_discard_only_consumed_bytes() {
         select: |_| panic!("buffer allocation must not change the heap selection"),
         allocate: |capacity| Some(Vec::with_capacity(capacity)),
     };
-    let mut b = Buffers::new(memory).unwrap();
-    assert!(b.input.capacity() >= INCOMING);
-    assert!(b.plain.capacity() >= INCOMING);
+    let mut b = Buffers::new(memory, RecordQueues::LONGEST).unwrap();
+    assert_eq!(b.incoming, RecordQueues::LONGEST.queue_bytes());
+    assert!(b.input.capacity() >= b.incoming);
+    assert!(b.plain.capacity() >= b.incoming);
     assert_eq!(b.output.len(), OUTGOING);
     b.input.extend_from_slice(&[22, 3, 3, 0, 2, 1, 2, 23, 3]);
     b.discard(7);
     assert_eq!(b.input, [23, 3]);
     b.discard(2);
     assert!(b.input.is_empty());
+}
+
+#[test]
+fn smaller_queues_ask_the_board_for_exactly_their_size() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static ASKED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let memory = Memory {
+        select: |_| panic!("buffer allocation must not change the heap selection"),
+        allocate: |capacity| {
+            ASKED[NEXT.fetch_add(1, Ordering::Relaxed)].store(capacity, Ordering::Relaxed);
+            Some(Vec::with_capacity(capacity))
+        },
+    };
+    let queues = RecordQueues::for_handshake_messages_up_to(16 * 1024);
+    let b = Buffers::new(memory, queues).unwrap();
+    let asked: [usize; 3] = core::array::from_fn(|i| ASKED[i].load(Ordering::Relaxed));
+    assert_eq!(
+        asked,
+        [queues.queue_bytes(), OUTGOING, queues.queue_bytes()]
+    );
+    assert_eq!(b.incoming, queues.queue_bytes());
 }
 
 pub(crate) struct Client {
@@ -147,6 +170,7 @@ impl Client {
             algorithms: platform.crypto.signature_verification_algorithms,
             tolerate_dates,
             findings: Default::default(),
+            longest_chain: platform.queues.handshake_message_bytes(),
         });
         let time = Time {
             clock: platform.clock,
@@ -170,7 +194,7 @@ impl Client {
         // Each new connection starts with the provider's preferred group
         // and fresh validation, without a previous server's group hint.
         config.resumption = Resumption::disabled();
-        let buffers = Buffers::new(memory)?;
+        let buffers = Buffers::new(memory, platform.queues)?;
         let conn = UnbufferedClientConnection::new(Arc::new(config), name).ok()?;
         Some(Self {
             conn,
@@ -258,7 +282,8 @@ impl Client {
         // Reserve room for all pending input to become plaintext. The
         // supported AEAD suites remove framing and a tag on decryption.
         // A full queue can take more input once the caller reads from it.
-        let available = INCOMING - self.buffers.input.len() - self.buffers.plain.len();
+        let b = &self.buffers;
+        let available = b.incoming - b.input.len() - b.plain.len();
         let n = bytes.len().min(available);
         self.buffers.input.extend_from_slice(&bytes[..n]);
         n
@@ -297,21 +322,13 @@ impl Client {
         Ok(Some(n))
     }
 
-    // RFC 8446 section 6.1 lets each side close its own write direction.
-    fn allows_half_close(&self) -> bool {
-        self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3)
-    }
-
     fn truncated(&self) -> bool {
         self.transport_eof && (!self.established() || !self.buffers.input.is_empty())
     }
 
+    // The server's close is no reason to refuse, in either version: see TlsBackend::write_plain.
     pub fn write(&mut self, bytes: &[u8]) -> Option<usize> {
-        if self.failed
-            || self.truncated()
-            || self.closing
-            || (self.peer_closed && !self.allows_half_close())
-        {
+        if self.failed || self.truncated() || self.closing {
             return None;
         }
         if !self.established() {
@@ -370,7 +387,6 @@ impl Client {
     }
 
     fn poll(&mut self, send: &[u8]) -> Result<usize, Error> {
-        let reply_after_close = !send.is_empty() && self.allows_half_close();
         let b = &mut self.buffers;
         loop {
             let status = self.conn.process_tls_records(&mut b.input);
@@ -397,7 +413,7 @@ impl Client {
                 ConnectionState::ReadTraffic(mut read) => {
                     let record = read.next_record().ok_or(Error::DecryptError)??;
                     discard += record.discard;
-                    if b.plain.len() + record.payload.len() > INCOMING {
+                    if b.plain.len() + record.payload.len() > b.incoming {
                         return Err(Error::PeerSentOversizedRecord);
                     }
                     b.plain.extend(record.payload);
@@ -421,7 +437,7 @@ impl Client {
                 }
                 ConnectionState::PeerClosed => {
                     self.peer_closed = true;
-                    again = (self.closing && !self.sent_close) || reply_after_close;
+                    again = (self.closing && !self.sent_close) || !send.is_empty();
                 }
                 ConnectionState::Closed => self.peer_closed = true,
                 _ => return Err(Error::DecryptError),
@@ -433,7 +449,7 @@ impl Client {
             if again {
                 continue;
             }
-            if b.pending.is_empty() && !self.peer_closed && b.input.len() == INCOMING {
+            if b.pending.is_empty() && !self.peer_closed && b.input.len() == b.incoming {
                 return Err(Error::PeerSentOversizedRecord);
             }
             return Ok(accepted);

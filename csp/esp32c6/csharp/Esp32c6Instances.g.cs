@@ -12,5 +12,9 @@ namespace Lamella.Generated
         public const uint UART0_BASE = 0x60000000;
         public const uint PCR_BASE = 0x60096000;
         public const uint IO_MUX_BASE = 0x60090000;
+        public const uint GPIO_BASE = 0x60091000;
+        public const uint I2C0_BASE = 0x60004000;
+        public const uint SPI2_BASE = 0x60081000;
+        public const uint SYSTIMER_BASE = 0x6000A000;
     }
 }

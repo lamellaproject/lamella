@@ -7,10 +7,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use lamella_binder::{
-    BindOptions, Binder, Model, TypeSymbol, bind_compilation_unit_with_reference_model,
-    collect_into, load_assembly,
-};
+use lamella_binder::program::bind_unit_and_generated_types;
+use lamella_binder::{BindOptions, Binder, Model, TypeSymbol, collect_into, load_assembly};
 use lamella_metadata::Assembly;
 use lamella_syntax::ast::{CompilationUnit, NamespaceMember, UsingDirective, UsingKind};
 use lamella_syntax::lexer::LexOptions;
@@ -40,6 +38,8 @@ pub struct Session {
     language_version: LanguageVersion,
     /// The reference world (the BCL), loaded once and cloned per submission to bind against.
     base_model: Model,
+    /// The assembly that first defines each generated type in the base model, in order.
+    generated_owners: Vec<Box<str>>,
     /// The session variables, in declaration order.
     fields: Vec<SessionField>,
     /// The namespaces imported by `using` directives so far, in order (deduped), brought
@@ -90,6 +90,7 @@ impl Session {
         Session {
             language_version: version,
             base_model,
+            generated_owners: Vec::new(),
             fields: Vec::new(),
             imports: Vec::new(),
             static_imports: Vec::new(),
@@ -140,7 +141,7 @@ impl Session {
 
         let new_imports = self.new_imports(&parsed.usings);
 
-        let model = self.build_model(&parsed.types);
+        let mut model = self.build_model(&parsed.types);
         let repl_type = repl_type_symbol();
 
         let mut diagnostics = parse_diagnostics;
@@ -155,24 +156,23 @@ impl Session {
                 nullable: lamella_syntax::lexer::NullableContext::default(),
                 unsafe_blocks: Vec::new(),
                 identifier_spans: Vec::new(),
+                callback_operators: Vec::new(),
             };
-            diagnostics.extend(
-                bind_compilation_unit_with_reference_model(
-                    &types_unit,
-                    model.clone(),
-                    BindOptions {
-                        language_version: self.language_version,
-                        ..BindOptions::default()
-                    },
-                )
-                    .iter()
-                    .map(Diagnostic::from_binder),
+            let (reports, generated) = bind_unit_and_generated_types(
+                &types_unit,
+                model.clone(),
+                BindOptions {
+                    language_version: self.language_version,
+                    ..BindOptions::default()
+                },
             );
+            diagnostics.extend(reports.iter().map(Diagnostic::from_binder));
+            model.install_generated_types(&generated);
         }
 
         let initial_fields = self.field_table();
         let occurrences = self.occurrences();
-        let mut binder = Binder::with_model(model.clone());
+        let mut binder = Binder::with_model(model);
         binder.set_language_version(self.language_version);
         for namespace in self.imports.iter().chain(new_imports.namespaces.iter()) {
             binder.import_namespace(namespace);
@@ -190,7 +190,7 @@ impl Session {
             initial_fields,
             occurrences,
         );
-        diagnostics.extend(binder.into_diagnostics().iter().map(Diagnostic::from_binder));
+        diagnostics.extend(binder.take_diagnostics().iter().map(Diagnostic::from_binder));
         if diagnostics.iter().any(Diagnostic::is_error) {
             return SubmissionResult {
                 diagnostics,
@@ -199,6 +199,7 @@ impl Session {
             };
         }
 
+        let model = binder.into_model();
         let index = self.counter + 1;
         let module_name = format!("__repl.submission{index}");
         match build_submission_delta(
@@ -208,11 +209,17 @@ impl Session {
             &binding.return_type,
             &parsed.types,
             &model,
+            &self.generated_owners,
             self.language_version,
             &module_name,
             &module_name,
         ) {
             Ok(delta) => {
+                let generated = model.generated_types();
+                if generated.len() > self.generated_owners.len() {
+                    self.base_model.install_generated_types(generated);
+                    self.generated_owners.resize(generated.len(), module_name.into());
+                }
                 for field in binding.new_fields {
                     self.fields.push(SessionField {
                         source_name: field.source,
@@ -256,6 +263,7 @@ impl Session {
                 nullable: lamella_syntax::lexer::NullableContext::default(),
                 unsafe_blocks: Vec::new(),
                 identifier_spans: Vec::new(),
+                callback_operators: Vec::new(),
             };
             collect_into(&mut model, &unit);
             let mut binder = lamella_binder::Binder::with_model(model);

@@ -7,11 +7,11 @@ mbedTLS, for boards whose firmware runs TLS on the main MCU (the `managed` arm o
 
 ## Vendored library
 
-`vendor/mbedtls` is Mbed TLS **3.6.7** (the 3.6 LTS line), `include/` + `library/` +
-`LICENSE` only, taken verbatim from the official release archive:
+`vendor/mbedtls` is Mbed TLS **3.6.8** (the 3.6 LTS line), `include/` + `library/` +
+`LICENSE` only, taken verbatim from the official release file:
 
-- source: `https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v3.6.7.tar.gz`
-- archive SHA-256: `7312b70b067b6a271961c8d36c3b8f9ba3e86fe6b26f18af13cd70430ee52ed1`
+- source: `https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2`
+- archive SHA-256: `bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b`
 - license: used under Apache-2.0, one of the two licenses Mbed TLS offers
   (`Apache-2.0 OR GPL-2.0-or-later`; see `vendor/mbedtls/LICENSE`)
 

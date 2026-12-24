@@ -100,6 +100,12 @@ internal sealed class Rp2040GpioDriver : GpioDriver
         else Mmio.Write32(_sioOeClr, mask);
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && !IsReserved(pinNumber)) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         return ((Mmio.Read32(_sioOe) >> pinNumber) & 1u) != 0u ? PinMode.Output : PinMode.Input;

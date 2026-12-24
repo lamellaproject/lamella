@@ -201,3 +201,63 @@ impl<T: Transport> Transport for Declaring<'_, T> {
         self.0.discarded_bytes()
     }
 }
+
+/// A board in this process on a thread of its own, served as [`serve`] serves one, over `flash`;
+/// and the end of its carrier that a host holds.
+///
+/// A thread of its own, because a debug session holds the board's serve until its program ends, as
+/// a board's firmware does: the board then waits for the host's next request while the host waits
+/// for the board's answer, so the two cannot take turns on one thread as they do with a
+/// [`LoopbackBoard`]. The board's thread ends when the host drops its end, or when the host asks
+/// for the reset that starts the stored program.
+#[must_use]
+pub fn on_a_thread(mut flash: RamFlash) -> Pipe {
+    let (host, mut board) = Pipe::pair();
+    std::thread::spawn(move || {
+        let _ = serve(&mut board, &mut flash);
+    });
+    host
+}
+
+/// One end of a carrier between two threads of this process: a frame sent at one end is polled at
+/// the other, in the order it was sent.
+pub struct Pipe {
+    outgoing: std::sync::mpsc::Sender<Vec<u8>>,
+    incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// What the other end has sent, read into frames.
+    received: lamella_wire::MemTransport,
+}
+
+impl Pipe {
+    /// The two ends of a new carrier.
+    fn pair() -> (Self, Self) {
+        let (to_second, from_first) = std::sync::mpsc::channel();
+        let (to_first, from_second) = std::sync::mpsc::channel();
+        let end = |outgoing, incoming| Self { outgoing, incoming, received: lamella_wire::MemTransport::new() };
+        (end(to_second, from_second), end(to_first, from_first))
+    }
+}
+
+impl Transport for Pipe {
+    fn send(&mut self, msg_type: u8, seq: u16, payload: &[u8]) -> Result<(), TransportError> {
+        let mut framed = lamella_wire::MemTransport::new();
+        Transport::send(&mut framed, msg_type, seq, payload)?;
+        self.outgoing.send(framed.take_sent()).map_err(|_| TransportError::Closed)
+    }
+
+    fn poll(&mut self) -> Result<Option<lamella_wire::Frame>, TransportError> {
+        loop {
+            match self.incoming.try_recv() {
+                Ok(bytes) => self.received.feed(&bytes),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return match Transport::poll(&mut self.received)? {
+                        Some(frame) => Ok(Some(frame)),
+                        None => Err(TransportError::Closed),
+                    };
+                }
+            }
+        }
+        Transport::poll(&mut self.received)
+    }
+}

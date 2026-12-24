@@ -49,6 +49,8 @@
 //! only then are the halves readable. Reading the halves without the handshake can catch a carry
 //! between them and yield a time that never happened.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 /// The system timer, and the power/clock/reset block that gates it.
 const SYSTIMER: usize = 0x6000_A000;
 const PCR: usize = 0x6009_6000;
@@ -79,7 +81,7 @@ const PCR_SYSTIMER_FUNC_CLK_CONF: usize = PCR + 0x0058;
 const PCR_SYSTIMER_FUNC_CLK_EN: u32 = 1 << 22;
 /// 0 selects XTAL_CLK (the crystal), 1 selects the internal RC oscillator. Clear it: an RC source
 /// would give a clock whose rate is not knowable to better than the delays built on it.
-const PCR_SYSTIMER_FUNC_CLK_SEL: u32 = 1 << 21;
+const PCR_SYSTIMER_FUNC_CLK_SEL: u32 = 1 << 20;
 
 /// Counting-clock ticks per millisecond: the average 16 MHz counting clock, i.e. 1/16 us per tick.
 const TICKS_PER_MS: u64 = 16_000;
@@ -88,6 +90,11 @@ const TICKS_PER_MS: u64 = 16_000;
 /// a wrap: at [`TICKS_PER_MS`] this many ticks is roughly nine years of uptime.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const COUNTER_BITS: u32 = 52;
+
+/// Whether [`install`] observed the counter moving. False until it does, so a board whose counter is
+/// dead leaves it clear: the bit is earned by a positive observation rather than assumed from the
+/// absence of a complaint, the same rule the SysTick fold follows.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn rd(address: usize) -> u32 {
     unsafe { core::ptr::read_volatile(address as *const u32) }
@@ -113,20 +120,24 @@ const PROBE_READS: u32 = 1_000;
 /// Returns whether the counter was seen moving. A serving firmware passes the answer to
 /// `lamella_runner::note_monotonic_clock`, so its `HELLO_ACK` advertises `MONOTONIC_CLOCK` only for a
 /// clock seen running: a counter that never moves still answers every read with a well-formed time,
-/// and nothing downstream could tell it from a fast program.
+/// and nothing downstream could tell it from a fast program. [`sleep_ms`] asks for the same answer.
 #[cfg_attr(test, allow(dead_code))]
 pub fn install() -> bool {
     let conf = rd(PCR_SYSTIMER_CONF);
     wr(PCR_SYSTIMER_CONF, (conf | PCR_SYSTIMER_CLK_EN) & !PCR_SYSTIMER_RST_EN);
-    let func = rd(PCR_SYSTIMER_FUNC_CLK_CONF);
-    wr(
-        PCR_SYSTIMER_FUNC_CLK_CONF,
-        (func | PCR_SYSTIMER_FUNC_CLK_EN) & !PCR_SYSTIMER_FUNC_CLK_SEL,
-    );
+    wr(PCR_SYSTIMER_FUNC_CLK_CONF, counting_clock(rd(PCR_SYSTIMER_FUNC_CLK_CONF)));
     let unit = rd(SYSTIMER_CONF);
     wr(SYSTIMER_CONF, (unit | UNIT0_WORK_EN) & !UNIT0_CORE0_STALL_EN);
     let first = ticks();
-    (0..PROBE_READS).any(|_| ticks() != first)
+    let running = (0..PROBE_READS).any(|_| ticks() != first);
+    RUNNING.store(running, Ordering::Relaxed);
+    running
+}
+
+/// `PCR_SYSTIMER_FUNC_CLK_CONF_REG` with the counting clock on and sourced from the crystal, from what
+/// the register held.
+pub(crate) const fn counting_clock(func: u32) -> u32 {
+    (func | PCR_SYSTIMER_FUNC_CLK_EN) & !PCR_SYSTIMER_FUNC_CLK_SEL
 }
 
 /// Assemble a count from its latched halves: the high 20 bits above the low 32.
@@ -182,7 +193,22 @@ const MAX_BLOCK_MS: u64 = 16;
 /// Wait up to [`MAX_BLOCK_MS`] of `millis`, busy-spinning on [`now_ms`]. The interpreter calls this
 /// only once every green thread is parked, so there is nothing else to run; it calls it again if the
 /// sleeper's deadline has not arrived.
+///
+/// # The one thing it will not do is wait on a clock that cannot arrive
+///
+/// This spin's exit condition is the clock itself, so a counter [`install`] found not running would
+/// hold the core here forever: the deadline is a fixed 16 ms ahead of a reading that never changes. A
+/// `Thread.Sleep` anywhere in a deployed program would hang the board, and the board would stop
+/// answering its host.
+///
+/// With no live clock it returns at once. The program's own sleep still does not end, because the
+/// interpreter asks the clock again before it wakes a thread. But it serves the link each time round, so
+/// the board stays reachable and another program can be sent to it. The `MONOTONIC_CLOCK` capability
+/// tells a host which of the two it is talking to.
 pub fn sleep_ms(millis: u64) {
+    if !RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
     let deadline = now_ms().saturating_add(millis.min(MAX_BLOCK_MS));
     while now_ms() < deadline {}
 }

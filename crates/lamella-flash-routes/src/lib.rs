@@ -1581,6 +1581,13 @@ pub fn uf2_family_for_board(board_id: &str) -> Option<u32> {
         _ => None,
     }
 }
+/// Where the addresses end that the boot ROM of `family`'s chips takes for flash, which begin at
+/// [`RP2_XIP_BASE`]. The first block of a UF2 file says which kind of image it holds, and one that lies elsewhere
+/// begins a program that the boot ROM loads into RAM (RP2040 datasheet 2.8.4.2, RP2350 datasheet 5.5.2).
+const fn rp2_flash_addresses_end(family: u32) -> u32 {
+    if family == RP2040_UF2_FAMILY { 0x1100_0000 } else { 0x1200_0000 }
+}
+
 /// Check that a prebuilt image belongs where this write puts it.
 ///
 /// **A FILE THAT STATES AN ADDRESS IS BELIEVED ABOUT ITS OWN ADDRESS, NOT ABOUT OURS.** Intel HEX
@@ -1678,8 +1685,9 @@ pub struct WindowHalf {
 /// A file that cannot be read or parsed; a `.uf2` with no whole image for the board's chip family,
 /// or for a board whose own route takes no UF2; an image that states an address other than the one
 /// `placement` writes it from ([`check_base`]); an RP2350 image with no boot block
-/// ([`check_rp2350_stamp`]); or a flat image larger than the flash the board's facts state, less
-/// any bootloader the write keeps in front of it. Each is worded for a reader.
+/// ([`check_rp2350_stamp`]); or an image larger than the flash the board's facts state, less any
+/// bootloader the write keeps in front of it and the board's stored settings behind it. A `.uf2` that a
+/// bootloader loads into RAM is measured against no flash. Each is worded for a reader.
 ///
 pub fn prepare_image(
     path: &std::path::Path,
@@ -1692,6 +1700,14 @@ pub fn prepare_image(
         if extension.as_deref() == Some(required.extension()) {
             let bytes =
                 std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+            if let Some(family) = uf2_family_for_board(row.board)
+                && let Ok(image) = lamella_flash_format::uf2::image_for_family(&bytes, family)
+                && image.base() < rp2_flash_addresses_end(family)
+            {
+                let before = image.base().saturating_sub(placement.base());
+                let length = usize::try_from(u64::from(before) + image.span()).unwrap_or(usize::MAX);
+                refuse_unless_length_fits(row.board, length, placement)?;
+            }
             let read = format!("{} B of {}", bytes.len(), required.description());
             return Ok(Prepared { bytes, read, wrapped: None, window: None, regions: Vec::new() });
         }
@@ -1966,6 +1982,50 @@ pub fn refuse_unless_it_fits(
     refuse_unless_length_fits(board, image.len(), placement)
 }
 
+/// The bytes of flash `board` has for an image written at `placement`: the flash its facts state, less
+/// any bootloader the placement keeps in front of the image and the board's stored settings behind it.
+/// `None` for a board that states no flash size, which [`refuse_unless_it_fits`] does not refuse either.
+///
+/// A build asks this before it links, so that an image too large for the board is refused by the build,
+/// which can say what takes the room. The two agree: an image of exactly this many bytes is written, and
+/// one byte more is refused.
+///
+/// # Errors
+/// A board the catalog does not know.
+pub fn image_room(board: &str, placement: &placement::Placement) -> Result<Option<u32>, String> {
+    let (table, part) = catalog::resolve(board)?;
+    let verdict = lamella_bsp_gen::fit::fit(&table, &part, 0);
+    if matches!(verdict.flash_fit, lamella_bsp_gen::fit::Fit::Unknown { .. }) {
+        return Ok(None);
+    }
+    let kept = i64::from(kept_in_front(board, placement)) + stored_at_the_end(&table, &verdict.flash);
+    let room = verdict.flash.bytes.saturating_sub(kept).max(0);
+    Ok(Some(u32::try_from(room).unwrap_or(u32::MAX)))
+}
+
+/// The bytes of flash in front of an image that `placement` puts on `board`: a bootloader that the write
+/// keeps, or, on an Espressif chip, what lies before the offset that its ROM boots an image from.
+fn kept_in_front(board: &str, placement: &placement::Placement) -> u32 {
+    let by_offset = programmer_for(board).is_ok_and(|row| row.programmer.esp_chip().is_some());
+    if by_offset { placement.base() } else { placement.kept_bytes() }
+}
+
+/// The bytes at the end of the flash `flash` that hold the stored settings of the board `table`, the network
+/// that it joins (`[stored_settings]`). Nothing brings them back once an image has erased them. 0 for a board
+/// that stores none, and for settings that lie in another memory than the one the image goes to.
+fn stored_at_the_end(
+    table: &lamella_bsp_gen::strata::BoardTable,
+    flash: &lamella_bsp_gen::fit::Budget,
+) -> i64 {
+    let lamella_bsp_gen::fit::BudgetSource::Board { region } = &flash.source else {
+        return 0;
+    };
+    match &table.stored_settings {
+        Some(settings) if settings.memory == *region => flash.bytes.saturating_sub(settings.offset).max(0),
+        _ => 0,
+    }
+}
+
 /// [`refuse_unless_it_fits`] for an image `length` bytes long, which need not be laid out yet.
 fn refuse_unless_length_fits(
     board: &str,
@@ -1973,8 +2033,9 @@ fn refuse_unless_length_fits(
     placement: &placement::Placement,
 ) -> Result<(), String> {
     let (table, part) = catalog::resolve(board)?;
-    let kept = usize::try_from(placement.kept_bytes()).unwrap_or(usize::MAX);
-    let counted = i64::try_from(length.saturating_add(kept)).unwrap_or(i64::MAX);
+    let kept = usize::try_from(kept_in_front(board, placement)).unwrap_or(usize::MAX);
+    let stored = stored_at_the_end(&table, &lamella_bsp_gen::fit::fit(&table, &part, 0).flash);
+    let counted = i64::try_from(length.saturating_add(kept)).unwrap_or(i64::MAX).saturating_add(stored);
     let verdict = lamella_bsp_gen::fit::fit(&table, &part, counted);
     let lamella_bsp_gen::fit::Fit::Exceeds { over } = verdict.flash_fit else {
         return Ok(());
@@ -1987,11 +2048,16 @@ fn refuse_unless_length_fits(
     let end = u64::from(base).saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
     let kept_by = match placement.kept() {
         Some(bootloader) => format!(", {} B of it kept for the {}", bootloader.size, bootloader.name),
+        None if kept > 0 => format!(", {kept} B of it before the place its ROM boots an image from"),
         None => String::new(),
+    };
+    let stored_by = match stored {
+        0 => String::new(),
+        _ => format!(", {stored} B of it kept at the end for the board's stored settings"),
     };
     Err(format!(
         "this image is {length} B, from {base:#010x} to {end:#010x}, and {board} has {} B of flash \
-         ({source}){kept_by} -- {over} B too many.",
+         ({source}){kept_by}{stored_by} -- {over} B too many.",
         verdict.flash.bytes
     ))
 }
@@ -3148,6 +3214,107 @@ mod tests {
 
     /// The ESP32-S31-Function-CoreBoard-1's flash, as its row gives it: 16 MB, in DIO at 80 MHz.
     const S31_COREBOARD_1_FLASH: FlashSettings = FlashSettings { mode: SpiMode::Dio, size: FlashSize::Mb16, frequency_mhz: 80 };
+
+    /// **THE ROOM A BUILD IS TOLD OF IS THE LARGEST IMAGE A WRITE TAKES**, on every board that states a
+    /// flash size: an image of exactly that many bytes fits, and one byte more does not. A bootloader
+    /// that the write keeps counts on both sides.
+    #[test]
+    fn the_room_for_an_image_is_the_largest_that_is_written() {
+        use placement::{BootloaderChoice, placement_for};
+        let mut compared = 0;
+        for row in PROGRAMMING {
+            let Ok(placement) = placement_for(row, row.programmer, BootloaderChoice::Keep) else {
+                continue;
+            };
+            let board = row.board;
+            let room = image_room(board, &placement).unwrap_or_else(|e| panic!("{board}: {e}"));
+            let fits = |length: usize| refuse_unless_length_fits(board, length, &placement).is_ok();
+            let Some(room) = room else {
+                assert!(fits(1 << 30), "{board}: no flash size is stated, so nothing is compared");
+                continue;
+            };
+            compared += 1;
+            assert!(fits(room as usize), "{board}: {room} bytes");
+            assert!(!fits(room as usize + 1), "{board}: one byte more than {room}");
+        }
+        assert!(compared > 0, "some board states its flash");
+
+        let zero = programmer_for("arduino-zero").expect("the Arduino Zero is written");
+        let kept = placement_for(zero, zero.programmer, BootloaderChoice::Keep).expect("its bootloader stays");
+        assert_eq!(image_room("arduino-zero", &kept), Ok(Some((256 - 8) * 1024)), "256 KB, less 8 for the bootloader");
+    }
+
+    /// **THE FLASH THAT HOLDS A BOARD'S STORED SETTINGS IS NOT THE IMAGE'S.** The Pico 2 W keeps the network it joins in the
+    /// last 8 KiB of its flash, and an image that reached there would erase it.
+    #[test]
+    fn the_flash_that_holds_a_boards_stored_settings_is_not_the_images() {
+        use placement::{BootloaderChoice, placement_for};
+        for (board, settings) in [
+            ("raspberrypi-pico-2-w", 0x3F_E000),
+            ("pimoroni-pico-plus-2-w", 0xFF_E000),
+            ("pimoroni-pico-lipo-2-xl-w", 0xFF_E000),
+        ] {
+            let row = programmer_for(board).expect("the board is written");
+            let placement = placement_for(row, row.programmer, BootloaderChoice::Keep).expect("an image has a place");
+            assert_eq!(image_room(board, &placement), Ok(Some(settings)), "{board}");
+            assert!(refuse_unless_length_fits(board, settings as usize, &placement).is_ok(), "{board}");
+            let refusal = refuse_unless_length_fits(board, settings as usize + 1, &placement).expect_err("one byte more");
+            assert!(refusal.contains("8192 B of it kept at the end for the board's stored settings"), "{board}: {refusal}");
+        }
+    }
+
+    /// **AN ESPRESSIF IMAGE STARTS WHERE THE CHIP'S ROM BOOTS IT FROM,** and what lies in front of that is not the image's
+    /// either: 8 KiB of the ESP32-S31's 16 MiB.
+    #[test]
+    fn the_flash_in_front_of_an_espressif_image_is_not_the_images() {
+        use placement::{BootloaderChoice, placement_for};
+        let board = "espressif-esp32-s31-function-coreboard-1";
+        let row = programmer_for(board).expect("the board is written");
+        let placement = placement_for(row, row.programmer, BootloaderChoice::Keep).expect("an image has a place");
+        assert_eq!(placement.base(), 0x2000, "the premise");
+        let room = 16 * 1024 * 1024 - 0x2000;
+        assert_eq!(image_room(board, &placement), Ok(Some(room)));
+        assert!(refuse_unless_length_fits(board, room as usize, &placement).is_ok());
+        refuse_unless_length_fits(board, room as usize + 1, &placement).expect_err("one byte past the end of the flash");
+    }
+
+    /// **A `.uf2` IS MEASURED BEFORE IT IS COPIED TO A BOOTLOADER'S DRIVE.** Its last block lies 5 MiB into the flash of a
+    /// board that has 4, and the drive takes the copy and writes what it can.
+    #[test]
+    fn a_uf2_past_the_boards_flash_is_refused_before_it_is_copied() {
+        let row = pico2();
+        let volume = route_for(row, None).expect("the bootloader's drive is the board's route");
+        let uf2 = |image: &[u8], base: u32| crate::artifact::Format::Uf2 { family: RP2350_UF2_FAMILY }.render(image, base);
+        let mut apart = numbered(uf2(&stamped(256), RP2_XIP_BASE), 0, 2);
+        apart.extend(numbered(uf2(&[0xAA; 256], RP2_XIP_BASE + 0x50_0000), 1, 2));
+        let path = image_file("uf2-volume-fit", "oversized.uf2", &apart);
+        let refusal = prepare_image(&path, row, volume, &placed(row, volume)).expect_err("it does not fit");
+        assert!(refusal.contains("too many"), "{refusal}");
+
+        let fits = uf2(&stamped(256), RP2_XIP_BASE);
+        let path = image_file("uf2-volume-fit", "fits.uf2", &fits);
+        assert_eq!(prepare_image(&path, row, volume, &placed(row, volume)).expect("it fits").bytes, fits);
+    }
+
+    /// **A `.uf2` FOR RAM TAKES NONE OF THE FLASH,** so it is copied as it stands. The boot ROM loads such a file and starts it (RP2040
+    /// datasheet 2.8.4.2, RP2350 datasheet 5.5.2). A program that erases the flash is one, because it cannot stand in what it erases.
+    #[test]
+    fn a_uf2_for_ram_is_copied_to_a_volume_whatever_the_flash_holds() {
+        for (board, family, elsewhere) in [
+            ("raspberrypi-pico-2", RP2350_UF2_FAMILY, 0x13FF_C000),
+            ("raspberrypi-pico-2-w", RP2350_UF2_FAMILY, 0x13FF_C000),
+            ("raspberrypi-pico", RP2040_UF2_FAMILY, 0x1500_0000),
+        ] {
+            let row = programmer_for(board).expect("the board has a route");
+            let volume = route_for(row, None).expect("the bootloader's drive is the board's route");
+            for base in [0x2000_0000, elsewhere] {
+                let file = crate::artifact::Format::Uf2 { family }.render(&[0xAA; 512], base);
+                let path = image_file("uf2-volume-ram", &format!("{board}-{base:08x}.uf2"), &file);
+                let taken = prepare_image(&path, row, volume, &placed(row, volume));
+                assert_eq!(taken.expect("it is written to no flash").bytes, file, "{board}, {base:#010x}");
+            }
+        }
+    }
 
     /// A write stopped partway leaves the probe holding a reply nobody read, and the next open's
     /// first command times out while the one after that works -- measured on a 32F746GDISCOVERY's
@@ -4525,7 +4692,8 @@ mod tests {
                     error.contains("16777216 B of flash"),
                     "{board} {via:?}: what the board holds: {error}"
                 );
-                assert!(error.contains("-- 16 B too many"), "{board} {via:?}: by how much: {error}");
+                let over = if board.ends_with("-w") { 16 + 0x2000 } else { 16 };
+                assert!(error.contains(&format!("-- {over} B too many")), "{board} {via:?}: by how much: {error}");
             }
         }
     }
@@ -4682,7 +4850,8 @@ mod tests {
                     error.contains(&format!("{flash} B of flash")),
                     "{board} {via:?}: what the board holds: {error}"
                 );
-                assert!(error.contains("-- 16 B too many"), "{board} {via:?}: by how much: {error}");
+                let over = if board.ends_with("-w") { 16 + 0x2000 } else { 16 };
+                assert!(error.contains(&format!("-- {over} B too many")), "{board} {via:?}: by how much: {error}");
             }
         }
     }

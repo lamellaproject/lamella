@@ -312,19 +312,19 @@ fn explicit_interface_identity_follows_nested_arguments_and_distinct_parameters(
 
 #[test]
 fn interface_identity_mapping_preserves_generic_member_signatures() {
-    for source in [
-        "interface I<T> { T Read(T value); T Value { get; } } \
+    for (source, expected) in [
+        ("interface I<T> { T Read(T value); T Value { get; } } \
          class Base<T> : I<T> { T I<T>.Read(T value) { return value; } \
              T I<T>.Value { get { return default(T); } } } \
-         class Cell<T> : Base<T>, I<T> { }",
-        "interface I<T> { void Read<U>(U value); } \
+         class Cell<T> : Base<T>, I<T> { }", alloc::vec![]),
+        ("interface I<T> { void Read<U>(U value); } \
          class Base<U> : I<U> { void I<U>.Read<U>(U value) { } } \
-         class Cell<U> : Base<U>, I<U> { }",
-        "interface I<T> { void Read<U>(U value); } \
+         class Cell<U> : Base<U>, I<U> { }", alloc::vec![693]),
+        ("interface I<T> { void Read<U>(U value); } \
          class Base<U> : I<U> { public void Read<U>(U value) { } } \
-         class Cell<U> : Base<U>, I<U> { }",
+         class Cell<U> : Base<U>, I<U> { }", alloc::vec![693]),
     ] {
-        assert_eq!(codes(source), [], "{source}");
+        assert_eq!(codes(source), expected, "{source}");
     }
 }
 

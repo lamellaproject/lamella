@@ -105,6 +105,11 @@ pub enum WireTransport {
     /// nothing. `#[cfg(test)]`, like `Mem`.
     #[cfg(test)]
     Gone,
+    /// A board in this process, at the other end of a carrier a test hands the backend, such as
+    /// [`crate::loopback::on_a_thread`]'s: for the tests of a host that debugs a program on a board.
+    /// Behind the `loopback-board` feature, which a crate turns on only for its tests.
+    #[cfg(feature = "loopback-board")]
+    InProcess(Box<dyn Transport + Send>),
 }
 
 impl Transport for WireTransport {
@@ -117,6 +122,8 @@ impl Transport for WireTransport {
             WireTransport::Mem(t) => t.lock().expect("the test transport").send(msg_type, seq, payload),
             #[cfg(test)]
             WireTransport::Gone => Err(TransportError::Carrier),
+            #[cfg(feature = "loopback-board")]
+            WireTransport::InProcess(t) => t.send(msg_type, seq, payload),
         }
     }
     fn poll(&mut self) -> Result<Option<WireFrame>, TransportError> {
@@ -128,6 +135,8 @@ impl Transport for WireTransport {
             WireTransport::Mem(t) => t.lock().expect("the test transport").poll(),
             #[cfg(test)]
             WireTransport::Gone => Ok(None),
+            #[cfg(feature = "loopback-board")]
+            WireTransport::InProcess(t) => t.poll(),
         }
     }
 }
@@ -147,6 +156,10 @@ struct MethodSrc {
     /// carrying a second copy would be carrying the PDB. So a map without this lane can still show
     /// a frame's values, as `local0`, `local1`; it is this that makes them `total` and `count`.
     locals: Vec<SourceLocal>,
+    /// Whether the map records the method's locals at all: a map written before that lane does not.
+    /// Where it does, `locals` names every local the program has, and a slot it does not name is a
+    /// compiler's temporary.
+    names_locals: bool,
     /// `(number, name)` for the method's arguments, ascending by number: `this` is argument 0 of an
     /// instance method. Named as `locals` are, and from the assembly's parameters, which the PDB
     /// does not carry.
@@ -202,7 +215,7 @@ impl SrcMap {
             document: String,
             #[serde(default)] name: String,
             points: Vec<RawPoint>,
-            #[serde(default)] locals: Vec<RawLocal>,
+            #[serde(default)] locals: Option<Vec<RawLocal>>,
             #[serde(default)] arguments: Vec<RawLocal>,
         }
         #[derive(serde::Deserialize)]
@@ -213,8 +226,10 @@ impl SrcMap {
             let Ok(id) = id.parse::<u32>() else { continue };
             let mut points: Vec<(u32, u32, u32)> = m.points.into_iter().map(|p| (p.o, p.l, p.c)).collect();
             points.sort_by_key(|point| point.0);
+            let names_locals = m.locals.is_some();
             let mut locals: Vec<SourceLocal> = m
                 .locals
+                .unwrap_or_default()
                 .into_iter()
                 .map(|local| SourceLocal {
                     slot: local.index,
@@ -226,7 +241,7 @@ impl SrcMap {
             let mut arguments: Vec<(u32, String)> =
                 m.arguments.into_iter().map(|argument| (argument.index, argument.name)).collect();
             arguments.sort_by_key(|argument| argument.0);
-            methods.insert(id, MethodSrc { document: m.document, name: m.name, points, locals, arguments });
+            methods.insert(id, MethodSrc { document: m.document, name: m.name, points, locals, names_locals, arguments });
         }
         (!methods.is_empty()).then_some(Self { methods })
     }
@@ -294,6 +309,12 @@ impl SrcMap {
     /// matches it.
     fn declared_local(&self, method: u32, slot: u32) -> Option<&SourceLocal> {
         self.declared_locals(method).iter().find(|local| local.slot == slot)
+    }
+
+    /// Whether the map records `method`'s locals, so that a slot it does not name is a compiler's
+    /// temporary: not for a method it has no entry for, nor in a map written before its `locals` lane.
+    fn names_locals(&self, method: u32) -> bool {
+        self.methods.get(&method).is_some_and(|source| source.names_locals)
     }
 
     /// Every local the map records in `method`, ascending by slot; none for a method it has no entry for.
@@ -576,6 +597,21 @@ impl WireHostBackend {
             srcmap: None,
             user_bps: Vec::new(),
         })
+    }
+
+    /// The backend for a board in this process at the other end of `carrier`, asked what it is and
+    /// required to debug as [`Self::open`] requires a board on a port to be, launching `image`: for
+    /// the tests of a host that debugs a program on a board ([`crate::loopback::on_a_thread`]).
+    ///
+    /// # Errors
+    /// What the handshake or the board's capabilities came to, as [`Self::open`] says it.
+    #[cfg(feature = "loopback-board")]
+    pub fn in_process(
+        carrier: impl Transport + Send + 'static,
+        image: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Self, OpenFailure> {
+        Self::from_transport(WireTransport::InProcess(Box::new(carrier)), image, timeout)
     }
 
     /// This backend launching `image` in place of the one it was opened with: for a host that builds
@@ -967,9 +1003,13 @@ impl WireHostBackend {
 
         let arguments_wanted = matches!(scope, Scope::Arguments);
         let values = if arguments_wanted { arguments } else { locals };
+        let named_only = !arguments_wanted && self.srcmap.as_ref().is_some_and(|srcmap| srcmap.names_locals(method));
         let mut rows: Vec<(Variable, ChildReference)> = values
             .iter()
             .enumerate()
+            .filter(|&(slot, _)| {
+                !named_only || self.srcmap.as_ref().and_then(|srcmap| srcmap.local_name(method, slot as u32)).is_some()
+            })
             .map(|(slot, value)| {
                 let name = if arguments_wanted {
                     self.srcmap
@@ -2950,12 +2990,15 @@ mod variables_tests {
         );
     }
 
-    /// A name is matched by its recorded slot, not by its position in the list.
+    /// A name is matched by its recorded slot, not by its position in the list, and a slot the map
+    /// does not name is not listed.
     ///
     /// A Portable PDB names only the locals it has names for, so the list is a SUBSET of the
-    /// frame's slots: here slot 0 is a compiler temp the map does not name and slot 1 is `total`.
-    /// Indexing the list by the wire's slot number would label slot 0 `total` -- a pane that reads
-    /// perfectly and names the wrong value, which is worse than showing no name.
+    /// frame's slots: here slot 0 is a compiler's temporary that the map does not name, and slot 1
+    /// is `total`. Indexing the list by the wire's slot number would label slot 0 `total` -- a pane
+    /// that reads perfectly and names the wrong value, which is worse than showing no name. And the
+    /// temporary is not one of the program's variables, so it has no row, as .NET's debugger lists
+    /// only the locals the PDB's scopes name.
     #[test]
     fn an_unnamed_slot_does_not_borrow_the_next_names_label() {
         let payload = vars_payload(&[WireValue::Int32(999), WireValue::Int32(41)], &[]);
@@ -2967,21 +3010,39 @@ mod variables_tests {
             .collect();
         assert_eq!(
             named,
-            vec![
-                ("local0".to_string(), "999".to_string()),
-                ("total".to_string(), "41".to_string()),
-            ],
-            "the unnamed slot keeps its slot spelling and `total` stays on the value it names",
+            vec![("total".to_string(), "41".to_string())],
+            "`total` stays on the value it names, and the temporary has no row",
         );
+    }
+
+    /// A method whose map entry names none of its locals, as a method whose only slot holds its
+    /// returned value has none, lists none of the slots the board sends.
+    #[test]
+    fn a_method_whose_map_names_no_local_lists_none_of_its_slots() {
+        let payload = vars_payload(&[WireValue::Int32(5)], &[]);
+        let backend = halted_in_method_7(Some(&payload), Some(srcmap_naming(&[])), ALL_CAPS);
+        assert_eq!(rows(&backend, Scope::Locals), Vec::<(String, String, String)>::new());
     }
 
     /// A map with no `locals` lane at all still shows the values, by slot, so a missing NAME never
     /// becomes a missing SESSION.
     #[test]
     fn a_map_without_names_still_shows_the_values() {
+        let json = "{\"methods\":{\"7\":{\"document\":\"Program.cs\",\"name\":\"P.Main\",\
+                    \"points\":[{\"o\":0,\"l\":3,\"c\":1}]}}}";
+        let srcmap = SrcMap::parse(json.as_bytes()).expect("the source map parses");
         let payload = vars_payload(&[WireValue::Int32(5)], &[]);
-        let backend = halted_in_method_7(Some(&payload), Some(srcmap_naming(&[])), ALL_CAPS);
-        assert_eq!(rows(&backend, Scope::Locals)[0].0, "local0");
+        let backend = halted_in_method_7(Some(&payload), Some(srcmap), ALL_CAPS);
+        assert_eq!(rows(&backend, Scope::Locals), vec![row("local0", "5", "int")]);
+    }
+
+    /// A frame of a method the map does not cover, such as a method of the class library under a
+    /// callback, shows its values by slot.
+    #[test]
+    fn a_frame_of_a_method_the_map_does_not_cover_shows_its_values_by_slot() {
+        let payload = vars_payload(&[WireValue::Int32(5)], &[]);
+        let (backend, _) = halted_with(Some(&payload), Some(srcmap_naming(&[(0, "total")])), ALL_CAPS, vec![(9, 0)]);
+        assert_eq!(rows(&backend, Scope::Locals), vec![row("local0", "5", "int")]);
     }
 
     /// A source map declaring `locals` in method 7 as `(slot, name, kind)`: the map's `kind` key

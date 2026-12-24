@@ -425,6 +425,120 @@ pub fn live_intervals(func: &Function, live: &Liveness) -> Vec<Interval> {
         .collect()
 }
 
+/// Each value's span of program points, for frame slots that values share: two values whose spans do not meet
+/// are never live at one point, so one slot can hold both.
+///
+/// The points are numbered block by block, in each block its entry point, one point per instruction, then its
+/// terminator's point. A span runs from a value's first point to its last, both included, over every point where it
+/// is defined, read, live into a block or live out of one. So a value that an instruction reads and that
+/// instruction's result always meet, and the slot of one is never written while the other is read. The uses are
+/// those that [`Liveness`] reads, through `each_inst_use` and `each_terminator_use`.
+///
+/// A block parameter is written by the edge into its block, at the terminator of the block it comes from, so its
+/// span takes that terminator's point too. It meets every argument of that edge and every value live across it,
+/// and no edge's moves can write a slot that another value still needs.
+///
+/// **Any order of the blocks gives spans that are right**, because a block's points are consecutive: a value live
+/// at a point of a block is marked in that block at or before that point and at or after it, so its span holds
+/// the point. The blocks are numbered in [`reverse_postorder`], where a block comes after every block that leads to
+/// it except across a loop's back edge, so that a span runs about as long as its value lives.
+#[cfg_attr(not(feature = "arm32"), allow(dead_code))]
+pub(crate) fn slot_spans(func: &Function) -> SlotSpans {
+    let live = Liveness::analyze(func);
+    let m = func.value_types.len();
+    let mut lo = vec![u32::MAX; m];
+    let mut hi = vec![0u32; m];
+    let mut defined = vec![false; m];
+    let mut entry = vec![0u32; func.blocks.len()];
+    let mut terminator = vec![0u32; func.blocks.len()];
+    let mut point = 0u32;
+    for b in reverse_postorder(func) {
+        entry[b] = point;
+        point += 1 + func.blocks[b].insts.len() as u32;
+        terminator[b] = point;
+        point += 1;
+    }
+    for (b, block) in func.blocks.iter().enumerate() {
+        for &param in &block.params {
+            mark(&mut lo, &mut hi, &mut defined, param, entry[b]);
+        }
+        for v in 0..m {
+            if live.live_in[b][v] {
+                mark(&mut lo, &mut hi, &mut defined, ValueId(v as u32), entry[b]);
+            }
+            if live.live_out[b][v] {
+                mark(&mut lo, &mut hi, &mut defined, ValueId(v as u32), terminator[b]);
+            }
+        }
+        for (i, (result, inst)) in block.insts.iter().enumerate() {
+            let ip = entry[b] + 1 + i as u32;
+            each_inst_use(inst, |u| mark(&mut lo, &mut hi, &mut defined, u, ip));
+            mark(&mut lo, &mut hi, &mut defined, *result, ip);
+        }
+        each_terminator_use(&block.terminator, |u| mark(&mut lo, &mut hi, &mut defined, u, terminator[b]));
+        for succ in successors(&block.terminator) {
+            if let Some(target) = func.blocks.get(succ.index()) {
+                for &param in &target.params {
+                    mark(&mut lo, &mut hi, &mut defined, param, terminator[b]);
+                }
+            }
+        }
+    }
+    SlotSpans {
+        values: (0..m)
+            .map(|v| Interval {
+                start: if defined[v] { lo[v] } else { 0 },
+                end: hi[v],
+            })
+            .collect(),
+        blocks: entry.into_iter().zip(terminator).collect(),
+    }
+}
+
+/// What [`slot_spans`] answers: each value's span, and where each block's points lie among them.
+#[cfg_attr(not(feature = "arm32"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct SlotSpans {
+    /// Per value, its span.
+    pub(crate) values: Vec<Interval>,
+    /// Per block, its entry point and its terminator's point: every point of the block lies between the two.
+    pub(crate) blocks: Vec<(u32, u32)>,
+}
+
+/// The indices of `func`'s blocks in reverse postorder of a depth-first walk from its entry block, then every block
+/// the entry does not reach, in block order. Each block the entry reaches comes after every block that leads to it,
+/// except across a loop's back edge.
+#[cfg_attr(not(feature = "arm32"), allow(dead_code))]
+fn reverse_postorder(func: &Function) -> Vec<usize> {
+    let n = func.blocks.len();
+    let mut seen = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    let entry = func.entry.index();
+    if entry < n {
+        seen[entry] = true;
+        let mut path: Vec<(usize, Vec<BlockId>, usize)> = vec![(entry, successors(&func.blocks[entry].terminator), 0)];
+        while let Some(top) = path.last_mut() {
+            match top.1.get(top.2).copied() {
+                Some(next) => {
+                    top.2 += 1;
+                    let next = next.index();
+                    if next < n && !seen[next] {
+                        seen[next] = true;
+                        path.push((next, successors(&func.blocks[next].terminator), 0));
+                    }
+                }
+                None => {
+                    post.push(top.0);
+                    path.pop();
+                }
+            }
+        }
+    }
+    post.reverse();
+    post.extend((0..n).filter(|&b| !seen[b]));
+    post
+}
+
 fn mark(lo: &mut [u32], hi: &mut [u32], defined: &mut [bool], value: ValueId, point: u32) {
     let i = value.index();
     if i < lo.len() {
@@ -918,6 +1032,38 @@ mod tests {
                 },
             ],
         }
+    }
+
+    /// The entry block comes first, and each block it reaches after every block that leads to it, whatever the
+    /// blocks' numbers, except across the loop's back edge; a block the entry does not reach comes last.
+    #[test]
+    fn reverse_postorder_follows_the_edges_and_puts_an_unreached_block_last() {
+        let cond = ValueId(0);
+        let jump = |to: u32| Some(Terminator::Jump { target: BlockId(to), args: Vec::new() });
+        let block = |insts: Vec<(ValueId, Inst)>, terminator| BasicBlock { params: Vec::new(), insts, terminator };
+        let func = Function {
+            params: Vec::new(),
+            ret: None,
+            value_types: vec![MirType::I32],
+            entry: BlockId(0),
+            blocks: vec![
+                block(vec![(cond, Inst::ConstInt { ty: MirType::I32, value: 1 })], jump(3)),
+                block(
+                    Vec::new(),
+                    Some(Terminator::Branch {
+                        cond,
+                        if_true: BlockId(3),
+                        true_args: Vec::new(),
+                        if_false: BlockId(4),
+                        false_args: Vec::new(),
+                    }),
+                ),
+                block(Vec::new(), Some(Terminator::Return(None))),
+                block(Vec::new(), jump(1)),
+                block(Vec::new(), Some(Terminator::Return(None))),
+            ],
+        };
+        assert_eq!(reverse_postorder(&func), vec![0, 3, 1, 4, 2]);
     }
 
     #[test]

@@ -22,14 +22,16 @@ namespace System.Device.Gpio
         /// <summary>Sets the mode of a pin (input/output/pull-up/pull-down).</summary>
         protected internal abstract void SetPinMode(int pinNumber, PinMode mode);
 
-        /// <summary>Sets a pin's mode and drives an initial value.</summary>
+        /// <summary>Sets a pin's mode, and drives <paramref name="initialValue"/> if it is an output now. A driver whose chip
+        /// holds a level for a pin that does not drive yet overrides this, so that the pin never drives the other
+        /// one.</summary>
         /// <param name="pinNumber">The pin number, in the driver's logical scheme.</param>
         /// <param name="mode">The mode to set.</param>
-        /// <param name="initialValue">The value to drive once the mode is set.</param>
+        /// <param name="initialValue">The value that an output drives.</param>
         protected internal virtual void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
         {
             SetPinMode(pinNumber, mode);
-            Write(pinNumber, initialValue);
+            if (mode == PinMode.Output) Write(pinNumber, initialValue);
         }
 
         /// <summary>Gets the mode of a pin.</summary>

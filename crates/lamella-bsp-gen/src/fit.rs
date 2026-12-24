@@ -187,10 +187,32 @@ pub fn fit_external(board: &BoardTable, image_bytes: i64) -> Option<(Budget, Fit
     Some((budget, verdict))
 }
 
+/// Whether a program of `image_bytes` fits the flash in which the C# interpreter firmware of `board` keeps a
+/// deployed program, or `None` when the board's file does not state how much that is.
+///
+/// **The room such a program has.** [`fit`] measures against the board's whole flash, which holds the
+/// firmware too, so its headroom is only an upper bound for a program that is loaded into the firmware.
+#[must_use]
+pub fn fit_program_store(board: &BoardTable, image_bytes: i64) -> Option<Fit> {
+    let bytes = board.interpreter.as_ref()?.program_store?;
+    Some(Fit::of(image_bytes, bytes, "the board's program store has no size"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strata::MemoryRegion;
+    use crate::strata::{InterpreterBuild, MemoryRegion};
+
+    /// A program that the board's firmware stores is measured against the flash the firmware keeps it in,
+    /// and a board that does not say how much that is has no answer.
+    #[test]
+    fn a_stored_program_is_measured_against_the_firmwares_program_store() {
+        let mut board = board_with(vec![region("flash", "flash", 0x0080_0000)]);
+        assert_eq!(fit_program_store(&board, 1), None);
+        board.interpreter = Some(InterpreterBuild { program_store: Some(0x0010_0000), ..InterpreterBuild::default() });
+        assert_eq!(fit_program_store(&board, 0x000F_FFF0), Some(Fit::Fits { headroom: 16 }));
+        assert_eq!(fit_program_store(&board, 0x0010_0010), Some(Fit::Exceeds { over: 16 }));
+    }
 
     /// The external half is judged against the region behind the controller, and a board with
     /// no such region has no answer rather than a zero.

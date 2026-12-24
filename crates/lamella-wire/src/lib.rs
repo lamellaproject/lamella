@@ -1248,7 +1248,9 @@ pub mod product_model {
     pub const ARDUINO_ZERO: u16 = 12;
     /// Raspberry Pi Pico / Pico H (RP2040, no wireless). The Pico W / WH add the CYW43439.
     pub const PICO: u16 = 13;
-    /// Espressif ESP32-C6 (RISC-V RV32IMAC HP core) -- a second-source RISC-V beyond the RP2350.
+    /// Espressif ESP32-C6-DevKitC-1 (an ESP32-C6-WROOM-1 module: the ESP32-C6, a RISC-V RV32IMAC
+    /// chip, with 8 MB of flash beside it). The constant keeps the chip's name; the board is the
+    /// product it stands for, and the name a host shows is the board's.
     pub const ESP32_C6: u16 = 14;
     /// Arduino Due (ATSAM3X8E, Cortex-M3, 2x256 KiB EEFC planes) -- the first `sam3x`-family board.
     pub const ARDUINO_DUE: u16 = 15;
@@ -1616,7 +1618,7 @@ pub mod product_model {
             MICROBIT_V2 => "BBC micro:bit v2",
             ARDUINO_ZERO => "Arduino Zero",
             PICO => "Raspberry Pi Pico",
-            ESP32_C6 => "Espressif ESP32-C6",
+            ESP32_C6 => "Espressif ESP32-C6-DevKitC-1",
             ARDUINO_DUE => "Arduino Due",
             FEATHER_M0_EXPRESS => "Adafruit Feather M0 Express",
             FEATHER_M0_WIFI => "Adafruit Feather M0 WiFi",
@@ -3410,13 +3412,13 @@ mod tests {
         for (bit, symbol) in surface::NAMED {
             assert_eq!(bit.count_ones(), 1, "{symbol} must be exactly one bit");
             assert_eq!(seen & bit, 0, "{symbol} duplicates a bit already named");
+            assert_eq!(
+                surface::NETFX_MASK & bit != 0,
+                symbol.starts_with("LAMELLA_SURFACE_NETFX_"),
+                "the era mask must identify every .NET Framework symbol"
+            );
             seen |= bit;
         }
-        assert_eq!(
-            surface::NETFX_MASK.count_ones(),
-            4,
-            "the era mask is the four era bits and nothing else"
-        );
         assert_eq!(surface::NETFX_MASK & !seen, 0, "and every one of them is a named symbol");
     }
 
@@ -3439,6 +3441,7 @@ mod tests {
     fn a_program_past_the_boards_rung_is_refused_by_the_rung() {
         let board = surface::NETFX_1_1
             | surface::NETFX_2_0
+            | surface::NETFX_3_5
             | surface::NETFX_4_0
             | surface::NETFX_4_5
             | surface::GENERICS;
@@ -3486,6 +3489,20 @@ mod tests {
         assert_eq!(surface::missing(program, board), surface::NET_5_0);
         assert_eq!(surface::bit_of("LAMELLA_SURFACE_NET_5_0"), Some(surface::NET_5_0));
         assert_eq!(surface::NET_5_0 & surface::NETFX_MASK, 0, "the rung is not a NETFX era");
+    }
+
+    /// The .NET 7 rung is a bit of its own above .NET 5.0: a board that stops at 5.0 refuses a program
+    /// built against 7.0 (`GCCollectionMode.Aggressive` is 7.0's) by naming 7.0 alone.
+    #[test]
+    fn a_program_past_the_boards_net_5_rung_is_refused_by_the_net_7_rung() {
+        let board = surface::NETFX_MASK
+            | surface::GENERICS
+            | surface::SPAN
+            | surface::NETCORE_2_0
+            | surface::NETCORE_2_1
+            | surface::NETCORE_3_0
+            | surface::NET_5_0;
+        refused_by_the_rung(board, surface::NET_7_0, "LAMELLA_SURFACE_NET_7_0");
     }
 
     #[test]

@@ -7,6 +7,9 @@
 #elif LAMELLA_SURFACE_NETFX_4_0
 [assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
 [assembly: System.Reflection.AssemblyFileVersion("4.0.9738.0")]
+#elif LAMELLA_SURFACE_NETFX_3_5
+[assembly: System.Reflection.AssemblyVersion("3.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.5.9738.0")]
 #elif LAMELLA_SURFACE_NETFX_2_0
 [assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
 [assembly: System.Reflection.AssemblyFileVersion("2.0.9738.0")]
@@ -23,6 +26,9 @@
 #endif
 #if LAMELLA_SURFACE_NETFX_2_0
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NETFX_2_0")]
+#endif
+#if LAMELLA_SURFACE_NETFX_3_5
+[assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NETFX_3_5")]
 #endif
 #if LAMELLA_SURFACE_NETFX_4_0
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NETFX_4_0")]
@@ -41,6 +47,9 @@
 #endif
 #if LAMELLA_SURFACE_NET_5_0
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_5_0")]
+#endif
+#if LAMELLA_SURFACE_NET_7_0
+[assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_7_0")]
 #endif
 #if LAMELLA_SURFACE_FLOAT
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_FLOAT")]

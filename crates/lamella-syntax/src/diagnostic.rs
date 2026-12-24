@@ -374,6 +374,83 @@ pub enum DiagnosticKind {
     MissingYieldExpression,
     /// The result type to print in CS1624 for the implicit entry point.
     TopLevelIterator(&'static str),
+    /// Two lambda parameters declare the same name (C# 3.0 spec, 3.3, Declarations).
+    DuplicateParameterName {
+        /// This is the repeated name after the lexer decodes the identifier.
+        name: Box<str>,
+    },
+    /// CS0027 marks `this` outside a method parameter list (C# 3.0 spec,
+    /// 10.6.1, Method parameters).
+    ThisParameterUnavailable,
+    /// CS1100 names the member when `this` appears after the first parameter
+    /// (C# 3.0 spec, 10.6.1, Method parameters).
+    ReceiverNotFirst {
+        /// The member name includes its explicit interface qualifier, if present.
+        name: Box<str>,
+    },
+    /// A local function belongs to a block (ECMA-334 7th ed 13.6.4, Local
+    /// function declarations). CS1106 marks its name because an extension
+    /// method must belong to a static class (C# 3.0 spec, 10.6.9, Extension methods).
+    LocalExtensionMethod,
+    /// CS1107 marks a repeated parameter modifier (C# 3.0 spec, 10.6.1,
+    /// Method parameters).
+    RepeatedParameterModifier {
+        /// The spelling of the repeated keyword.
+        keyword: &'static str,
+    },
+    /// CS8328 marks the second of two incompatible modifiers (C# 3.0 spec,
+    /// 10.6.1, Method parameters). A receiver can combine `this` with `ref`
+    /// or `in` in the cases allowed by ECMA-334 7th ed 15.6.2.1, General.
+    ConflictingParameterModifiers {
+        /// The earlier modifier.
+        first: &'static str,
+        /// The modifier that conflicts with it.
+        second: &'static str,
+    },
+    /// CS1104 marks a parameter array used as a receiver. Only a fixed
+    /// parameter can carry `this` (C# 3.0 spec, 10.6.1, Method parameters).
+    ParameterArrayReceiver,
+    /// CS0439 marks an extern alias after a using directive, global attribute or member
+    /// (ECMA-334 4th ed 16.1, Compilation units, and 16.2, Namespace declarations).
+    ExternAliasMustComeFirst,
+    /// The parser found an `extern` modifier on a declaration that cannot take it.
+    InvalidExternModifier,
+    /// The parser found a member that cannot appear directly in a namespace.
+    InvalidNamespaceMember,
+    /// An explicit target that the selected language version forbids on a type parameter.
+    InvalidTypeParameterTarget {
+        /// The target name in the section.
+        target: Box<str>,
+        /// Whether the target names another supported declaration location.
+        recognized: bool,
+    },
+    /// An attribute section on a type parameter names a different declaration location.
+    MisplacedTypeParameterTarget {
+        /// The target name in the section.
+        target: Box<str>,
+    },
+    /// An attribute section on a type parameter names an unknown location.
+    UnrecognizedTypeParameterTarget {
+        /// The target name in the section.
+        target: Box<str>,
+    },
+    /// An anonymous method parameter carries an attribute section
+    /// (ECMA-334 4th ed 14.5.15, Anonymous methods).
+    AnonymousParameterAttribute,
+    /// An anonymous method declares a parameter array
+    /// (ECMA-334 4th ed 14.5.15.1, Anonymous method signatures).
+    AnonymousParameterArray,
+    /// An anonymous method parameter has a default value
+    /// (ECMA-334 4th ed 14.5.15, Anonymous methods).
+    AnonymousParameterDefault,
+    /// CS0145 identifies a constant declaration without a value (ECMA-334 2nd ed 17.3, Constants).
+    ConstFieldRequiresValue,
+    /// CS1597 points to a semicolon after a method or accessor block
+    /// (ECMA-334 2nd ed 17.5.8, Method body, and 17.6.2, Accessors).
+    SemicolonAfterBlock,
+    /// CS1022 points to a stray token after the last declaration
+    /// (ECMA-334 2nd ed 16.1, Compilation units).
+    TypeOrNamespaceExpected,
 }
 
 /// The namespace a diagnostic code belongs to.
@@ -517,6 +594,27 @@ impl DiagnosticKind {
             DiagnosticKind::UnexpectedToken { .. } => 1073,
             DiagnosticKind::MissingYieldExpression => 1627,
             DiagnosticKind::TopLevelIterator(_) => 1624,
+            DiagnosticKind::DuplicateParameterName { .. } => 100,
+            DiagnosticKind::ThisParameterUnavailable => 27,
+            DiagnosticKind::ReceiverNotFirst { .. } => 1100,
+            DiagnosticKind::LocalExtensionMethod => 1106,
+            DiagnosticKind::RepeatedParameterModifier { .. } => 1107,
+            DiagnosticKind::ConflictingParameterModifiers { .. } => 8328,
+            DiagnosticKind::ParameterArrayReceiver => 1104,
+            DiagnosticKind::ExternAliasMustComeFirst => 439,
+            DiagnosticKind::InvalidExternModifier => 106,
+            DiagnosticKind::InvalidNamespaceMember => 116,
+            DiagnosticKind::InvalidTypeParameterTarget { recognized, .. } => {
+                if *recognized { 657 } else { 658 }
+            }
+            DiagnosticKind::MisplacedTypeParameterTarget { .. } => 657,
+            DiagnosticKind::UnrecognizedTypeParameterTarget { .. } => 658,
+            DiagnosticKind::AnonymousParameterAttribute => 7014,
+            DiagnosticKind::AnonymousParameterArray => 1670,
+            DiagnosticKind::AnonymousParameterDefault => 1065,
+            DiagnosticKind::ConstFieldRequiresValue => 145,
+            DiagnosticKind::SemicolonAfterBlock => 1597,
+            DiagnosticKind::TypeOrNamespaceExpected => 1022,
         }
     }
 
@@ -530,6 +628,8 @@ impl DiagnosticKind {
             DiagnosticKind::LineNumberOutOfRange => Severity::Warning,
             DiagnosticKind::UnrecognizedGlobalAttributeTarget { .. } => Severity::Warning,
             DiagnosticKind::UnrecognizedLineIndicator => Severity::Warning,
+            DiagnosticKind::MisplacedTypeParameterTarget { .. } => Severity::Warning,
+            DiagnosticKind::UnrecognizedTypeParameterTarget { .. } => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -815,6 +915,58 @@ impl fmt::Display for DiagnosticKind {
                 f, "The body of '{}' cannot be an iterator block because '{ty}' is not an iterator interface type",
                 crate::ast::TOP_LEVEL_ENTRY_POINT_DISPLAY
             ),
+            DiagnosticKind::DuplicateParameterName { name } => {
+                write!(f, "The parameter name '{name}' is a duplicate")
+            }
+            DiagnosticKind::ThisParameterUnavailable => {
+                f.write_str("Keyword 'this' is not available in the current context")
+            }
+            DiagnosticKind::ReceiverNotFirst { name } => write!(
+                f,
+                "Method '{name}' has a parameter modifier 'this' which is not on the first parameter"
+            ),
+            DiagnosticKind::LocalExtensionMethod => {
+                f.write_str("Extension method must be defined in a non-generic static class")
+            }
+            DiagnosticKind::RepeatedParameterModifier { keyword } => {
+                write!(f, "A parameter can only have one '{keyword}' modifier")
+            }
+            DiagnosticKind::ConflictingParameterModifiers { first, second } => {
+                write!(f, " The parameter modifier '{second}' cannot be used with '{first}'")
+            }
+            DiagnosticKind::ParameterArrayReceiver => {
+                f.write_str("A parameter array cannot be used with 'this' modifier on an extension method")
+            }
+            DiagnosticKind::ExternAliasMustComeFirst => f.write_str(
+                "An extern alias declaration must precede all other elements defined in the namespace",
+            ),
+            DiagnosticKind::InvalidExternModifier => f.write_str("The modifier 'extern' is not valid for this item"),
+            DiagnosticKind::InvalidNamespaceMember => f.write_str(
+                "A namespace cannot directly contain members such as fields, methods or statements",
+            ),
+            DiagnosticKind::InvalidTypeParameterTarget { target, .. } => write!(
+                f, "'{target}' is not a valid attribute location on a type parameter in this language version.",
+            ),
+            DiagnosticKind::MisplacedTypeParameterTarget { target } => write!(
+                f, "'{target}' is not a valid attribute location for this declaration. Valid attribute \
+                    locations for this declaration are 'typevar'. All attributes in this block will be ignored.",
+            ),
+            DiagnosticKind::UnrecognizedTypeParameterTarget { target } => write!(
+                f, "'{target}' is not a recognized attribute location. Valid attribute locations for \
+                    this declaration are 'typevar'. All attributes in this block will be ignored.",
+            ),
+            DiagnosticKind::AnonymousParameterAttribute => f.write_str("Attributes are not valid in this context."),
+            DiagnosticKind::AnonymousParameterArray => f.write_str("params is not valid in this context"),
+            DiagnosticKind::AnonymousParameterDefault => f.write_str("Default values are not valid in this context."),
+            DiagnosticKind::ConstFieldRequiresValue => {
+                f.write_str("A const field requires a value to be provided")
+            }
+            DiagnosticKind::SemicolonAfterBlock => {
+                f.write_str("Semicolon after method or accessor block is not valid")
+            }
+            DiagnosticKind::TypeOrNamespaceExpected => {
+                f.write_str("Type or namespace definition, or end-of-file expected")
+            }
         }
     }
 }

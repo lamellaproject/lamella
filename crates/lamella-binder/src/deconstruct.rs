@@ -535,9 +535,16 @@ impl Binder {
         steps: &mut Steps,
     ) -> BoundExpr {
         if !operands.is_empty() {
+            // The first of them can be the struct that has the indexer, and the others are its arguments.
+            let has_receiver = matches!(&target.kind, BoundExprKind::IndexerAccess { receiver, .. }
+                if Self::saved_indexer_receiver(receiver, &operands).is_some());
             let held: Vec<BoundExpr> = operands
                 .into_iter()
-                .map(|operand| match operand.kind {
+                .enumerate()
+                .map(|(index, operand)| match operand.kind {
+                    BoundExprKind::Ref { operand, .. } if has_receiver && index == 0 => {
+                        self.hold_receiver(*operand, at, steps)
+                    }
                     BoundExprKind::Ref { operand, .. } => self.hold_address(*operand, at, steps),
                     _ => self.hold(operand, at, Stage::Elements, steps),
                 })
@@ -603,7 +610,9 @@ impl Binder {
     }
 
     /// Holds the object that has the member to assign: an instance of a class by its reference, and a struct by its
-    /// address, because the assignment changes the variable and not a copy of it.
+    /// address, because the assignment changes the variable and not a copy of it. A struct that is a value or a
+    /// read-only variable has only `readonly` accessors to assign through (C# 8.0 proposal, Readonly Instance Members,
+    /// Design), and they work on a copy that is taken here, before the value can change the variable.
     fn hold_receiver(&mut self, receiver: BoundExpr, at: Span, steps: &mut Steps) -> BoundExpr {
         if matches!(
             receiver.kind,
@@ -618,8 +627,19 @@ impl Binder {
         if !self.can_be_value_type(&receiver.ty) {
             return self.hold(receiver, at, Stage::Elements, steps);
         }
-        if self.is_fixed_place(&receiver) || !self.names_writable_storage(&receiver) {
+        // The address of a read-only variable can be saved in the receiver already, for a `readonly` setter.
+        let receiver = match &receiver.kind {
+            BoundExprKind::Dereference { .. } => Self::readonly_getter_receiver(&receiver).clone(),
+            _ => receiver,
+        };
+        let writable = self.names_writable_storage(&receiver) && !self.readonly_call_storage(&receiver);
+        if writable && self.is_fixed_place(&receiver) || matches!(receiver.kind, BoundExprKind::RefValue { .. }) {
             return receiver;
+        }
+        let returned = self.in_async_function()
+            && matches!(self.value_field_root(&receiver), Some((BoundExpr { kind: BoundExprKind::Dereference { .. }, .. }, _)));
+        if !writable && !returned {
+            return self.hold(receiver, at, Stage::Elements, steps);
         }
         self.hold_address(receiver, at, steps)
     }
@@ -746,7 +766,7 @@ impl Binder {
 
     /// Whether a variable of type `ty` can hold a value type: a struct or an enum, or a type parameter that is not known
     /// to be a reference type.
-    fn can_be_value_type(&self, ty: &TypeSymbol) -> bool {
+    pub(crate) fn can_be_value_type(&self, ty: &TypeSymbol) -> bool {
         self.is_value_type(ty) || (self.is_bare_type_parameter(ty) && !self.known_to_be_reference_type(ty))
     }
 
@@ -1379,7 +1399,7 @@ impl Binder {
                     .collect(),
             );
         }
-        self.deconstruct_call_elements(holder, source_ty, count, value_span, statements)
+        self.deconstruct_call_elements(holder, source_ty, count, value_span, span, statements)
     }
 
     /// Binds the synthesized call with untyped output variables. After overload resolution,
@@ -1391,9 +1411,22 @@ impl Binder {
         source_ty: &TypeSymbol,
         count: usize,
         value_span: Span,
+        span: Span,
         statements: &mut Vec<BoundStmt>,
     ) -> Option<Vec<Expr>> {
         let (call, names) = self.bind_deconstruct_call(holder, source_ty, count, value_span, "var")?;
+        if self.deconstructs_by_reference(&call) {
+            // Through C# 7.3 the call is made on the value as it is written, so the method can change a
+            // variable there (ECMA-334 7th ed 12.7, Deconstruction). The call here takes the copy in the
+            // holder, so the method is refused by name. From C# 8 a deconstruction takes the value alone,
+            // and a value is no argument for a `ref` parameter.
+            if self.language_version() < LanguageVersion::CSharp8 {
+                self.gate_feature(Feature::RefExtensionDeconstruct, value_span);
+            } else {
+                self.report(Diagnostic::new(DiagnosticKind::RefOperandNotAssignable, span));
+                return None;
+            }
+        }
         let mut elements = Vec::with_capacity(count);
         for name in names {
             elements.push(name_expr(&name, value_span));
@@ -1567,7 +1600,7 @@ fn first_declaration_span(
 
 /// Whether `value` reads the synthesized iteration variable of a deconstructing `foreach`'s lowering
 /// ([`Binder::bind_foreach_deconstruction`]), whose name no source can write.
-fn is_foreach_iteration(value: &Expr) -> bool {
+pub(crate) fn is_foreach_iteration(value: &Expr) -> bool {
     matches!(&value.kind, ExprKind::Name { name, .. } if names_foreach_iteration(name))
 }
 

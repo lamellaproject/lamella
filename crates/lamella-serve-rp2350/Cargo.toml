@@ -160,8 +160,9 @@ tls = ["cyw43", "dep:lamella-tls-mbedtls"]
 # The bundled CA store, so a TLS build validates the public web's chains against system roots
 # rather than only a pinned certificate. Combine with a tls build.
 system-roots = ["tls", "dep:lamella-tls-roots"]
-# Select the hybrid-first rustls client and bundled roots on a wireless
-# board with PSRAM. Use this in place of tls,system-roots.
+# TLS with the rustls engine and the bundled root certificates, for a wireless board, in place of
+# `tls,system-roots`. The client offers the key exchange that also withstands a quantum computer first. The
+# engine's record buffers lie at the start of the PSRAM, or at the end of the SRAM heap on a board without PSRAM.
 tls-rustls = ["cyw43", "dep:lamella-tls-rustls", "dep:lamella-tls-roots"]
 # `tls-rustls`, and the client also accepts a client certificate with an RSA key. Leave it off unless
 # a server accepts nothing else: whoever measures how long the signatures take, the server or

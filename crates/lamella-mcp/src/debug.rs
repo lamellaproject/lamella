@@ -296,6 +296,19 @@ impl Sessions {
         if let Err(why) = scope.permits_link_board(backend.identity().product_model) {
             return text_result(why, true);
         }
+        self.launch_on(backend, check, target, code, references)
+    }
+
+    /// The rest of `lamella_debug_launch` once the board `target` names has answered its HELLO on
+    /// `backend`: build for that board, deploy, attach and stop at entry.
+    fn launch_on(
+        &mut self,
+        backend: WireHostBackend,
+        check: &lamella_wire_host::engine::LcscCompiler,
+        target: &str,
+        code: &str,
+        references: &[String],
+    ) -> Value {
         let board = lamella_wire_host::boards::board_answering(backend.identity().product_model);
         let built = match compile_bake_srcmap(check, board.as_deref(), references, code) {
             Ok(built) => built,

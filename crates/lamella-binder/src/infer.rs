@@ -33,6 +33,9 @@ pub(crate) fn infer_method_type_arguments(
     if !method.accepts_normal_count(arguments.len()) {
         return None;
     }
+    if has_input_parameters(method) {
+        return infer_input_bounds(binder, method, arguments, None, false);
+    }
     let mut pool = Pool::new(&method.type_parameters);
     for (argument, parameter) in arguments.iter().zip(&method.parameters) {
         if !relate_argument(binder, argument, parameter, &mut pool) {
@@ -42,21 +45,9 @@ pub(crate) fn infer_method_type_arguments(
     pool.complete()
 }
 
-/// The type arguments inferred for a `params` `method` called in its EXPANDED form (17.5.1.4): each
-/// trailing argument is related to the array's ELEMENT type. `None` when the method takes no
-/// parameter array, cannot accept this many arguments expanded, or inference fails.
-///
-/// 25.6.4 orders the two forms -- normal first, expanded only if that fails -- and the caller keeps
-/// that order. Written as a separate entry point rather than a flag, so the normal-form path stays
-/// exactly the algorithm the clause describes.
-///
-/// **ONE NARROW GAP, STATED RATHER THAN LEFT TO BE FOUND.** The clause falls back to the expanded
-/// form when *"type inference succeeds, AND the resultant method is applicable"* is false -- so it
-/// covers inference SUCCEEDING and the closed method then failing to convert. The caller falls back
-/// only when inference itself fails, because applicability is decided later by machinery that knows
-/// nothing about this. Every shape reached so far fails in the NORMAL form first (`Sum(1)` against
-/// `params T[]` fails the array rule before anything is inferred), so the gap has no known case;
-/// it would under-accept, and loudly, if one appeared.
+/// Infers from the element type of a parameter array. The caller tries
+/// this form when inference fails in normal form or the inferred method
+/// does not apply (ECMA-334 4th ed 25.6.4, Inference of type arguments).
 #[must_use]
 pub(crate) fn infer_expanded_type_arguments(
     binder: &Binder,
@@ -65,6 +56,9 @@ pub(crate) fn infer_expanded_type_arguments(
 ) -> Option<Vec<TypeSymbol>> {
     if method.type_parameters.is_empty() || !method.accepts_expanded_count(arguments.len()) {
         return None;
+    }
+    if has_input_parameters(method) {
+        return infer_input_bounds(binder, method, arguments, None, true);
     }
     let fixed = method.parameters.len().checked_sub(1)?;
     let TypeSymbol::Array { element, rank: 1 } = &method.parameters[fixed] else {
@@ -84,28 +78,6 @@ pub(crate) fn infer_expanded_type_arguments(
     pool.complete()
 }
 
-pub(crate) fn add_argument_bounds(
-    binder: &Binder,
-    variables: &[TypeParameterSymbol],
-    bounds: &mut [Vec<TypeSymbol>],
-    argument: &TypeSymbol,
-    parameter: &TypeSymbol,
-) -> Option<()> {
-    let mut pool = Pool::new(variables);
-    if !relate_argument(binder, argument, parameter, &mut pool) {
-        return None;
-    }
-    for (bounds, inference) in bounds.iter_mut().zip(pool.inferred) {
-        if let Some(ty) = inference {
-            match bounds.iter_mut().find(|bound| **bound == ty) {
-                Some(same) => *same = same.merge_tuple_names(&ty),
-                None => bounds.push(ty),
-            }
-        }
-    }
-    Some(())
-}
-
 /// The pooled inferences: at most one type per method type parameter, because 25.6.4 requires the
 /// set to be CONSISTENT and a second, different inference for the same parameter is exactly the
 /// inconsistency. Recording the conflict as a failure at the moment it appears is the same verdict
@@ -113,11 +85,12 @@ pub(crate) fn add_argument_bounds(
 struct Pool<'a> {
     parameters: &'a [TypeParameterSymbol],
     inferred: Vec<Option<TypeSymbol>>,
+    omitted_input: bool,
 }
 
 impl<'a> Pool<'a> {
     fn new(parameters: &'a [TypeParameterSymbol]) -> Self {
-        Self { parameters, inferred: alloc::vec![None; parameters.len()] }
+        Self { parameters, inferred: alloc::vec![None; parameters.len()], omitted_input: false }
     }
 
     fn record(&mut self, parameter: &TypeParameterSymbol, ty: &TypeSymbol) -> bool {
@@ -153,6 +126,9 @@ fn relate_argument(
     parameter: &TypeSymbol,
     pool: &mut Pool<'_>,
 ) -> bool {
+    if pool.omitted_input && let TypeSymbol::ByRef(element) = parameter {
+        return relate_argument(binder, argument, element, pool);
+    }
     if matches!(argument, TypeSymbol::Parameter(_))
         && matches!(parameter, TypeSymbol::Instantiation { .. })
         && involves(parameter, pool.parameters)
@@ -162,6 +138,267 @@ fn relate_argument(
         );
     }
     relate(binder, argument, parameter, pool, Variance::Covariant)
+}
+
+pub(crate) fn has_input_parameters(method: &MethodSymbol) -> bool {
+    method.signature_parameter_modes().any(|mode| mode == crate::symbols::ParameterMode::In)
+}
+
+/// Collect bounds from every argument before choosing a type. A written
+/// input fixes the direction to exact. Without the modifier the expression
+/// supplies a lower bound on the element type (ECMA-334 7th ed 12.6.3.2,
+/// The first phase).
+pub(crate) fn infer_input_bounds(
+    binder: &Binder,
+    method: &MethodSymbol,
+    arguments: &[TypeSymbol],
+    filled: Option<&[Option<usize>]>,
+    expanded: bool,
+) -> Option<Vec<TypeSymbol>> {
+    let last = method.parameters.len().checked_sub(1)?;
+    let slots = filled.map_or(arguments.len(), <[_]>::len);
+    if !expanded && slots > method.parameters.len() {
+        return None;
+    }
+    let variables = &method.type_parameters;
+    let mut pool = (binder.language_version() == LanguageVersion::CSharp2).then(|| Pool::new(variables));
+    let mut bounds = InputBounds { variables, sets: alloc::vec![Vec::new(); variables.len()] };
+    let mut array_argument = None;
+    for slot in 0..slots {
+        let index = match filled {
+            Some(mapping) => match mapping[slot] {
+                Some(index) => index,
+                None => continue,
+            },
+            None => slot,
+        };
+        let argument = &arguments[index];
+        let parameter = if expanded && slot >= last {
+            let TypeSymbol::Array { element, rank: 1 } = &method.parameters[last] else {
+                return None;
+            };
+            element.as_ref()
+        } else {
+            if method.is_params && slot == last {
+                array_argument = Some(argument);
+            }
+            &method.parameters[slot]
+        };
+        let omitted = method.parameter_mode(slot) == Some(crate::symbols::ParameterMode::In)
+            && !matches!(argument, TypeSymbol::ByRef(_));
+        if let Some(pool) = &mut pool {
+            pool.omitted_input = omitted;
+            if !relate_argument(binder, argument, parameter, pool) {
+                return None;
+            }
+            continue;
+        }
+        let actual = match argument {
+            TypeSymbol::ByRef(element) => element.as_ref(),
+            _ => argument,
+        };
+        let (target, direction) = match parameter {
+            TypeSymbol::ByRef(element) if omitted => (element.as_ref(), Variance::Covariant),
+            TypeSymbol::ByRef(element) => (element.as_ref(), Variance::Invariant),
+            _ => (parameter, Variance::Covariant),
+        };
+        collect_input_bounds(binder, actual, target, direction, &mut bounds);
+    }
+    let inferred = match pool {
+        Some(pool) => pool.complete()?,
+        None => bounds.sets.iter().map(|set| fix_input_bounds(binder, set)).collect::<Option<Vec<_>>>()?,
+    };
+    // A scalar can contribute a new bound in the expanded form even
+    // when the fixed arguments suffice to infer the normal signature
+    // (ECMA-334 4th ed 25.6.4, Inference of type arguments).
+    if let Some(argument) = array_argument
+        && !crate::bound::has_no_type_of_its_own(argument)
+        && !binder.converts(argument, &substitute(&method.parameters[last], variables, &inferred))
+        && let Some(expanded) = infer_input_bounds(binder, method, arguments, filled, true)
+    {
+        return Some(expanded);
+    }
+    Some(inferred)
+}
+
+struct InputBounds<'a> {
+    variables: &'a [TypeParameterSymbol],
+    sets: Vec<Vec<(Variance, TypeSymbol)>>,
+}
+
+/// For reference type arguments, covariance preserves the direction of
+/// a bound and contravariance reverses it. Invariant positions require
+/// exact inference (C# 4.0 spec, 7.5.2.9, Lower-bound inferences, and
+/// 7.5.2.10, Upper-bound inferences).
+fn collect_input_bounds(
+    binder: &Binder,
+    actual: &TypeSymbol,
+    target: &TypeSymbol,
+    direction: Variance,
+    bounds: &mut InputBounds<'_>,
+) {
+    use Variance::{Contravariant, Covariant, Invariant};
+    if !involves(target, bounds.variables) {
+        return;
+    }
+    if let Some(elements) = crate::bound::tuple_expression_elements(actual) {
+        if let Some(parameters) = crate::bound::tuple_parameter_elements(target, elements.len(), binder.language_version()) {
+            for (element, parameter) in elements.iter().zip(parameters) {
+                collect_input_bounds(binder, element, parameter, direction, bounds);
+            }
+        } else if let Some(own) = crate::bound::tuple_expression_type(actual) {
+            collect_input_bounds(binder, &own, target, direction, bounds);
+        }
+        return;
+    }
+    if actual.is_error() || matches!(actual, TypeSymbol::Special(SpecialType::Null))
+        || crate::bound::has_no_type_of_its_own(actual)
+    {
+        return;
+    }
+    if let TypeSymbol::Parameter(variable) = target {
+        if let Some(index) = bounds.variables.iter().position(|v| v == variable.as_ref()) {
+            let set = &mut bounds.sets[index];
+            if !set.iter().any(|(kind, ty)| *kind == direction && ty == actual) {
+                set.push((direction, actual.clone()));
+            }
+        }
+        return;
+    }
+    if let (TypeSymbol::Pointer(a), TypeSymbol::Pointer(p)) = (actual, target) {
+        collect_input_bounds(binder, a, p, Invariant, bounds);
+        return;
+    }
+    let elements = match (actual, target) {
+        (TypeSymbol::Array { element: a, rank: r }, TypeSymbol::Array { element: p, rank: s })
+            if r == s => Some((a.as_ref(), p.as_ref())),
+        (TypeSymbol::Array { element, rank: 1 }, _) if direction == Covariant =>
+            input_array_interface(binder, target).map(|p| (element.as_ref(), p)),
+        (_, TypeSymbol::Array { element, rank: 1 }) if direction == Contravariant =>
+            input_array_interface(binder, actual).map(|a| (a, element.as_ref())),
+        _ => None,
+    };
+    if let Some((a, p)) = elements {
+        let next = if binder.satisfies_reference_type_constraint(a) { direction } else { Invariant };
+        collect_input_bounds(binder, a, p, next, bounds);
+        return;
+    }
+    // Two nullable types contribute their underlying types directly
+    // (ECMA-334 5th ed 12.6.3.10, Lower-bound inferences).
+    if direction == Covariant && binder.language_version() >= LanguageVersion::CSharp5
+        && let Some(a) = crate::conversion::nullable_underlying(actual)
+        && let Some(p) = crate::conversion::nullable_underlying(target)
+    {
+        collect_input_bounds(binder, a, p, direction, bounds);
+        return;
+    }
+    let (pattern, source) = if direction == Contravariant { (actual, target) } else { (target, actual) };
+    let TypeSymbol::Instantiation { definition, arguments } = pattern else { return };
+    let Some(found) = unique_input_construction(binder, source, pattern, direction == Invariant) else {
+        return;
+    };
+    let generic = definition_symbol(definition, arguments.len());
+    let info = binder.model().get_by_symbol(&generic);
+    for (index, (u, v)) in found.iter().zip(arguments).enumerate() {
+        let (a, p) = if direction == Contravariant { (v, u) } else { (u, v) };
+        let next = if binder.language_version() >= LanguageVersion::CSharp4
+            && binder.satisfies_reference_type_constraint(a)
+        {
+            match (direction, info.as_ref().and_then(|i| i.type_parameter_variance.get(index))) {
+                (_, Some(Covariant)) => direction,
+                (Covariant, Some(Contravariant)) => Contravariant,
+                (Contravariant, Some(Contravariant)) => Covariant,
+                _ => Invariant,
+            }
+        } else {
+            Invariant
+        };
+        collect_input_bounds(binder, a, p, next, bounds);
+    }
+}
+
+fn input_array_interface<'a>(binder: &Binder, ty: &'a TypeSymbol) -> Option<&'a TypeSymbol> {
+    let TypeSymbol::Instantiation { arguments, .. } = ty else { return None };
+    let [element] = &arguments[..] else { return None };
+    let array = element.clone().into_array(1);
+    ReferenceConversions::in_scope(binder).implicit(&array, ty).then_some(element)
+}
+
+/// The same construction can be inherited along several paths. Two distinct
+/// constructions give no inference for this argument (C# 3.0 spec,
+/// 7.4.2.9, Lower-bound inferences).
+fn unique_input_construction(
+    binder: &Binder,
+    source: &TypeSymbol,
+    pattern: &TypeSymbol,
+    exact: bool,
+) -> Option<crate::types::TypeArguments> {
+    let mut found = None;
+    let mut pending = alloc::vec![(source.clone(), Vec::new())];
+    let mut seen = Vec::new();
+    while let Some((current, mut path)) = pending.pop() {
+        if seen.contains(&current)
+            || path.iter().any(|base| crate::symbols::same_type_definition(base, &current))
+        {
+            continue;
+        }
+        if crate::symbols::same_type_definition(pattern, &current)
+            && let TypeSymbol::Instantiation { arguments, .. } = &current
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(arguments.clone());
+            seen.push(current);
+            continue;
+        }
+        if exact {
+            return None;
+        }
+        let bases = match binder.constraints_of_type_parameter(&current) {
+            Some(constraints) => constraints.types.to_vec(),
+            None => binder.model().listed_bases(&current),
+        };
+        path.push(current.clone());
+        seen.push(current);
+        pending.extend(bases.into_iter().map(|ty| (ty, path.clone())));
+    }
+    found
+}
+
+/// Test every candidate against every bound first. Only the survivors
+/// participate in the final comparison (C# 3.0 spec, 7.4.2.10, Fixing).
+fn fix_input_bounds(binder: &Binder, set: &[(Variance, TypeSymbol)]) -> Option<TypeSymbol> {
+    let version = binder.language_version();
+    let converts = |from: &TypeSymbol, to: &TypeSymbol| {
+        from == to || if version == LanguageVersion::CSharp3 {
+            binder.builtin_implicit_conversion(from, to)
+        } else {
+            binder.converts(from, to)
+        }
+    };
+    let mut choices = Vec::new();
+    for (_, candidate) in set {
+        if !choices.contains(&candidate) && set.iter().all(|(direction, bound)| match direction {
+            _ if version == LanguageVersion::CSharp3 => converts(bound, candidate),
+            Variance::Invariant => bound == candidate,
+            Variance::Covariant => converts(bound, candidate),
+            Variance::Contravariant => converts(candidate, bound),
+        }) {
+            choices.push(candidate);
+        }
+    }
+    // The direction changes between C# 4.0 spec, 7.5.2.11, Fixing,
+    // and ECMA-334 5th ed 12.6.3.12, Fixing.
+    let mut best = choices.iter().copied().filter(|candidate| choices.iter().all(|other| {
+        if version < LanguageVersion::CSharp5 {
+            converts(candidate, other)
+        } else {
+            converts(other, candidate)
+        }
+    }));
+    let result = best.next()?;
+    best.next().is_none().then(|| result.clone())
 }
 
 /// Relates one argument type `a` to one parameter type `p`, adding to `pool`. `false` means

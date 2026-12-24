@@ -266,6 +266,11 @@ impl Binder {
             return result;
         };
         self.check_position_names(&call, &clause.elements);
+        if self.deconstructs_by_reference(&call) {
+            // The method can change the variable that the pattern tests, and the call below takes
+            // the saved copy, so the pattern is refused by name.
+            self.gate_feature(super::Feature::RefExtensionDeconstruct, clause.span);
+        }
         let method = match &call.kind {
             BoundExprKind::Call { method: Some(method), .. } => Some(Rc::new(method.clone())),
             _ => None,
@@ -323,7 +328,14 @@ impl Binder {
                 | DiagnosticKind::MissingArgumentForParameter { .. }
                 | DiagnosticKind::TypeArgumentsCannotBeInferred { .. }
                 | DiagnosticKind::ArgumentModeRequired { .. }
-                | DiagnosticKind::ArgumentModeForbidden { .. } => unavailable = true,
+                | DiagnosticKind::ArgumentModeForbidden { .. }
+                // The extension methods of that name do not take the input.
+                | DiagnosticKind::ExtensionReceiverMismatch { .. }
+                | DiagnosticKind::TypeArgumentMustBeReferenceType { .. }
+                | DiagnosticKind::TypeArgumentMustBeValueType { .. }
+                | DiagnosticKind::TypeArgumentMustBeUnmanaged { .. }
+                | DiagnosticKind::TypeArgumentNoConversionToConstraint { .. }
+                | DiagnosticKind::TypeArgumentNeedsDefaultConstructor { .. } => unavailable = true,
                 _ => return None,
             }
         }
@@ -380,7 +392,7 @@ impl Binder {
             }
             let at = pattern_location(&element.pattern);
             let Some(value) = self.bind_indexer_call(
-                tuple.value.clone(), "get_Item", alloc::vec![tuple_interface_number(index)], &[None], at,
+                tuple.value.clone(), "get_Item", alloc::vec![tuple_interface_number(index)], &Self::positional_indices(1), at,
             ) else {
                 self.report(Diagnostic::new(
                     DiagnosticKind::CannotIndex { type_name: self.short_type_display(&tuple.value.ty) },
@@ -429,15 +441,15 @@ impl Binder {
         let BoundExprKind::Call { method: Some(method), .. } = &call.kind else {
             return;
         };
-        let Some(declaration) = self.methods_in_chain(&method.declaring_type, &method.name)
-            .into_iter()
-            .find(|m| m.parameters == method.parameters && m.is_static == method.is_static && !m.is_generic())
-        else {
+        let Some(declaration) = self.deconstruct_declaration(method) else {
             return;
         };
+        // An extension method takes the value first, so its outputs start at its
+        // second parameter. No other static method is chosen here.
+        let receiver = usize::from(method.is_static);
         for (index, element) in elements.iter().enumerate() {
             if let Some(id) = self.positional_name(element, true)
-                && let Some(parameter) = declaration.parameter_name(index)
+                && let Some(parameter) = declaration.parameter_name(index + receiver)
                 && parameter != &*id.text
             {
                 self.report(Diagnostic::new(

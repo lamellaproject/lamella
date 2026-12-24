@@ -4,6 +4,10 @@ using Lamella.Hardware;
 namespace System.Device.Spi
 {
     /// <summary>The communications channel to a device on a SPI bus.</summary>
+    /// <remarks>The transfers on a bus run one after another, whichever threads ask for them. A pin-change callback
+    /// interrupts the program's threads and cannot wait for one of them: a transfer that it asks for while a thread uses
+    /// the bus throws an <see cref="System.IO.IOException"/>. Let the callback wake a thread that does the
+    /// transfer.</remarks>
     public abstract class SpiDevice : System.IDisposable
     {
         /// <summary>Initializes the base class.</summary>
@@ -127,8 +131,21 @@ namespace System.Device.Spi
 
         public override byte ReadByte()
         {
-            Transfer(new System.ReadOnlySpan<byte>(_none), new System.Span<byte>(_oneIn), 1);
-            return _oneIn[0];
+            RefuseUnlessSelectable();
+            int status;
+            byte value;
+            EnterBus();
+            try
+            {
+                status = Run(new System.ReadOnlySpan<byte>(_none), new System.Span<byte>(_oneIn), 1);
+                value = _oneIn[0];
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status);
+            return value;
         }
 
         public override void Write(System.ReadOnlySpan<byte> buffer)
@@ -138,8 +155,19 @@ namespace System.Device.Spi
 
         public override void WriteByte(byte value)
         {
-            _oneOut[0] = value;
-            Transfer(new System.ReadOnlySpan<byte>(_oneOut), new System.Span<byte>(_none), 1);
+            RefuseUnlessSelectable();
+            int status;
+            EnterBus();
+            try
+            {
+                _oneOut[0] = value;
+                status = Run(new System.ReadOnlySpan<byte>(_oneOut), new System.Span<byte>(_none), 1);
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status);
         }
 
         public override void TransferFullDuplex(System.ReadOnlySpan<byte> writeBuffer, System.Span<byte> readBuffer)
@@ -159,26 +187,33 @@ namespace System.Device.Spi
             EnterBus();
             try
             {
-                Apply();
-                _driver.SetChipSelect(true);
-                try
-                {
-                    status = _driver.TransferFullDuplex(writeBuffer, readBuffer, count);
-                }
-                finally
-                {
-                    _driver.SetChipSelect(false);
-                }
+                status = Run(writeBuffer, readBuffer, count);
             }
             finally
             {
                 ExitBus();
             }
-            if (status != 0)
+            Check(status);
+        }
+
+        private int Run(System.ReadOnlySpan<byte> writeBuffer, System.Span<byte> readBuffer, int count)
+        {
+            Apply();
+            _driver.SetChipSelect(true);
+            try
             {
-                throw new System.IO.IOException(
-                    "SPI transfer failed on bus " + _settings.BusId + " (status " + status + ").");
+                return _driver.TransferFullDuplex(writeBuffer, readBuffer, count);
             }
+            finally
+            {
+                _driver.SetChipSelect(false);
+            }
+        }
+
+        private void Check(int status)
+        {
+            if (status == 0) return;
+            throw new System.IO.IOException("SPI transfer failed on bus " + _settings.BusId + " (status " + status + ").");
         }
 
         private void Apply()
@@ -216,7 +251,8 @@ namespace System.Device.Spi
         private void EnterBus()
         {
 #if LAMELLA_SURFACE_THREADS
-            System.Threading.Monitor.Enter(_driver);
+            if (PinEvents.Calling) Buses.EnterFromCallback(_driver, "SPI bus ", _settings.BusId);
+            else System.Threading.Monitor.Enter(_driver);
 #endif
         }
 
@@ -235,15 +271,7 @@ namespace System.Device.Spi
                 _driver.Dispose();
                 return;
             }
-            EnterBus();
-            try
-            {
-                if ((object)_driver.ConfiguredFor == (object)this) _driver.ConfiguredFor = null;
-            }
-            finally
-            {
-                ExitBus();
-            }
+            if ((object)_driver.ConfiguredFor == (object)this) _driver.ConfiguredFor = null;
         }
     }
 }

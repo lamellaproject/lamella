@@ -1,6 +1,7 @@
 use super::{
-    Binder, BoundExpr, BoundExprKind, Judged, MethodReference, OverloadResult,
-    abstract_member_signature, error_expr, operator_symbol, resolve_overload,
+    ArgumentConstant, Binder, BoundExpr, BoundExprKind, Judged, MethodReference, OverloadResult,
+    abstract_member_signature, error_expr, input_element, input_operator_argument, operator_symbol,
+    resolve_overload,
 };
 use crate::conversion::nullable_underlying;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
@@ -15,15 +16,16 @@ use lamella_syntax::span::Span;
 use lamella_syntax::version::LanguageVersion;
 
 impl Binder {
-    /// Includes the lifted bitwise operator when both operands convert to its nullable
+    /// Includes the lifted binary operator when both operands convert to its nullable
     /// parameters (ECMA-334 4th ed 14.2.7, Lifted operators).
-    pub(super) fn lifted_logical_candidate<'a>(
+    pub(super) fn lifted_binary_candidate<'a>(
         &self,
         method: &'a MethodSymbol,
         left: &BoundExpr,
         right: &BoundExpr,
     ) -> Option<Judged<'a>> {
         let [first, second] = method.parameters.as_slice() else { return None };
+        let (first, second) = (input_element(first), input_element(second));
         if self.language_version < LanguageVersion::CSharp2
             || ![first, second, &method.return_type]
                 .iter()
@@ -56,7 +58,8 @@ impl Binder {
             candidates.retain(|method| self.operator_declaring_type(declaring, method) == *declaring);
         }
         match resolve_overload(
-            self, &candidates, core::slice::from_ref(operand), &[], &[], self.language_version,
+            self, &candidates, core::slice::from_ref(operand),
+            &[ArgumentConstant::default()], &[], self.language_version,
         ) {
             OverloadResult::Resolved(method) => Some(method),
             _ => None,
@@ -87,7 +90,7 @@ impl Binder {
         let nullable_result = self.language_version >= LanguageVersion::CSharp8
             && nullable_underlying(&result) == Some(declaring);
         let valid_result = result == *declaring || nullable_result;
-        if !valid_result || method.parameters.iter().any(|ty| *ty != method.return_type) {
+        if !valid_result || method.parameters.iter().any(|ty| input_element(ty) != &method.return_type) {
             self.report(Diagnostic::new(
                 DiagnosticKind::ConditionalLogicalSignature { method: signature() }, span,
             ));
@@ -119,11 +122,15 @@ impl Binder {
         let combined = if lifted {
             self.bind_lifted_binary(bitwise, saved.clone(), right, span).unwrap_or_else(error_expr)
         } else {
+            self.warn_operator_input(&right, &method.parameters[1], span);
             BoundExpr {
                 ty: result.clone(),
                 kind: BoundExprKind::Call {
                     callee: Box::new(error_expr()),
-                    arguments: alloc::vec![saved.clone(), right],
+                    arguments: alloc::vec![
+                        input_operator_argument(saved.clone(), &method.parameters[0]),
+                        input_operator_argument(right, &method.parameters[1]),
+                    ],
                     method: Some(method),
                 },
             }

@@ -6,7 +6,7 @@ use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, LoadedAttribu
 use crate::module::param_attr_key;
 use crate::net::{Interest, NetResult};
 use crate::tls::{ClientIdentity, IdentityError, TlsStack, TlsVersionRange, VerifyMode};
-use crate::object::{Object, ObjectRef, decode_string};
+use crate::object::{Object, ObjectRef, Refused, decode_string};
 use crate::trap::{RefusedWith, Trap};
 use crate::value::{Location, Value};
 use alloc::borrow::Cow;
@@ -453,16 +453,50 @@ fn string_arg_chars(vm: &Vm, arg: Option<&Value>) -> Result<Vec<u16>, Trap> {
     }
 }
 
+/// The UTF-16 characters of a string-or-null argument, borrowed where the string tier stores them;
+/// a null or missing argument is the empty string.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the argument is some non-string value.
+fn string_arg_units<'a>(vm: &'a Vm, arg: Option<&Value>) -> Result<Cow<'a, [u16]>, Trap> {
+    match arg {
+        Some(Value::Object(reference)) => vm.heap().as_string(*reference).ok_or(Trap::TypeMismatch(Opcode::Call)),
+        Some(Value::Null) | None => Ok(Cow::Borrowed(&[])),
+        Some(_) => Err(Trap::TypeMismatch(Opcode::Call)),
+    }
+}
+
+/// The string a string-or-null argument names; `None` for a null or missing argument, which joins
+/// as the empty string.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the argument is some non-string value.
+fn string_part(vm: &Vm, arg: Option<&Value>) -> Result<Option<ObjectRef>, Trap> {
+    match arg {
+        Some(&Value::Object(reference)) if vm.heap().is_string(reference) => Ok(Some(reference)),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(Trap::TypeMismatch(Opcode::Call)),
+    }
+}
+
+/// A new string of the strings `parts` joined in order, `None` standing for the empty string, as
+/// [`crate::object::Heap::try_alloc_joined`] makes it: no part is copied anywhere else on the way.
+///
+/// # Errors
+/// [`Trap::OutOfMemory`] when the heap cannot hold the string, as [`alloc_str`] answers.
+fn new_joined(vm: &mut Vm, parts: &[Option<ObjectRef>]) -> Result<Value, Trap> {
+    vm.heap_mut().try_alloc_joined(parts).map(Value::Object).ok_or(Trap::OutOfMemory)
+}
+
 /// `System.String.Concat(string, string)`: concatenate two strings into a new one
 /// (a null argument is the empty string), returning the new string reference.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if either argument is a non-string value.
+/// [`Trap::TypeMismatch`] if either argument is a non-string value; [`Trap::OutOfMemory`] when the
+/// heap cannot hold the new string.
 pub fn string_concat(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
-    let mut chars = string_arg_chars(vm, args.first())?;
-    chars.extend_from_slice(&string_arg_chars(vm, args.get(1))?);
-    let reference = vm.heap_mut().alloc_string(&chars)?;
-    Ok(Some(Value::Object(reference)))
+    let parts = [string_part(vm, args.first())?, string_part(vm, args.get(1))?];
+    new_joined(vm, &parts).map(Some)
 }
 
 /// `String.Intern(str)` (via the corlib's null-checked wrapper): the canonical interned string for
@@ -607,7 +641,7 @@ pub fn string_substring(
     _module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let chars = string_arg_chars(vm, args.first())?;
+    let chars = string_arg_units(vm, args.first())?;
     let Some(&Value::Int32(start)) = args.get(1) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
@@ -615,8 +649,9 @@ pub fn string_substring(
         .ok()
         .filter(|&start| start <= chars.len())
         .ok_or(Trap::ArgumentOutOfRange(0))?;
-    let reference = vm.heap_mut().alloc_string(&chars[start..])?;
-    Ok(Some(Value::Object(reference)))
+    let tail = units_vec(chars.len() - start, chars[start..].iter().copied())?;
+    drop(chars);
+    new_string_of(vm, tail).map(Some)
 }
 
 /// `System.String.Substring(int, int)`: `length` units from `startIndex`.
@@ -629,7 +664,7 @@ pub fn string_substring_len(
     _module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let chars = string_arg_chars(vm, args.first())?;
+    let chars = string_arg_units(vm, args.first())?;
     let Some(&Value::Int32(start)) = args.get(1) else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
@@ -642,8 +677,9 @@ pub fn string_substring_len(
         .checked_add(count)
         .filter(|&end| end <= chars.len())
         .ok_or(Trap::ArgumentOutOfRange(1))?;
-    let reference = vm.heap_mut().alloc_string(&chars[start..end])?;
-    Ok(Some(Value::Object(reference)))
+    let part = units_vec(count, chars[start..end].iter().copied())?;
+    drop(chars);
+    new_string_of(vm, part).map(Some)
 }
 
 /// `System.String.CreateFromChars(char[] chars, int start, int len)`: a new string of the `len`
@@ -675,15 +711,15 @@ pub fn string_create_from_chars(
     };
     let start = usize::try_from(start).map_err(|_| Trap::ArgumentOutOfRange(1))?;
     let len = usize::try_from(len).map_err(|_| Trap::ArgumentOutOfRange(2))?;
-    let units = match vm.heap().array_utf16_units(reference, start, len) {
-        Some(units) => units,
+    let units = match vm.heap().try_array_utf16_units(reference, start, len) {
+        Some(Some(units)) => units,
+        Some(None) => return Err(Trap::OutOfMemory),
         None if vm.heap().array_element_type(reference).is_none() => {
             return Err(Trap::TypeMismatch(Opcode::Call));
         }
         None => return Err(Trap::ArgumentOutOfRange(2)),
     };
-    let reference = vm.heap_mut().alloc_string(&units)?;
-    Ok(Some(Value::Object(reference)))
+    new_string_of(vm, units).map(Some)
 }
 
 /// Offset from a string's logical native address to its first UTF-16 code unit.
@@ -807,11 +843,8 @@ pub fn string_concat3(
     _module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let mut chars = string_arg_chars(vm, args.first())?;
-    chars.extend_from_slice(&string_arg_chars(vm, args.get(1))?);
-    chars.extend_from_slice(&string_arg_chars(vm, args.get(2))?);
-    let reference = vm.heap_mut().alloc_string(&chars)?;
-    Ok(Some(Value::Object(reference)))
+    let parts = [string_part(vm, args.first())?, string_part(vm, args.get(1))?, string_part(vm, args.get(2))?];
+    new_joined(vm, &parts).map(Some)
 }
 
 /// The host clock seam: the current time as 100-nanosecond ticks since the .NET epoch
@@ -921,7 +954,7 @@ pub fn clock_is_set(
     feature = "float"
 ))]
 mod extended {
-    use super::string_arg_chars;
+    use super::{new_joined, new_string_of, string_arg_chars, string_arg_units, string_part, string_ref, units_vec};
     use crate::interp::Vm;
     use crate::module::Module;
     use crate::object::{Object, ObjectRef};
@@ -1086,12 +1119,10 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let upper: Vec<u16> = string_arg_chars(vm, args.first())?
-            .iter()
-            .map(|&unit| ascii_upper(unit))
-            .collect();
-        let reference = vm.heap_mut().alloc_string(&upper)?;
-        Ok(Some(Value::Object(reference)))
+        let chars = string_arg_units(vm, args.first())?;
+        let upper = units_vec(chars.len(), chars.iter().map(|&unit| ascii_upper(unit)))?;
+        drop(chars);
+        new_string_of(vm, upper).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -1104,12 +1135,10 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let lower: Vec<u16> = string_arg_chars(vm, args.first())?
-            .iter()
-            .map(|&unit| ascii_lower(unit))
-            .collect();
-        let reference = vm.heap_mut().alloc_string(&lower)?;
-        Ok(Some(Value::Object(reference)))
+        let chars = string_arg_units(vm, args.first())?;
+        let lower = units_vec(chars.len(), chars.iter().map(|&unit| ascii_lower(unit)))?;
+        drop(chars);
+        new_string_of(vm, lower).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -1122,7 +1151,7 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let trimmed: &[u16] = match chars.iter().position(|&c| !is_ascii_space(c)) {
             Some(start) => {
                 let end = chars
@@ -1133,8 +1162,9 @@ mod extended {
             }
             None => &[],
         };
-        let reference = vm.heap_mut().alloc_string(trimmed)?;
-        Ok(Some(Value::Object(reference)))
+        let trimmed = units_vec(trimmed.len(), trimmed.iter().copied())?;
+        drop(chars);
+        new_string_of(vm, trimmed).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -1147,7 +1177,7 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let Some(&Value::Int32(from)) = args.get(1) else {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
@@ -1155,12 +1185,9 @@ mod extended {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
         let (from, to) = (from as u16, to as u16);
-        let replaced: Vec<u16> = chars
-            .iter()
-            .map(|&unit| if unit == from { to } else { unit })
-            .collect();
-        let reference = vm.heap_mut().alloc_string(&replaced)?;
-        Ok(Some(Value::Object(reference)))
+        let replaced = units_vec(chars.len(), chars.iter().map(|&unit| if unit == from { to } else { unit }))?;
+        drop(chars);
+        new_string_of(vm, replaced).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -1175,27 +1202,32 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
-        let old = string_arg_chars(vm, args.get(1))?;
-        let new = string_arg_chars(vm, args.get(2))?;
-        let replaced = if old.is_empty() {
-            chars
-        } else {
-            let mut out = Vec::with_capacity(chars.len());
-            let mut index = 0;
-            while index < chars.len() {
-                if chars[index..].starts_with(&old) {
-                    out.extend_from_slice(&new);
-                    index += old.len();
-                } else {
-                    out.push(chars[index]);
-                    index += 1;
-                }
+        let chars = string_arg_units(vm, args.first())?;
+        let old = string_arg_units(vm, args.get(1))?;
+        let new = string_arg_units(vm, args.get(2))?;
+        let mut count = 0usize;
+        let mut index = 0;
+        while !old.is_empty() && index < chars.len() {
+            if chars[index..].starts_with(&old) {
+                count += 1;
+                index += old.len();
+            } else {
+                index += 1;
             }
-            out
-        };
-        let reference = vm.heap_mut().alloc_string(&replaced)?;
-        Ok(Some(Value::Object(reference)))
+        }
+        let mut replaced = units_vec(chars.len() - count * old.len() + count * new.len(), core::iter::empty())?;
+        let mut index = 0;
+        while index < chars.len() {
+            if !old.is_empty() && chars[index..].starts_with(&old) {
+                replaced.extend_from_slice(&new);
+                index += old.len();
+            } else {
+                replaced.push(chars[index]);
+                index += 1;
+            }
+        }
+        drop((chars, old, new));
+        new_string_of(vm, replaced).map(Some)
     }
 
     /// The single `int32` argument of a numeric intrinsic.
@@ -1590,23 +1622,21 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let separator = match args.get(1) {
             Some(&Value::Int32(code)) => code as u16,
             _ => return Err(Trap::TypeMismatch(Opcode::Call)),
         };
+        let source = units_vec(chars.len(), chars.iter().copied())?;
+        drop(chars);
         let mut parts: Vec<Value> = Vec::new();
-        let mut start = 0;
-        for (index, &unit) in chars.iter().enumerate() {
-            if unit == separator {
-                let part = vm.heap_mut().alloc_string(&chars[start..index])?;
-                parts.push(Value::Object(part));
-                start = index + 1;
-            }
+        parts
+            .try_reserve_exact(source.iter().filter(|&&unit| unit == separator).count() + 1)
+            .map_err(|_| Trap::OutOfMemory)?;
+        for part in source.split(|&unit| unit == separator) {
+            parts.push(Value::Object(string_ref(vm, part)?));
         }
-        let last = vm.heap_mut().alloc_string(&chars[start..])?;
-        parts.push(Value::Object(last));
-        let array = vm.heap_mut().alloc_array(parts);
+        let array = vm.heap_mut().try_alloc_array(parts).ok_or(Trap::OutOfMemory)?;
         Ok(Some(Value::Object(array)))
     }
 
@@ -1621,7 +1651,7 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let separator = string_arg_chars(vm, args.first())?;
+        let separator = string_part(vm, args.first())?;
         let array = match args.get(1) {
             Some(&Value::Object(reference)) => reference,
             _ => return Err(Trap::TypeMismatch(Opcode::Call)),
@@ -1630,19 +1660,17 @@ mod extended {
             .heap()
             .array_len(array)
             .ok_or(Trap::TypeMismatch(Opcode::Call))?;
-        let mut result: Vec<u16> = Vec::new();
+        let mut parts: Vec<Option<ObjectRef>> = Vec::new();
+        parts.try_reserve_exact((2 * len).saturating_sub(1)).map_err(|_| Trap::OutOfMemory)?;
         for index in 0..len {
             if index > 0 {
-                result.extend_from_slice(&separator);
+                parts.push(separator);
             }
             if let Some(Value::Object(element)) = vm.heap().array_get(array, index) {
-                if let Some(chars) = vm.heap().as_string(element) {
-                    result.extend_from_slice(&chars);
-                }
+                parts.push(Some(element));
             }
         }
-        let joined = vm.heap_mut().alloc_string(&result)?;
-        Ok(Some(Value::Object(joined)))
+        new_joined(vm, &parts).map(Some)
     }
 
     /// `System.Math.Sqrt(double)`: the square root, via `libm` (IEEE correctly-rounded).
@@ -2146,21 +2174,16 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let Some(&Value::Int32(width)) = args.get(1) else {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
         let pad = pad_char(args)?;
         let width = usize::try_from(width).unwrap_or(0);
-        let result = if chars.len() >= width {
-            chars
-        } else {
-            let mut out = alloc::vec![pad; width - chars.len()];
-            out.extend_from_slice(&chars);
-            out
-        };
-        let reference = vm.heap_mut().alloc_string(&result)?;
-        Ok(Some(Value::Object(reference)))
+        let padding = core::iter::repeat_n(pad, width.saturating_sub(chars.len()));
+        let result = units_vec(chars.len().max(width), padding.chain(chars.iter().copied()))?;
+        drop(chars);
+        new_string_of(vm, result).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -2174,17 +2197,16 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let mut chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let Some(&Value::Int32(width)) = args.get(1) else {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
         let pad = pad_char(args)?;
         let width = usize::try_from(width).unwrap_or(0);
-        if chars.len() < width {
-            chars.resize(width, pad);
-        }
-        let reference = vm.heap_mut().alloc_string(&chars)?;
-        Ok(Some(Value::Object(reference)))
+        let padding = core::iter::repeat_n(pad, width.saturating_sub(chars.len()));
+        let result = units_vec(chars.len().max(width), chars.iter().copied().chain(padding))?;
+        drop(chars);
+        new_string_of(vm, result).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -2199,21 +2221,19 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let Some(&Value::Int32(index)) = args.get(1) else {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
-        let value = string_arg_chars(vm, args.get(2))?;
+        let value = string_arg_units(vm, args.get(2))?;
         let index = usize::try_from(index)
             .ok()
             .filter(|&index| index <= chars.len())
             .ok_or(Trap::ArgumentOutOfRange(0))?;
-        let mut out = Vec::with_capacity(chars.len() + value.len());
-        out.extend_from_slice(&chars[..index]);
-        out.extend_from_slice(&value);
-        out.extend_from_slice(&chars[index..]);
-        let reference = vm.heap_mut().alloc_string(&out)?;
-        Ok(Some(Value::Object(reference)))
+        let units = chars[..index].iter().chain(value.iter()).chain(chars[index..].iter()).copied();
+        let out = units_vec(chars.len() + value.len(), units)?;
+        drop((chars, value));
+        new_string_of(vm, out).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -2228,7 +2248,7 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let chars = string_arg_chars(vm, args.first())?;
+        let chars = string_arg_units(vm, args.first())?;
         let Some(&Value::Int32(start)) = args.get(1) else {
             return Err(Trap::TypeMismatch(Opcode::Call));
         };
@@ -2236,21 +2256,20 @@ mod extended {
             .ok()
             .filter(|&start| start <= chars.len())
             .ok_or(Trap::ArgumentOutOfRange(0))?;
-        let mut out = chars[..start].to_vec();
-        match args.get(2) {
+        let end = match args.get(2) {
             Some(&Value::Int32(count)) => {
                 let count = usize::try_from(count).map_err(|_| Trap::ArgumentOutOfRange(1))?;
-                let end = start
+                start
                     .checked_add(count)
                     .filter(|&end| end <= chars.len())
-                    .ok_or(Trap::ArgumentOutOfRange(1))?;
-                out.extend_from_slice(&chars[end..]);
+                    .ok_or(Trap::ArgumentOutOfRange(1))?
             }
-            None => {}
+            None => chars.len(),
             Some(_) => return Err(Trap::TypeMismatch(Opcode::Call)),
-        }
-        let reference = vm.heap_mut().alloc_string(&out)?;
-        Ok(Some(Value::Object(reference)))
+        };
+        let out = units_vec(start + (chars.len() - end), chars[..start].iter().chain(chars[end..].iter()).copied())?;
+        drop(chars);
+        new_string_of(vm, out).map(Some)
     }
 
     #[cfg(feature = "text")]
@@ -2264,13 +2283,17 @@ mod extended {
         _module: &Module,
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
-        let bytes: Vec<u8> = string_arg_chars(vm, args.first())?
-            .iter()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
+        let chars = string_arg_units(vm, args.first())?;
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.try_reserve_exact(chars.len() * 2).map_err(|_| Trap::OutOfMemory)?;
+        for unit in chars.iter() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        drop(chars);
         let reference = vm
             .heap_mut()
-            .alloc_packed_from_bytes(crate::object::PrimKind::U2, bytes, 0);
+            .try_alloc_packed_from_bytes(crate::object::PrimKind::U2, bytes, 0)
+            .ok_or(Trap::OutOfMemory)?;
         Ok(Some(Value::Object(reference)))
     }
 
@@ -2831,7 +2854,11 @@ pub fn object_memberwise_clone(vm: &mut Vm, module: &Module, args: &[Value]) -> 
         Some(_) => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
     crate::interp::check_alloc_budget(vm)?;
-    let clone = vm.heap_mut().clone_object(this).ok_or(Trap::NullReference)?;
+    let clone = match vm.heap_mut().try_clone_object(this) {
+        Ok(Some(clone)) => clone,
+        Ok(None) => return Err(Trap::NullReference),
+        Err(Refused) => return Err(Trap::OutOfMemory),
+    };
     if let Some(message) = vm.exception_message(this) {
         vm.set_exception_message(clone, message);
     }
@@ -3073,7 +3100,7 @@ pub fn type_initialization_exception_runtime_type_name(
         return Ok(Some(Value::Null));
     };
     let name = alloc::string::String::from(name);
-    let text = vm.heap_mut().alloc_text(&name);
+    let text = text_ref(vm, &name)?;
     Ok(Some(Value::Object(text)))
 }
 
@@ -3092,14 +3119,101 @@ pub fn exception_get_message(
     };
     let message = match vm.exception_message(this) {
         Some(message) => message,
-        None => vm.heap_mut().alloc_text(""),
+        None => text_ref(vm, "")?,
     };
     Ok(Some(Value::Object(message)))
 }
 
 /// Allocates a `System.String` holding `text` and returns it as a value.
-fn alloc_str(vm: &mut Vm, text: &str) -> Value {
-    Value::Object(vm.heap_mut().alloc_text(text))
+///
+/// # Errors
+/// [`Trap::OutOfMemory`] when the heap cannot hold the string: the program's `OutOfMemoryException`,
+/// raised where the call was made after one collection.
+fn alloc_str(vm: &mut Vm, text: &str) -> Result<Value, Trap> {
+    text_ref(vm, text).map(Value::Object)
+}
+
+/// [`alloc_str`]'s string, as a reference.
+///
+/// # Errors
+/// As [`alloc_str`].
+fn text_ref(vm: &mut Vm, text: &str) -> Result<ObjectRef, Trap> {
+    vm.heap_mut().try_alloc_text(text).ok_or(Trap::OutOfMemory)
+}
+
+/// [`new_string`]'s string, as a reference.
+///
+/// # Errors
+/// As [`new_string`].
+fn string_ref(vm: &mut Vm, units: &[u16]) -> Result<ObjectRef, Trap> {
+    vm.heap_mut().try_alloc_string(units)?.ok_or(Trap::OutOfMemory)
+}
+
+/// Allocates a `System.String` of the UTF-16 code units `units` and returns it as a value.
+///
+/// # Errors
+/// As [`alloc_str`], and [`Trap::EncoderFallback`] where the string tier cannot hold a unit
+/// ([`crate::object::Heap::alloc_string`]).
+fn new_string(vm: &mut Vm, units: &[u16]) -> Result<Value, Trap> {
+    vm.heap_mut().try_alloc_string(units)?.map(Value::Object).ok_or(Trap::OutOfMemory)
+}
+
+/// Allocates a `System.String` whose storage is `units` where the string tier allows, as
+/// [`crate::object::Heap::try_alloc_units`] does, and returns it as a value.
+///
+/// # Errors
+/// As [`new_string`].
+fn new_string_of(vm: &mut Vm, units: Vec<u16>) -> Result<Value, Trap> {
+    vm.heap_mut().try_alloc_units(units)?.map(Value::Object).ok_or(Trap::OutOfMemory)
+}
+
+/// A `Vec` of the UTF-16 code units `units` yields, its memory asked for fallibly and at most `room`
+/// units of it, so that a call on a full heap answers [`Trap::OutOfMemory`] rather than ending the
+/// program. A string made from it with [`new_string_of`] is not copied again where `units` yields
+/// exactly `room`.
+///
+/// # Errors
+/// [`Trap::OutOfMemory`] when the memory for `room` units cannot be had.
+fn units_vec(room: usize, units: impl IntoIterator<Item = u16>) -> Result<Vec<u16>, Trap> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(room).map_err(|_| Trap::OutOfMemory)?;
+    for unit in units {
+        if vec.len() == vec.capacity() {
+            vec.try_reserve(1).map_err(|_| Trap::OutOfMemory)?;
+        }
+        vec.push(unit);
+    }
+    Ok(vec)
+}
+
+/// Text of at most `N` bytes, formatted where it is kept, with no memory asked for: a number's
+/// `ToString` asks only for the string it makes, which a full heap can refuse without ending the
+/// program.
+struct StackText<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackText<N> {
+    /// `value` formatted; text past `N` bytes is cut, which no caller's value reaches.
+    fn of(value: impl core::fmt::Display) -> StackText<N> {
+        let mut text = StackText { bytes: [0; N], len: 0 };
+        let _ = core::fmt::write(&mut text, format_args!("{value}"));
+        text
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackText<N> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let take = text.len().min(N - self.len);
+        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.len += take;
+        if take < text.len() { Err(core::fmt::Error) } else { Ok(()) }
+    }
 }
 
 /// The `this` of a 32-bit value-type `ToString`: the `Int32` directly (a managed
@@ -3125,7 +3239,7 @@ pub fn int32_to_string(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let value = int32_self(vm, args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
-    Ok(Some(alloc_str(vm, &value.to_string())))
+    alloc_str(vm, StackText::<11>::of(value).as_str()).map(Some)
 }
 
 /// `System.Boolean.ToString()`: "True" or "False".
@@ -3138,10 +3252,7 @@ pub fn boolean_to_string(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let value = int32_self(vm, args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
-    Ok(Some(alloc_str(
-        vm,
-        if value != 0 { "True" } else { "False" },
-    )))
+    alloc_str(vm, if value != 0 { "True" } else { "False" }).map(Some)
 }
 
 /// `System.Char.ToString()`: the single character.
@@ -3154,8 +3265,7 @@ pub fn char_to_string(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let value = int32_self(vm, args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
-    let reference = vm.heap_mut().alloc_string(&[value as u16])?;
-    Ok(Some(Value::Object(reference)))
+    new_string(vm, &[value as u16]).map(Some)
 }
 
 /// `System.Int64.ToString()`: the value's decimal text.
@@ -3175,7 +3285,7 @@ pub fn int64_to_string(
         },
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
-    Ok(Some(alloc_str(vm, &value.to_string())))
+    alloc_str(vm, StackText::<20>::of(value).as_str()).map(Some)
 }
 
 /// `System.Double.ToString()`: the value's text (Infinity / NaN spelled out).
@@ -3196,7 +3306,7 @@ pub fn double_to_string(
         },
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
-    Ok(Some(alloc_str(vm, &format_double(value))))
+    alloc_str(vm, &format_double(value)).map(Some)
 }
 
 /// `System.Single.ToString()`: the value's shortest round-trippable text (Infinity / NaN spelled
@@ -3218,7 +3328,7 @@ pub fn single_to_string(
         },
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
-    Ok(Some(alloc_str(vm, &format_single(value))))
+    alloc_str(vm, &format_single(value)).map(Some)
 }
 
 /// `System.Single.ToFixed(float, int)`: the value rendered with EXACTLY `decimals` fractional
@@ -3253,7 +3363,7 @@ pub fn single_to_fixed(
     } else {
         format!("{:.*}", decimals, f64::from(value))
     };
-    Ok(Some(alloc_str(vm, &text)))
+    alloc_str(vm, &text).map(Some)
 }
 
 /// `System.Double.ToFixed(double, int)`: the value rendered with EXACTLY `decimals`
@@ -3293,7 +3403,7 @@ pub fn double_to_fixed(
     } else {
         format!("{value:.decimals$}")
     };
-    Ok(Some(alloc_str(vm, &text)))
+    alloc_str(vm, &text).map(Some)
 }
 
 /// Renders `value` in .NET exponential ("E"/"e") format: a normalized mantissa carrying `precision`
@@ -3343,7 +3453,7 @@ pub fn double_to_exponential(
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
     let upper = matches!(args.get(2), Some(&Value::Int32(flag)) if flag != 0);
-    Ok(Some(alloc_str(vm, &format_exponential(value, precision, upper))))
+    alloc_str(vm, &format_exponential(value, precision, upper)).map(Some)
 }
 
 /// `System.Single.ToExponential(float, int, bool)`: the "E"/"e" exponential rendering for a Single
@@ -3370,7 +3480,7 @@ pub fn single_to_exponential(
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
     let upper = matches!(args.get(2), Some(&Value::Int32(flag)) if flag != 0);
-    Ok(Some(alloc_str(vm, &format_exponential(f64::from(value), precision, upper))))
+    alloc_str(vm, &format_exponential(f64::from(value), precision, upper)).map(Some)
 }
 
 /// `text` with any group separators removed, BORROWED when there are none.
@@ -3453,7 +3563,7 @@ pub fn object_to_string(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let text = object_text(vm, module, args.first());
-    Ok(Some(alloc_str(vm, &text)))
+    alloc_str(vm, &text).map(Some)
 }
 
 /// `System.Console.WriteLine(object)`: the object's text, then a line terminator.
@@ -3534,7 +3644,7 @@ pub fn string_concat_object2(
 ) -> Result<Option<Value>, Trap> {
     let mut text = object_text(vm, module, args.first());
     text.push_str(&object_text(vm, module, args.get(1)));
-    let reference = vm.heap_mut().alloc_text(&text);
+    let reference = text_ref(vm, &text)?;
     Ok(Some(Value::Object(reference)))
 }
 
@@ -3551,7 +3661,7 @@ pub fn string_concat_object3(
     let mut text = object_text(vm, module, args.first());
     text.push_str(&object_text(vm, module, args.get(1)));
     text.push_str(&object_text(vm, module, args.get(2)));
-    let reference = vm.heap_mut().alloc_text(&text);
+    let reference = text_ref(vm, &text)?;
     Ok(Some(Value::Object(reference)))
 }
 
@@ -3626,27 +3736,51 @@ pub fn delegate_combine(
     _module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let mut invocations = delegate_list(vm, args.first());
-    let following = delegate_list(vm, args.get(1));
-    if invocations.is_empty() {
-        return Ok(Some(if following.is_empty() { Value::Null } else { args[1].clone() }));
-    }
-    if following.is_empty() {
-        return Ok(Some(args[0].clone()));
-    }
-    let type_id = delegate_operand_type(vm, args.first())
-        .or_else(|| delegate_operand_type(vm, args.get(1)));
-    invocations.extend(following);
-    let reference = vm.heap_mut().alloc_multicast(invocations, type_id);
+    let (first, following) = match (delegate_operand(vm, args.first()), delegate_operand(vm, args.get(1))) {
+        (Some(first), Some(following)) => (first, following),
+        (one, other) => return Ok(Some(one.or(other).map_or(Value::Null, Value::Object))),
+    };
+    require_one_type(vm, first, following)?;
+    let whole = |delegate| (delegate, 0..vm.heap().delegate_length(delegate).unwrap_or(0));
+    let list = joined_entries(vm, &[whole(first), whole(following)]).ok_or(Trap::OutOfMemory)?;
+    let type_id = vm.heap().delegate_type_id(first).or_else(|| vm.heap().delegate_type_id(following));
+    let reference = vm.heap_mut().try_alloc_delegate_list(list, type_id).ok_or(Trap::OutOfMemory)?;
     Ok(Some(Value::Object(reference)))
 }
 
-/// The recorded delegate type of an operand that is a delegate, for the two combinators above.
-fn delegate_operand_type(vm: &Vm, operand: Option<&Value>) -> Option<u32> {
-    match operand {
-        Some(&Value::Object(reference)) => vm.heap().delegate_type_id(reference),
+/// The delegate that `value` is, or `None` for null and for any other object.
+fn delegate_operand(vm: &Vm, value: Option<&Value>) -> Option<ObjectRef> {
+    match value {
+        Some(&Value::Object(reference)) => vm.heap().delegate_length(reference).map(|_| reference),
         _ => None,
     }
+}
+
+/// Whether two delegates are of one type. A delegate whose type nothing recorded passes for one of any type.
+fn of_one_type(vm: &Vm, a: ObjectRef, b: ObjectRef) -> bool {
+    match (vm.heap().delegate_type_id(a), vm.heap().delegate_type_id(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Refuses two delegates of different types with the `ArgumentException` that .NET's `Combine` and `Remove` throw.
+fn require_one_type(vm: &Vm, a: ObjectRef, b: ObjectRef) -> Result<(), Trap> {
+    if of_one_type(vm, a, b) {
+        return Ok(());
+    }
+    Err(Trap::Refused(crate::trap::RefusedWith::Argument, "Delegates must be of the same type.".into()))
+}
+
+/// The entries of `parts` joined in order, each part a delegate and a range of its invocation list, in memory asked
+/// for fallibly: `None` when that memory cannot be had.
+fn joined_entries(vm: &Vm, parts: &[(ObjectRef, core::ops::Range<usize>)]) -> Option<Vec<ObjectRef>> {
+    let mut list = Vec::new();
+    list.try_reserve_exact(parts.iter().map(|(_, range)| range.len()).sum()).ok()?;
+    for (delegate, range) in parts {
+        list.extend(range.clone().filter_map(|index| vm.heap().delegate_entry(*delegate, index)));
+    }
+    Some(list)
 }
 
 /// `System.Delegate.Remove(source, value)`: `source`'s invocation list with the LAST
@@ -3662,25 +3796,40 @@ pub fn delegate_remove(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let source_value = args.first().cloned().unwrap_or(Value::Null);
-    let mut invocations = delegate_list(vm, args.first());
-    let removed = delegate_list(vm, args.get(1));
-    if removed.is_empty() || removed.len() > invocations.len() {
-        return Ok(Some(source_value));
-    }
-    let window = removed.len();
-    let Some(start) = (0..=invocations.len() - window)
-        .rev()
-        .find(|&start| invocations[start..start + window] == removed[..])
-    else {
+    let (Some(source), Some(removed)) = (delegate_operand(vm, args.first()), delegate_operand(vm, args.get(1))) else {
         return Ok(Some(source_value));
     };
-    invocations.drain(start..start + window);
-    if invocations.is_empty() {
-        return Ok(Some(Value::Null));
+    require_one_type(vm, source, removed)?;
+    let length = vm.heap().delegate_length(source).unwrap_or(0);
+    let window = vm.heap().delegate_length(removed).unwrap_or(0);
+    let found = length
+        .checked_sub(window)
+        .and_then(|last| (0..=last).rev().find(|&start| same_entries(vm, (source, start), (removed, 0), window)));
+    let Some(start) = found else {
+        return Ok(Some(source_value));
+    };
+    let end = start + window;
+    match length - window {
+        0 => return Ok(Some(Value::Null)),
+        1 => {
+            let left = vm.heap().delegate_entry(source, if start == 0 { end } else { 0 });
+            return Ok(Some(left.map_or(Value::Null, Value::Object)));
+        }
+        _ => {}
     }
-    let type_id = delegate_operand_type(vm, args.first());
-    let reference = vm.heap_mut().alloc_multicast(invocations, type_id);
+    let list = joined_entries(vm, &[(source, 0..start), (source, end..length)]).ok_or(Trap::OutOfMemory)?;
+    let type_id = vm.heap().delegate_type_id(source);
+    let reference = vm.heap_mut().try_alloc_delegate_list(list, type_id).ok_or(Trap::OutOfMemory)?;
     Ok(Some(Value::Object(reference)))
+}
+
+/// Whether `count` entries of two delegates' invocation lists, each list read from its own start, are bound alike,
+/// one for one.
+fn same_entries(vm: &Vm, a: (ObjectRef, usize), b: (ObjectRef, usize), count: usize) -> bool {
+    let entry = |(delegate, start): (ObjectRef, usize), offset| vm.heap().delegate_entry(delegate, start + offset);
+    (0..count).all(|offset| {
+        matches!((entry(a, offset), entry(b, offset)), (Some(a), Some(b)) if vm.heap().bound_alike(a, b))
+    })
 }
 
 /// Whether two operands are EQUAL DELEGATES, the one rule behind `==`, `!=` and `Equals`: of the
@@ -3690,12 +3839,15 @@ pub fn delegate_remove(
 /// equal; `null` against `null` is equal (two empty lists); `null` against any delegate is not.
 ///
 fn delegates_equal(vm: &Vm, a: Option<&Value>, b: Option<&Value>) -> bool {
-    if let (Some(a_type), Some(b_type)) = (delegate_operand_type(vm, a), delegate_operand_type(vm, b)) {
-        if a_type != b_type {
-            return false;
-        }
-    }
-    delegate_list(vm, a) == delegate_list(vm, b)
+    let (a, b) = match (delegate_operand(vm, a), delegate_operand(vm, b)) {
+        (Some(a), Some(b)) => (a, b),
+        (a, b) => return a == b,
+    };
+    let length = vm.heap().delegate_length(a);
+    a == b
+        || of_one_type(vm, a, b)
+            && length == vm.heap().delegate_length(b)
+            && same_entries(vm, (a, 0), (b, 0), length.unwrap_or(0))
 }
 
 /// `System.Delegate.op_Equality` (`a == b` on delegates): [`delegates_equal`].
@@ -3734,7 +3886,7 @@ pub fn delegate_equals_object(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let other_is_delegate = match args.get(1) {
-        Some(Value::Object(reference)) => vm.heap().delegate_invocations(*reference).is_some(),
+        Some(Value::Object(reference)) => vm.heap().delegate_length(*reference).is_some(),
         _ => false,
     };
     let equal = other_is_delegate && delegates_equal(vm, args.first(), args.get(1));
@@ -3753,10 +3905,55 @@ pub fn delegate_get_hash_code(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let mut hash = FNV_OFFSET;
-    for (_, method) in delegate_list(vm, args.first()) {
-        hash = fnv_mix(hash, method as i32);
+    if let Some(delegate) = delegate_operand(vm, args.first()) {
+        let heap = vm.heap();
+        for index in 0..heap.delegate_length(delegate).unwrap_or(0) {
+            let entry = heap.delegate_entry(delegate, index).and_then(|entry| heap.delegate_method(entry));
+            hash = fnv_mix(hash, entry.map_or(0, |(_, method)| method as i32));
+        }
     }
     Ok(Some(Value::Int32(hash as i32)))
+}
+
+/// The core of `System.Delegate.Target`, `Delegate.TargetOf(Delegate)`: the object whose method the delegate calls,
+/// or null when the method is static. A delegate with several entries answers for the last one.
+///
+/// # Errors
+/// Never errors; an argument that is no delegate answers null.
+pub fn delegate_target(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let heap = vm.heap();
+    let last = delegate_operand(vm, args.first())
+        .and_then(|delegate| heap.delegate_entry(delegate, heap.delegate_length(delegate)?.checked_sub(1)?))
+        .and_then(|entry| heap.delegate_method(entry));
+    Ok(Some(last.map_or(Value::Null, |(target, _)| target.clone())))
+}
+
+/// The core of `System.Delegate.GetInvocationList`, `Delegate.Entries(Delegate, Delegate[])`: how many entries the
+/// delegate's invocation list has. An array that is given gets them, in order, each the object that the program
+/// combined.
+///
+/// # Errors
+/// Never errors; an argument that is no delegate has no entries.
+pub fn delegate_entries(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(delegate) = delegate_operand(vm, args.first()) else {
+        return Ok(Some(Value::Int32(0)));
+    };
+    let length = vm.heap().delegate_length(delegate).unwrap_or(0);
+    if let Some(&Value::Object(into)) = args.get(1) {
+        for index in 0..length {
+            let entry = vm.heap().delegate_entry(delegate, index).map_or(Value::Null, Value::Object);
+            vm.heap_mut().array_set(into, index, entry);
+        }
+    }
+    Ok(Some(Value::Int32(length as i32)))
 }
 
 /// `System.Delegate.Clone()`: .NET's shallow copy -- a NEW delegate of the receiver's type over
@@ -3769,16 +3966,11 @@ pub fn delegate_clone(
     _module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let Some(&Value::Object(reference)) = args.first() else {
+    let Some(delegate) = delegate_operand(vm, args.first()) else {
         return Ok(Some(Value::Null));
     };
-    let Some(invocations) = vm.heap().delegate_invocations(reference).map(<[(Value, u32)]>::to_vec)
-    else {
-        return Ok(Some(Value::Null));
-    };
-    let type_id = vm.heap().delegate_type_id(reference);
-    let copy = vm.heap_mut().alloc_multicast(invocations, type_id);
-    Ok(Some(Value::Object(copy)))
+    let copy = vm.heap_mut().try_clone_object(delegate).map_err(|Refused| Trap::OutOfMemory)?;
+    Ok(Some(copy.map_or(Value::Null, Value::Object)))
 }
 
 /// `System.Threading.Interlocked.CompareExchange<T>(ref T location, T value, T comparand)`:
@@ -3850,18 +4042,6 @@ fn write_vm_location(
         Ok(())
     } else {
         Err(Trap::NullReference)
-    }
-}
-
-/// The invocation list of a delegate value (empty for null or a non-delegate).
-fn delegate_list(vm: &Vm, value: Option<&Value>) -> Vec<(Value, u32)> {
-    match value {
-        Some(Value::Object(reference)) => vm
-            .heap()
-            .delegate_invocations(*reference)
-            .map(<[(Value, u32)]>::to_vec)
-            .unwrap_or_default(),
-        _ => Vec::new(),
     }
 }
 
@@ -3970,7 +4150,8 @@ pub fn weak_write_cell(
 /// thread IS a reified `Session`); returns the id, which the managed `Thread` stores for `Join`.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if the argument is not a delegate over at least one method.
+/// [`Trap::TypeMismatch`] if the argument is not a delegate over at least one method;
+/// [`Trap::OutOfMemory`] when the memory for the list of its methods cannot be had.
 pub fn thread_start(
     vm: &mut Vm,
     _module: &Module,
@@ -3983,8 +4164,8 @@ pub fn thread_start(
     let invocations = vm
         .heap()
         .delegate_invocations(delegate)
-        .ok_or(Trap::TypeMismatch(Opcode::Call))?
-        .to_vec();
+        .map_err(|_| Trap::OutOfMemory)?
+        .ok_or(Trap::TypeMismatch(Opcode::Call))?;
     if invocations.is_empty() {
         return Err(Trap::TypeMismatch(Opcode::Call));
     }
@@ -5219,23 +5400,27 @@ pub fn fs_list(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Option<V
     let mut names: Vec<Value> = Vec::new();
     for entry in entries {
         if entry.is_dir == (dirs_only != 0) {
-            let name = vm.heap_mut().alloc_text(&entry.name);
+            let name = text_ref(vm, &entry.name)?;
             names.push(Value::Object(name));
         }
     }
-    let array = vm.heap_mut().alloc_array(names);
+    let array = vm.heap_mut().try_alloc_array(names).ok_or(Trap::OutOfMemory)?;
     Ok(Some(Value::Object(array)))
 }
 
 /// Allocates a managed `string[]` from owned Rust strings -- the shape `DriveInfo.GetDrives` /
 /// `GetFileSystems` return across the seam.
-fn alloc_string_array(vm: &mut Vm, names: Vec<String>) -> Value {
-    let mut values: Vec<Value> = Vec::with_capacity(names.len());
+///
+/// # Errors
+/// [`Trap::OutOfMemory`] when the heap cannot hold a string or the array, as [`alloc_str`] answers.
+fn alloc_string_array(vm: &mut Vm, names: Vec<String>) -> Result<Value, Trap> {
+    let mut values: Vec<Value> = Vec::new();
+    values.try_reserve_exact(names.len()).map_err(|_| Trap::OutOfMemory)?;
     for name in names {
-        let handle = vm.heap_mut().alloc_text(&name);
+        let handle = text_ref(vm, &name)?;
         values.push(Value::Object(handle));
     }
-    Value::Object(vm.heap_mut().alloc_array(values))
+    vm.heap_mut().try_alloc_array(values).map(Value::Object).ok_or(Trap::OutOfMemory)
 }
 
 /// The managed `System.IO.DriveInfo` (nanoFramework tier, in the compat assembly) drives these
@@ -5247,7 +5432,7 @@ fn alloc_string_array(vm: &mut Vm, names: Vec<String>) -> Value {
 /// `NativeDrive.Names()`: the verbatim name of every mounted drive, for `DriveInfo.GetDrives`.
 pub fn drive_names(vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
     let names = vm.mounts().drive_names();
-    Ok(Some(alloc_string_array(vm, names)))
+    alloc_string_array(vm, names).map(Some)
 }
 
 /// `NativeDrive.Kind(string name)`: the [`crate::mount::DriveType`] code of the mount, or `Unknown`
@@ -5294,7 +5479,7 @@ pub fn drive_filesystems(
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let names: Vec<String> = vm.filesystems().iter().cloned().collect();
-    Ok(Some(alloc_string_array(vm, names)))
+    alloc_string_array(vm, names).map(Some)
 }
 
 /// `NativeDrive.MountRemovableVolumes()`: triggers the BSP auto-mount pass -- `DriveInfo.Mount-
@@ -6715,7 +6900,7 @@ pub fn enum_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
         .and_then(|value| module.enum_value_name_resolved(token, module.enum_value_declared(token, value)));
     match name {
         Some(name) => {
-            Ok(Some(Value::Object(vm.heap_mut().alloc_text(name))))
+            Ok(Some(Value::Object(text_ref(vm, name)?)))
         }
         None => Ok(Some(Value::Null)),
     }
@@ -6731,9 +6916,9 @@ pub fn enum_get_names(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Op
     let members = module.enum_members_by_handle(token).unwrap_or_default();
     let mut elements: Vec<Value> = Vec::with_capacity(members.len());
     for (_, name) in members {
-        elements.push(Value::Object(vm.heap_mut().alloc_text(&name)));
+        elements.push(Value::Object(text_ref(vm, &name)?));
     }
-    let array = vm.heap_mut().alloc_array(elements);
+    let array = vm.heap_mut().try_alloc_array(elements).ok_or(Trap::OutOfMemory)?;
     Ok(Some(Value::Object(array)))
 }
 
@@ -6763,7 +6948,7 @@ pub fn enum_get_values(
         let boxed = vm.heap_mut().alloc_boxed(token, boxed_value);
         elements.push(Value::Object(boxed));
     }
-    let array = vm.heap_mut().alloc_array(elements);
+    let array = vm.heap_mut().try_alloc_array(elements).ok_or(Trap::OutOfMemory)?;
     Ok(Some(Value::Object(array)))
 }
 
@@ -6780,7 +6965,7 @@ pub fn enum_format(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Optio
     let value = module.enum_value_declared(token, enum_arg_value(vm, args.get(1)).unwrap_or(0));
     let format = string_value(vm, args.get(2)).unwrap_or_default();
     let text = format_enum(module, token, value, &format);
-    Ok(Some(Value::Object(vm.heap_mut().alloc_text(&text))))
+    Ok(Some(Value::Object(text_ref(vm, &text)?)))
 }
 
 /// `System.Enum.HasFlag(Enum flag)`: whether every bit set in `flag` is also set in the receiver --
@@ -6816,7 +7001,7 @@ pub fn enum_to_string_format(
     let value = module.enum_value_declared(token, enum_arg_value(vm, args.first()).unwrap_or(0));
     let format = string_value(vm, args.get(1)).unwrap_or_default();
     let text = format_enum(module, token, value, &format);
-    Ok(Some(Value::Object(vm.heap_mut().alloc_text(&text))))
+    Ok(Some(Value::Object(text_ref(vm, &text)?)))
 }
 
 /// Renders `value` of the enum named by `token` per a single-letter `format` ("G"/"D"/"X"/"F",
@@ -7358,7 +7543,7 @@ pub fn type_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
     let name = member_name(module, handle as u64).ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
-    Ok(Some(alloc_str(vm, name)))
+    alloc_str(vm, name).map(Some)
 }
 
 /// The name of a type or a member: as the loader recorded it for the token or, for a field, which a
@@ -7406,7 +7591,7 @@ pub fn type_get_full_name(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let full = reflect_type_of(module, args)?.full_name.clone();
-    Ok(Some(alloc_str(vm, &full)))
+    alloc_str(vm, &full).map(Some)
 }
 
 /// `System.Type.get_Namespace` (`Type.Namespace`): the type's namespace, or null for a type in
@@ -7425,7 +7610,7 @@ pub fn type_get_namespace(
         Ok(Some(Value::Null))
     } else {
         let namespace = info.namespace.clone();
-        Ok(Some(alloc_str(vm, &namespace)))
+        alloc_str(vm, &namespace).map(Some)
     }
 }
 
@@ -8209,6 +8394,30 @@ pub fn method_is_virtual(
     method_attr_bit(module, args, |attrs| attrs & 0x0040 != 0)
 }
 
+/// In a method's recorded attributes, beside its `MethodAttributes`, which are 16 bits (ECMA-335 6th ed II.22.26): it has a
+/// type parameter of its own, and nothing says what the parameter is.
+#[cfg(feature = "reflection")]
+pub const METHOD_IS_OPEN: u32 = 1 << 16;
+
+/// `System.Reflection.MethodBase.get_IsOpen`, the class library's own question: whether the method still has a type
+/// parameter, its own ([`METHOD_IS_OPEN`]) or one of the type that declares it, so that nothing can call it.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if the receiver is not a method handle.
+#[cfg(feature = "reflection")]
+pub fn method_is_open(_vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let Some(&Value::NativeInt(handle)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Callvirt));
+    };
+    let of_an_open_type = || {
+        member_owner(module, handle as u64)
+            .and_then(|declaring| module.reflect_type(declaring))
+            .is_some_and(|declaring| declaring.generic_definition)
+    };
+    let is_open = module.method_attrs(handle as u64).is_some_and(|attrs| attrs & METHOD_IS_OPEN != 0);
+    Ok(Some(Value::Int32(i32::from(is_open || of_an_open_type()))))
+}
+
 /// `System.Reflection.MethodBase.get_IsAbstract` (`MethodAttributes.Abstract`).
 ///
 /// # Errors
@@ -8269,7 +8478,7 @@ pub fn assembly_full_name(
 ) -> Result<Option<Value>, Trap> {
     let asm = (reflect_handle(args.first()) as u64 >> 32) as u8;
     let name = module.assembly_name(asm).unwrap_or("");
-    Ok(Some(alloc_str(vm, name)))
+    alloc_str(vm, name).map(Some)
 }
 
 /// `Assembly.get_EntryPoint()`: the method the program entered, as a `MethodInfo`, for the assembly
@@ -8320,7 +8529,7 @@ pub fn app_domain_friendly_name(
         Some(comma) => &full[..comma],
         None => full,
     };
-    Ok(Some(alloc_str(vm, simple)))
+    alloc_str(vm, simple).map(Some)
 }
 
 /// `System.AppDomain.DomainAssemblies()`: every loaded assembly as an `Assembly[]` of handles, in
@@ -8785,11 +8994,11 @@ pub fn method_parameter_name(
     let handle = reflect_handle(args.first());
     let index = match args.get(1) {
         Some(&Value::Int32(index)) if index >= 0 => index as usize,
-        _ => return Ok(Some(alloc_str(vm, ""))),
+        _ => return alloc_str(vm, "").map(Some),
     };
     let params = module.method_params(handle as u64);
     let name = params.get(index).map_or("", |param| param.name.as_str());
-    Ok(Some(alloc_str(vm, name)))
+    alloc_str(vm, name).map(Some)
 }
 
 /// The asm-folded handle a `Type` / `Assembly` reference argument carries (a native int), or 0 for
@@ -9120,7 +9329,7 @@ fn constant_value(vm: &mut Vm, module: &Module, field: u64) -> Result<Value, Tra
                 None => primitive,
             }
         }
-        FieldConstant::Str(units) => Value::Object(vm.heap_mut().alloc_string(&units)?),
+        FieldConstant::Str(units) => Value::Object(string_ref(vm, &units)?),
         FieldConstant::Null => Value::Null,
     };
     Ok(raw)
@@ -9250,7 +9459,7 @@ fn invoke_delegate(
 ) -> Result<Option<Value>, Trap> {
     let held = match *target {
         Value::Object(delegate) if module.type_name_by_handle(handle) == Some("Invoke") => {
-            vm.heap().delegate_invocations(delegate).map(<[(Value, u32)]>::to_vec)
+            vm.heap().delegate_invocations(delegate).map_err(|_| Trap::OutOfMemory)?
         }
         _ => None,
     };
@@ -9532,7 +9741,7 @@ fn materialize_attr_value(vm: &mut Vm, module: &Module, value: &AttrValue) -> Re
         AttrValue::R8(number) => Value::Float(*number),
         #[cfg(not(feature = "float"))]
         AttrValue::R4(_) | AttrValue::R8(_) => Value::Null,
-        AttrValue::Str(units) => Value::Object(vm.heap_mut().alloc_string(units)?),
+        AttrValue::Str(units) => Value::Object(string_ref(vm, units)?),
         AttrValue::Type(handle) => type_reference(vm, module, *handle),
         AttrValue::Array { element, elements } => {
             let packed = match element {
@@ -10554,8 +10763,11 @@ pub fn array_clone(vm: &mut Vm, _module: &Module, args: &[Value]) -> Result<Opti
     let Some(&Value::Object(array)) = args.first() else {
         return Err(Trap::NullReference);
     };
-    let clone = vm.heap_mut().clone_array(array).ok_or(Trap::NullReference)?;
-    Ok(Some(Value::Object(clone)))
+    match vm.heap_mut().try_clone_array(array) {
+        Ok(Some(clone)) => Ok(Some(Value::Object(clone))),
+        Ok(None) => Err(Trap::NullReference),
+        Err(Refused) => Err(Trap::OutOfMemory),
+    }
 }
 
 /// `System.Array.CloneRange(Array, int, int)`, the core of `RuntimeHelpers.GetSubArray`: a new array of the
@@ -10572,8 +10784,11 @@ pub fn array_clone_range(vm: &mut Vm, _module: &Module, args: &[Value]) -> Resul
     let (Ok(start), Ok(count)) = (usize::try_from(*start), usize::try_from(*count)) else {
         return Err(Trap::NullReference);
     };
-    let part = vm.heap_mut().clone_array_range(*array, start, count).ok_or(Trap::NullReference)?;
-    Ok(Some(Value::Object(part)))
+    match vm.heap_mut().try_clone_array_range(*array, start, count) {
+        Ok(Some(part)) => Ok(Some(Value::Object(part))),
+        Ok(None) => Err(Trap::NullReference),
+        Err(Refused) => Err(Trap::OutOfMemory),
+    }
 }
 
 /// `System.Array.CreateInstance(Type, int)`'s runtime core: a new zero-initialized array of
@@ -10592,7 +10807,8 @@ pub fn array_clone_range(vm: &mut Vm, _module: &Module, args: &[Value]) -> Resul
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the arguments are not a type handle and an `int`, or if the count is
-/// negative (which the wrapper should have refused); [`Trap::OutOfMemory`] at the object budget.
+/// negative (which the wrapper should have refused); [`Trap::OutOfMemory`] at the object budget, and
+/// when the memory for the array cannot be had.
 pub fn array_create_instance(
     vm: &mut Vm,
     module: &Module,
@@ -10607,7 +10823,9 @@ pub fn array_create_instance(
     let handle = handle as u64;
     let asm = (handle >> 32) as u8;
     let token = lamella_token::Token(handle as u32);
-    let object = crate::interp::alloc_array_of_element(vm, module, asm, token, length);
+    let Some(object) = crate::interp::alloc_array_of_element(vm, module, asm, token, length) else {
+        return Err(Trap::OutOfMemory);
+    };
     Ok(Some(Value::Object(object)))
 }
 
@@ -10906,6 +11124,18 @@ mod tests {
     use lamella_cil::{Instruction, MethodBodyImage, Operand};
     use lamella_token::Token;
 
+    #[test]
+    fn a_number_formatted_without_the_heap_reads_as_its_decimal_text() {
+        assert_eq!(StackText::<11>::of(i32::MIN).as_str(), "-2147483648");
+        assert_eq!(StackText::<11>::of(i32::MAX).as_str(), "2147483647");
+        assert_eq!(StackText::<11>::of(0).as_str(), "0");
+        assert_eq!(StackText::<20>::of(i64::MIN).as_str(), "-9223372036854775808");
+        assert_eq!(StackText::<20>::of(i64::MAX).as_str(), "9223372036854775807");
+        assert_eq!(StackText::<3>::of(12345).as_str(), "123");
+        assert_eq!(units_vec(2, [1u16, 2, 3]).map(|units| (units.len(), units)), Ok((3, vec![1, 2, 3])));
+        assert_eq!(units_vec(3, [1u16, 2, 3]).map(|units| units.capacity()), Ok(3));
+    }
+
     #[cfg(feature = "reflection")]
     #[test]
     fn event_attributes_have_a_registered_runtime_bridge() {
@@ -11056,10 +11286,64 @@ mod tests {
         };
         assert_ne!(result, left);
         assert_ne!(result, right);
-        assert_eq!(vm.heap().delegate_invocations(result), Some(&[(Value::Null, 7), (Value::Null, 8)][..]));
+        assert_eq!(vm.heap().delegate_invocations(result), Ok(Some(vec![(Value::Null, 7), (Value::Null, 8)])));
         assert_eq!(vm.heap().delegate_type_id(result), Some(1));
-        assert_eq!(vm.heap().delegate_invocations(left), Some(&[(Value::Null, 7)][..]));
-        assert_eq!(vm.heap().delegate_invocations(right), Some(&[(Value::Null, 8)][..]));
+        assert_eq!(vm.heap().delegate_invocations(left), Ok(Some(vec![(Value::Null, 7)])));
+        assert_eq!(vm.heap().delegate_invocations(right), Ok(Some(vec![(Value::Null, 8)])));
+        // Its entries are the two delegates themselves.
+        let entries = [0, 1, 2].map(|index| vm.heap().delegate_entry(result, index));
+        assert_eq!(entries, [Some(left), Some(right), None]);
+    }
+
+    /// A delegate made from another one holds that one, so it equals no delegate over the same method, and stands for the
+    /// methods of the other one, through as many of them as there are.
+    #[test]
+    fn a_delegate_over_a_delegate_holds_it_and_stands_for_its_methods() {
+        let module = Module::new();
+        let mut vm = Vm::new();
+        let heap = vm.heap_mut();
+        let pair = heap.alloc_multicast(vec![(Value::Null, 7), (Value::Null, 8)], Some(1));
+        let mut over = heap.alloc_delegate(Value::Object(pair), crate::object::INVOKE_OF_TARGET, Some(1));
+        for _ in 0..100_000 {
+            over = heap.alloc_delegate(Value::Object(over), crate::object::INVOKE_OF_TARGET, Some(1));
+        }
+        assert_eq!(heap.delegate_invocations(over), Ok(Some(vec![(Value::Null, 7), (Value::Null, 8)])));
+        assert_eq!(heap.delegate_length(over), Some(1));
+        let (over, pair) = (Value::Object(over), Value::Object(pair));
+        assert_eq!(delegate_equals(&mut vm, &module, &[over.clone(), pair.clone()]), Ok(Some(Value::Int32(0))));
+        assert_eq!(delegate_remove(&mut vm, &module, &[pair.clone(), over]), Ok(Some(pair)));
+    }
+
+    /// `Remove` answers the delegates that are left as they are: the one itself when one is left, and the same entries in
+    /// a new list when more are.
+    #[test]
+    fn a_removal_leaves_the_other_entries_themselves() {
+        let module = Module::new();
+        let mut vm = Vm::new();
+        let [a, b, c, again] = [7, 8, 9, 8].map(|method| vm.heap_mut().alloc_delegate(Value::Null, method, Some(1)));
+        let mut combine = |x: Value, y: ObjectRef| {
+            delegate_combine(&mut vm, &module, &[x, Value::Object(y)]).expect("combined").expect("a value")
+        };
+        let two = combine(Value::Object(a), b);
+        let three = combine(two.clone(), c);
+        let equal_to_b = Value::Object(again);
+        assert_eq!(delegate_remove(&mut vm, &module, &[two, equal_to_b.clone()]), Ok(Some(Value::Object(a))));
+        let Ok(Some(Value::Object(left))) = delegate_remove(&mut vm, &module, &[three, equal_to_b]) else {
+            panic!("expected a delegate");
+        };
+        let entries = [0, 1, 2].map(|index| vm.heap().delegate_entry(left, index));
+        assert_eq!(entries, [Some(a), Some(c), None]);
+    }
+
+    /// `Combine` and `Remove` take delegates of one type, as .NET does.
+    #[test]
+    fn delegates_of_two_types_are_not_combined_and_not_removed() {
+        let module = Module::new();
+        let mut vm = Vm::new();
+        let [a, b] = [1, 2].map(|type_id| Value::Object(vm.heap_mut().alloc_delegate(Value::Null, 7, Some(type_id))));
+        let refused = Err(Trap::Refused(crate::trap::RefusedWith::Argument, "Delegates must be of the same type.".into()));
+        assert_eq!(delegate_combine(&mut vm, &module, &[a.clone(), b.clone()]), refused);
+        assert_eq!(delegate_remove(&mut vm, &module, &[a, b]), refused);
     }
 
     /// The bit table in [`widens`] answers exactly the relation it encodes -- the widening .NET

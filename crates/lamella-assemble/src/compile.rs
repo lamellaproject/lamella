@@ -3,6 +3,7 @@
 use crate::debug::LineMap;
 use crate::expr::is_value_type;
 use crate::interop;
+use crate::lambdalower::generic;
 use crate::method::{ConstructorPrologue, EmittedBody, emit_body, max_stack};
 use crate::tokens::Tokens;
 use alloc::boxed::Box;
@@ -45,6 +46,7 @@ use lamella_syntax::span::Span;
 use lamella_token::Token;
 
 pub(crate) mod iterator;
+mod anonymous;
 
 const TYPE_REF: u8 = 0x01;
 const TYPE_DEF: u8 = 0x02;
@@ -85,6 +87,9 @@ fn nested_visibility(modifiers: &[Modifier]) -> u32 {
         0x0000_0002
     } else if modifiers.contains(&Modifier::Protected) && modifiers.contains(&Modifier::Internal) {
         0x0000_0007
+    } else if modifiers.contains(&Modifier::Protected) && modifiers.contains(&Modifier::Private) {
+        // NestedFamANDAssem (ECMA-335 1st ed II.22.1.14, Flags for Types [TypeAttributes]).
+        0x0000_0006
     } else if modifiers.contains(&Modifier::Protected) {
         0x0000_0004
     } else if modifiers.contains(&Modifier::Internal) {
@@ -175,7 +180,7 @@ impl Diagnostic {
             code: diagnostic.code(),
             namespace: diagnostic.namespace(),
             severity: diagnostic.severity(),
-            message: format!("{}", diagnostic.kind),
+            message: lamella_binder::reference::without_private_keys(format!("{}", diagnostic.kind)),
             span: diagnostic.span,
         }
     }
@@ -391,6 +396,7 @@ fn compile_source_on_this_stack(
     let target = options.target;
     let unsafe_option_missing = !options.unsafe_code;
     let embed_pdb = options.embed_pdb;
+    let recovery = (language_version == LanguageVersion::CSharp1).then(|| options.clone());
     let parsed = parse_compilation_unit_with(source, options);
     let parse_diagnostics: Vec<Diagnostic> = parsed
         .diagnostics
@@ -398,8 +404,23 @@ fn compile_source_on_this_stack(
         .map(Diagnostic::from_syntax)
         .collect();
     if parse_diagnostics.iter().any(Diagnostic::is_error) {
+        let mut diagnostics = parse_diagnostics;
+        let sources = [(source, source_path)];
+        if language_version < LanguageVersion::CSharp10
+            && let Some(mut reports) = declaration_gate_diagnostics(
+                alloc::vec![parsed],
+                references,
+                SourceSelection::default(),
+                lamella_binder::BindOptions {
+                    unsafe_option_missing, language_version, compiling_assembly: assembly_name, target,
+                },
+                recovery.as_ref().map(|options| (options, &sources[..])),
+            )
+        {
+            diagnostics = reports.remove(0);
+        }
         return Compilation {
-            diagnostics: parse_diagnostics,
+            diagnostics,
             image: None,
             pdb: None,
             emit_error: None,
@@ -508,7 +529,7 @@ fn compile_with_target(
     target: OutputKind,
 ) -> Compilation {
     let imported = load_references(references, assembly_name);
-    let diagnostics: Vec<Diagnostic> = lamella_binder::bind_compilation_unit_with_reference_model(
+    let (reports, generated) = lamella_binder::program::bind_unit_and_generated_types(
         unit,
         imported.clone(),
         lamella_binder::BindOptions {
@@ -517,10 +538,8 @@ fn compile_with_target(
             compiling_assembly: assembly_name,
             target,
         },
-    )
-    .iter()
-    .map(Diagnostic::from_binder)
-    .collect();
+    );
+    let diagnostics: Vec<Diagnostic> = reports.iter().map(Diagnostic::from_binder).collect();
     let had_error = diagnostics.iter().any(Diagnostic::is_error);
     let units = core::slice::from_ref(unit);
     let Some(program) = ValidatedProgram::from_clean_bind(
@@ -528,6 +547,7 @@ fn compile_with_target(
         references,
         &imported,
         language_version,
+        generated,
         had_error,
     ) else {
         return Compilation {
@@ -594,16 +614,310 @@ pub fn compile_sources_with(
     emit_debug: bool,
     options: LexOptions,
 ) -> MultiCompilation {
+    compile_selected_sources(
+        sources, module_name, assembly_name, references, emit_debug, options,
+        SourceSelection::default(),
+    )
+}
+
+/// Choices the driver makes for the whole compilation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SourceSelection<'a> {
+    /// The qualified name of the type chosen by `/main` for an executable.
+    pub entry_type: Option<&'a str>,
+    /// Each entry names the root of the corresponding reference. An omitted
+    /// entry or a missing name selects the global namespace.
+    pub reference_aliases: &'a [Option<&'a str>],
+}
+
+/// Compiles the same inputs as [`compile_sources_with`] with an explicit selection.
+#[must_use]
+pub fn compile_selected_sources(
+    sources: &[(&str, &str)],
+    module_name: &str,
+    assembly_name: &str,
+    references: &[Assembly],
+    emit_debug: bool,
+    options: LexOptions,
+    selection: SourceSelection<'_>,
+) -> MultiCompilation {
     on_compile_stack(move || {
-        compile_sources_on_this_stack(
+        let conflicts = lamella_binder::reference::aliased_reference_conflicts(
+            references, selection.reference_aliases, options.version,
+        );
+        if !conflicts.is_empty() {
+            let diagnostics = reference_conflict_diagnostics(sources, &options, &conflicts);
+            return MultiCompilation { diagnostics, image: None, pdb: None, emit_error: None };
+        }
+        let recovery = (options.version < LanguageVersion::CSharp10).then(|| options.clone());
+        let mut result = compile_sources_on_this_stack(
             sources,
             module_name,
             assembly_name,
             references,
             emit_debug,
             options,
-        )
+            selection,
+        );
+        // A version error in one file can hide errors in a declaration
+        // in another file. Recover the trees only on a version error.
+        if let Some(options) = recovery
+            && result.diagnostics.iter().flatten().any(|d| d.code == options.version.feature_gate_code())
+            && let Some(reports) = declaration_gate_diagnostics(
+                sources.iter().map(|(text, _)| parse_compilation_unit_with(text, options.clone())).collect(),
+                references,
+                selection,
+                lamella_binder::BindOptions {
+                    unsafe_option_missing: !options.unsafe_code,
+                    language_version: options.version,
+                    compiling_assembly: assembly_name,
+                    target: options.target,
+                },
+                Some((&options, sources)),
+            )
+        {
+            result.diagnostics = reports;
+        }
+        result
     })
+}
+
+// A directive can occur in a compilation unit or in a namespace body
+// (ECMA-334 4th ed 16.3, Extern alias directives).
+fn extern_alias_keywords(unit: &CompilationUnit) -> Vec<Span> {
+    fn collect(usings: &[UsingDirective], members: &[NamespaceMember], spans: &mut Vec<Span>) {
+        use lamella_syntax::ast::{UsingAliasTarget, UsingKind};
+        for using in usings {
+            if let UsingKind::Alias { target: UsingAliasTarget::Extern(keyword), .. } = &using.kind {
+                spans.push(*keyword);
+            }
+        }
+        for member in members {
+            if let NamespaceMember::Namespace(ns) = member {
+                collect(&ns.usings, &ns.members, spans);
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    collect(&unit.usings, &unit.members, &mut spans);
+    spans
+}
+
+// The binder normally checks the version at each extern keyword. A
+// reference conflict prevents binding, so keep those errors here alongside
+// the syntax diagnostics. An unsupported feature matters only if the
+// selected language version allows the program.
+fn reference_conflict_diagnostics(
+    sources: &[(&str, &str)],
+    options: &LexOptions,
+    conflicts: &[BinderDiagnostic],
+) -> Vec<Vec<Diagnostic>> {
+    use lamella_syntax::version::{Feature, FeatureGate};
+    let mut reports = Vec::with_capacity(sources.len());
+    for (text, _) in sources {
+        let parsed = parse_compilation_unit_with(text, options.clone());
+        let mut diagnostics: Vec<_> = parsed.diagnostics.iter().map(Diagnostic::from_syntax).collect();
+        if let Some(FeatureGate::RequiresLaterVersion { feature, required }) =
+            Feature::ExternAlias.gate_against(options.version)
+        {
+            for keyword in extern_alias_keywords(&parsed.unit) {
+                let kind = lamella_binder::DiagnosticKind::FeatureRequiresLaterVersion {
+                    feature: feature.into(),
+                    required: required.into(),
+                    current: options.version,
+                };
+                diagnostics.push(Diagnostic::from_binder(&BinderDiagnostic::new(kind, keyword)));
+            }
+        }
+        reports.push(diagnostics);
+    }
+    let source_error = reports.iter().flatten().any(Diagnostic::is_error);
+    if let Some(first) = reports.first_mut() {
+        first.splice(0..0, conflicts.iter()
+            .filter(|d| !source_error || d.namespace() == CodeNamespace::Cs)
+            .map(Diagnostic::from_binder));
+    }
+    reports
+}
+
+// A type parameter list belongs to the declaration. A type argument
+// list belongs to a use, where an error can prevent binding altogether
+// (ECMA-334 4th ed 25.1, Generic class declarations, and 25.6, Generic
+// methods). The first parameter can follow comments or attributes.
+fn parameter_list_at(member: &NamespaceMember, at: u32) -> bool {
+    let after_name = |name: Span, parameters: &[TypeParameter]| {
+        name.end <= at && parameters.first().is_some_and(|first| at < first.span.start)
+    };
+    match member {
+        NamespaceMember::Namespace(ns) => ns.members.iter().any(|m| parameter_list_at(m, at)),
+        NamespaceMember::Type(ty) => after_name(ty.name_span, &ty.type_parameters)
+            || ty.members.iter().any(|m| match m {
+                Member::Method { name_span, type_parameters, .. } => after_name(*name_span, type_parameters),
+                Member::NestedType(nested) => parameter_list_at(nested, at),
+                _ => false,
+            }),
+        NamespaceMember::Delegate(d) => after_name(d.name_span, &d.type_parameters),
+        NamespaceMember::Enum(_) => false,
+    }
+}
+
+/// After a version error, check complete declarations for conflicts in
+/// extern aliases, static classes, base lists and type parameters (ECMA-334 4th
+/// ed 16.3, Extern alias directives, 16.7, Qualified alias member, 17.1.1.3,
+/// Static classes, 17.1.2.2, Interface implementations, and 25.6,
+/// Generic methods). A syntax error still stops binding and takes
+/// precedence.
+fn declaration_gate_diagnostics(
+    mut parsed: Vec<lamella_syntax::parser::ParsedCompilationUnit>,
+    references: &[Assembly],
+    selection: SourceSelection<'_>,
+    options: lamella_binder::BindOptions<'_>,
+    recovery: Option<(&LexOptions, &[(&str, &str)])>,
+) -> Option<Vec<Vec<Diagnostic>>> {
+    use lamella_syntax::diagnostic::DiagnosticKind;
+    use lamella_syntax::version::Feature;
+    fn directive_gate(d: &SyntaxDiagnostic) -> bool {
+        matches!(d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            if [Feature::UsingStatic, Feature::GlobalUsingDirective, Feature::FileScopedNamespaces]
+                .iter().any(|gate| gate.description() == feature))
+    }
+    fn generic_gate(d: &SyntaxDiagnostic) -> bool {
+        matches!(d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            if feature == Feature::Generics.description())
+    }
+    fn partial_gate(d: &SyntaxDiagnostic) -> bool {
+        matches!(d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            if feature == Feature::PartialTypes.description())
+    }
+    let static_class = parsed.iter().flat_map(|p| &p.diagnostics).any(|d| {
+        matches!(d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+            if feature == Feature::StaticClasses.description())
+    });
+    let generic_only = !static_class && parsed.iter().all(|p| extern_alias_keywords(&p.unit).is_empty());
+    let partial_only = generic_only && !parsed.iter().any(|p| p.diagnostics.iter().any(generic_gate));
+    if partial_only && !parsed.iter().any(|p| p.diagnostics.iter().any(partial_gate)) {
+        return None;
+    }
+    // The C# 1 parser skips type parameter lists. Recover their names
+    // only for binding these failed declarations, so a parameter used in
+    // a signature does not look like an unknown type. Keep the original
+    // diagnostics and bind under the selected language version.
+    if options.language_version == LanguageVersion::CSharp1
+        && let Some((lex, sources)) = recovery
+    {
+        for (p, (text, _)) in parsed.iter_mut().zip(sources) {
+            if p.diagnostics.iter().any(generic_gate) {
+                let mut lex = lex.clone();
+                lex.version = LanguageVersion::CSharp2;
+                p.unit = parse_compilation_unit_with(text, lex).unit;
+            }
+        }
+    }
+    let parameter_gate = |unit: &CompilationUnit, d: &SyntaxDiagnostic| {
+        generic_gate(d) && unit.members.iter().any(|m| parameter_list_at(m, d.span.start))
+    };
+    let recoverable_gate = |unit: &CompilationUnit, d: &SyntaxDiagnostic| {
+        directive_gate(d) || matches!(
+            d.kind, DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+                if feature == Feature::StaticClasses.description() || feature == Feature::PartialTypes.description()
+        ) || parameter_gate(unit, d)
+    };
+    if !parsed.iter().any(|p| p.diagnostics.iter().any(|d| {
+        if partial_only { partial_gate(d) }
+        else if generic_only { parameter_gate(&p.unit, d) }
+        else { recoverable_gate(&p.unit, d) }
+    })) {
+        return None;
+    }
+    let syntax_error = parsed.iter().any(|p| p.diagnostics.iter().any(|d| {
+        d.severity() == Severity::Error && !recoverable_gate(&p.unit, d)
+            && !(static_class && matches!(&d.kind, DiagnosticKind::DuplicateModifier { modifier }
+                if modifier.as_ref() == "static"))
+    }));
+    // An incomplete expression can have a syntax error without a gate
+    // on its type arguments. Keep the original declaration errors then.
+    if generic_only && syntax_error && !parsed.iter().any(|p| p.diagnostics.iter().any(|d| {
+        generic_gate(d) && !parameter_gate(&p.unit, d)
+    })) {
+        return None;
+    }
+    let mut reports: Vec<Vec<_>> = parsed.iter().map(|p| {
+        p.diagnostics.iter().filter(|d| !syntax_error || !recoverable_gate(&p.unit, d))
+            .map(Diagnostic::from_syntax).collect()
+    }).collect();
+    if !syntax_error {
+        let (units, pragmas): (Vec<_>, Vec<_>) =
+            parsed.into_iter().map(|p| (p.unit, p.pragma_warnings)).unzip();
+        let model = selected_reference_model(references, options.compiling_assembly, selection, &units);
+        let bound = lamella_binder::program::bind_compilation_units_with_reference_model(
+            &units, model, options,
+        );
+        for ((report, diagnostics), warnings) in reports.iter_mut().zip(bound).zip(pragmas) {
+            // The version error belongs to a declaration, so withhold body
+            // and emission diagnostics even when binding finds no errors.
+            // The parser locates each declaration at the exact token.
+            report.extend(diagnostics.iter().filter(|d| {
+                let duplicate = matches!(d.kind,
+                    lamella_binder::DiagnosticKind::DuplicateBaseInterface(_)
+                        | lamella_binder::DiagnosticKind::DuplicateExplicitImplementation(_)
+                ) || matches!(&d.kind,
+                    lamella_binder::DiagnosticKind::DuplicateMethod { member, .. }
+                        | lamella_binder::DiagnosticKind::DuplicateMember { member, .. }
+                        if member.contains('.') || &**member == "this"
+                );
+                if partial_only && !duplicate {
+                    return false;
+                }
+                if generic_only && !duplicate && !matches!(
+                    d.kind,
+                    lamella_binder::DiagnosticKind::LocalConflictsWithMethodTypeParameter { .. }
+                        | lamella_binder::DiagnosticKind::TypeParameterNamedLikeType(_)
+                        | lamella_binder::DiagnosticKind::DuplicateTypeParameter(_)
+                        | lamella_binder::DiagnosticKind::TypeParameterHidesOuter { .. }
+                        | lamella_binder::DiagnosticKind::TypeParameterAsBaseClass { .. }
+                        | lamella_binder::DiagnosticKind::InaccessibleConstraint { .. }
+                        | lamella_binder::DiagnosticKind::UnknownConstrainedTypeParameter { .. }
+                        | lamella_binder::DiagnosticKind::DuplicateConstraintClause { .. }
+                        | lamella_binder::DiagnosticKind::DuplicateConstraintType { .. }
+                        | lamella_binder::DiagnosticKind::InvalidConstraintType { .. }
+                        | lamella_binder::DiagnosticKind::DeriveFromSealed { .. }
+                        | lamella_binder::DiagnosticKind::DuplicateMember { .. }
+                ) && !matches!(&d.kind, lamella_binder::DiagnosticKind::AmbiguousMember { first, second }
+                    if first == second
+                ) && !matches!(&d.kind, lamella_binder::DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+                    if feature.as_ref() == Feature::PrivateProtected.description()
+                        || feature.as_ref() == "generic attributes"
+                ) {
+                    return false;
+                }
+                d.phase == lamella_binder::diagnostic::DiagnosticPhase::Declaration
+                    && !matches!(
+                        &d.kind, lamella_binder::DiagnosticKind::FeatureRequiresLaterVersion { feature, .. }
+                            if feature.as_ref() == Feature::Generics.description()
+                                || feature.as_ref() == Feature::StaticClasses.description()
+                    )
+            }).map(Diagnostic::from_binder));
+            *report = without_suppressed_warnings(core::mem::take(report), &warnings);
+        }
+    }
+    Some(reports)
+}
+
+fn selected_reference_model(
+    references: &[Assembly],
+    assembly_name: &str,
+    selection: SourceSelection<'_>,
+    units: &[CompilationUnit],
+) -> Model {
+    let mut model = if selection.reference_aliases.iter().any(Option::is_some) {
+        lamella_binder::reference::load_scoped_references(
+            references, assembly_name, selection.reference_aliases, units,
+        )
+    } else {
+        load_references(references, assembly_name)
+    };
+    model.set_entry_request(selection.entry_type);
+    model
 }
 
 fn compile_sources_on_this_stack(
@@ -613,6 +927,7 @@ fn compile_sources_on_this_stack(
     references: &[Assembly],
     emit_debug: bool,
     options: LexOptions,
+    selection: SourceSelection<'_>,
 ) -> MultiCompilation {
     let mut diagnostics: Vec<Vec<Diagnostic>> = Vec::with_capacity(sources.len());
     let mut units: Vec<CompilationUnit> = Vec::with_capacity(sources.len());
@@ -645,20 +960,18 @@ fn compile_sources_on_this_stack(
         };
     }
     let mut any_error = false;
-    let imported = load_references(references, assembly_name);
-    for (per_unit, unit_diagnostics) in diagnostics
-        .iter_mut()
-        .zip(lamella_binder::bind_compilation_units_with_reference_model(
-            &units,
-            imported.clone(),
-            lamella_binder::BindOptions {
-                unsafe_option_missing,
-                language_version,
-                compiling_assembly: assembly_name,
-                target,
-            },
-        ))
-    {
+    let imported = selected_reference_model(references, assembly_name, selection, &units);
+    let (reports, generated) = lamella_binder::program::bind_units_and_generated_types(
+        &units,
+        imported.clone(),
+        lamella_binder::BindOptions {
+            unsafe_option_missing,
+            language_version,
+            compiling_assembly: assembly_name,
+            target,
+        },
+    );
+    for (per_unit, unit_diagnostics) in diagnostics.iter_mut().zip(reports) {
         let bound: Vec<Diagnostic> =
             unit_diagnostics.iter().map(Diagnostic::from_binder).collect();
         any_error |= bound.iter().any(Diagnostic::is_error);
@@ -674,6 +987,7 @@ fn compile_sources_on_this_stack(
         references,
         &imported,
         language_version,
+        generated,
         any_error,
     ) else {
         return MultiCompilation {
@@ -746,6 +1060,7 @@ struct ValidatedProgram<'a, 'r> {
     /// assembly name being built): what emission resolves against.
     imported: &'a Model,
     language_version: LanguageVersion,
+    generated: lamella_binder::symbols::GeneratedTypes,
 }
 
 impl<'a, 'r> ValidatedProgram<'a, 'r> {
@@ -758,6 +1073,7 @@ impl<'a, 'r> ValidatedProgram<'a, 'r> {
         references: &'a [Assembly<'r>],
         imported: &'a Model,
         language_version: LanguageVersion,
+        generated: lamella_binder::symbols::GeneratedTypes,
         had_error: bool,
     ) -> Option<Self> {
         (!had_error).then_some(ValidatedProgram {
@@ -765,6 +1081,7 @@ impl<'a, 'r> ValidatedProgram<'a, 'r> {
             references,
             imported,
             language_version,
+            generated,
         })
     }
 }
@@ -848,7 +1165,11 @@ fn build_image(
         mut tokens,
         entry_point,
     } = source;
-    let entry_point = tokens.top_level_entry_point.or(entry_point);
+    let entry_point = if binder.model().entry_request().is_some() {
+        Some(entry_point.ok_or(crate::EmitError::Unsupported("missing selected entry point"))?)
+    } else {
+        tokens.top_level_entry_point.or(entry_point)
+    };
     let pending_async = core::mem::take(&mut tokens.pending_async);
     for pending in pending_async {
         emit_async_machine(&mut image, &mut binder, &mut tokens, pending)?;
@@ -857,6 +1178,7 @@ fn build_image(
     emit_by_ref_like_attributes(&mut image, binder.model(), &mut tokens);
     emit_is_readonly_attribute(&mut image, binder.model(), &mut tokens);
     emit_is_unmanaged_attributes(&mut image, binder.model(), &mut tokens);
+    emit_extension_markers(&mut image, &mut tokens)?;
     // Each global attribute uses the imports of the file that declares it
     // (ECMA-334 2nd ed 16.1, Compilation units). Its class can be defined in a later file.
     for (index, unit) in units.iter().enumerate().filter(|(_, unit)| !unit.global_attributes.is_empty()) {
@@ -901,7 +1223,8 @@ fn emit_source_types(
 ) -> Result<SourceTypes, crate::EmitError> {
     let units = program.units;
     let references = program.references;
-    let model = reference_model(units, program.imported, program.language_version);
+    let mut model = reference_model(units, program.imported, program.language_version);
+    model.install_generated_types(&program.generated);
     let mut binder = Binder::with_model(model);
     binder.set_language_version(program.language_version);
     let mut tokens = assign_tokens(units, &mut binder, partials, synthesized);
@@ -944,6 +1267,7 @@ fn emit_source_types(
             partials,
         )?;
     }
+    anonymous::emit_generated_types(&program.generated, &mut image, &mut tokens, object)?;
     Ok(SourceTypes {
         image,
         binder,
@@ -1017,6 +1341,12 @@ fn emit_exception_base_chains(image: &mut ImageBuilder, model: &Model, tokens: &
     }
 }
 
+/// The binder adds a private key to distinguish types from different
+/// references. Only lookup uses that key.
+fn metadata_type_namespace(namespace: &str) -> &str {
+    lamella_binder::reference::unscoped_namespace(namespace).unwrap_or(namespace)
+}
+
 /// The base-chain tag vector for an exception type -- `[tag(E), tag(base(E)), ...,
 /// tag(System.Exception)]`, leaf first -- or `None` if `symbol` does not derive from
 /// `System.Exception` per the model. Tags are by name, matching `Assembly::exception_tag`.
@@ -1025,7 +1355,8 @@ fn exception_base_chain_tags(model: &Model, symbol: &TypeSymbol) -> Option<Vec<u
     let mut current = symbol.clone();
     loop {
         let (namespace, name) = split_type_name(&current)?;
-        chain.push(exception_tag_for_name(&namespace, &name));
+        let namespace = metadata_type_namespace(&namespace);
+        chain.push(exception_tag_for_name(namespace, &name));
         if namespace == "System" && name == "Exception" {
             return Some(chain);
         }
@@ -1317,6 +1648,10 @@ fn emit_bound_attribute(
         }
     }
     let parameters = bound.constructor.parameters.clone();
+    // A constructor on a constructed attribute class needs a MemberRef
+    // even in this module. Its parent carries the type arguments and its
+    // signature keeps the definition's parameters (ECMA-335 3rd ed II.9.8,
+    // Signatures and binding).
     if tokens.method(&bound.class, ".ctor", &parameters).is_none() {
         let constructor_ref = lamella_binder::MethodReference {
             declaring_type: bound.class.clone(),
@@ -1326,7 +1661,7 @@ fn emit_bound_attribute(
             is_static: false,
             is_vararg: false,
             instantiation: None,
-            declaring_instantiation: None,
+            declaring_instantiation: binder.declaring_instantiation_of(&bound.class, ".ctor", &parameters),
         };
         mint_member_ref(&constructor_ref, image, tokens);
     }
@@ -1334,6 +1669,9 @@ fn emit_bound_attribute(
         return;
     };
     image.add_custom_attribute(parent, constructor, &blob);
+    if parent.table() == lamella_metadata::tables::table::GENERIC_PARAM {
+        tokens.parameter_attributes.entry(parent).or_default().push((constructor, blob));
+    }
 }
 
 /// Writes one attribute argument's value into a blob (II.23.3), held at `ty`, the type of the
@@ -1348,7 +1686,7 @@ fn encode_attribute_value(
     ty: &TypeSymbol,
     blob: &mut Vec<u8>,
 ) -> Option<()> {
-    let ty = binder.resolve_type(ty);
+    let ty = binder.declared_type(ty);
     match value {
         AttributeValue::Array(None) => blob.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()),
         AttributeValue::Array(Some(elements)) => {
@@ -1362,7 +1700,7 @@ fn encode_attribute_value(
             }
         }
         AttributeValue::Type(target) => {
-            let name = attribute_reflection_type_name(binder.model(), &binder.resolve_type(target))?;
+            let name = attribute_reflection_type_name(binder.model(), &binder.declared_type(target), None)?;
             encode_ser_string(&name, blob);
         }
         AttributeValue::Boxed(own, inner) => {
@@ -1374,12 +1712,16 @@ fn encode_attribute_value(
     Some(())
 }
 
-/// The type name an attribute stores for a System.Type argument (ECMA-334 2nd ed 24.2,
-/// Attribute specification). A referenced type can name its assembly after the full
-/// type name (ECMA-335 2nd ed II.22.3, Custom Attributes).
-fn attribute_reflection_type_name(model: &Model, ty: &TypeSymbol) -> Option<String> {
+/// Write the assembly after the full name of the type. A reader can
+/// resolve a name in the current assembly or the core library without
+/// that suffix (ECMA-335 1st ed II.22.3, Custom Attributes).
+fn attribute_reflection_type_name(
+    model: &Model,
+    ty: &TypeSymbol,
+    implicit_assembly: Option<&str>,
+) -> Option<String> {
     let (mut name, assembly) = attribute_type_name_parts(model, ty)?;
-    if let Some(assembly) = assembly {
+    if let Some(assembly) = assembly && Some(assembly) != implicit_assembly {
         name.push_str(", ");
         name.push_str(assembly);
     }
@@ -1401,7 +1743,7 @@ fn attribute_type_name_parts<'a>(model: &'a Model, ty: &TypeSymbol) -> Option<(S
                 let (outer, _) = attribute_type_name_parts(model, &parent)?;
                 alloc::format!("{outer}+{name}")
             } else {
-                joined_name(&namespace, &name)
+                joined_name(metadata_type_namespace(&namespace), &name)
             };
             Some((full, info.and_then(|info| info.assembly.as_deref())))
         }
@@ -1414,7 +1756,7 @@ fn attribute_type_name_parts<'a>(model: &'a Model, ty: &TypeSymbol) -> Option<(S
                     name.push(',');
                 }
                 name.push('[');
-                name.push_str(&attribute_reflection_type_name(model, argument)?);
+                name.push_str(&attribute_reflection_type_name(model, argument, None)?);
                 name.push(']');
             }
             name.push(']');
@@ -1485,12 +1827,11 @@ fn encode_attribute_constant(
     Some(())
 }
 
-/// Writes the `FieldOrPropType` of a value whose type the blob states (II.23.3) -- a named
-/// argument's member, or a value given to an `object`: a primitive's element-type code, `0x50` for
-/// `System.Type`, `0x51` for `object`, `0x55` and the name for an enum, and `0x1D` then the
-/// element's for a single-dimensional array.
+/// Write the type of a named or boxed value (ECMA-335 1st ed II.22.3,
+/// Custom Attributes). For an enum the reader needs its name after
+/// the type tag (ECMA-335 3rd ed II.23.3, Custom attributes).
 fn encode_field_or_prop_type(binder: &Binder, ty: &TypeSymbol, blob: &mut Vec<u8>) -> Option<()> {
-    let ty = binder.resolve_type(ty);
+    let ty = binder.declared_type(ty);
     if let TypeSymbol::Array { element, rank: 1 } = &ty {
         blob.push(0x1D);
         return encode_field_or_prop_type(binder, element, blob);
@@ -1513,7 +1854,9 @@ fn encode_field_or_prop_type(binder: &Binder, ty: &TypeSymbol, blob: &mut Vec<u8
         .is_some_and(|info| info.kind == lamella_binder::TypeKind::Enum)
     {
         blob.push(0x55);
-        encode_ser_string(&type_name(&ty), blob);
+        let model = binder.model();
+        let core = model.get("System", "Object").and_then(|info| info.assembly.as_deref());
+        encode_ser_string(&attribute_reflection_type_name(model, &ty, core)?, blob);
         return Some(());
     }
     None
@@ -1539,21 +1882,22 @@ fn primitive_element_code(special: SpecialType) -> Option<u8> {
     })
 }
 
-/// Whether a static `Main` has a valid entry-point signature (10.1): return type `void` or `int`,
-/// and either no parameters or a single `string[]` parameter. Distinguishes the real entry point
-/// from an unrelated overload such as `Main(int)`.
-fn is_entry_point_signature(parameters: &[Parameter], return_type: &TypeRef) -> bool {
-    let ret = bind_type(return_type);
-    let ret_ok = ret.is_void() || matches!(ret, TypeSymbol::Special(SpecialType::Int32));
-    let params_ok = match parameters {
-        [] => true,
-        [only] => matches!(
-            bind_type(&only.ty),
-            TypeSymbol::Array { element, rank: 1 } if matches!(*element, TypeSymbol::Special(SpecialType::String))
-        ),
-        _ => false,
-    };
-    ret_ok && params_ok
+/// Resolve aliases in the declaring file before choosing the token for Main
+/// (ECMA-334 2nd ed 10.1, Application startup).
+fn is_entry_point_signature(
+    binder: &Binder,
+    enclosing: &TypeSymbol,
+    parameters: &[Parameter],
+    return_type: &TypeRef,
+    is_vararg: bool,
+) -> bool {
+    if !binder.model().entry_type_matches(enclosing) || parameters.len() > 1 || is_vararg {
+        return false;
+    }
+    let parameter = parameters.first().map(|p| binder.canonicalize(&parameter_symbol(p)));
+    lamella_binder::symbols::entry_point_signature(
+        &binder.canonicalize(&bind_type(return_type)), parameter.as_slice(),
+    )
 }
 
 /// A type's `namespace.name` (or bare `name` in the global namespace).
@@ -1772,6 +2116,7 @@ pub(crate) fn build_submission_delta(
     return_type: &TypeSymbol,
     type_members: &[NamespaceMember],
     model: &Model,
+    generated_owners: &[Box<str>],
     language_version: LanguageVersion,
     module_name: &str,
     assembly_name: &str,
@@ -1786,7 +2131,8 @@ pub(crate) fn build_submission_delta(
         }
         let mut image = ImageBuilder::new(module_name, assembly_name);
         register_external_type_scopes(model, &mut image);
-        if type_members.is_empty() {
+        let generated = anonymous::submission_definitions(model, generated_owners, &mut image);
+        if type_members.is_empty() && generated.is_empty() {
             return Ok((image, tokens, None));
         }
         tokens.expect_instance_rows(synthesized);
@@ -1808,6 +2154,9 @@ pub(crate) fn build_submission_delta(
             "",
             &partials,
         );
+        anonymous::reserve_generated_types(
+            model, generated, &mut tokens, &mut next_type, &mut next_field, &mut next_method,
+        );
         let mut entry_point = None;
         emit_namespace(
             &mut image,
@@ -1821,6 +2170,7 @@ pub(crate) fn build_submission_delta(
             None,
             &partials,
         )?;
+        anonymous::emit_generated_types(generated, &mut image, &mut tokens, object)?;
         Ok::<_, crate::EmitError>((image, tokens, Some(binder)))
     };
     let (mut image, mut tokens, mut binder) = emit_types(crate::tokens::InstanceRows::new())?;
@@ -2003,13 +2353,21 @@ fn emit_namespace(
                 )?;
             }
             NamespaceMember::Delegate(declaration) => {
-                let entered = binder.enter_type_signature(&declared_delegate_symbol(namespace, declaration));
-                let emitted = emit_delegate(image, binder, tokens, namespace, declaration);
+                let declaring = declared_delegate_symbol(namespace, declaration);
+                let entered = binder.enter_type_signature(&declaring);
+                let emitted = emit_delegate(image, binder, tokens, namespace, declaration).and_then(|()| {
+                    emit_declared_type_parameter_attributes(
+                        image, binder, tokens, &declaring, &declaration.type_parameters, true,
+                    )
+                });
                 binder.exit_type_parameters(entered);
                 emitted?;
             }
             NamespaceMember::Enum(declaration) => {
                 emit_enum(image, binder, tokens, namespace, declaration)?;
+                emit_declared_type_parameter_attributes(
+                    image, binder, tokens, &named_symbol(namespace, &declaration.name), &[], true,
+                )?;
             }
         }
     }
@@ -2053,7 +2411,77 @@ fn emit_nested_types(
                     partials,
                 )?;
             }
+        } else if let Member::Field { buffer: Some(_), declarators, .. } = member {
+            let owner = type_symbol_from_dotted(enclosing_full);
+            for declarator in declarators {
+                emit_buffer_storage(image, binder, tokens, &owner, &declarator.name)?;
+            }
         }
+    }
+    Ok(())
+}
+
+/// Reservation and emission use the same nested definition even when the
+/// field signature instantiates it with the enclosing type's parameters.
+fn buffer_definition(
+    model: &Model,
+    owner: &TypeSymbol,
+    name: &str,
+) -> Option<(TypeSymbol, lamella_binder::symbols::FixedBufferInfo)> {
+    let (storage, layout) = model.buffer_info_for_field(owner, name)?;
+    let definition = match storage {
+        TypeSymbol::Instantiation { definition, arguments } => {
+            definition_symbol(&definition, arguments.len())
+        }
+        _ => storage,
+    };
+    Some((definition, layout))
+}
+
+/// The first element sets the alignment. The declared size includes all the
+/// elements in sequence (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+fn emit_buffer_storage(
+    image: &mut ImageBuilder,
+    binder: &Binder,
+    tokens: &mut Tokens,
+    owner: &TypeSymbol,
+    name: &str,
+) -> Result<(), crate::EmitError> {
+    let model = binder.model();
+    let Some((definition, layout)) = buffer_definition(model, owner, name) else {
+        return Err(crate::EmitError::Unsupported("missing fixed-size buffer layout"));
+    };
+    let Some(enclosing) = tokens.type_token(owner) else {
+        return Err(crate::EmitError::Unsupported("missing fixed-size buffer owner"));
+    };
+    let Some(info) = model.get_by_symbol(&definition) else {
+        return Err(crate::EmitError::Unsupported("missing fixed-size buffer definition"));
+    };
+    let base = system_base(image, tokens, "ValueType");
+    let flags = (PUBLIC_STRUCT & !0x0000_0007)
+        | type_visibility(&[Modifier::Public], true)
+        | TYPE_BEFORE_FIELD_INIT;
+    let ty = image.add_type("", &info.name, base, flags);
+    image.add_nested_class(ty, enclosing);
+    image.add_class_layout(ty, 0, layout.byte_size);
+    emit_generic_parameters(
+        image,
+        tokens,
+        ty,
+        &type_parameter_names(binder, &definition),
+        &info.type_parameter_constraints,
+    );
+    for marker in ["CompilerGeneratedAttribute", "UnsafeValueTypeAttribute"] {
+        if let Some(ctor) = buffer_attribute_ctor(image, model, tokens, marker, &[]) {
+            image.add_custom_attribute(ty, ctor, &[1, 0, 0, 0]);
+        }
+    }
+    let signature = field_signature(&type_sig(tokens, &TypeSymbol::Special(layout.element))?);
+    let first = image.add_field("FixedElementField", &signature, FIELD_PUBLIC);
+    if tokens.type_token(&definition) != Some(ty)
+        || tokens.field(&definition, "FixedElementField") != Some(first)
+    {
+        return Err(crate::EmitError::Unsupported("fixed-size buffer rows out of order"));
     }
     Ok(())
 }
@@ -2160,6 +2588,7 @@ fn emit_generic_parameters(
             }
         }
         let param_token = image.add_generic_param(owner, number as u16, flags, parameter);
+        tokens.generic_parameters.entry(owner).or_default().push(param_token);
         let Some(written) = written else {
             continue;
         };
@@ -2178,6 +2607,88 @@ fn emit_generic_parameters(
             }
         }
     }
+}
+
+/// Each partial declaration supplies its own sections. Only the first part copies
+/// the enclosing parameters, whose attributes are already complete at this point.
+fn emit_declared_type_parameter_attributes(
+    image: &mut ImageBuilder,
+    binder: &mut Binder,
+    tokens: &mut Tokens,
+    declaring: &TypeSymbol,
+    parameters: &[TypeParameter],
+    first: bool,
+) -> Result<(), crate::EmitError> {
+    if (!first || tokens.parameter_attributes.is_empty())
+        && parameters.iter().all(|p| p.attributes.is_empty())
+    {
+        return Ok(());
+    }
+    let owner = tokens.type_token(declaring)
+        .ok_or(crate::EmitError::Unsupported("a type parameter with no declaring type token"))?;
+    if first && !tokens.parameter_attributes.is_empty() {
+        copy_enclosing_parameter_attributes(image, binder, tokens, declaring, owner);
+    }
+    binder.with_type_header_access(declaring, |binder| {
+        emit_type_parameter_attributes(image, binder, tokens, declaring, owner, parameters)
+    })?;
+    Ok(())
+}
+
+/// The enclosing parameters occupy the first positions on the nested type
+/// (ECMA-335 3rd ed I.10.7.1, Nested type parameter re-declaration). Reuse the
+/// constructor and arguments from the original file. Its conditional symbols
+/// determine which attributes are included (ECMA-334 4th ed 24.4.2.2,
+/// Conditional attribute classes).
+fn copy_enclosing_parameter_attributes(
+    image: &mut ImageBuilder,
+    binder: &Binder,
+    tokens: &mut Tokens,
+    declaring: &TypeSymbol,
+    owner: Token,
+) {
+    let Some(info) = binder.model().get_by_symbol(declaring) else { return };
+    let Some(name) = &info.enclosing else { return };
+    let Some(outer) = tokens.type_token(&type_symbol_from_dotted(name)) else { return };
+    let Some(source) = tokens.generic_parameters.get(&outer) else { return };
+    let Some(target) = tokens.generic_parameters.get(&owner) else { return };
+    for (from, &to) in source.iter().zip(target) {
+        if let Some(attributes) = tokens.parameter_attributes.get(from).cloned() {
+            for (constructor, blob) in &attributes {
+                image.add_custom_attribute(to, *constructor, blob);
+            }
+            tokens.parameter_attributes.insert(to, attributes);
+        }
+    }
+}
+
+/// An attribute on a type parameter belongs to that parameter's GenericParam
+/// row (ECMA-334 4th ed 24.3.1, Compilation of an attribute, and ECMA-335
+/// 3rd ed II.22.20, GenericParam). The written parameters follow any that
+/// the enclosing type contributes.
+fn emit_type_parameter_attributes(
+    image: &mut ImageBuilder,
+    binder: &mut Binder,
+    tokens: &mut Tokens,
+    enclosing: &TypeSymbol,
+    owner: Token,
+    parameters: &[TypeParameter],
+) -> Result<Token, crate::EmitError> {
+    if parameters.iter().all(|p| p.attributes.is_empty()) {
+        return Ok(owner);
+    }
+    let start = tokens.generic_parameters.get(&owner)
+        .and_then(|rows| rows.len().checked_sub(parameters.len()))
+        .ok_or(crate::EmitError::Unsupported("a type parameter with no metadata row"))?;
+    for (index, parameter) in parameters.iter().enumerate() {
+        let parent = tokens.generic_parameters[&owner][start + index];
+        for section in &parameter.attributes {
+            for attribute in &section.attributes {
+                emit_one_attribute(image, binder, tokens, Some(enclosing), parent, attribute);
+            }
+        }
+    }
+    Ok(owner)
 }
 
 /// The token of the `GenericParamConstraint` row an `unmanaged` constraint is written with:
@@ -2346,17 +2857,10 @@ fn emit_interface(
                 attach_is_readonly(tokens, property);
             }
             if getter.is_some() {
-                let signature =
-                    method_signature(true, &[], &bodyless_return_sig(ty, element.clone(), image, tokens));
-                let token = image.add_abstract_method(
-                    &accessor_name("get_", name),
-                    &signature,
-                    IFACE_METHOD_FLAGS | SPECIAL_NAME,
-                    &[],
+                let token = emit_bodyless_getter(
+                    image, tokens, &accessor_name("get_", name), IFACE_METHOD_FLAGS | SPECIAL_NAME,
+                    ty, &property_sig, &[], &[],
                 );
-                if is_readonly_ref(ty) {
-                    mark_readonly_return(image, tokens, token);
-                }
                 image.add_method_semantics(SEMANTICS_GETTER, token, property);
             }
             if let Some(setter) = setter {
@@ -2384,23 +2888,27 @@ fn emit_interface(
         {
             let name = indexer_name(attributes);
             let element = type_sig(tokens, &binder.canonicalize(&bind_type(ty)))?;
-            let indices: Vec<TypeSig> = parameters
-                .iter()
-                .map(|parameter| {
-                    type_sig(tokens, &binder.canonicalize(&bind_type(&parameter.ty)))
-                })
-                .collect::<Result<_, _>>()?;
+            let property_sig = bodyless_return_sig(ty, element.clone(), image, tokens);
+            let indices = declared_parameter_sigs(image, binder, tokens, parameters, IFACE_METHOD_FLAGS)?;
+            let has_inputs = parameters.iter().any(|p| p.modifier == Some(ParameterModifier::In));
             let property =
-                image.add_property(&name, &property_signature(true, &indices, &element), 0);
+                image.add_property(&name, &property_signature(true, &indices, &property_sig), 0);
+            if is_readonly_ref(ty) {
+                attach_is_readonly(tokens, property);
+            }
             emit_indexer_attributes(image, binder, tokens, &enclosing, property, attributes);
             if getter.is_some() {
-                let signature = method_signature(true, &indices, &element);
-                let token = image.add_abstract_method(
-                    &accessor_name("get_", &name),
-                    &signature,
-                    IFACE_METHOD_FLAGS | SPECIAL_NAME,
-                    &parameter_names(parameters),
+                let token = emit_bodyless_getter(
+                    image, tokens, &accessor_name("get_", &name), IFACE_METHOD_FLAGS | SPECIAL_NAME,
+                    ty, &property_sig, &indices, &parameter_names(parameters),
                 );
+                if has_inputs {
+                    emit_declared_parameter_metadata(
+                        image, binder, tokens, &enclosing, token,
+                        DeclaredMember::plain(&lamella_binder::declared_indexer_accessor_name("get_", None)),
+                        parameters,
+                    );
+                }
                 image.add_method_semantics(SEMANTICS_GETTER, token, property);
             }
             if let Some(setter) = setter {
@@ -2416,6 +2924,18 @@ fn emit_interface(
                     IFACE_METHOD_FLAGS | SPECIAL_NAME,
                     &names,
                 );
+                if has_inputs {
+                    let element_ty = binder.canonicalize(&bind_type(ty));
+                    emit_declared_parameter_metadata(
+                        image, binder, tokens, &enclosing, token,
+                        DeclaredMember {
+                            name: &lamella_binder::declared_indexer_accessor_name("set_", None),
+                            type_parameter_count: 0,
+                            trailing: Some(&element_ty),
+                        },
+                        parameters,
+                    );
+                }
                 emit_value_accessor_attributes(image, binder, tokens, &enclosing, token, &setter.attributes);
                 image.add_method_semantics(SEMANTICS_SETTER, token, property);
             }
@@ -2549,6 +3069,9 @@ fn emit_delegate(
                 tokens,
                 &binder.canonicalize(&bind_type(&parameter.ty)),
             )?;
+            if parameter.modifier == Some(ParameterModifier::In) {
+                return Ok(input_signature(image, tokens, base, ParamPassing::In, DELEGATE_INVOKE_FLAGS));
+            }
             Ok(
                 if matches!(
                     parameter.modifier,
@@ -2583,6 +3106,29 @@ fn emit_delegate(
         &declaration.parameters,
     );
     Ok(())
+}
+
+/// A nested enum redeclares the enclosing parameters in order. Each literal
+/// names the enum instantiated with those same slots (ECMA-335 3rd ed
+/// I.10.7.1, Nested type parameter re-declaration, and II.9.4, Instantiating
+/// generic types).
+fn emit_enum_parameters(
+    image: &mut ImageBuilder,
+    binder: &Binder,
+    tokens: &mut Tokens,
+    ty: &TypeSymbol,
+    token: Token,
+) -> TypeSig {
+    let names = type_parameter_names(binder, ty);
+    let definition = TypeSig::ValueType(token);
+    if names.is_empty() {
+        return definition;
+    }
+    emit_generic_parameters(image, tokens, token, &names, &declared_constraints(binder, ty));
+    TypeSig::GenericInst {
+        definition: Box::new(definition),
+        arguments: (0..names.len() as u32).map(TypeSig::Var).collect(),
+    }
 }
 
 /// Emits an enum as a `TypeDef` extending `System.Enum`: a `value__` instance field
@@ -2625,7 +3171,8 @@ fn emit_enum(
     emit_attributes(image, binder, tokens, &enum_ty, enum_type_token, &declaration.attributes);
     let value_field_sig = field_signature(&type_sig(tokens, &underlying)?);
     image.add_field("value__", &value_field_sig, ENUM_VALUE_FIELD_FLAGS);
-    let member_field_sig = field_signature(&TypeSig::ValueType(enum_token));
+    let member_type = emit_enum_parameters(image, binder, tokens, &enum_ty, enum_token);
+    let member_field_sig = field_signature(&member_type);
     let values: Vec<i64> = binder
         .model()
         .get_by_symbol(&enum_ty)
@@ -2800,7 +3347,7 @@ fn base_class_ctor(
     } else if let Some(token) = tokens.method(base_class, ".ctor", &[]) {
         return token;
     } else if let Some((namespace, name)) = split_type_name(base_class) {
-        let parent = image.type_ref(&namespace, &name);
+        let parent = scoped_type_ref(image, tokens, &namespace, &name);
         return image.member_ref(parent, ".ctor", &method_signature(true, &[], &TypeSig::Void));
     }
     object_base_ctor(image, tokens)
@@ -2824,7 +3371,7 @@ fn base_type_token(
     }
     tokens
         .type_token(ty)
-        .or_else(|| split_type_name(ty).map(|(namespace, name)| image.type_ref(&namespace, &name)))
+        .or_else(|| split_type_name(ty).map(|(namespace, name)| scoped_type_ref(image, tokens, &namespace, &name)))
 }
 
 /// Resolves the implicit base call through the binder, which selects the base constructor for
@@ -2898,10 +3445,10 @@ fn constructor_chain_token(
     let key = if method.is_vararg {
         crate::expr::vararg_lookup_params(&method.parameters, &[])
     } else {
-        method.parameters.clone()
+        crate::expr::reference_lookup_params(method)
     };
     tokens.method(&method.declaring_type, ".ctor", &key).or_else(|| {
-        mint_member_ref(method, image, tokens);
+        mint_reference(method, image, tokens);
         tokens.method(&method.declaring_type, ".ctor", &key)
     })
 }
@@ -2941,7 +3488,7 @@ fn emit_type(
 ) -> Result<(), crate::EmitError> {
     let declaring = declared_type_symbol(namespace, declaration);
     let entered = binder.enter_type_signature(&declaring);
-    let outer = binder.replace_current_type(Some(declaring));
+    let outer = binder.replace_current_type(Some(declaring.clone()));
     let emitted = emit_type_inner(
         image,
         binder,
@@ -2954,7 +3501,11 @@ fn emit_type(
         continuation,
         later,
         partials,
-    );
+    ).and_then(|()| {
+        emit_declared_type_parameter_attributes(
+            image, binder, tokens, &declaring, &declaration.type_parameters, continuation.is_none(),
+        )
+    });
     binder.replace_current_type(outer);
     binder.exit_type_parameters(entered);
     emitted
@@ -3147,12 +3698,19 @@ fn record_part_ordinals(
     ordinal
 }
 
+// The body keeps the passing mode separate. A method key includes it.
+// Both need the same receiver type that the binder used for the call.
+fn parameter_value_type(binder: &Binder, parameter: &Parameter) -> TypeSymbol {
+    binder.canonicalize_parameter_type(&bind_type(&parameter.ty), parameter.receiver.is_some())
+}
+
+fn declared_parameter_symbol(binder: &Binder, parameter: &Parameter) -> TypeSymbol {
+    binder.canonicalize_parameter_type(&parameter_symbol(parameter), parameter.receiver.is_some())
+}
+
 /// A member's parameter symbols, bound the way emission binds them, for an ordinal key.
 fn ordinal_params(binder: &mut Binder, parameters: &[Parameter]) -> Vec<TypeSymbol> {
-    parameters
-        .iter()
-        .map(|parameter| binder.canonicalize(&bind_type(&parameter.ty)))
-        .collect()
+    parameters.iter().map(|parameter| parameter_value_type(binder, parameter)).collect()
 }
 
 fn emit_type_inner(
@@ -3450,7 +4008,7 @@ fn emit_type_inner(
                 declaration,
                 type_parts,
                 debug,
-                static_field_initializer_statements,
+                |binder, part| static_field_initializer_statements(binder, &enclosing, part),
             );
             match type_parts {
                 Some(parts) => {
@@ -3543,7 +4101,7 @@ fn emit_type_inner(
                     && modifiers.contains(&Modifier::Static)
                     && own_parameters.is_empty()
                     && type_parameters.is_empty()
-                    && is_entry_point_signature(parameters, return_type)
+                    && is_entry_point_signature(binder, &enclosing, parameters, return_type, *is_vararg)
                 {
                     *entry_point = Some(token);
                 }
@@ -3956,6 +4514,7 @@ fn closure_method_parameters(
             match site.parameter_modes.get(index) {
                 Some(ParameterMode::Ref) => ParamPassing::Ref,
                 Some(ParameterMode::Out) => ParamPassing::Out,
+                Some(ParameterMode::In) => ParamPassing::In,
                 _ => ParamPassing::ByValue,
             }
         })
@@ -3973,7 +4532,14 @@ fn closure_method_parameters(
 /// for an environment -- csc writes none, measured (ilspy shows the slot as `''`).
 fn closure_parameter_rows(site: &crate::lambdalower::LoweredLambda) -> Vec<ParamRow> {
     let (_, passing) = closure_method_parameters(site);
-    bound_parameter_names(&site.parameters, &passing)
+    let mut rows = bound_parameter_names(&site.parameters, &passing);
+    for row in &mut rows {
+        let name = lamella_binder::bound::lambda_parameter_name(&row.name);
+        if name != &*row.name {
+            row.name = name.into();
+        }
+    }
+    rows
 }
 
 /// Mints the references a synthesized closure method's signature names -- an instantiation of an
@@ -4036,7 +4602,7 @@ fn emit_local_function_parameter_metadata(
         if let Some((element, value)) = constant_row(binder.model(), ty, literal) {
             flags |= PARAM_HAS_DEFAULT;
             image.add_constant(param, element, &value);
-        } else if matches!(ty, TypeSymbol::Special(SpecialType::Decimal)) {
+        } else if is_decimal_or_nullable(ty) {
             emit_decimal_parameter_attribute(image, tokens, literal, param);
         }
         image.set_param_flags(param, flags);
@@ -4235,6 +4801,8 @@ fn emit_custom_event(
             image, binder, tokens, enclosing, &[], &[], &method_name, &void, &params, &[], body, is_static,
             false, false, flags, None, debug,
         )?;
+        mark_readonly_member(binder, tokens, enclosing, token,
+            !is_static && lamella_binder::declaration::is_readonly_accessor(modifiers, declaration, false));
         emit_value_accessor_attributes(image, binder, tokens, enclosing, token, &declaration.attributes);
         if let Some(interface) = explicit_interface {
             emit_explicit_interface_impl(
@@ -4314,6 +4882,28 @@ fn event_accessor_body(field: &str, operator: AssignmentOperator) -> Stmt {
     )
 }
 
+/// The pre-pass reserves a variable argument method under its fixed
+/// parameters followed by the argument list marker. Check the reserved
+/// row so a neighboring overload keeps its own calling convention
+/// (ECMA-335 1st ed II.22.2.1, MethodDefSig).
+fn bodyless_input_vararg(
+    image: &ImageBuilder,
+    binder: &Binder,
+    tokens: &Tokens,
+    enclosing: &TypeSymbol,
+    name: &str,
+    parameters: &[Parameter],
+) -> bool {
+    if !parameters.iter().any(|p| p.modifier == Some(ParameterModifier::In)) {
+        return false;
+    }
+    let mut key: Vec<_> = parameters.iter()
+        .map(|p| binder.canonicalize(&parameter_symbol(p)))
+        .collect();
+    key.push(crate::expr::arglist_marker_symbol());
+    tokens.method(enclosing, name, &key) == Some(Token::new(METHOD_DEF, image.method_count() + 1))
+}
+
 /// Emits a bodyless method with its signature, the generic parameters it declares and the
 /// attribute sections it is given.
 #[allow(clippy::too_many_arguments)]
@@ -4331,23 +4921,32 @@ fn emit_bodyless_method(
     attributes: &[AttributeSection],
 ) -> Result<Token, crate::EmitError> {
     let entered = binder.enter_type_parameters(type_parameters, constraints);
-    let parameter_sigs: Vec<TypeSig> = parameters
-        .iter()
-        .map(|parameter| {
-            type_sig(tokens, &binder.canonicalize(&parameter_symbol(parameter)))
-        })
-        .collect::<Result<_, _>>()?;
+    let parameter_sigs = declared_parameter_sigs(image, binder, tokens, parameters, flags)?;
     let return_sig = type_sig(tokens, &binder.canonicalize(&bind_type(return_type)))?;
     let return_sig = bodyless_return_sig(return_type, return_sig, image, tokens);
     let has_this = flags & METHOD_STATIC == 0;
-    let signature = if type_parameters.is_empty() {
+    let signature = if type_parameters.is_empty()
+        && bodyless_input_vararg(image, binder, tokens, enclosing, name, parameters)
+    {
+        vararg_method_signature(has_this, &parameter_sigs, &return_sig)
+    } else if type_parameters.is_empty() {
         method_signature(has_this, &parameter_sigs, &return_sig)
     } else {
         generic_method_signature(has_this, type_parameters.len() as u32, &parameter_sigs, &return_sig)
     };
     let method = image.add_abstract_method(name, &signature, flags, &parameter_names(parameters));
+    if has_this && tokens.is_struct(enclosing) {
+        let signature: Vec<_> = parameters.iter()
+            .map(|p| binder.canonicalize(&parameter_symbol(p)))
+            .collect();
+        let readonly = binder.model().get_by_symbol(enclosing).is_some_and(|info| {
+            info.declares_readonly_method(name, type_parameters.len(), &signature)
+        });
+        mark_readonly_member(binder, tokens, enclosing, method, readonly);
+    }
     let (names, constraints) = method_parameter_metadata(binder, type_parameters);
     emit_generic_parameters(image, tokens, method, &names, &constraints);
+    emit_type_parameter_attributes(image, binder, tokens, enclosing, method, type_parameters)?;
     let return_param = emit_attributes(image, binder, tokens, enclosing, method, attributes);
     if is_readonly_ref(return_type) {
         attach_is_readonly(tokens, return_param.unwrap_or_else(|| image.add_return_param()));
@@ -4459,9 +5058,14 @@ fn emit_one_method(
         explicit_interface.as_ref(),
         extra_flags,
         debug,
-    );
+    ).and_then(|method| {
+        emit_type_parameter_attributes(image, binder, tokens, enclosing, method, type_parameters)
+    });
     binder.exit_type_parameters(entered);
-    emitted
+    let method = emitted?;
+    mark_readonly_member(binder, tokens, enclosing, method,
+        modifiers.contains(&Modifier::Readonly) && !modifiers.contains(&Modifier::Static));
+    Ok(method)
 }
 
 /// [`emit_one_method`] with the method's own type parameters already in scope. Never called
@@ -4483,7 +5087,7 @@ fn emit_one_method_in_scope(
     extra_flags: u16,
     debug: Option<&DebugContext>,
 ) -> Result<Token, crate::EmitError> {
-    let (method_type_parameters, method_constraints) = method_parameter_metadata(binder, type_parameters);
+    let (_, method_constraints) = method_parameter_metadata(binder, type_parameters);
     let method_slots = binder.method_type_parameters(type_parameters);
     let is_async = modifiers.contains(&Modifier::Async);
     let return_symbol = binder.canonicalize(&bind_type(return_type));
@@ -4492,7 +5096,7 @@ fn emit_one_method_in_scope(
         .map(|parameter| {
             (
                 parameter.name.clone(),
-                binder.canonicalize(&bind_type(&parameter.ty)),
+                parameter_value_type(binder, parameter),
             )
         })
         .collect();
@@ -4504,7 +5108,7 @@ fn emit_one_method_in_scope(
     // `Get(int, out string)` among an interface's members.
     let signature_params: Vec<TypeSymbol> = parameters
         .iter()
-        .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
+        .map(|parameter| declared_parameter_symbol(binder, parameter))
         .collect();
     if let Some((method_name, interface)) = explicit_interface {
         let flags =
@@ -4515,7 +5119,7 @@ fn emit_one_method_in_scope(
             binder,
             tokens,
             enclosing,
-            &method_type_parameters,
+            &method_slots,
             &method_constraints,
             method_name,
             &return_symbol,
@@ -4538,6 +5142,7 @@ fn emit_one_method_in_scope(
             name,
             &method_slots,
             &signature_params,
+            &byref_flags,
             &return_symbol,
             None,
             body_token,
@@ -4577,7 +5182,7 @@ fn emit_one_method_in_scope(
         binder,
         tokens,
         enclosing,
-        &method_type_parameters,
+        &method_slots,
         &method_constraints,
         name,
         &return_symbol,
@@ -4642,7 +5247,7 @@ fn emit_explicit_interface_impl(
 ) -> Result<(), crate::EmitError> {
     let interface_symbol = binder.canonicalize(&bind_type(interface));
     emit_interface_override(
-        image, binder, tokens, enclosing, &interface_symbol, member, &[], parameter_types, return_symbol, None, body,
+        image, binder, tokens, enclosing, &interface_symbol, member, &[], parameter_types, &[], return_symbol, None, body,
     )
 }
 
@@ -4656,6 +5261,7 @@ fn emit_interface_override(
     member: &str,
     method_slots: &[TypeParameterSymbol],
     parameter_types: &[TypeSymbol],
+    passing: &[ParamPassing],
     return_symbol: &TypeSymbol,
     declaration_index: Option<usize>,
     body: Token,
@@ -4665,15 +5271,17 @@ fn emit_interface_override(
         .ok_or(crate::EmitError::Unsupported(
             "an explicit interface impl on a type with no metadata token",
         ))?;
+    let slot_index = || match declaration_index {
+        Some(index) => Ok(index),
+        None => interface_slot_index(
+            binder, interface_symbol, member, method_slots, parameter_types, passing, return_symbol,
+        ),
+    };
     if let TypeSymbol::Instantiation {
         definition,
         arguments,
     } = interface_symbol
     {
-        let index = match declaration_index {
-            Some(index) => index,
-            None => interface_slot_index(binder, interface_symbol, member, method_slots, parameter_types, return_symbol)?,
-        };
         let declaration = constructed_slot_ref(
             image,
             binder,
@@ -4681,7 +5289,7 @@ fn emit_interface_override(
             interface_symbol,
             definition,
             arguments,
-            index,
+            slot_index()?,
         )?;
         image.add_method_impl(class, body, declaration);
         return Ok(());
@@ -4694,11 +5302,25 @@ fn emit_interface_override(
                 split_type_name(interface_symbol).ok_or(crate::EmitError::Unsupported(
                     "an explicit interface impl of an unresolvable interface",
                 ))?;
-            let parameter_sigs: Vec<TypeSig> = parameter_types
+            let mut parameter_sigs: Vec<TypeSig> = parameter_types
                 .iter()
                 .map(|ty| type_sig(tokens, ty))
                 .collect::<Result<_, _>>()?;
             let mut result = type_sig(tokens, return_symbol)?;
+            if parameter_types.iter().any(|p| matches!(p, TypeSymbol::ByRef(_)))
+                || matches!(return_symbol, TypeSymbol::ByRef(_))
+            {
+                let index = slot_index()?;
+                if let Some(info) = binder.model().get_by_symbol(interface_symbol) {
+                    if let Some(method) = info.methods.get(index) {
+                        let modes: Vec<_> = method.signature_parameter_modes().collect();
+                        apply_input_modifiers(image, tokens, &mut parameter_sigs, &modes);
+                    }
+                }
+                if member_returns_readonly_ref(binder, tokens, interface_symbol, index, member) {
+                    result = readonly_ref_sig(image, tokens, result);
+                }
+            }
             if method_slots.is_empty()
                 && return_symbol.is_void()
                 && is_init_setter(tokens, interface_symbol, member, parameter_types)
@@ -4706,7 +5328,7 @@ fn emit_interface_override(
                 result = init_setter_return_type(image, tokens, result);
             }
             let signature = interface_method_signature(method_slots.len(), &parameter_sigs, &result);
-            let type_ref = image.type_ref(&namespace, &name);
+            let type_ref = scoped_type_ref(image, tokens, &namespace, &name);
             let member_token = image.member_ref(type_ref, member, &signature);
             tokens.insert_method(interface_symbol, &key_name, parameter_types, member_token);
             member_token
@@ -4722,6 +5344,7 @@ fn interface_slot_index(
     member: &str,
     method_slots: &[TypeParameterSymbol],
     parameter_types: &[TypeSymbol],
+    passing: &[ParamPassing],
     return_symbol: &TypeSymbol,
 ) -> Result<usize, crate::EmitError> {
     let substituted = binder.model().get_by_symbol(declaring).ok_or(
@@ -4729,6 +5352,9 @@ fn interface_slot_index(
     )?;
     let mut candidates = interface_slots(&substituted).into_iter().enumerate().filter(|(_, slot)| {
         &*slot.name == member && slot.matches_signature(method_slots, parameter_types, return_symbol)
+            && slot.parameter_modes.iter().zip(passing).all(|(mode, body)| {
+                (*mode == ParameterMode::In) == (*body == ParamPassing::In)
+            })
     });
     let (index, first) = candidates.next().ok_or(crate::EmitError::Unsupported(
         "an explicit interface impl of a member the interface does not declare",
@@ -4775,12 +5401,18 @@ fn constructed_slot_ref(
     {
         mint_open_signature_type(ty, image, tokens);
     }
-    let parameter_sigs: Vec<TypeSig> = declared
+    let mut parameter_sigs: Vec<TypeSig> = declared
         .parameters
         .iter()
         .map(|ty| type_sig(tokens, ty))
         .collect::<Result<_, _>>()?;
+    if info.kind == lamella_binder::TypeKind::Interface || declared.virtual_member {
+        apply_input_modifiers(image, tokens, &mut parameter_sigs, &declared.parameter_modes);
+    }
     let mut return_sig = type_sig(tokens, &declared.return_type)?;
+    if member_returns_readonly_ref(binder, tokens, &definition_symbol, index, &declared.name) {
+        return_sig = readonly_ref_sig(image, tokens, return_sig);
+    }
     if declared.method_parameters.is_empty()
         && declared.return_type.is_void()
         && is_init_setter(tokens, &definition_symbol, &declared.name, &declared.parameters)
@@ -4795,7 +5427,9 @@ fn constructed_slot_ref(
 /// so with the `modreq(InAttribute)` on its return, and a method declared here through the row the
 /// token pre-pass recorded for it. A constructed owner is asked through its definition, which is
 /// where the declaration is.
-fn member_returns_readonly_ref(binder: &Binder, tokens: &Tokens, owner: &TypeSymbol, index: usize) -> bool {
+fn member_returns_readonly_ref(
+    binder: &Binder, tokens: &Tokens, owner: &TypeSymbol, index: usize, slot_name: &str,
+) -> bool {
     let definition = match owner {
         TypeSymbol::Instantiation { definition, arguments } => definition_symbol(definition, arguments.len()),
         _ => owner.clone(),
@@ -4804,7 +5438,11 @@ fn member_returns_readonly_ref(binder: &Binder, tokens: &Tokens, owner: &TypeSym
         return false;
     };
     let Some(method) = info.methods.get(index) else {
-        return false;
+        // Source properties contribute slots after the methods. The slot
+        // name identifies the getter without rebuilding the list of slots.
+        return !info.is_external && slot_name.starts_with("get_")
+            && tokens.method(&definition, slot_name, &[])
+                .is_some_and(|token| tokens.readonly_ref_returns.contains(&token));
     };
     if method.return_required_modifiers.contains(&named_symbol("System.Runtime.InteropServices", "InAttribute")) {
         return true;
@@ -4971,10 +5609,9 @@ struct SlotImplementation {
     target_index: usize,
     target_parameters: Vec<TypeSymbol>,
     depth: usize,
-    /// Whether the twin mapping leaves this declaration's `MethodImpl` row (ECMA-335 6th ed II.22.27)
-    /// as it is: an explicit implementation, or a forwarder to a nonvirtual method of a referenced
-    /// class. A forwarder to a method declared in this compilation is written too, and from C# 8 the
-    /// mapping may leave it out or retarget it.
+    /// Whether the twin mapping must keep this declaration's link to its body
+    /// (ECMA-335 1st ed II.21.25, MethodImpl). Explicit implementations, bridges
+    /// for input parameters and forwarders to referenced methods keep that link.
     by_method_impl: bool,
     virtual_in_image: bool,
     /// The method that implements it returns `ref readonly` (ECMA-334 7th ed 15.6.1), which a
@@ -5008,12 +5645,13 @@ fn inherited_interface_forwarders(
                 candidate.parameter_modes == slot.parameter_modes
                     && candidate.matches_signature(&slot.method_parameters, &slot.parameters, &slot.return_type)
             };
-            let readonly_declaration = member_returns_readonly_ref(binder, tokens, &interface, index);
+            let readonly_declaration = member_returns_readonly_ref(binder, tokens, &interface, index, &slot.name);
             if !slot.method_parameters.is_empty() && matches!(interface, TypeSymbol::Instantiation { .. }) {
                 if let Some(position) = forwarders.iter().position(|f| {
                     f.interface == interface && f.slot.name == slot.name && matches(&f.slot)
                         && f.declaration_indices.first().is_some_and(|&first| {
-                            member_returns_readonly_ref(binder, tokens, &f.interface, first) == readonly_declaration
+                            member_returns_readonly_ref(binder, tokens, &f.interface, first, &f.slot.name)
+                                == readonly_declaration
                         })
                 }) {
                     forwarders[position].declaration_indices.push(index);
@@ -5024,13 +5662,16 @@ fn inherited_interface_forwarders(
                 }
             }
             let generic = !slot.method_parameters.is_empty();
-            if let Some(&(_, _, _, earlier_index)) = seen.iter().find(|(seen_interface, earlier, earlier_readonly, _)| {
+            // A property repeats the imported getter without the return
+            // modifiers. Use the method's signature for both entries.
+            let repeats_accessor = |earlier: usize| index >= info.methods.len() && earlier < info.methods.len();
+            if let Some(&(_, _, _, earlier_index)) = seen.iter().find(|(seen_interface, earlier, earlier_readonly, prior)| {
                 *seen_interface == interface && earlier.name == slot.name
                     && earlier.parameter_modes == slot.parameter_modes
-                    && *earlier_readonly == readonly_declaration
+                    && (*earlier_readonly == readonly_declaration || repeats_accessor(*prior))
                     && earlier.matches_signature(&slot.method_parameters, &slot.parameters, &slot.return_type)
             }) {
-                if index >= info.methods.len() && earlier_index < info.methods.len() {
+                if repeats_accessor(earlier_index) {
                     continue;
                 }
                 if let Some(record) = implementations.iter_mut().find(|record| {
@@ -5086,7 +5727,7 @@ fn inherited_interface_forwarders(
                     // The question the method's own class was emitted with, so that a method of
                     // the class itself counts as virtual only where `member_slot_flags` made it so.
                     let virtual_in_image = inherited_target_is_virtual(binder, &owner, target_index, &candidate);
-                    let readonly_target = member_returns_readonly_ref(binder, tokens, &owner, target_index);
+                    let readonly_target = member_returns_readonly_ref(binder, tokens, &owner, target_index, &candidate.name);
                     // A writable `ref` return cannot implement a `ref readonly` one, nor the reverse:
                     // their types differ (ECMA-334 7th ed 18.6.5), and so do their CLI signatures,
                     // since the return's `modreq(InAttribute)` is part of one (ECMA-335 6th ed
@@ -5106,10 +5747,10 @@ fn inherited_interface_forwarders(
                         ));
                     }
                     let mut forwarder = None;
-                    if owner != *enclosing
-                        && (generic || !matches!(owner, TypeSymbol::Instantiation { .. }))
-                        && !virtual_in_image
-                    {
+                    let input = slot.parameter_modes.contains(&ParameterMode::In);
+                    let inherited = owner != *enclosing
+                        && (generic || !matches!(owner, TypeSymbol::Instantiation { .. }));
+                    if !virtual_in_image && (input || inherited) {
                         forwarder = Some(forwarders.len());
                         forwarders.push(InterfaceForwarder {
                             interface: interface.clone(),
@@ -5122,7 +5763,7 @@ fn inherited_interface_forwarders(
                     }
                     found = Some(SlotImplementation {
                         interface: interface.clone(), indices: alloc::vec![index], declaration: slot.clone(),
-                        by_method_impl: forwarder.is_some() && declared_in_a_reference(binder, &owner),
+                        by_method_impl: forwarder.is_some() && (input || declared_in_a_reference(binder, &owner)),
                         readonly_target,
                         readonly_declaration,
                         generic_in_source: generic && !declared_in_a_reference(binder, &interface),
@@ -5290,6 +5931,9 @@ fn inherited_target_is_virtual(
     if candidate.virtual_member {
         return true;
     }
+    if candidate.parameter_modes.contains(&ParameterMode::In) {
+        return false;
+    }
     let definition = match owner {
         TypeSymbol::Instantiation { definition, arguments } => definition_symbol(definition, arguments.len()),
         _ => owner.clone(),
@@ -5315,11 +5959,15 @@ fn emit_inherited_interface_forwarders(
 ) -> Result<(), crate::EmitError> {
     let forwarders = inherited_interface_forwarders(binder, tokens, enclosing)?;
     for InterfaceForwarder { interface, owner, slot, declaration_indices, target_index, target_parameters } in forwarders {
+        let input = slot.parameter_modes.contains(&ParameterMode::In);
         let readonly_declaration = declaration_indices.iter().any(|&index| {
-            member_returns_readonly_ref(binder, tokens, &interface, index)
+            member_returns_readonly_ref(binder, tokens, &interface, index, &slot.name)
         });
-        let readonly_target = member_returns_readonly_ref(binder, tokens, &owner, target_index);
-        if !slot.method_parameters.is_empty() && (readonly_declaration || readonly_target) {
+        let readonly_target = member_returns_readonly_ref(binder, tokens, &owner, target_index, &slot.name);
+        if !input && !slot.method_parameters.is_empty()
+            && (readonly_declaration != readonly_target
+                || (readonly_declaration && declared_in_a_reference(binder, &interface)))
+        {
             return Err(crate::EmitError::Unsupported("a generic interface forwarder to a ref readonly return"));
         }
         if readonly_declaration != readonly_target {
@@ -5329,15 +5977,21 @@ fn emit_inherited_interface_forwarders(
             mint_type_token(image, tokens, ty);
         }
         mint_named_type_token(&owner, image, tokens);
-        let parameters: Vec<_> = slot.parameters.iter()
+        let mut parameters: Vec<_> = slot.parameters.iter()
             .map(|ty| type_sig(tokens, ty)).collect::<Result<_, _>>()?;
         let arity = slot.method_parameters.len();
+        // Both signatures carry the read-only return modifier. Only the bridge
+        // carries the input modifiers, so form the reference to the nonvirtual
+        // target first (ECMA-335 1st ed II.7.1.1, modreq and modopt).
         let mut return_sig = type_sig(tokens, &slot.return_type)?;
         if readonly_declaration {
             return_sig = readonly_ref_sig(image, tokens, return_sig);
         }
-        let signature = interface_method_signature(arity, &parameters, &return_sig);
         let key = lamella_binder::symbols::metadata_type_name(&slot.name, arity);
+        // An input bridge can call a member of its own generic type. The
+        // MemberRef names that type with its enclosing type arguments and
+        // the member's open signature (ECMA-335 3rd ed II.9.8, Signatures and binding).
+        let owner = if input && owner == *enclosing { self_type_symbol(tokens, enclosing) } else { owner };
         let definition = if let TypeSymbol::Instantiation { definition, arguments } = &owner {
             constructed_slot_ref(
                 image, binder, tokens, &owner, definition, arguments, target_index,
@@ -5347,6 +6001,7 @@ fn emit_inherited_interface_forwarders(
         } else {
             let parent = tokens.instruction_type_token(&owner)
                 .ok_or(crate::EmitError::Unsupported("an inherited interface target has no type token"))?;
+            let signature = interface_method_signature(arity, &parameters, &return_sig);
             let token = image.member_ref(parent, &slot.name, &signature);
             tokens.insert_method(&owner, &key, &target_parameters, token);
             token
@@ -5373,21 +6028,46 @@ fn emit_inherited_interface_forwarders(
             .map_err(|_| crate::EmitError::Unsupported("an interface forwarding body could not be written"))?;
         let name = format!("{interface}.{}", slot.name);
         let mut parameter_rows = Vec::new();
+        if input {
+            apply_input_modifiers(image, tokens, &mut parameters, &slot.parameter_modes);
+            let info = binder.model().get_by_symbol(&interface)
+                .ok_or(crate::EmitError::Unsupported("an input bridge with no declaring interface"))?;
+            let method = declaration_indices.first().and_then(|&index| info.methods.get(index))
+                .ok_or(crate::EmitError::Unsupported("an input bridge with no declaring method"))?;
+            parameter_rows.extend(method.parameter_info.iter().map(|p| ParamRow::named(p.name.clone())));
+            parameter_rows.resize_with(parameters.len(), || ParamRow::named("".into()));
+        }
         for &index in &slot.output_parameters {
-            parameter_rows.resize_with(index + 1, || ParamRow::named("".into()));
+            if parameter_rows.len() <= index {
+                parameter_rows.resize_with(index + 1, || ParamRow::named("".into()));
+            }
             parameter_rows[index].flags = PARAM_OUT;
         }
-        let token = image.add_method(&name, &signature, &bytes,
+        let signature = interface_method_signature(arity, &parameters, &return_sig);
+        // Two interfaces of one name have two forwarders of one name in the image. The key of the
+        // interface's reference tells them apart in the table of methods.
+        let image_name = lamella_binder::reference::without_private_keys(name.clone());
+        let token = image.add_method(&image_name, &signature, &bytes,
             METHOD_PRIVATE | METHOD_VIRTUAL | METHOD_NEWSLOT | METHOD_FINAL | METHOD_HIDEBYSIG,
             IL_MANAGED, &parameter_rows);
+        if input {
+            for (param, mode) in image.method_parameters(token).into_iter().zip(&slot.parameter_modes) {
+                if *mode == ParameterMode::In {
+                    mark_input_parameter(image, tokens, param);
+                }
+            }
+        }
+        if readonly_declaration && (input || arity != 0) {
+            mark_readonly_return(image, tokens, token);
+        }
         let names: Vec<_> = slot.method_parameters.iter().map(|p| p.name.clone()).collect();
         emit_generic_parameters(image, tokens, token, &names, &slot.constraints);
         let key = lamella_binder::symbols::metadata_type_name(&name, arity);
         tokens.insert_method(enclosing, &key, &slot.parameters, token);
-        tokens.record_instance_row(enclosing, &name, &slot.parameters);
+        tokens.record_instance_row(enclosing, &image_name, &slot.parameters);
         for index in declaration_indices {
             emit_interface_override(image, binder, tokens, enclosing, &interface, &slot.name,
-                &slot.method_parameters, &slot.parameters, &slot.return_type, Some(index), token)?;
+                &slot.method_parameters, &slot.parameters, &[], &slot.return_type, Some(index), token)?;
         }
     }
     Ok(())
@@ -5401,7 +6081,7 @@ fn parameter_names(parameters: &[Parameter]) -> Vec<ParamRow> {
         .iter()
         .map(|parameter| ParamRow {
             name: parameter.name.clone(),
-            flags: param_flags(parameter.modifier),
+            flags: param_flags(parameter.modifier.as_ref()),
         })
         .collect()
 }
@@ -5427,7 +6107,7 @@ fn parameter_names(parameters: &[Parameter]) -> Vec<ParamRow> {
 /// ordinary method's rows come from [`bound_parameter_names`]. The attribute bits are applied in
 /// [`emit_declared_parameter_metadata`], which runs at every site that emits a method from
 /// DECLARED parameters and so reaches both, and that function's own doc explains the seam.
-fn param_flags(modifier: Option<ParameterModifier>) -> u16 {
+fn param_flags(modifier: Option<&ParameterModifier>) -> u16 {
     match modifier {
         Some(ParameterModifier::Out) => PARAM_OUT,
         _ => 0,
@@ -5526,6 +6206,51 @@ fn ends_in_params_array(parameters: &[Parameter]) -> bool {
         .is_some_and(|parameter| parameter.modifier == Some(ParameterModifier::Params))
 }
 
+/// A reader needs both marks to distinguish an input parameter from
+/// `[In] ref`, which also sets the direction flag (ECMA-334 7th ed
+/// 15.6.2.3, Input parameters, and ECMA-335 1st ed II.22.1.12,
+/// `Flags for Params [ParamAttributes]`).
+fn mark_input_parameter(image: &mut ImageBuilder, tokens: &mut Tokens, param: Token) {
+    image.set_param_flags(param, image.param_flags(param) | PARAM_IN);
+    attach_is_readonly(tokens, param);
+}
+
+/// Mark each input row and return the types for encoding default values.
+/// Lookup needs the byref signature, but the default supplies a value of
+/// the referenced type (ECMA-334 7th ed 15.6.2.1, General).
+fn mark_declared_inputs(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    rows: &[Token],
+    parameters: &[Parameter],
+    mut types: Vec<TypeSymbol>,
+) -> Vec<TypeSymbol> {
+    for ((&param, parameter), ty) in rows.iter().zip(parameters).zip(&mut types) {
+        if parameter.modifier == Some(ParameterModifier::In) {
+            mark_input_parameter(image, tokens, param);
+            if parameter.default_value.is_some() && let TypeSymbol::ByRef(inner) = ty {
+                *ty = (**inner).clone();
+            }
+        }
+    }
+    types
+}
+
+fn mark_lowered_inputs(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    method: Token,
+    passing: &[ParamPassing],
+) {
+    if passing.contains(&ParamPassing::In) {
+        for (param, mode) in image.method_parameters(method).into_iter().zip(passing) {
+            if *mode == ParamPassing::In {
+                mark_input_parameter(image, tokens, param);
+            }
+        }
+    }
+}
+
 /// Emits the metadata a method's DECLARED parameters carry beyond their types: the
 /// `[ParamArrayAttribute]` marker on a `params` array, and the `Optional`/`HasDefault` bits plus
 /// `Constant` row of every optional parameter.
@@ -5567,6 +6292,11 @@ fn emit_declared_parameter_metadata(
     parameters: &[Parameter],
 ) {
     let rows = image.method_parameters(method);
+    // Only the first parameter identifies an extension method
+    // (C# 3.0 spec, 10.6.9, Extension methods).
+    if parameters.first().is_some_and(|p| p.receiver.is_some()) {
+        tokens.pending_extensions.push((method, enclosing.clone()));
+    }
     for (index, parameter) in parameters.iter().enumerate() {
         let attribute_flags = param_attribute_flags(&parameter_sections(parameter));
         if attribute_flags == 0 {
@@ -5615,7 +6345,7 @@ fn emit_declared_parameter_metadata(
     }
     let signature: Vec<TypeSymbol> = parameters
         .iter()
-        .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
+        .map(|parameter| declared_parameter_symbol(binder, parameter))
         .collect();
     let mut entry_signature = signature.clone();
     entry_signature.extend(member.trailing.cloned());
@@ -5628,6 +6358,7 @@ fn emit_declared_parameter_metadata(
             Some(declared.parameter_info.iter().map(|info| info.default.clone()).collect())
         })
         .unwrap_or_default();
+    let signature = mark_declared_inputs(image, tokens, &rows, parameters, signature);
     for (index, parameter) in parameters.iter().enumerate() {
         let Some(expr) = &parameter.default_value else {
             continue;
@@ -5646,7 +6377,7 @@ fn emit_declared_parameter_metadata(
             if let Some((element, value)) = constant_row(binder.model(), ty, &literal) {
                 flags |= PARAM_HAS_DEFAULT;
                 image.add_constant(param, element, &value);
-            } else if matches!(ty, TypeSymbol::Special(SpecialType::Decimal)) {
+            } else if is_decimal_or_nullable(ty) {
                 emit_decimal_parameter_attribute(image, tokens, &literal, param);
             }
         }
@@ -5689,24 +6420,18 @@ impl<'a> DeclaredMember<'a> {
     }
 }
 
-/// The `ref`/`out` (byref) flag of each parameter, in order -- parallel to the bound
-/// parameter list, driving the byref signature and the deref of body reads/writes.
-/// How one argument travels: by value, or as a byref the callee reads (`ref`) or writes (`out`).
-///
-/// **BODY LOWERING ASKS ONE QUESTION AND METADATA ASKS ANOTHER, WHICH IS WHY THIS IS NOT A BOOL.**
-/// A `ref` and an `out` parameter are the same thing to the emitter -- an address to deref through
-/// -- and different things to a consumer, and collapsing them to "is it byref" is what left the
-/// `Out` flag with nowhere to come from.
+/// Each entry describes one bound parameter. The signature needs its passing mode,
+/// and the body also needs to know which address belongs to an input receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParamPassing {
     ByValue,
     Ref,
     Out,
+    In,
 }
 
 impl ParamPassing {
-    /// Whether the argument slot holds an ADDRESS -- true for both `ref` and `out`, which is the
-    /// only thing the body lowering needs to know.
+    /// Whether the argument slot holds an address.
     fn is_byref(self) -> bool {
         !matches!(self, ParamPassing::ByValue)
     }
@@ -5718,9 +6443,60 @@ fn byref_flags(parameters: &[Parameter]) -> Vec<ParamPassing> {
         .map(|parameter| match parameter.modifier {
             Some(ParameterModifier::Ref) => ParamPassing::Ref,
             Some(ParameterModifier::Out) => ParamPassing::Out,
+            Some(ParameterModifier::In) => ParamPassing::In,
             _ => ParamPassing::ByValue,
         })
         .collect()
+}
+
+/// Put the input modifier outside the managed reference on a virtual slot.
+/// A caller must name exactly the same signature, including its modifiers
+/// (ECMA-335 1st ed II.7.1.1, modreq and modopt).
+fn input_signature(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    ty: TypeSig,
+    mode: ParamPassing,
+    flags: u16,
+) -> TypeSig {
+    if !mode.is_byref() {
+        return ty;
+    }
+    let reference = TypeSig::ByRef(Box::new(ty));
+    if mode == ParamPassing::In && flags & METHOD_VIRTUAL != 0 {
+        readonly_ref_sig(image, tokens, reference)
+    } else {
+        reference
+    }
+}
+
+fn declared_parameter_sigs(
+    image: &mut ImageBuilder,
+    binder: &Binder,
+    tokens: &mut Tokens,
+    parameters: &[Parameter],
+    flags: u16,
+) -> Result<Vec<TypeSig>, crate::EmitError> {
+    parameters.iter().zip(byref_flags(parameters)).map(|(parameter, mode)| {
+        let ty = type_sig(tokens, &parameter_value_type(binder, parameter))?;
+        Ok(input_signature(image, tokens, ty, mode, flags))
+    }).collect()
+}
+
+/// Restore the input names when binding a body or a constructor initializer
+/// for emission. The parameter types here describe the referents, so only
+/// the passing modes distinguish inputs from ordinary value parameters.
+fn queue_emitted_inputs(
+    binder: &mut Binder,
+    params: &[(Box<str>, TypeSymbol)],
+    passing: &[ParamPassing],
+    returns_readonly_ref: bool,
+) {
+    let names = params.iter().zip(passing)
+        .filter(|(_, mode)| **mode == ParamPassing::In)
+        .map(|((name, ..), _)| name.clone())
+        .collect();
+    binder.set_next_inputs(names, returns_readonly_ref);
 }
 
 /// The data a `[DllImport]` attribute carries: the unmanaged library, the native entry-point name
@@ -5831,10 +6607,10 @@ fn string_literal_value(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Emits a `[DllImport]` extern method as a P/Invoke (II.15.5): a body-less `MethodDef` carrying
-/// `PinvokeImpl`, a `ModuleRef` for the library, and an `ImplMap` naming the entry point. Gated on
-/// the `native_interop` knob -- off (pure-managed / NETMF) rejects it rather than emit an unmanaged
-/// boundary the target cannot honor.
+/// With native interop enabled, emit the managed signature of a `[DllImport]` method
+/// and map it to the native entry point (ECMA-335 1st ed II.20.2.1, Pseudo Custom
+/// Attributes). An input parameter still takes a reference in that signature
+/// (ECMA-334 7th ed 15.6.2.3, Input parameters).
 fn emit_pinvoke_method(
     image: &mut ImageBuilder,
     binder: &mut Binder,
@@ -5856,26 +6632,15 @@ fn emit_pinvoke_method(
             "[DllImport] (P/Invoke) needs native interop, which is off -- pass lcsc /native-interop",
         ));
     }
-    let parameter_sigs: Vec<TypeSig> = parameters
-        .iter()
-        .map(|parameter| {
-            let base = type_sig(tokens, &binder.canonicalize(&bind_type(&parameter.ty)))?;
-            Ok(
-                if matches!(
-                    parameter.modifier,
-                    Some(ParameterModifier::Ref | ParameterModifier::Out)
-                ) {
-                    TypeSig::ByRef(Box::new(base))
-                } else {
-                    base
-                },
-            )
-        })
-        .collect::<Result<Vec<_>, crate::EmitError>>()?;
-    let return_sig = type_sig(tokens, &binder.canonicalize(&bind_type(return_type)))?;
-    let signature = method_signature(false, &parameter_sigs, &return_sig);
     let flags =
         member_visibility(modifiers) | METHOD_STATIC | METHOD_HIDEBYSIG | METHOD_PINVOKE_IMPL;
+    let parameter_sigs = declared_parameter_sigs(image, binder, tokens, parameters, flags)?;
+    let return_sig = type_sig(tokens, &binder.canonicalize(&bind_type(return_type)))?;
+    let signature = if bodyless_input_vararg(image, binder, tokens, enclosing, name, parameters) {
+        vararg_method_signature(false, &parameter_sigs, &return_sig)
+    } else {
+        method_signature(false, &parameter_sigs, &return_sig)
+    };
     let method = image.add_pinvoke_method(name, &signature, flags, &parameter_names(parameters));
     emit_declared_parameter_metadata(
         image,
@@ -5998,8 +6763,9 @@ fn emit_constructor(
             let written: Vec<_> = parameters.iter()
                 .map(|p| (p.name.clone(), bind_type(&p.ty)))
                 .collect();
+            queue_emitted_inputs(binder, &params, &byref_flags(parameters), false);
             let (method, arguments, spilled) = binder
-                .bind_constructor_chain(enclosing, &written, init)
+                .bind_chain_with_parameters(enclosing, &written, parameters, init)
                 .ok_or(crate::EmitError::Unsupported(
                     "a constructor initializer chain that did not resolve",
                 ))?;
@@ -6030,7 +6796,9 @@ fn emit_constructor(
     let (initializers, contexts) = if chains_to_this || record_copy {
         (Vec::new(), Vec::new())
     } else {
-        initializers_of_every_part(binder, declaration, parts, debug, field_initializer_statements)
+        initializers_of_every_part(binder, declaration, parts, debug, |_, part| {
+            field_initializer_statements(part)
+        })
     };
     if let Some(prologue) = prologue.as_mut() {
         if !chains_to_this {
@@ -6410,6 +7178,26 @@ fn bodyless_return_sig(
     }
 }
 
+/// The method marker tells callers in another assembly when they can
+/// use the original receiver (C# 8.0 proposal, Readonly Instance Members,
+/// Design). Consult the merged type because another part of a partial
+/// struct can provide the marker for the entire type.
+fn mark_readonly_member(
+    binder: &Binder,
+    tokens: &mut Tokens,
+    enclosing: &TypeSymbol,
+    method: Token,
+    readonly: bool,
+) {
+    if readonly && tokens.language_version >= LanguageVersion::CSharp8
+        && binder.model().get_by_symbol(enclosing).is_some_and(|info| {
+            info.kind == lamella_binder::TypeKind::Struct && !info.is_readonly_struct()
+        })
+    {
+        attach_is_readonly(tokens, method);
+    }
+}
+
 fn mark_readonly_return(image: &mut ImageBuilder, tokens: &mut Tokens, method: Token) {
     let _ = method;
     let return_param = image.add_return_param();
@@ -6441,7 +7229,12 @@ fn emit_is_readonly_attribute(image: &mut ImageBuilder, model: &Model, tokens: &
     else {
         return;
     };
+    // Each part of a partial struct can queue the same type token.
+    let mut marked_types = alloc::collections::BTreeSet::new();
     for parent in pending {
+        if parent.table() == TYPE_DEF && !marked_types.insert(parent) {
+            continue;
+        }
         image.add_custom_attribute_at(
             parent,
             constructor,
@@ -6449,6 +7242,38 @@ fn emit_is_readonly_attribute(image: &mut ImageBuilder, model: &Model, tokens: &
             PLACE_IS_READ_ONLY,
         );
     }
+}
+
+/// Emit ExtensionAttribute on each extension method (C# 3.0 spec, 10.6.9,
+/// Extension methods). Mark each declaring class and the assembly only once.
+/// The Type column identifies the constructor (ECMA-335 1st ed II.21.10,
+/// CustomAttribute : 0x0C). Use the parameterless one the binder checked.
+fn emit_extension_markers(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) -> Result<(), crate::EmitError> {
+    if tokens.pending_extensions.is_empty() {
+        return Ok(());
+    }
+    let constructor = synthesized_attribute_ctor(
+        image,
+        tokens,
+        "System.Runtime.CompilerServices",
+        "ExtensionAttribute",
+        &[],
+    )
+    .ok_or(crate::EmitError::Unsupported("missing ExtensionAttribute constructor token"))?;
+    let mut parents = alloc::collections::BTreeSet::from([image.assembly_token()]);
+    for (method, class) in core::mem::take(&mut tokens.pending_extensions) {
+        let ty = tokens.type_token(&class).ok_or(crate::EmitError::Unsupported(
+            "an extension method has no declaring type token",
+        ))?;
+        parents.extend([ty, method]);
+    }
+    for parent in parents {
+        image.add_custom_attribute_at(parent, constructor, &[1, 0, 0, 0], 0);
+    }
+    Ok(())
 }
 
 /// Where csc writes each attribute it synthesizes, among the attributes of the type or member that
@@ -6666,7 +7491,7 @@ fn emit_method_body(
     binder: &mut Binder,
     tokens: &mut Tokens,
     enclosing: &TypeSymbol,
-    method_type_parameters: &[Box<str>],
+    method_slots: &[TypeParameterSymbol],
     method_constraints: &[lamella_binder::symbols::TypeParameterConstraints],
     name: &str,
     return_symbol: &TypeSymbol,
@@ -6683,6 +7508,7 @@ fn emit_method_body(
     if is_vararg {
         binder.set_next_method_vararg();
     }
+    queue_emitted_inputs(binder, params, byref_flags, tokens.next_return_is_readonly_ref);
     let bound = binder.bind_resolved_method(
         Some(enclosing.clone()),
         name,
@@ -6697,17 +7523,41 @@ fn emit_method_body(
     let mut bound = bound;
     let mut lambda_sites = Vec::new();
     let mut owes_instance_rows = false;
-    let mut display: Option<crate::lambdalower::DisplayClass> = None;
-    let mut structs: Vec<crate::lambdalower::DisplayClass> = Vec::new();
-    if let Some(lowering) = crate::lambdalower::lower_lambdas(
+    let mut displays = Vec::new();
+    let mut chain = prologue
+        .filter(|p| p.span.is_some() && (!p.arguments.is_empty() || !p.spilled.is_empty()))
+        .cloned();
+    if chain.is_some() {
+        binder.join_constructor_scopes();
+    }
+    let method_type_parameters: Vec<_> = method_slots.iter().map(|slot| slot.name.clone()).collect();
+    let info = binder.model().get_by_symbol(enclosing);
+    let generic = !method_slots.is_empty()
+        || info.as_ref().is_some_and(|ty| !ty.type_parameters.is_empty());
+    if let Some(mut lowering) = crate::lambdalower::lower_lambdas(
         enclosing,
         name,
         ordinal,
         &bound,
         params,
         &*binder,
-        !is_static,
+        tokens.language_version,
+        // Keep a display even for a lone receiver when it needs method slots.
+        !is_static && !generic,
+        chain.as_mut(),
+        &mut |init| mint_callback_accessors(init, binder, image, tokens, false),
     )? {
+        if generic {
+            generic::prepare(
+                &mut lowering,
+                chain.as_mut(),
+                enclosing,
+                ordinal,
+                info.as_deref(),
+                method_slots,
+                method_constraints,
+            );
+        }
         bound = lowering.body;
         for site in lowering.sites {
             match site.home {
@@ -6720,15 +7570,15 @@ fn emit_method_body(
                 }
             }
         }
-        display = lowering.display;
-        structs = lowering.structs;
+        displays = lowering.displays;
     }
     if body.first_yield().is_some() {
         return iterator::queue_iterator(
-            image, binder, tokens, enclosing, method_type_parameters, method_constraints,
-            name, return_symbol, params, is_static, bound, flags, lambda_sites, display, structs,
+            image, binder, tokens, enclosing, &method_type_parameters, method_constraints,
+            name, return_symbol, params, is_static, bound, flags, lambda_sites, displays,
         );
     }
+    let prologue = chain.as_ref().or(prologue);
     if is_async {
         let machine_index = tokens.next_async_index(enclosing);
         let machine_name = format!("<{name}>d__{machine_index}");
@@ -6765,6 +7615,7 @@ fn emit_method_body(
         );
         tokens.pending_async.push(PendingAsync {
             stub_token,
+            generic: None,
             lowering,
             enclosing: enclosing.clone(),
             params: params.to_vec(),
@@ -6773,7 +7624,7 @@ fn emit_method_body(
             is_static,
             flags,
         });
-        if !lambda_sites.is_empty() || !structs.is_empty() {
+        if !lambda_sites.is_empty() || !displays.is_empty() {
             tokens.pending_lambdas.push(PendingLambda {
                 stub_token: None,
                 body: BoundStmt {
@@ -6781,8 +7632,7 @@ fn emit_method_body(
                     span: bound.span,
                 },
                 sites: lambda_sites,
-                display,
-                structs,
+                displays,
                 prologue: prologue.cloned(),
                 enclosing: enclosing.clone(),
                 name: Box::from(name),
@@ -6801,36 +7651,39 @@ fn emit_method_body(
             .enumerate()
             .map(|(index, (_, ty))| {
                 let sig = type_sig(tokens, ty)?;
-                Ok(
-                    if byref_flags
-                        .get(index)
-                        .copied()
-                        .unwrap_or(ParamPassing::ByValue)
-                        .is_byref()
-                    {
-                        TypeSig::ByRef(Box::new(sig))
-                    } else {
-                        sig
-                    },
-                )
+                let mode = byref_flags.get(index).copied().unwrap_or(ParamPassing::ByValue);
+                Ok(input_signature(image, tokens, sig, mode, flags))
             })
             .collect::<Result<_, _>>()?;
         let return_sig = type_sig(tokens, return_symbol)?;
         let return_sig = apply_return_modifiers(image, tokens, return_sig)?;
-        let signature = method_signature(!is_static, &parameter_sigs, &return_sig);
+        let signature = if method_slots.is_empty() {
+            method_signature(!is_static, &parameter_sigs, &return_sig)
+        } else {
+            generic_method_signature(!is_static, method_slots.len() as u32, &parameter_sigs, &return_sig)
+        };
         let stub_token = image.add_method_deferred_body(
             name,
             &signature,
             flags,
             IL_MANAGED,
-            &by_value_parameter_names(params),
+            &bound_parameter_names(params, if generic { byref_flags } else { &[] }),
+        );
+        for slot in method_slots {
+            constraint_type_token(image, tokens, &slot.as_type());
+        }
+        emit_generic_parameters(
+            image,
+            tokens,
+            stub_token,
+            &method_type_parameters,
+            method_constraints,
         );
         tokens.pending_lambdas.push(PendingLambda {
             stub_token: Some(stub_token),
             body: bound,
             sites: lambda_sites,
-            display,
-            structs,
+            displays,
             prologue: prologue.cloned(),
             enclosing: enclosing.clone(),
             name: Box::from(name),
@@ -6846,7 +7699,7 @@ fn emit_method_body(
         image,
         tokens,
         enclosing,
-        method_type_parameters,
+        &method_type_parameters,
         method_constraints,
         name,
         return_symbol,
@@ -6859,6 +7712,26 @@ fn emit_method_body(
         prologue,
         debug,
     )
+}
+
+/// A signature can encode `Box<T>` inline as a generic instantiation
+/// (ECMA-335 3rd ed II.23.2.12, Type). To read the value of `in Box<T>`
+/// with `ldobj`, the emitter also needs a token for that instantiation
+/// in the current generic scope (ECMA-335 3rd ed II.22.39, TypeSpec).
+fn mint_input_referents(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    params: &[(Box<str>, TypeSymbol)],
+    passing: &[ParamPassing],
+) {
+    for ((_, ty), mode) in params.iter().zip(passing) {
+        if *mode == ParamPassing::In
+            && matches!(ty, TypeSymbol::Instantiation { .. })
+            && is_value_type(ty, tokens)
+        {
+            mint_type_token(image, tokens, ty);
+        }
+    }
 }
 
 /// Lowers an already-bound method body to CIL and adds the `MethodDef`, returning its
@@ -6895,6 +7768,7 @@ fn emit_bound_body(
             tokens.insert_mvar_spec(index, spec);
         }
     }
+    mint_input_referents(image, tokens, params, byref_flags);
     emit_bound_body_in_scope(
         image,
         tokens,
@@ -6936,6 +7810,7 @@ fn emit_bound_body_into(
     prologue: Option<&ConstructorPrologue>,
     debug: Option<&DebugContext>,
 ) -> Result<Token, crate::EmitError> {
+    mint_input_referents(image, tokens, params, byref_flags);
     emit_bound_body_in_scope(
         image,
         tokens,
@@ -7000,7 +7875,7 @@ fn emit_bound_body_in_scope(
         sequence_points,
         handlers,
         pinned_slots,
-    } = emit_body(
+    } = crate::method::emit_body(
         &param_row_names(&parameter_names),
         &byref_params,
         bound,
@@ -7068,11 +7943,8 @@ fn emit_bound_body_in_scope(
         .enumerate()
         .map(|(index, (_, ty))| {
             let sig = type_sig(tokens, ty)?;
-            Ok(if byref_flags.get(index).copied().unwrap_or(ParamPassing::ByValue).is_byref() {
-                TypeSig::ByRef(Box::new(sig))
-            } else {
-                sig
-            })
+            let mode = byref_flags.get(index).copied().unwrap_or(ParamPassing::ByValue);
+            Ok(input_signature(image, tokens, sig, mode, flags))
         })
         .collect::<Result<_, _>>()?;
     let return_sig = type_sig(tokens, return_symbol)?;
@@ -7132,10 +8004,8 @@ pub(crate) struct PendingLambda {
     pub(crate) body: BoundStmt,
     /// The closure members this method contributes.
     pub(crate) sites: Vec<crate::lambdalower::LoweredLambda>,
-    /// The display class this method needs, if anything in it captures.
-    pub(crate) display: Option<crate::lambdalower::DisplayClass>,
-    /// The display structs its local functions take by reference.
-    pub(crate) structs: Vec<crate::lambdalower::DisplayClass>,
+    /// The class and struct displays in the order their scopes open.
+    pub(crate) displays: Vec<crate::lambdalower::DisplayClass>,
     /// The constructor chain call, carried to the drain that emits the deferred body. A
     /// constructor holding a lambda has its body deferred, and the drain has no prologue of its
     /// own to give it.
@@ -7200,11 +8070,8 @@ fn emit_closure_types(
         emit_closure_type(image, binder, tokens, enclosing, &sites)?;
     }
     for entry in &pending {
-        let mut environments: Vec<&crate::lambdalower::DisplayClass> =
-            entry.structs.iter().chain(entry.display.iter()).collect();
-        environments.sort_by_key(|display| display.suffix);
         let mut owed = Vec::new();
-        for display in environments {
+        for display in &entry.displays {
             if display.is_struct {
                 emit_display_struct(image, binder, tokens, &entry.enclosing, display)?;
                 continue;
@@ -7212,7 +8079,7 @@ fn emit_closure_types(
             let sites: Vec<crate::lambdalower::LoweredLambda> = entry
                 .sites
                 .iter()
-                .filter(|site| site.home == crate::lambdalower::LambdaHome::DisplayClass)
+                .filter(|site| site.display == Some(display.suffix))
                 .cloned()
                 .collect();
             owed.push((
@@ -7220,12 +8087,17 @@ fn emit_closure_types(
                 emit_display_class(image, binder, tokens, &entry.enclosing, display, &sites)?,
             ));
         }
+        if entry.displays.iter().any(|d| d.generic.is_some()) {
+            mint_generated_members(entry, binder, image, tokens);
+        }
         for (display, bodies) in owed {
             land_display_class_bodies(image, binder, tokens, display, bodies)?;
         }
     }
+    // Both the enclosing type and the singleton can own a method whose
+    // body refers to a display declared later in the image.
     for (enclosing, token, site) in core::mem::take(&mut tokens.pending_instance_bodies) {
-        land_closure_body(image, binder, tokens, &enclosing, token, &site)?;
+        land_closure_body(image, binder, tokens, &enclosing, token, &site, None)?;
     }
     for entry in pending {
         let Some(stub_token) = entry.stub_token else {
@@ -7250,6 +8122,109 @@ fn emit_closure_types(
     }
     Ok(())
 }
+
+/// Record the slots available to a generated body before any of its
+/// instructions or signatures need a token for a type parameter.
+fn emit_closure_parameters(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    owner: Token,
+    parameters: &generic::ClosureParameters,
+) {
+    let names: Vec<_> = parameters.slots.iter().map(|p| p.name.clone()).collect();
+    emit_generic_parameters(image, tokens, owner, &names, &parameters.constraints);
+    for slot in &parameters.slots {
+        constraint_type_token(image, tokens, &slot.as_type());
+    }
+}
+
+/// Each closed display class holds its own singleton and cached delegates.
+/// Its initializer also uses the constructed type to access those members.
+fn emit_generic_singleton(
+    image: &mut ImageBuilder,
+    binder: &Binder,
+    tokens: &mut Tokens,
+    display: &TypeSymbol,
+    parameters: &generic::ClosureParameters,
+    sites: &[crate::lambdalower::LoweredLambda],
+) -> Result<(), crate::EmitError> {
+    let instance = generic::constructed(display, &parameters.slots);
+    let TypeSymbol::Instantiation { definition, arguments } = &instance else { unreachable!() };
+    let parent = mint_type_spec(&instance, definition, arguments, image, tokens)
+        .ok_or(crate::EmitError::Unsupported("missing constructed closure type"))?;
+    let name = crate::lambdalower::SINGLETON_FIELD;
+    let signature = field_signature(&type_sig(tokens, &instance)?);
+    let field = image.add_field(name, &signature, FIELD_PUBLIC | FIELD_STATIC | FIELD_INITONLY);
+    tokens.insert_field(display, name, field);
+    for site in sites {
+        if let Some(cache) = &site.cache_name {
+            mint_signature_type(binder, &site.delegate_type, image, tokens)?;
+            let signature = field_signature(&type_sig(tokens, &site.delegate_type)?);
+            let field = image.add_field(cache, &signature, FIELD_PUBLIC | FIELD_STATIC);
+            tokens.insert_field(display, cache, field);
+        }
+    }
+    let ctor = image.member_ref(parent, ".ctor", &method_signature(true, &[], &TypeSig::Void));
+    let singleton = image.member_ref(parent, name, &signature);
+    let body = MethodBodyImage {
+        max_stack: 1,
+        init_locals: false,
+        local_var_sig: None,
+        code: Box::new([
+            Instruction::new(Opcode::Newobj, Operand::Token(ctor)),
+            Instruction::new(Opcode::Stsfld, Operand::Token(singleton)),
+            Instruction::simple(Opcode::Ret),
+        ]),
+        handlers: Box::new([]),
+    };
+    let bytes = write_method_body(&body)
+        .map_err(|_| crate::EmitError::Unsupported("closure initializer could not be written"))?;
+    image.add_method(
+        ".cctor",
+        &method_signature(false, &[], &TypeSig::Void),
+        &bytes,
+        CCTOR_FLAGS,
+        IL_MANAGED,
+        &[],
+    );
+    Ok(())
+}
+
+/// The cache may be read from the method, its constructor initializer
+/// or another lambda. Its tokens depend on the slots of the reader.
+fn mint_generated_members(
+    entry: &PendingLambda,
+    binder: &Binder,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) {
+    let mut mint = |expr: &BoundExpr, in_lambda: bool| {
+        if let BoundExprKind::CachedDelegate { cache, singleton, target, .. } = &expr.kind {
+            mint_field_ref(cache, image, tokens);
+            mint_field_ref(singleton, image, tokens);
+            mint_member_ref(target, image, tokens);
+        }
+        // Property references inside the lambda now use display slots.
+        // Recover their open signatures before lowering an async body.
+        if in_lambda
+            && let BoundExprKind::ObjectCreation { initializer: Some(init), .. }
+                | BoundExprKind::Initialize { initializer: init, .. } = &expr.kind
+        {
+            mint_callback_accessors(init, binder, image, tokens, true);
+        }
+    };
+    let mut factory = |expr: &BoundExpr| mint(expr, false);
+    crate::awaitlower::visit_stmt_exprs(&entry.body, &mut factory);
+    if let Some(chain) = &entry.prologue {
+        for expr in chain.spilled.iter().chain(&chain.arguments) {
+            crate::awaitlower::visit_expr(expr, &mut factory);
+        }
+    }
+    for site in &entry.sites {
+        crate::awaitlower::visit_stmt_exprs(&site.body, &mut |expr| mint(expr, true));
+    }
+}
+
 
 /// Emits one `<>c__DisplayClass{N}_{S}`: the TypeDef, one public field per capture, a
 /// parameterless `.ctor`, and one instance method per body that landed on it.
@@ -7279,6 +8254,12 @@ fn emit_display_class(
     };
     let token = image.add_type("", &name, base, 0x0000_0003 | TYPE_SEALED | TYPE_BEFORE_FIELD_INIT);
     tokens.insert_type(&display.symbol, token);
+    if let Some(parameters) = &display.generic {
+        emit_closure_parameters(image, tokens, token, parameters);
+        if parameters.singleton {
+            emit_generic_singleton(image, binder, tokens, &display.symbol, parameters, sites)?;
+        }
+    }
     if let Some(enclosing_token) = tokens.type_token(enclosing) {
         image.add_nested_class(token, enclosing_token);
     }
@@ -7343,7 +8324,9 @@ fn land_display_class_bodies(
     owed: Vec<(Token, crate::lambdalower::LoweredLambda)>,
 ) -> Result<(), crate::EmitError> {
     for (token, site) in owed {
-        land_closure_body(image, binder, tokens, &display.symbol, token, &site)?;
+        land_closure_body(
+            image, binder, tokens, &display.symbol, token, &site, display.generic.as_ref(),
+        )?;
     }
     Ok(())
 }
@@ -7361,12 +8344,15 @@ fn land_closure_body(
     home: &TypeSymbol,
     token: Token,
     site: &crate::lambdalower::LoweredLambda,
+    parameters: Option<&generic::ClosureParameters>,
 ) -> Result<(), crate::EmitError> {
     let (params, passing) = closure_method_parameters(site);
+    mark_lowered_inputs(image, tokens, token, &passing);
     let flags = closure_method_flags(site);
     if site.is_async {
-        let lowering = crate::awaitlower::lower_async_method(
-            home,
+        let receiver = parameters.map(|p| generic::constructed(home, &p.slots));
+        let mut lowering = crate::awaitlower::lower_async_method(
+            receiver.as_ref().unwrap_or(home),
             &format!("<{}>d", site.method_name),
             site.is_static(),
             &crate::awaitlower::AsyncReturn::of(&site.return_type),
@@ -7374,7 +8360,9 @@ fn land_closure_body(
             &site.parameters,
             &site.body,
         )?;
+        let generic = parameters.map(|p| generic::prepare_machine(&mut lowering, home, p));
         tokens.pending_async.push(PendingAsync {
+            generic,
             stub_token: token,
             lowering,
             enclosing: home.clone(),
@@ -7456,6 +8444,9 @@ fn emit_display_struct(
     };
     let token = image.add_type("", &name, base, 0x0000_0003 | TYPE_SEALED | TYPE_BEFORE_FIELD_INIT);
     tokens.insert_type(&display.symbol, token);
+    if let Some(parameters) = &display.generic {
+        emit_closure_parameters(image, tokens, token, parameters);
+    }
     tokens.insert_struct(&display.symbol);
     tokens.record_struct_type(&display.symbol, token)?;
     if let Some(enclosing_token) = tokens.type_token(enclosing) {
@@ -7620,6 +8611,7 @@ fn emit_closure_type(
     )?;
     let mut body_tokens = Vec::with_capacity(sites.len());
     for site in sites {
+        mint_closure_signature_types(image, binder, tokens, site)?;
         let signature = closure_method_signature(tokens, site)?;
         let token = image.add_method_deferred_body(
             &site.method_name,
@@ -7632,7 +8624,11 @@ fn emit_closure_type(
         body_tokens.push(token);
     }
     for (site, token) in sites.iter().zip(body_tokens) {
-        land_closure_body(image, binder, tokens, &closure, token, site)?;
+        if site.creates_display {
+            tokens.pending_instance_bodies.push((closure.clone(), token, site.clone()));
+        } else {
+            land_closure_body(image, binder, tokens, &closure, token, site, None)?;
+        }
     }
     Ok(())
 }
@@ -7645,6 +8641,7 @@ pub(crate) struct PendingAsync {
     pub(crate) stub_token: Token,
     /// The rewrite: machine shape, `MoveNext` body, stub body.
     pub(crate) lowering: crate::awaitlower::AsyncLowering,
+    generic: Option<generic::ClosureParameters>,
     /// The declaring type, for the `NestedClass` row and the stub's emission scope.
     pub(crate) enclosing: TypeSymbol,
     /// The stub's frame facts, fixed when its row was added.
@@ -7668,6 +8665,7 @@ fn emit_async_machine(
     let PendingAsync {
         stub_token,
         lowering,
+        generic,
         enclosing,
         params,
         byref_flags,
@@ -7679,6 +8677,9 @@ fn emit_async_machine(
     let base = system_base(image, tokens, "Object");
     let machine_token = image.add_type("", &lowering.machine_name, base, 0x0000_0003 | TYPE_SEALED);
     tokens.insert_type(machine, machine_token);
+    if let Some(parameters) = &generic {
+        emit_closure_parameters(image, tokens, machine_token, parameters);
+    }
     if let Some(enclosing_token) = tokens.type_token(&enclosing) {
         image.add_nested_class(machine_token, enclosing_token);
     }
@@ -7912,8 +8913,10 @@ fn emit_property(
             }
             Some(token)
         } else if is_bodyless {
-            let signature = method_signature(true, &[], &type_sig(tokens, &property_ty)?);
-            Some(image.add_abstract_method(&method_name, &signature, bodyless_flags(flags), &[]))
+            Some(emit_bodyless_getter(
+                image, tokens, &method_name, bodyless_flags(flags),
+                ty, &property_sig, &[], &[],
+            ))
         } else if let Some(field) = backing {
             let signature =
                 method_signature(!is_static, &[], &type_sig(tokens, &property_ty)?);
@@ -7939,6 +8942,8 @@ fn emit_property(
             None
         };
         if let Some(token) = token {
+            mark_readonly_member(binder, tokens, enclosing, token,
+                !is_static && lamella_binder::declaration::is_readonly_accessor(modifiers, getter, backing.is_some()));
             emit_attributes(image, binder, tokens, enclosing, token, &getter.attributes);
             image.add_method_semantics(SEMANTICS_GETTER, token, property);
         }
@@ -7991,8 +8996,9 @@ fn emit_property(
             }
             Some(token)
         } else if is_bodyless {
+            // As the getter: a static `extern` property's setter has no HASTHIS.
             let signature =
-                method_signature(true, &[type_sig(tokens, &property_ty)?], &setter_void);
+                method_signature(!is_static, &[type_sig(tokens, &property_ty)?], &setter_void);
             Some(image.add_abstract_method(&method_name, &signature, bodyless_flags(flags), &by_value_parameter_names(&params)))
         } else if let Some(field) = backing {
             let signature = method_signature(
@@ -8029,6 +9035,8 @@ fn emit_property(
             None
         };
         if let Some(token) = token {
+            mark_readonly_member(binder, tokens, enclosing, token,
+                !is_static && lamella_binder::declaration::is_readonly_accessor(modifiers, setter, false));
             emit_value_accessor_attributes(image, binder, tokens, enclosing, token, &setter.attributes);
             image.add_method_semantics(SEMANTICS_SETTER, token, property);
         }
@@ -8183,6 +9191,31 @@ fn bodyless_flags(flags: u16) -> u16 {
     flags | METHOD_HIDEBYSIG
 }
 
+/// Use the property's type and index parameters for the getter (ECMA-335
+/// 1st ed II.22.2.5, PropertySig). Add the return parameter before emitting
+/// another method so it stays in the getter's parameter list (ECMA-335
+/// 1st ed II.21.24, Method).
+#[allow(clippy::too_many_arguments)]
+fn emit_bodyless_getter(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    name: &str,
+    flags: u16,
+    ty: &TypeRef,
+    property_sig: &TypeSig,
+    indices: &[TypeSig],
+    parameters: &[ParamRow],
+) -> Token {
+    // A static `extern` property's accessor is a static method, so its signature has no HASTHIS
+    // (ECMA-335 II.23.2.1); an abstract property is never static.
+    let signature = method_signature(flags & METHOD_STATIC == 0, indices, property_sig);
+    let token = image.add_abstract_method(name, &signature, flags, parameters);
+    if is_readonly_ref(ty) {
+        mark_readonly_return(image, tokens, token);
+    }
+    token
+}
+
 /// Computes the flags for a property or indexer accessor. An explicit interface
 /// implementation takes its interface slot (ECMA-334 2nd ed 20.4.1, Explicit
 /// interface member implementations). A private accessor on a virtual property
@@ -8256,11 +9289,22 @@ fn emit_indexer(
         .collect();
     let is_bodyless =
         modifiers.contains(&Modifier::Abstract) || modifiers.contains(&Modifier::Extern);
-    let index_param_types: Vec<TypeSymbol> =
-        index_params.iter().map(|(_, ty)| ty.clone()).collect();
+    let index_param_types: Vec<TypeSymbol> = parameters.iter()
+        .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
+        .collect();
+    let mut passing = byref_flags(parameters);
+    let index_flags = if explicit_interface.is_some() {
+        METHOD_VIRTUAL
+    } else {
+        slot_flags(modifiers, member_visibility(modifiers))
+    };
     let index_sigs: Vec<TypeSig> = index_params
         .iter()
-        .map(|(_, ty)| type_sig(tokens, ty))
+        .zip(&passing)
+        .map(|((_, ty), &mode)| {
+            let sig = type_sig(tokens, ty)?;
+            Ok(input_signature(image, tokens, sig, mode, index_flags))
+        })
         .collect::<Result<_, _>>()?;
     let element_sig = type_sig(tokens, &element_ty)?;
     let property_sig = bodyless_return_sig(ty, element_sig.clone(), image, tokens);
@@ -8288,16 +9332,13 @@ fn emit_indexer(
         let token = if let Some(body) = &getter.body {
             tokens.next_return_is_readonly_ref = is_readonly_ref(ty);
             Some(emit_method_body(
-                image, binder, tokens, enclosing, &[], &[], &getter_name, &element_ty, &index_params, &[],
+                image, binder, tokens, enclosing, &[], &[], &getter_name, &element_ty, &index_params, &passing,
                 body, false, false, false, flags, None, debug,
             )?)
         } else if is_bodyless {
-            let signature = method_signature(true, &index_sigs, &element_sig);
-            Some(image.add_abstract_method(
-                &getter_name,
-                &signature,
-                bodyless_flags(flags),
-                &by_value_parameter_names(&index_params),
+            Some(emit_bodyless_getter(
+                image, tokens, &getter_name, bodyless_flags(flags),
+                ty, &property_sig, &index_sigs, &by_value_parameter_names(&index_params),
             ))
         } else {
             None
@@ -8309,6 +9350,8 @@ fn emit_indexer(
                     &index_param_types, &element_ty, token,
                 )?;
             }
+            mark_readonly_member(binder, tokens, enclosing, token,
+                lamella_binder::declaration::is_readonly_accessor(modifiers, getter, false));
             emit_attributes(image, binder, tokens, enclosing, token, &getter.attributes);
             emit_declared_parameter_metadata(
                 image,
@@ -8328,6 +9371,7 @@ fn emit_indexer(
     if let Some(setter) = setter {
         let mut params = index_params.clone();
         params.push((Box::from("value"), element_ty.clone()));
+        passing.push(ParamPassing::ByValue);
         let setter_member = accessor_name("set_", name);
         let setter_name = explicit_accessor_name(explicit_interface, &setter_member);
         let mut setter_param_types = index_param_types.clone();
@@ -8340,7 +9384,7 @@ fn emit_indexer(
         let token = if let Some(body) = &setter.body {
             tokens.next_return_is_external_init = setter.is_init;
             Some(emit_method_body(
-                image, binder, tokens, enclosing, &[], &[], &setter_name, &void, &params, &[],
+                image, binder, tokens, enclosing, &[], &[], &setter_name, &void, &params, &passing,
                 body, false, false, false, flags, None, debug,
             )?)
         } else if is_bodyless {
@@ -8364,6 +9408,8 @@ fn emit_indexer(
                     &setter_param_types, &void, token,
                 )?;
             }
+            mark_readonly_member(binder, tokens, enclosing, token,
+                lamella_binder::declaration::is_readonly_accessor(modifiers, setter, false));
             emit_value_accessor_attributes(image, binder, tokens, enclosing, token, &setter.attributes);
             emit_declared_parameter_metadata(
                 image,
@@ -8752,11 +9798,30 @@ fn slot_flags(modifiers: &[Modifier], visibility: u16) -> u16 {
     flags
 }
 
-/// The vtable-slot attributes of a member that is not an explicit interface implementation: the
-/// slot its own modifiers ask for ([`slot_flags`]) when they ask for one, and otherwise, for a
-/// public instance member that implements an interface member (20.4.4), a sealed virtual in a
-/// fresh slot (`virtual final newslot`), which is what lets the runtime bind the interface's slot
-/// to it. Anything else has no slot.
+fn declares_input_method(
+    binder: &Binder, enclosing: &TypeSymbol, name: &str,
+    method_parameters: &[TypeParameterSymbol], params: &[TypeSymbol],
+) -> bool {
+    params.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_)))
+        && binder.model().get_by_symbol(enclosing).is_some_and(|info| {
+            info.methods_named(name).any(|m| {
+                m.type_parameters.len() == method_parameters.len() && m.parameters.len() == params.len()
+                    && m.signature_parameter_modes().any(|mode| mode == ParameterMode::In)
+                    && m.parameters.iter().zip(params).all(|(a, b)| {
+                        a.same_signature_type(b, &m.type_parameters, method_parameters)
+                    })
+            })
+        })
+}
+
+/// A member keeps the slot requested by its modifiers. When a public instance
+/// member implements an interface (ECMA-334 2nd ed 20.4.2, Interface mapping)
+/// and has no slot of its own, the emitter normally gives it a sealed virtual slot.
+/// For an input parameter (ECMA-334 7th ed 15.6.2.3, Input parameters), the
+/// interface signature carries a required modifier that the nonvirtual method
+/// lacks. Since the modifier affects signature matching (ECMA-335 1st ed
+/// II.7.1.1, modreq and modopt), a private bridge takes the slot and calls
+/// the nonvirtual method.
 ///
 /// `emitted_name` and `params` are the method's own name and parameter types (`add_E`, `get_P`,
 /// `get_Item` with its indices), which is what an interface member is matched on. `visibility`
@@ -8778,7 +9843,9 @@ fn member_slot_flags(
         return declared;
     }
     let public_instance = !modifiers.contains(&Modifier::Static) && visibility & 0x0007 == 0x0006;
-    if public_instance && binder.method_implements_interface(enclosing, emitted_name, method_parameters, params) {
+    if public_instance && binder.method_implements_interface(enclosing, emitted_name, method_parameters, params)
+        && !declares_input_method(binder, enclosing, emitted_name, method_parameters, params)
+    {
         METHOD_VIRTUAL | METHOD_NEWSLOT | METHOD_FINAL | METHOD_HIDEBYSIG
     } else {
         0
@@ -8805,6 +9872,54 @@ fn member_visibility(modifiers: &[Modifier]) -> u16 {
     }
 }
 
+/// A custom attribute identifies its constructor (ECMA-335 1st ed II.21.10,
+/// CustomAttribute). Check each buffer marker separately so the emitter can
+/// omit a marker whose constructor is unavailable and still emit the others.
+fn buffer_attribute_ctor(
+    image: &mut ImageBuilder,
+    model: &Model,
+    tokens: &mut Tokens,
+    name: &str,
+    parameters: &[TypeSymbol],
+) -> Option<Token> {
+    use lamella_binder::Accessibility;
+    let namespace = "System.Runtime.CompilerServices";
+    let info = model.get(namespace, name)?;
+    let internal = info.assembly.is_none() || info.internals_visible;
+    let accessible = |access| {
+        access == Accessibility::Public
+            || internal && matches!(access, Accessibility::Internal | Accessibility::ProtectedInternal)
+    };
+    if !accessible(info.accessibility)
+        || !info.constructors.iter().any(|ctor| {
+            accessible(ctor.accessibility) && !ctor.is_vararg && ctor.parameters == parameters
+        })
+    {
+        return None;
+    }
+    synthesized_attribute_ctor(image, tokens, namespace, name, parameters)
+}
+
+fn emit_buffer_attribute(
+    image: &mut ImageBuilder,
+    model: &Model,
+    tokens: &mut Tokens,
+    field: Token,
+    layout: lamella_binder::symbols::FixedBufferInfo,
+) {
+    let parameters = [named_symbol("System", "Type"), TypeSymbol::Special(SpecialType::Int32)];
+    let Some(ctor) =
+        buffer_attribute_ctor(image, model, tokens, "FixedBufferAttribute", &parameters)
+    else {
+        return;
+    };
+    let mut blob = alloc::vec![1, 0];
+    encode_ser_string(&model.buffer_element_name(layout.element), &mut blob);
+    blob.extend_from_slice(&layout.length.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    image.add_custom_attribute(field, ctor, &blob);
+}
+
 /// Adds a `Field` row per declarator, with the field's signature and flags. Field
 /// initializers (which would run in a constructor) are not emitted yet.
 fn emit_field(
@@ -8822,6 +9937,14 @@ fn emit_field(
     let is_const = modifiers.contains(&Modifier::Const);
     let is_static = is_const || modifiers.contains(&Modifier::Static);
     for declarator in declarators {
+        if let Some((storage, layout)) =
+            binder.model().buffer_info_for_field(enclosing, &declarator.name)
+        {
+            let signature = field_signature(&type_sig(tokens, &storage)?);
+            let field = image.add_field(&declarator.name, &signature, visibility);
+            emit_buffer_attribute(image, binder.model(), tokens, field, layout);
+            continue;
+        }
         let constant = if is_const {
             const_field_row(binder.model(), enclosing, &declarator.name, &field_ty)
         } else {
@@ -8870,8 +9993,10 @@ fn const_field_row(
     constant_row(model, field_ty, &literal)
 }
 
-/// A `Constant` row's (element type, little-endian blob) for `literal` held at type `ty`
-/// (II.22.9), or `None` when the type has no constant encoding.
+/// Return the element type and little-endian value for a field or parameter,
+/// or None if the value has no encoding (ECMA-335 1st ed II.21.9, Constant : 0x0B).
+/// The signature keeps its native type. The constant uses the 32-bit range
+/// for its sign (C# 9.0 proposal, Native-sized integers, Constants).
 ///
 ///
 fn constant_row(
@@ -8895,6 +10020,11 @@ fn constant_row(
     }
     let TypeSymbol::Special(special) = field_ty else {
         return None;
+    };
+    let special = match special {
+        SpecialType::NInt => &SpecialType::Int32,
+        SpecialType::NUInt => &SpecialType::UInt32,
+        _ => special,
     };
     let element = primitive_element_code(*special)?;
     let mut value = alloc::vec::Vec::new();
@@ -9083,7 +10213,7 @@ fn mint_delegate_ctor(delegate_type: &TypeSymbol, image: &mut ImageBuilder, toke
         } => mint_type_spec(delegate_type, definition, arguments, image, tokens),
         _ => split_type_name(delegate_type).map(|(namespace, name)| {
             mint_named_type_token(delegate_type, image, tokens);
-            image.type_ref(&namespace, &name)
+            scoped_type_ref(image, tokens, &namespace, &name)
         }),
     };
     if let Some(parent) = parent {
@@ -9422,6 +10552,9 @@ fn mint_in_expr(expr: &BoundExpr, image: &mut ImageBuilder, tokens: &mut Tokens)
                     constructor.parameters.is_empty() && is_value_type(&constructor.declaring_type, tokens);
                 if initobj_creation {
                     mint_value_type_token(&constructor.declaring_type, image, tokens);
+                } else if let Some(instantiation) = constructor.instantiation.as_deref() {
+                    // Keyed by its declaration, as a call is.
+                    mint_generic_call_site(constructor, instantiation, image, tokens);
                 } else if tokens
                     .method(&constructor.declaring_type, &constructor.name, &def_key)
                     .is_none()
@@ -9439,12 +10572,9 @@ fn mint_in_expr(expr: &BoundExpr, image: &mut ImageBuilder, tokens: &mut Tokens)
             if let Some(receiver) = receiver {
                 mint_in_expr(receiver, image, tokens);
             }
-            if tokens
-                .method(&target.declaring_type, &target.name, &target.parameters)
-                .is_none()
-            {
-                mint_member_ref(target, image, tokens);
-            }
+            // A target keyed by its declaration is named as a call of it is: two members of a
+            // constructed type whose parameter types read alike keep two references.
+            mint_reference(target, image, tokens);
             mint_delegate_ctor(delegate_type, image, tokens);
         }
         BoundExprKind::CachedDelegate { delegate_type, .. } => {
@@ -9542,12 +10672,7 @@ fn mint_in_expr(expr: &BoundExpr, image: &mut ImageBuilder, tokens: &mut Tokens)
             for index in indices {
                 mint_in_expr(index, image, tokens);
             }
-            if tokens
-                .method(&setter.declaring_type, &setter.name, &setter.parameters)
-                .is_none()
-            {
-                mint_member_ref(setter, image, tokens);
-            }
+            mint_reference(setter, image, tokens);
         }
         BoundExprKind::Assignment {
             target,
@@ -9746,12 +10871,9 @@ fn string_equality_reference() -> lamella_binder::MethodReference {
 /// external type is a `FieldRef` and a property is a `MemberRef` to its `set_`/`get_` accessor.
 /// A member this module declares already has one from the pre-pass and is skipped.
 ///
-/// ONE SHAPE IS NOT REACHED FROM HERE: a collection initializer whose `Add` is declared by an
-/// INSTANTIATED external type (`new List<string> { "a" }`). That row's parent is a `TypeSpec` and
-/// its signature is the DEFINITION's, and the definition cannot be recovered from the substituted
-/// one -- see [`lamella_binder::MethodInstantiation`], *substitution is not invertible*. The open
-/// signature has to arrive from the binder, as a call's does; the emit site refuses by name until
-/// it can.
+/// The binder supplies the open signature of `Add` and any type arguments
+/// inferred for the method itself. Use the same key as an ordinary call so
+/// that two elements can call different instantiations of the same method.
 fn mint_in_initializer(
     initializer: &lamella_binder::BoundInitializer,
     image: &mut ImageBuilder,
@@ -9764,7 +10886,9 @@ fn mint_in_initializer(
                     mint_in_expr(argument, image, tokens);
                 }
                 if let Some(add) = &element.add {
-                    if tokens
+                    if let Some(instantiation) = add.instantiation.as_deref() {
+                        mint_generic_call_site(add, instantiation, image, tokens);
+                    } else if tokens
                         .method(&add.declaring_type, &add.name, &add.parameters)
                         .is_none()
                     {
@@ -9791,40 +10915,8 @@ fn mint_in_initializer(
                             mint_field_ref(field, image, tokens);
                         }
                     }
-                    lamella_binder::BoundInitializerTarget::Property {
-                        setter_declaring_type,
-                        ty,
-                        instantiation,
-                    } => {
-                        let nested = matches!(
-                            member.value,
-                            lamella_binder::BoundMemberInitializerValue::Nested(_)
-                        );
-                        let (prefix, parameters, return_type) = if nested {
-                            ("get_", Vec::new(), ty.clone())
-                        } else {
-                            (
-                                "set_",
-                                alloc::vec![ty.clone()],
-                                TypeSymbol::Special(SpecialType::Void),
-                            )
-                        };
-                        let accessor = lamella_binder::MethodReference {
-                            declaring_type: setter_declaring_type.clone(),
-                            name: accessor_name(prefix, &member.name).into(),
-                            parameters,
-                            return_type,
-                            is_static: false,
-                            is_vararg: false,
-                            instantiation: None,
-                            declaring_instantiation: instantiation.clone(),
-                        };
-                        if tokens
-                            .method(&accessor.declaring_type, &accessor.name, &accessor.parameters)
-                            .is_none()
-                        {
-                            mint_member_ref(&accessor, image, tokens);
-                        }
+                    lamella_binder::BoundInitializerTarget::Property { .. } => {
+                        mint_initializer_accessor(member, None, image, tokens);
                     }
                     lamella_binder::BoundInitializerTarget::Unresolved => {}
                 }
@@ -9833,13 +10925,227 @@ fn mint_in_initializer(
     }
 }
 
+/// Mints the reference that `method` names unless the token table has it, keyed as
+/// [`crate::expr::reference_lookup_params`] looks it up: by the member's declaration or a generic
+/// method's type arguments when the binder keyed the reference so, and by its parameter types
+/// otherwise.
+fn mint_reference(
+    method: &lamella_binder::MethodReference,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) {
+    if let Some(instantiation) = method.instantiation.as_deref() {
+        mint_generic_call_site(method, instantiation, image, tokens);
+    } else if tokens
+        .method(&method.declaring_type, &method.name, &method.parameters)
+        .is_none()
+    {
+        mint_member_ref(method, image, tokens);
+    }
+}
+
+/// Record the property references while the lambda and its receiver are
+/// still together. Async lowering can move the getter to a separate statement.
+fn mint_callback_accessors(
+    initializer: &lamella_binder::BoundInitializer,
+    binder: &Binder,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    in_lambda: bool,
+) {
+    if let lamella_binder::BoundInitializer::Object(members) = initializer {
+        for member in members {
+            if in_lambda || member.value.uses_lambda() {
+                mint_initializer_accessor(member, Some(binder), image, tokens);
+                if let lamella_binder::BoundMemberInitializerValue::Nested(child) = &member.value {
+                    mint_callback_accessors(child, binder, image, tokens, in_lambda);
+                }
+            }
+        }
+    }
+}
+
+fn mint_initializer_accessor(
+    member: &lamella_binder::BoundMemberInitializer,
+    binder: Option<&Binder>,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) {
+    let lamella_binder::BoundInitializerTarget::Property { setter_declaring_type: owner, ty, instantiation } =
+        &member.target
+    else {
+        return;
+    };
+    let nested = matches!(member.value, lamella_binder::BoundMemberInitializerValue::Nested(_));
+    let (prefix, parameters, return_type) = if nested {
+        ("get_", Vec::new(), ty.clone())
+    } else {
+        ("set_", alloc::vec![ty.clone()], TypeSymbol::Special(SpecialType::Void))
+    };
+    let name = accessor_name(prefix, &member.name);
+    if tokens.method(owner, &name, &parameters).is_some() {
+        return;
+    }
+    let declaring_instantiation = instantiation.clone().or_else(|| {
+        binder.and_then(|binder| {
+            let (getter, setter) = binder.property_accessor_instantiations(owner, owner, &member.name, ty);
+            if nested { getter } else { setter }
+        })
+    });
+    let is_init = !nested && binder.is_some_and(|binder| binder.property_is_init(owner, &member.name));
+    let accessor = lamella_binder::MethodReference {
+        declaring_type: owner.clone(),
+        name: name.into(),
+        parameters,
+        return_type,
+        is_static: false,
+        is_vararg: false,
+        instantiation: None,
+        declaring_instantiation,
+    };
+    mint_member_ref_with_init(&accessor, is_init, image, tokens);
+}
+
+/// The reference to GetPinnableReference must carry the same return
+/// modifier as its declaration (ECMA-335 1st ed II.7.1.1, modreq and modopt).
+/// A constructed library type already supplies it in the open signature.
+fn pinnable_return_signature(
+    method: &lamella_binder::MethodReference,
+    signature: TypeSig,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) -> TypeSig {
+    if method.name.as_ref() != "GetPinnableReference" || method.is_static
+        || !method.parameters.is_empty() || method.instantiation.is_some()
+        || !matches!(method.return_type, TypeSymbol::ByRef(_))
+    {
+        return signature;
+    }
+    let readonly = match &method.declaring_type {
+        TypeSymbol::Instantiation { definition, arguments } => {
+            let owner = definition_symbol(definition, arguments.len());
+            tokens.method(&owner, &method.name, &[])
+                .is_some_and(|token| tokens.readonly_ref_returns.contains(&token))
+        }
+        owner => tokens.constant_model.get_by_symbol(owner).is_some_and(|info| {
+            info.methods_named(&method.name).any(|m| {
+                !m.is_static && m.parameters.is_empty() && m.type_parameters.is_empty()
+                    && m.return_type == method.return_type
+                    && m.return_required_modifiers.contains(
+                        &named_symbol("System.Runtime.InteropServices", "InAttribute"),
+                    )
+            })
+        }),
+    };
+    if readonly { readonly_ref_sig(image, tokens, signature) } else { signature }
+}
+
+fn apply_input_modifiers(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    parameters: &mut [TypeSig],
+    modes: &[ParameterMode],
+) {
+    for (sig, mode) in parameters.iter_mut().zip(modes) {
+        if *mode == ParameterMode::In {
+            let byref = core::mem::replace(sig, TypeSig::Void);
+            *sig = readonly_ref_sig(image, tokens, byref);
+        }
+    }
+}
+
+/// Match the open declaration because two overloads can have identical
+/// parameter types after substitution (ECMA-335 3rd ed II.9.8, Signatures
+/// and binding). Use that declaration's input modifiers because they are
+/// part of the signature (ECMA-335 1st ed II.7.1.1, modreq and modopt).
+fn input_member_signature(
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+    method: &lamella_binder::MethodReference,
+    parameters: &mut [TypeSig],
+    result: TypeSig,
+) -> TypeSig {
+    let byref_result = matches!(result, TypeSig::ByRef(_));
+    if !byref_result && !parameters.iter().any(|p| matches!(p, TypeSig::ByRef(_))) {
+        return result;
+    }
+    let owner = match &method.declaring_type {
+        TypeSymbol::Instantiation { definition, arguments } => definition_symbol(definition, arguments.len()),
+        ty => ty.clone(),
+    };
+    let Some(info) = tokens.constant_model.get_by_symbol(&owner) else { return result };
+    let (types, ret) = if let Some(open) = &method.declaring_instantiation {
+        (&open.parameters, &open.return_type)
+    } else if let Some(open) = &method.instantiation {
+        (&open.parameters, &open.return_type)
+    } else {
+        (&method.parameters, &method.return_type)
+    };
+    let arity = method.instantiation.as_ref().map_or(0, |m| m.type_parameters.len());
+    // Source properties have no entry in methods_named. Their getters
+    // still have a reserved method row on the open type.
+    if byref_result && !info.is_external && arity == 0 && types.is_empty()
+        && method.name.strip_prefix("get_").is_some_and(|name| info.find_property(name).is_some())
+        && tokens.method(&owner, &method.name, &[])
+            .is_some_and(|token| tokens.readonly_ref_returns.contains(&token))
+    {
+        return readonly_ref_sig(image, tokens, result);
+    }
+    let Some(declared) = info.methods_named(&method.name).find(|m| {
+        m.type_parameters.len() == arity && m.is_static == method.is_static
+            && m.is_vararg == method.is_vararg
+            && &m.parameters == types && &m.return_type == ret && m.explicit_interface.is_none()
+    }) else { return result };
+    let needs_return = byref_result && (declared.is_accessor
+        || (info.kind == lamella_binder::TypeKind::Interface
+            && (method.instantiation.is_none() || !info.is_external)));
+    if !needs_return
+        && !declared.signature_parameter_modes().any(|mode| mode == ParameterMode::In)
+    {
+        return result;
+    }
+    let slot = declared.is_virtual || declared.is_abstract || declared.is_override
+        || info.kind == lamella_binder::TypeKind::Interface
+        || (info.kind == lamella_binder::TypeKind::Delegate && method.name.as_ref() == "Invoke");
+    let readonly_return = byref_result && {
+        let vararg_key = method.is_vararg.then(|| crate::expr::vararg_lookup_params(types, &[]));
+        let name = lamella_binder::symbols::metadata_type_name(&method.name, arity);
+        declared.return_required_modifiers.contains(&named_symbol("System.Runtime.InteropServices", "InAttribute"))
+            || tokens.method(&owner, &name, vararg_key.as_deref().unwrap_or(types))
+                .is_some_and(|token| tokens.readonly_ref_returns.contains(&token))
+    };
+    if slot {
+        let modes: Vec<_> = declared.signature_parameter_modes().collect();
+        apply_input_modifiers(image, tokens, parameters, &modes);
+    }
+    if readonly_return { readonly_ref_sig(image, tokens, result) } else { result }
+}
+
 fn mint_member_ref(
     method: &lamella_binder::MethodReference,
     image: &mut ImageBuilder,
     tokens: &mut Tokens,
 ) {
+    mint_member_ref_with_init(method, false, image, tokens);
+}
+
+fn mint_member_ref_with_init(
+    method: &lamella_binder::MethodReference,
+    is_init: bool,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) {
+    let init = is_init.then(|| named_symbol("System.Runtime.CompilerServices", "IsExternalInit"));
     if let Some(declaring) = method.declaring_instantiation.as_deref() {
-        mint_instantiated_member_ref(method, declaring, &method.parameters, image, tokens);
+        if let Some(marker) = init
+            && !declaring.return_required_modifiers.contains(&marker)
+        {
+            let mut signature = declaring.clone();
+            signature.return_required_modifiers.push(marker);
+            mint_instantiated_member_ref(method, &signature, &method.parameters, image, tokens);
+        } else {
+            mint_instantiated_member_ref(method, declaring, &method.parameters, image, tokens);
+        }
         return;
     }
     if tokens
@@ -9861,12 +11167,19 @@ fn mint_member_ref(
         .iter()
         .map(|ty| type_sig(tokens, ty))
         .collect();
-    let (Ok(parameter_sigs), Ok(return_sig)) =
+    let (Ok(mut parameter_sigs), Ok(return_sig)) =
         (parameter_sigs, type_sig(tokens, &method.return_type))
     else {
         return;
     };
-    let return_sig = if !method.is_static
+    let return_sig = pinnable_return_signature(method, return_sig, image, tokens);
+    let return_sig = if let Some(marker) = init {
+        mint_named_type_token(&marker, image, tokens);
+        let Some(modifier) = tokens.type_token(&marker) else {
+            return;
+        };
+        TypeSig::Modified { modifier, inner: Box::new(return_sig) }
+    } else if !method.is_static
         && !method.is_vararg
         && method.return_type.is_void()
         && is_init_setter(tokens, &method.declaring_type, &method.name, &method.parameters)
@@ -9875,6 +11188,7 @@ fn mint_member_ref(
     } else {
         return_sig
     };
+    let return_sig = input_member_signature(image, tokens, method, &mut parameter_sigs, return_sig);
     let signature = if method.is_vararg {
         vararg_method_signature(!method.is_static, &parameter_sigs, &return_sig)
     } else {
@@ -9885,7 +11199,7 @@ fn mint_member_ref(
     } else {
         method.parameters.clone()
     };
-    let type_ref = image.type_ref(&namespace, &name);
+    let type_ref = scoped_type_ref(image, tokens, &namespace, &name);
     let member = image.member_ref(type_ref, &method.name, &signature);
     tokens.insert_method(
         &method.declaring_type,
@@ -9979,7 +11293,7 @@ fn mint_instantiated_member_ref(
         .iter()
         .map(|ty| type_sig(tokens, ty))
         .collect();
-    let (Ok(parameter_sigs), Ok(return_sig)) = (
+    let (Ok(mut parameter_sigs), Ok(return_sig)) = (
         parameter_sigs,
         type_sig(tokens, &declaring.return_type),
     ) else {
@@ -9996,6 +11310,8 @@ fn mint_instantiated_member_ref(
             inner: Box::new(return_sig),
         };
     }
+    let return_sig = pinnable_return_signature(method, return_sig, image, tokens);
+    let return_sig = input_member_signature(image, tokens, method, &mut parameter_sigs, return_sig);
     let signature = method_signature(!method.is_static, &parameter_sigs, &return_sig);
     let member = image.member_ref(parent, &method.name, &signature);
     tokens.insert_method(
@@ -10032,7 +11348,7 @@ fn mint_vararg_site_ref(
                 return;
             };
             mint_named_type_token(&method.declaring_type, image, tokens);
-            image.type_ref(&namespace, &name)
+            scoped_type_ref(image, tokens, &namespace, &name)
         }
     };
     for parameter in &method.parameters {
@@ -10050,13 +11366,14 @@ fn mint_vararg_site_ref(
         .collect();
     let extra_sigs: Result<Vec<TypeSig>, _> =
         extra_symbols.iter().map(|ty| type_sig(tokens, ty)).collect();
-    let (Ok(fixed_sigs), Ok(extra_sigs), Ok(return_sig)) = (
+    let (Ok(mut fixed_sigs), Ok(extra_sigs), Ok(return_sig)) = (
         fixed_sigs,
         extra_sigs,
         type_sig(tokens, &method.return_type),
     ) else {
         return;
     };
+    let return_sig = input_member_signature(image, tokens, method, &mut fixed_sigs, return_sig);
     let signature =
         vararg_call_site_signature(!method.is_static, &fixed_sigs, &extra_sigs, &return_sig);
     let member = image.member_ref(parent, &method.name, &signature);
@@ -10171,19 +11488,20 @@ fn mint_generic_definition_ref(
         .iter()
         .map(|ty| type_sig(tokens, ty))
         .collect();
-    let (Ok(parameter_sigs), Ok(return_sig)) = (
+    let (Ok(mut parameter_sigs), Ok(return_sig)) = (
         parameter_sigs,
         type_sig(tokens, &instantiation.return_type),
     ) else {
         return None;
     };
+    let return_sig = input_member_signature(image, tokens, method, &mut parameter_sigs, return_sig);
     let signature = generic_method_signature(
         !method.is_static,
         instantiation.type_parameters.len() as u32,
         &parameter_sigs,
         &return_sig,
     );
-    let type_ref = image.type_ref(&namespace, &name);
+    let type_ref = scoped_type_ref(image, tokens, &namespace, &name);
     let member = image.member_ref(type_ref, &method.name, &signature);
     tokens.insert_method(
         &method.declaring_type,
@@ -10231,12 +11549,13 @@ fn mint_instantiated_generic_definition_ref(
         .iter()
         .map(|ty| type_sig(tokens, ty))
         .collect();
-    let (Ok(parameter_sigs), Ok(return_sig)) = (
+    let (Ok(mut parameter_sigs), Ok(return_sig)) = (
         parameter_sigs,
         type_sig(tokens, &declaring.return_type),
     ) else {
         return None;
     };
+    let return_sig = input_member_signature(image, tokens, method, &mut parameter_sigs, return_sig);
     let signature = generic_method_signature(
         !method.is_static,
         instantiation.type_parameters.len() as u32,
@@ -10513,7 +11832,7 @@ fn mint_type_token(image: &mut ImageBuilder, tokens: &mut Tokens, ty: &TypeSymbo
             system_type_name(*special).map(|(namespace, name)| image.type_ref(namespace, name))
         }
         TypeSymbol::Named(_) => {
-            split_type_name(ty).map(|(namespace, name)| image.type_ref(&namespace, &name))
+            split_type_name(ty).map(|(namespace, name)| scoped_type_ref(image, tokens, &namespace, &name))
         }
         TypeSymbol::Array { element, .. } | TypeSymbol::Pointer(element) => {
             // Instruction operands name an array or pointer through a TypeSpec. Its element's
@@ -10554,8 +11873,62 @@ fn system_type_name(special: SpecialType) -> Option<(&'static str, &'static str)
         SpecialType::Object => ("System", "Object"),
         SpecialType::Decimal => ("System", "Decimal"),
         SpecialType::Void => ("System", "Void"),
+        SpecialType::NInt | SpecialType::NUInt => special.full_name(),
         SpecialType::Null => return None,
     })
+}
+
+/// The binder keeps types with the same name in different assemblies under
+/// distinct keys. The image needs the actual name and the resolution scope
+/// of each enclosing type (ECMA-335 1st ed II.7.3, References to User-defined
+/// Types (`<typeReference>`)).
+fn scoped_type_ref(image: &mut ImageBuilder, tokens: &Tokens, namespace: &str, name: &str) -> Token {
+    let Some(path) = lamella_binder::reference::unscoped_namespace(namespace) else {
+        return image.type_ref(namespace, name);
+    };
+    let model = &tokens.constant_model;
+    let mut restore = Vec::new();
+    let mut scope = namespace;
+    let mut part = name;
+    while let Some(info) = model.get(scope, part) {
+        let Some(real) = lamella_binder::reference::unscoped_namespace(scope) else { break };
+        let qualified = if real.is_empty() {
+            String::from(part)
+        } else {
+            alloc::format!("{real}.{part}")
+        };
+        let ordinary = model.get(real, part);
+        let nested = info.enclosing.is_some();
+        let enclosing = ordinary.and_then(|ty| ty.enclosing.as_deref());
+        // An empty enclosing name matches no enclosing type in the writer.
+        // This also handles a name that is nested in one assembly and names
+        // a type in an ordinary namespace in the other.
+        if nested || enclosing.is_some() {
+            image.set_type_enclosing(&qualified, if nested { real } else { "" });
+        }
+        if !nested && let Some(assembly) = &info.assembly {
+            image.set_type_assembly(&qualified, assembly);
+        }
+        restore.push((qualified, ordinary, nested));
+        if !nested {
+            break;
+        }
+        let Some((outer, simple)) = scope.rsplit_once('.') else { break };
+        scope = outer;
+        part = simple;
+    }
+    let token = image.type_ref(path, name);
+    for (qualified, ordinary, nested) in restore {
+        let enclosing = ordinary.and_then(|ty| ty.enclosing.as_deref());
+        if nested || enclosing.is_some() {
+            image.set_type_enclosing(&qualified, enclosing.unwrap_or(""));
+        }
+        if !nested {
+            let assembly = ordinary.and_then(|ty| ty.assembly.as_deref()).unwrap_or("mscorlib");
+            image.set_type_assembly(&qualified, assembly);
+        }
+    }
+    token
 }
 
 /// Records where every external type LIVES, so the `TypeRef` the writer mints for it names the
@@ -10570,6 +11943,7 @@ fn system_type_name(special: SpecialType) -> Option<(&'static str, &'static str)
 fn register_external_type_scopes(model: &Model, image: &mut ImageBuilder) {
     let entries: Vec<(String, Box<str>, Option<Box<str>>)> = model
         .type_keys()
+        .filter(|(namespace, _)| lamella_binder::reference::unscoped_namespace(namespace).is_none())
         .filter_map(|(namespace, name)| {
             let info = model.get_by_symbol(&named_symbol(namespace, name))?;
             let assembly = info.assembly.clone()?;
@@ -10686,15 +12060,17 @@ fn mint_named_type_token(ty: &TypeSymbol, image: &mut ImageBuilder, tokens: &mut
         mint_named_type_token(element, image, tokens);
         return;
     }
+    // A native size expression needs the backing type's token even when
+    // no other expression names the type.
     let needs_ref = matches!(
         ty,
-        TypeSymbol::Named(_) | TypeSymbol::Special(SpecialType::Decimal)
+        TypeSymbol::Named(_) | TypeSymbol::Special(SpecialType::Decimal | SpecialType::NInt | SpecialType::NUInt)
     );
     if !needs_ref || tokens.type_token(ty).is_some() {
         return;
     }
     if let Some((namespace, name)) = split_type_name(ty) {
-        let token = image.type_ref(&namespace, &name);
+        let token = scoped_type_ref(image, tokens, &namespace, &name);
         tokens.insert_type(ty, token);
     }
 }
@@ -10720,14 +12096,23 @@ fn mint_signature_type(
     {
         let named = definition_symbol(definition, arguments.len());
         if tokens.type_token(&named).is_none()
-            && let Some((namespace, name)) = split_type_name(&binder.resolve_type(&named))
+            && let Some((namespace, name)) = split_type_name(&binder.declared_type(&named))
         {
-            let token = image.type_ref(&namespace, &name);
+            let token = scoped_type_ref(image, tokens, &namespace, &name);
             tokens.insert_type(&named, token);
         }
         for argument in arguments {
             mint_signature_type(binder, argument, image, tokens)?;
         }
+        return Ok(());
+    }
+    // A pointer offset or difference uses sizeof on its element
+    // (ECMA-334 2nd ed 25.5.6, Pointer arithmetic). The native integer
+    // signature alone does not supply the type token for that instruction.
+    if let TypeSymbol::Pointer(element) = syntactic
+        && matches!(**element, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+    {
+        mint_named_type_token(element, image, tokens);
         return Ok(());
     }
     if let TypeSymbol::Array { element, .. }
@@ -10744,13 +12129,13 @@ fn mint_signature_type(
     if !needs_ref || tokens.type_token(syntactic).is_some() {
         return Ok(());
     }
-    let resolved = binder.resolve_type(syntactic);
+    let resolved = binder.declared_type(syntactic);
     if let Some(defined) = tokens.type_token(&resolved) {
         tokens.insert_type(syntactic, defined);
         return Ok(());
     }
     if let Some((namespace, name)) = split_type_name(&resolved) {
-        let token = image.type_ref(&namespace, &name);
+        let token = scoped_type_ref(image, tokens, &namespace, &name);
         tokens.insert_type(syntactic, token);
     }
     Ok(())
@@ -10795,7 +12180,7 @@ fn mint_member_signature_types(
                 let entered = binder.enter_type_parameters(type_parameters, constraints);
                 mint(binder, return_type, image, tokens)?;
                 for parameter in parameters {
-                    mint(binder, &parameter.ty, image, tokens)?;
+                    mint_signature_type(binder, &parameter_value_type(binder, parameter), image, tokens)?;
                 }
                 binder.exit_type_parameters(entered);
             }
@@ -10916,6 +12301,11 @@ fn emit_decimal_constant_attribute(
         return;
     };
     emit_decimal_constant_blob(image, tokens, lo, mid, hi, scale, negative, field);
+}
+
+/// Whether the default of a parameter of type `ty` is a `decimal`: the parameter is one, or a `decimal?`.
+fn is_decimal_or_nullable(ty: &TypeSymbol) -> bool {
+    matches!(lamella_binder::nullable_underlying(ty).unwrap_or(ty), TypeSymbol::Special(SpecialType::Decimal))
 }
 
 /// `[DecimalConstant]` on a `Param`, for an optional parameter whose default is a `decimal`.
@@ -11173,15 +12563,15 @@ fn initializers_of_every_part(
     declaration: &TypeDecl,
     parts: Option<&[PartialPart<'_>]>,
     debug: Option<&DebugContext>,
-    of_one_part: fn(&TypeDecl) -> Vec<Stmt>,
+    of_one_part: impl Fn(&Binder, &TypeDecl) -> Vec<Stmt>,
 ) -> (Vec<Stmt>, Vec<lamella_binder::bound::StatementContext>) {
     let Some(parts) = parts else {
-        return (of_one_part(declaration), Vec::new());
+        return (of_one_part(binder, declaration), Vec::new());
     };
     let mut statements = Vec::new();
     let mut contexts = Vec::new();
     for part in parts {
-        let group = of_one_part(part.declaration);
+        let group = of_one_part(binder, part.declaration);
         append_part_statements(binder, &mut statements, &mut contexts, declaration, debug, part, group);
     }
     (statements, contexts)
@@ -11322,7 +12712,11 @@ fn static_initializers(declaration: &TypeDecl) -> Vec<StaticInitializer<'_>> {
 
 /// Synthesizes `<field> = <init>;` for each static initializer, in declaration order -- the
 /// statements that run first in the static constructor.
-fn static_field_initializer_statements(declaration: &TypeDecl) -> Vec<Stmt> {
+fn static_field_initializer_statements(
+    binder: &Binder,
+    enclosing: &TypeSymbol,
+    declaration: &TypeDecl,
+) -> Vec<Stmt> {
     static_initializers(declaration)
         .into_iter()
         .map(|entry| {
@@ -11331,16 +12725,28 @@ fn static_field_initializer_statements(declaration: &TypeDecl) -> Vec<Stmt> {
             // target a verbatim name so the binder cannot discard a store to _.
             let target = Expr::new(
                 ExprKind::Name {
-                    name: entry.target,
+                    name: entry.target.clone(),
                     verbatim: true,
                 },
                 entry.span,
             );
+            // Use the same folded value as the decimal constant's attribute. The binder
+            // rejects a constant as an assignment target, so the generated store cannot
+            // supply the type of new() again (C# 9.0 proposal, Target-typed new, Specification).
+            let value = if matches!(entry.field_ty, TypeSymbol::Special(SpecialType::Decimal))
+                && let Some(owner) = binder.model().get_by_symbol(enclosing)
+                && let Some(field) = owner.find_field(&entry.target)
+                && let Some(value @ Literal::Decimal { .. }) = &field.constant
+            {
+                Expr::new(ExprKind::Literal(value.clone()), entry.init.span)
+            } else {
+                entry.init.clone()
+            };
             let assignment = Expr::new(
                 ExprKind::Assignment {
                     operator: AssignmentOperator::Assign,
                     target: Box::new(target),
-                    value: Box::new(entry.init.clone()),
+                    value: Box::new(value),
                 },
                 entry.span,
             );
@@ -11595,6 +13001,8 @@ fn type_sig(tokens: &Tokens, ty: &TypeSymbol) -> Result<TypeSig, crate::EmitErro
         SpecialType::UInt32 => TypeSig::UInt32,
         SpecialType::Int64 => TypeSig::Int64,
         SpecialType::UInt64 => TypeSig::UInt64,
+        SpecialType::NInt => TypeSig::NativeInt,
+        SpecialType::NUInt => TypeSig::NativeUInt,
         SpecialType::Single => TypeSig::Single,
         SpecialType::Double => TypeSig::Double,
         SpecialType::String => TypeSig::String,
@@ -11820,6 +13228,10 @@ fn assign_tokens(
             partials,
         );
     }
+    anonymous::reserve_generated_types(
+        binder.model(), binder.model().generated_types(), &mut tokens,
+        &mut next_type, &mut next_field, &mut next_method,
+    );
     tokens
 }
 
@@ -12010,7 +13422,7 @@ fn collect_type_tokens(
                     binder.enter_type_parameters(type_parameters, constraints);
                 let mut params: Vec<TypeSymbol> = parameters
                     .iter()
-                    .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
+                    .map(|parameter| declared_parameter_symbol(binder, parameter))
                     .collect();
                 binder.exit_type_parameters(method_type_parameters);
                 if *is_vararg {
@@ -12109,6 +13521,9 @@ fn collect_type_tokens(
                 let row_name =
                     explicit_accessor_name(explicit_interface.as_ref(), &accessor_name("get_", name));
                 let token = reserve_method_row(tokens, next_method, &declaring, &row_name);
+                if is_readonly_ref(ty) {
+                    tokens.readonly_ref_returns.insert(token);
+                }
                 tokens.insert_method(&declaring, &row_name, &[], token);
             }
             if emitted(setter) {
@@ -12150,6 +13565,9 @@ fn collect_type_tokens(
             };
             if emitted(getter) {
                 let token = reserve_method_row(tokens, next_method, &declaring, &row_name("get_"));
+                if is_readonly_ref(ty) {
+                    tokens.readonly_ref_returns.insert(token);
+                }
                 tokens.insert_method(&declaring, &key("get_"), &indices, token);
                 if explicit_interface.is_none() {
                     alias_renamed_accessor(tokens, &declaring, "get_", &accessor, &indices, token);
@@ -12229,29 +13647,16 @@ fn collect_type_tokens(
         let token = reserve_method_row(tokens, next_method, &declaring, &row.name);
         tokens.insert_method(&declaring, &row.name, &row.parameters, token);
     }
-    let enclosing_full = lamella_binder::declared_full_name(namespace, declaration);
-    for member in &declaration.members {
-        if let Member::NestedType(nested) = member {
-            if matches!(
-                nested.as_ref(),
-                NamespaceMember::Type(_)
-                    | NamespaceMember::Enum(_)
-                    | NamespaceMember::Delegate(_)
-            ) {
-                collect_tokens(
-                    tokens,
-                    binder,
-                    next_type,
-                    next_field,
-                    next_method,
-                    &[],
-                    core::slice::from_ref(nested.as_ref()),
-                    &enclosing_full,
-                    partials,
-                );
-            }
-        }
-    }
+    collect_nested_tokens(
+        tokens,
+        binder,
+        next_type,
+        next_field,
+        next_method,
+        namespace,
+        declaration,
+        partials,
+    );
     for part in later {
         let part_scope = enter_part(binder, part);
         collect_nested_tokens(
@@ -12268,7 +13673,8 @@ fn collect_type_tokens(
     }
 }
 
-/// The nested-type half of [`collect_type_tokens`], for the parts after the first.
+/// Reserve nested types in the order [`emit_nested_types`] writes them. The
+/// fields of every part of the enclosing type precede the first nested type.
 #[allow(clippy::too_many_arguments)]
 fn collect_nested_tokens(
     tokens: &mut Tokens,
@@ -12301,8 +13707,30 @@ fn collect_nested_tokens(
                     partials,
                 );
             }
+        } else if let Member::Field { buffer: Some(_), declarators, .. } = member {
+            let owner = type_symbol_from_dotted(&enclosing_full);
+            for declarator in declarators {
+                if let Some((definition, _)) =
+                    buffer_definition(binder.model(), &owner, &declarator.name)
+                {
+                    reserve_buffer_storage(tokens, next_type, next_field, &definition);
+                }
+            }
         }
     }
+}
+
+fn reserve_buffer_storage(
+    tokens: &mut Tokens,
+    next_type: &mut u32,
+    next_field: &mut u32,
+    definition: &TypeSymbol,
+) {
+    *next_type += 1;
+    tokens.insert_type(definition, Token::new(TYPE_DEF, *next_type));
+    tokens.insert_struct(definition);
+    *next_field += 1;
+    tokens.insert_field(definition, "FixedElementField", Token::new(FIELD, *next_field));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12508,6 +13936,29 @@ mod tests {
             let after = ty.methods().find(|method| method.name() == Some("After"))
                 .expect("the following member keeps its row");
             assert_ne!(after.rva(), 0);
+        }
+    }
+
+    /// A static `extern` property's accessors are static methods, and their signatures have no
+    /// HASTHIS (ECMA-335 II.23.2.1, MethodDefSig); an instance property's keep it.
+    #[test]
+    fn extern_property_accessors_are_static_when_the_property_is() {
+        for (member, getter, setter, is_static) in [
+            ("public static extern int P { get; set; }", "get_P", "set_P", true),
+            ("public extern int Q { get; set; }", "get_Q", "set_Q", false),
+        ] {
+            let source = alloc::format!("class C {{ {member} }}");
+            let unit = parse_compilation_unit(&source).unit;
+            let output = compile_unit(&unit, "extern.dll", "extern");
+            let image = output.image.expect("extern properties emit an image");
+            let assembly = Assembly::read(&image).expect("read emitted image");
+            let ty = assembly.find_type("", "C").expect("declaring type");
+            for name in [getter, setter] {
+                let method = ty.methods().find(|method| method.name() == Some(name))
+                    .expect("the extern accessor keeps its method row");
+                assert_eq!(method.flags() & 0x10 != 0, is_static, "{name}: the Static flag");
+                assert_eq!(method.signature().unwrap().has_this, !is_static, "{name}: HASTHIS");
+            }
         }
     }
 
@@ -13190,6 +14641,7 @@ mod tests {
             &references,
             &imported,
             LanguageVersion::CSharp4,
+            Vec::new(),
             false,
         )
         .expect("the barrier is minted from the assertion above");
@@ -13323,6 +14775,7 @@ mod tests {
             &references,
             &imported,
             LanguageVersion::CSharp2,
+            Vec::new(),
             false,
         )
         .expect("the barrier is minted from the assertion above, not from a bare `false`");
@@ -15382,6 +16835,7 @@ mod tests {
                 no_refs,
                 &imported,
                 LanguageVersion::default(),
+                Vec::new(),
                 false,
             )
             .is_some()
@@ -15392,6 +16846,7 @@ mod tests {
                 no_refs,
                 &imported,
                 LanguageVersion::default(),
+                Vec::new(),
                 true,
             )
             .is_none()

@@ -12,7 +12,57 @@ use alloc::string::{String, ToString};
 use lamella_syntax::ast::Literal;
 use lamella_syntax::span::Span;
 
+/// A cast to a nullable type first converts the value to the underlying
+/// type. Identify that step when a native integer is involved (C# 9.0
+/// proposal, Native-sized integers, Conversions).
+pub(super) fn native_constant_target<'a>(
+    from: &TypeSymbol,
+    to: &'a TypeSymbol,
+) -> Option<&'a TypeSymbol> {
+    use SpecialType::{NInt, NUInt};
+    let target = crate::conversion::nullable_underlying(to).unwrap_or(to);
+    match (from, target) {
+        (TypeSymbol::Pointer(_), _) | (_, TypeSymbol::Pointer(_)) => None,
+        (TypeSymbol::Special(NInt | NUInt), _) | (_, TypeSymbol::Special(NInt | NUInt)) => {
+            Some(target)
+        }
+        _ => None,
+    }
+}
+
 impl Binder {
+    /// An invalid implicit conversion can also leave a native field without
+    /// a constant. Check the range of the converted value even if the source
+    /// is constant (C# 9.0 proposal, Native-sized integers, Constants).
+    pub(super) fn native_field_constant_failed(
+        &self,
+        value: &BoundExpr,
+        target: &TypeSymbol,
+        folded: Option<&Literal>,
+        before: usize,
+        span: Span,
+    ) -> bool {
+        if value.ty == TypeSymbol::Special(SpecialType::Null) {
+            return crate::native_integer::native_from_pointer_operator(&self.model, target).is_some();
+        }
+        let TypeSymbol::Special(target) = target else { return false };
+        if !self.diagnostics[before..].iter().any(|d| {
+            d.span == span && matches!(d.kind, DiagnosticKind::ExplicitConversionExists { .. })
+        }) {
+            return false;
+        }
+        match folded {
+            None | Some(Literal::Null) => true,
+            Some(Literal::Real { bits, .. }) => {
+                let real = f64::from_bits(*bits);
+                real.is_finite() && requires_wide_native(*target, real as i128, true)
+            }
+            Some(literal) => self.integral_constant_type(&value.ty)
+                .and_then(|source| integral_constant::value(literal, source))
+                .is_some_and(|number| requires_wide_native(*target, number, false)),
+        }
+    }
+
     /// Reports overflow and returns false when the constant conversion is out of range.
     pub(super) fn check_constant_cast_range(
         &mut self,
@@ -23,6 +73,8 @@ impl Binder {
         // Nullable and user-defined types are not constant-expression types
         // (ECMA-334 2nd ed 14.15; 4th ed 14.16). Their numeric conversion steps
         // are evaluated at run time, even when the operand is constant.
+        let native = native_constant_target(&operand.ty, target);
+        let target = native.unwrap_or(target);
         let target_integral = self.integral_constant_type(target);
         if target_integral.is_none()
             && !matches!(
@@ -65,6 +117,16 @@ impl Binder {
                 Literal::Decimal { .. } if source_decimal => decimal_integer(&value),
                 _ => return true,
             };
+            if !source_decimal
+                && let Some(integer) = integer
+                && requires_wide_native(target, integer, source_real)
+            {
+                self.report(Diagnostic::new(DiagnosticKind::NativeConstantMayOverflow {
+                    value: native_constant_text(&value, source_integral).into(),
+                    to: TypeSymbol::Special(target).to_string().into(),
+                }, span));
+                return true;
+            }
             let (width, signed) = integral_constant::layout(target).expect("integral target");
             let (min, max) = if signed {
                 let limit = 1i128 << (width - 1);
@@ -93,7 +155,11 @@ impl Binder {
             return true;
         }
 
-        let value = display_value(&value, source_integral).into();
+        let value = if native.is_some() {
+            native_constant_text(&value, source_integral)
+        } else {
+            display_value(&value, source_integral)
+        }.into();
         let to = target.to_string().into();
         let kind = if decimal_conversion {
             // Decimal conversions can overflow even in an unchecked context
@@ -104,6 +170,47 @@ impl Binder {
         };
         self.report(Diagnostic::new(kind, span));
         false
+    }
+}
+
+/// The widest runtime range for a native cast. A value that fits only
+/// this range cannot be folded (C# 9.0 proposal, Native-sized integers,
+/// Constants).
+fn native_cast_range(target: SpecialType) -> Option<SpecialType> {
+    match target {
+        SpecialType::NInt => Some(SpecialType::Int64),
+        SpecialType::NUInt => Some(SpecialType::UInt64),
+        _ => None,
+    }
+}
+
+fn requires_wide_native(target: SpecialType, integer: i128, source_real: bool) -> bool {
+    let Some(wide) = native_cast_range(target) else { return false };
+    !integral_constant::fits(integer, target)
+        && integral_constant::fits(integer, wide)
+        && !(source_real && integer == i128::from(i64::MIN))
+}
+
+fn native_constant_text(value: &Literal, integral: Option<SpecialType>) -> String {
+    match value {
+        Literal::Decimal { .. } => alloc::format!("{}M", display_value(value, integral)),
+        Literal::Real { bits, suffix } if f64::from_bits(*bits).is_finite() => {
+            let real = f64::from_bits(*bits);
+            let single = matches!(suffix, lamella_syntax::token::RealSuffix::Float);
+            let text = if single {
+                alloc::format!("{:E}", real as f32)
+            } else {
+                alloc::format!("{real:E}")
+            };
+            if let Some((digits, exponent)) = text.split_once('E')
+                && let Ok(power) = exponent.parse::<i32>()
+                && power >= if single { 9 } else { 17 }
+            {
+                return alloc::format!("{digits}E+{power:02}");
+            }
+            if single { (real as f32).to_string() } else { real.to_string() }
+        }
+        _ => display_value(value, integral),
     }
 }
 

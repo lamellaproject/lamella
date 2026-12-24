@@ -186,16 +186,16 @@ impl PointerImages {
     }
 
     /// The collector's pass over the objects' ranges: a surviving object's range follows it to its
-    /// new index (`remap[old]`), and a collected object's range is freed for later storages. A
-    /// storage's image is not a reference, so it keeps nothing alive.
+    /// new index (`new_index(old)`), and a collected object's range, whose object has none, is freed
+    /// for later storages. A storage's image is not a reference, so it keeps nothing alive.
     #[cfg(feature = "gc")]
-    pub(crate) fn relocate(&mut self, remap: &[Option<u32>]) {
+    pub(crate) fn relocate(&mut self, new_index: impl Fn(u32) -> Option<u32>) {
         let free = &mut self.free;
         self.ranges.retain_mut(|range| {
             let Storage::Object(index) = range.storage else {
                 return true;
             };
-            match remap.get(index as usize).copied().flatten() {
+            match new_index(index) {
                 Some(moved) => {
                     range.storage = Storage::Object(moved);
                     true
@@ -240,9 +240,7 @@ mod tests {
         let mut images = PointerImages::default();
         let dead = images.image(Storage::Object(3), 40, 0).unwrap();
         let kept = images.image(Storage::Object(5), 8, 2).unwrap() - 2;
-        let mut remap = alloc::vec![None; 6];
-        remap[5] = Some(1);
-        images.relocate(&remap);
+        images.relocate(|index| (index == 5).then_some(1));
         assert_eq!(images.storage_at(i64::from(dead)), None);
         assert_eq!(images.storage_at(i64::from(kept)), Some((Storage::Object(1), 0)));
         assert_eq!(images.image(Storage::Object(1), 8, 0).unwrap(), kept, "a moved object keeps its image");

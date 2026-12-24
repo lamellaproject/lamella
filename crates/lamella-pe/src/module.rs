@@ -1462,6 +1462,35 @@ mod tests {
         assert_eq!(&checksum[7..], &crate::sha256::sha256(&expected_pdb)[..]);
     }
 
+    /// A reader takes a CodeView entry for a Portable PDB's only by the entry's version, and it
+    /// matches the PDB by the record's GUID together with the entry's stamp, the last four bytes
+    /// of the PDB's id (Portable PDB format, PE/COFF specification, CodeView Debug Directory
+    /// Entry; the versions of the other two entries are from the same document).
+    #[test]
+    fn a_debug_entry_carries_its_formats_version_and_the_pdbs_whole_id() {
+        let build = || {
+            let mut builder = ImageBuilder::new("test.dll", "test");
+            let object = builder.object_type();
+            builder.add_type("App", "Program", object, PUBLIC_CLASS);
+            let entry =
+                builder.add_method("Main", &[0x00, 0x00, 0x01], &[0x06, 0x2A], PUBLIC_STATIC, IL_MANAGED, &[]);
+            builder.set_content_id(b"class Program { static void Main() { } }");
+            (builder, entry)
+        };
+        let (builder, entry) = build();
+        let id = builder.pdb_id();
+        let separate = builder.finish_with_debug(entry, false, "test.pdb");
+        let (builder, entry) = build();
+        let embedded = builder.finish_with_embedded_debug(entry, false, &[], "test.pdb");
+        let versions = [(2, (0x0100, 0x504D)), (17, (0x0100, 0x0100)), (19, (1, 0))];
+        for (image, expected) in [(separate, &versions[..1]), (embedded, &versions[..])] {
+            let entries = crate::pe::read_debug_entries(&image);
+            assert_eq!(entries.iter().map(|e| (e.kind, e.version)).collect::<Vec<_>>(), expected);
+            assert_eq!(entries[0].record[4..20], id[..16]);
+            assert_eq!(entries[0].stamp.to_le_bytes(), id[16..]);
+        }
+    }
+
     #[test]
     fn assembles_a_module_with_a_method_that_round_trips() {
         let mut builder = ImageBuilder::new("test.dll", "test");

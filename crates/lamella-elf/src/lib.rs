@@ -253,6 +253,23 @@ pub const STACKMAP_STATICS_PREFIX: &str = "__lamella_smstat_";
 /// symbol plus 4 rather than through a second symbol that could come to disagree with it.
 pub const STATICS_BASE_PREFIX: &str = "__lamella_statics_";
 
+/// The prefix on the region symbol of one CONSTRUCTED TYPE's static fields,
+/// `__lamella_typestatics_<hash>.<spelling>`: the type's canonical spelling, and eight lowercase hex digits
+/// over the assemblies that declare the types which the spelling names, because two assemblies can each
+/// declare a type of one name.
+///
+/// Every object with code that uses the type's static fields names the region undefined, with its size in
+/// `st_size`, as it names its assembly's own ([`STATICS_BASE_PREFIX`]). `lamella-linker` lays the region
+/// once for all of them, behind the assemblies' regions. It has no reserved words: the exception's pair is
+/// in the entry assembly's region.
+pub const TYPE_STATICS_PREFIX: &str = "__lamella_typestatics_";
+
+/// The prefix on the GLOBAL-roots record of a constructed type's region, `__lamella_smtype_<hash>.<spelling>`,
+/// a record of the form [`STACKMAP_STATICS_PREFIX`]'s have. The linker keeps it only with code that names the
+/// region: an object can have code for a type that the program never reaches, and a record kept without that
+/// code would keep the region's RAM.
+pub const STACKMAP_TYPE_STATICS_PREFIX: &str = "__lamella_smtype_";
+
 /// The ONE VES-global in-flight exception word, shared by EVERY assembly's throw/catch lowering
 /// (`__lamella_eh_tag`). Splitting it out of the per-assembly static regions is what keeps EH
 /// working across assemblies: a corlib `throw` and a program `catch` must read the SAME word, so

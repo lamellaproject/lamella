@@ -50,13 +50,16 @@ pub(super) const RSA: &[SignatureScheme] = &[
     SignatureScheme::RSA_PKCS1_SHA512,
 ];
 
+// A TLS 1.2 suite states no limit on the records that one key protects. TLS 1.2 changes its key
+// only in a new handshake, which rustls does not do, so at a limit rustls would close the
+// connection. RFC 9325 section 4.4 recommends a limit for AES-GCM and does not require one.
 macro_rules! suite12 {
-    ($name:ident, $sign:ident, $hash:ident, $aead:ty, $explicit:expr, $limit:expr) => {
+    ($name:ident, $sign:ident, $hash:ident, $aead:ty, $explicit:expr) => {
         SupportedCipherSuite::Tls12(&Tls12CipherSuite {
             common: CipherSuiteCommon {
                 suite: CipherSuite::$name,
                 hash_provider: &Sha::$hash,
-                confidentiality_limit: $limit,
+                confidentiality_limit: u64::MAX,
             },
             kx: KeyExchangeAlgorithm::ECDHE,
             sign: $sign,
@@ -80,48 +83,42 @@ pub(super) const SUITES: &[SupportedCipherSuite] = &[
         ECDSA,
         Sha256,
         Aes128Gcm,
-        8,
-        1 << 24
+        8
     ),
     suite12!(
         TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         RSA,
         Sha256,
         Aes128Gcm,
-        8,
-        1 << 24
+        8
     ),
     suite12!(
         TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         ECDSA,
         Sha384,
         Aes256Gcm,
-        8,
-        1 << 24
+        8
     ),
     suite12!(
         TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
         RSA,
         Sha384,
         Aes256Gcm,
-        8,
-        1 << 24
+        8
     ),
     suite12!(
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         ECDSA,
         Sha256,
         ChaCha20Poly1305,
-        0,
-        u64::MAX
+        0
     ),
     suite12!(
         TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
         RSA,
         Sha256,
         ChaCha20Poly1305,
-        0,
-        u64::MAX
+        0
     ),
 ];
 

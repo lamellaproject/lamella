@@ -195,6 +195,7 @@ spelled_enum! {
         ">>=" => GreaterThanGreaterThanEquals,
         "->" => Arrow,
         "=>" => EqualsGreaterThan,
+        ".." => DotDot,
     }
 }
 
@@ -499,9 +500,10 @@ mod tests {
 
     /// Count the spellings across all language versions, including those gated by the parser.
     #[test]
-    fn the_operator_inventory_includes_coalescing_assignment() {
-        assert_eq!(Punctuator::all().len(), 49);
+    fn the_operator_inventory_includes_coalescing_assignment_and_the_range_operator() {
+        assert_eq!(Punctuator::all().len(), 50);
         assert_eq!(Punctuator::QuestionQuestionEquals.as_str(), "??=");
+        assert_eq!(Punctuator::DotDot.as_str(), "..");
     }
 
     #[test]

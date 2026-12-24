@@ -24,15 +24,16 @@ namespace System.Net.Security
     /// <para>The rustls engine cannot check a P-521 signature, in a certificate chain or in
     /// the server's handshake. It checks P-384, Ed25519 and RSA signatures, but a client
     /// certificate for it needs an ECDSA P-256 key. It cannot sign with a P-384 or Ed25519 key.
-    /// It refuses an RSA key: <c>AuthenticateAsClient</c> throws
-    /// <see cref="AuthenticationException"/> before it sends anything. The time that the
-    /// engine's RSA signing takes depends on the private key, so whoever measures it, the server
-    /// or somebody else on the network, may be able to work out the key (RUSTSEC-2023-0071).
-    /// The Mbed TLS engine accepts an RSA key.</para>
+    /// Unless the firmware is built with RSA client keys, it refuses an RSA key:
+    /// <c>AuthenticateAsClient</c> throws <see cref="AuthenticationException"/> before it sends
+    /// anything, and the message says what to use instead. The Mbed TLS engine accepts an RSA
+    /// key.</para>
     /// <para>Firmware built with the <c>tls-rustls-rsa-client-keys</c> feature accepts an RSA key
-    /// on the rustls engine too. Leave that feature off unless a server accepts only client
-    /// certificates with RSA keys and you cannot use the Mbed TLS engine, for example because
-    /// the server requires TLS 1.3.</para>
+    /// on the rustls engine too. The feature is off by default because the time that the engine's
+    /// RSA signing takes depends on the private key, so whoever measures that time over many
+    /// connections, the server or somebody else on the network, may be able to work out the key.
+    /// Leave the feature off unless a server accepts only client certificates with RSA keys and you
+    /// cannot use the Mbed TLS engine.</para>
     /// <para>The validation callback runs after the client has sent its handshake messages, as
     /// .NET's <c>SslStream</c> does on Windows. So if you supply a client certificate, the server
     /// receives it, and the client's signature, before the callback can reject the server. The
@@ -269,7 +270,7 @@ namespace System.Net.Security
                     throw new AuthenticationException("The client certificate's private key is not the certificate's.");
                 if (config == IdentityRsaKeyRefused)
                     throw new AuthenticationException(
-                        "This TLS engine does not accept an RSA client key, because its RSA signing is open to a timing attack that can reveal the key (RUSTSEC-2023-0071). Use a certificate with an ECDSA P-256 key, or the Mbed TLS engine.");
+                        "This TLS engine was built without RSA client keys. Use a certificate with an ECDSA P-256 key, the Mbed TLS engine, or a build with RSA client keys turned on (see the TLS guide).");
             }
             if (config < 0) throw new AuthenticationException("Could not build the TLS client configuration.");
             _tls = TlsNative.ClientNew(config, targetHost);
@@ -305,7 +306,7 @@ namespace System.Net.Security
                 if (!accepted)
                 {
                     RejectPeer();
-                    throw new AuthenticationException("The remote certificate was rejected by the validation callback.");
+                    throw new AuthenticationException("The remote certificate was rejected by the provided RemoteCertificateValidationCallback.");
                 }
             }
             else if (errors != SslPolicyErrors.None)

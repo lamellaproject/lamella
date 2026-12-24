@@ -1,7 +1,6 @@
-# BLOCK layout: the ESP32-C6 peripheral clock/reset block -- the UART0 slot's registers
-# (other peripherals' slots are appended as their consumers
-# land). Registers here are SLOT-named
-# (each peripheral owns fixed offsets within PCR); the field layout is shared across slots.
+# BLOCK layout: the ESP32-C6 peripheral clock/reset block -- the slots of UART0, I2C and SPI2
+# Each peripheral has a slot of its own at a fixed offset, a register is named by its slot, and the
+# fields are the same in every slot.
 
 [table]
 kind = "block"
@@ -21,5 +20,31 @@ width = 32
 fields = { SCLK_DIV_A = [0, 6], SCLK_DIV_B = [6, 6], SCLK_DIV_NUM = [12, 8], SCLK_SEL = [20, 2], SCLK_EN = [22, 1] }
 notes = "Function-clock source + coarse divider: SCLK_SEL 1 = PLL_F80M, 2 = RTC, 3 = XTAL (40 MHz). sclk = src / (1 + DIV_NUM + DIV_A/DIV_B)."
 
+[registers.I2C_CONF]
+offset = 0x20
+width = 32
+fields = { CLK_EN = [0, 1], RST_EN = [1, 1] }
+notes = "The I2C controller's bus clock and its reset: RST_EN 1 holds the controller in reset (TRM Register 8.7)."
+
+[registers.I2C_SCLK_CONF]
+offset = 0x24
+width = 32
+fields = { SCLK_DIV_A = [0, 6], SCLK_DIV_B = [6, 6], SCLK_DIV_NUM = [12, 8], SCLK_SEL = [20, 1], SCLK_EN = [22, 1] }
+notes = "I2C_SCLK's source and divider: SCLK_SEL 0 = XTAL (40 MHz), 1 = RC_FAST. The divisor is DIV_NUM + 1 + DIV_A/DIV_B, and at 0 the source goes through undivided (TRM Register 8.8 and 29.4.1)."
+
+[registers.SPI2_CONF]
+offset = 0xC0
+width = 32
+fields = { CLK_EN = [0, 1], RST_EN = [1, 1] }
+notes = "GP-SPI2's bus clock and its reset: RST_EN 1 holds the controller in reset (TRM Register 8.45)."
+
+[registers.SPI2_CLKM_CONF]
+offset = 0xC4
+width = 32
+fields = { CLKM_SEL = [20, 2], CLKM_EN = [22, 1] }
+notes = "GP-SPI2's module clock: CLKM_SEL 0 = XTAL (40 MHz), 1 = PLL_F80M, 2 = RC_FAST (TRM Register 8.46)."
+
 [constants]
 SCLK_SEL_XTAL = 3
+I2C_SCLK_SEL_XTAL = 0
+SPI2_CLKM_SEL_XTAL = 0

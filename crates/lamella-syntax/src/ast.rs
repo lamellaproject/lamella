@@ -95,6 +95,9 @@ pub enum RefPosition {
     Reassignment,
     /// `return ref e;`.
     Return,
+    /// An explicit `in` argument. Its `out` flag is false, as for `ref`
+    /// (ECMA-334 7th ed 12.6.2.1, General).
+    InputArgument,
 }
 
 /// The kind of an [`Expr`], with any child expressions (ECMA-334 1st ed, 14).
@@ -311,6 +314,9 @@ pub enum ExprKind {
         /// The `=>`. An error about the lambda as a whole, such as a delegate it does not fit, is
         /// reported here.
         arrow: Span,
+        /// The parameters at these positions have slots but introduce no names
+        /// (C# 9.0 proposal, Lambda discard parameters).
+        discard_parameters: Box<[usize]>,
     },
     /// An anonymous method (ECMA-334 4th ed 14.5.15, Anonymous methods).
     AnonymousMethod {
@@ -506,6 +512,36 @@ pub enum ExprKind {
     /// A placeholder for an expression that could not be parsed. It is emitted
     /// with a diagnostic so the parser can keep building a tree for the rest.
     Error,
+    /// An index counted from the end (C# 8.0 proposal, Ranges, System.Index).
+    IndexFromEnd {
+        /// The caret alone.
+        operator: Span,
+        /// The expression that supplies the distance from the end.
+        operand: Box<Expr>,
+    },
+    /// A range with two independently optional endpoints
+    /// (C# 8.0 proposal, Ranges, System.Range).
+    Range {
+        /// The pair of dots.
+        operator: Span,
+        /// The inclusive start, when written.
+        start: Option<Box<Expr>>,
+        /// The exclusive end, when written.
+        end: Option<Box<Expr>>,
+    },
+    /// The members of an anonymous object in source order
+    /// (C# 3.0 spec, 7.5.10.6, Anonymous object creation expressions).
+    AnonymousObject(Vec<AnonymousMember>),
+    /// Keep the receiver until the binder can distinguish its type
+    /// (C# 9.0 proposal, Records, `with` expression).
+    With {
+        /// The expression to copy.
+        receiver: Box<Expr>,
+        /// The location of the contextual keyword.
+        keyword: Span,
+        /// The replacements in source order.
+        initializers: Vec<WithInitializer>,
+    },
 }
 
 /// Whether an identifier can denote a discard. In C# 7 through 7.3 the
@@ -1250,7 +1286,7 @@ pub enum SwitchLabel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GotoTarget {
     /// `goto label ;`.
-    Label(Box<str>),
+    Label(Identifier),
     /// `goto case constant-expression ;`.
     Case(Expr),
     /// `goto default ;`.
@@ -1343,7 +1379,7 @@ pub struct CompilationUnit {
     /// binder imports these once for the whole compilation, beneath every file's own directives,
     /// and reports on each in the file that wrote it.
     pub global_usings: Vec<UsingDirective>,
-    /// The file-level using directives.
+    /// The file's extern alias and using directives in source order.
     pub usings: Vec<UsingDirective>,
     /// The top-level namespace and type declarations.
     pub members: Vec<NamespaceMember>,
@@ -1363,10 +1399,13 @@ pub struct CompilationUnit {
     /// The byte ranges of the file's `unsafe { ... }` blocks (18.1). The parser lowers each to a
     /// plain block, so this is what is left of the fact that the block is an unsafe context.
     pub unsafe_blocks: Vec<Span>,
-    /// Identifier tokens whose written byte length differs from the length
-    /// of their decoded name, in source order. A diagnostic can use these
-    /// ranges to underline the first identifier in a qualified type name.
+    /// These ranges identify names whose spelling changes length during
+    /// decoding and names immediately after `::` or `.`. Diagnostics can underline
+    /// the identifier even when comments separate it from its qualifier.
     pub identifier_spans: Vec<Span>,
+    /// The operator tokens beside a delegate keyword or a closing brace.
+    /// An ambiguous operator is reported at the token between its operands.
+    pub callback_operators: Vec<Span>,
 }
 
 /// A dotted name such as `System.Collections` (10.8).
@@ -1530,6 +1569,26 @@ pub struct CollectionElement {
     pub span: Span,
 }
 
+/// One declarator in an anonymous object initializer
+/// (C# 3.0 spec, 7.5.10.6, Anonymous object creation expressions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnonymousMember {
+    /// The identifier before the equals sign, if present.
+    pub name: Option<Identifier>,
+    /// The value, which also supplies the name in a projection.
+    pub value: Expr,
+}
+
+/// An entry in a `with` expression. A missing name lets the binder
+/// diagnose a bare expression at its own location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithInitializer {
+    /// The identifier to the left of the equals sign, if present.
+    pub name: Option<Identifier>,
+    /// The assigned value or the bare expression.
+    pub value: Expr,
+}
+
 /// One `name = value` inside an object initializer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberInitializer {
@@ -1554,7 +1613,8 @@ pub enum MemberInitializerValue {
     Nested(Initializer),
 }
 
-/// A `using` directive (16.3): import a namespace, import a type's statics, or define an alias.
+/// An extern alias or using directive (ECMA-334 4th ed 16.3, Extern alias
+/// directives, and 16.4, Using directives).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsingDirective {
     /// What the directive imports.
@@ -1572,24 +1632,27 @@ pub enum UsingKind {
     /// nested types into scope, nameable without qualification (ECMA-334 6th ed, 13.5.4).
     ///
     Static(QualifiedName),
-    /// `using X = A.B.C ;` -- an alias for a namespace or type.
+    /// A using alias or an extern alias.
     Alias {
         /// The alias identifier.
         name: Box<str>,
-        /// The aliased namespace or type name.
+        /// The source of the alias's target.
         target: UsingAliasTarget,
-        /// The alias identifier's byte range, where a second alias of the same name is reported.
+        /// The alias identifier's byte range.
         name_span: Span,
     },
 }
 
-/// The name on the right of a using alias directive.
+/// How the compiler finds the namespace or type an alias names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UsingAliasTarget {
     /// A dotted namespace or type name, with the span of each identifier.
     Name(QualifiedName),
     /// A type name with one or more type argument lists.
     Constructed(TypeRef),
+    /// A reference supplies the namespace. The span marks the `extern` keyword
+    /// for the language version diagnostic (ECMA-334 4th ed 16.3, Extern alias directives).
+    Extern(Span),
 }
 
 /// A member of a compilation unit or namespace (16.4). Also used for a type
@@ -1677,7 +1740,7 @@ pub struct DelegateDecl {
 pub struct NamespaceDecl {
     /// The (possibly dotted) namespace name.
     pub name: QualifiedName,
-    /// The namespace body's using directives.
+    /// The namespace body's extern alias and using directives in source order.
     pub usings: Vec<UsingDirective>,
     /// The namespace body's member declarations.
     pub members: Vec<NamespaceMember>,
@@ -1774,18 +1837,17 @@ pub struct RecordParts {
     pub keyword_span: Span,
 }
 
-/// One declared type parameter (C# 2.0): the `T` in `class Box<T>` or `T M<T>(T)`.
-///
-/// The name is the whole of it. Constraints (`where T : IComparable`) are a separate clause that
-/// follows the parameter LIST rather than the parameter, so they are not a field here; they live
-/// on the declaration as [`TypeParameterConstraintClause`], which is the shape the grammar has
-/// (25.7) and the shape that lets a clause name a parameter that was never declared.
+/// One declared type parameter and its attributes (ECMA-334 4th ed 25.1.1, Type parameters).
+/// The declaration keeps each [`TypeParameterConstraintClause`] separately so the binder can
+/// diagnose a clause that names an undeclared parameter (ECMA-334 4th ed 25.7, Constraints).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParameter {
     /// The parameter's name.
     pub name: Box<str>,
     /// The byte range the name covers.
     pub span: Span,
+    /// The attribute sections to bind for this parameter.
+    pub attributes: Vec<AttributeSection>,
 }
 
 /// One `where` clause (C# 2.0; ECMA-334 4th ed 25.7): `where T : class, IComparable, new()`.
@@ -1918,6 +1980,37 @@ pub enum Modifier {
     Ref,
 }
 
+/// The sizes in a fixed-size buffer declaration, in the same order as the field names
+/// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferDeclaration {
+    /// The span of the `fixed` keyword.
+    pub keyword: Span,
+    /// Each declarator has a separate pair of brackets.
+    pub sizes: Vec<BufferSize>,
+    /// The binder reports these alongside errors in the other declarations.
+    pub modifier_errors: Vec<BufferModifierError>,
+}
+
+/// A modifier that cannot apply to a buffer (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferModifierError {
+    /// The repeated keyword and the span of its second occurrence.
+    Duplicate(Box<str>, Span),
+    /// A misplaced keyword, diagnosed at the first buffer name.
+    Invalid(Box<str>),
+}
+
+/// The bracketed size of one buffer. Keeping every dimension lets the binder diagnose
+/// an extra dimension without losing the next declarator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferSize {
+    /// The expressions between the brackets.
+    pub dimensions: Vec<Expr>,
+    /// The byte range including both brackets.
+    pub span: Span,
+}
+
 /// A member of a type (17.2). Fields, methods, and constructors land first;
 /// properties, indexers, events, operators, constants, and nested types follow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1932,6 +2025,8 @@ pub enum Member {
         ty: TypeRef,
         /// The declared fields.
         declarators: Vec<VariableDeclarator>,
+        /// The sizes written after the names in a fixed-size buffer declaration.
+        buffer: Option<BufferDeclaration>,
         /// The member's attributes (24.2).
         attributes: Vec<AttributeSection>,
         /// The byte range the member covers.
@@ -2252,21 +2347,11 @@ pub fn auto_property_backing_field_name(
 #[must_use]
 pub fn explicit_interface_member_name(interface_ref: &TypeRef, member: &str) -> String {
     let mut name = String::new();
-    match &interface_ref.kind {
-        TypeRefKind::Name(parts) => {
-            for part in parts {
-                name.push_str(part);
-                name.push('.');
-            }
+    if matches!(interface_ref.kind, TypeRefKind::Name(_) | TypeRefKind::Generic { .. }) {
+        write_type_ref(&mut name, interface_ref);
+        if !name.is_empty() {
+            name.push('.');
         }
-        TypeRefKind::Generic { parts } => {
-            for part in parts {
-                name.push_str(&part.name);
-                write_type_arguments(&mut name, &part.arguments);
-                name.push('.');
-            }
-        }
-        _ => {}
     }
     name.push_str(member);
     name
@@ -2307,7 +2392,7 @@ fn write_type_ref(text: &mut String, ty: &TypeRef) {
         TypeRefKind::Predefined(predefined) => text.push_str(predefined.keyword()),
         TypeRefKind::Name(parts) => {
             for (index, part) in parts.iter().enumerate() {
-                if index > 0 {
+                if index > 0 && alias_qualifier(&parts[index - 1]).is_none() {
                     text.push('.');
                 }
                 text.push_str(part);
@@ -2315,7 +2400,7 @@ fn write_type_ref(text: &mut String, ty: &TypeRef) {
         }
         TypeRefKind::Generic { parts } => {
             for (index, part) in parts.iter().enumerate() {
-                if index > 0 {
+                if index > 0 && alias_qualifier(&parts[index - 1].name).is_none() {
                     text.push('.');
                 }
                 text.push_str(&part.name);
@@ -2537,6 +2622,18 @@ pub struct Accessor {
     pub span: Span,
 }
 
+/// The parser keeps the two token positions so diagnostics can point to the
+/// second modifier in either order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverSyntax {
+    /// The location of `this`.
+    pub this_span: Span,
+    /// The location of the other modifier, if present.
+    pub modifier_span: Option<Span>,
+    /// The parser can still diagnose placement after a modifier conflict.
+    pub has_conflict: bool,
+}
+
 /// A formal parameter (17.5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
@@ -2546,7 +2643,9 @@ pub struct Parameter {
     /// reflector reads back: `[In]`/`[Out]` set the Param row's own flag bits, so they change the
     /// signature a consumer sees rather than only the custom-attribute blob beside it.
     pub attributes: Vec<AttributeSection>,
-    /// The `ref`, `out`, or `params` modifier, if any.
+    /// The written receiver, including one in an invalid position.
+    pub receiver: Option<ReceiverSyntax>,
+    /// The passing mode, if any: a receiver's too, `this in` as [`ParameterModifier::In`].
     pub modifier: Option<ParameterModifier>,
     /// The parameter type.
     pub ty: TypeRef,
@@ -2576,9 +2675,9 @@ pub struct Parameter {
 /// type named by an identifier the binder happens not to resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LambdaParameter {
-    /// The `ref` or `out` written before an explicit type, or `None`. Only an explicitly typed
-    /// parameter may take one (the C# 3.0 specification's 7.14, Anonymous function expressions), and
-    /// the delegate's parameter must take the same one (6.5, Anonymous function conversions).
+    /// An explicit type can have a `ref` or `out` modifier (C# 3.0 spec, 7.14, Anonymous function
+    /// expressions) or an `in` modifier (ECMA-334 7th ed 12.19.1, General). The binder checks
+    /// the written modifier against the corresponding parameter of the target delegate.
     pub modifier: Option<ParameterModifier>,
     /// The written type, or `None` when the source left it to be inferred.
     pub ty: Option<TypeRef>,
@@ -2603,7 +2702,7 @@ pub enum LambdaBody {
 }
 
 /// A parameter-passing modifier (17.5.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParameterModifier {
     /// `ref`: pass by reference.
     Ref,
@@ -2611,6 +2710,17 @@ pub enum ParameterModifier {
     Out,
     /// `params`: a variable-length trailing array.
     Params,
+    /// An input parameter passes a read-only reference
+    /// (ECMA-334 7th ed 15.6.2.3, Input parameters).
+    In,
+    /// Keep conflicting keywords so the binder can report each one alongside
+    /// errors in the other signatures.
+    ConflictingInput {
+        /// The first modifier in the list.
+        first: crate::token::Keyword,
+        /// Each subsequent modifier and its location, in source order.
+        conflicts: Box<[(crate::token::Keyword, Span)]>,
+    },
 }
 
 /// One `catch` clause of a `try` statement (15.10).

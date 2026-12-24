@@ -31,7 +31,12 @@ use crate::wasm;
 
 mod delegates;
 mod entry_arguments;
+#[cfg(feature = "linked")]
+mod generic_share;
 mod value_equals;
+
+#[cfg(feature = "linked")]
+pub use generic_share::GenericShare;
 
 /// Why an AOT build failed.
 #[derive(Debug)]
@@ -63,6 +68,35 @@ pub enum BuildError {
     /// it is refused here, by name, rather than linked for a driver to misread.
     #[cfg(feature = "linked")]
     BoardBusTable(lamella_board_buses::Fault),
+    /// The image is larger than the flash the board has for it ([`BoardFacts::flash_room`]).
+    #[cfg(feature = "linked")]
+    FlashRoom {
+        /// The bytes the image needs.
+        needed: u32,
+        /// The bytes of flash the board has for it.
+        room: u32,
+        /// What the program's generic instantiations take of the image.
+        generics: GenericShare,
+    },
+    /// The statics are larger than the RAM the part has for them. They are the static fields of the
+    /// program and its libraries, and the runtime-support archive's own zero-initialized data.
+    #[cfg(feature = "linked")]
+    StaticsRoom {
+        /// The bytes the statics need.
+        needed: u32,
+        /// The bytes of RAM the part has for them.
+        room: u32,
+        /// What the program's generic instantiations take of the statics.
+        generics: GenericShare,
+    },
+    /// A static field that holds a reference stands behind more static fields than the collector's record
+    /// reaches, so a collection would free or move the object that only the field holds.
+    #[cfg(any(feature = "arm32", feature = "riscv32"))]
+    StaticReferenceUnrecorded {
+        /// Where the reference stands, in bytes from the start of its assembly's static fields, or of its
+        /// constructed type's.
+        at: u32,
+    },
     /// The program uses the network that its board's archive brings, and the part has too little RAM left
     /// for it: the network's memory lies between the program's statics and its heap.
     #[cfg(feature = "linked")]
@@ -343,6 +377,27 @@ impl core::fmt::Display for BuildError {
                 write!(f, "the board's bus table cannot be linked into the image: {fault}")
             }
             #[cfg(feature = "linked")]
+            BuildError::FlashRoom { needed, room, generics } => write!(
+                f,
+                "the image needs {needed} bytes of flash, and the board has {room} for it: {} too many{}",
+                needed.saturating_sub(*room),
+                generics.after("the image"),
+            ),
+            #[cfg(feature = "linked")]
+            BuildError::StaticsRoom { needed, room, generics } => write!(
+                f,
+                "the statics need {needed} bytes of RAM, and the part has {room} for them: {} too many{}",
+                needed.saturating_sub(*room),
+                generics.after("the statics"),
+            ),
+            #[cfg(any(feature = "arm32", feature = "riscv32"))]
+            BuildError::StaticReferenceUnrecorded { at } => write!(
+                f,
+                "a static field that holds a reference stands {at} bytes into the static fields that are laid with it, \
+                 and the garbage collector's record of them reaches {} bytes: declare it before the large ones",
+                crate::stackmaps::STATICS_RECORD_REACH,
+            ),
+            #[cfg(feature = "linked")]
             BuildError::NetworkMemory { needed, room } => write!(
                 f,
                 "the program uses the network, which needs {needed} bytes of RAM, and the program's statics \
@@ -419,10 +474,29 @@ impl core::fmt::Display for BuildError {
             BuildError::DuplicateMethodBody { rid, total } => {
                 write!(f, "two bodies were written for method {rid}{}", AndOthers(*total))
             }
+            BuildError::MonomorphizedBody {
+                reason: reason @ (MonoGap::EndlessCall { .. } | MonoGap::SharedOverride { .. }),
+                ..
+            } => write!(f, "{reason}"),
             BuildError::MonomorphizedBody { index, instantiation, method, reason } => write!(
                 f,
                 "the monomorphized body {index} of `{method}` for `{instantiation}` did not \
-                 resolve: {reason:?}",
+                 resolve: {reason}",
+            ),
+            BuildError::Instantiations(crate::generics::Refusal::HandleCollision { first, second, .. }) => write!(
+                f,
+                "`{}` and `{}` cannot be in one program: a program tells its constructed types apart by 24 bits \
+                 of a hash of their names, and these two have the same. Rename a type that one of them names",
+                crate::generics::csharp_spelling(first),
+                crate::generics::csharp_spelling(second),
+            ),
+            BuildError::Instantiations(crate::generics::Refusal::OneFullName { first, second }) => write!(
+                f,
+                "`{}` and `{}` cannot be in one program: a compiled program finds each by the full names of its type \
+                 arguments, and here two types of two assemblies have the same full name. Rename one of those two \
+                 types",
+                crate::generics::csharp_spelling(first),
+                crate::generics::csharp_spelling(second),
             ),
             BuildError::Instantiations(refusal) => {
                 write!(f, "the generic instantiations could not be planned: {refusal:?}")
@@ -512,6 +586,23 @@ pub enum MonoGap {
     UnsubstitutedSlot,
     /// The definition's CIL did not lower under this instantiation.
     LowerCil(cil::CilError),
+    /// The body calls a generic method that instantiates itself without end, `Depth<T>` that calls
+    /// `Depth<Gate<T>>`, at the first instantiation that the build makes no body for
+    /// ([`CYCLE_DEPTH`](crate::generics::CYCLE_DEPTH)). A compiled program holds a body for each
+    /// instantiation that a call in it names, and here each body names one more.
+    EndlessCall {
+        /// The body that makes the call, as C# writes it: `Program.Depth<int>`.
+        caller: alloc::string::String,
+        /// The instantiation that has no body, the same way.
+        callee: alloc::string::String,
+    },
+    /// The body overrides a virtual generic method, or implements an interface's, in a generic class, and
+    /// its code names the class's type parameter. The build makes one body of such a method for all the
+    /// instantiations of the class, and the parameter is another type in each of them.
+    SharedOverride {
+        /// The method at the first instantiation of its class, as C# writes it: `Lined<string>.Check<int>`.
+        method: alloc::string::String,
+    },
     /// The body is stamped [`BodyOwner::Reference`](crate::generics::BodyOwner::Reference) at an
     /// ordinal that names no attached reference, or at one with no file bytes to derive its symbol
     /// family from. A plan built against one reference list and consumed against another is a WRONG
@@ -568,6 +659,25 @@ pub enum MonoGap {
         /// The byte offset into the region the body addressed.
         offset: u32,
     },
+}
+
+impl core::fmt::Display for MonoGap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MonoGap::EndlessCall { caller, callee } => write!(
+                f,
+                "`{caller}` calls `{callee}`, and the method instantiates itself without end: each \
+                 instantiation of it needs one more, and a compiled program would have to hold them all",
+            ),
+            MonoGap::SharedOverride { method } => write!(
+                f,
+                "`{method}` uses the type parameter of its generic class. This build makes one body of a \
+                 virtual generic method for all the instantiations of the class that declares it, so the \
+                 method cannot be compiled",
+            ),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 /// Reads an assembly this backend is about to compile, refusing one its author marked unusable by a
@@ -1183,8 +1293,8 @@ pub fn build_linked_cortex_m(
 /// reaches, taking a program that was factored into more than one assembly.
 ///
 /// `libraries` are the assemblies BESIDE `corlib`, in the order the resolver should search them;
-/// a cross-assembly name resolves to the FIRST declarer. Passing `&[]` is exactly
-/// [`build_linked_cortex_m`], which delegates here.
+/// a cross-assembly name resolves to the FIRST declarer. One that stands before another it references
+/// is searched behind it. Passing `&[]` is exactly [`build_linked_cortex_m`], which delegates here.
 ///
 /// # Only the libraries the program references are lowered and linked
 ///
@@ -1216,16 +1326,16 @@ pub fn build_linked_cortex_m_with_libraries(
     target: &str,
     kind: BuildKind,
 ) -> Result<Vec<u8>, BuildError> {
-    build_linked_cortex_m_with_board(cil, corlib, libraries, archive, target, None, kind)
+    build_linked_cortex_m_with_board(cil, corlib, libraries, archive, target, BoardFacts::default(), kind)
 }
 
-/// [`build_linked_cortex_m_with_libraries`] for a build that names a board, with that board's bus
-/// table: `board_buses` is laid into the image at [`BOARD_BUSES_SYMBOL`], the table
-/// `Lamella.Hardware.BoardBuses` reads for `System.Device`'s factories. `None` lays nothing, and
-/// the runtime-support archive's one-word default then reads as no table, so every bus is absent.
+/// [`build_linked_cortex_m_with_libraries`] for a build that names a board, with what the caller knows
+/// of that board: the bus table its image carries, and the flash it has for the image ([`BoardFacts`]).
 ///
-/// The table is checked as the bake checks the one it writes into an image, and a table that fails
-/// is [`BuildError::BoardBusTable`].
+/// **THE BOARD's OWN FLASH AND RAM ARE THE ONLY LIMITS ON A PROGRAM'S SIZE.** An image that does not fit
+/// is refused with both sizes ([`BuildError::FlashRoom`]), and so are statics that the part's RAM has no
+/// room for ([`BuildError::StaticsRoom`]). Each names the largest generic instantiations, because their
+/// code, descriptors and statics are what a program can most often do without.
 ///
 /// `kind` is the program's [`BuildKind`], and the image is that kind's. An image a board is written
 /// with for a debugging session is the one [`build_linked_cortex_m_debug_with_board`] describes only
@@ -1237,10 +1347,10 @@ pub fn build_linked_cortex_m_with_board(
     libraries: &[&[u8]],
     archive: &[u8],
     target: &str,
-    board_buses: Option<&[u32]>,
+    board: BoardFacts<'_>,
     kind: BuildKind,
 ) -> Result<Vec<u8>, BuildError> {
-    build_linked_part(linked_part(target)?, cil, corlib, libraries, archive, board_buses, kind)
+    build_linked_part(linked_part(target)?, cil, corlib, libraries, archive, board, kind)
 }
 
 /// [`build_linked_cortex_m_with_libraries`] for an STM32 row whose image is MOVED: its vector table and
@@ -1274,7 +1384,7 @@ pub fn build_linked_cortex_m_moved(
     if moved.statics_capacity().is_none() {
         return Err(BuildError::UnsupportedTarget);
     }
-    build_linked_part(LinkedPart::Stm32(moved), cil, corlib, libraries, archive, None, kind)
+    build_linked_part(LinkedPart::Stm32(moved), cil, corlib, libraries, archive, BoardFacts::default(), kind)
 }
 
 /// The linked image of `cil` for `part`, as [`build_linked_cortex_m_with_board`] builds it.
@@ -1285,27 +1395,22 @@ fn build_linked_part(
     corlib: &[u8],
     libraries: &[&[u8]],
     archive: &[u8],
-    board_buses: Option<&[u32]>,
+    board: BoardFacts<'_>,
     kind: BuildKind,
 ) -> Result<Vec<u8>, BuildError> {
     let libraries = referenced_libraries(cil, libraries)?;
     let (program_object, deferred) =
         build_linked_program_object(cil, corlib, &libraries, None, part.wide(), kind)?;
-    link_linked_image(
-        part,
-        &program_object,
-        deferred,
-        corlib,
-        &libraries,
-        archive,
-        board_buses,
-    )
-    .map(|(image, _)| image)
+    let inputs = generic_share::LinkInputs { program: cil, corlib, libraries: &libraries };
+    link_linked_image(part, &program_object, deferred, &inputs, archive, board).map(|(image, _)| image)
 }
 
 /// The libraries of `libraries` that the program `cil` references, directly or through one another
-/// ([`Assembly::referenced_assemblies`]), in the order given: what a linked build lowers and links
-/// beside the corlib.
+/// ([`Assembly::referenced_assemblies`]): what a linked build lowers and links beside the corlib.
+///
+/// They come in the order given, but a library comes behind each one that it references. The program's build reads a
+/// library's generic code and its handlers with the libraries before it in this list, and a project names its libraries in any
+/// order. Libraries that reference each other in a circle keep the order given.
 ///
 /// **ONE COPY FOR BOTH LINKED ENTRY POINTS**, so the image a board is written with and the ELF a
 /// debugger is given carry the same libraries.
@@ -1319,10 +1424,20 @@ fn referenced_libraries<'a>(
         .iter()
         .map(|bytes| read_assembly(bytes))
         .collect::<Result<_, _>>()?;
-    Ok(Assembly::referenced_assemblies(&program, &available)
-        .into_iter()
-        .map(|position| libraries[position])
-        .collect())
+    let taken = Assembly::referenced_assemblies(&program, &available);
+    let references: Vec<Vec<usize>> =
+        available.iter().map(|library| Assembly::referenced_assemblies(library, &available)).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(taken.len());
+    while let Some(next) = taken.iter().copied().find(|library| {
+        let placed = |other: &usize| {
+            !taken.contains(other) || order.contains(other) || references[*other].contains(library)
+        };
+        !order.contains(library) && references[*library].iter().all(placed)
+    }) {
+        order.push(next);
+    }
+    debug_assert_eq!(order.len(), taken.len(), "each library that the program references is placed");
+    Ok(order.into_iter().map(|position| libraries[position]).collect())
 }
 
 /// A Nordic part's RAM on the linked tier: where its main stack starts and how far down it has room,
@@ -1599,6 +1714,23 @@ fn linked_part(target: &str) -> Result<LinkedPart, BuildError> {
 #[cfg(feature = "linked")]
 pub const BOARD_BUSES_SYMBOL: &str = "lamella_board_buses";
 
+/// What a build that names a board knows of it. The default is a build that names none.
+#[cfg(feature = "linked")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoardFacts<'a> {
+    /// The board's bus table, laid into the image at [`BOARD_BUSES_SYMBOL`]: the table
+    /// `Lamella.Hardware.BoardBuses` reads for `System.Device`'s factories. `None` lays nothing, and the
+    /// runtime-support archive's one-word default then reads as no table, so every bus is absent.
+    ///
+    /// The table is checked as the bake checks the one it writes into an image, and a table that fails is
+    /// [`BuildError::BoardBusTable`].
+    pub buses: Option<&'a [u32]>,
+    /// The bytes of flash the board has for the image: its flash, less a bootloader that stays there. A
+    /// larger image is refused ([`BuildError::FlashRoom`]). `None` where the caller knows no size, and
+    /// then nothing is compared.
+    pub flash_room: Option<u32>,
+}
+
 /// The bus table `words`, checked, as a relocatable object defining [`BOARD_BUSES_SYMBOL`]: a
 /// STRONG global data symbol over the words, little-endian, in a read-only allocated section of its
 /// own (`.rodata.lamella_board_buses`), aligned to a word. Strong, so it wins over the archive's weak
@@ -1635,10 +1767,10 @@ fn board_buses_object(words: &[u32]) -> Result<lamella_elf::Object, BuildError> 
     lamella_elf::read_object(&object).map_err(|e| BuildError::ObjectRead(alloc::format!("{e:?}")))
 }
 
-/// Links a lowered PROGRAM object into `part`'s boot image: corlib's object and each user library's
-/// beside it, the runtime-support `archive` on demand, dead-stripped, linked at the part's text base
-/// and wrapped by [`nordic_linked_image`] or [`rp2350_linked_image`]. Returns the image and the link
-/// it was cut from.
+/// Links the lowered object of the PROGRAM of `inputs` into `part`'s boot image: corlib's object and each
+/// user library's beside it, the runtime-support `archive` on demand, dead-stripped, linked at the
+/// part's text base and wrapped by [`nordic_linked_image`], [`rp2350_linked_image`] or
+/// [`stm32_linked_image`]. Returns the image and the link it was cut from.
 ///
 /// `deferred` is what [`build_linked_program_object`] deferred while building the program object,
 /// and the link refuses it on the same terms as the libraries' own ([`reachable_objects`]).
@@ -1647,26 +1779,35 @@ fn board_buses_object(words: &[u32]) -> Result<lamella_elf::Object, BuildError> 
 /// in how the program object was built, so everything after that is here once -- and a caller that
 /// wants the link's debug sections takes them from the same link as the bytes.
 ///
-/// `board_buses` is the bus table of the board the build names, laid by [`board_buses_object`].
+/// `board` is what the caller knows of the board: its bus table is laid by [`board_buses_object`], and an
+/// image larger than the flash it has is refused here.
 #[cfg(feature = "linked")]
-#[allow(clippy::too_many_arguments)]
 fn link_linked_image(
     part: LinkedPart,
     program_object: &[u8],
     deferred: Vec<DeferredBody>,
-    corlib: &[u8],
-    libraries: &[&[u8]],
+    inputs: &generic_share::LinkInputs<'_>,
     archive: &[u8],
-    board_buses: Option<&[u32]>,
+    board: BoardFacts<'_>,
 ) -> Result<(Vec<u8>, lamella_linker::LinkedImage), BuildError> {
-    let mut trimmed = reachable_objects(program_object, deferred, corlib, libraries, part.wide())?;
-    if let Some(words) = board_buses {
+    let mut trimmed =
+        reachable_objects(program_object, deferred, inputs.corlib, inputs.libraries, part.wide())?;
+    inputs.refuse_a_shared_handle(&trimmed)?;
+    if let Some(words) = board.buses {
         trimmed.push(board_buses_object(words)?);
     }
     let support = lamella_elf::read_archive(archive)
         .map_err(|e| BuildError::ObjectRead(alloc::format!("{e:?}")))?;
-    let mut linked = link_part_image(part, &trimmed, &[support], LINKED_ENTRY_SYMBOL)
-        .map_err(BuildError::Link)?;
+    let mut linked = link_part_image(part, &trimmed, &[support], LINKED_ENTRY_SYMBOL).map_err(|error| {
+        match error {
+            lamella_linker::LinkError::StaticsOverflow { needed, cap } => BuildError::StaticsRoom {
+                needed,
+                room: cap,
+                generics: inputs.share_of_statics(&trimmed),
+            },
+            other => BuildError::Link(other),
+        }
+    })?;
     install_heap_failure_reporter(&mut linked, part.text_base());
     let mut statics_end = linked_statics_end(&linked, part.text_base());
     if let Some(run) = network_run(part, &linked)? {
@@ -1701,6 +1842,13 @@ fn link_linked_image(
             console,
         ),
     };
+    let needed = u32::try_from(image.len()).unwrap_or(u32::MAX);
+    if let Some(room) = board.flash_room
+        && needed > room
+    {
+        let generics = inputs.share_of_image(&trimmed, &linked);
+        return Err(BuildError::FlashRoom { needed, room, generics });
+    }
     Ok((image, linked))
 }
 
@@ -2196,11 +2344,20 @@ pub fn build_linked_cortex_m_debug(
     target: &str,
     kind: BuildKind,
 ) -> Result<Vec<u8>, BuildError> {
-    build_linked_cortex_m_debug_with_board(cil, pdb, corlib, libraries, archive, target, None, kind)
+    build_linked_cortex_m_debug_with_board(
+        cil,
+        pdb,
+        corlib,
+        libraries,
+        archive,
+        target,
+        BoardFacts::default(),
+        kind,
+    )
 }
 
-/// [`build_linked_cortex_m_debug`] for a build that names a board, with that board's bus table, laid
-/// as [`build_linked_cortex_m_with_board`] lays it -- so the ELF a debugger reads is cut from the
+/// [`build_linked_cortex_m_debug`] for a build that names a board, with what the caller knows of it, as
+/// [`build_linked_cortex_m_with_board`] takes it -- so the ELF a debugger reads is cut from the
 /// same link as the image the board is written with, when both are given the same `kind`.
 ///
 /// A [`BuildKind::Debug`] ELF describes every parameter and named local of the program's methods at
@@ -2216,22 +2373,15 @@ pub fn build_linked_cortex_m_debug_with_board(
     libraries: &[&[u8]],
     archive: &[u8],
     target: &str,
-    board_buses: Option<&[u32]>,
+    board: BoardFacts<'_>,
     kind: BuildKind,
 ) -> Result<Vec<u8>, BuildError> {
     let part = linked_part(target)?;
     let libraries = referenced_libraries(cil, libraries)?;
     let (program_object, deferred) =
         build_linked_program_object(cil, corlib, &libraries, Some(pdb), part.wide(), kind)?;
-    let (image, linked) = link_linked_image(
-        part,
-        &program_object,
-        deferred,
-        corlib,
-        &libraries,
-        archive,
-        board_buses,
-    )?;
+    let inputs = generic_share::LinkInputs { program: cil, corlib, libraries: &libraries };
+    let (image, linked) = link_linked_image(part, &program_object, deferred, &inputs, archive, board)?;
     let program = lamella_elf::read_object(&program_object)
         .map_err(|e| BuildError::ObjectRead(alloc::format!("{e:?}")))?;
     let sections: Vec<(&str, &[u8])> = linked
@@ -3722,6 +3872,95 @@ fn build_object_inner(
     build_object_core(cil, corlib, libraries, false, false, None, BuildKind::Release).map(|(bytes, _)| bytes)
 }
 
+/// The matchers that the `catch` clauses call (`cil::DispatchMatch`'s `Matcher`), appended to a program's functions;
+/// the answer is their symbols' names, in the same order. A library's own clause calls one for a class that a later
+/// assembly can derive from, and a clause of the program's own code calls one for a class whose list is long. The
+/// program's build sees every assembly of the image, so its matcher for a class answers 1 for the class's own tag and
+/// for the tag of each class below it in any of them: the list that its own clause for that class would compare. One
+/// matcher a class, however many clauses name it. The linker keeps a matcher only where a clause that it keeps calls it.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn append_catch_matchers(resolver: &MetadataResolver<'_>, funcs: &mut Vec<Function>) -> Vec<alloc::string::String> {
+    use crate::cil::CallResolver;
+    let mut lists: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (ordinal, library) in resolver.references().iter().enumerate() {
+        let Some(view) = u8::try_from(ordinal).ok().and_then(|ordinal| resolver.rebased_on_reference(ordinal, Vec::new()))
+        else {
+            continue;
+        };
+        for type_def in library.type_defs() {
+            for method in type_def.methods() {
+                let Some(body) = method.body() else {
+                    continue;
+                };
+                for clause in body.handlers.iter() {
+                    let lamella_cil::EhKind::Catch(token) = &clause.kind else {
+                        continue;
+                    };
+                    let operand = lamella_cil::Operand::Token(*token);
+                    if view.is_catch_all_type(&operand) {
+                        continue;
+                    }
+                    let Some(tag) = view.clause_matcher_tag(*token) else {
+                        continue;
+                    };
+                    if !lists.iter().any(|(laid, _)| *laid == tag) {
+                        lists.push((tag, resolver.matcher_tags(&view, *token)));
+                    }
+                }
+            }
+        }
+    }
+    for type_def in resolver.assembly().type_defs() {
+        for method in type_def.methods() {
+            let Some(body) = method.body() else {
+                continue;
+            };
+            for clause in body.handlers.iter() {
+                let lamella_cil::EhKind::Catch(token) = &clause.kind else {
+                    continue;
+                };
+                let Some(tag) = resolver.program_clause_matcher_tag(*token) else {
+                    continue;
+                };
+                let tags = resolver.subtype_tags(&lamella_cil::Operand::Token(*token));
+                match lists.iter_mut().find(|(laid, _)| *laid == tag) {
+                    Some((_, laid)) => {
+                        for one in tags {
+                            if !laid.contains(&one) {
+                                laid.push(one);
+                            }
+                        }
+                    }
+                    None => lists.push((tag, tags)),
+                }
+            }
+        }
+    }
+    lists.sort_unstable_by_key(|(tag, _)| *tag);
+    lists
+        .into_iter()
+        .map(|(tag, tags)| {
+            funcs.push(catch_matcher(&tags));
+            cil::catch_matcher_symbol(tag)
+        })
+        .collect()
+}
+
+/// One matcher: 1 when its argument is one of `tags`, and 0 otherwise.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn catch_matcher(tags: &[u32]) -> Function {
+    let i32t = MirType::I32;
+    let (mut mb, args) = MirBuilder::new(&[i32t]);
+    let mut answer = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: 0 });
+    for &tag in tags {
+        let wanted = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: i64::from(tag) });
+        let same = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: args[0], rhs: wanted });
+        answer = mb.emit(i32t, Inst::Binary { op: BinOp::Or, lhs: answer, rhs: same });
+    }
+    mb.ret(answer);
+    mb.finish(Some(i32t))
+}
+
 /// The `TypeRef` a `MemberRef`'s parent names, following a `TypeSpec` through to the generic
 /// DEFINITION it instantiates.
 ///
@@ -3966,7 +4205,7 @@ fn build_program_object(
         MonomorphizedFailure::Refuse
     };
     let (mut funcs, mut maps, cil_fails, seams, duplicates, _thunks, plan) =
-        lower_assembly_seams(&assembly, entry, &references, monomorphized_failure, kind, kind.is_debug(), false)?;
+        lower_assembly_seams(&assembly, entry, &references, monomorphized_failure, kind, kind.is_debug(), false, true)?;
     refuse_duplicate_bodies(&duplicates)?;
     let cil_fail_rows: Vec<(u32, cil::CilError)> = if defer {
         for (rid, _) in &cil_fails {
@@ -4033,6 +4272,7 @@ fn build_program_object(
         "",
     ));
     names.extend(value_equals::append(&resolver, &mut funcs, &mut descriptors, ""));
+    names.extend(append_catch_matchers(&resolver, &mut funcs));
     replace_exception_message(&assembly, &mut funcs);
     entry_arguments::share_empty_literal(&assembly, &references, &mut funcs, &mut names);
     let funcs = funcs;
@@ -4053,6 +4293,7 @@ fn build_program_object(
         value_equals::point_references(&resolver, &owner_images, &mut descriptors);
     }
     let statics = assembly_statics(cil, &assembly, true, resolver.monomorphized(), resolver.references());
+    refuse_unrecorded_statics(&statics)?;
     if !defer {
         let sources = pdb.map(|pdb| MethodSources::resolve(pdb, &assembly, funcs.len()));
         let rows = sources.as_ref().map(MethodSources::rows);
@@ -4867,66 +5108,92 @@ fn assembly_statics<'x>(
         roots.push(crate::stackmaps::STACKMAP_KIND_MANAGED_PTR << 14);
         roots.push(1 | (crate::stackmaps::STACKMAP_KIND_MANAGED_PTR << 14));
     }
-    let mut ref_rows: alloc::collections::BTreeSet<u32> = alloc::collections::BTreeSet::new();
+    let mut held: alloc::collections::BTreeMap<u32, Vec<u32>> = alloc::collections::BTreeMap::new();
     for type_def in assembly.type_defs() {
         for field in type_def.fields() {
-            let is_ref = matches!(
-                field.signature(),
-                Some(
-                    SigType::Class(_)
-                        | SigType::Object
-                        | SigType::String
-                        | SigType::SzArray(_)
-                        | SigType::Array { .. }
-                )
-            );
-            if is_ref {
-                ref_rows.insert(field.token().row());
-            }
-        }
-    }
-    let mut struct_refs: alloc::collections::BTreeMap<u32, lamella_ir::RefWords> =
-        alloc::collections::BTreeMap::new();
-    for type_def in assembly.type_defs() {
-        for field in type_def.fields() {
-            if !field.is_static() || field.is_literal() {
-                continue;
-            }
-            if let Some(Ok(MirType::ValueType { refs, .. })) = field
-                .signature()
-                .map(|sig| mir_type(&sig, assembly, None, references))
+            if field.is_static()
+                && !field.is_literal()
+                && let Some(sig) = field.signature()
+                && let Some((_, words)) = crate::resolver::static_storage(&sig, assembly, None, references)
             {
-                if !refs.is_empty() {
-                    struct_refs.insert(field.token().row(), refs);
-                }
+                held.insert(field.token().row(), words);
             }
         }
     }
+    let mut unrecorded: Option<u32> = None;
+    let mut root = |word: u32| match u16::try_from(word) {
+        Ok(word) if word < 0x4000 => roots.push(word | (crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14)),
+        _ => unrecorded = Some(unrecorded.map_or(word, |first| first.min(word))),
+    };
     for (row, slot, _) in &slots {
-        if *slot < 0x4000 && ref_rows.contains(row) {
-            roots.push((*slot as u16) | (crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14));
-        }
-        if let Some(refs) = struct_refs.get(row) {
-            for offset in refs.offsets() {
-                let word = slot + offset / 4;
-                if word < 0x4000 {
-                    roots.push((word as u16) | (crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14));
-                }
-            }
+        for word in held.get(row).into_iter().flatten() {
+            root(slot + word);
         }
     }
-    for (_, _, slot, _, is_reference) in
-        crate::resolver::generic_static_slots(assembly, plan, references)
-    {
-        if slot < 0x4000 && is_reference {
-            roots.push((slot as u16) | (crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14));
-        }
-    }
+    let constructed = constructed_regions(cil, assembly, plan, references, &mut unrecorded);
     crate::stackmaps::AssemblyStatics {
         suffix: alloc::format!("{:08x}", lamella_metadata::fnv1a32(0x811c_9dc5, cil)),
-        region_bytes: crate::resolver::static_region_words(assembly, plan, references) * 4,
+        region_bytes: crate::resolver::non_generic_region_words(assembly, references).saturating_mul(4),
+        unrecorded: unrecorded.map(|word| word.saturating_mul(4)),
         roots,
+        constructed,
     }
+}
+
+/// The region of each constructed type that `plan` has, in the order in which the code names them
+/// ([`crate::resolver::constructed_statics`]). A block's roots are the words of its fields that hold a
+/// reference. A reference that no root can name is the first one of `unrecorded`, by its word, when it stands before
+/// the one that is there.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn constructed_regions<'x>(
+    cil: &[u8],
+    assembly: &'x Assembly<'x>,
+    plan: &crate::generics::MonoPlan,
+    references: &[&'x Assembly<'x>],
+    unrecorded: &mut Option<u32>,
+) -> Vec<crate::stackmaps::ConstructedRegion> {
+    let blocks = crate::resolver::constructed_statics(assembly, plan, references);
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let content = |bytes: &[u8]| lamella_metadata::fnv1a32(0x811c_9dc5, bytes);
+    let own = content(cil);
+    let referenced: Vec<u32> =
+        references.iter().map(|reference| reference.file().map_or(0, content)).collect();
+    blocks
+        .into_iter()
+        .map(|block| {
+            let mut declared_in: Vec<u8> = Vec::new();
+            block.each_declaring_assembly(assembly, references, &mut |ordinal| {
+                let hash = ordinal.map_or(own, |ordinal| referenced[ordinal]);
+                declared_in.extend_from_slice(&hash.to_le_bytes());
+            });
+            let mut roots = Vec::new();
+            for &word in block.fields.iter().flat_map(|field| &field.references) {
+                match u16::try_from(word) {
+                    Ok(word) if word < 0x4000 => {
+                        roots.push(word | (crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14));
+                    }
+                    _ => *unrecorded = Some(unrecorded.map_or(word, |first| first.min(word))),
+                }
+            }
+            crate::stackmaps::ConstructedRegion {
+                declared_in: content(&declared_in),
+                name: block.name,
+                region_bytes: block.words.saturating_mul(4),
+                roots,
+            }
+        })
+        .collect()
+}
+
+/// Refuses a static region with a reference that its record cannot name ([`AssemblyStatics::unrecorded`]),
+/// before the object that would carry the two is made.
+///
+/// [`AssemblyStatics::unrecorded`]: crate::stackmaps::AssemblyStatics::unrecorded
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn refuse_unrecorded_statics(statics: &crate::stackmaps::AssemblyStatics) -> Result<(), BuildError> {
+    statics.unrecorded.map_or(Ok(()), |at| Err(BuildError::StaticReferenceUnrecorded { at }))
 }
 
 /// Compiles a self-contained CIL assembly to ONE RV32IM relocatable ELF object through the RELOCATING
@@ -5043,6 +5310,7 @@ fn build_object_riscv_inner(
         "",
     ));
     names.extend(value_equals::append(&resolver, &mut funcs, &mut descriptors, ""));
+    names.extend(append_catch_matchers(&resolver, &mut funcs));
     replace_exception_message(&assembly, &mut funcs);
     entry_arguments::share_empty_literal(&assembly, &references, &mut funcs, &mut names);
     append_reference_descriptors(&funcs, &resolver, &mut descriptors);
@@ -5053,6 +5321,7 @@ fn build_object_riscv_inner(
     let imported_edges = imported_silent_seam_edges(&funcs, &references, &display_names);
     refuse_silent_seam_edges(&imported_edges)?;
     let statics = assembly_statics(cil, &assembly, true, resolver.monomorphized(), resolver.references());
+    refuse_unrecorded_statics(&statics)?;
     let reference_regions: Vec<alloc::string::String> = reference_cils
         .iter()
         .zip(&reference_assemblies)
@@ -5107,6 +5376,11 @@ pub fn lower_monomorphized_body<'a>(
         method: alloc::string::String::from(&*body.name),
         reason,
     };
+    refuse_endless_call(resolver, body.index, || {
+        let declaring = crate::generics::csharp_spelling(&body.instantiation);
+        alloc::format!("{declaring}.{}", body.name)
+    })
+    .map_err(gap)?;
     let (definitions, rebased) = match body.owner {
         crate::generics::BodyOwner::Own => (resolver.clone(), None),
         crate::generics::BodyOwner::Reference(ordinal) => {
@@ -5171,7 +5445,7 @@ pub fn lower_monomorphized_body<'a>(
     let substituted = |sig: &SigType| {
         substituted_mir_type(
             sig,
-            &layout_arguments,
+            (&layout_arguments, &[]),
             owner_assembly,
             argument_world,
             definitions.argument_world_references(),
@@ -5213,7 +5487,7 @@ pub fn lower_monomorphized_body<'a>(
         local_types.push(
             substituted_mir_type(
                 local,
-                &layout_arguments,
+                (&layout_arguments, &[]),
                 owner_assembly,
                 argument_world,
                 definitions.argument_world_references(),
@@ -5223,7 +5497,8 @@ pub fn lower_monomorphized_body<'a>(
     }
     let instantiated = definitions
         .with_type_arguments(arguments)
-        .with_layout_arguments(layout_arguments);
+        .with_layout_arguments(layout_arguments)
+        .with_planned_body(body.index);
     let mut func = cil::lower_method_typed(
         &cil_body,
         &instantiated,
@@ -5241,10 +5516,7 @@ pub fn lower_monomorphized_body<'a>(
     })
     .map_err(|error| gap(MonoGap::LowerCil(error)))?;
     if let Some(ordinal) = rebased {
-        let own_band_base =
-            crate::resolver::non_generic_region_words(assembly, resolver.references()) * 4;
-        let mints_an_identity =
-            rebase_identities(&mut func, ordinal, own_band_base).map_err(gap)?;
+        let mints_an_identity = rebase_identities(&mut func, ordinal).map_err(gap)?;
         if let Some(argument) = named_argument {
             if mints_an_identity {
                 return Err(gap(MonoGap::CrossAssemblyNamedArgument { argument }));
@@ -5252,6 +5524,27 @@ pub fn lower_monomorphized_body<'a>(
         }
     }
     Ok(func)
+}
+
+/// Refuses the planned body at `index` when it calls a generic method that instantiates itself without
+/// end and the plan stopped before the one that this call names
+/// ([`MonoPlan::endless_call`](crate::generics::MonoPlan::endless_call)). `caller` spells the body as C#
+/// writes it.
+///
+/// The call would refuse in the lowering too, as one that resolves to no body. Asked here, the refusal
+/// says what is wrong with the program.
+fn refuse_endless_call(
+    resolver: &MetadataResolver<'_>,
+    index: u32,
+    caller: impl FnOnce() -> alloc::string::String,
+) -> Result<(), MonoGap> {
+    match resolver.monomorphized().endless_call(index) {
+        Some(callee) => Err(MonoGap::EndlessCall {
+            caller: caller(),
+            callee: crate::generics::csharp_spelling(callee),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Respells every TYPE IDENTITY a cross-assembly body minted while reading its OWNER's metadata as
@@ -5275,11 +5568,7 @@ pub fn lower_monomorphized_body<'a>(
 /// this admits.
 /// Returns whether the body minted ANY type identity, which is what the named-argument backstop
 /// keys on -- a body that mints none cannot mint a wrong one.
-fn rebase_identities(
-    func: &mut Function,
-    ordinal: u8,
-    own_band_base: u32,
-) -> Result<bool, MonoGap> {
+fn rebase_identities(func: &mut Function, ordinal: u8) -> Result<bool, MonoGap> {
     let mut minted = false;
     let rebase = |handle: lamella_ir::TypeHandle| {
         crate::resolver::rebased_handle(handle, ordinal)
@@ -5355,11 +5644,9 @@ fn rebase_identities(
                     return Err(MonoGap::CrossAssemblyIdentity { handle: *handle });
                 }
                 Inst::StaticLoad { owner, offset, .. } | Inst::StaticStore { owner, offset, .. } => {
-                    let in_own_band = own_band_base != 0 && *offset >= own_band_base;
                     if matches!(owner, StaticOwner::Own)
                         && *offset != cil::G_EXCEPTION_TAG_OFFSET
                         && *offset != cil::G_EXCEPTION_MESSAGE_OFFSET
-                        && !in_own_band
                     {
                         return Err(MonoGap::CrossAssemblyStatic { offset: *offset });
                     }
@@ -5517,11 +5804,8 @@ pub(crate) fn library_function_symbols<'a>(
 /// Lowers one generic METHOD's body under the type arguments a call site supplied -- the method-axis
 /// twin of [`lower_monomorphized_body`].
 ///
-/// The two differ only in which of `substitute_sig_with`'s argument lists is filled: this one fills
-/// the METHOD half and leaves the type half empty, because a generic method on a non-generic type
-/// has no enclosing instantiation. That is also the bound on what is planned today -- a generic
-/// method on a generic TYPE would need both halves composed, and `MonoPlan::method_axis` declines
-/// that pair rather than lowering it with one of them missing.
+/// The two differ only in which of the two argument lists is filled: a method of a constructed type,
+/// `Box<int>.With<string>`, has both, and any other has its own alone.
 ///
 /// **Every slot is substituted before it is typed, and an unsubstituted one REFUSES** -- the reason
 /// is [`substituted_mir_type`]'s: `!!0` falling back to `int32` types `Pick<string>`'s parameter as
@@ -5546,6 +5830,10 @@ pub fn lower_monomorphized_method_body<'a>(
         method: alloc::string::String::from(&*body.name),
         reason,
     };
+    refuse_endless_call(resolver, body.index, || {
+        crate::generics::csharp_spelling(&body.spelling)
+    })
+    .map_err(gap)?;
     let (definitions, rebased) = match body.owner {
         crate::generics::BodyOwner::Own => (resolver.clone(), None),
         crate::generics::BodyOwner::Reference(ordinal) => {
@@ -5567,10 +5855,18 @@ pub fn lower_monomorphized_method_body<'a>(
         .method(body.rid)
         .ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
     let cil_body = method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
+    if body.type_arguments.is_empty()
+        && crate::resolver::names_a_parameter_of_its_type(owner_assembly, &cil_body, &body.arguments)
+    {
+        return Err(gap(MonoGap::SharedOverride {
+            method: crate::generics::csharp_spelling(&body.spelling),
+        }));
+    }
     if rebased.is_some() {
         if let Some(argument) = body
-            .arguments
+            .type_arguments
             .iter()
+            .chain(&body.arguments)
             .find(|argument| crate::generics::names_a_type(argument))
         {
             return Err(gap(MonoGap::CrossAssemblyNamedArgument {
@@ -5580,15 +5876,14 @@ pub fn lower_monomorphized_method_body<'a>(
         }
     }
     let typed = |sig: &SigType| -> Result<MirType, BuildError> {
-        let closed = crate::generics::substitute_sig_with(sig, &[], &body.arguments)
-            .ok_or_else(|| gap(MonoGap::UnsubstitutedSlot))?;
-        match &closed {
-            SigType::GenericInst { definition, .. } => match definition.as_ref() {
-                SigType::Class(_) => Ok(MirType::ObjectRef),
-                _ => Err(gap(MonoGap::UnsubstitutedSlot)),
-            },
-            other => mir_type(other, owner_assembly, None, definitions.references()),
-        }
+        substituted_mir_type(
+            sig,
+            (&body.type_arguments, &body.arguments),
+            owner_assembly,
+            None,
+            definitions.references(),
+        )
+        .ok_or_else(|| gap(MonoGap::UnsubstitutedSlot))
     };
     let mut arg_types = Vec::new();
     let mut pointees = Vec::new();
@@ -5611,7 +5906,10 @@ pub fn lower_monomorphized_method_body<'a>(
     for local in &method.local_variables() {
         local_types.push(typed(local)?);
     }
-    let instantiated = definitions.with_method_arguments(body.arguments.clone());
+    let instantiated = definitions
+        .with_type_arguments(body.type_arguments.clone())
+        .with_method_arguments(body.arguments.clone())
+        .with_planned_body(body.index);
     let mut func = cil::lower_method_typed(
         &cil_body,
         &instantiated,
@@ -5624,13 +5922,12 @@ pub fn lower_monomorphized_method_body<'a>(
         },
     )
     .map(|body_ir| {
-        with_instance_initializer(body_ir, instantiated.instance_method_init(&method, None)).0
+        let init = instantiated.instance_method_init(&method, body.constructed.as_deref());
+        with_instance_initializer(body_ir, init).0
     })
     .map_err(|error| gap(MonoGap::LowerCil(error)))?;
     if let Some(ordinal) = rebased {
-        let own_band_base =
-            crate::resolver::non_generic_region_words(assembly, resolver.references()) * 4;
-        rebase_identities(&mut func, ordinal, own_band_base).map_err(gap)?;
+        rebase_identities(&mut func, ordinal).map_err(gap)?;
     }
     Ok(func)
 }
@@ -5649,14 +5946,17 @@ pub fn lower_monomorphized_method_body<'a>(
 /// from [`crate::resolver::instantiated_value_type_slot_across`] -- the one function every
 /// monomorphized site types such a slot by -- and refuses where that does, rather than taking
 /// `mir_type`'s `I32`.
+///
+/// `arguments` are the two lists in force, of the constructed type whose body it is and of the generic
+/// method: a method of `Box<int>` called at `string` has both (ECMA-335 6th ed II.9.3).
 fn substituted_mir_type<'x>(
     sig: &SigType,
-    arguments: &[SigType],
+    arguments: (&[SigType], &[SigType]),
     assembly: &'x Assembly<'x>,
     argument_world: Option<&'x Assembly<'x>>,
     references: &[&'x Assembly<'x>],
 ) -> Option<MirType> {
-    let closed = crate::generics::substitute_sig(sig, arguments)?;
+    let closed = crate::generics::substitute_sig_with(sig, arguments.0, arguments.1)?;
     match &closed {
         SigType::Var(_) | SigType::MVar(_) => None,
         SigType::GenericInst { definition, .. } => match definition.as_ref() {
@@ -5736,6 +6036,7 @@ fn lower_reachable<'a>(
     let resolver = MetadataResolver::new(assembly)
         .with_references(references)
         .with_monomorphized(plan.clone())
+        .with_catch_matchers(true)
         .with_type_init_thunks(thunk_indices.clone())
         .with_generic_type_init_thunks(generic_thunk_indices.clone());
     let instantiated = resolver.instantiation_descriptors();
@@ -5778,12 +6079,12 @@ fn lower_reachable<'a>(
                 None => match thunk_indices.iter().position(|(_, index)| *index == rid) {
                     Some(i) => {
                         let (_, cctor, flag_slot) = type_inits[i];
-                        type_init_thunk_body(flag_slot * 4, cctor)
+                        type_init_thunk_body(StaticOwner::Own, flag_slot * 4, cctor)
                     }
                     None => match generic_thunk_indices.iter().position(|(_, index)| *index == rid) {
                         Some(i) => {
-                            let (_, cctor, flag_slot) = &generic_inits[i];
-                            type_init_thunk_body(flag_slot * 4, *cctor)
+                            let (_, cctor, place, flag_slot) = generic_inits[i];
+                            type_init_thunk_body(StaticOwner::Constructed(place), flag_slot * 4, cctor)
                         }
                         None => match lower_one_reachable(assembly, &resolver, rid)? {
                             Some(func) => func,
@@ -5805,11 +6106,12 @@ fn lower_reachable<'a>(
                         worklist.push(*func);
                     }
                 }
-                if let Inst::AllocArray { element: Some(element), .. }
-                | Inst::AllocArray2D { element: Some(element), .. }
-                | Inst::AllocArrayMD { element: Some(element), .. } = inst
-                    && element_only.contains(element)
-                    && let Some(meta) = instantiated.iter().find(|meta| meta.handle == *element)
+                if let Inst::AllocArray { element: Some(described), .. }
+                | Inst::AllocArray2D { element: Some(described), .. }
+                | Inst::AllocArrayMD { element: Some(described), .. }
+                | Inst::Alloc { handle: described, .. } = inst
+                    && element_only.contains(described)
+                    && let Some(meta) = instantiated.iter().find(|meta| meta.handle == *described)
                 {
                     let tables = meta.vtable.iter().chain(meta.itable.iter().map(|(_, entry)| entry));
                     for entry in tables {
@@ -5991,7 +6293,7 @@ fn build_library_object_riscv_inner(
         .collect::<Result<_, _>>()?;
     let references: Vec<&Assembly> = reference_assemblies.iter().collect();
     let (mut funcs, _maps, fails, seams, duplicates, thunks, plan) =
-        lower_assembly_seams(&assembly, None, &references, MonomorphizedFailure::Refuse, BuildKind::Release, false, true)?;
+        lower_assembly_seams(&assembly, None, &references, MonomorphizedFailure::Refuse, BuildKind::Release, false, true, false)?;
     refuse_duplicate_bodies(&duplicates)?;
     let prefix = library_prefix(cil);
     let resolver = MetadataResolver::new(&assembly)
@@ -6019,6 +6321,7 @@ fn build_library_object_riscv_inner(
     point_referenced_enums_at_their_owner(&resolver, reference_cils, &mut descriptors);
     value_equals::point_references(&resolver, reference_cils, &mut descriptors);
     let statics = assembly_statics(cil, &assembly, false, resolver.monomorphized(), resolver.references());
+    refuse_unrecorded_statics(&statics)?;
     let reference_regions: Vec<alloc::string::String> = reference_cils
         .iter()
         .zip(&reference_assemblies)
@@ -6376,7 +6679,7 @@ fn build_library_object_core(
         MonomorphizedFailure::Refuse
     };
     let (mut funcs, _maps, fails, seams, duplicates, thunks, plan) =
-        lower_assembly_seams(&assembly, None, &reference_list, monomorphized_failure, BuildKind::Release, false, true)?;
+        lower_assembly_seams(&assembly, None, &reference_list, monomorphized_failure, BuildKind::Release, false, true, false)?;
     refuse_duplicate_bodies(&duplicates)?;
     if defer {
         for (rid, _) in &fails {
@@ -6438,6 +6741,7 @@ fn build_library_object_core(
     point_referenced_enums_at_their_owner(&resolver, references, &mut descriptors);
     value_equals::point_references(&resolver, references, &mut descriptors);
     let statics = assembly_statics(cil, &assembly, false, resolver.monomorphized(), resolver.references());
+    refuse_unrecorded_statics(&statics)?;
     let lower = if defer {
         arm32::lower_object_library_vtables_deferring
     } else {
@@ -7140,13 +7444,13 @@ fn name_type_init_thunks(
 /// [`crate::resolver::generic_type_init_types`] lists them -- assigned once, where the band is laid
 /// out, and handed to the resolver and to the emission alike.
 fn generic_type_init_indices(
-    generic_inits: &[(alloc::string::String, u32, u32)],
+    generic_inits: &[(alloc::string::String, u32, u16, u32)],
     base: usize,
 ) -> Vec<(alloc::string::String, u32)> {
     generic_inits
         .iter()
         .enumerate()
-        .map(|(i, (name, _, _))| (name.clone(), (base + i) as u32))
+        .map(|(i, (name, ..))| (name.clone(), (base + i) as u32))
         .collect()
 }
 
@@ -7400,9 +7704,10 @@ const TYPE_INIT_POISONED: i64 = 2;
 /// Runs a type's precise initializer once (ECMA-335 6th ed II.10.5.3.1). Marking the type
 /// before the call allows recursive access to the state assigned so far. If initialization
 /// fails, the first and subsequent accesses raise the type-initialization exception tag.
-/// The flag uses ordinary word loads and stores and assumes serialized initialization.
+/// The flag uses ordinary word loads and stores and assumes serialized initialization. It is the word at
+/// `flag_offset` of `owner`'s region: the assembly's own for a type it declares, and a constructed type's own.
 #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
-fn type_init_thunk_body(flag_offset: u32, cctor: u32) -> Function {
+fn type_init_thunk_body(owner: StaticOwner, flag_offset: u32, cctor: u32) -> Function {
     let (mut mb, _) = MirBuilder::new(&[]);
     let run = mb.block();
     let poison = mb.block();
@@ -7410,7 +7715,7 @@ fn type_init_thunk_body(flag_offset: u32, cctor: u32) -> Function {
     let raise = mb.block();
     let done = mb.block();
 
-    let flag = mb.load_own_static(MirType::I32, flag_offset);
+    let flag = mb.emit(MirType::I32, Inst::StaticLoad { owner, offset: flag_offset });
     let ran = mb.emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: TYPE_INIT_RAN });
     let poisoned = mb.emit(
         MirType::I32,
@@ -7422,12 +7727,12 @@ fn type_init_thunk_body(flag_offset: u32, cctor: u32) -> Function {
     mb.branch(flag, already, run);
 
     mb.at(run);
-    mb.store_own_static(flag_offset, ran);
+    mb.side(Inst::StaticStore { owner, offset: flag_offset, value: ran });
     mb.call_preserving_exception(Inst::Call { callee: cctor, args: Vec::new() }, poison);
     mb.jump(done, Vec::new());
 
     mb.at(poison);
-    mb.store_own_static(flag_offset, poisoned);
+    mb.side(Inst::StaticStore { owner, offset: flag_offset, value: poisoned });
     mb.store_own_static(cil::G_EXCEPTION_TAG_OFFSET, exception);
     mb.jump(done, Vec::new());
 
@@ -10334,6 +10639,10 @@ fn synthesized_seam_body<'a>(
 /// reflection lookups and of a constructor's `Invoke`. Left as its placeholder, the core would answer
 /// null for an object the program asked for, so it traps where it is reached.
 ///
+/// `Activator.CreateInstance<T>()` is with them, though it is public. Its placeholder returns
+/// `default(T)`, which is null for every class, and what it does depends on `T`, so no one body of the
+/// class library can do it.
+///
 /// A program reaches each core only through its managed member, and no program can name a private
 /// core, so a program's own build sees no call into it. The class library's own call into the core
 /// is an edge [`refuses_a_direct_call`] counts, so the linked build refuses a program whose
@@ -10343,7 +10652,7 @@ fn synthesized_seam_body<'a>(
 fn split_core_placeholder_lies(namespace: &str, type_name: &str, method: Option<&str>) -> bool {
     matches!(
         (namespace, type_name, method),
-        ("System", "Activator", Some("CreateInstanceCore"))
+        ("System", "Activator", Some("CreateInstance" | "CreateInstanceCore"))
             | ("System", "Enum", Some("ToObjectCore"))
             | ("System", "Type", Some("GetAccessorPairs" | "GetConstructorCore"))
             | ("System", "RuntimeType", Some("FieldsNamed"))
@@ -10474,9 +10783,30 @@ fn lower_assembly_debug<'a>(
     references: &[&'a Assembly<'a>],
     kind: BuildKind,
 ) -> Result<LoweredAssemblyDebug, BuildError> {
-    let (funcs, maps, fails, _seams, duplicates, _thunks, plan) =
-        lower_assembly_seams(assembly, entry, references, MonomorphizedFailure::Refuse, kind, false, false)?;
+    let (mut funcs, maps, fails, _seams, duplicates, _thunks, plan) =
+        lower_assembly_seams(assembly, entry, references, MonomorphizedFailure::Refuse, kind, false, false, false)?;
+    lay_constructed_statics_flat(&mut funcs, &crate::resolver::constructed_statics(assembly, &plan, references));
     Ok((funcs, maps, fails, duplicates, plan))
+}
+
+/// Puts each constructed type's static fields where a FLAT image has them. Such an image has one static
+/// region, in which each type's block stands behind the assembly's own statics
+/// ([`crate::resolver::static_region_words`]). An object for the link names each type's region instead.
+fn lay_constructed_statics_flat(funcs: &mut [Function], blocks: &[crate::resolver::ConstructedStatics]) {
+    let insts = funcs
+        .iter_mut()
+        .flat_map(|func| func.blocks.iter_mut())
+        .flat_map(|block| block.insts.iter_mut());
+    for (_, inst) in insts {
+        if let Inst::StaticLoad { owner, offset }
+        | Inst::StaticStore { owner, offset, .. }
+        | Inst::StaticAddr { owner, offset } = inst
+            && let StaticOwner::Constructed(place) = *owner
+        {
+            *offset += blocks[usize::from(place)].slot * 4;
+            *owner = StaticOwner::Own;
+        }
+    }
 }
 
 /// What [`lower_assembly_debug`] returns: [`LoweredAssembly`] without the seam census, which its
@@ -10603,7 +10933,7 @@ impl MonomorphizedFailure<'_> {
             return Err(error);
         };
         let reason = match error {
-            BuildError::MonomorphizedBody { reason, .. } => alloc::format!("{reason:?}"),
+            BuildError::MonomorphizedBody { reason, .. } => alloc::format!("{reason}"),
             other => alloc::format!("{other}"),
         };
         deferred.push((index, alloc::format!("{instantiation}::{name}"), reason));
@@ -10628,6 +10958,7 @@ fn lower_assembly_seams<'a>(
     kind: BuildKind,
     debug_lowering: bool,
     linked_library: bool,
+    catch_matchers: bool,
 ) -> Result<LoweredAssembly, BuildError> {
     let mut methods = Vec::new();
     let mut max_rid = entry.unwrap_or(0);
@@ -10678,6 +11009,7 @@ fn lower_assembly_seams<'a>(
         .with_references(references)
         .with_monomorphized(plan.clone())
         .with_linked_library(linked_library)
+        .with_catch_matchers(catch_matchers)
         .with_type_init_thunks(thunk_indices.clone())
         .with_generic_type_init_thunks(generic_thunk_indices.clone());
     refuse_undispatchable_instantiations(&resolver)?;
@@ -10802,11 +11134,11 @@ fn lower_assembly_seams<'a>(
     for (i, (_, cctor, flag_slot)) in type_inits.iter().enumerate() {
         bodies.write(
             (thunk_base + i) as u32,
-            type_init_thunk_body(flag_slot * 4, *cctor),
+            type_init_thunk_body(StaticOwner::Own, flag_slot * 4, *cctor),
         );
     }
-    for ((_, cctor, flag_slot), (_, index)) in generic_inits.iter().zip(&generic_thunk_indices) {
-        bodies.write(*index, type_init_thunk_body(flag_slot * 4, *cctor));
+    for ((_, cctor, place, flag_slot), (_, index)) in generic_inits.iter().zip(&generic_thunk_indices) {
+        bodies.write(*index, type_init_thunk_body(StaticOwner::Constructed(*place), flag_slot * 4, *cctor));
     }
     Ok((
         bodies.funcs,
@@ -13838,7 +14170,7 @@ mod tests {
 
     /// `members` in a minimal GNU `ar` archive, as `lamella_elf::read_archive` takes one.
     #[cfg(feature = "linked")]
-    fn test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn test_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = b"!<arch>\n".to_vec();
         for (name, data) in members {
             let mut header = [b' '; 60];
@@ -13920,7 +14252,7 @@ mod tests {
     #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
     #[test]
     fn a_failing_initializer_raises_the_same_wrapper_tag_at_every_later_access() {
-        let func = type_init_thunk_body(16, 7);
+        let func = type_init_thunk_body(StaticOwner::Own, 16, 7);
         lamella_ir::verify(&func).expect("the thunk is well-formed MIR");
 
         let tie = i64::from(lamella_metadata::exception_tag_for_name(

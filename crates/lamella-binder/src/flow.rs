@@ -1208,7 +1208,11 @@ pub(crate) fn collect_field_accesses(stmt: &BoundStmt, reads: &mut FieldSet, wri
             collect_field_accesses(body, reads, writes);
         }
         BoundStmtKind::Fixed { init, body, .. } => {
-            collect_field_uses(init, reads, writes);
+            // The buffer pin already accounts for its receiver in prepare_buffer_receiver,
+            // where the binder can distinguish a struct from a class.
+            if !matches!((&init.ty, &init.kind), (TypeSymbol::ByRef(_), BoundExprKind::AddressOf { .. })) {
+                collect_field_uses(init, reads, writes);
+            }
             collect_field_accesses(body, reads, writes);
         }
         BoundStmtKind::Using { resource, body } => {
@@ -1703,7 +1707,7 @@ impl Unreachable<'_> {
 }
 
 /// Visits `stmt` and every statement nested within it, depth-first.
-fn visit_statements<'a>(stmt: &'a BoundStmt, visit: &mut impl FnMut(&'a BoundStmt)) {
+pub(crate) fn visit_statements<'a>(stmt: &'a BoundStmt, visit: &mut impl FnMut(&'a BoundStmt)) {
     use BoundStmtKind as K;
     visit(stmt);
     match &stmt.kind {
@@ -2056,7 +2060,20 @@ pub(crate) fn check_body_assignment(
         }));
     }
     match initializer {
-        Some(InitializerCall::Bound(call, span)) => analyzer.expression(call, &mut assigned, *span),
+        Some(InitializerCall::Bound(call, span)) => {
+            let before = analyzer.diagnostics.len();
+            analyzer.revisiting_initializer = true;
+            analyzer.expression(call, &mut assigned, *span);
+            analyzer.revisiting_initializer = false;
+            // The binder checked the initializer's arguments where it bound them, and reported each unassigned read of a
+            // local declared in them, in a lambda among them, at the read. The constructor's own `out` parameters are this
+            // analysis's alone: `this(v + 1)` or `this(ref v)` over an `out int v` reads it before the body can assign it.
+            let added = analyzer.diagnostics.split_off(before);
+            analyzer.diagnostics.extend(added.into_iter().filter(|diagnostic| match &diagnostic.kind {
+                DiagnosticKind::UseOfUnassignedLocal { name } => out_parameters.iter().any(|(out, _)| out == name),
+                _ => true,
+            }));
+        }
         Some(InitializerCall::InError) => assigned.extend(out_parameters.iter().map(|(out, _)| out.clone())),
         None => {}
     }
@@ -2080,6 +2097,24 @@ pub(crate) fn check_body_assignment(
             body.span,
         ));
     }
+    analyzer.diagnostics
+}
+
+/// Walk the initializer arguments in source order, separately from the body.
+/// Each callback inherits the assignment state at its creation point
+/// (ECMA-334 4th ed 12.3.3.27, Anonymous method expressions).
+pub(crate) fn check_initializer_arguments(
+    arguments: &[BoundExpr],
+    span: Span,
+    parameters: &[Box<str>],
+    outputs: &[Box<str>],
+    model: &Model,
+    functions: &[crate::local_function::BoundLocalFunction],
+) -> Vec<Diagnostic> {
+    let summaries = local_function_summaries(functions, model);
+    let mut analyzer = Analyzer::new(model, &summaries, &[]);
+    let mut assigned = parameters.iter().filter(|p| !outputs.contains(p)).cloned().collect();
+    analyzer.arguments(arguments, &mut assigned, span);
     analyzer.diagnostics
 }
 
@@ -2181,6 +2216,7 @@ struct SummaryState {
 enum TransferTarget {
     Continue,
     Return,
+    AnonymousReturn(Span),
     ConstructorReturn(Span),
     Label(BoundLabel),
     SwitchSection(usize),
@@ -2296,6 +2332,10 @@ struct Analyzer<'a> {
     /// accumulated across the walk and reported once each at the end.
     unassigned_out: BTreeSet<Box<str>>,
     constructor: Option<Box<ConstructorFlow>>,
+    /// Preserve each return site while checking an anonymous method's outputs.
+    anonymous_outputs: bool,
+    /// The binder already checked anonymous methods in the original argument order.
+    revisiting_initializer: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -2315,13 +2355,25 @@ impl<'a> Analyzer<'a> {
             out_parameters: out_parameters.iter().cloned().collect(),
             unassigned_out: BTreeSet::new(),
             constructor: None,
+            anonymous_outputs: false,
+            revisiting_initializer: false,
         }
     }
 
-    /// A read of the variable at `path`, of type `ty`, with `assigned` definitely assigned:
-    /// CS0165 when a local or parameter is not definitely assigned, and CS0170 when an instance
-    /// variable of a struct-type variable is not -- or, while a local function is being
-    /// summarized, a read of one of its captures, recorded for its callers to answer for.
+    /// An anonymous method's output parameters start unassigned
+    /// (ECMA-334 4th ed 12.3.3.27, Anonymous method expressions).
+    /// Use the current function's parameter list for both ordinary
+    /// reads and the read in a compound assignment.
+    fn unassigned_variable(&self, name: &str) -> DiagnosticKind {
+        if self.anonymous_outputs && self.out_parameters.contains_key(name) {
+            DiagnosticKind::UseOfUnassignedOutput { name: name.into() }
+        } else {
+            DiagnosticKind::UseOfUnassignedLocal { name: name.into() }
+        }
+    }
+
+    /// Check a read of the variable at `path`. While summarizing a local
+    /// function, record reads of captures for the caller to check.
     fn read(&mut self, path: &str, ty: &TypeSymbol, assigned: &Assigned, span: Span) {
         if self.is_assigned(path, ty, assigned) {
             return;
@@ -2340,7 +2392,7 @@ impl<'a> Analyzer<'a> {
             Some(at) => DiagnosticKind::UseOfPossiblyUnassignedField {
                 name: path[at + MEMBER.len_utf8()..].into(),
             },
-            None => DiagnosticKind::UseOfUnassignedLocal { name: path.into() },
+            None => self.unassigned_variable(path),
         };
         self.diagnostics.push(Diagnostic::new(kind, span));
     }
@@ -2387,6 +2439,12 @@ impl<'a> Analyzer<'a> {
             .is_some_and(|info| info.kind == TypeKind::Struct)
     }
 
+    /// Ignore a fixed-size buffer even when its containing struct is itself
+    /// a field (C# 3.0 spec, 18.7.3, Definite assignment checking).
+    fn tracks_assignment(&self, field: &crate::symbols::FieldSymbol) -> bool {
+        !field.is_static && field.constant.is_none() && self.model.fixed_buffer(&field.ty).is_none()
+    }
+
     /// The instance variables of a variable of type `ty`, each named and typed, when they are
     /// tracked one by one (ECMA-334 2nd ed 12.3, Definite assignment): the instance fields of a
     /// struct, an auto-property's backing field (C# 3.0 spec 10.7.3, Automatically implemented
@@ -2426,7 +2484,7 @@ impl<'a> Analyzer<'a> {
         Some(
             info.fields
                 .iter()
-                .filter(|field| !field.is_static && field.constant.is_none())
+                .filter(|field| self.tracks_assignment(field))
                 .filter(|field| !excluded.is_some_and(|names| names.contains(&field.name)))
                 .map(|field| (field.name.clone(), field.ty.clone()))
                 .collect(),
@@ -2452,7 +2510,7 @@ impl<'a> Analyzer<'a> {
         let none = info
             .fields
             .iter()
-            .filter(|field| !field.is_static && field.constant.is_none())
+            .filter(|field| self.tracks_assignment(field))
             .map(|field| &field.ty)
             .chain(&info.hidden_instance_field_types)
             .all(|field| self.holds_no_instance_variables(field, open));
@@ -2869,7 +2927,12 @@ impl<'a> Analyzer<'a> {
                     self.expression(value, &mut assigned, span);
                 }
                 if !self.in_lambda_block && (!self.out_parameters.is_empty() || self.summary.is_some()) {
-                    self.transfers.push(Transfer { target: TransferTarget::Return, assigned });
+                    let target = if self.anonymous_outputs {
+                        TransferTarget::AnonymousReturn(span)
+                    } else {
+                        TransferTarget::Return
+                    };
+                    self.transfers.push(Transfer { target, assigned });
                 }
                 Flow::Exits
             }
@@ -3671,6 +3734,48 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Assignment analysis distinguishes discarded slots, but their diagnostics
+    /// have the same name and location. Report that message only once.
+    fn report_unassigned_lambda_outputs(
+        &mut self,
+        outputs: impl IntoIterator<Item = Box<str>>,
+        span: Span,
+    ) {
+        let mut reported_underscore = false;
+        for output in outputs {
+            let name = crate::bound::lambda_parameter_name(&output);
+            if name == "_" {
+                if reported_underscore {
+                    continue;
+                }
+                reported_underscore = true;
+            }
+            self.diagnostics.push(Diagnostic::new(
+                DiagnosticKind::OutParameterNotAssigned { parameter: name.into() },
+                span,
+            ));
+        }
+    }
+
+    /// The statement identifies the failing path. The binder supplies the
+    /// first reference within it, excluding simple writes.
+    fn position_callback_reads(&mut self, start: usize, captures: &[crate::bound::Capture]) {
+        if self.diagnostics.len() == start || !captures.iter().any(|c| c.callback_reads.is_some()) {
+            return;
+        }
+        for diagnostic in &mut self.diagnostics[start..] {
+            if let DiagnosticKind::UseOfUnassignedLocal { name } = &diagnostic.kind
+                && let Some(capture) = captures.iter().find(|c| c.name == *name)
+                && let Some(reads) = &capture.callback_reads
+                && let Some(&at) = reads.iter().find(|at| {
+                    diagnostic.span.start <= at.start && at.end <= diagnostic.span.end
+                })
+            {
+                diagnostic.span = at;
+            }
+        }
+    }
+
     fn expression(&mut self, expr: &BoundExpr, assigned: &mut Assigned, span: Span) {
         match &expr.kind {
             BoundExprKind::PatternTest(test) => {
@@ -3686,22 +3791,22 @@ impl<'a> Analyzer<'a> {
                 captured_functions,
                 parameters,
                 parameter_modes,
+                anonymous_output_site,
                 body,
                 ..
             } => {
-                for capture in captures {
-                    // A captured struct is read through what the body reads of it, which (2)
-                    // checks against the state here (ECMA-334 4th ed 12.3.3.27, Anonymous method
-                    // expressions; for a lambda, C# 3.0 spec 5.3.3.29, Anonymous functions): a
-                    // body that reads only `p.X` needs only `p.X` assigned, and one that reads `p`
-                    // whole needs all of it -- a struct from a referenced assembly with a field
-                    // this compilation cannot name as much as one declared here. A predefined type
-                    // is a single variable, read here as any other capture is.
-                    if self.is_struct(&capture.ty) && !matches!(capture.ty, TypeSymbol::Special(_)) {
-                        continue;
-                    }
-                    self.read(&capture.name, &capture.ty, assigned, span);
+                // Creating the delegate leaves the outer assignment state
+                // unchanged (ECMA-334 4th ed 12.3.3.27, Anonymous method
+                // expressions). Only the call's own effects remain to check.
+                if self.revisiting_initializer && anonymous_output_site.is_some() {
+                    return;
                 }
+                let first_diagnostic = self.diagnostics.len();
+                // Creating a delegate does not read its captures. Check the
+                // body with a copy of the assignment state so its writes
+                // affect only later reads in that body (ECMA-334 4th ed
+                // 12.3.3.27, Anonymous method expressions, and C# 3.0 spec,
+                // 5.3.3.29, Anonymous functions).
                 let mut inner = self.nested_function_entry(assigned, captures, captured_functions);
                 // An `out` parameter starts unassigned, and the body must assign it before control
                 // leaves it normally (CS0177; the C# 3.0 specification's 5.1.6, Output
@@ -3719,17 +3824,18 @@ impl<'a> Analyzer<'a> {
                         inner.insert(name.clone());
                     }
                 }
+                let enclosing_anonymous = core::mem::replace(
+                    &mut self.anonymous_outputs, anonymous_output_site.is_some() && !outputs.is_empty(),
+                );
                 match &**body {
                     crate::statement::BoundLambdaBody::Expression(expression) => {
                         self.expression(expression, &mut inner, span);
-                        for (output, ty) in &outputs {
-                            if !self.is_assigned(output, ty, &inner) {
-                                self.diagnostics.push(Diagnostic::new(
-                                    DiagnosticKind::OutParameterNotAssigned { parameter: output.clone() },
-                                    span,
-                                ));
-                            }
-                        }
+                        let unassigned: Vec<_> = outputs
+                            .into_iter()
+                            .filter(|(output, ty)| !self.is_assigned(output, ty, &inner))
+                            .map(|(output, _)| output)
+                            .collect();
+                        self.report_unassigned_lambda_outputs(unassigned, span);
                     }
                     crate::statement::BoundLambdaBody::Block(block) if outputs.is_empty() => {
                         let enclosing_lambda = core::mem::replace(&mut self.in_lambda_block, true);
@@ -3746,28 +3852,36 @@ impl<'a> Analyzer<'a> {
                             Flow::Reaches(end) => Some(end),
                             Flow::Exits => None,
                         };
-                        let exits: Vec<Assigned> = core::mem::take(&mut self.transfers)
-                            .into_iter()
-                            .filter(|transfer| transfer.target == TransferTarget::Return)
-                            .map(|transfer| transfer.assigned)
-                            .chain(fallthrough)
-                            .collect();
-                        for exit in &exits {
-                            self.record_unassigned_out(exit);
+                        // Check each normal exit of an anonymous method after
+                        // any enclosing finally has run (ECMA-334 4th ed
+                        // 12.3.3.27, Anonymous method expressions, and ECMA-334
+                        // 2nd ed 12.3.3.14, Try-finally statements).
+                        for transfer in core::mem::take(&mut self.transfers) {
+                            match transfer.target {
+                                TransferTarget::AnonymousReturn(site) => {
+                                    self.record_unassigned_out(&transfer.assigned);
+                                    let missing = core::mem::take(&mut self.unassigned_out);
+                                    self.report_unassigned_lambda_outputs(missing, site);
+                                }
+                                TransferTarget::Return => self.record_unassigned_out(&transfer.assigned),
+                                _ => {}
+                            }
+                        }
+                        if let Some(end) = fallthrough {
+                            self.record_unassigned_out(&end);
                         }
                         let unassigned = core::mem::replace(&mut self.unassigned_out, enclosing_unassigned);
-                        for parameter in unassigned {
-                            self.diagnostics.push(Diagnostic::new(
-                                DiagnosticKind::OutParameterNotAssigned { parameter },
-                                block.span,
-                            ));
-                        }
+                        let site = anonymous_output_site.unwrap_or(block.span);
+                        self.report_unassigned_lambda_outputs(unassigned, site);
                         self.out_parameters = enclosing_outputs;
                         self.transfers = enclosing_transfers;
                         self.in_lambda_block = enclosing_lambda;
                     }
                 }
+                self.anonymous_outputs = enclosing_anonymous;
+                self.position_callback_reads(first_diagnostic, captures);
             }
+            // A cached delegate has a separate method for the body.
             BoundExprKind::CachedDelegate { .. } => {}
             BoundExprKind::This if self.constructor.is_some() => {
                 let site = self.constructor_receiver_span(expr, None, span);
@@ -4102,10 +4216,7 @@ impl<'a> Analyzer<'a> {
             match (&target.kind, self.variable_path(target)) {
                 (BoundExprKind::Local(name), _) => {
                     if !self.is_assigned(name, &target.ty, assigned) {
-                        self.diagnostics.push(Diagnostic::new(
-                            DiagnosticKind::UseOfUnassignedLocal { name: name.clone() },
-                            span,
-                        ));
+                        self.diagnostics.push(Diagnostic::new(self.unassigned_variable(name), span));
                     }
                     self.expression(value, assigned, span);
                     assigned.insert(name.clone());

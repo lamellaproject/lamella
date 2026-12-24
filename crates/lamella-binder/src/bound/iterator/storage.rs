@@ -758,6 +758,16 @@ impl Graph<'_> {
                 InterpolationPart::Literal(_) => to,
             }),
             E::Tuple { elements } => elements.iter().rev().fold(next, |to, e| self.expression(&e.value, to)),
+            E::AnonymousObject(members) => members.iter().rev().fold(next, |to, m| self.expression(&m.value, to)),
+            E::With { receiver, initializers, .. } => {
+                let values = initializers.iter().rev().fold(next, |to, i| self.expression(&i.value, to));
+                self.expression(receiver, values)
+            }
+            E::Range { start, end, .. } => {
+                let after_start = end.as_ref().map_or(next, |e| self.expression(e, next));
+                start.as_ref().map_or(after_start, |s| self.expression(s, after_start))
+            }
+            E::IndexFromEnd { operand, .. } => self.expression(operand, next),
             E::Deconstruction { targets, value, .. } => {
                 let stores = self.deconstruction(targets, next);
                 self.expression(value, stores)

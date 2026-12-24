@@ -32,11 +32,9 @@ lamella-softmath = { path = "../../../crates/lamella-softmath" }
 lamella-board-buses = { path = "../../../crates/lamella-board-buses" }
 
 [features]
-# THE STRESS BUILD: a collection before every allocation, so that running a program on it shows
-# whether collecting changes the program's result. Otherwise a collection runs only when the heap is
-# full, and a program that never fills its heap never shows whether each reference it holds across an
-# allocation is one the collector can see. It is slow and for testing only, and no board build
-# selects it.
+# For testing only, and slow: a garbage collection runs before every allocation. A program that then gives another
+# result holds a reference that the collector does not see. Without this feature a collection runs only when the
+# heap is full.
 gc-stress = []
 
 [lib]

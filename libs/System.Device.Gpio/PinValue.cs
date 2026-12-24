@@ -7,9 +7,9 @@ namespace System.Device.Gpio
         : System.IEquatable<PinValue>
 #endif
     {
-        private readonly byte _value;
+        internal readonly byte Bit;
 
-        private PinValue(byte value) { _value = value; }
+        private PinValue(byte value) { Bit = value; }
 
         /// <summary>The value of the pin is low (0).</summary>
         public static PinValue Low { get { return new PinValue(0); } }
@@ -24,22 +24,22 @@ namespace System.Device.Gpio
         public static implicit operator PinValue(bool value) { return value ? High : Low; }
 
         /// <summary>Returns 0 on <see cref="Low"/>, 1 on <see cref="High"/>.</summary>
-        public static explicit operator byte(PinValue value) { return value._value; }
+        public static explicit operator byte(PinValue value) { return value.Bit; }
 
         /// <summary>Returns 0 on <see cref="Low"/>, 1 on <see cref="High"/>.</summary>
-        public static explicit operator int(PinValue value) { return value._value; }
+        public static explicit operator int(PinValue value) { return value.Bit; }
 
         /// <summary>Returns <c>false</c> on <see cref="Low"/>, <c>true</c> on <see cref="High"/>.</summary>
-        public static explicit operator bool(PinValue value) { return value._value != 0; }
+        public static explicit operator bool(PinValue value) { return value.Bit != 0; }
 
         /// <summary>Equality operator.</summary>
-        public static bool operator ==(PinValue a, PinValue b) { return a._value == b._value; }
+        public static bool operator ==(PinValue a, PinValue b) { return a.Bit == b.Bit; }
 
         /// <summary>Inequality operator.</summary>
-        public static bool operator !=(PinValue a, PinValue b) { return a._value != b._value; }
+        public static bool operator !=(PinValue a, PinValue b) { return a.Bit != b.Bit; }
 
         /// <summary>Returns the inverse of the value.</summary>
-        public static PinValue operator !(PinValue v) { return v._value == 0 ? High : Low; }
+        public static PinValue operator !(PinValue v) { return v.Bit == 0 ? High : Low; }
 
         /// <summary>Indicates whether this instance and a specified object are equal.</summary>
         public override bool Equals(object obj) { return (obj is PinValue) && (this == (PinValue)obj); }
@@ -49,9 +49,9 @@ namespace System.Device.Gpio
         public bool Equals(PinValue other) { return this == other; }
 
         /// <summary>Returns the hash code for this instance.</summary>
-        public override int GetHashCode() { return _value; }
+        public override int GetHashCode() { return Bit; }
 
         /// <summary>Returns "Low" for <see cref="Low"/> and "High" for <see cref="High"/>.</summary>
-        public override string ToString() { return _value == 0 ? "Low" : "High"; }
+        public override string ToString() { return Bit == 0 ? "Low" : "High"; }
     }
 }

@@ -4,17 +4,19 @@
 //! `(long, string) t = (1, null);` (ECMA-334 7th ed 12.8.6, Tuple expressions, and 10.2.13, Implicit tuple conversions). In every
 //! other place it has the tuple type that its elements give it, if each of them has a type, and converts as a value of that type.
 
+use super::arguments::needs_creation_target;
 use super::{
     ArgumentConstant, Binder, BoundExpr, BoundExprKind, ConversionResult, Diagnostic, DiagnosticKind, LanguageVersion,
-    MemberResolution, MethodReference, MethodSymbol, Span, SpecialType, TUPLE_CHUNK, TypeSymbol, Typeless, arg_applicable, argument_display, error_expr,
-    supplies_natural_type, tuple_element_has_type, tuple_elements, typeless_arm_types, typeless_kind, typeless_marker,
-    without_parentheses,
+    MemberResolution, MethodReference, MethodSymbol, Span, SpecialType, TUPLE_CHUNK, TypeSymbol, Typeless, arg_applicable, argument_display,
+    callback_tuple, error_expr, is_value_tuple, supplies_natural_type, tuple_element_has_type, tuple_elements, type_display,
+    typeless_arm_types, typeless_kind, typeless_marker, without_parentheses,
 };
 use crate::conversion::{can_cast, nullable_underlying};
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use lamella_syntax::ast::{Argument, Expr, ExprKind, Literal, TupleElementExpr};
+use lamella_syntax::diagnostic::Severity;
 use lamella_syntax::tuple::{TupleNameError, tuple_name_errors};
 
 /// A target that takes a tuple element by element: a tuple type, or the one that a nullable type wraps.
@@ -576,6 +578,114 @@ impl Binder {
             })
             .collect();
         Some(Self::spilling(self.tuple_creation(target, elements), alloc::vec![value.clone()]))
+    }
+
+    /// `(T)(e1, e2, ...)` where an element of the tuple expression is a lambda or, from C# 9, a `new()`: each element converts
+    /// explicitly to the element of `T` at its place. `None` for every other expression.
+    pub(super) fn bind_tuple_lambda_cast(&mut self, expr: &Expr) -> Option<BoundExpr> {
+        let ExprKind::Cast { target, operand } = &expr.kind else { return None };
+        let operand = without_parentheses(operand);
+        let ExprKind::Tuple { elements } = &operand.kind else { return None };
+        if !callback_tuple(operand) && !(self.language_version >= LanguageVersion::CSharp9 && needs_creation_target(operand)) {
+            return None;
+        }
+        let ty = self.resolve_type_ref(target);
+        Some(self.bind_tuple_conversion(elements, &ty, operand, expr.span, true))
+    }
+
+    /// Binds a tuple expression toward `target` where an element has no type for the tuple's constructor to be chosen by: a lambda,
+    /// or, from C# 9, a `new()`. Each element converts to the element type at its place before the tuple is created, explicitly
+    /// when a cast converts the tuple (ECMA-334 7th ed 10.2.13, Implicit tuple conversions, and 10.3.6, Explicit tuple conversions).
+    /// Any other tuple expression binds as [`Binder::bind_tuple_toward`] binds it. `span` is where a target that is no tuple type
+    /// of as many elements is reported.
+    pub(super) fn bind_tuple_conversion(
+        &mut self,
+        written: &[TupleElementExpr],
+        target: &TypeSymbol,
+        syntax: &Expr,
+        span: Span,
+        explicit: bool,
+    ) -> BoundExpr {
+        let version = self.language_version;
+        let callback = written.iter().any(|element| {
+            self.needs_callback_target(&element.value)
+                || (version >= LanguageVersion::CSharp9 && needs_creation_target(&element.value))
+        });
+        if !callback && !explicit {
+            return self.bind_tuple_toward(written, target, syntax);
+        }
+        if target.is_error() {
+            return error_expr();
+        }
+        let to = tuple_target(target, written.len(), version).filter(|to| !to.wrapped || version >= LanguageVersion::CSharp8);
+        let Some(to) = to else {
+            self.report(Diagnostic::new(
+                DiagnosticKind::TupleDoesNotConvert { count: written.len(), target: self.tuple_target_display(target, true) },
+                span,
+            ));
+            return error_expr();
+        };
+        let before = self.diagnostics.len();
+        let elements: Vec<BoundExpr> = written
+            .iter()
+            .zip(&to.elements)
+            .map(|(element, ty)| self.bind_tuple_element(&element.value, ty, explicit))
+            .collect();
+        let typed = !callback && has_a_type_of_its_own(syntax);
+        self.report_invalid_tuple_names(written, typed);
+        self.report_ignored_tuple_names(written, typed, to.tuple);
+        if self.diagnostics[before..].iter().any(|diagnostic| {
+            diagnostic.severity() == Severity::Error
+                && !matches!(diagnostic.kind, DiagnosticKind::ConditionalNeedsTargetTyping { .. })
+        }) {
+            // Keep the target for the call trial. A refusal to emit a lambda does not make a different overload applicable.
+            return BoundExpr { kind: BoundExprKind::Error, ty: to.tuple.clone() };
+        }
+        self.tuple_of(to, elements, target)
+    }
+
+    /// Binds `syntax`, an element of a tuple expression or an arm of a conditional expression, toward `target`, explicitly when a cast
+    /// converts it. A lambda or a method group that converts to `target` only by its function type is that type's feature, gated by
+    /// the version (C# 10.0 proposal, Lambda improvements, Conversions).
+    pub(super) fn bind_tuple_element(&mut self, syntax: &Expr, target: &TypeSymbol, explicit: bool) -> BoundExpr {
+        let element = without_parentheses(syntax);
+        if let ExprKind::Tuple { elements } = &element.kind {
+            if callback_tuple(element) || is_value_tuple(target) {
+                return self.bind_tuple_conversion(elements, target, element, element.span, explicit);
+            }
+        } else if matches!(element.kind, ExprKind::Lambda { .. }) && self.tuple_inferred_delegate(element, target, None) {
+            return error_expr();
+        } else if !(explicit && matches!(element.kind, ExprKind::Conditional { .. } | ExprKind::SwitchExpression { .. }))
+            && let Some(bound) = self.bind_target_typed(element, target)
+        {
+            return bound;
+        }
+        let value = self.bind_convertible(syntax);
+        if matches!(value.kind, BoundExprKind::MethodGroup { .. }) && self.tuple_inferred_delegate(element, target, Some(&value)) {
+            return error_expr();
+        }
+        if !explicit || typeless_kind(&value.ty).is_some() {
+            return self.convert_at(value, syntax, target);
+        }
+        if !self.check_constant_cast_range(&value, target, element.span) {
+            return error_expr();
+        }
+        self.bind_cast(value, target.clone(), element.span)
+    }
+
+    /// How a message names `ty` as the target of a tuple: a tuple type by its element types in parentheses, and a nullable one
+    /// with `?` after them. `short` names a type without its namespace.
+    pub(super) fn tuple_target_display(&self, ty: &TypeSymbol, short: bool) -> Box<str> {
+        if let Some(inner) = nullable_underlying(ty)
+            && is_value_tuple(inner)
+        {
+            return alloc::format!("{}?", self.tuple_target_display(inner, short)).into();
+        }
+        if let Some(elements) = tuple_elements(ty, self.language_version) {
+            let names: Vec<_> = elements.iter().map(|element| self.tuple_target_display(element, short)).collect();
+            return alloc::format!("({})", names.join(", ")).into();
+        }
+        if short { self.short_type_display(ty) } else { type_display(ty) }
     }
 }
 

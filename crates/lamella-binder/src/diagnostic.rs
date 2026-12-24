@@ -1941,15 +1941,20 @@ pub enum DiagnosticKind {
     NullableReferenceTypeInObjectCreation,
     /// `CS1521`: a base class or interface written with `?`, `class X : B?`. Reported at the base.
     InvalidBaseType,
-    /// `CS8703`: below C# 8, an interface member declares a modifier that C# 8 admits there. Every
-    /// interface member is implicitly public and abstract through C# 7.3 (ECMA-334 2nd ed 20.2,
-    /// Interface members), so the modifier is not merely redundant: it is a later-version form, and
-    /// csc gives it its own code because the repair is to delete it.
+    /// `CS8703`: an interface member, or an explicit implementation of one, declares a modifier that
+    /// a later language version admits there. Every interface member is implicitly public and
+    /// abstract through C# 7.3 (ECMA-334 2nd ed 20.2, Interface members), and C# 8 admits the
+    /// modifiers of default interface methods. C# 11 admits `static` with `abstract`, `virtual` or
+    /// `sealed` on an interface member, and `static` on an explicit implementation of such a member.
+    /// So the modifier is not merely redundant: it is a later-version form, and csc gives it its own
+    /// code because the repair is to delete it.
     InterfaceMemberModifier {
         /// The offending modifier, as the message names it: one word, or a two-word accessibility.
         modifier: Box<str>,
         /// The language version being compiled, which the message names.
         current: LanguageVersion,
+        /// The first language version that admits the modifier there, which the message names.
+        required: LanguageVersion,
     },
     /// `CS0513`: an `abstract` member is declared in a non-abstract type.
     AbstractMemberInNonAbstractType {
@@ -2004,6 +2009,15 @@ pub enum DiagnosticKind {
     /// `CS0151`: a `switch` governing expression is not an integral type, char, string, or enum
     /// (15.7.2), and no user-defined implicit conversion reaches one.
     SwitchGoverningType,
+    /// `CS8119`: a `switch` expression has no type: the null literal, a method group, a lambda
+    /// expression or an anonymous method. The governing type is established by the switch
+    /// expression's type (ECMA-334 2nd ed 15.7.2, The switch statement), so csc reports this at
+    /// every version, before any question about the governing type.
+    SwitchExpressionNotValue {
+        /// What the expression is, as csc names it: `<null>`, `method group`, `lambda expression`
+        /// or `anonymous method`.
+        found: Box<str>,
+    },
     /// `CS0236`: a field initializer references an instance member (a non-static field, method, or
     /// property) of the containing type through the implicit `this` (17.4.5) -- a field initializer
     /// runs with no instance, so there is no `this` to read it from. A static member, an external
@@ -2453,6 +2467,19 @@ pub enum DiagnosticKind {
         /// The qualified member name (`C.x`, or `C.Foo()` for a method).
         member: Box<str>,
     },
+    /// `CS0704`: a member access names a type parameter on its left, as in `T.Read()`. Member lookup
+    /// in a type parameter is not defined (ECMA-334 4th ed 14.5.4, Member access), so neither an
+    /// instance member nor a static member of its constraints is found through it. C# 11 makes one
+    /// exception, a static abstract or static virtual member of an interface constraint, which has
+    /// its own feature gate.
+    TypeParameterMemberLookup {
+        /// The type parameter, as written.
+        type_parameter: Box<str>,
+    },
+    /// `CS8926`: a static abstract or static virtual interface member is named through its interface,
+    /// as in `INumberBase<long>.CreateChecked(5)`. Such a member has no implementation of its own to
+    /// call; it is reached only through a type parameter, whose type argument supplies one.
+    StaticVirtualMemberThroughInterface,
     /// `CS0026`: the `this` keyword used in a static method, static property, or static
     /// field initializer, where there is no instance.
     ThisInStaticContext,
@@ -3490,6 +3517,442 @@ pub enum DiagnosticKind {
     /// CS1954 identifies an Add parameter that requires a ref or out
     /// argument (C# 3.0 spec, 7.4.3.1, Applicable function member).
     ByRefCollectionAdd(Box<str>),
+    /// CS0075 points to the parentheses around a type read as the left
+    /// operand of subtraction (ECMA-334 2nd ed 14.6.6, Cast expressions).
+    NegativeCastOperand,
+    /// CS8778 warns when a cast can produce a value on a 64-bit target
+    /// outside the range of native constants (C# 9.0 proposal,
+    /// Native-sized integers, Constants).
+    NativeConstantMayOverflow {
+        /// The source value as written in the diagnostic.
+        value: Box<str>,
+        /// The native integer type of the result.
+        to: Box<str>,
+    },
+    /// CS8973 warns when arithmetic on native constants exceeds the
+    /// 32-bit range (C# 9.0 proposal, Native-sized integers, Constants).
+    NativeOperationMayOverflow(Box<str>),
+    /// CS0458 gives the type of a lifted result that is always null
+    /// (ECMA-334 4th ed 14.2.7, Lifted operators).
+    LiftedResultAlwaysNull(Box<str>),
+    /// CS0464 identifies the null operand of a relational operator
+    /// (ECMA-334 4th ed 14.2.7, Lifted operators).
+    OrderingWithNull(Box<str>),
+    /// CS0472 gives the result of comparing a non-nullable value with
+    /// null (ECMA-334 4th ed 14.2.7, Lifted operators).
+    ValueComparedWithNull {
+        /// The result of the comparison.
+        result: bool,
+        /// The type of the value after promotion.
+        value_type: Box<str>,
+        /// The nullable type of the null operand.
+        null_type: Box<str>,
+    },
+    /// CS0656 identifies the missing pointer constructor for a span over
+    /// stack memory (ECMA-334 7th ed 12.8.21, Stack allocation).
+    MissingSpanPointerConstructor,
+    /// CS0183 names the type that the operand always matches
+    /// (ECMA-334 2nd ed 14.9.9, The is operator).
+    TypeTestAlwaysTrue(Box<str>),
+    /// CS0184 names the type that the operand cannot match
+    /// (ECMA-334 2nd ed 14.9.9, The is operator).
+    TypeTestAlwaysFalse(Box<str>),
+    /// CS0656 names a missing member needed to construct or use an index
+    /// or range (C# 8.0 proposal, Ranges, Well-known types and members).
+    MissingRangeMember(Box<str>),
+    /// CS1660 identifies an anonymous method in place of a distance or
+    /// endpoint (C# 8.0 proposal, Ranges, System.Index and System.Range).
+    AnonymousMethodRangeOperand(Box<str>),
+    /// CS8428 reports a named argument to an implicit indexer
+    /// (C# 8.0 proposal, Ranges, Implicit Index support).
+    NamedImplicitIndex,
+    /// CS8429 reports a named argument to an implicit range indexer
+    /// (C# 8.0 proposal, Ranges, Implicit Range support).
+    NamedImplicitRange,
+    /// CS0746 reports an anonymous member without an explicit or inferred name
+    /// (C# 3.0 spec, 7.5.10.6, Anonymous object creation expressions).
+    InvalidAnonymousMember,
+    /// CS0828 reports a value that cannot supply the type of an anonymous
+    /// property (C# 3.0 spec, 7.5.10.6, Anonymous object creation expressions).
+    InvalidAnonymousMemberValue(Box<str>),
+    /// CS0833 reports a second property with the same name in an anonymous
+    /// class (C# 3.0 spec, 10.3, Class members).
+    DuplicateAnonymousProperty,
+    /// CS0836 reports an anonymous object in a constant field, enum member
+    /// or attribute argument (C# 3.0 spec, 7.18, Constant expressions, and
+    /// 17.2, Attribute specification).
+    AnonymousInConstant,
+    /// CS0712 rejects an attempt to instantiate a static class
+    /// (ECMA-334 4th ed 17.1.1.3, Static classes).
+    CannotCreateStaticClass(Box<str>),
+    /// A type parameter cannot be the declared type of a constant
+    /// (ECMA-334 4th ed 17.3, Constants).
+    TypeParameterConstant {
+        /// The field or local constant.
+        name: Box<str>,
+        /// The type parameter used as its declared type.
+        ty: Box<str>,
+    },
+    /// CS0722 rejects a static class as a return type
+    /// (ECMA-334 4th ed 17.1.1.3, Static classes).
+    StaticReturnType(Box<str>),
+    /// CS0841 identifies a reference before the output variable's declaration
+    /// (ECMA-334 7th ed 7.7.1, General).
+    OutputBeforeDeclaration(Box<str>),
+    /// CS0844 also names the field hidden by the output variable
+    /// (ECMA-334 7th ed 7.7.1, General).
+    OutputHidesField {
+        /// The local variable named by the reference.
+        name: Box<str>,
+        /// The qualified name of the hidden field.
+        field: Box<str>,
+    },
+    /// CS8196 identifies a reference to an implicitly typed output variable
+    /// in its own argument list (ECMA-334 7th ed 12.17, Declaration expressions).
+    ImplicitOutputInArgumentList(Box<str>),
+    /// CS8752 identifies an invalid target for an implicit object creation
+    /// (C# 9.0 proposal, Target-typed new, Miscellaneous).
+    InvalidNewTarget(Box<str>),
+    /// CS1105 names an instance method whose first parameter has the
+    /// `this` modifier (C# 3.0 spec, 10.6.1, Method parameters).
+    ExtensionMethodMustBeStatic,
+    /// CS1106 names the declaring type when it fails the requirement for
+    /// a non-generic static class (C# 3.0 spec, 10.6.9, Extension methods).
+    InvalidExtensionContainer,
+    /// CS1109 names the nested class that declares an extension method
+    /// (C# 3.0 spec, 10.6.9, Extension methods).
+    NestedExtensionMethod(Box<str>),
+    /// CS1103 marks a pointer receiver (C# 3.0 spec, 10.6.9, Extension
+    /// methods) or a dynamic receiver (ECMA-334 5th ed 9.7, The dynamic type).
+    InvalidExtensionReceiver(Box<str>),
+    /// CS8337 names the method when its `ref` receiver has neither a value
+    /// type nor a type parameter constrained to struct (ECMA-334 7th ed
+    /// 15.6.10, Extension methods).
+    InvalidRefReceiver(Box<str>),
+    /// CS8338 names the method when its `in` receiver lacks the required
+    /// value type (ECMA-334 7th ed 15.6.10, Extension methods).
+    InvalidInputReceiver(Box<str>),
+    /// CS1743 marks `this` because the receiver cannot have a default
+    /// argument (ECMA-334 5th ed 15.6.2.1, General).
+    ReceiverWithDefault,
+    /// CS1110 marks the receiver when the emitter cannot obtain the
+    /// constructor for the marker's Type column (ECMA-335 1st ed II.21.10,
+    /// CustomAttribute : 0x0C).
+    MissingExtensionAttribute,
+    /// CS1112 flags explicit use of the marker for methods
+    /// declared with `this` (C# 3.0 spec, 10.6.9, Extension methods).
+    ExplicitExtensionAttribute,
+    /// CS1929 identifies the receiver that prevents an extension call
+    /// (C# 3.0 spec, 7.5.5.2, Extension method invocations).
+    ExtensionReceiverMismatch {
+        /// The type of the expression before the dot.
+        actual: Box<str>,
+        /// The name after the dot.
+        name: Box<str>,
+        /// The signature of the extension method.
+        method: Box<str>,
+        /// The type required by its first parameter.
+        required: Box<str>,
+    },
+    /// The receiver supplies the delegate target (C# 3.0 spec, 6.6, Method
+    /// group conversions). The binder reports CS1113 if the extension method's
+    /// first parameter is not known to be a reference type.
+    ExtensionDelegateOnValue {
+        /// The static method selected for the conversion.
+        method: Box<str>,
+        /// The type of the receiver parameter.
+        receiver: Box<str>,
+    },
+    /// The driver could not find the type named by `/main`.
+    EntryTypeNotFound(Box<str>),
+    /// The type named by `/main` cannot supply the entry point.
+    InvalidEntryType(Box<str>),
+    /// The selected type declares no suitable Main.
+    NoMainInEntryType(Box<str>),
+    /// The selected type has a static Main with an unsuitable signature.
+    WrongMainSignature(Box<str>),
+    /// The selected type declares a generic Main.
+    GenericMain(Box<str>),
+    /// The compiler has no reference for this extern alias (ECMA-334 4th ed
+    /// 16.3, Extern alias directives).
+    MissingExternAlias(Box<str>),
+    /// An extern alias cannot redefine `global` (ECMA-334 4th ed 16.3,
+    /// Extern alias directives).
+    GlobalExternAlias,
+    /// A type name must denote a type (ECMA-334 4th ed 10.8, Namespace
+    /// and type names). The alias led to a namespace instead.
+    NamespaceUsedLikeType(Box<str>),
+    /// Two referenced assemblies supply the same fully qualified name
+    /// (ECMA-334 4th ed 10.8.2, Fully qualified names).
+    TypeInTwoAssemblies {
+        /// The type's simple name and any type parameters.
+        name: Box<str>,
+        /// The first assembly that defines the type.
+        first: Box<str>,
+        /// The other assembly that defines the type.
+        second: Box<str>,
+    },
+    /// A fixed initializer uses a captured variable (ECMA-334 4th ed
+    /// 27.6, The fixed statement).
+    CapturedFixedInitializer(Box<str>),
+    /// An anonymous method needs a signature to supply an output parameter
+    /// (ECMA-334 4th ed 13.5, Anonymous method conversions).
+    AnonymousMethodNeedsSignature(Box<str>),
+    /// An anonymous method reads an output parameter before assigning it
+    /// (ECMA-334 4th ed 12.3.3.27, Anonymous method expressions).
+    UseOfUnassignedOutput {
+        /// The diagnostic names the output parameter that the method reads.
+        name: Box<str>,
+    },
+    /// An anonymous method cannot be converted to an expression tree
+    /// (C# 3.0 spec, 7.14, Anonymous function expressions).
+    AnonymousMethodExpressionTree,
+    /// The type argument of an expression tree must be a delegate
+    /// (C# 3.0 spec, 4.6, Expression tree types).
+    ExpressionTreeNeedsDelegate(Box<str>),
+    /// More than one operator applies, with no single best candidate
+    /// (ECMA-334 4th ed 14.2.4, Binary operator overload resolution).
+    AmbiguousOperatorMembers {
+        /// The first applicable operator's signature.
+        first: Box<str>,
+        /// The competing operator's signature.
+        second: Box<str>,
+    },
+    /// An anonymous method supplies no collection type for a foreach
+    /// statement (ECMA-334 4th ed 15.8.4, The foreach statement).
+    ForEachAnonymousMethod,
+    /// A type argument cannot be a static class (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    StaticTypeArgument(Box<str>),
+    /// An array element cannot have a static class type (ECMA-334
+    /// 4th ed 17.1.1.3, Static classes).
+    StaticArrayElement(Box<str>),
+    /// A parameter cannot have a static class type (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    StaticParameterType(Box<str>),
+    /// A conversion cannot target a static class (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    StaticConversionTarget(Box<str>),
+    /// A static class cannot declare a destructor (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    DestructorInStaticClass,
+    /// A static class cannot declare an indexer (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    IndexerInStaticClass(Box<str>),
+    /// A static class cannot declare an operator (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    OperatorInStaticClass(Box<str>),
+    /// A static class cannot be a base class (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    DeriveFromStatic {
+        /// The name of the derived class.
+        derived: Box<str>,
+        /// The static class in its base list.
+        base: Box<str>,
+    },
+    /// The class base precedes any interfaces (ECMA-334 2nd ed
+    /// 17.1.2, Class base specification).
+    ClassBaseAfterInterface(Box<str>),
+    /// A static class cannot constrain a type parameter (ECMA-334
+    /// 4th ed 17.1.1.3, Static classes).
+    StaticClassConstraint(Box<str>),
+    /// The parameter repeats the name of its declaring type (ECMA-334
+    /// 4th ed 25.1.1, Type parameters).
+    TypeParameterNamedLikeType(Box<str>),
+    /// The same list declares this parameter twice (ECMA-334 4th ed
+    /// 25.1.1, Type parameters, and 17.5, Methods).
+    DuplicateTypeParameter(Box<str>),
+    /// The declaration hides an enclosing type parameter (ECMA-334
+    /// 4th ed 25.1.11, Nested types in generic classes, and 25.6, Generic methods).
+    TypeParameterHidesOuter {
+        /// The name shared by the two parameters.
+        name: Box<str>,
+        /// The nearest enclosing type that declares that name.
+        outer: Box<str>,
+    },
+    /// Two distinct interfaces can become identical after substitution
+    /// (ECMA-334 4th ed 25.3.1, Uniqueness of implemented interfaces).
+    InterfacesMayUnify {
+        /// The generic type that declares both interfaces.
+        owner: Box<str>,
+        /// The first interface in the pair.
+        left: Box<str>,
+        /// The second interface in the pair.
+        right: Box<str>,
+    },
+    /// A base list names the same interface twice (ECMA-334 4th ed
+    /// 17.1.2.2, Interface implementations).
+    DuplicateBaseInterface(Box<str>),
+    /// More than one declaration implements the same interface member
+    /// (ECMA-334 4th ed 17.1.2.2, Interface implementations).
+    DuplicateExplicitImplementation(Box<str>),
+    /// A class or interface constraint is less accessible than its
+    /// declaration (ECMA-334 4th ed 25.7, Constraints).
+    InaccessibleConstraint {
+        /// The class or interface named in the clause.
+        constraint: Box<str>,
+        /// The generic type or method that declares the constraint.
+        declaration: Box<str>,
+    },
+    /// Two distinct unsigned references share this assembly name (CS1704).
+    UnsignedAssemblyConflict(Box<str>),
+    /// A type name resolves to an alias for a namespace (ECMA-334 2nd ed
+    /// 10.8, Namespace and type names).
+    AliasUsedLikeType(Box<str>),
+    /// An attribute class uses a type parameter as part of a type argument
+    /// (CS8968, C# 11 proposal Generic attributes).
+    TypeParameterInAttributeType(Box<str>),
+    /// CS1642 identifies a buffer outside a struct (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    BufferOutsideStruct,
+    /// CS1004 identifies a repeated buffer modifier (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    DuplicateBufferModifier(Box<str>),
+    /// CS0681 identifies an abstract field (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    AbstractBufferField,
+    /// CS1663 identifies a type outside the list of buffer element types
+    /// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    InvalidBufferElement,
+    /// CS7092 identifies more than one dimension in a buffer declarator
+    /// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    BufferDimensions,
+    /// CS1665 identifies a zero or negative element count
+    /// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+    NonPositiveBufferLength,
+    /// CS1664 reports that the declared element count (C# 3.0 spec, 18.7.1,
+    /// Fixed size buffer declarations) requires more bytes than the compiler
+    /// can represent in the layout.
+    BufferTooLarge {
+        /// The number of elements requested.
+        length: u32,
+        /// The keyword for the element type.
+        element: &'static str,
+    },
+    /// CS1666 reports a buffer whose storage is not fixed when a pointer is required
+    /// (C# 3.0 spec, 18.7.2, Fixed size buffers in expressions).
+    UnfixedBuffer,
+    /// CS1708 reports a fixed-size buffer accessed through a value
+    /// (C# 3.0 spec, 18.7.2, Fixed size buffers in expressions).
+    BufferOnValue,
+    /// CS0196 reports the wrong number of indices on a pointer
+    /// (ECMA-334 2nd ed 25.5.3, Pointer element access).
+    PointerIndexCount,
+    /// CS0280 names the method selected for a fixed initializer when its
+    /// signature does not fit (ECMA-334 7th ed 23.7, The fixed statement).
+    InvalidPinnableSignature {
+        /// The type of the initializer.
+        receiver: Box<str>,
+        /// The selected method, including its parameter list.
+        method: Box<str>,
+    },
+    /// CS8500 identifies a managed element type where the pinning pattern
+    /// requires an unmanaged type (ECMA-334 7th ed 23.7, The fixed statement).
+    ManagedPinnableElement(Box<str>),
+    /// CS8857 reports a receiver that is untyped or returns void
+    /// (C# 9.0 proposal, Records, `with` expression).
+    WithReceiverNeedsType,
+    /// CS8858 names a type that cannot supply a copy
+    /// (C# 9.0 proposal, Records, `with` expression).
+    InvalidWithReceiver(Box<str>),
+    /// CS0747 reports an initializer that lacks a member name or an equals
+    /// sign (C# 9.0 proposal, Records, `with` expression).
+    InvalidInitializerDeclarator,
+    /// CS0572 identifies a nested type named through an instance
+    /// (ECMA-334 2nd ed 14.5.4, Member access).
+    NestedTypeThroughInstance {
+        /// This is the member name in the initializer.
+        name: Box<str>,
+        /// This spelling includes the containing type for the suggested correction.
+        qualified: Box<str>,
+    },
+    /// CS1107 points to a second `in` modifier on the same parameter
+    /// (ECMA-334 7th ed 15.6.2.1, General).
+    DuplicateInputModifier,
+    /// CS1611 points to `in` after `params` (ECMA-334 7th ed 15.6.2.1,
+    /// General, and 15.6.2.6, Parameter arrays).
+    ParamsWithInputModifier,
+    /// CS8328 identifies two conflicting parameter modifiers
+    /// (ECMA-334 7th ed 15.6.2.1, General).
+    ConflictingInputModifiers {
+        /// The first modifier in source order.
+        first: &'static str,
+        /// The modifier at the diagnostic location.
+        second: &'static str,
+    },
+    /// CS9190 points to `readonly` after `in` in a parameter declaration
+    /// (ECMA-334 7th ed 15.6.2.1, General).
+    ReadonlyWithoutRef,
+    /// A write through a read-only reference (ECMA-334 7th ed 15.6.2.3,
+    /// Input parameters).
+    ReadonlyVariableWrite {
+        /// The variable that supplies the read-only reference.
+        name: Box<str>,
+        /// Whether the target is a member of the variable.
+        member: bool,
+        /// The operation that requires write access.
+        write: WriteUse,
+    },
+    /// CS8374 rejects a reference to shorter-lived storage (ECMA-334
+    /// 7th ed 9.7.2.9, Limitations on reference variables).
+    NarrowerRefAssignment {
+        /// The expression that supplies the reference.
+        source: Box<str>,
+        /// The variable that would hold the reference.
+        target: Box<str>,
+    },
+    /// CS9194 reports a `ref` argument for an input parameter (ECMA-334
+    /// 7th ed 12.6.4.2, Applicable function member).
+    RefArgumentForInput {
+        /// The argument's one-based position in the source.
+        index: u32,
+        /// The language version selected for the call.
+        current: LanguageVersion,
+    },
+    /// CS8347 and CS8348 identify a result that can expose a reference to
+    /// an argument outside its scope (ECMA-334 7th ed 9.7.2.6, Function invocation).
+    RefCallEscape {
+        /// The signature of the method, local function or indexer.
+        method: Box<str>,
+        /// The parameter whose argument limits the result's lifetime.
+        parameter: Box<str>,
+        /// Whether the reference designates a field of the result.
+        member: bool,
+    },
+    /// A method or getter returns a read-only reference where a write is
+    /// required (ECMA-334 7th ed 15.6.1, General, and 15.7.3, Accessors).
+    ReadonlyResultWrite {
+        /// The kind and name of the member that supplied the reference.
+        subject: Box<str>,
+        /// Whether the write targets a member of the referent.
+        member: bool,
+        /// The operation that needs write permission.
+        write: WriteUse,
+    },
+    /// A readonly struct declares a mutable instance field
+    /// (ECMA-334 7th ed 16.2.2, Struct modifiers).
+    ReadonlyStructField,
+    /// A readonly struct declares an instance property with a forbidden setter
+    /// (ECMA-334 7th ed 16.2.2, Struct modifiers).
+    ReadonlyStructSetter {
+        /// Whether the compiler supplies the setter's body.
+        automatic: bool,
+    },
+    /// A readonly struct declares a field-like event
+    /// (ECMA-334 7th ed 16.2.2, Struct modifiers).
+    ReadonlyStructEvent,
+    /// The current instance is an input parameter (ECMA-334 7th ed
+    /// 12.8.13, This access, and 15.6.2.3, Input parameters).
+    ReadonlyThisAssignment,
+    /// A write through the current instance requires a writable receiver
+    /// (ECMA-334 7th ed 12.8.13, This access, and C# 8.0 proposal,
+    /// Readonly Instance Members, Design).
+    ReadonlyMemberWrite {
+        /// The member expression that names the storage.
+        subject: Box<str>,
+        /// Whether the operation takes a writable reference.
+        reference: bool,
+    },
+    /// Calling a mutable member requires a copy of the current instance
+    /// (C# 8.0 proposal, Readonly Instance Members, Summary).
+    ReadonlyReceiverCopy(Box<str>),
 }
 
 impl DiagnosticKind {
@@ -3795,6 +4258,7 @@ impl DiagnosticKind {
             DiagnosticKind::VoidField => 670,
             DiagnosticKind::VoidLocal => 1547,
             DiagnosticKind::SwitchGoverningType => 151,
+            DiagnosticKind::SwitchExpressionNotValue { .. } => 8119,
             DiagnosticKind::ExternMemberHasNoAttributes { .. } => 626,
             DiagnosticKind::ExternConstructor { .. } => 824,
             DiagnosticKind::ExternMemberHasBody { .. } => 179,
@@ -3887,6 +4351,8 @@ impl DiagnosticKind {
             DiagnosticKind::UnreachableCode => 162,
             DiagnosticKind::DelegateReferenceComparison => 252,
             DiagnosticKind::ObjectReferenceRequired { .. } => 120,
+            DiagnosticKind::TypeParameterMemberLookup { .. } => 704,
+            DiagnosticKind::StaticVirtualMemberThroughInterface => 8926,
             DiagnosticKind::ThisInStaticContext => 26,
             DiagnosticKind::ThisNotAvailableInContext => 27,
             DiagnosticKind::StaticMemberViaInstance { .. } => 176,
@@ -4097,6 +4563,122 @@ impl DiagnosticKind {
             DiagnosticKind::StaticCollectionAdd(_) => 1921,
             DiagnosticKind::InvalidCollectionArguments(_) => 1950,
             DiagnosticKind::ByRefCollectionAdd(_) => 1954,
+            DiagnosticKind::NegativeCastOperand => 75,
+            DiagnosticKind::NativeConstantMayOverflow { .. } => 8778,
+            DiagnosticKind::NativeOperationMayOverflow(_) => 8973,
+            DiagnosticKind::LiftedResultAlwaysNull(_) => 458,
+            DiagnosticKind::OrderingWithNull(_) => 464,
+            DiagnosticKind::ValueComparedWithNull { .. } => 472,
+            DiagnosticKind::MissingSpanPointerConstructor => 656,
+            DiagnosticKind::TypeTestAlwaysTrue(_) => 183,
+            DiagnosticKind::TypeTestAlwaysFalse(_) => 184,
+            DiagnosticKind::MissingRangeMember(_) => 656,
+            DiagnosticKind::AnonymousMethodRangeOperand(_) => 1660,
+            DiagnosticKind::NamedImplicitIndex => 8428,
+            DiagnosticKind::NamedImplicitRange => 8429,
+            DiagnosticKind::InvalidAnonymousMember => 746,
+            DiagnosticKind::InvalidAnonymousMemberValue(_) => 828,
+            DiagnosticKind::DuplicateAnonymousProperty => 833,
+            DiagnosticKind::AnonymousInConstant => 836,
+            DiagnosticKind::CannotCreateStaticClass(_) => 712,
+            DiagnosticKind::TypeParameterConstant { .. } => 1959,
+            DiagnosticKind::StaticReturnType(_) => 722,
+            DiagnosticKind::OutputBeforeDeclaration(_) => 841,
+            DiagnosticKind::OutputHidesField { .. } => 844,
+            DiagnosticKind::ImplicitOutputInArgumentList(_) => 8196,
+            DiagnosticKind::InvalidNewTarget(_) => 8752,
+            DiagnosticKind::ExtensionMethodMustBeStatic => 1105,
+            DiagnosticKind::InvalidExtensionContainer => 1106,
+            DiagnosticKind::NestedExtensionMethod(_) => 1109,
+            DiagnosticKind::InvalidExtensionReceiver(_) => 1103,
+            DiagnosticKind::InvalidRefReceiver(_) => 8337,
+            DiagnosticKind::InvalidInputReceiver(_) => 8338,
+            DiagnosticKind::ReceiverWithDefault => 1743,
+            DiagnosticKind::MissingExtensionAttribute => 1110,
+            DiagnosticKind::ExplicitExtensionAttribute => 1112,
+            DiagnosticKind::ExtensionReceiverMismatch { .. } => 1929,
+            DiagnosticKind::ExtensionDelegateOnValue { .. } => 1113,
+            DiagnosticKind::EntryTypeNotFound(_) => 1555,
+            DiagnosticKind::InvalidEntryType(_) => 1556,
+            DiagnosticKind::NoMainInEntryType(_) => 1558,
+            DiagnosticKind::WrongMainSignature(_) => 28,
+            DiagnosticKind::GenericMain(_) => 402,
+            DiagnosticKind::MissingExternAlias(_) => 430,
+            DiagnosticKind::GlobalExternAlias => 1681,
+            DiagnosticKind::NamespaceUsedLikeType(_) => 118,
+            DiagnosticKind::TypeInTwoAssemblies { .. } => 433,
+            DiagnosticKind::CapturedFixedInitializer(_) => 1686,
+            DiagnosticKind::AnonymousMethodNeedsSignature(_) => 1688,
+            DiagnosticKind::UseOfUnassignedOutput { .. } => 269,
+            DiagnosticKind::AnonymousMethodExpressionTree => 1946,
+            DiagnosticKind::ExpressionTreeNeedsDelegate(_) => 835,
+            DiagnosticKind::AmbiguousOperatorMembers { .. } => 9342,
+            DiagnosticKind::ForEachAnonymousMethod => 446,
+            DiagnosticKind::StaticTypeArgument(_) => 718,
+            DiagnosticKind::StaticArrayElement(_) => 719,
+            DiagnosticKind::StaticParameterType(_) => 721,
+            DiagnosticKind::StaticConversionTarget(_) => 716,
+            DiagnosticKind::DestructorInStaticClass => 711,
+            DiagnosticKind::IndexerInStaticClass(_) => 720,
+            DiagnosticKind::OperatorInStaticClass(_) => 715,
+            DiagnosticKind::DeriveFromStatic { .. } => 709,
+            DiagnosticKind::ClassBaseAfterInterface(_) => 1722,
+            DiagnosticKind::StaticClassConstraint(_) => 717,
+            DiagnosticKind::TypeParameterNamedLikeType(_) => 694,
+            DiagnosticKind::DuplicateTypeParameter(_) => 692,
+            DiagnosticKind::TypeParameterHidesOuter { .. } => 693,
+            DiagnosticKind::InterfacesMayUnify { .. } => 695,
+            DiagnosticKind::DuplicateBaseInterface(_) => 528,
+            DiagnosticKind::DuplicateExplicitImplementation(_) => 8646,
+            DiagnosticKind::InaccessibleConstraint { .. } => 703,
+            DiagnosticKind::UnsignedAssemblyConflict(_) => 1704,
+            DiagnosticKind::AliasUsedLikeType(_) => 118,
+            DiagnosticKind::TypeParameterInAttributeType(_) => 8968,
+            DiagnosticKind::BufferOutsideStruct => 1642,
+            DiagnosticKind::DuplicateBufferModifier(_) => 1004,
+            DiagnosticKind::AbstractBufferField => 681,
+            DiagnosticKind::InvalidBufferElement => 1663,
+            DiagnosticKind::BufferDimensions => 7092,
+            DiagnosticKind::NonPositiveBufferLength => 1665,
+            DiagnosticKind::BufferTooLarge { .. } => 1664,
+            DiagnosticKind::UnfixedBuffer => 1666,
+            DiagnosticKind::BufferOnValue => 1708,
+            DiagnosticKind::PointerIndexCount => 196,
+            DiagnosticKind::InvalidPinnableSignature { .. } => 280,
+            DiagnosticKind::ManagedPinnableElement(_) => 8500,
+            DiagnosticKind::WithReceiverNeedsType => 8857,
+            DiagnosticKind::InvalidWithReceiver(_) => 8858,
+            DiagnosticKind::InvalidInitializerDeclarator => 747,
+            DiagnosticKind::NestedTypeThroughInstance { .. } => 572,
+            DiagnosticKind::DuplicateInputModifier => 1107,
+            DiagnosticKind::ParamsWithInputModifier => 1611,
+            DiagnosticKind::ConflictingInputModifiers { .. } => 8328,
+            DiagnosticKind::ReadonlyWithoutRef => 9190,
+            DiagnosticKind::ReadonlyVariableWrite { member, write, .. } => match (write, member) {
+                (WriteUse::Reference, false) => 8329,
+                (WriteUse::Reference, true) => 8330,
+                (WriteUse::Assign, false) => 8331,
+                (WriteUse::Assign, true) => 8332,
+                (WriteUse::Return, false) => 8333,
+                (WriteUse::Return, true) => 8334,
+            },
+            DiagnosticKind::NarrowerRefAssignment { .. } => 8374,
+            DiagnosticKind::RefArgumentForInput { .. } => 9194,
+            DiagnosticKind::RefCallEscape { member, .. } => if *member { 8348 } else { 8347 },
+            DiagnosticKind::ReadonlyResultWrite { member, write, .. } => match (write, member) {
+                (WriteUse::Reference, false) => 8329,
+                (WriteUse::Reference, true) => 8330,
+                (WriteUse::Assign, false) => 8331,
+                (WriteUse::Assign, true) => 8332,
+                (WriteUse::Return, false) => 8333,
+                (WriteUse::Return, true) => 8334,
+            },
+            DiagnosticKind::ReadonlyStructField => 8340,
+            DiagnosticKind::ReadonlyStructSetter { .. } => 8341,
+            DiagnosticKind::ReadonlyStructEvent => 8342,
+            DiagnosticKind::ReadonlyThisAssignment => 1604,
+            DiagnosticKind::ReadonlyMemberWrite { reference, .. } => if *reference { 1605 } else { 1604 },
+            DiagnosticKind::ReadonlyReceiverCopy(_) => 8656,
         }
     }
 
@@ -4144,6 +4726,19 @@ impl DiagnosticKind {
             DiagnosticKind::SwitchMissingNull(_) => Severity::Warning,
             DiagnosticKind::SwitchGuardedCase(_) => Severity::Warning,
             DiagnosticKind::SwitchGuardedNull(_) => Severity::Warning,
+            DiagnosticKind::NativeConstantMayOverflow { .. } => Severity::Warning,
+            DiagnosticKind::NativeOperationMayOverflow(_) => Severity::Warning,
+            DiagnosticKind::LiftedResultAlwaysNull(_) => Severity::Warning,
+            DiagnosticKind::OrderingWithNull(_) => Severity::Warning,
+            DiagnosticKind::ValueComparedWithNull { .. } => Severity::Warning,
+            DiagnosticKind::TypeTestAlwaysTrue(_) => Severity::Warning,
+            DiagnosticKind::TypeTestAlwaysFalse(_) => Severity::Warning,
+            DiagnosticKind::WrongMainSignature(_) => Severity::Warning,
+            DiagnosticKind::GenericMain(_) => Severity::Warning,
+            DiagnosticKind::TypeParameterHidesOuter { .. } => Severity::Warning,
+            DiagnosticKind::InvalidPinnableSignature { .. } => Severity::Warning,
+            DiagnosticKind::ManagedPinnableElement(_) => Severity::Warning,
+            DiagnosticKind::ReadonlyReceiverCopy(_) => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -5270,10 +5865,11 @@ impl fmt::Display for DiagnosticKind {
                 write!(f, "Cannot use a nullable reference type in object creation.")
             }
             DiagnosticKind::InvalidBaseType => write!(f, "Invalid base type"),
-            DiagnosticKind::InterfaceMemberModifier { modifier, current } => write!(
+            DiagnosticKind::InterfaceMemberModifier { modifier, current, required } => write!(
                 f,
-                "The modifier '{modifier}' is not valid for this item in C# {}. Please use language version '8.0' or greater.",
-                current.message_name()
+                "The modifier '{modifier}' is not valid for this item in C# {}. Please use language version '{}' or greater.",
+                current.message_name(),
+                required.required_name()
             ),
             DiagnosticKind::FeatureRequiresLaterVersion {
                 feature,
@@ -5365,6 +5961,9 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "A switch governing type must be sbyte, byte, short, ushort, int, uint, long, ulong, char, string, or an enum type"
             ),
+            DiagnosticKind::SwitchExpressionNotValue { found } => {
+                write!(f, "The switch expression must be a value; found '{found}'.")
+            }
             DiagnosticKind::FieldInitializerReference { member } => write!(
                 f,
                 "A field initializer cannot reference the non-static field, method, or property '{member}'"
@@ -5693,6 +6292,14 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ObjectReferenceRequired { member } => write!(
                 f,
                 "An object reference is required for the non-static field, method, or property '{member}'"
+            ),
+            DiagnosticKind::TypeParameterMemberLookup { type_parameter } => write!(
+                f,
+                "Cannot do non-virtual member lookup in '{type_parameter}' because it is a type parameter"
+            ),
+            DiagnosticKind::StaticVirtualMemberThroughInterface => write!(
+                f,
+                "A static virtual or abstract interface member can be accessed only on a type parameter."
             ),
             DiagnosticKind::ThisNotAvailableInContext => {
                 write!(f, "Keyword 'this' is not available in the current context")
@@ -6383,6 +6990,345 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ByRefCollectionAdd(method) => write!(
                 f, "The best overloaded method match '{method}' for the collection initializer element cannot be used. \
                     Collection initializer 'Add' methods cannot have ref or out parameters."
+            ),
+            DiagnosticKind::NegativeCastOperand => f.write_str(
+                "To cast a negative value, you must enclose the value in parentheses."
+            ),
+            DiagnosticKind::NativeConstantMayOverflow { value, to } => write!(
+                f, "Constant value '{value}' may overflow '{to}' at runtime (use 'unchecked' syntax to override)"
+            ),
+            DiagnosticKind::NativeOperationMayOverflow(ty) => write!(
+                f, "The operation may overflow '{ty}' at runtime (use 'unchecked' syntax to override)"
+            ),
+            DiagnosticKind::LiftedResultAlwaysNull(ty) => write!(
+                f, "The result of the expression is always 'null' of type '{ty}'"
+            ),
+            DiagnosticKind::OrderingWithNull(ty) => write!(
+                f, "Comparing with null of type '{ty}' always produces 'false'"
+            ),
+            DiagnosticKind::ValueComparedWithNull { result, value_type, null_type } => write!(
+                f, "The result of the expression is always '{result}' since a value of type '{value_type}' is never equal to 'null' of type '{null_type}'"
+            ),
+            DiagnosticKind::MissingSpanPointerConstructor => {
+                f.write_str("Missing compiler required member 'System.Span`1..ctor'")
+            }
+            DiagnosticKind::TypeTestAlwaysTrue(ty) => write!(
+                f, "The given expression is always of the provided ('{ty}') type"
+            ),
+            DiagnosticKind::TypeTestAlwaysFalse(ty) => write!(
+                f, "The given expression is never of the provided ('{ty}') type"
+            ),
+            DiagnosticKind::MissingRangeMember(member) => write!(
+                f, "Missing compiler required member '{member}'"
+            ),
+            DiagnosticKind::AnonymousMethodRangeOperand(target) => write!(
+                f, "Cannot convert anonymous method to type '{target}' because it is not a delegate type"
+            ),
+            DiagnosticKind::NamedImplicitIndex => {
+                f.write_str("Invocation of implicit Index Indexer cannot name the argument.")
+            }
+            DiagnosticKind::NamedImplicitRange => {
+                f.write_str("Invocation of implicit Range Indexer cannot name the argument.")
+            }
+            DiagnosticKind::InvalidAnonymousMember => f.write_str(
+                "Invalid anonymous type member declarator. Anonymous type members must be declared \
+                 with a member assignment, simple name or member access.",
+            ),
+            DiagnosticKind::InvalidAnonymousMemberValue(value) => {
+                write!(f, "Cannot assign '{value}' to anonymous type property")
+            }
+            DiagnosticKind::DuplicateAnonymousProperty => f.write_str(
+                "An anonymous type cannot have multiple properties with the same name",
+            ),
+            DiagnosticKind::AnonymousInConstant => {
+                f.write_str("Cannot use anonymous type in a constant expression")
+            }
+            DiagnosticKind::CannotCreateStaticClass(name) => {
+                write!(f, "Cannot create an instance of the static class '{name}'")
+            }
+            DiagnosticKind::TypeParameterConstant { name, ty } => write!(
+                f,
+                "'{name}' is of type '{ty}'. The type specified in a constant declaration must be sbyte, byte, short, ushort, int, uint, long, ulong, char, float, double, decimal, bool, string, an enum-type, or a reference-type."
+            ),
+            DiagnosticKind::StaticReturnType(name) => {
+                write!(f, "'{name}': static types cannot be used as return types")
+            }
+            DiagnosticKind::OutputBeforeDeclaration(name) => {
+                write!(f, "Cannot use local variable '{name}' before it is declared")
+            }
+            DiagnosticKind::OutputHidesField { name, field } => write!(
+                f, "Cannot use local variable '{name}' before it is declared. \
+                    The declaration of the local variable hides the field '{field}'."
+            ),
+            DiagnosticKind::ImplicitOutputInArgumentList(name) => write!(
+                f, "Reference to an implicitly-typed variable '{name}' is not permitted in this location."
+            ),
+            DiagnosticKind::InvalidNewTarget(ty) => {
+                write!(f, "The type '{ty}' may not be used as the target type of new()")
+            }
+            DiagnosticKind::ExtensionMethodMustBeStatic => f.write_str("Extension method must be static"),
+            DiagnosticKind::InvalidExtensionContainer => {
+                f.write_str("Extension method must be defined in a non-generic static class")
+            }
+            DiagnosticKind::NestedExtensionMethod(name) => write!(
+                f,
+                "Extension methods must be defined in a top level static class; {name} is a nested class"
+            ),
+            DiagnosticKind::InvalidExtensionReceiver(ty) => write!(
+                f,
+                "The receiver parameter of an extension cannot be of type '{ty}'"
+            ),
+            DiagnosticKind::InvalidRefReceiver(name) => write!(
+                f,
+                "The first parameter of a 'ref' extension method '{name}' must be a value type \
+                 or a generic type constrained to struct."
+            ),
+            DiagnosticKind::InvalidInputReceiver(name) => write!(
+                f,
+                "The first 'in' or 'ref readonly' parameter of the extension method '{name}' \
+                 must be a concrete (non-generic) value type."
+            ),
+            DiagnosticKind::ReceiverWithDefault => {
+                f.write_str("Cannot specify a default value for the 'this' parameter")
+            }
+            DiagnosticKind::MissingExtensionAttribute => f.write_str(
+                "Cannot define a new extension because the compiler required type \
+                 'System.Runtime.CompilerServices.ExtensionAttribute' cannot be found. \
+                 Are you missing a reference to System.Core.dll?",
+            ),
+            DiagnosticKind::ExplicitExtensionAttribute => f.write_str(
+                "Do not use 'System.Runtime.CompilerServices.ExtensionAttribute'. \
+                 Use the 'this' keyword instead.",
+            ),
+            DiagnosticKind::ExtensionReceiverMismatch { actual, name, method, required } => write!(
+                f,
+                "'{actual}' does not contain a definition for '{name}' and the best extension method overload '{method}' requires a receiver of type '{required}'"
+            ),
+            DiagnosticKind::ExtensionDelegateOnValue { method, receiver } => write!(
+                f,
+                "Extension method '{method}' defined on value type '{receiver}' cannot be used to create delegates"
+            ),
+            DiagnosticKind::EntryTypeNotFound(name) => {
+                write!(f, "Could not find '{name}' specified for Main method")
+            }
+            DiagnosticKind::InvalidEntryType(name) => write!(
+                f,
+                "'{name}' specified for Main method must be a non-generic class, record, struct, or interface"
+            ),
+            DiagnosticKind::NoMainInEntryType(name) => {
+                write!(f, "'{name}' does not have a suitable static 'Main' method")
+            }
+            DiagnosticKind::WrongMainSignature(method) => {
+                write!(f, "'{method}' has the wrong signature to be an entry point")
+            }
+            DiagnosticKind::GenericMain(method) => {
+                write!(f, "'{method}': an entry point cannot be generic or in a generic type")
+            }
+            DiagnosticKind::MissingExternAlias(name) => write!(
+                f, "The extern alias '{name}' was not specified in a /reference option"
+            ),
+            DiagnosticKind::GlobalExternAlias => f.write_str("You cannot redefine the global extern alias"),
+            DiagnosticKind::NamespaceUsedLikeType(name) => write!(f, "'{name}' is a namespace but is used like a type"),
+            DiagnosticKind::TypeInTwoAssemblies { name, first, second } => {
+                write!(f, "The type '{name}' exists in both '{first}' and '{second}'")
+            }
+            DiagnosticKind::CapturedFixedInitializer(name) => {
+                write!(f, "Cannot use captured variable '{name}' in a fixed statement initializer")
+            }
+            DiagnosticKind::AnonymousMethodNeedsSignature(target) => write!(
+                f, "Cannot convert anonymous method block without a parameter list to delegate type '{target}' because it has one or more out parameters"
+            ),
+            DiagnosticKind::UseOfUnassignedOutput { name } => {
+                write!(f, "Use of unassigned out parameter '{name}'")
+            }
+            DiagnosticKind::AnonymousMethodExpressionTree => f.write_str(
+                "An anonymous method expression cannot be converted to an expression tree",
+            ),
+            DiagnosticKind::ExpressionTreeNeedsDelegate(argument) => write!(
+                f, "Cannot convert lambda to an expression tree whose type argument '{argument}' is not a delegate type"
+            ),
+            DiagnosticKind::AmbiguousOperatorMembers { first, second } => write!(
+                f, "Operator resolution is ambiguous between the following members: '{first}' and '{second}'"
+            ),
+            DiagnosticKind::ForEachAnonymousMethod => f.write_str(
+                "Foreach cannot operate on a 'anonymous method'. Did you intend to invoke the 'anonymous method'?"
+            ),
+            DiagnosticKind::StaticTypeArgument(name) => write!(
+                f, "'{name}': static types cannot be used as type arguments"
+            ),
+            DiagnosticKind::StaticArrayElement(name) => write!(
+                f, "'{name}': array elements cannot be of static type"
+            ),
+            DiagnosticKind::StaticParameterType(name) => write!(
+                f, "'{name}': static types cannot be used as parameters"
+            ),
+            DiagnosticKind::StaticConversionTarget(name) => write!(
+                f, "Cannot convert to static type '{name}'"
+            ),
+            DiagnosticKind::DestructorInStaticClass => f.write_str("Static classes cannot contain destructors"),
+            DiagnosticKind::IndexerInStaticClass(name) => write!(
+                f, "'{name}': cannot declare indexers in a static class"
+            ),
+            DiagnosticKind::OperatorInStaticClass(name) => write!(
+                f, "'{name}': static classes cannot contain user-defined operators"
+            ),
+            DiagnosticKind::DeriveFromStatic { derived, base } => write!(
+                f, "'{derived}': cannot derive from static class '{base}'"
+            ),
+            DiagnosticKind::ClassBaseAfterInterface(base) => write!(
+                f, "Base class '{base}' must come before any interfaces"
+            ),
+            DiagnosticKind::StaticClassConstraint(name) => write!(
+                f, "'{name}': static classes cannot be used as constraints"
+            ),
+            DiagnosticKind::TypeParameterNamedLikeType(name) => write!(
+                f, "Type parameter '{name}' has the same name as the containing type, or method"
+            ),
+            DiagnosticKind::DuplicateTypeParameter(name) => write!(f, "Duplicate type parameter '{name}'"),
+            DiagnosticKind::TypeParameterHidesOuter { name, outer } => write!(
+                f, "Type parameter '{name}' has the same name as the type parameter from outer type '{outer}'"
+            ),
+            DiagnosticKind::InterfacesMayUnify { owner, left, right } => write!(
+                f, "'{owner}' cannot implement both '{left}' and '{right}' because they may unify for some type parameter substitutions"
+            ),
+            DiagnosticKind::DuplicateBaseInterface(name) => write!(
+                f, "'{name}' is already listed in interface list"
+            ),
+            DiagnosticKind::DuplicateExplicitImplementation(member) => write!(
+                f, "'{member}' is explicitly implemented more than once."
+            ),
+            DiagnosticKind::InaccessibleConstraint { constraint, declaration } => write!(
+                f, "Inconsistent accessibility: constraint type '{constraint}' is less accessible than '{declaration}'"
+            ),
+            DiagnosticKind::UnsignedAssemblyConflict(name) => write!(
+                f, "An assembly with the same simple name '{name}' has already been imported. Remove one of the references or sign the assemblies."
+            ),
+            DiagnosticKind::AliasUsedLikeType(name) => write!(f, "'{name}' is a using alias but is used like a type"),
+            DiagnosticKind::TypeParameterInAttributeType(name) => {
+                write!(f, "'{name}': an attribute type argument cannot use type parameters")
+            }
+            DiagnosticKind::BufferOutsideStruct => {
+                f.write_str("Fixed size buffer fields may only be members of structs")
+            }
+            DiagnosticKind::DuplicateBufferModifier(modifier) => {
+                write!(f, "Duplicate '{modifier}' modifier")
+            }
+            DiagnosticKind::AbstractBufferField => f.write_str(
+                "The modifier 'abstract' is not valid on fields. Try using a property instead."
+            ),
+            DiagnosticKind::InvalidBufferElement => f.write_str(
+                "Fixed size buffer type must be one of the following: bool, byte, short, int, long, char, sbyte, ushort, uint, ulong, float or double"
+            ),
+            DiagnosticKind::BufferDimensions => f.write_str("A fixed buffer may only have one dimension."),
+            DiagnosticKind::NonPositiveBufferLength => {
+                f.write_str("Fixed size buffers must have a length greater than zero")
+            }
+            DiagnosticKind::BufferTooLarge { length, element } => {
+                write!(f, "Fixed size buffer of length {length} and type '{element}' is too big")
+            }
+            DiagnosticKind::UnfixedBuffer => f.write_str(
+                "You cannot use fixed size buffers contained in unfixed expressions. Try using the fixed statement."
+            ),
+            DiagnosticKind::BufferOnValue => f.write_str(
+                "Fixed size buffers can only be accessed through locals or fields"
+            ),
+            DiagnosticKind::PointerIndexCount => f.write_str(
+                "A pointer must be indexed by only one value"
+            ),
+            DiagnosticKind::InvalidPinnableSignature { receiver, method } => write!(
+                f, "'{receiver}' does not implement the 'fixed' pattern. '{method}' has the wrong signature."
+            ),
+            DiagnosticKind::ManagedPinnableElement(element) => write!(
+                f, "This takes the address of, gets the size of, or declares a pointer to a managed type ('{element}')"
+            ),
+            DiagnosticKind::WithReceiverNeedsType => f.write_str(
+                "The receiver of a `with` expression must have a non-void type."
+            ),
+            DiagnosticKind::InvalidWithReceiver(ty) => write!(
+                f, "The receiver type '{ty}' is not a valid record type and is not a struct type."
+            ),
+            DiagnosticKind::InvalidInitializerDeclarator => f.write_str("Invalid initializer member declarator"),
+            DiagnosticKind::NestedTypeThroughInstance { name, qualified } => write!(
+                f, "'{name}': cannot reference a type through an expression; try '{qualified}' instead"
+            ),
+            DiagnosticKind::DuplicateInputModifier => f.write_str("A parameter can only have one 'in' modifier"),
+            DiagnosticKind::ParamsWithInputModifier => f.write_str("The params parameter cannot be declared as in"),
+            DiagnosticKind::ConflictingInputModifiers { first, second } => write!(
+                f, " The parameter modifier '{second}' cannot be used with '{first}'"
+            ),
+            DiagnosticKind::ReadonlyWithoutRef => f.write_str("'readonly' modifier must be specified after 'ref'."),
+            DiagnosticKind::ReadonlyVariableWrite { name, member, write } => match (write, member) {
+                (WriteUse::Reference, false) => write!(
+                    f, "Cannot use variable '{name}' as a ref or out value because it is a readonly variable"
+                ),
+                (WriteUse::Reference, true) => write!(
+                    f, "Members of variable '{name}' cannot be used as a ref or out value because it is a readonly variable"
+                ),
+                (WriteUse::Assign, _) => {
+                    let part = if *member { "a member of " } else { "" };
+                    write!(f, "Cannot assign to {part}variable '{name}' or use it as the right hand side of a ref assignment because it is a readonly variable")
+                }
+                (WriteUse::Return, false) => write!(
+                    f, "Cannot return variable '{name}' by writable reference because it is a readonly variable"
+                ),
+                (WriteUse::Return, true) => write!(
+                    f, "Members of variable '{name}' cannot be returned by writable reference because it is a readonly variable"
+                ),
+            },
+            DiagnosticKind::NarrowerRefAssignment { source, target } => write!(
+                f, "Cannot ref-assign '{source}' to '{target}' because '{source}' has a narrower escape scope than '{target}'."
+            ),
+            DiagnosticKind::RefArgumentForInput { index, current } => write!(
+                f, "Argument {index} may not be passed with the 'ref' keyword in language version {}. \
+                    To pass 'ref' arguments to 'in' parameters, upgrade to language version 12.0 or greater.",
+                current.message_name()
+            ),
+            DiagnosticKind::RefCallEscape { method, parameter, member } => write!(
+                f, "Cannot use a {}result of '{method}' in this context because it may expose variables \
+                    referenced by parameter '{parameter}' outside of their declaration scope",
+                if *member { "member of " } else { "" }
+            ),
+            DiagnosticKind::ReadonlyResultWrite { subject, member, write } => match (write, member) {
+                (WriteUse::Reference, false) => write!(
+                    f, "Cannot use {subject} as a ref or out value because it is a readonly variable"
+                ),
+                (WriteUse::Reference, true) => write!(
+                    f, "Members of {subject} cannot be used as a ref or out value because it is a readonly variable"
+                ),
+                (WriteUse::Assign, _) => {
+                    let part = if *member { "a member of " } else { "" };
+                    write!(f, "Cannot assign to {part}{subject} or use it as the right hand side of a ref assignment because it is a readonly variable")
+                }
+                (WriteUse::Return, false) => write!(
+                    f, "Cannot return {subject} by writable reference because it is a readonly variable"
+                ),
+                (WriteUse::Return, true) => write!(
+                    f, "Members of {subject} cannot be returned by writable reference because it is a readonly variable"
+                ),
+            },
+            DiagnosticKind::ReadonlyStructField => {
+                f.write_str("Instance fields of readonly structs must be readonly.")
+            }
+            DiagnosticKind::ReadonlyStructSetter { automatic } => f.write_str(if *automatic {
+                "Auto-implemented instance properties in readonly structs must be readonly."
+            } else {
+                "Instance properties in readonly structs cannot have a set accessor."
+            }),
+            DiagnosticKind::ReadonlyStructEvent => {
+                f.write_str("Field-like events are not allowed in readonly structs.")
+            }
+            DiagnosticKind::ReadonlyThisAssignment => {
+                f.write_str("Cannot assign to 'this' because it is read-only")
+            }
+            DiagnosticKind::ReadonlyMemberWrite { subject, reference } => {
+                if *reference {
+                    write!(f, "Cannot use '{subject}' as a ref or out value because it is read-only")
+                } else {
+                    write!(f, "Cannot assign to '{subject}' because it is read-only")
+                }
+            }
+            DiagnosticKind::ReadonlyReceiverCopy(member) => write!(
+                f, "Call to non-readonly member '{member}' from a 'readonly' member results in an implicit copy of 'this'."
             ),
         }
     }

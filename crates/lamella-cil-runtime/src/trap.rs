@@ -190,9 +190,10 @@ pub enum Trap {
     NoSuchMethod(u32),
     /// The call stack grew past the interpreter's depth limit (runaway recursion).
     CallStackOverflow,
-    /// The managed heap reached its configured budget and a collection could not free enough
-    /// (the `OutOfMemoryException` site) -- raised before the underlying allocator would fail
-    /// hard, so it is catchable like the other runtime faults.
+    /// The managed heap reached its configured budget, or the memory an allocation asked for could
+    /// not be had, and a collection could not free enough (the `OutOfMemoryException` site) --
+    /// raised before the underlying allocator would fail hard, so it is catchable like the other
+    /// runtime faults.
     OutOfMemory,
     /// An exception propagated out of the entry method with no matching handler, and what the
     /// running tier could say about it.

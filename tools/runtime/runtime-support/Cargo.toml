@@ -185,6 +185,10 @@ engine-stack-2k = ["tls-rustls", "lamella-runtime-support-net/engine-stack-2k"]
 tls-test-server = ["tls-rustls", "lamella-runtime-support-net/tls-test-server"]
 # And the client trusts that server's certificate, for a test of what the program's clock decides. Never a board's.
 tls-test-root = ["tls-test-server", "lamella-runtime-support-net/tls-test-root"]
+# For testing only, and slow: a garbage collection runs before every allocation. A program that then gives another
+# result holds a reference that the collector does not see. Without this feature a collection runs only when the
+# heap is full.
+gc-stress = []
 
 [lib]
 crate-type = ["staticlib"]

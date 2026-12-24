@@ -11,7 +11,8 @@ namespace Lamella.Hardware
     /// <c>lock</c> statement takes on it) across each of its operations: applying its settings
     /// with <see cref="Configure"/> when another device's were applied last, asserting its chip
     /// select, the transfer, and releasing the select. Code that drives this driver directly can
-    /// take the same lock to keep the bus's devices off it meanwhile.</remarks>
+    /// take the same lock to keep the bus's devices off it meanwhile: another thread's transfer
+    /// waits, and a pin-change callback's throws.</remarks>
     internal abstract class SpiDriver : System.IDisposable
     {
         internal SpiDevice ConfiguredFor;

@@ -2,7 +2,7 @@
 //! the intrinsics they reach, and the strings `ldstr` loads.
 
 use crate::interp::Vm;
-use crate::object::PrimKind;
+use crate::object::{PrimKind, Refused};
 use crate::trap::Trap;
 use crate::value::Value;
 use alloc::borrow::Cow;
@@ -1174,6 +1174,8 @@ pub enum Method {
         /// How many arguments the method takes (a resolved signature replaces this
         /// once `lamella-metadata` is wired in).
         arg_count: u16,
+        /// Whether the first of them is `this` ([`Module::mark_takes_this`]).
+        takes_this: bool,
     },
     /// A native intrinsic implemented in Rust.
     Intrinsic {
@@ -1185,6 +1187,8 @@ pub enum Method {
         id: u32,
         /// How many arguments it takes from the caller's stack.
         arg_count: u16,
+        /// Whether the first of them is `this` ([`Module::mark_takes_this`]).
+        takes_this: bool,
     },
 }
 
@@ -1194,6 +1198,14 @@ impl Method {
     pub fn arg_count(&self) -> u16 {
         match self {
             Method::Managed { arg_count, .. } | Method::Intrinsic { arg_count, .. } => *arg_count,
+        }
+    }
+
+    /// Whether the first of this method's arguments is `this`.
+    #[must_use]
+    pub fn takes_this(&self) -> bool {
+        match self {
+            Method::Managed { takes_this, .. } | Method::Intrinsic { takes_this, .. } => *takes_this,
         }
     }
 }
@@ -2561,6 +2573,16 @@ fn image_word(bytes: &[u8], index: usize) -> Option<u64> {
         .map(u64::from_le_bytes)
 }
 
+/// In the argument word of a baked method record: the method's first argument is `this` ([`Module::mark_takes_this`]).
+#[cfg(feature = "code-in-place")]
+const RECORD_TAKES_THIS: u32 = 1 << 31;
+
+/// The argument word of `method`'s baked record.
+#[cfg(feature = "code-in-place")]
+fn record_arguments(method: &Method) -> u32 {
+    u32::from(method.arg_count()) | if method.takes_this() { RECORD_TAKES_THIS } else { 0 }
+}
+
 /// Word `index` (0 to 5) of a baked method record, little-endian. The record is a fixed-size array,
 /// so a constant index needs no bounds check and only the words a caller names are read.
 #[cfg(feature = "code-in-place")]
@@ -2950,6 +2972,35 @@ fn decode_value_tree(arena: &TableArena, at: usize, depth: u32) -> Option<(Value
     Some((decode_scalar_value(tag, bits)?, next))
 }
 
+/// [`decode_value_tree`] with the storage of a struct's fields allocated fallibly: `Err(Refused)` when
+/// that memory cannot be had, and `Ok(None)` for a record that does not decode.
+#[cfg(feature = "code-in-place")]
+fn try_decode_value_tree(arena: &TableArena, at: usize, depth: u32) -> Result<Option<(Value, usize)>, Refused> {
+    if depth > 16 {
+        return Ok(None);
+    }
+    let (Some(tag), Some(bits)) = (arena.read_u32(at), arena.read_u64(at + 4)) else {
+        return Ok(None);
+    };
+    let mut next = at + 12;
+    if tag == 6 {
+        let Ok(count) = usize::try_from(bits) else {
+            return Ok(None);
+        };
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(count).map_err(|_| Refused)?;
+        for _ in 0..count {
+            let Some((field, after)) = try_decode_value_tree(arena, next, depth + 1)? else {
+                return Ok(None);
+            };
+            fields.push(field);
+            next = after;
+        }
+        return Ok(Some((Value::Struct(fields.into_boxed_slice()), next)));
+    }
+    Ok(decode_scalar_value(tag, bits).map(|value| (value, next)))
+}
+
 /// Decodes an [`encode_scalar_value`] record. An unknown tag (a float value in a no-float
 /// build's image) is `None`.
 fn decode_scalar_value(tag: u32, bits: u64) -> Option<Value> {
@@ -3297,6 +3348,7 @@ impl Module {
             Method::Managed {
                 body: ManagedBody::from_raw(raw_il),
                 arg_count,
+                takes_this: false,
             },
         )
     }
@@ -3317,8 +3369,30 @@ impl Module {
             *slot = Method::Managed {
                 body: ManagedBody::from_raw(raw_il),
                 arg_count,
+                takes_this: slot.takes_this(),
             };
         }
+    }
+
+    /// Records that the method `id` takes `this` as its first argument. A delegate over such a method is made with the
+    /// object on which the method is to be called (ECMA-335 6th ed II.14.6, Delegates), so the interpreter refuses to
+    /// make one over a null reference. A method that nobody marks passes for a static one, which may be given null.
+    pub fn mark_takes_this(&mut self, id: MethodId) {
+        match self.methods.get_mut(id as usize) {
+            Some(Method::Managed { takes_this, .. } | Method::Intrinsic { takes_this, .. }) => *takes_this = true,
+            None => {}
+        }
+    }
+
+    /// Whether the method `id` takes `this` ([`Module::mark_takes_this`]). An image that was baked before the loader
+    /// recorded it says of no method that it does.
+    #[must_use]
+    pub fn method_takes_this(&self, id: MethodId) -> bool {
+        #[cfg(feature = "code-in-place")]
+        if self.baked.is_some() {
+            return self.baked_method_record(id).is_some_and(|record| record_word(record, 1) & RECORD_TAKES_THIS != 0);
+        }
+        self.methods.get(id as usize).is_some_and(Method::takes_this)
     }
 
     /// Adds a managed method from an already-DECODED body, pre-populating the lazy cache -- a
@@ -3330,6 +3404,7 @@ impl Module {
             Method::Managed {
                 body: ManagedBody::from_image(body),
                 arg_count,
+                takes_this: false,
             },
         )
     }
@@ -3412,7 +3487,7 @@ impl Module {
     /// intrinsic's stable registry id (`intrinsic_registry::intrinsic_id(fn_name)`), stamped by the
     /// binder so the bake never compares fn pointers.
     pub fn add_intrinsic(&mut self, asm: u8, func: IntrinsicFn, id: u32, arg_count: u16) -> MethodId {
-        self.push(asm, Method::Intrinsic { func, id, arg_count })
+        self.push(asm, Method::Intrinsic { func, id, arg_count, takes_this: false })
     }
 
     fn push(&mut self, asm: u8, method: Method) -> MethodId {
@@ -4747,7 +4822,8 @@ impl Module {
     /// One baked method record, borrowed whole from the image with a single bounds check, if this
     /// module is baked and has one. Its six words are `[kind, argument count, code offset, code
     /// length, exception-clause offset, exception-clause count]`; an intrinsic's record (kind not 0)
-    /// holds its registry id and registry-index hint in the code words. Each accessor reads only the
+    /// holds its registry id and registry-index hint in the code words. The argument count is the low
+    /// half of its word, and [`RECORD_TAKES_THIS`] a bit of the high half. Each accessor reads only the
     /// words it uses, through [`record_word`].
     #[cfg(feature = "code-in-place")]
     fn baked_method_record(&self, id: MethodId) -> Option<&'static [u8; 24]> {
@@ -5019,7 +5095,7 @@ impl Module {
         let mut code_ranges: BTreeMap<&[u8], u32> = BTreeMap::new();
         for (id, method) in self.methods.iter().enumerate() {
             match method {
-                Method::Managed { body, arg_count } => {
+                Method::Managed { body, .. } => {
                     let code = body.code();
                     let code_offset = match code_ranges.get(code) {
                         Some(&shared) => shared,
@@ -5048,19 +5124,19 @@ impl Module {
                     }
                     method_records.push((
                         0,
-                        u32::from(*arg_count),
+                        record_arguments(method),
                         code_offset,
                         code.len() as u32,
                         eh_offset,
                         eh.len() as u32,
                     ));
                 }
-                Method::Intrinsic { id: intrinsic, arg_count, .. } => {
+                Method::Intrinsic { id: intrinsic, .. } => {
                     let hint = crate::intrinsic_registry::intrinsic_index_of(*intrinsic)
                         .ok_or(BakeError::UnregisteredIntrinsic(id as MethodId))?;
                     method_records.push((
                         1,
-                        u32::from(*arg_count),
+                        record_arguments(method),
                         *intrinsic,
                         u32::from(hint),
                         0,
@@ -5953,8 +6029,9 @@ impl Module {
                     continue;
                 }
                 let unresolved = match instruction.opcode {
-                    Opcode::Call | Opcode::Jmp | Opcode::Ldftn => {
-                        self.resolve(asm, token).is_none()
+                    Opcode::Call | Opcode::Jmp => self.resolve(asm, token).is_none(),
+                    Opcode::Ldftn => {
+                        self.resolve(asm, token).is_none() && self.delegate_invoke(asm, token).is_none()
                     }
                     Opcode::Newobj => {
                         self.resolve(asm, token).is_none()
@@ -6040,10 +6117,11 @@ impl Module {
             }
             match method {
                 Method::Managed { body, .. } => *body = ManagedBody::from_raw(empty_raw.clone()),
-                Method::Intrinsic { arg_count, .. } => {
+                Method::Intrinsic { arg_count, takes_this, .. } => {
                     *method = Method::Managed {
                         body: ManagedBody::from_raw(empty_raw.clone()),
                         arg_count: *arg_count,
+                        takes_this: *takes_this,
                     };
                 }
             }
@@ -6543,6 +6621,34 @@ impl Module {
         self.types
             .get(type_id as usize)
             .map(|info| info.field_defaults.to_vec())
+    }
+
+    /// [`Module::type_field_defaults`] with every allocation fallible, for `newobj`: `Ok(None)` for a
+    /// type the module does not hold, and `Err(Refused)` when the memory for the fields cannot be had,
+    /// which the instruction answers with the program's `OutOfMemoryException` (ECMA-335 6th ed
+    /// III.4.21).
+    pub(crate) fn try_type_field_defaults(&self, type_id: TypeId) -> Result<Option<Vec<Value>>, Refused> {
+        #[cfg(feature = "code-in-place")]
+        if self.baked.is_some() {
+            let Some((_, _, defaults_offset, count)) = self.baked_type_record(type_id) else {
+                return Ok(None);
+            };
+            let mut at = defaults_offset as usize;
+            let mut fields = Vec::new();
+            fields.try_reserve_exact(count as usize).map_err(|_| Refused)?;
+            for _ in 0..count {
+                let Some((value, next)) = try_decode_value_tree(&self.arena, at, 0)? else {
+                    return Ok(None);
+                };
+                fields.push(value);
+                at = next;
+            }
+            return Ok(Some(fields));
+        }
+        match self.types.get(type_id as usize) {
+            Some(info) => crate::object::try_copy_values(&info.field_defaults).map(Some).ok_or(Refused),
+            None => Ok(None),
+        }
     }
 
     /// The base type of `type_id`, if it has a resolvable one -- the subtype walks' step.

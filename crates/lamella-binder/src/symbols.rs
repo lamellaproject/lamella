@@ -213,6 +213,9 @@ pub struct ParameterInfo {
     /// Other declarations in the same type can limit expansion (ECMA-334 2nd ed
     /// 17.5.1.4, Parameter arrays).
     pub(crate) expansion: Option<Box<ParameterArrayExpansion>>,
+    /// The first parameter of an extension method supplies its receiver
+    /// (C# 3.0 spec, 10.6.9, Extension methods).
+    pub is_receiver: bool,
     /// The declared name. Empty when the source of this method could not supply one.
     pub name: Box<str>,
     /// `ref` / `out` / by value.
@@ -226,6 +229,18 @@ pub struct ParameterInfo {
     /// -- so both reach a caller the same way and neither carries a syntax tree it could not have.
     ///
     pub default: Option<Literal>,
+    /// The type of the constant that a referenced assembly's row holds (ECMA-335 1st ed II.21.9,
+    /// Constant). A parameter of type `object` does not tell it. `None` for a parameter that is
+    /// declared in source, whose default has been converted to the parameter's type.
+    pub default_type: Option<SpecialType>,
+}
+
+/// The constant that stands for an omitted argument, with the type that [`ParameterInfo::default_type`]
+/// gives an imported one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefaultLiteral {
+    pub(crate) value: Literal,
+    pub(crate) ty: Option<SpecialType>,
 }
 
 impl ParameterInfo {
@@ -237,9 +252,11 @@ impl ParameterInfo {
     pub fn required(name: Box<str>, mode: ParameterMode) -> ParameterInfo {
         ParameterInfo {
             expansion: None,
+            is_receiver: false,
             name,
             mode,
             default: None,
+            default_type: None,
         }
     }
 }
@@ -490,6 +507,13 @@ impl MethodSymbol {
         })
     }
 
+    /// The positions of the input parameters distinguish an inherited method
+    /// from one that takes ref or out at the same position (ECMA-334 7th ed
+    /// 7.6, Signatures and overloading).
+    pub(crate) fn input_parameter_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.signature_parameter_modes().enumerate().filter_map(|(i, mode)| (mode == ParameterMode::In).then_some(i))
+    }
+
     /// A flag for each formal parameter indicating whether it is an `out` parameter.
     pub(crate) fn output_parameter_flags(&self) -> impl Iterator<Item = bool> + '_ {
         self.signature_parameter_modes().map(|mode| mode == ParameterMode::Out)
@@ -504,6 +528,12 @@ impl MethodSymbol {
     #[must_use]
     pub fn parameter_default(&self, index: usize) -> Option<&Literal> {
         self.parameter_info.get(index)?.default.as_ref()
+    }
+
+    /// The constant that a call passes when it leaves out parameter `index`.
+    pub(crate) fn omitted_default(&self, index: usize) -> Option<DefaultLiteral> {
+        let info = self.parameter_info.get(index)?;
+        Some(DefaultLiteral { value: info.default.clone()?, ty: info.default_type })
     }
 
     /// How many arguments a call MUST supply: the parameters up to the first optional one.
@@ -526,6 +556,7 @@ impl MethodSymbol {
         let mut method = self.clone();
         for info in &mut method.parameter_info {
             info.default = None;
+            info.default_type = None;
         }
         method
     }
@@ -590,13 +621,9 @@ impl MethodSymbol {
     /// `new`, a constructor chain and an indexer -- because the rule is one rule. A `params` array
     /// is never among them: it has no default, and a call that gives it no argument passes an
     /// empty array, which `bind_params_arguments` builds.
-    #[must_use]
-    pub fn omitted_defaults(&self, supplied: usize) -> Vec<(TypeSymbol, Literal)> {
+    pub(crate) fn omitted_defaults(&self, supplied: usize) -> Vec<(TypeSymbol, DefaultLiteral)> {
         (supplied..self.parameters.len())
-            .filter_map(|index| {
-                let default = self.parameter_default(index)?.clone();
-                Some((self.parameters[index].clone(), default))
-            })
+            .filter_map(|index| Some((self.parameters[index].clone(), self.omitted_default(index)?)))
             .collect()
     }
 
@@ -688,6 +715,47 @@ pub(crate) enum ObsoleteTarget {
     Named(ObsoleteMember, Box<str>),
 }
 
+/// Track whether the member can change its receiver (C# 8.0 proposal,
+/// Readonly Instance Members, Design) independently of whether it returns
+/// a read-only reference (ECMA-334 7th ed 15.6.1, General).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReadOnlyMember {
+    pub receiver: bool,
+    pub result: bool,
+}
+
+/// Each accessor has its own receiver permission. An automatic getter
+/// can be read-only even when the setter writes to the struct
+/// (C# 8.0 proposal, Readonly Instance Members, Design).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ReadOnlyProperty {
+    pub getter: ReadOnlyMember,
+    pub setter: bool,
+}
+
+/// A body can have its own receiver permission (C# 8.0 proposal, Readonly
+/// Instance Members, Design). The result flag records whether a property
+/// or indexer getter returns a read-only reference (ECMA-334 7th ed 15.7.1,
+/// General, and 15.9.1, General).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BodyPermissions {
+    pub receiver: Option<bool>,
+    pub result: bool,
+}
+
+/// Member positions survive type substitution, even when the parameter
+/// types of two overloads become identical in the constructed type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReadOnlyMembers {
+    pub is_struct: bool,
+    methods: BTreeMap<usize, ReadOnlyMember>,
+    properties: BTreeMap<usize, ReadOnlyProperty>,
+    pub events: BTreeSet<Box<str>>,
+    /// Both binding passes visit the same bodies. The source unit and
+    /// offset distinguish overloads and accessors across partial declarations.
+    pub bodies: BTreeMap<(usize, u32), BodyPermissions>,
+}
+
 /// A named type with its members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeInfo {
@@ -703,6 +771,7 @@ pub struct TypeInfo {
     pub bases: Vec<TypeSymbol>,
     pub(crate) attribute_class: AttributeClassMetadata,
     pub(crate) obsolete: Vec<(ObsoleteTarget, ObsoleteUse)>,
+    pub(crate) readonly: ReadOnlyMembers,
     /// The type's fields.
     pub fields: Vec<FieldSymbol>,
     /// The type's properties.
@@ -824,6 +893,12 @@ pub struct TypeInfo {
     pub(crate) declared_static: bool,
     /// Slots for source members whose return type includes the readonly modifier.
     readonly_returns: Vec<ReadonlyReturn>,
+    /// A class is static if any part declares it static (ECMA-334 4th ed
+    /// 17.1.1.3, Static classes).
+    pub is_static_class: bool,
+    /// A private protected nested type limits a constraint to the same
+    /// assembly and family (ECMA-334 7th ed 7.5.3, Accessibility domains).
+    pub(crate) is_private_protected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1088,6 +1163,60 @@ pub(crate) fn substitute(ty: &TypeSymbol, parameters: &[TypeParameterSymbol], ar
     }
 }
 
+fn map_imported_method(method: &mut MethodSymbol, map: &mut impl FnMut(&mut TypeSymbol)) {
+    map(&mut method.return_type);
+    for ty in method.parameters.iter_mut()
+        .chain(&mut method.return_required_modifiers)
+        .chain(&mut method.explicit_interface)
+        .chain(method.type_parameter_constraints.iter_mut().flat_map(|c| &mut c.types))
+    {
+        map(ty);
+    }
+    if let Some(open) = &mut method.uninstantiated_parameters {
+        for ty in &mut open.parameters {
+            map(ty);
+        }
+    }
+    for parameter in &mut method.parameter_info {
+        if let Some(ParameterArrayExpansion::DeclaredIn(ty)) = parameter.expansion.as_deref_mut() {
+            map(ty);
+        }
+    }
+}
+
+/// Visits the types in a reference declaration. Changes of assembly scope and
+/// native integer notation must reach the same signatures, including constraints.
+pub(crate) fn map_imported_types(info: &mut TypeInfo, mut map: impl FnMut(&mut TypeSymbol)) {
+    for ty in info.bases.iter_mut()
+        .chain(&mut info.base)
+        .chain(&mut info.hidden_instance_field_types)
+        .chain(info.type_parameter_constraints.iter_mut().flat_map(|c| &mut c.types))
+    {
+        map(ty);
+    }
+    for field in &mut info.fields {
+        map(&mut field.ty);
+    }
+    for property in &mut info.properties {
+        map(&mut property.ty);
+        if let Some(interface) = &mut property.explicit_interface {
+            map(interface);
+        }
+    }
+    for event in &mut info.events {
+        map(&mut event.ty);
+        if let Some(interface) = &mut event.explicit_interface {
+            map(interface);
+        }
+    }
+    for method in info.methods.iter_mut()
+        .chain(&mut info.constructors)
+        .chain(&mut info.hidden_parameter_overloads)
+    {
+        map_imported_method(method, &mut map);
+    }
+}
+
 impl TypeInfo {
     fn link_parameter_arrays(&mut self, arguments: &[TypeSymbol]) {
         for method in self.methods.iter_mut().chain(&mut self.constructors)
@@ -1128,6 +1257,7 @@ impl TypeInfo {
             bases: Vec::new(),
             attribute_class: AttributeClassMetadata::default(),
             obsolete: Vec::new(),
+            readonly: ReadOnlyMembers::default(),
             fields: Vec::new(),
             properties: Vec::new(),
             methods: Vec::new(),
@@ -1154,6 +1284,8 @@ impl TypeInfo {
             hidden_instance_field_types: Vec::new(),
             declared_static: false,
             readonly_returns: Vec::new(),
+            is_static_class: false,
+            is_private_protected: false,
         }
     }
 
@@ -1219,6 +1351,7 @@ impl TypeInfo {
     /// Joins another part's constructors, then re-applies 17.10.4 to the MERGED list: a class has
     /// the implicit parameterless constructor only when NO part declares one, and a struct has it
     /// alongside whatever the parts declare.
+    /// A static class never gets one (ECMA-334 4th ed 17.1.1.3, Static classes).
     ///
     /// Each part's own implicit entry is dropped first, because it was added on the strength of
     /// that part's members alone -- the question the rule asks is about the type.
@@ -1238,11 +1371,10 @@ impl TypeInfo {
         }
         declared.extend(incoming);
         self.synthesized_constructor = false;
-        let is_static_class = self.kind == TypeKind::Class && self.is_abstract && self.is_sealed;
         let _ = part_kind;
         let wants = match self.kind {
             TypeKind::Struct => !declared.iter().any(|one| one.parameters.is_empty()),
-            TypeKind::Class => declared.is_empty() && !is_static_class,
+            TypeKind::Class => declared.is_empty() && !self.is_static_class,
             _ => false,
         };
         if wants {
@@ -1263,6 +1395,7 @@ impl TypeInfo {
     /// tried to arbitrate would answer differently from the diagnostic.
     pub fn merge_part(&mut self, part: TypeInfo) {
         self.is_partial |= part.is_partial;
+        self.merge_readonly_members(part.readonly);
         merge_part_bases(&mut self.bases, part.bases);
         if self.base.is_none() {
             self.base = part.base;
@@ -1274,6 +1407,8 @@ impl TypeInfo {
         self.methods.extend(part.methods);
         self.undecodable_members.extend(part.undecodable_members);
         self.events.extend(part.events);
+        self.is_static_class |= part.is_static_class;
+        self.is_private_protected |= part.is_private_protected;
         self.merge_constructors(part.constructors, part.synthesized_constructor, part.kind);
         self.is_sealed |= part.is_sealed;
         self.is_abstract |= part.is_abstract;
@@ -1360,13 +1495,11 @@ impl TypeInfo {
             let parameters: Vec<_> = method.parameters.iter().map(close).collect();
             if parameters != method.parameters {
                 let original = core::mem::replace(&mut method.parameters, parameters);
-                if !method.is_accessor && !method.is_operator && &*method.name != ".ctor" {
-                    method.uninstantiated_parameters = Some(OpenMethodParameters {
-                        type_parameters: method.type_parameters.clone(),
-                        parameters: method.parameters.clone(),
-                        declaring_parameters: Some(original),
-                    });
-                }
+                method.uninstantiated_parameters = Some(OpenMethodParameters {
+                    type_parameters: method.type_parameters.clone(),
+                    parameters: method.parameters.clone(),
+                    declaring_parameters: Some(original),
+                });
             }
             for constraints in &mut method.type_parameter_constraints {
                 for ty in &mut constraints.types {
@@ -1456,6 +1589,80 @@ impl TypeInfo {
         let index = self.declared_method_index(name, type_parameter_count, parameters)?;
         let members = if name == ".ctor" { &mut self.constructors } else { &mut self.methods };
         members.get_mut(index)
+    }
+
+    fn merge_readonly_members(&mut self, part: ReadOnlyMembers) {
+        self.readonly.is_struct |= part.is_struct;
+        self.readonly.bodies.extend(part.bodies);
+        self.readonly.events.extend(part.events);
+        let methods = self.methods.len();
+        let properties = self.properties.len();
+        self.readonly.methods.extend(part.methods.into_iter().map(|(i, m)| (methods + i, m)));
+        self.readonly.properties.extend(part.properties.into_iter().map(|(i, m)| (properties + i, m)));
+    }
+
+    pub(crate) fn record_readonly_method(&mut self, member: ReadOnlyMember) {
+        self.record_readonly_method_at(self.methods.len(), member);
+    }
+
+    pub(crate) fn record_readonly_method_at(&mut self, index: usize, member: ReadOnlyMember) {
+        if member.receiver || member.result {
+            self.readonly.methods.insert(index, member);
+        }
+    }
+
+    pub(crate) fn record_readonly_property(&mut self, index: usize, getter: ReadOnlyMember, setter: bool) {
+        // An imported property arrives one accessor at a time, in either order.
+        if getter.receiver || getter.result {
+            self.readonly.properties.entry(index).or_default().getter = getter;
+        }
+        if setter {
+            self.readonly.properties.entry(index).or_default().setter = true;
+        }
+    }
+
+    /// The `readonly` modifier applies to the whole struct after its parts
+    /// are combined (ECMA-334 7th ed 15.2.7, Partial declarations, and
+    /// 16.2.2, Struct modifiers).
+    #[must_use]
+    pub fn is_readonly_struct(&self) -> bool {
+        self.readonly.is_struct
+    }
+
+    /// Looks up the receiver permission of one overload, independently
+    /// of whether its return value is a read-only reference.
+    #[must_use]
+    pub fn declares_readonly_method(&self, name: &str, arity: usize, parameters: &[TypeSymbol]) -> bool {
+        self.readonly_method(name, arity, parameters).receiver
+    }
+
+    pub(crate) fn readonly_method(
+        &self, name: &str, arity: usize, parameters: &[TypeSymbol],
+    ) -> ReadOnlyMember {
+        if self.readonly.methods.is_empty() {
+            return ReadOnlyMember::default();
+        }
+        if let Some(index) = self.declared_method_index(name, arity, parameters) {
+            return self.readonly.methods.get(&index).copied().unwrap_or_default();
+        }
+        // Overloads whose parameters coincide once the declaring type is closed, such as
+        // `this[T]` and `this[int]` on `Cell<int>`, answer together when they agree.
+        let mut matching = self.methods.iter().enumerate()
+            .filter(|(_, method)| {
+                &*method.name == name && method.type_parameters.len() == arity && method.parameters == parameters
+            })
+            .map(|(index, _)| self.readonly.methods.get(&index).copied().unwrap_or_default());
+        match matching.next() {
+            Some(first) if matching.all(|member| member == first) => first,
+            _ => ReadOnlyMember::default(),
+        }
+    }
+
+    pub(crate) fn readonly_property(&self, name: &str) -> ReadOnlyProperty {
+        self.readonly.properties.iter().find_map(|(&i, member)| {
+            let property = &self.properties[i];
+            (property.explicit_interface.is_none() && &*property.name == name).then_some(*member)
+        }).unwrap_or_default()
     }
 
     pub(crate) fn declared_method_index(
@@ -1554,11 +1761,25 @@ impl NestedTypeKind {
     }
 }
 
+/// The element type and checked size of a fixed-size buffer
+/// (C# 3.0 spec, 18.7.1, Fixed size buffer declarations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedBufferInfo {
+    /// The type of each element, also used for the first field of the storage type.
+    pub element: SpecialType,
+    /// The number of elements in the buffer.
+    pub length: u32,
+    /// The number of bytes reserved for all the elements.
+    pub byte_size: u32,
+}
+
 /// Every type in scope, keyed by namespace and name. The binder's reference world
 /// for member lookup.
 #[derive(Debug, Default, Clone)]
 pub struct Model {
     types: BTreeMap<(String, String), TypeInfo>,
+    entry_request: Option<Box<str>>,
+    pub(crate) reference_roots: BTreeMap<Box<str>, crate::reference::ReferenceRoot>,
     /// Source constants without a value, keyed by namespace, declaring type, and
     /// member name. Constant resolution rebuilds this set for the current units.
     pub(crate) unresolved_constants: BTreeSet<ConstantKey>,
@@ -1576,9 +1797,9 @@ pub struct Model {
     /// Instance fields initialized at their declarations, collected across
     /// all parts of each struct before binding its constructors.
     pub(crate) struct_field_initializers: BTreeMap<String, BTreeSet<Box<str>>>,
-    /// The kinds declared partial under each full nested name. A single
-    /// merged symbol cannot distinguish conflicting declarations.
-    pub(crate) nested_partial_kinds: BTreeMap<String, Vec<NestedTypeKind>>,
+    /// The kinds declared partial under each full type name, a nested type's
+    /// included. A single merged symbol cannot distinguish conflicting declarations.
+    pub(crate) partial_kinds: BTreeMap<String, Vec<NestedTypeKind>>,
     /// The referenced System.Array and its bases. Each owner is filled in when its assembly loads.
     pub(crate) array_base_types: Vec<(TypeSymbol, Option<Box<str>>)>,
     /// Number of source units collected into this model.
@@ -1591,9 +1812,149 @@ pub struct Model {
     pub(crate) language_version: LanguageVersion,
     /// The compilation's `global using` directives, every unit's; see [`Model::global_usings`].
     global_usings: Vec<lamella_syntax::ast::UsingKind>,
+    /// Each global using sees the extern directives in its own file.
+    pub(crate) global_externs: BTreeMap<usize, Vec<lamella_syntax::ast::UsingKind>>,
     /// Every namespace the compilation's source declares, by its full name, whether or not a type
     /// is declared in it: `namespace Empty { }` makes `Empty` a namespace, as a type in it would.
     declared_namespaces: BTreeSet<String>,
+    /// The two native integer declarations as seen by operator and member lookup.
+    native_members: Option<Box<[Option<TypeInfo>; 2]>>,
+    /// Definitions discovered while binding bodies, in the order needed for emission.
+    generated: GeneratedTypes,
+    /// Each buffer has its own nested storage type. Its definition identifies the
+    /// same buffer for every construction of the enclosing type.
+    pub(crate) fixed_buffers: BTreeMap<Box<[Box<str>]>, FixedBufferInfo>,
+    /// Buffer attributes use the full name of the core library when its simple name matches.
+    pub(crate) buffer_element_assembly: Option<(Box<str>, Box<str>)>,
+}
+
+/// The definitions shared by validation and each pass that writes the assembly.
+pub type GeneratedTypes = Vec<GeneratedDefinition>;
+
+/// A type whose declaration comes from an expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeneratedDefinition {
+    /// The open class shared by anonymous objects with the same ordered names.
+    Anonymous(AnonymousShape),
+}
+
+/// The definition uses a slot for each property. Each creation supplies the types
+/// for those slots (C# 3.0 spec, 7.5.10.6, Anonymous object creation expressions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnonymousShape {
+    /// The unqualified name without its arity.
+    pub name: Box<str>,
+    /// The property names in constructor order.
+    pub properties: Box<[Box<str>]>,
+}
+
+fn anonymous_property(name: &str, ty: TypeSymbol) -> PropertySymbol {
+    PropertySymbol {
+        name: name.into(),
+        ty,
+        is_static: false,
+        accessibility: Accessibility::Public,
+        explicit_interface: None,
+        is_virtual: false,
+        is_abstract: false,
+        is_override: false,
+        is_sealed: false,
+        has_getter: true,
+        has_setter: false,
+        is_init: false,
+        getter_accessibility: None,
+        setter_accessibility: None,
+        is_required: false,
+    }
+}
+
+fn anonymous_method(name: &str, result: SpecialType) -> MethodSymbol {
+    let mut method = MethodSymbol {
+        name: name.into(),
+        return_type: TypeSymbol::Special(result),
+        is_virtual: true,
+        is_override: true,
+        ..implicit_constructor()
+    };
+    if name == "Equals" {
+        method.parameters.push(TypeSymbol::Special(SpecialType::Object));
+        method.parameter_info.push(ParameterInfo::required("value".into(), ParameterMode::Value));
+    }
+    method
+}
+
+fn anonymous_type_info(shape: &AnonymousShape) -> TypeInfo {
+    let name = metadata_type_name(&shape.name, shape.properties.len());
+    let mut info = TypeInfo::new("", &name, TypeKind::Class);
+    info.is_sealed = true;
+    info.accessibility = Accessibility::Internal;
+    info.base = Some(TypeSymbol::Special(SpecialType::Object));
+    let mut constructor = implicit_constructor();
+    let owner = TypeParameterOwner::SourceType(name.into());
+    for (index, property) in shape.properties.iter().enumerate() {
+        let parameter = TypeParameterSymbol {
+            owner: owner.clone(),
+            position: index as u32,
+            name: alloc::format!("<{property}>j__TPar").into(),
+        };
+        info.properties.push(anonymous_property(property, parameter.as_type()));
+        constructor.parameters.push(parameter.as_type());
+        constructor.parameter_info.push(ParameterInfo::required(property.clone(), ParameterMode::Value));
+        info.type_parameters.push(parameter);
+        info.type_parameter_constraints.push(TypeParameterConstraints::default());
+    }
+    info.constructors.push(constructor);
+    info.methods.push(anonymous_method("Equals", SpecialType::Boolean));
+    info.methods.push(anonymous_method("GetHashCode", SpecialType::Int32));
+    info.methods.push(anonymous_method("ToString", SpecialType::String));
+    info
+}
+
+impl Model {
+    /// The definitions to reserve before emitting any method that can use them.
+    #[must_use]
+    pub fn generated_types(&self) -> &[GeneratedDefinition] {
+        &self.generated
+    }
+
+    /// Restore the declarations on a fresh model in their original order.
+    pub fn install_generated_types(&mut self, definitions: &[GeneratedDefinition]) {
+        for definition in definitions {
+            match definition {
+                GeneratedDefinition::Anonymous(shape) => self.insert(anonymous_type_info(shape)),
+            }
+        }
+        self.generated = definitions.to_vec();
+    }
+
+    pub(crate) fn intern_anonymous_type(
+        &mut self,
+        properties: Vec<Box<str>>,
+        arguments: Vec<TypeSymbol>,
+    ) -> TypeSymbol {
+        let existing = self.generated.iter().find_map(|definition| match definition {
+            GeneratedDefinition::Anonymous(shape) if shape.properties.as_ref() == properties => {
+                Some(shape.name.clone())
+            }
+            _ => None,
+        });
+        let name = existing.unwrap_or_else(|| {
+            let shape = AnonymousShape {
+                name: alloc::format!("<>f__AnonymousType{}", self.generated.len()).into(),
+                properties: properties.into_boxed_slice(),
+            };
+            let name = shape.name.clone();
+            self.insert(anonymous_type_info(&shape));
+            self.generated.push(GeneratedDefinition::Anonymous(shape));
+            name
+        });
+        let definition = Box::new([name]);
+        if arguments.is_empty() {
+            TypeSymbol::Named(definition)
+        } else {
+            TypeSymbol::Instantiation { definition, arguments: arguments.into_boxed_slice().into() }
+        }
+    }
 }
 
 /// The IMPLICIT parameterless constructor (17.10.4): public, no parameters.
@@ -1632,6 +1993,140 @@ impl Model {
     #[must_use]
     pub fn new() -> Model {
         Model::default()
+    }
+
+    pub(crate) fn has_extern_alias(&self, alias: &str) -> bool {
+        self.reference_roots.contains_key(alias)
+    }
+
+    /// The first component identifies a set of assemblies until lookup
+    /// selects a type. Only the type's defining assembly determines its
+    /// identity, even if several aliases make it visible.
+    pub(crate) fn extern_namespace(namespace: &str) -> Option<(&str, &str)> {
+        let (alias, suffix) = namespace.strip_prefix("<extern:")?.split_once('>')?;
+        Some((alias, suffix.strip_prefix('.').unwrap_or(suffix)))
+    }
+
+    fn private_namespace<'a>(prefix: &'a str, path: &str) -> Cow<'a, str> {
+        if path.is_empty() {
+            Cow::Borrowed(prefix)
+        } else {
+            Cow::Owned(alloc::format!("{prefix}.{path}"))
+        }
+    }
+
+    pub(crate) fn rooted_types<'a, 'b>(
+        &'a self, namespace: &'b str, name: &'b str,
+    ) -> impl Iterator<Item = &'a TypeInfo> + 'b where 'a: 'b {
+        let (alias, path) = Self::extern_namespace(namespace).unwrap_or_default();
+        self.reference_roots.get(alias).into_iter().flat_map(|root| &root.assemblies)
+            .filter_map(move |(assembly, prefix)| {
+                if let Some(prefix) = prefix
+                    && let Some(info) = self.get(&Self::private_namespace(prefix, path), name)
+                {
+                    return Some(info);
+                }
+                // An assembly can have both an ordinary reference and an alias.
+                // Other assemblies in its ordinary namespace do not share the alias.
+                let info = self.get(path, name)?;
+                (info.assembly.as_deref() == Some(assembly)).then_some(info)
+            })
+    }
+
+    pub(crate) fn namespace_type(&self, namespace: &str, name: &str) -> Option<&TypeInfo> {
+        if namespace.starts_with("<extern:") {
+            self.rooted_types(namespace, name).next()
+        } else {
+            self.get(namespace, name)
+        }
+    }
+
+    /// Only the assembly that supplies IntPtr can enable its numeric behavior
+    /// (C# 11.0 proposal, Numeric IntPtr, Summary). Through C# 7.3 the integral
+    /// types exclude both pointer structures (ECMA-334 2nd ed 11.1.4, Integral types).
+    pub(crate) fn native_integer_mode(&self) -> bool {
+        if self.language_version < LanguageVersion::CSharp8 {
+            return false;
+        }
+        let Some(pointer) = self.get("System", "IntPtr") else { return false };
+        let Some(features) = self.get("System.Runtime.CompilerServices", "RuntimeFeature") else {
+            return false;
+        };
+        pointer.assembly == features.assembly
+            && features.fields.iter().any(|field| &*field.name == "NumericIntPtr")
+    }
+
+    // An imported signature has no source spelling. Give it the same types
+    // as a declaration in this compilation before comparing any signatures
+    // (C# 11.0 proposal, Numeric IntPtr, 8.3.5 Simple types).
+    pub(crate) fn configure_native_integers(&mut self) {
+        let enabled = self.native_integer_mode();
+        if enabled == self.native_members.is_some() {
+            return;
+        }
+        for info in self.types.values_mut().filter(|info| info.is_external) {
+            crate::native_integer::project_native_members(info, enabled);
+        }
+        self.native_members = enabled.then(|| {
+            Box::new(["IntPtr", "UIntPtr"].map(|name| {
+                let mut info = self.get("System", name)?.clone();
+                info.methods.retain(|method| !method.is_operator);
+                info.hidden_parameter_overloads.retain(|method| !method.is_operator);
+                info.conversion_methods.clear();
+                Some(info)
+            }))
+        });
+    }
+
+    fn native_member_view(&self, special: SpecialType) -> Option<&TypeInfo> {
+        let index = usize::from(special == SpecialType::NUInt);
+        self.native_members.as_ref()?[index].as_ref()
+    }
+
+    /// Returns the buffer layout for a field's storage type, including a storage
+    /// type constructed with the enclosing type's arguments.
+    #[must_use]
+    pub fn fixed_buffer(&self, storage: &TypeSymbol) -> Option<FixedBufferInfo> {
+        let definition = match storage {
+            TypeSymbol::Named(parts) => parts,
+            TypeSymbol::Instantiation { definition, .. } => definition,
+            _ => return None,
+        };
+        self.fixed_buffers.get(definition).copied()
+    }
+
+    /// Returns the field's storage type and layout together. The signature needs
+    /// the enclosing type arguments even though the layout is independent of them.
+    #[must_use]
+    pub fn buffer_info_for_field(
+        &self,
+        declaring: &TypeSymbol,
+        name: &str,
+    ) -> Option<(TypeSymbol, FixedBufferInfo)> {
+        if self.fixed_buffers.is_empty() {
+            return None;
+        }
+        let owner = self.get_by_symbol(declaring)?;
+        let storage = &owner.find_field(name)?.ty;
+        let layout = self.fixed_buffer(storage)?;
+        Some((storage.clone(), layout))
+    }
+
+    /// Returns the element name for a buffer attribute. A referenced type includes
+    /// its assembly name so a reader can resolve it (ECMA-335 1st ed II.22.3,
+    /// Custom Attributes).
+    #[must_use]
+    pub fn buffer_element_name(&self, element: SpecialType) -> String {
+        let (namespace, name) = element.full_name();
+        let mut result = alloc::format!("{namespace}.{name}");
+        if let Some(owner) = self.get(namespace, name).and_then(|ty| ty.assembly.as_deref()) {
+            result.push_str(", ");
+            match &self.buffer_element_assembly {
+                Some((simple, full)) if &**simple == owner => result.push_str(full),
+                _ => result.push_str(owner),
+            }
+        }
+        result
     }
 
     /// Records the array's inherited interfaces as their references arrive, before source lookup
@@ -1684,6 +2179,22 @@ impl Model {
     pub fn add_global_usings(&mut self, directives: &[lamella_syntax::ast::UsingDirective]) {
         self.global_usings
             .extend(directives.iter().map(|directive| directive.kind.clone()));
+    }
+
+    pub(crate) fn add_scoped_global_usings(&mut self, unit: &lamella_syntax::ast::CompilationUnit) {
+        use lamella_syntax::ast::{UsingAliasTarget, UsingKind};
+        if unit.global_usings.is_empty() {
+            return;
+        }
+        let start = self.global_usings.len();
+        self.add_global_usings(&unit.global_usings);
+        for using in &unit.usings {
+            if matches!(&using.kind, UsingKind::Alias { target: UsingAliasTarget::Extern(_), .. }) {
+                for i in start..self.global_usings.len() {
+                    self.global_externs.entry(i).or_default().push(using.kind.clone());
+                }
+            }
+        }
     }
 
     /// The compilation's `global using` directives (C# 10), in the order their units were
@@ -1754,6 +2265,39 @@ impl Model {
             .get(&(String::from(namespace), String::from(name)))
     }
 
+    /// Namespace and type name form the map key. A static import
+    /// restricts the range to the named class (ECMA-334 6th ed 13.5.4,
+    /// Using static directives).
+    pub(crate) fn extension_containers<'a>(
+        &'a self,
+        namespace: &'a str,
+        class: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a TypeInfo> {
+        // An assembly under an alias can also be an ordinary reference.
+        // Only its conflicting names need private keys in that case.
+        let external = Self::extern_namespace(namespace);
+        let root = external.and_then(|(alias, _)| self.reference_roots.get(alias));
+        let path = external.map_or(namespace, |(_, path)| path);
+        let private = root.into_iter()
+            .flat_map(|root| root.assemblies.values().flatten())
+            .map(move |prefix| Self::private_namespace(prefix, path));
+        core::iter::once(Cow::Borrowed(path)).chain(private)
+            .flat_map(move |scope| {
+                self.types
+                    .range((String::from(scope.as_ref()), String::from(class.unwrap_or_default()))..)
+                    .take_while(move |((ns, name), _)| {
+                        ns == scope.as_ref() && class.is_none_or(|target| name == target)
+                    })
+            })
+            .map(|(_, info)| info)
+            .filter(move |info| {
+                info.kind == TypeKind::Class && info.enclosing.is_none() && info.type_parameters.is_empty()
+                    && (external.is_none() || root.is_some_and(|root| {
+                        info.assembly.as_ref().is_some_and(|a| root.assemblies.contains_key(a))
+                    }))
+            })
+    }
+
     /// The type with the given namespace and name, mutably, if present. Used by the constant
     /// resolution pass to fill a field's folded value once the whole model is collected.
     pub fn get_mut(&mut self, namespace: &str, name: &str) -> Option<&mut TypeInfo> {
@@ -1767,24 +2311,58 @@ impl Model {
         self.types.values_mut()
     }
 
-    /// The number of program entry points declared in THIS compilation (10.1): a `static Main`
-    /// returning `void` or `int` and taking no parameters or a single `string[]`. Types loaded
-    /// from a reference assembly are excluded. Two or more is a CS0017 (multiple entry points);
-    /// none, for an executable target, is a CS5001.
-    ///
-    ///
+    /// Stores the driver's choice before the diagnostic and emission passes copy the model.
+    pub fn set_entry_request(&mut self, name: Option<&str>) {
+        self.entry_request = name.map(Box::from);
+    }
+
+    /// The qualified type name supplied with `/main`, if any.
+    #[must_use]
+    pub fn entry_request(&self) -> Option<&str> {
+        self.entry_request.as_deref()
+    }
+
+    /// Checks the full name, including every enclosing type. Without a selection
+    /// the binder and the emitter consider methods in all source types.
+    #[must_use]
+    pub fn entry_type_matches(&self, owner: &TypeSymbol) -> bool {
+        self.entry_request().is_none_or(|name| match owner {
+            TypeSymbol::Named(parts) => name.split('.').eq(parts.iter().map(Box::as_ref)),
+            TypeSymbol::Special(ty) => {
+                let (namespace, simple) = ty.full_name();
+                name.rsplit_once('.') == Some((namespace, simple))
+            }
+            _ => false,
+        })
+    }
+
+    /// Finds the resolved Main declarations from a single source part in their
+    /// original order, so diagnostics can point to the corresponding identifiers.
+    pub(crate) fn entry_point_candidates(
+        &self,
+        namespace: &str,
+        name: &str,
+        unit: usize,
+        start: u32,
+    ) -> impl Iterator<Item = &MethodSymbol> {
+        let key = (String::from(namespace), String::from(name));
+        let methods = self.source_parts.get(&key)
+            .and_then(|parts| parts.get(&(unit, start)))
+            .and_then(|part| self.types.get(&key)?.methods.get(part.members.methods.clone()));
+        methods.unwrap_or_default().iter().filter(|method| &*method.name == "Main")
+    }
+
+    /// Counts the source methods that qualify without a named selection
+    /// (ECMA-334 2nd ed 10.1, Application startup). The type parameter list
+    /// includes the parameters of enclosing types (ECMA-334 4th ed 10.1,
+    /// Application startup).
     #[must_use]
     pub fn entry_point_count(&self) -> usize {
         self.types
             .values()
             .filter(|info| !info.is_external && info.type_parameters.is_empty())
             .flat_map(|info| info.methods.iter())
-            .filter(|method| {
-                &*method.name == "Main"
-                    && method.is_static
-                    && method.type_parameters.is_empty()
-                    && is_entry_point_method(method)
-            })
+            .filter(|method| is_entry_point_method(method))
             .count()
     }
 
@@ -1802,6 +2380,9 @@ impl Model {
                 self.get(&namespace, name).map(Cow::Borrowed)
             }
             TypeSymbol::Special(SpecialType::Null) => None,
+            TypeSymbol::Special(special @ (SpecialType::NInt | SpecialType::NUInt)) => {
+                self.native_member_view(*special).map(Cow::Borrowed)
+            }
             TypeSymbol::Special(special) => {
                 let (namespace, name) = special.full_name();
                 self.get(namespace, name).map(Cow::Borrowed)
@@ -2145,7 +2726,7 @@ impl Model {
         let simple = &*parts[0];
         let mut found: Option<TypeSymbol> = None;
         for ((namespace, name), info) in &self.types {
-            if &**name == simple && wanted(info) {
+            if &**name == simple && !crate::reference::is_scoped_namespace(namespace) && wanted(info) {
                 if found.is_some() {
                     return None;
                 }
@@ -2180,6 +2761,21 @@ impl Model {
     /// namespace nested under it, or the source declares it or one nested under it.
     #[must_use]
     pub fn is_namespace(&self, namespace: &str) -> bool {
+        if let Some((alias, path)) = Self::extern_namespace(namespace) {
+            return path.is_empty() || self.reference_roots.get(alias).is_some_and(|root| {
+                self.types.values().any(|info| {
+                    if info.enclosing.is_some() {
+                        return false;
+                    }
+                    if !info.assembly.as_ref().is_some_and(|a| root.assemblies.contains_key(a)) {
+                        return false;
+                    }
+                    let declared = crate::reference::unscoped_namespace(&info.namespace)
+                        .unwrap_or(&info.namespace);
+                    declared == path || declared.strip_prefix(path).is_some_and(|s| s.starts_with('.'))
+                })
+            });
+        }
         let within = |declared: &str| {
             declared == namespace
                 || declared
@@ -2188,6 +2784,45 @@ impl Model {
         };
         self.types.keys().any(|(type_namespace, _)| within(type_namespace))
             || self.declared_namespaces.iter().any(|declared| within(declared))
+    }
+
+    // One assembly can supply a namespace through several aliases
+    // (ECMA-334 4th ed 16.3, Extern alias directives). For the repeated
+    // import warning, compare that namespace by assembly and path. When
+    // several assemblies contribute, the root also matters.
+    pub(crate) fn namespace_import_key(&self, namespace: &str) -> (Option<Box<str>>, String) {
+        let by_root = || (None, String::from(namespace));
+        if self.reference_roots.is_empty() {
+            return by_root();
+        }
+        let (root, path) = match Self::extern_namespace(namespace) {
+            Some((alias, path)) => (self.reference_roots.get(alias), path),
+            None if self.source_declares_namespace(namespace.into()) => return by_root(),
+            None => (None, namespace),
+        };
+        let mut owner = None;
+        for info in self.types.values().filter(|info| info.enclosing.is_none()) {
+            let Some(assembly) = info.assembly.as_deref() else { continue };
+            let scoped = crate::reference::unscoped_namespace(&info.namespace);
+            if let Some(root) = root {
+                if !root.assemblies.contains_key(assembly) {
+                    continue;
+                }
+            } else if scoped.is_some() {
+                continue;
+            }
+            let declared = scoped.unwrap_or(&info.namespace);
+            if declared == path || declared.strip_prefix(path).is_some_and(|s| s.starts_with('.')) {
+                if owner.is_some_and(|prior| prior != assembly) {
+                    return by_root();
+                }
+                owner = Some(assembly);
+            }
+        }
+        match owner {
+            Some(assembly) => (Some(assembly.into()), path.into()),
+            None => by_root(),
+        }
     }
 
     /// Whether the source declares this namespace, including as a parent in a dotted declaration.
@@ -2370,7 +3005,7 @@ impl Model {
     pub fn type_with_simple_name(&self, name: &str) -> Option<TypeSymbol> {
         let mut found: Option<TypeSymbol> = None;
         for (namespace, type_name) in self.types.keys() {
-            if &**type_name == name {
+            if &**type_name == name && !crate::reference::is_scoped_namespace(namespace) {
                 if found.is_some() {
                     return None;
                 }
@@ -2390,6 +3025,9 @@ impl Model {
     pub fn signature_canon(&self) -> SignatureCanon {
         let mut map: BTreeMap<String, Option<TypeSymbol>> = BTreeMap::new();
         for (namespace, type_name) in self.types.keys() {
+            if crate::reference::is_scoped_namespace(namespace) {
+                continue;
+            }
             match map.get_mut(type_name.as_str()) {
                 Some(slot) => *slot = None,
                 None => {
@@ -2600,23 +3238,34 @@ pub(crate) fn canonical_definition(
     parts.into()
 }
 
-/// Splits a type's dotted name parts into its namespace and simple name.
-/// Whether `method` has a valid program-entry-point signature (10.1): it returns `void` or `int`
-/// and takes no parameters or a single one-dimensional `string[]`. The caller checks the name is
-/// `Main` and it is `static`.
-fn is_entry_point_method(method: &MethodSymbol) -> bool {
-    let return_ok = method.return_type.is_void()
-        || matches!(method.return_type, TypeSymbol::Special(SpecialType::Int32));
-    let parameters_ok = match method.parameters.as_slice() {
+pub(crate) fn is_entry_point_method(method: &MethodSymbol) -> bool {
+    &*method.name == "Main"
+        && method.is_static
+        && !method.is_vararg
+        && method.type_parameters.is_empty()
+        && (method.parameters.is_empty() || method.parameter_mode(0) == Some(ParameterMode::Value))
+        && entry_point_signature(&method.return_type, &method.parameters)
+}
+
+/// Checks the four synchronous signatures in ECMA-334 2nd ed 10.1, Application startup.
+/// Both passes supply resolved types, including the passing mode of a by-reference parameter.
+#[must_use]
+pub fn entry_point_signature(result: &TypeSymbol, parameters: &[TypeSymbol]) -> bool {
+    (result.is_void() || matches!(result, TypeSymbol::Special(SpecialType::Int32)))
+        && entry_point_parameters(parameters)
+}
+
+pub(crate) fn entry_point_parameters(parameters: &[TypeSymbol]) -> bool {
+    match parameters {
         [] => true,
         [TypeSymbol::Array { element, rank: 1 }] => {
             matches!(**element, TypeSymbol::Special(SpecialType::String))
         }
         _ => false,
-    };
-    return_ok && parameters_ok
+    }
 }
 
+/// Splits a type's dotted name parts into its namespace and simple name.
 fn split_named(parts: &[Box<str>]) -> (String, &str) {
     match parts.split_last() {
         Some((name, namespace_parts)) => {

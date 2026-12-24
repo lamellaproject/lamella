@@ -14,6 +14,14 @@ namespace Lamella.Generated
         public const int UART0_CONF_WIDTH = 32;
         public const uint UART0_SCLK_CONF_OFF = 0x4;
         public const int UART0_SCLK_CONF_WIDTH = 32;
+        public const uint I2C_CONF_OFF = 0x20;
+        public const int I2C_CONF_WIDTH = 32;
+        public const uint I2C_SCLK_CONF_OFF = 0x24;
+        public const int I2C_SCLK_CONF_WIDTH = 32;
+        public const uint SPI2_CONF_OFF = 0xC0;
+        public const int SPI2_CONF_WIDTH = 32;
+        public const uint SPI2_CLKM_CONF_OFF = 0xC4;
+        public const int SPI2_CLKM_CONF_WIDTH = 32;
 
         // -- fields: <REG>_<FIELD> = the shifted mask; _LSB = the shift --
         public const uint UART0_CONF_CLK_EN = 0x1;
@@ -30,8 +38,32 @@ namespace Lamella.Generated
         public const uint UART0_SCLK_CONF_SCLK_SEL_LSB = 20;
         public const uint UART0_SCLK_CONF_SCLK_EN = 0x400000;
         public const uint UART0_SCLK_CONF_SCLK_EN_LSB = 22;
+        public const uint I2C_CONF_CLK_EN = 0x1;
+        public const uint I2C_CONF_CLK_EN_LSB = 0;
+        public const uint I2C_CONF_RST_EN = 0x2;
+        public const uint I2C_CONF_RST_EN_LSB = 1;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_A = 0x3F;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_A_LSB = 0;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_B = 0xFC0;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_B_LSB = 6;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_NUM = 0xFF000;
+        public const uint I2C_SCLK_CONF_SCLK_DIV_NUM_LSB = 12;
+        public const uint I2C_SCLK_CONF_SCLK_SEL = 0x100000;
+        public const uint I2C_SCLK_CONF_SCLK_SEL_LSB = 20;
+        public const uint I2C_SCLK_CONF_SCLK_EN = 0x400000;
+        public const uint I2C_SCLK_CONF_SCLK_EN_LSB = 22;
+        public const uint SPI2_CONF_CLK_EN = 0x1;
+        public const uint SPI2_CONF_CLK_EN_LSB = 0;
+        public const uint SPI2_CONF_RST_EN = 0x2;
+        public const uint SPI2_CONF_RST_EN_LSB = 1;
+        public const uint SPI2_CLKM_CONF_CLKM_SEL = 0x300000;
+        public const uint SPI2_CLKM_CONF_CLKM_SEL_LSB = 20;
+        public const uint SPI2_CLKM_CONF_CLKM_EN = 0x400000;
+        public const uint SPI2_CLKM_CONF_CLKM_EN_LSB = 22;
 
         // -- block constants --
         public const uint SCLK_SEL_XTAL = 3;
+        public const uint I2C_SCLK_SEL_XTAL = 0;
+        public const uint SPI2_CLKM_SEL_XTAL = 0;
     }
 }

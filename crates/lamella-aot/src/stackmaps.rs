@@ -191,7 +191,160 @@ pub struct AssemblyStatics {
     pub region_bytes: u32,
     /// Root entries, encoded exactly like a method record's: word offset | kind << 14.
     pub roots: Vec<u16>,
+    /// The static fields of the constructed types that this build plans, each a region of its own. The code
+    /// names one by its place here ([`lamella_ir::StaticOwner::Constructed`]).
+    pub constructed: Vec<ConstructedRegion>,
+    /// Where the first reference stands that its region's roots cannot name, in bytes from that region's start: past
+    /// [`STATICS_RECORD_REACH`]. It is this region or a constructed type's. `None` when the records name every one. A
+    /// build that emits them refuses the other case.
+    pub unrecorded: Option<u32>,
 }
+
+/// The region of one constructed type's static fields, which every object of a link names alike.
+#[derive(Debug, Clone, Default)]
+pub struct ConstructedRegion {
+    /// The type's canonical spelling.
+    pub name: alloc::string::String,
+    /// A hash over the assemblies that declare the types which the spelling names: two assemblies can each
+    /// declare a type of one name, and those are two types.
+    pub declared_in: u32,
+    /// The region's size in bytes. No word of it is reserved.
+    pub region_bytes: u32,
+    /// Root entries, as [`AssemblyStatics::roots`] has them, counted from the region's first word.
+    pub roots: Vec<u16>,
+}
+
+impl ConstructedRegion {
+    /// The RAM region symbol the linker defines (`__lamella_typestatics_<hash>.<spelling>`).
+    #[must_use]
+    pub fn region_symbol(&self) -> alloc::string::String {
+        self.symbol(lamella_elf::TYPE_STATICS_PREFIX)
+    }
+
+    /// The region's mode-2 record's data symbol (`__lamella_smtype_<hash>.<spelling>`).
+    #[must_use]
+    pub fn record_symbol(&self) -> alloc::string::String {
+        self.symbol(lamella_elf::STACKMAP_TYPE_STATICS_PREFIX)
+    }
+
+    fn symbol(&self, prefix: &str) -> alloc::string::String {
+        alloc::format!("{prefix}{:08x}.{}", self.declared_in, self.name)
+    }
+}
+
+/// The bit in a statics relocation's payload, in both backends' encodings, that says it names a constructed
+/// type's region: the bits below are the type's place in [`AssemblyStatics::constructed`]. A payload without
+/// it is 0 for the assembly's own region, and an ordinal and one for a reference's.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) const TYPE_STATICS_PAYLOAD: u32 = 0x0080_0000;
+
+/// The place of a constructed type in [`AssemblyStatics::constructed`], from a statics relocation's payload,
+/// or `None` for an assembly's region.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) fn type_statics_place(payload: u32) -> Option<u16> {
+    (payload & TYPE_STATICS_PAYLOAD != 0).then_some(payload as u16)
+}
+
+/// The constructed types' regions that one object's code names, with the names of their symbols. Both backends
+/// lay the same symbols and records from it.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) struct NamedTypeRegions<'s> {
+    named: Vec<NamedTypeRegion<'s>>,
+}
+
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+struct NamedTypeRegion<'s> {
+    place: u16,
+    region: &'s ConstructedRegion,
+    symbol: alloc::string::String,
+    record: alloc::string::String,
+}
+
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+impl<'s> NamedTypeRegions<'s> {
+    /// The regions at `places` in `statics`' list, each once and in the list's order.
+    pub(crate) fn new(
+        statics: Option<&'s AssemblyStatics>,
+        places: impl Iterator<Item = u16>,
+    ) -> NamedTypeRegions<'s> {
+        let places: alloc::collections::BTreeSet<u16> = places.collect();
+        let named = places
+            .into_iter()
+            .map(|place| {
+                let region = statics
+                    .and_then(|statics| statics.constructed.get(usize::from(place)))
+                    .expect("the build lists each constructed type whose statics its code names");
+                NamedTypeRegion {
+                    place,
+                    region,
+                    symbol: region.region_symbol(),
+                    record: region.record_symbol(),
+                }
+            })
+            .collect();
+        NamedTypeRegions { named }
+    }
+
+    /// Adds each region to `symbols`, undefined and with its size, for the link to lay. The answer has each
+    /// region's symbol by its place.
+    pub(crate) fn add_symbols<'n>(
+        &'n self,
+        symbols: &mut Vec<lamella_elf::Symbol<'n>>,
+    ) -> alloc::collections::BTreeMap<u16, u32> {
+        let mut index = alloc::collections::BTreeMap::new();
+        for named in &self.named {
+            index.insert(named.place, symbols.len() as u32);
+            symbols.push(lamella_elf::Symbol {
+                name: &named.symbol,
+                value: 0,
+                size: named.region.region_bytes,
+                binding: lamella_elf::Binding::Global,
+                kind: lamella_elf::SymbolType::NoType,
+                section: lamella_elf::SymbolSection::Undefined,
+            });
+        }
+        index
+    }
+
+    /// Appends the GLOBAL-roots record of each region that holds a reference: the record of an assembly's own
+    /// region, under a name that the link knows it by. `regions` is [`Self::add_symbols`]' answer and
+    /// `absolute` the relocation that writes the region's address. Every object that names the region has the
+    /// same record, so each is weak and the link takes one.
+    pub(crate) fn add_records<'n>(
+        &'n self,
+        regions: &alloc::collections::BTreeMap<u16, u32>,
+        absolute: u32,
+        text: &mut Vec<u8>,
+        symbols: &mut Vec<lamella_elf::Symbol<'n>>,
+        relocations: &mut Vec<lamella_elf::Relocation>,
+    ) {
+        for named in self.named.iter().filter(|named| !named.region.roots.is_empty()) {
+            while !text.len().is_multiple_of(4) {
+                text.push(0);
+            }
+            let offset = text.len() as u32;
+            let region = named.region;
+            encode_stackmap_record(text, 0, region.region_bytes, STACKMAP_MODE_STATICS, 0, 0, &region.roots);
+            symbols.push(lamella_elf::Symbol {
+                name: &named.record,
+                value: offset,
+                size: text.len() as u32 - offset,
+                binding: lamella_elf::Binding::Weak,
+                kind: lamella_elf::SymbolType::NoType,
+                section: lamella_elf::SymbolSection::Text,
+            });
+            relocations.push(lamella_elf::Relocation {
+                offset,
+                symbol: regions[&named.place],
+                kind: absolute,
+                addend: 0,
+            });
+        }
+    }
+}
+
+/// How far into a static region a root's 14 bits reach, in bytes.
+pub const STATICS_RECORD_REACH: u32 = 0x4000 * 4;
 
 impl AssemblyStatics {
     /// The RAM region symbol the linker defines (`__lamella_statics_<suffix>`).

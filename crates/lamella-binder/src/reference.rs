@@ -1,7 +1,7 @@
 //! Loading a reference assembly's types into the binder's [`Model`].
 
 use crate::bound::integer_literal;
-use crate::declaration::real_constant;
+use crate::declaration::{qualified_type_name, real_constant, source_type_names};
 use crate::special::SpecialType;
 use crate::symbols::{
     TypeParameterConstraints,
@@ -11,13 +11,14 @@ use crate::symbols::{
 use crate::types::{TypeParameterOwner, TypeParameterSymbol, TypeSymbol};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
 use alloc::vec::Vec;
 use lamella_metadata::flags::{
     method_is_abstract, method_is_final, method_is_newslot, method_is_static, method_is_virtual,
 };
 use lamella_metadata::tables::table;
 use lamella_metadata::{Assembly, ConstantValue, SigType, TypeName};
-use lamella_syntax::ast::Literal;
+use lamella_syntax::ast::{CompilationUnit, Literal};
 
 /// The attribute that carries `required` (C# 11) across an assembly boundary. There is no
 /// FieldAttributes or PropertyAttributes bit for `required` -- this attribute IS the encoding, so a
@@ -39,7 +40,307 @@ pub fn load_references(references: &[Assembly], compiling_assembly: &str) -> Mod
     for reference in references {
         load_assembly(&mut model, reference, compiling_assembly);
     }
+    model.buffer_element_assembly = buffer_element_identity(&model, references);
     model
+}
+
+/// Each assembly contributes its own definitions. A private prefix can
+/// distinguish some or all of them from other definitions with the same name.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReferenceRoot {
+    pub(crate) assemblies: BTreeMap<Box<str>, Option<Box<str>>>,
+}
+
+#[derive(Default)]
+struct Bindings<'a> {
+    global: bool,
+    aliases: BTreeSet<&'a str>,
+}
+
+struct PrivateScope {
+    prefix: Box<str>,
+    // An alias-only reference keeps every type under the prefix. An
+    // ordinary reference with an alias needs it only for these names.
+    collisions: Option<BTreeSet<String>>,
+}
+
+impl PrivateScope {
+    fn includes(&self, full_name: impl FnOnce() -> String) -> bool {
+        self.collisions.as_ref().is_none_or(|names| {
+            let full = full_name();
+            // A nested type uses its enclosing type's key as its namespace.
+            names.contains(&full) || full.match_indices('.').any(|(i, _)| names.contains(&full[..i]))
+        })
+    }
+}
+
+// Count each image once, regardless of the number of aliases for it.
+// Generic arity belongs to the name (ECMA-334 4th ed 10.3, Declarations).
+fn imported_name_collisions(
+    references: &[Assembly],
+    bindings: &BTreeMap<usize, Bindings<'_>>,
+    units: &[CompilationUnit],
+) -> BTreeMap<usize, BTreeSet<String>> {
+    let mut collisions = BTreeMap::<usize, BTreeSet<String>>::new();
+    if !bindings.values().any(|b| b.global && b.aliases.iter().any(|&alias| alias != "global")) {
+        return collisions;
+    }
+    let source = source_type_names(units);
+    let mut seen = BTreeMap::new();
+    for (&index, binding) in bindings {
+        if !binding.global {
+            continue;
+        }
+        let assembly = &references[index];
+        for ty in assembly.type_defs() {
+            let Some(TypeName { namespace, name }) = ty.name() else { continue };
+            if name == "<Module>" {
+                continue;
+            }
+            let enclosing = ty.is_nested().then(|| enclosing_full_name(&ty)).flatten();
+            let full = qualified_type_name(enclosing.as_deref().unwrap_or(namespace), name);
+            if let Some(other) = seen.insert(full.clone(), index) {
+                collisions.entry(other).or_default().insert(full.clone());
+            } else if !source.contains(&full) {
+                continue;
+            }
+            collisions.entry(index).or_default().insert(full);
+        }
+    }
+    collisions
+}
+
+fn reference_bindings<'a>(
+    references: &[Assembly],
+    aliases: &[Option<&'a str>],
+) -> BTreeMap<usize, Bindings<'a>> {
+    let mut images = BTreeMap::new();
+    let mut bindings = BTreeMap::<usize, Bindings<'_>>::new();
+    for (index, assembly) in references.iter().enumerate() {
+        let first = if let Some(name) = assembly.assembly_name() {
+            let identity = (name, assembly.assembly_version(), assembly.assembly_culture(), assembly.assembly_public_key());
+            *images.entry(identity).or_insert(index)
+        } else {
+            index
+        };
+        let binding = bindings.entry(first).or_default();
+        let alias = aliases.get(index).copied().flatten();
+        binding.global |= matches!(alias, None | Some("global"));
+        if let Some(alias) = alias {
+            binding.aliases.insert(alias);
+        }
+    }
+    bindings
+}
+
+/// Check the identities before the binder and image writer use simple names
+/// as keys. Distinct versions of an assembly can require separate references
+/// (ECMA-335 1st ed II.6.3, Referencing Assemblies). An alias on an unrelated
+/// assembly leaves ordinary references alone.
+#[must_use]
+pub fn aliased_reference_conflicts(
+    references: &[Assembly],
+    aliases: &[Option<&str>],
+    version: lamella_syntax::version::LanguageVersion,
+) -> Vec<crate::Diagnostic> {
+    use crate::DiagnosticKind;
+    use lamella_syntax::span::Span;
+
+    if !aliases.iter().flatten().any(|&name| name != "global") {
+        return Vec::new();
+    }
+    #[derive(Default)]
+    struct ReferenceCounts {
+        total: usize,
+        unsigned: usize,
+        aliased: bool,
+        unsigned_alias: bool,
+    }
+    let mut groups = BTreeMap::<_, ReferenceCounts>::new();
+    for (index, binding) in reference_bindings(references, aliases) {
+        let assembly = &references[index];
+        let Some(name) = assembly.assembly_name() else { continue };
+        let counts = groups.entry(name).or_default();
+        let aliased = binding.aliases.iter().any(|&alias| alias != "global");
+        counts.total += 1;
+        counts.aliased |= aliased;
+        if assembly.assembly_public_key().is_empty() {
+            counts.unsigned += 1;
+            counts.unsigned_alias |= aliased;
+        }
+    }
+    let mut diagnostics = Vec::new();
+    for (name, counts) in groups {
+        if counts.total < 2 || !counts.aliased {
+            continue;
+        }
+        let kind = if counts.unsigned >= 2 && counts.unsigned_alias {
+            DiagnosticKind::UnsignedAssemblyConflict(name.into())
+        } else {
+            DiagnosticKind::FeatureNotInThisBuild {
+                feature: alloc::format!("aliased references to distinct assemblies named {name}").into(),
+                permitted_by: version,
+                instead: None,
+            }
+        };
+        diagnostics.push(crate::Diagnostic::new(kind, Span::empty_at(0)));
+    }
+    diagnostics
+}
+
+/// Loads each image once, even when several options name it. An extern
+/// directive introduces a name for an external namespace (ECMA-334 4th ed
+/// 16.3, Extern alias directives). References without aliases and those with
+/// the explicit alias `global` also participate in ordinary lookup.
+#[must_use]
+pub fn load_scoped_references(
+    references: &[Assembly],
+    compiling_assembly: &str,
+    aliases: &[Option<&str>],
+    units: &[CompilationUnit],
+) -> Model {
+    let bindings = reference_bindings(references, aliases);
+
+    // Declarations in distinct programs can share a name (ECMA-334 4th ed
+    // 10.3, Declarations). A private first component keeps their keys distinct
+    // and cannot be mistaken for a C# identifier. Build the whole index before
+    // loading any signatures because a dependency can follow its caller.
+    let mut model = Model::new();
+    let mut private = BTreeMap::new();
+    let mut conflicts = imported_name_collisions(references, &bindings, units);
+    for (&index, binding) in &bindings {
+        let name = references[index].assembly_name().unwrap_or_default();
+        let collisions = conflicts.remove(&index);
+        let mixed = collisions.is_some() && binding.aliases.iter().any(|&alias| alias != "global");
+        let prefix: Option<Box<str>> = (!binding.global || mixed).then(|| alloc::format!("<ref:{index}>").into());
+        if let Some(prefix) = &prefix {
+            private.insert(name, PrivateScope { prefix: prefix.clone(), collisions });
+        }
+        for &alias in &binding.aliases {
+            let root = model.reference_roots.entry(alias.into()).or_default();
+            root.assemblies.insert(name.into(), prefix.clone());
+        }
+    }
+    for index in bindings.into_keys() {
+        model.references = index;
+        load_assembly_in_scope(&mut model, &references[index], compiling_assembly, &private);
+    }
+    model.references = references.len();
+    model.buffer_element_assembly = buffer_element_identity(&model, references);
+    model
+}
+
+pub(crate) fn is_scoped_namespace(namespace: &str) -> bool {
+    namespace.starts_with("<ref:")
+}
+
+/// Returns the metadata namespace when lookup added a private assembly key.
+/// For a nested type the namespace slot holds its enclosing type's full name.
+#[must_use]
+pub fn unscoped_namespace(namespace: &str) -> Option<&str> {
+    is_scoped_namespace(namespace).then(|| namespace.split_once('.').map_or("", |(_, path)| path))
+}
+
+/// Removes the private assembly keys, `<ref:` and a number and `>`, from a name or
+/// a message that is about to leave the compiler. Only lookup uses them.
+#[must_use]
+pub fn without_private_keys(text: String) -> String {
+    let mut rest = text.as_str();
+    if !rest.contains("<ref:") {
+        return text;
+    }
+    let mut out = String::with_capacity(rest.len());
+    while let Some((before, key)) = rest.split_once("<ref:") {
+        out.push_str(before);
+        rest = match key.split_once('>') {
+            Some((number, after)) if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => {
+                after.strip_prefix('.').unwrap_or(after)
+            }
+            _ => {
+                out.push_str("<ref:");
+                key
+            }
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+// A reference names a type by its full name and resolution scope (ECMA-335
+// 1st ed II.7.3, References to User-defined Types (<typeReference>)).
+// Follow the enclosing types to find the assembly of a nested type. Limit
+// the walk so a cycle in malformed metadata cannot keep it running.
+fn signature_owner<'a>(assembly: &Assembly<'a>, mut token: Token) -> Option<&'a str> {
+    for _ in 0..assembly.tables().row_count(table::TYPE_REF) {
+        if token.table() != table::TYPE_REF {
+            break;
+        }
+        token = assembly.type_ref(token.row())?.resolution_scope();
+    }
+    match token.table() {
+        table::ASSEMBLY_REF => assembly.assembly_ref(token.row())?.name(),
+        table::TYPE_DEF | table::MODULE | table::MODULE_REF => assembly.assembly_name(),
+        _ => None,
+    }
+}
+
+// Resolve each occurrence separately. Two parameters of one method can
+// have the same full name and refer to different assemblies.
+fn scope_signature_type(ty: &mut TypeSymbol, private: &BTreeMap<&str, PrivateScope>) {
+    let (parts, arity) = match ty {
+        TypeSymbol::Named(parts) => (parts, None),
+        TypeSymbol::Instantiation { definition, arguments } => {
+            for argument in arguments.iter_mut() {
+                scope_signature_type(argument, private);
+            }
+            (definition, Some(arguments.len()))
+        }
+        TypeSymbol::Array { element, .. } | TypeSymbol::ByRef(element) | TypeSymbol::Pointer(element) => {
+            return scope_signature_type(element, private);
+        }
+        _ => return,
+    };
+    let Some(owner) = parts.first().and_then(|part| part.strip_prefix('\0')) else { return };
+    if let Some(scope) = private.get(owner)
+        && scope.includes(|| {
+            let definition = &parts[1..];
+            if let Some(arity) = arity {
+                let name = crate::symbols::definition_metadata_name(definition, arity);
+                qualified_type_name(&definition[..definition.len() - 1].join("."), &name)
+            } else {
+                definition.join(".")
+            }
+        })
+    {
+        parts[0] = scope.prefix.clone();
+    } else {
+        let mut ordinary = core::mem::take(parts).into_vec();
+        ordinary.remove(0);
+        *parts = ordinary.into();
+    }
+}
+
+/// An attribute can include the assembly identity in a type argument
+/// (ECMA-335 1st ed II.22.3, Custom Attributes). Qualify the buffer element
+/// type with the core library that supplies the primitive types so a reader
+/// can distinguish that version from others.
+fn buffer_element_identity(model: &Model, references: &[Assembly]) -> Option<(Box<str>, Box<str>)> {
+    use core::fmt::Write;
+    let name = model.get("System", "Object")?.assembly.as_deref()?;
+    let core = references.iter().rev().find(|r| r.assembly_name() == Some(name))?;
+    let (major, minor, build, revision) = core.assembly_version();
+    let culture = core.assembly_culture().filter(|s| !s.is_empty()).unwrap_or("neutral");
+    let mut full = alloc::format!("{name}, Version={major}.{minor}.{build}.{revision}, Culture={culture}");
+    let key = core.assembly_public_key();
+    if key.is_empty() {
+        full.push_str(", PublicKeyToken=null");
+    } else {
+        full.push_str(", PublicKey=");
+        for byte in key {
+            write!(full, "{byte:02x}").ok()?;
+        }
+    }
+    Some((name.into(), full.into()))
 }
 
 /// Adds every type defined in `assembly` to `model`, as they are VISIBLE to an assembly named
@@ -50,6 +351,16 @@ pub fn load_references(references: &[Assembly], compiling_assembly: &str) -> Mod
 /// the reference can grant it the `internal` half. Pass `""` where there is no output assembly
 /// (a diagnostics-only bind): no friend declaration can match it, which is the strict answer.
 pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly: &str) {
+    load_assembly_in_scope(model, assembly, compiling_assembly, &BTreeMap::new());
+}
+
+fn load_assembly_in_scope(
+    model: &mut Model,
+    assembly: &Assembly,
+    compiling_assembly: &str,
+    private: &BTreeMap<&str, PrivateScope>,
+) {
+    let scope = assembly.assembly_name().and_then(|name| private.get(name));
     let reference = model.references;
     model.references += 1;
     let internals_visible = !compiling_assembly.is_empty()
@@ -75,7 +386,7 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
         "IsByRefLikeAttribute",
     );
     let (mut attribute_classes, mut obsolete) = attribute_class_metadata(assembly, &by_ref_like);
-    let readonly = assembly.tokens_with_attribute("System.Runtime.CompilerServices", "IsReadOnlyAttribute");
+    let markers = imported_method_markers(assembly);
     let constants = assembly.constants();
     let decimal_constants = decimal_field_constants(assembly);
     let tuple_names = tuple_names(assembly);
@@ -105,7 +416,7 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
             &required_members,
             &sets_required,
             &by_ref_like,
-            &readonly,
+            &markers,
             &constants,
             &decimal_constants,
             &tuple_names,
@@ -133,6 +444,20 @@ pub fn load_assembly(model: &mut Model, assembly: &Assembly, compiling_assembly:
                     .collect();
                 info.type_parameters = own_parameters;
             }
+            if let Some(scope) = scope
+                && scope.includes(|| qualified_type_name(&info.namespace, &info.name))
+            {
+                let prefix = &scope.prefix;
+                info.namespace = if info.namespace.is_empty() {
+                    prefix.clone()
+                } else {
+                    alloc::format!("{prefix}.{}", info.namespace).into()
+                };
+                if info.enclosing.is_some() {
+                    info.enclosing = Some(info.namespace.clone());
+                }
+            }
+            crate::symbols::map_imported_types(&mut info, |ty| scope_signature_type(ty, private));
             model.insert(info);
         }
     }
@@ -356,6 +681,28 @@ fn import_obsolete_named(
     }
 }
 
+fn record_imported_readonly(info: &mut TypeInfo, method: &MethodSymbol, receiver: bool) {
+    let member = crate::symbols::ReadOnlyMember {
+        receiver,
+        result: matches!(method.return_type, TypeSymbol::ByRef(_))
+            && method.return_required_modifiers.contains(
+                &named_symbol("System.Runtime.InteropServices", "InAttribute"),
+            ),
+    };
+    if (member.receiver || member.result) && method.is_accessor && method.parameters.is_empty()
+        && let Some(name) = method.name.strip_prefix("get_")
+        && let Some(index) = info.properties.iter().position(|p| &*p.name == name)
+    {
+        info.record_readonly_property(index, member, false);
+    } else if receiver && method.is_accessor && method.parameters.len() == 1
+        && let Some(name) = method.name.strip_prefix("set_")
+        && let Some(index) = info.properties.iter().position(|p| &*p.name == name)
+    {
+        info.record_readonly_property(index, Default::default(), true);
+    }
+    info.record_readonly_method(member);
+}
+
 fn type_info(
     assembly: &Assembly,
     type_def: &lamella_metadata::TypeDef,
@@ -368,7 +715,7 @@ fn type_info(
     required_members: &BTreeSet<lamella_token::Token>,
     sets_required: &BTreeSet<lamella_token::Token>,
     by_ref_like: &BTreeSet<lamella_token::Token>,
-    readonly: &BTreeSet<Token>,
+    markers: &ImportedMethodMarkers,
     constants: &BTreeMap<lamella_token::Token, ConstantValue>,
     decimal_constants: &BTreeMap<Token, Literal>,
     tuple_names: &TupleNames,
@@ -425,7 +772,9 @@ fn type_info(
     info.is_sealed = type_def.is_sealed();
     info.is_abstract = type_def.is_abstract();
     info.is_by_ref_like = by_ref_like.contains(&type_def.token());
+    info.readonly.is_struct = kind == TypeKind::Struct && markers.readonly.contains(&type_def.token());
     info.accessibility = type_visibility(type_def.flags());
+    info.is_private_protected = type_def.flags() & 0x0000_0007 == 0x0000_0006;
     info.enclosing = enclosing;
     info.assembly = assembly.assembly_name().map(Box::from);
     if let Some(base) = base {
@@ -568,11 +917,14 @@ fn type_info(
                     named(sigtype_to_symbol(assembly, parameter, &method_own_parameters, own_parameters), index + 1)
                 })
                 .collect(),
-            parameter_info: imported_parameter_info(
+            parameter_info: imported_method_parameters(
                 &method,
-                signature.parameters.len(),
+                &signature,
                 constants,
-                readonly,
+                markers,
+                type_def,
+                own_parameters,
+                param_array,
             ),
             is_static: !signature.has_this,
             is_params: method
@@ -688,10 +1040,84 @@ fn type_info(
             if let Some(value) = obsolete.remove(&method.token()) {
                 info.obsolete.push((ObsoleteTarget::Method(info.methods.len()), value));
             }
+            record_imported_readonly(&mut info, &symbol, markers.readonly.contains(&method.token()));
             info.methods.push(symbol);
         }
     }
+    record_imported_modifiers(&mut info);
     Some(info)
+}
+
+fn record_imported_modifiers(info: &mut TypeInfo) {
+    info.is_static_class = info.kind == TypeKind::Class && info.is_abstract && info.is_sealed;
+}
+
+/// Each set belongs to one assembly. A token includes its table, so a method
+/// and a type can share a row number without sharing their attributes.
+struct ImportedMethodMarkers {
+    readonly: BTreeSet<Token>,
+    extensions: BTreeSet<Token>,
+}
+
+fn imported_method_markers(assembly: &Assembly) -> ImportedMethodMarkers {
+    let namespace = "System.Runtime.CompilerServices";
+    ImportedMethodMarkers {
+        readonly: assembly.tokens_with_attribute(namespace, "IsReadOnlyAttribute"),
+        extensions: assembly.tokens_with_attribute(namespace, "ExtensionAttribute"),
+    }
+}
+
+/// The first parameter of an extension method supplies the receiver
+/// (C# 3.0 spec, 10.6.9, Extension methods). Check the markers on the
+/// declaring type and the method even if the assembly has no marker.
+fn imported_method_parameters(
+    method: &lamella_metadata::Method,
+    signature: &lamella_metadata::MethodSig,
+    constants: &BTreeMap<Token, ConstantValue>,
+    markers: &ImportedMethodMarkers,
+    type_def: &lamella_metadata::TypeDef,
+    own_parameters: &[TypeParameterSymbol],
+    param_array: &BTreeSet<u32>,
+) -> Vec<crate::symbols::ParameterInfo> {
+    use crate::symbols::{ParameterInfo, ParameterMode};
+    let count = signature.parameters.len();
+    let mut info = imported_parameter_info(method, count, constants, &markers.readonly);
+    if !markers.extensions.contains(&method.token())
+        || !markers.extensions.contains(&type_def.token())
+        || !method.is_static()
+        || signature.has_this
+        || signature.explicit_this
+        || !own_parameters.is_empty()
+        || type_def.is_nested()
+        || type_def.is_interface()
+    {
+        return info;
+    }
+    let Some(receiver) = signature.parameters.first() else {
+        return info;
+    };
+    if matches!(receiver, SigType::Pointer(_))
+        || method
+            .params()
+            .any(|p| p.sequence() == 1 && param_array.contains(&p.token().row()))
+    {
+        return info;
+    }
+    // The signature supplies the receiver type (ECMA-335 1st ed II.22.2.1,
+    // MethodDefSig). Its Param row can be absent or have no name (II.21.30,
+    // Param : 0x08).
+    info.resize_with(count, || {
+        ParameterInfo::required("".into(), ParameterMode::Value)
+    });
+    let first = &mut info[0];
+    first.mode = match (receiver, first.mode) {
+        (SigType::ByRef(_), ParameterMode::Out) => return info,
+        (SigType::ByRef(_), ParameterMode::In) => ParameterMode::In,
+        (SigType::ByRef(_), _) => ParameterMode::Ref,
+        _ => ParameterMode::Value,
+    };
+    first.is_receiver = true;
+    info
 }
 
 /// Maps a referenced member's access flags (the low 3 bits) to an accessibility, over the full
@@ -743,10 +1169,9 @@ fn imported_parameter_info(
             slot.mode = ParameterMode::In;
             any = true;
         }
-        if let Some(value) = constants.get(&param.token()).cloned()
-            && let Some(literal) = constant_to_literal(value)
-        {
-            slot.default = Some(literal);
+        if let Some(value) = constants.get(&param.token()).cloned() {
+            slot.default_type = integer_constant_type(&value);
+            slot.default = constant_to_literal(value);
             any = true;
         }
     }
@@ -885,6 +1310,22 @@ fn constant_to_literal(value: ConstantValue) -> Option<Literal> {
         ConstantValue::R8(f) => real_constant(f, RealSuffix::Double),
         ConstantValue::String(units) => Literal::String(units.into_boxed_slice()),
         ConstantValue::Null => Literal::Null,
+    })
+}
+
+/// The integer type that a constant's row states (ECMA-335 1st ed II.21.9, Constant). A literal of
+/// any other type shows its own.
+fn integer_constant_type(value: &ConstantValue) -> Option<SpecialType> {
+    Some(match value {
+        ConstantValue::I1(_) => SpecialType::SByte,
+        ConstantValue::U1(_) => SpecialType::Byte,
+        ConstantValue::I2(_) => SpecialType::Int16,
+        ConstantValue::U2(_) => SpecialType::UInt16,
+        ConstantValue::I4(_) => SpecialType::Int32,
+        ConstantValue::U4(_) => SpecialType::UInt32,
+        ConstantValue::I8(_) => SpecialType::Int64,
+        ConstantValue::U8(_) => SpecialType::UInt64,
+        _ => return None,
     })
 }
 
@@ -1037,10 +1478,28 @@ fn token_type_symbol(assembly: &Assembly, token: Token) -> TypeSymbol {
     let Some((namespace, name)) = assembly.type_token_full_name(token) else {
         return TypeSymbol::Error;
     };
-    match special_for_named(&namespace, &name) {
-        Some(special) => TypeSymbol::Special(special),
-        None => named_symbol(&namespace, &name),
+    if let Some(special) = special_for_named(&namespace, &name) {
+        return TypeSymbol::Special(special);
     }
+    // The importer recognizes these runtime types before it publishes a
+    // declaration. Keep their canonical spelling for those checks.
+    if (namespace == "System" && (matches!(name.as_str(),
+        "ValueType" | "Enum" | "Delegate" | "MulticastDelegate") || name.starts_with("ValueTuple`")))
+        || (namespace == "System.Runtime.CompilerServices" && name == "IsExternalInit")
+        || (namespace == "System.Runtime.InteropServices" && name == "InAttribute")
+    {
+        return named_symbol(&namespace, &name);
+    }
+    // A temporary first component carries the owner until the model can
+    // select its namespace. The null character distinguishes it from any
+    // component read from the metadata string heap.
+    let mut parts = Vec::new();
+    if let Some(owner) = signature_owner(assembly, token) {
+        parts.push(alloc::format!("\0{owner}").into_boxed_str());
+    }
+    parts.extend(namespace.split('.').filter(|part| !part.is_empty()).map(Box::from));
+    parts.push(name.into_boxed_str());
+    TypeSymbol::Named(parts.into())
 }
 
 /// The [`SpecialType`] of a core BCL type named `System.<name>` (`Object`, `String`,

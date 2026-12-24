@@ -22,6 +22,7 @@ use lamella_cil_runtime::{MethodId, Module, TypeId};
 use lamella_metadata::{Method, MethodSig, SigType, TypeDef};
 use lamella_token::Token;
 
+use super::super::{relink_one, GenericBaseHeir};
 use super::{
     implemented_member, instantiation_of_spec, substituted_sig_key, DefMethod, DefinitionSource, Emitted, ExplicitIndex,
     ImplementedMember, Instantiation, SameNames, TypeNameIndex, TYPE_DEF, TYPE_SPEC,
@@ -58,6 +59,81 @@ pub(super) struct Hierarchy<'a, 'pe> {
     pub(super) emitted: &'a [(usize, Emitted)],
     pub(super) definition_methods: &'a BTreeMap<(usize, u32), Vec<DefMethod<'pe>>>,
     pub(super) same_names: &'a SameNames<'a, 'pe>,
+    /// The constructed base of each declared class that has one ([`constructed_bases`]).
+    pub(super) bases: &'a BTreeMap<TypeId, TypeId>,
+}
+
+/// The plain classes that stand below a constructed type, as `Low` does in `class Low : Base<int>`.
+///
+/// Such a class was laid out before `Base<int>` existed, and the loader lays it out again when the lowering is
+/// over. A constructed type can stand below it in turn, `Lowest<string>` in `class Lowest<T> : Low`, and takes
+/// its fields and its virtual methods from it, so there it is laid out again before that.
+pub(super) struct PlainHeirs<'a, 'pe> {
+    pub(super) heirs: &'a [GenericBaseHeir<'pe>],
+    pub(super) bases: &'a BTreeMap<TypeId, TypeId>,
+}
+
+impl PlainHeirs<'_, '_> {
+    /// The classes from `type_id` up to the constructed type above them, `type_id` first, each with its base.
+    /// Empty when `type_id` is no such class.
+    fn line(&self, module: &Module, type_id: TypeId) -> Vec<(&GenericBaseHeir<'_>, TypeId)> {
+        let mut line = Vec::new();
+        let mut at = type_id;
+        while line.len() < self.heirs.len() {
+            let heir = self.heirs.iter().find(|heir| heir.type_id == at);
+            let base = self.bases.get(&at).copied().or_else(|| module.type_base(at));
+            let (Some(heir), Some(base)) = (heir, base) else {
+                break;
+            };
+            line.push((heir, base));
+            at = base;
+        }
+        line
+    }
+
+    /// The type that `base` takes its fields and its virtual methods from in the end: the constructed type above
+    /// the plain classes that begin at `base`, or `base` itself.
+    pub(super) fn above(&self, module: &Module, base: TypeId) -> TypeId {
+        self.line(module, base).last().map_or(base, |&(_, above)| above)
+    }
+
+    /// Lays the plain classes from `base` up to a constructed type out again, the highest first, from what the
+    /// constructed type has by now.
+    pub(super) fn lay_out(&self, module: &mut Module, base: TypeId) {
+        for (heir, above) in self.line(module, base).into_iter().rev() {
+            relink_one(module, heir, above);
+        }
+    }
+}
+
+/// The constructed base of each declared class that has one, which the module is told only after the lowering.
+pub(super) fn constructed_bases(
+    sources: &[DefinitionSource<'_>],
+    instantiations: &[Instantiation],
+    emitted: &[(usize, Emitted)],
+    same_names: &SameNames<'_, '_>,
+) -> BTreeMap<TypeId, TypeId> {
+    let mut bases = BTreeMap::new();
+    if emitted.is_empty() {
+        return bases;
+    }
+    for (position, source) in sources.iter().enumerate() {
+        let Some(offset) = source.type_offset else {
+            continue;
+        };
+        for (row, type_def) in source.assembly.type_defs().enumerate() {
+            let extends = type_def.extends();
+            if extends.table() != TYPE_SPEC {
+                continue;
+            }
+            let base =
+                instantiation_of_spec(position, sources, position, extends, &[], instantiations, emitted, same_names);
+            if let Some(base) = base {
+                bases.insert((offset + row) as TypeId, base);
+            }
+        }
+    }
+    bases
 }
 
 impl<'pe> Hierarchy<'_, 'pe> {
@@ -94,7 +170,6 @@ impl<'pe> Hierarchy<'_, 'pe> {
         }
 
         let declared = self.declared(module);
-        let bases = self.constructed_bases();
         let constructed: BTreeSet<TypeId> = self.emitted.iter().map(|(_, entry)| entry.type_id).collect();
         let mut of_metadata: BTreeMap<TypeId, Vec<(ImplementedMember, MethodId)>> = BTreeMap::new();
         for type_id in 0..module.type_count() as TypeId {
@@ -103,7 +178,7 @@ impl<'pe> Hierarchy<'_, 'pe> {
             while let Some(class) = current.filter(|&class| chain.iter().all(|nearer| nearer.type_id != class)) {
                 let metadata = declared.get(&class).and_then(|&at| Some((at, self.type_def(&at)?)));
                 chain.push(Class { type_id: class, metadata });
-                current = bases.get(&class).copied().or_else(|| module.type_base(class));
+                current = self.bases.get(&class).copied().or_else(|| module.type_base(class));
             }
 
             let mut explicitly: Vec<(ImplementedMember, usize)> = Vec::new();
@@ -193,35 +268,6 @@ impl<'pe> Hierarchy<'_, 'pe> {
             declared.insert(entry.type_id, made);
         }
         declared
-    }
-
-    /// The constructed base of each declared class that has one, which the module is told only after the lowering.
-    fn constructed_bases(&self) -> BTreeMap<TypeId, TypeId> {
-        let mut bases = BTreeMap::new();
-        for (position, source) in self.sources.iter().enumerate() {
-            let Some(offset) = source.type_offset else {
-                continue;
-            };
-            for (row, type_def) in source.assembly.type_defs().enumerate() {
-                if type_def.extends().table() != TYPE_SPEC {
-                    continue;
-                }
-                let base = instantiation_of_spec(
-                    position,
-                    self.sources,
-                    position,
-                    type_def.extends(),
-                    &[],
-                    self.instantiations,
-                    self.emitted,
-                    self.same_names,
-                );
-                if let Some(base) = base {
-                    bases.insert((offset + row) as TypeId, base);
-                }
-            }
-        }
-        bases
     }
 
     /// The members of declared interfaces that `class`, which is not a constructed type, implements explicitly.

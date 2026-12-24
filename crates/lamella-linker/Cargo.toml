@@ -10,11 +10,7 @@ publish = false
 
 [dependencies]
 lamella-elf = { path = "../lamella-elf" }
-# The HANDLE SPACE, for the instantiation cap: a generic instantiation's descriptor symbol is
-# identified by its handle's table byte, and that byte is allocated in `lamella-ir` because the
-# space is shared with every front end. A second copy of it here would be a second source of truth
-# for a frozen wire value, which is the one thing that must not exist -- and `lamella-ir` is a
-# LEAF, so the edge is cheap and cannot cycle.
+# It defines the handles by which the linker counts an image's generic types and methods.
 lamella-ir = { path = "../lamella-ir" }
 
 [lints]

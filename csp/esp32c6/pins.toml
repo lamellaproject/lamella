@@ -2,11 +2,14 @@
 # It lists only the cells a binding uses, not the datasheet's whole table.
 # Function ids are IO_MUX MCU_SEL values (F0..F4);
 # F0 is each pin's NATIVE function. GPIO<n> is the bank-less spelling.
+#
+# F1 is the pin's GPIO function on every pad, and the GPIO matrix joins that to any peripheral's signal.
+# So a row with F1 names the signal that a board joins to the pad, and any other pad could carry it.
 
 [table]
 kind = "pins"
 family = "esp32c6"
-sources = ["esp-idf v5.3 soc io_mux_reg.h (the IO_MUX function table)"]
+sources = ["esp-idf v5.3 soc io_mux_reg.h (the IO_MUX function table)", "ESP32-C6 TRM v1.2 ch 7 (IO MUX and GPIO Matrix)"]
 
 [[pins]]
 pin = "GPIO16"
@@ -21,3 +24,45 @@ function = "F0"
 instance = "uart0"
 signal = "rx"
 source = "io_mux_reg.h (GPIO17 function 0 = U0RXD)"
+
+[[pins]]
+pin = "GPIO18"
+function = "F1"
+instance = "spi2"
+signal = "cs"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO18): a chip select that the driver sets as a GPIO"
+
+[[pins]]
+pin = "GPIO19"
+function = "F1"
+instance = "spi2"
+signal = "mosi"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO19) and Table 7.11-1 (signal 65 is FSPID)"
+
+[[pins]]
+pin = "GPIO20"
+function = "F1"
+instance = "spi2"
+signal = "miso"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO20) and Table 7.11-1 (signal 64 is FSPIQ)"
+
+[[pins]]
+pin = "GPIO21"
+function = "F1"
+instance = "spi2"
+signal = "sck"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO21) and Table 7.11-1 (signal 63 is FSPICLK)"
+
+[[pins]]
+pin = "GPIO22"
+function = "F1"
+instance = "i2c0"
+signal = "scl"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO22) and Table 7.11-1 (signal 45 is I2CEXT0_SCL)"
+
+[[pins]]
+pin = "GPIO23"
+function = "F1"
+instance = "i2c0"
+signal = "sda"
+source = "TRM Table 7.12-1 (function 1 of this pad is GPIO23) and Table 7.11-1 (signal 46 is I2CEXT0_SDA)"

@@ -246,6 +246,18 @@ namespace Lamella.Hardware
             return created;
         }
 
+#if LAMELLA_SURFACE_THREADS
+        /// <summary>Takes the lock of a bus's <paramref name="driver"/> for a pin-change callback, which cannot wait for
+        /// the thread that holds it. <paramref name="bus"/> and <paramref name="busId"/> name the bus.</summary>
+        /// <exception cref="System.IO.IOException">A thread holds the lock.</exception>
+        internal static void EnterFromCallback(object driver, string bus, int busId)
+        {
+            if (!System.Threading.Monitor.IsEntered(driver) && System.Threading.Monitor.TryEnter(driver)) return;
+            throw new System.IO.IOException(bus + busId.ToString()
+                + " is in use by a thread that this callback has interrupted; do the transfer on a thread of the program");
+        }
+#endif
+
         /// <summary>I2C bus <paramref name="busId"/>'s driver, configured, or null where there is
         /// none. A bus not yet running is brought up at the rate its board bound, or
         /// <see cref="DefaultI2cBusHz"/> for a bus from the board's bus table.</summary>

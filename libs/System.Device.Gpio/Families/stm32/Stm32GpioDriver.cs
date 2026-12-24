@@ -113,6 +113,16 @@ internal sealed class Stm32GpioDriver : GpioDriver
         }
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && IsPinModeSupported(pinNumber, mode))
+        {
+            EnsurePortClocked(pinNumber / PinsPerPort);
+            Write(pinNumber, initialValue);
+        }
+        SetPinMode(pinNumber, mode);
+    }
+
     /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="pinNumber"/> names no pad of this
     /// part's package.</exception>
     protected internal override PinMode GetPinMode(int pinNumber)

@@ -1201,4 +1201,8 @@ pub enum StaticOwner {
     /// The region of the referenced assembly at this ordinal, in the build's reference order
     /// (the same ordering reference-owned type handles and descriptor qualifiers use).
     Reference(u8),
+    /// The static fields of the constructed type at this place in the build's list of them. Each constructed
+    /// type has a region of its own, which every object of a link that uses the type names, so the type has
+    /// one set of static fields in an image (ECMA-334 4th ed 25.1.4).
+    Constructed(u16),
 }

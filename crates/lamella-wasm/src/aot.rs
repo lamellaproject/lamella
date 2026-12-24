@@ -40,6 +40,12 @@ fn build_payload(cil: &[u8], target: &str, kind: &str) -> Vec<u8> {
     envelope(&json, &image)
 }
 
+/// What a class-library build is told of the board: the bus table alone. No board's flash size is known
+/// here, so no image is refused for its size: that is for the host that writes it.
+fn board_facts(buses: Option<&[u32]>) -> lamella_aot::build::BoardFacts<'_> {
+    lamella_aot::build::BoardFacts { buses, ..Default::default() }
+}
+
 /// Builds the payload the class-library ABI returns: the same envelope, its JSON
 /// `{ error, busTable }`. `error` is `null`, or the build's own sentence (what the command line
 /// prints for the same failure); `busTable` says whether a bus table was laid into the image.
@@ -74,7 +80,7 @@ fn build_linked_payload(
             libraries,
             archive,
             target,
-            board_buses,
+            board_facts(board_buses),
             kind,
         )
         .map_err(|e| format!("{e}")),
@@ -132,7 +138,7 @@ fn build_linked_debug_payload(
             libraries,
             archive,
             target,
-            board_buses,
+            board_facts(board_buses),
             kind,
         )
         .map_err(|e| format!("{e}"))?;

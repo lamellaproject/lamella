@@ -9,6 +9,8 @@ BOARD_VENDOR = "Espressif"
 # role handle is its role-id string; the runtime resolves role -> facts through FACTS
 # below, never through a surface-private enum.
 UART0 = "uart0"
+I2C0 = "i2c0"
+SPI2 = "spi2"
 
 CARRIER = {
     "kind": "native-usb",
@@ -35,6 +37,28 @@ FACTS = {
         "mcu_sel": 0,
         "sclk_hz": 40000000,
     },
+    "i2c0": {
+        "kind": "i2c",
+        "driver_family": "esp32c6-i2c",
+        "instance": "i2c0",
+        "base": 0x60004000,
+        "pcr_conf": 0x60096020,
+        "pcr_sclk_conf": 0x60096024,
+        "sda": 23,
+        "scl": 22,
+    },
+    "spi2": {
+        "kind": "spi",
+        "driver_family": "esp32c6-spi",
+        "instance": "spi2",
+        "base": 0x60081000,
+        "pcr_conf": 0x600960C0,
+        "pcr_clkm_conf": 0x600960C4,
+        "sck": 21,
+        "mosi": 19,
+        "miso": 20,
+        "module_hz": 40000000,
+    },
 }
 
 # The chip's instance map: every block this family places, with its base address and
@@ -48,6 +72,10 @@ INSTANCES = {
     "uart0": {"block": "uart", "base": 0x60000000},
     "pcr": {"block": "pcr", "base": 0x60096000},
     "io_mux": {"block": "io-mux", "base": 0x60090000},
+    "gpio": {"block": "gpio", "base": 0x60091000},
+    "i2c0": {"block": "i2c", "base": 0x60004000},
+    "spi2": {"block": "spi", "base": 0x60081000},
+    "systimer": {"block": "systimer", "base": 0x6000A000},
 }
 
 PLANS = {
@@ -58,6 +86,8 @@ PLANS = {
 # Emitted from this board's facts; each supported language states the same set in its
 # own idiom.
 DEVICES = {
+    "usb_dm": {"port_base": 0x60091000, "pin": 12, "bank": 0, "mask": 0x1000},
+    "usb_dp": {"port_base": 0x60091000, "pin": 13, "bank": 0, "mask": 0x2000},
 }
 
 # Memory regions the board fits. A region with a "controller" does not exist until

@@ -1,0 +1,149 @@
+# BLOCK layout: the ESP32-C6 I2C controller of the main system (I2C_EXT0), as a master. Offsets are
+# instance-base-relative; the instance's base lives in ../instances.toml. Its bus clock, its reset and
+# its function clock are in the PCR block (blocks/pcr.toml), and its two lines reach the pads through
+# the GPIO matrix.
+#
+# The low-power I2C controller is another block, with a smaller memory and registers of its own.
+
+[table]
+kind = "block"
+family = "esp32c6"
+block = "i2c"
+sources = ["ESP32-C6 TRM v1.2 ch 29 (I2C Controller)", "espressif/svd esp32c6.svd (bit positions)"]
+notes = [
+    "The registers live in the APB clock domain and the controller in the I2C_SCLK domain, so a configuration takes effect once CTR.CONF_UPGATE is written after it (29.4.5; Table 29.4-1 lists the registers).",
+    "I2C_SCLK has to run more than 20 times as fast as SCL (29.4.7, limit 1).",
+    "The rate: f_scl = f_sclk / (SCL_LOW_PERIOD + SCL_HIGH_PERIOD + SCL_WAIT_HIGH_PERIOD + 3 + SCL_FILTER_THRES), when SCL rises within SCL_WAIT_HIGH_PERIOD + 1 cycles (29.4.7).",
+    "A transfer is a list of commands in COMD0 to COMD7, run from COMD0 to a STOP or an END. An END holds SCL low, so that the program can refill the memories and the list and start again from COMD0 (29.4.9).",
+    "TX_RAM and RX_RAM are 32 bytes each. The address byte goes into the TX FIFO as data does (29.4.10).",
+    "The command codes are the TRM's (29.4.9 and Register 29.25). The SVD's text for COMD gives others, in which a read's code is this controller's STOP.",
+]
+
+[registers.SCL_LOW_PERIOD]
+offset = 0x0
+width = 32
+fields = { SCL_LOW_PERIOD = [0, 9] }
+notes = "tLOW = (SCL_LOW_PERIOD + 1) cycles of I2C_SCLK."
+
+[registers.CTR]
+offset = 0x4
+width = 32
+fields = { SDA_FORCE_OUT = [0, 1], SCL_FORCE_OUT = [1, 1], SAMPLE_SCL_LEVEL = [2, 1], RX_FULL_ACK_LEVEL = [3, 1], MS_MODE = [4, 1], TRANS_START = [5, 1], CLK_EN = [8, 1], ARBITRATION_EN = [9, 1], FSM_RST = [10, 1], CONF_UPGATE = [11, 1] }
+notes = "MS_MODE 1 = master. The two FORCE_OUT bits at 1 drive the lines directly, so the pads have to be open drain (29.4.6, way 1). TRANS_START, FSM_RST and CONF_UPGATE are written as 1 and act once."
+
+[registers.SR]
+offset = 0x8
+width = 32
+fields = { RESP_REC = [0, 1], ARB_LOST = [3, 1], BUS_BUSY = [4, 1], RXFIFO_CNT = [8, 6], TXFIFO_CNT = [18, 6] }
+notes = "RXFIFO_CNT = the bytes received and not yet read; TXFIFO_CNT = the bytes still to be sent (Register 29.18). The SVD's text has the two the other way round."
+
+[registers.TO]
+offset = 0xC
+width = 32
+fields = { TIME_OUT_VALUE = [0, 5], TIME_OUT_EN = [5, 1] }
+notes = "With TIME_OUT_EN, an SCL that keeps one level for more than 2^(TIME_OUT_VALUE + 1) - 1 cycles raises TIME_OUT and leaves the controller idle (29.4.8)."
+
+[registers.FIFO_CONF]
+offset = 0x18
+width = 32
+fields = { RXFIFO_WM_THRHD = [0, 5], TXFIFO_WM_THRHD = [5, 5], NONFIFO_EN = [10, 1], RX_FIFO_RST = [12, 1], TX_FIFO_RST = [13, 1], FIFO_PRT_EN = [14, 1] }
+notes = "The two resets are held: write 1, then 0."
+
+[registers.DATA]
+offset = 0x1C
+width = 32
+fields = { FIFO_RDATA = [0, 8] }
+notes = "In FIFO mode a write adds one byte to the TX FIFO, and a read takes one from the RX FIFO."
+
+[registers.INT_RAW]
+offset = 0x20
+width = 32
+fields = { END_DETECT = [3, 1], BYTE_TRANS_DONE = [4, 1], ARBITRATION_LOST = [5, 1], TRANS_COMPLETE = [7, 1], TIME_OUT = [8, 1], TRANS_START = [9, 1], NACK = [10, 1], SCL_ST_TO = [13, 1], SCL_MAIN_ST_TO = [14, 1] }
+notes = "TRANS_COMPLETE = the list reached its STOP; END_DETECT = it reached an END. NACK: a WRITE command met another acknowledge level than it expected, and the controller made the STOP itself (29.4.9)."
+
+[registers.INT_CLR]
+offset = 0x24
+width = 32
+fields = { ALL = [0, 18] }
+notes = "Writing 1 to a bit clears the same bit of INT_RAW."
+
+[registers.SDA_HOLD]
+offset = 0x30
+width = 32
+fields = { TIME = [0, 9] }
+notes = "tHD;DAT = (TIME + 1) cycles. Limit 2: 3 * f_sclk <= (TIME - 4) * f_apb."
+
+[registers.SDA_SAMPLE]
+offset = 0x34
+width = 32
+fields = { TIME = [0, 9] }
+notes = "The cycles from SCL's rise to the sample of SDA. Limit 4: between SCL_WAIT_HIGH_PERIOD and SCL_HIGH_PERIOD."
+
+[registers.SCL_HIGH_PERIOD]
+offset = 0x38
+width = 32
+fields = { SCL_HIGH_PERIOD = [0, 9], SCL_WAIT_HIGH_PERIOD = [9, 7] }
+notes = "tHIGH = (SCL_HIGH_PERIOD + 1) cycles, counted once SCL has risen, for which the controller allows SCL_WAIT_HIGH_PERIOD + 1 cycles."
+
+[registers.SCL_START_HOLD]
+offset = 0x40
+width = 32
+fields = { TIME = [0, 9] }
+notes = "tHD;STA = (TIME + 1) cycles."
+
+[registers.SCL_RSTART_SETUP]
+offset = 0x44
+width = 32
+fields = { TIME = [0, 9] }
+notes = "tSU;STA = (TIME + 1) cycles."
+
+[registers.SCL_STOP_HOLD]
+offset = 0x48
+width = 32
+fields = { TIME = [0, 9] }
+notes = "tBUF = (TIME + 1) cycles."
+
+[registers.SCL_STOP_SETUP]
+offset = 0x4C
+width = 32
+fields = { TIME = [0, 9] }
+notes = "tSU;STO = (TIME + 1) cycles."
+
+[registers.FILTER_CFG]
+offset = 0x50
+width = 32
+fields = { SCL_FILTER_THRES = [0, 4], SDA_FILTER_THRES = [4, 4], SCL_FILTER_EN = [8, 1], SDA_FILTER_EN = [9, 1] }
+notes = "A pulse shorter than the threshold, in cycles, is ignored."
+
+[registers.COMD0]
+offset = 0x58
+width = 32
+fields = { BYTE_NUM = [0, 8], ACK_CHECK_EN = [8, 1], ACK_EXP = [9, 1], ACK_VALUE = [10, 1], OP_CODE = [11, 3], DONE = [31, 1] }
+notes = "The first of eight command registers, a word apart (Figure 29.4-2). ACK_VALUE is the level this side answers a byte it reads with; ACK_EXP the level it expects for a byte it writes, checked when ACK_CHECK_EN is 1. The controller sets DONE when the command has run, and a new command is written with it at 0."
+
+[registers.SCL_ST_TIME_OUT]
+offset = 0x78
+width = 32
+fields = { SCL_ST_TO_I2C = [0, 5] }
+notes = "At most 23."
+
+[registers.SCL_MAIN_ST_TIME_OUT]
+offset = 0x7C
+width = 32
+fields = { SCL_MAIN_ST_TO_I2C = [0, 5] }
+notes = "At most 23."
+
+[registers.SCL_SP_CONF]
+offset = 0x80
+width = 32
+fields = { SCL_RST_SLV_EN = [0, 1], SCL_RST_SLV_NUM = [1, 5], SCL_PD_EN = [6, 1], SDA_PD_EN = [7, 1] }
+notes = "SCL_RST_SLV_EN sends SCL_RST_SLV_NUM clock pulses while the controller is idle, which frees an SDA that a device holds low (Register 29.16)."
+
+[constants]
+FIFO_DEPTH = 32
+COMMANDS = 8
+OP_WRITE = 1
+OP_STOP = 2
+OP_READ = 3
+OP_END = 4
+OP_RSTART = 6

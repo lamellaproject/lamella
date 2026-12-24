@@ -102,11 +102,29 @@ lamella-bsp-gen = { path = "../lamella-bsp-gen" }
 # The FAT backend (with mkfs) so the baked-deploy e2e test can mount a real RAM FatFs at /media/sd0 through
 # the StorageProvider seam, modeling a firmware-owned removable-card mount before program entry.
 lamella-fs-fat = { path = "../lamella-fs-fat", features = ["format"] }
+# The allocator a board's C# interpreter firmware runs the interpreter on, so a test can run a program on
+# a heap of a board's size and kind.
+lamella-heap = { path = "../lamella-heap" }
 
 # Measures how many images a repeatedly-served board retains, so it needs the path that serves
 # them. Declared rather than left to auto-discovery: without this, a build that does not select
 # `baked-image` still tries to compile the target and fails on imports that are gated out -- and
 # `required-features` is the one mechanism that turns "this suite silently ran nothing" into a
 # hard error rather than a green with no tests behind it.
+[[package.metadata.lamella.test-configuration]]
+name = "default"
+args = []
+why = "the runner that a host's REPL runs in its own process: a program's PE beside its class library"
+
+[[package.metadata.lamella.test-configuration]]
+name = "baked-and-repl"
+args = ["--features", "baked-image,repl-session"]
+why = "what a board's firmware serves, baked images, deploys and a REPL session; the default build has none of their tests"
+
+[[package.metadata.lamella.test-configuration]]
+name = "lazy-library"
+args = ["--features", "baked-image,corlib-lazy", "--test", "process_exit_code"]
+why = "a program trimmed to what it reaches, against a class library that stays in flash"
+
 [lints]
 workspace = true

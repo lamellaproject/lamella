@@ -199,6 +199,20 @@ pub(crate) fn generic_definition_parameters<'a>(
     }
 }
 
+/// The token-table key of the member that `method` names: the call-site key when the binder keyed
+/// the reference by the member's declaration or by a generic method's type arguments, and the
+/// parameter types otherwise. Every lookup of such a reference goes through this, so two members of
+/// a constructed type whose parameter types read alike keep two tokens.
+pub(crate) fn reference_lookup_params(method: &lamella_binder::MethodReference) -> Vec<TypeSymbol> {
+    match method.instantiation.as_deref() {
+        Some(instantiation) => generic_site_lookup_params(
+            generic_definition_parameters(method, instantiation),
+            &instantiation.arguments,
+        ),
+        None => method.parameters.clone(),
+    }
+}
+
 /// Lowers `expr` to CIL, appending the instructions that leave its value on the
 /// evaluation stack. `frame` resolves variable names to slots, `tokens` resolves a
 /// called method or accessed field to its token.
@@ -501,7 +515,7 @@ pub fn emit_expression(
             BoundExprKind::Local(_)
             | BoundExprKind::FieldAccess { .. }
             | BoundExprKind::ElementAccess { .. } => {
-                emit_value_type_receiver(operand, frame, tokens, out)
+                emit_variable_storage(operand, frame, tokens, out).map(|_| ())
             }
             _ => Err(EmitError::Unsupported(
                 "address-of a non-addressable expression",
@@ -916,6 +930,18 @@ fn emit_null_coalescing(
     Ok(())
 }
 
+/// Native integers have their own element instructions (ECMA-335 1st ed
+/// III.4.7, `ldelem.<type>` - load an element of an array, and III.4.25,
+/// `stelem.<type>` - store an element of an array). Taking the address for a
+/// simple store would check the array before evaluating the value.
+fn element_by_address(element: &TypeSymbol, tokens: &Tokens) -> bool {
+    match element {
+        TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt) => false,
+        TypeSymbol::Special(SpecialType::Decimal) => true,
+        _ => tokens.is_struct(element) || tokens.is_enum(element),
+    }
+}
+
 /// Lowers `new T[n]`: the length is pushed, then `newarr` names the element type.
 fn emit_array_creation(
     array_ty: &TypeSymbol,
@@ -930,7 +956,7 @@ fn emit_array_creation(
     };
     if *rank >= 2 {
         for length in lengths {
-            emit_expression(length, frame, tokens, out)?;
+            emit_native_index(length, frame, tokens, out)?;
         }
         let ctor = tokens
             .method(array_ty, ".ctor", &array_int_params(lengths.len()))
@@ -946,7 +972,7 @@ fn emit_array_creation(
         .ok_or(EmitError::Unsupported("array element type has no token"))?;
     if !elements.is_empty() || lengths.is_empty() {
         if let Some(length) = lengths.first() {
-            emit_expression(length, frame, tokens, out)?;
+            emit_native_index(length, frame, tokens, out)?;
         } else {
             out.push(Instruction::new(
                 Opcode::LdcI4,
@@ -954,9 +980,7 @@ fn emit_array_creation(
             ));
         }
         out.push(Instruction::new(Opcode::Newarr, Operand::Token(element_token)));
-        let by_address = tokens.is_struct(element)
-            || tokens.is_enum(element)
-            || matches!(&**element, TypeSymbol::Special(SpecialType::Decimal));
+        let by_address = element_by_address(element, tokens);
         for (index, value) in elements.iter().enumerate() {
             out.push(Instruction::simple(Opcode::Dup));
             out.push(Instruction::new(Opcode::LdcI4, Operand::Int32(index as i32)));
@@ -976,7 +1000,7 @@ fn emit_array_creation(
             "a single-dimension array takes one length",
         ));
     }
-    emit_expression(&lengths[0], frame, tokens, out)?;
+    emit_native_index(&lengths[0], frame, tokens, out)?;
     out.push(Instruction::new(Opcode::Newarr, Operand::Token(element_token)));
     Ok(())
 }
@@ -1047,6 +1071,13 @@ fn emit_stackalloc_span(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    // A constant zero count needs no storage (ECMA-334 7th ed 12.8.21,
+    // Stack allocation). Initialize the native span without a constructor.
+    if matches!(element, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+        && constant_length(count) == Some(0)
+    {
+        return emit_default_value(&constructor.declaring_type, frame, tokens, out);
+    }
     let ctor = tokens
         .method(
             &constructor.declaring_type,
@@ -1200,12 +1231,10 @@ pub(crate) fn array_int_params(rank: usize) -> Vec<TypeSymbol> {
         .collect()
 }
 
-/// Lowers `a[i]`: the array and index are pushed, then `ldelem.*` for the element.
-/// The address of the pointer element `pointer[index]`, which is the variable `*(pointer + index)`
-/// (18.5.3): the index widened to native width (`conv.i`, or `conv.u` for an unsigned index), scaled
-/// by the element's size and added to the pointer. Reading, writing and addressing a pointer element
-/// all start here.
-fn emit_pointer_element_address(
+/// Compute the address of `pointer[index]` by scaling the index by the
+/// element size and adding it to the pointer (ECMA-334 2nd ed 25.5.3,
+/// Pointer element access, and 25.5.6, Pointer arithmetic).
+pub(crate) fn emit_pointer_element_address(
     element_ty: &TypeSymbol,
     pointer: &BoundExpr,
     index: &BoundExpr,
@@ -1214,11 +1243,40 @@ fn emit_pointer_element_address(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     emit_expression(pointer, frame, tokens, out)?;
-    emit_expression(index, frame, tokens, out)?;
-    widen_pointer_offset(&index.ty, out);
-    emit_sizeof(element_ty, tokens, out)?;
-    out.push(Instruction::simple(Opcode::Mul));
+    if index.native_offset().is_some() {
+        emit_scaled_pointer_offset(index, element_ty, frame, tokens, out)?;
+    } else {
+        emit_expression(index, frame, tokens, out)?;
+        widen_pointer_offset(&index.ty, out);
+        emit_sizeof(element_ty, tokens, out)?;
+        out.push(Instruction::simple(Opcode::Mul));
+    }
     out.push(Instruction::simple(Opcode::Add));
+    Ok(())
+}
+
+// The binder widens native array indices to long or ulong. Convert back
+// to a signed native index before evaluating the next operand. For nuint
+// this checks the upper half of the range (ECMA-335 1st ed III.3.29,
+// conv.ovf.<to type>.un - unsigned data conversion with overflow detection).
+pub(crate) fn native_index_conversion(index: &BoundExpr) -> Option<Opcode> {
+    match index.native_offset()?.0 {
+        SpecialType::NInt => Some(Opcode::ConvOvfI),
+        SpecialType::NUInt => Some(Opcode::ConvOvfIUn),
+        _ => None,
+    }
+}
+
+pub(crate) fn emit_native_index(
+    index: &BoundExpr,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<(), EmitError> {
+    emit_expression(index, frame, tokens, out)?;
+    if let Some(opcode) = native_index_conversion(index) {
+        out.push(Instruction::simple(opcode));
+    }
     Ok(())
 }
 
@@ -1233,7 +1291,7 @@ fn emit_element_load(
     if indices.len() >= 2 {
         emit_expression(receiver, frame, tokens, out)?;
         for index in indices {
-            emit_expression(index, frame, tokens, out)?;
+            emit_native_index(index, frame, tokens, out)?;
         }
         let get = tokens
             .method(&receiver.ty, "Get", &array_int_params(indices.len()))
@@ -1250,7 +1308,7 @@ fn emit_element_load(
         return Ok(());
     }
     emit_expression(receiver, frame, tokens, out)?;
-    emit_expression(&indices[0], frame, tokens, out)?;
+    emit_native_index(&indices[0], frame, tokens, out)?;
     if matches!(receiver.ty, TypeSymbol::Special(SpecialType::String)) {
         let token = tokens
             .method(
@@ -1262,10 +1320,7 @@ fn emit_element_load(
         out.push(Instruction::new(Opcode::Callvirt, Operand::Token(token)));
         return Ok(());
     }
-    if tokens.is_struct(element_ty)
-        || tokens.is_enum(element_ty)
-        || matches!(element_ty, TypeSymbol::Special(SpecialType::Decimal))
-    {
+    if element_by_address(element_ty, tokens) {
         let token = tokens
             .instruction_type_token(element_ty)
             .ok_or(EmitError::Unsupported("array element type has no token"))?;
@@ -1292,7 +1347,7 @@ pub(crate) fn emit_element_store(
     if indices.len() >= 2 {
         emit_expression(receiver, frame, tokens, out)?;
         for index in indices {
-            emit_expression(index, frame, tokens, out)?;
+            emit_native_index(index, frame, tokens, out)?;
         }
         emit_expression(value, frame, tokens, out)?;
         let kept = keep_assigned(leave, &value.ty, frame, out);
@@ -1317,11 +1372,8 @@ pub(crate) fn emit_element_store(
         return Ok(());
     }
     emit_expression(receiver, frame, tokens, out)?;
-    emit_expression(&indices[0], frame, tokens, out)?;
-    let kept = if tokens.is_struct(element_ty)
-        || tokens.is_enum(element_ty)
-        || matches!(element_ty, TypeSymbol::Special(SpecialType::Decimal))
-    {
+    emit_native_index(&indices[0], frame, tokens, out)?;
+    let kept = if element_by_address(element_ty, tokens) {
         let token = tokens
             .instruction_type_token(element_ty)
             .ok_or(EmitError::Unsupported("array element type has no token"))?;
@@ -1378,6 +1430,7 @@ fn ldelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
             SpecialType::Int32 => Opcode::LdelemI4,
             SpecialType::UInt32 => Opcode::LdelemU4,
             SpecialType::Int64 | SpecialType::UInt64 => Opcode::LdelemI8,
+            SpecialType::NInt | SpecialType::NUInt => Opcode::LdelemI,
             SpecialType::Single => Opcode::LdelemR4,
             SpecialType::Double => Opcode::LdelemR8,
             SpecialType::String | SpecialType::Object => Opcode::LdelemRef,
@@ -1404,6 +1457,7 @@ fn stelem_opcode(element_ty: &TypeSymbol) -> Result<Opcode, EmitError> {
             SpecialType::Int16 | SpecialType::UInt16 | SpecialType::Char => Opcode::StelemI2,
             SpecialType::Int32 | SpecialType::UInt32 => Opcode::StelemI4,
             SpecialType::Int64 | SpecialType::UInt64 => Opcode::StelemI8,
+            SpecialType::NInt | SpecialType::NUInt => Opcode::StelemI,
             SpecialType::Single => Opcode::StelemR4,
             SpecialType::Double => Opcode::StelemR8,
             SpecialType::String | SpecialType::Object => Opcode::StelemRef,
@@ -1477,15 +1531,14 @@ fn emit_constructor_arguments(
     }
     let lookup_params = match extras {
         Some(extras) => vararg_lookup_params(&constructor.parameters, extras),
-        None => constructor.parameters.clone(),
+        None => reference_lookup_params(constructor),
     };
     tokens
         .method(&constructor.declaring_type, &constructor.name, &lookup_params)
         .ok_or(EmitError::Unsupported("constructor outside this module"))
 }
 
-/// Pushes one call/creation argument: a `ref`/`out` argument pushes the variable's
-/// address (17.5.1), any other argument pushes its value.
+/// Pushes the value or address that the binder selected for one argument.
 pub(crate) fn emit_argument(
     argument: &BoundExpr,
     frame: &Frame,
@@ -1496,9 +1549,78 @@ pub(crate) fn emit_argument(
         if *is_out && let BoundExprKind::Local(name) = &operand.kind {
             frame.reserve_out_local(name, &operand.ty);
         }
-        emit_ref_argument(operand, frame, tokens, out)
+        if matches!(argument.ty, TypeSymbol::ByRef(_)) {
+            emit_input_address(operand, frame, tokens, out)
+        } else {
+            emit_ref_argument(operand, frame, tokens, out)
+        }
     } else {
         emit_expression(argument, frame, tokens, out)
+    }
+}
+
+/// An input takes the address of the variable or of a fresh local holding
+/// the converted value (ECMA-334 7th ed 12.6.2.3, Run-time evaluation of
+/// argument lists). Follow a readonly field all the way to its storage.
+/// Copying its containing struct would lose changes made by later arguments.
+fn emit_input_address(
+    operand: &BoundExpr,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<(), EmitError> {
+    match &operand.kind {
+        BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => {
+            emit_input_address(inner, frame, tokens, out)
+        }
+        BoundExprKind::FieldAccess { receiver, field: Some(field), .. }
+            if field.constant.is_none() =>
+        {
+            let token = tokens.field(&field.declaring_type, &field.name)
+                .ok_or(EmitError::Unsupported("input field has no metadata token"))?;
+            if field.is_static {
+                out.push(Instruction::new(Opcode::Ldsflda, Operand::Token(token)));
+            } else {
+                if is_value_type(&receiver.ty, tokens) {
+                    emit_input_address(receiver, frame, tokens, out)?;
+                } else {
+                    emit_expression(receiver, frame, tokens, out)?;
+                }
+                out.push(Instruction::new(Opcode::Ldflda, Operand::Token(token)));
+            }
+            Ok(())
+        }
+        BoundExprKind::ElementAccess { receiver, indices }
+            if matches!(receiver.ty, TypeSymbol::Array { .. }) =>
+        {
+            emit_expression(receiver, frame, tokens, out)?;
+            for index in indices {
+                emit_expression(index, frame, tokens, out)?;
+            }
+            // A read through a covariant array needs no element type check
+            // (ECMA-335 3rd ed III.2.3, readonly. (prefix) - following
+            // instruction returns a controlled-mutability managed pointer).
+            out.push(Instruction::simple(Opcode::Readonly));
+            let (opcode, token) = if indices.len() == 1 {
+                (Opcode::Ldelema, tokens.instruction_type_token(&operand.ty))
+            } else {
+                (Opcode::Call, tokens.method(&receiver.ty, "Address", &array_int_params(indices.len())))
+            };
+            let token = token.ok_or(EmitError::Unsupported("input array address has no metadata token"))?;
+            out.push(Instruction::new(opcode, Operand::Token(token)));
+            Ok(())
+        }
+        BoundExprKind::RefValue { reference, target } => {
+            emit_refvalue_address(reference, target, frame, tokens, out)
+        }
+        BoundExprKind::This if !is_value_type(&operand.ty, tokens) => {
+            emit_expression(operand, frame, tokens, out)?;
+            let slot = frame.reserve_local(&operand.ty);
+            out.push(Instruction::new(Opcode::Stloc, Operand::Variable(slot)));
+            out.push(Instruction::new(Opcode::Ldloca, Operand::Variable(slot)));
+            Ok(())
+        }
+        _ => emit_value_type_receiver(operand, frame, tokens, out),
     }
 }
 
@@ -1518,7 +1640,7 @@ fn emit_delegate_creation(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     let target_token = tokens
-        .method(&target.declaring_type, &target.name, &target.parameters)
+        .method(&target.declaring_type, &target.name, &reference_lookup_params(target))
         .ok_or(EmitError::Unsupported(
             "delegate target outside this module",
         ))?;
@@ -1712,6 +1834,14 @@ fn emit_call(
                                 ),
                             )?);
                     }
+                } else if value_type_receiver.is_some() && readonly_field_path(receiver, tokens)
+                    && (tokens.constant_model.get_by_symbol(&receiver.ty).is_some_and(|info| info.is_readonly_struct())
+                        || tokens.language_version >= lamella_syntax::version::LanguageVersion::CSharp8
+                            && method.has_readonly_receiver(&tokens.constant_model))
+                {
+                    // The async lowering keeps a field path across a suspension.
+                    // Only a readonly call can use its address directly.
+                    emit_input_address(receiver, frame, tokens, out)?;
                 } else if value_type_receiver.is_some() {
                     emit_value_type_receiver(receiver, frame, tokens, out)?;
                 } else {
@@ -1833,6 +1963,21 @@ pub(crate) fn emit_ref_argument(
         out.push(slot.load());
         return Ok(());
     }
+    // A read-only local must keep the field's address (ECMA-334 7th ed
+    // 9.7.1, General, and 13.6.2.4, Ref local variable declarations).
+    // Copying even an enclosing struct would hide later changes to the field.
+    let mut source = operand;
+    while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &source.kind
+        && field.constant.is_none()
+    {
+        if !addressable_in_place(field, receiver, frame) {
+            return emit_input_address(operand, frame, tokens, out);
+        }
+        if field.is_static || !is_value_type(&receiver.ty, tokens) {
+            break;
+        }
+        source = receiver;
+    }
     emit_value_type_receiver(operand, frame, tokens, out)
 }
 
@@ -1851,8 +1996,14 @@ fn emit_field_load(
         ));
     };
     if let Some(value) = &field.constant {
-        emit_literal(value, &field.ty, tokens, out)?;
-        return Ok(());
+        if let Literal::Integer { value, .. } = value
+            && matches!(field.ty, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt))
+            && !tokens.is_local_definition(&field.declaring_type)
+        {
+            out.push(integer_constant(*value as i64, &field.ty, tokens));
+            return Ok(());
+        }
+        return emit_literal(value, &field.ty, tokens, out);
     }
     let token = tokens
         .field(&field.declaring_type, &field.name)
@@ -2047,18 +2198,26 @@ pub(crate) fn emit_indexer_store(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     let value_type_receiver = is_value_type(&receiver.ty, tokens);
-    if value_type_receiver {
+    if value_type_receiver && readonly_field_path(receiver, tokens)
+        && (tokens.constant_model.get_by_symbol(&receiver.ty).is_some_and(|info| info.is_readonly_struct())
+            || tokens.language_version >= lamella_syntax::version::LanguageVersion::CSharp8
+                && setter.has_readonly_receiver(&tokens.constant_model))
+    {
+        // The async lowering keeps a field path across a suspension, as for a call: a readonly
+        // setter uses the field's address, so the store sees what the index's evaluation wrote.
+        emit_input_address(receiver, frame, tokens, out)?;
+    } else if value_type_receiver {
         emit_value_type_receiver(receiver, frame, tokens, out)?;
     } else {
         emit_expression(receiver, frame, tokens, out)?;
     }
     for index in indices {
-        emit_expression(index, frame, tokens, out)?;
+        emit_argument(index, frame, tokens, out)?;
     }
     emit_expression(value, frame, tokens, out)?;
     let kept = keep_assigned(leave, &value.ty, frame, out);
     let token = tokens
-        .method(&setter.declaring_type, &setter.name, &setter.parameters)
+        .method(&setter.declaring_type, &setter.name, &reference_lookup_params(setter))
         .ok_or(EmitError::Unsupported("indexer setter outside this module"))?;
     let opcode = accessor_call_opcode(false, value_type_receiver, receiver);
     out.push(Instruction::new(opcode, Operand::Token(token)));
@@ -2184,12 +2343,22 @@ fn emit_initializer(
                     .add
                     .as_ref()
                     .ok_or(EmitError::Unsupported("collection element with no resolved Add"))?;
+                let site = add.instantiation.as_deref().map(|instantiation| {
+                    generic_site_lookup_params(
+                        generic_definition_parameters(add, instantiation),
+                        &instantiation.arguments,
+                    )
+                });
                 let token = tokens
-                    .method(&add.declaring_type, &add.name, &add.parameters)
+                    .method(
+                        &add.declaring_type,
+                        &add.name,
+                        site.as_deref().unwrap_or(&add.parameters),
+                    )
                     .ok_or(EmitError::Unsupported("collection Add outside this module"))?;
                 target.push(out);
                 for argument in &element.arguments {
-                    emit_expression(argument, frame, tokens, out)?;
+                    emit_argument(argument, frame, tokens, out)?;
                 }
                 out.push(Instruction::new(target.accessor_call(), Operand::Token(token)));
                 if !add.return_type.is_void() {
@@ -2299,6 +2468,26 @@ pub(crate) fn accessor_name(prefix: &str, property: &str) -> String {
     name
 }
 
+// A pointer has the range of nuint. A checked conversion to or from nint
+// tests the sign bit (C# 9.0 proposal, Native-sized integers, Conversions).
+fn emit_native_pointer_cast(
+    from: &TypeSymbol,
+    to: &TypeSymbol,
+    checked: bool,
+    out: &mut Vec<Instruction>,
+) -> Result<bool, EmitError> {
+    use TypeSymbol::{Pointer, Special};
+    let unsigned = Special(SpecialType::NUInt);
+    match (from, to) {
+        (Pointer(_), Special(SpecialType::NUInt)) | (Special(SpecialType::NUInt), Pointer(_)) => {
+            Ok(true)
+        }
+        (Pointer(_), Special(SpecialType::NInt)) => emit_native_conversion(&unsigned, to, checked, out),
+        (Special(SpecialType::NInt), Pointer(_)) => emit_native_conversion(from, &unsigned, checked, out),
+        _ => Ok(false),
+    }
+}
+
 /// Emits an explicit cast from `from` to `to`. Numeric casts use the underlying
 /// types of any participating enums (ECMA-334 2nd ed 13.2.2; 4th ed 13.2.2).
 /// Identity conversions emit nothing, including the steps between an unboxed
@@ -2312,6 +2501,9 @@ fn emit_cast(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     if from == to {
+        return Ok(());
+    }
+    if emit_native_pointer_cast(from, to, checked, out)? {
         return Ok(());
     }
     if matches!(to, TypeSymbol::Pointer(_)) {
@@ -2392,6 +2584,9 @@ fn emit_cast(
         let source = conversion_operand_type(from, tokens);
         let target = TypeSymbol::Special(target_special);
         if source == target {
+            return Ok(());
+        }
+        if checked && emit_native_conversion(&source, &target, true, out)? {
             return Ok(());
         }
         // A checked conversion to an integral type throws when the value is outside
@@ -2632,6 +2827,9 @@ pub(crate) fn emit_numeric_conversion(
     target: &TypeSymbol,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    if emit_native_conversion(source, target, false, out)? {
+        return Ok(());
+    }
     let unsigned_source = matches!(source, TypeSymbol::Special(s) if s.is_unsigned());
     let top_bit_unsigned = matches!(
         source,
@@ -2687,6 +2885,36 @@ pub(crate) fn emit_numeric_conversion(
     Ok(())
 }
 
+fn emit_native_conversion(
+    source: &TypeSymbol,
+    target: &TypeSymbol,
+    checked: bool,
+    out: &mut Vec<Instruction>,
+) -> Result<bool, EmitError> {
+    use lamella_binder::NativeConversionStep::{Convert, DecimalOperator, KeepBits, UnsignedReal};
+    let (TypeSymbol::Special(from), TypeSymbol::Special(to)) = (source, target) else {
+        return Ok(false);
+    };
+    let Some(conversion) = lamella_binder::native_conversion(*from, *to) else {
+        return Ok(false);
+    };
+    let opcode = match conversion.step {
+        DecimalOperator(_) => {
+            return Err(EmitError::Unsupported("native decimal conversion without its operator"));
+        }
+        _ if checked && !conversion.implicit => checked_overflow_conversion(*to, from.is_unsigned())
+            .ok_or(EmitError::Unsupported("checked native integer conversion"))?,
+        KeepBits => return Ok(true),
+        Convert(ty) => numeric_conversion(&TypeSymbol::Special(ty))?,
+        UnsignedReal(ty) => {
+            out.push(Instruction::simple(Opcode::ConvRUn));
+            numeric_conversion(&TypeSymbol::Special(ty))?
+        }
+    };
+    out.push(Instruction::simple(opcode));
+    Ok(true)
+}
+
 /// The `conv.*` opcode that produces a value of the numeric `target` type.
 pub(crate) fn numeric_conversion(target: &TypeSymbol) -> Result<Opcode, EmitError> {
     let TypeSymbol::Special(special) = target else {
@@ -2701,6 +2929,8 @@ pub(crate) fn numeric_conversion(target: &TypeSymbol) -> Result<Opcode, EmitErro
         SpecialType::UInt16 | SpecialType::Char => Opcode::ConvU2,
         SpecialType::Int32 => Opcode::ConvI4,
         SpecialType::UInt32 => Opcode::ConvU4,
+        SpecialType::NInt => Opcode::ConvI,
+        SpecialType::NUInt => Opcode::ConvU,
         SpecialType::Int64 => Opcode::ConvI8,
         SpecialType::UInt64 => Opcode::ConvU8,
         SpecialType::Single => Opcode::ConvR4,
@@ -2775,7 +3005,7 @@ pub(crate) fn emit_field_receiver(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     if tokens.is_struct(&field.declaring_type) {
-        return emit_value_type_receiver(receiver, frame, tokens, out);
+        return emit_variable_storage(receiver, frame, tokens, out).map(|_| ());
     }
     emit_expression(receiver, frame, tokens, out)
 }
@@ -2811,6 +3041,19 @@ fn addressable_in_place(field: &FieldReference, receiver: &BoundExpr, frame: &Fr
     }
 }
 
+fn readonly_field_path(mut place: &BoundExpr, tokens: &Tokens) -> bool {
+    while let BoundExprKind::FieldAccess { receiver, field: Some(field), .. } = &place.kind {
+        if field.is_readonly {
+            return true;
+        }
+        if field.is_static || !is_value_type(&receiver.ty, tokens) {
+            break;
+        }
+        place = receiver;
+    }
+    false
+}
+
 pub(crate) fn emit_value_type_receiver(
     receiver: &BoundExpr,
     frame: &Frame,
@@ -2829,10 +3072,20 @@ enum ReceiverStorage {
     FreshTemporary,
 }
 
-/// [`emit_value_type_receiver`], saying which kind of storage the address it pushed is. Every
-/// arm but the last addresses a variable, or a temporary a `Sequence` may read again; only the
-/// rvalue spill at the bottom makes a slot that nothing else names.
+/// Copy a mutable struct before evaluating the arguments of an instance call
+/// on an input parameter or a readonly reference to it
+/// (ECMA-334 7th ed 12.6.6, Function member invocation).
+/// A field read or a reference to the same storage still needs the original address.
 fn emit_value_type_receiver_storage(
+    receiver: &BoundExpr,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<ReceiverStorage, EmitError> {
+    emit_variable_storage(receiver, frame, tokens, out)
+}
+
+fn emit_variable_storage(
     receiver: &BoundExpr,
     frame: &Frame,
     tokens: &Tokens,
@@ -2863,7 +3116,7 @@ fn emit_value_type_receiver_storage(
                 out.push(Instruction::new(Opcode::Ldsflda, Operand::Token(token)));
             } else {
                 if tokens.is_struct(&container.ty) {
-                    emit_value_type_receiver(container, frame, tokens, out)?;
+                    emit_variable_storage(container, frame, tokens, out)?;
                 } else {
                     emit_expression(container, frame, tokens, out)?;
                 }
@@ -2878,7 +3131,7 @@ fn emit_value_type_receiver_storage(
         BoundExprKind::ElementAccess {
             receiver: pointer,
             indices,
-        } if matches!(pointer.ty, TypeSymbol::Pointer(_)) => {
+        } if matches!(pointer.ty, TypeSymbol::Pointer(_) | TypeSymbol::ByRef(_)) => {
             let [index] = &indices[..] else {
                 return Err(EmitError::Unsupported("a pointer element access with more than one index"));
             };
@@ -2891,7 +3144,7 @@ fn emit_value_type_receiver_storage(
         } if !matches!(array.ty, TypeSymbol::Special(SpecialType::String)) => {
             emit_expression(array, frame, tokens, out)?;
             for index in indices {
-                emit_expression(index, frame, tokens, out)?;
+                emit_native_index(index, frame, tokens, out)?;
             }
             if indices.len() == 1 {
                 let element = tokens
@@ -2911,14 +3164,29 @@ fn emit_value_type_receiver_storage(
         BoundExprKind::Dereference { operand } => {
             emit_expression(operand, frame, tokens, out).map(|()| VARIABLE)
         }
-        _ => {
-            emit_expression(receiver, frame, tokens, out)?;
-            let slot = frame.reserve_local(&receiver.ty);
-            out.push(Instruction::new(Opcode::Stloc, Operand::Variable(slot)));
-            out.push(Instruction::new(Opcode::Ldloca, Operand::Variable(slot)));
+        // A receiver that is saved for this use alone lies in a temporary of its own already, so
+        // the call runs on that one and takes no second copy.
+        BoundExprKind::Sequence { spilled, value } if matches!(value.kind, BoundExprKind::Temp(_)) => {
+            open_sequence(spilled, frame, tokens, out)?;
+            emit_variable_storage(value, frame, tokens, out)?;
+            frame.close_temp_scope();
             Ok(ReceiverStorage::FreshTemporary)
         }
+        _ => emit_temporary_receiver(receiver, frame, tokens, out),
     }
+}
+
+fn emit_temporary_receiver(
+    receiver: &BoundExpr,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<ReceiverStorage, EmitError> {
+    emit_expression(receiver, frame, tokens, out)?;
+    let slot = frame.reserve_local(&receiver.ty);
+    out.push(Instruction::new(Opcode::Stloc, Operand::Variable(slot)));
+    out.push(Instruction::new(Opcode::Ldloca, Operand::Variable(slot)));
+    Ok(ReceiverStorage::FreshTemporary)
 }
 
 pub(crate) fn emit_local(
@@ -3180,6 +3448,7 @@ pub(crate) fn ldind_opcode(ty: &TypeSymbol) -> Opcode {
         TypeSymbol::Special(SpecialType::Int32) => Opcode::LdindI4,
         TypeSymbol::Special(SpecialType::UInt32) => Opcode::LdindU4,
         TypeSymbol::Special(SpecialType::Int64 | SpecialType::UInt64) => Opcode::LdindI8,
+        TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt) => Opcode::LdindI,
         TypeSymbol::Special(SpecialType::Single) => Opcode::LdindR4,
         TypeSymbol::Special(SpecialType::Double) => Opcode::LdindR8,
         _ => Opcode::LdindRef,
@@ -3198,6 +3467,7 @@ pub(crate) fn stind_opcode(ty: &TypeSymbol) -> Opcode {
         }
         TypeSymbol::Special(SpecialType::Int32 | SpecialType::UInt32) => Opcode::StindI4,
         TypeSymbol::Special(SpecialType::Int64 | SpecialType::UInt64) => Opcode::StindI8,
+        TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt) => Opcode::StindI,
         TypeSymbol::Special(SpecialType::Single) => Opcode::StindR4,
         TypeSymbol::Special(SpecialType::Double) => Opcode::StindR8,
         _ => Opcode::StindRef,
@@ -3211,7 +3481,7 @@ fn emit_literal(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     match literal {
-        Literal::Integer { value, .. } => out.push(integer_constant(*value as i64, ty, tokens)),
+        Literal::Integer { value, .. } => emit_typed_integer(*value as i64, ty, tokens, out),
         Literal::Boolean(value) => out.push(load_i4(i32::from(*value))),
         Literal::Character(value) => out.push(load_i4(i32::from(*value))),
         Literal::Null if matches!(ty, TypeSymbol::Pointer(_)) => {
@@ -3351,6 +3621,10 @@ fn emit_default_value(
                 out.push(Instruction::new(Opcode::LdcI4, Operand::Int32(0)));
                 return Ok(());
             }
+            SpecialType::NInt | SpecialType::NUInt => {
+                emit_typed_integer(0, target, tokens, out);
+                return Ok(());
+            }
             SpecialType::Int64 | SpecialType::UInt64 => {
                 out.push(Instruction::new(Opcode::LdcI4, Operand::Int32(0)));
                 out.push(Instruction::new(Opcode::ConvI8, Operand::None));
@@ -3386,12 +3660,16 @@ pub(crate) fn emit_sizeof(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    if let TypeSymbol::Special(special) = target {
+    if let TypeSymbol::Special(special) = target
+        && !matches!(special, SpecialType::NInt | SpecialType::NUInt)
+    {
         let size = primitive_byte_size(*special)
             .ok_or(EmitError::Unsupported("sizeof of this primitive type"))?;
         out.push(Instruction::new(Opcode::LdcI4, Operand::Int32(size)));
         return Ok(());
     }
+    // The runtime supplies the size of a native integer from its backing type
+    // (C# 9.0 proposal, Native-sized integers, Miscellaneous).
     let token = tokens
         .instruction_type_token(target)
         .ok_or(EmitError::Unsupported("sizeof of a type with no token"))?;
@@ -3454,7 +3732,7 @@ fn emit_makeref(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
-    emit_value_type_receiver(operand, frame, tokens, out)?;
+    emit_variable_storage(operand, frame, tokens, out)?;
     let token = tokens
         .instruction_type_token(&operand.ty)
         .ok_or(EmitError::Unsupported("__makeref operand type has no token"))?;
@@ -3471,12 +3749,23 @@ fn emit_refvalue(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    emit_refvalue_address(reference, target, frame, tokens, out)?;
+    emit_load_indirect(target, tokens, out)
+}
+
+fn emit_refvalue_address(
+    reference: &BoundExpr,
+    target: &TypeSymbol,
+    frame: &Frame,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) -> Result<(), EmitError> {
     emit_expression(reference, frame, tokens, out)?;
     let token = tokens
         .instruction_type_token(target)
         .ok_or(EmitError::Unsupported("__refvalue type has no token"))?;
     out.push(Instruction::new(Opcode::Refanyval, Operand::Token(token)));
-    emit_load_indirect(target, tokens, out)
+    Ok(())
 }
 
 /// Lowers `__reftype(reference)`: `refanytype` recovers the referent's type as a
@@ -3531,11 +3820,10 @@ fn widen_pointer_offset(offset_ty: &TypeSymbol, out: &mut Vec<Instruction>) {
     out.push(Instruction::simple(opcode));
 }
 
-/// Evaluates and scales an explicit pointer offset. Signed 32-bit offsets scale at
-/// native width; unsigned 32-bit and both 64-bit offsets scale at 64 bits before
-/// conversion to an address-sized value. Scaling is part of pointer arithmetic,
-/// which truncates without throwing on overflow (ECMA-334, second edition, 25.5.6).
-/// The offset expression retains its own checked context.
+/// Scale the offset before converting the byte count to the address width.
+/// Native offsets arrive as long or ulong (C# 9.0 proposal, Native-sized
+/// integers, Pointer arithmetic). The enclosing operation determines whether
+/// to check the product, even if the operand has its own overflow context.
 fn emit_scaled_pointer_offset(
     offset: &BoundExpr,
     element: &TypeSymbol,
@@ -3544,6 +3832,8 @@ fn emit_scaled_pointer_offset(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     emit_expression(offset, frame, tokens, out)?;
+    let native = offset.native_offset();
+    let checked = matches!(native, Some((_, true)));
     let wide = matches!(offset.ty, TypeSymbol::Special(
         SpecialType::UInt32 | SpecialType::Int64 | SpecialType::UInt64
     ));
@@ -3553,20 +3843,31 @@ fn emit_scaled_pointer_offset(
     } else if !wide {
         out.push(Instruction::simple(Opcode::ConvI));
     }
-    emit_sizeof(element, tokens, out)?;
-    if wide {
-        out.push(Instruction::simple(Opcode::ConvI8));
+    let byte = matches!(element, TypeSymbol::Special(s) if primitive_byte_size(*s) == Some(1));
+    if native.is_none() || !byte {
+        emit_sizeof(element, tokens, out)?;
+        if wide {
+            out.push(Instruction::simple(if checked && unsigned {
+                Opcode::ConvOvfU8
+            } else {
+                Opcode::ConvI8
+            }));
+        }
+        out.push(Instruction::simple(match (checked, unsigned) {
+            (true, true) => Opcode::MulOvfUn,
+            (true, false) => Opcode::MulOvf,
+            _ => Opcode::Mul,
+        }));
     }
-    out.push(Instruction::simple(Opcode::Mul));
     if wide {
         out.push(Instruction::simple(if unsigned { Opcode::ConvU } else { Opcode::ConvI }));
     }
     Ok(())
 }
 
-/// Lowers explicit pointer addition and subtraction, preserving operand order.
-/// Pointer differences divide the byte difference by the element size.
-/// Address arithmetic does not throw on overflow, even in a checked context.
+/// Preserve operand order for pointer addition and subtraction. A pointer
+/// difference divides the byte difference by the element size (ECMA-334
+/// 2nd ed 25.5.6, Pointer arithmetic).
 fn emit_pointer_arithmetic(
     operator: BinaryOperator,
     left: &BoundExpr,
@@ -3595,7 +3896,11 @@ fn emit_pointer_arithmetic(
                 emit_expression(pointer, frame, tokens, out)?;
                 emit_scaled_pointer_offset(offset, &element, frame, tokens, out)?;
             }
-            out.push(Instruction::simple(Opcode::Add));
+            out.push(Instruction::simple(match offset.native_offset() {
+                Some((SpecialType::NInt, true)) if reversed => Opcode::AddOvf,
+                Some((_, true)) => Opcode::AddOvfUn,
+                _ => Opcode::Add,
+            }));
             Ok(true)
         }
         BinaryOperator::Subtract => {
@@ -3614,7 +3919,10 @@ fn emit_pointer_arithmetic(
             if let Some(element) = pointer_element(&left.ty) {
                 emit_expression(left, frame, tokens, out)?;
                 emit_scaled_pointer_offset(right, &element, frame, tokens, out)?;
-                out.push(Instruction::simple(Opcode::Sub));
+                out.push(Instruction::simple(match right.native_offset() {
+                    Some((_, true)) => Opcode::SubOvfUn,
+                    _ => Opcode::Sub,
+                }));
                 return Ok(true);
             }
             Ok(false)
@@ -3790,6 +4098,10 @@ pub(crate) fn checked_overflow_conversion(target: SpecialType, unsigned_source: 
         (S::Int32, true) => Opcode::ConvOvfI4Un,
         (S::UInt32, false) => Opcode::ConvOvfU4,
         (S::UInt32, true) => Opcode::ConvOvfU4Un,
+        (S::NInt, false) => Opcode::ConvOvfI,
+        (S::NInt, true) => Opcode::ConvOvfIUn,
+        (S::NUInt, false) => Opcode::ConvOvfU,
+        (S::NUInt, true) => Opcode::ConvOvfUUn,
         (S::Int64, false) => Opcode::ConvOvfI8,
         (S::Int64, true) => Opcode::ConvOvfI8Un,
         (S::UInt64, false) => Opcode::ConvOvfU8,
@@ -3826,6 +4138,24 @@ fn push_logical_negation(out: &mut Vec<Instruction>) {
 
 fn load_i4(value: i32) -> Instruction {
     Instruction::new(Opcode::LdcI4, Operand::Int32(value))
+}
+
+/// A native constant fits in 32 bits. Only an unsigned value with bit 31 set
+/// needs zero extension to preserve its value on a wider machine
+/// (C# 9.0 proposal, Native-sized integers, Constants and Conversions).
+pub(crate) fn emit_typed_integer(
+    value: i64,
+    ty: &TypeSymbol,
+    tokens: &Tokens,
+    out: &mut Vec<Instruction>,
+) {
+    out.push(integer_constant(value, ty, tokens));
+    let op = match ty {
+        TypeSymbol::Special(SpecialType::NUInt) if value as u32 > i32::MAX as u32 => Opcode::ConvU,
+        TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt) => Opcode::ConvI,
+        _ => return,
+    };
+    out.push(Instruction::simple(op));
 }
 
 /// The instruction that loads the integer constant `value` as a value of type `ty`: `ldc.i8` for a

@@ -129,35 +129,35 @@ namespace System
         public System.Reflection.PropertyInfo GetProperty(string name)
         {
             if (name == null) throw new ArgumentNullException("name");
-            System.Reflection.PropertyInfo[] found = PropertiesOf(GetAccessorPairs(false, name));
+            System.Reflection.PropertyInfo[] found = PropertiesOf(this, GetAccessorPairs(false, name));
             if (found.Length > 1) throw new System.Reflection.AmbiguousMatchException();
             return found.Length == 0 ? null : found[0];
         }
 
-        public System.Reflection.PropertyInfo[] GetProperties() { return PropertiesOf(GetAccessorPairs(false, null)); }
+        public System.Reflection.PropertyInfo[] GetProperties() { return PropertiesOf(this, GetAccessorPairs(false, null)); }
 
-        private static System.Reflection.PropertyInfo[] PropertiesOf(System.Reflection.MethodInfo[] accessors)
+        private static System.Reflection.PropertyInfo[] PropertiesOf(Type askedOf, System.Reflection.MethodInfo[] accessors)
         {
             System.Reflection.PropertyInfo[] result = new System.Reflection.PropertyInfo[accessors.Length / 2];
             for (int i = 0; i < result.Length; i++)
-                result[i] = new System.Reflection.PropertyInfo(accessors[2 * i], accessors[2 * i + 1]);
+                result[i] = new System.Reflection.PropertyInfo(askedOf, accessors[2 * i], accessors[2 * i + 1]);
             return result;
         }
 
         public System.Reflection.EventInfo GetEvent(string name)
         {
             if (name == null) throw new ArgumentNullException("name");
-            System.Reflection.EventInfo[] found = EventsOf(GetAccessorPairs(true, name));
+            System.Reflection.EventInfo[] found = EventsOf(this, GetAccessorPairs(true, name));
             return found.Length == 0 ? null : found[0];
         }
 
-        public virtual System.Reflection.EventInfo[] GetEvents() { return EventsOf(GetAccessorPairs(true, null)); }
+        public virtual System.Reflection.EventInfo[] GetEvents() { return EventsOf(this, GetAccessorPairs(true, null)); }
 
-        private static System.Reflection.EventInfo[] EventsOf(System.Reflection.MethodInfo[] accessors)
+        private static System.Reflection.EventInfo[] EventsOf(Type askedOf, System.Reflection.MethodInfo[] accessors)
         {
             System.Reflection.EventInfo[] result = new System.Reflection.EventInfo[accessors.Length / 2];
             for (int i = 0; i < result.Length; i++)
-                result[i] = new System.Reflection.EventInfo(accessors[2 * i], accessors[2 * i + 1]);
+                result[i] = new System.Reflection.EventInfo(askedOf, accessors[2 * i], accessors[2 * i + 1]);
             return result;
         }
 

@@ -3,8 +3,8 @@
 //! Null coalescing assignment, Detailed design).
 
 use super::{
-    Binder, BoundExpr, BoundExprKind, WritePosition, argument_display, error_expr,
-    is_default_literal, throw_marker, typeless_kind, without_parentheses,
+    Binder, BoundExpr, BoundExprKind, LanguageVersion, argument_display, error_expr,
+    implicit_array_new_arm, is_default_literal, throw_marker, typeless_kind, without_parentheses,
 };
 use crate::conversion::nullable_underlying;
 use crate::diagnostic::{Diagnostic, DiagnosticKind};
@@ -75,6 +75,9 @@ impl Binder {
             left.ty = pointer;
             let name = if matches!(right.kind, ExprKind::Throw(_)) {
                 argument_display(&throw_marker())
+            } else if self.language_version >= LanguageVersion::CSharp9 && implicit_array_new_arm(right) {
+                // A `new()` fallback takes the left operand's type, and an error type leaves it unbound and unreported.
+                "new()".into()
             } else if fallback.ty.is_error() {
                 return bound;
             } else {
@@ -103,13 +106,13 @@ impl Binder {
         // Named index arguments are evaluated in source order (C# 4.0 spec, 7.5.1.2,
         // Run-time evaluation of argument lists). Keep their sequence around the whole
         // operation, including the setter.
-        let (mut read, prefix) = match read.kind {
+        let (mut read, mut prefix) = match read.kind {
             BoundExprKind::Sequence { spilled, value }
                 if matches!(syntax.kind, ExprKind::ElementAccess { .. }) => (*value, spilled),
             _ => (read, Vec::new()),
         };
         let mut spilled = Vec::new();
-        let Some(write) = self.check_coalescing_target(&mut read, syntax, &mut spilled) else {
+        let Some(write) = self.check_coalescing_target(&mut read, syntax, &mut prefix, &mut spilled) else {
             let rhs = self.bind_convertible(value);
             return self.invalid_coalescing_operands(read, rhs, spilled, prefix);
         };
@@ -249,10 +252,13 @@ impl Binder {
     }
 
     /// Check the read and the write before replacing any part of the target with a temporary.
+    /// `prefix` holds what the read of an indexer has saved already, and takes the receiver that
+    /// [`Self::save_coalescing_receiver`] saves.
     fn check_coalescing_target(
         &mut self,
         read: &mut BoundExpr,
         syntax: &Expr,
+        prefix: &mut Vec<BoundExpr>,
         spilled: &mut Vec<BoundExpr>,
     ) -> Option<BoundExpr> {
         let at = syntax.span;
@@ -261,20 +267,26 @@ impl Binder {
             return None;
         }
         if matches!(syntax.kind, ExprKind::ElementAccess { .. })
-            && let BoundExprKind::Call { method: Some(getter), .. } = &read.kind
+            && let BoundExprKind::Call { callee, method: Some(getter), .. } = &read.kind
             && self.is_indexer_read(getter)
+            && let BoundExprKind::MethodGroup { receiver, .. } = &callee.kind
         {
-            if !self.check_indexer_has_setter(getter, at)
-                || !self.check_variable(read, syntax, WritePosition::Assignment)
+            // Whether the setter can be called depends on the receiver that the source names, and on
+            // the setter: a `readonly` one accepts a read-only variable (C# 8.0 proposal, Readonly
+            // Instance Members, Design).
+            let receiver = Self::saved_indexer_receiver(receiver, prefix).unwrap_or(receiver).clone();
+            let getter = getter.clone();
+            if !self.check_indexer_has_setter(&getter, at)
+                || !self.check_indexer_step_receiver(&receiver, &getter, syntax)
             {
                 return None;
             }
-            return self.capture_coalescing_indexer(read, spilled, at);
+            return self.capture_coalescing_indexer(read, prefix, spilled, at);
         }
         if !self.check_assignment_target(read, syntax) || read.ty.is_error() {
             return None;
         }
-        self.capture_coalescing_place(read, spilled);
+        self.capture_coalescing_place(read, prefix, spilled);
         let mut write = read.clone();
         if let BoundExprKind::PropertyAccess { receiver, setter_declaring_type, name, .. } = &read.kind
             && !self.property_has_setter(setter_declaring_type, name)
@@ -289,7 +301,24 @@ impl Binder {
         Some(write)
     }
 
-    fn capture_coalescing_place(&self, read: &mut BoundExpr, spilled: &mut Vec<BoundExpr>) {
+    /// Saves the receiver of a property or an indexer. A struct that is a value, or the copy of a read-only
+    /// variable, is saved in `prefix`, around the whole operation, and both accessors get its address. The
+    /// target is evaluated once (C# 8.0 proposal, Null coalescing assignment, Detailed design), so the setter
+    /// sees what the getter changes in the struct.
+    fn save_coalescing_receiver(
+        &self, receiver: BoundExpr, prefix: &mut Vec<BoundExpr>, spilled: &mut Vec<BoundExpr>,
+    ) -> BoundExpr {
+        let by_value = !matches!(receiver.kind, BoundExprKind::This | BoundExprKind::Base
+                | BoundExprKind::BaseOf(_) | BoundExprKind::Temp(_))
+            && self.can_be_value_type(&receiver.ty)
+            && !self.names_writable_storage(&receiver);
+        let receiver = if by_value { Self::spill_named_operand(receiver, prefix) } else { receiver };
+        self.pass_saved_receiver(receiver, spilled)
+    }
+
+    fn capture_coalescing_place(
+        &self, read: &mut BoundExpr, prefix: &mut Vec<BoundExpr>, spilled: &mut Vec<BoundExpr>,
+    ) {
         match &mut read.kind {
             BoundExprKind::Local(_) => {}
             // Save the array and its indices separately. When `??=` skips the store, it also
@@ -308,6 +337,15 @@ impl Binder {
                     **receiver = self.spill_named_receiver(core::mem::replace(receiver, error_expr()), spilled);
                 }
             }
+            BoundExprKind::PropertyAccess { .. } => {
+                self.prepare_property_update(read);
+                if let BoundExprKind::PropertyAccess { receiver, .. } = &mut read.kind
+                    && !matches!(receiver.kind, BoundExprKind::TypeReference(_))
+                {
+                    let original = core::mem::replace(&mut **receiver, error_expr());
+                    **receiver = self.save_coalescing_receiver(original, prefix, spilled);
+                }
+            }
             _ => *read = self.capture_compound_target(core::mem::replace(read, error_expr()), spilled),
         }
     }
@@ -317,6 +355,7 @@ impl Binder {
     fn capture_coalescing_indexer(
         &mut self,
         read: &mut BoundExpr,
+        prefix: &mut Vec<BoundExpr>,
         spilled: &mut Vec<BoundExpr>,
         at: Span,
     ) -> Option<BoundExpr> {
@@ -326,14 +365,14 @@ impl Binder {
         let BoundExprKind::MethodGroup { receiver, .. } = &mut callee.kind else {
             unreachable!()
         };
-        **receiver = self.spill_named_receiver(core::mem::replace(receiver, error_expr()), spilled);
+        **receiver = self.save_coalescing_receiver(core::mem::replace(receiver, error_expr()), prefix, spilled);
         for argument in arguments.iter_mut() {
             *argument = Self::spill_named_operand(core::mem::replace(argument, error_expr()), spilled);
         }
         let accessor = format!("set_{}", getter.name.strip_prefix("get_")?);
         // The setter is chosen by the indices alone, as an indexer store's is: the assigned value
         // has no part in the choice (ECMA-334 2nd ed 14.5.6.2, Indexer access).
-        let names = alloc::vec![None; arguments.len()];
+        let names = Self::positional_indices(arguments.len());
         let (setter, _, _) =
             self.resolve_indexer_accessor(receiver, &accessor, arguments.clone(), &names, at)?;
         self.check_base_indexer(receiver, &setter, at);

@@ -710,7 +710,7 @@ mod serve {
             .expect("the USART carrier is always present");
 
         if let Some((module, entry)) = boot_image {
-            let _ = run_deployed_with(&mut transport, &module, entry, &mut configure_vm);
+            let _ = run_deployed_with(&mut transport, &flash, &module, entry, &mut configure_vm);
             crate::stm32_pin_events::disarm_every_line(&LINES);
         }
 

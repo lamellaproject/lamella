@@ -194,6 +194,38 @@ impl Spiller<'_> {
             self.spill(expr, span, out);
             return Ok(());
         }
+        if let BoundExprKind::Sequence { spilled, value } = &mut expr.kind
+            && let [saved, named @ ..] = &mut spilled[..]
+        {
+            if let BoundExprKind::Call { callee, arguments, .. } = &mut value.kind
+                && let BoundExprKind::MethodGroup { receiver, .. } = &callee.kind
+                && crate::expr::is_value_type(&receiver.ty, self.tokens)
+                && let Some(target) = saved_receiver(receiver, saved)
+            {
+                // Evaluate a call that supplies a copy now. For a variable
+                // keep its location until the call reads the receiver.
+                self.hoist(target, span, out)?;
+                if matches!(receiver.kind, BoundExprKind::Temp(0))
+                    && matches!(target.kind, BoundExprKind::Dereference { .. })
+                {
+                    self.spill(target, span, out);
+                } else {
+                    self.spill_input(target, span, out);
+                }
+                let written = if named.is_empty() { &mut arguments[..] } else { named };
+                let mut operands: Vec<_> = written.iter_mut().map(Operand::value).collect();
+                return self.hoist_operands(&mut operands, span, out);
+            }
+            if named.is_empty()
+                && let BoundExprKind::Sequence { spilled: stores, value: result } = &mut value.kind
+                && matches!(stores.last().map(|e| &e.kind), Some(BoundExprKind::Temp(0)))
+                && matches!(result.kind, BoundExprKind::Temp(i) if i as usize + 1 == stores.len())
+            {
+                self.hoist_record_stores(saved, stores, span, out)?;
+                *expr = saved.clone();
+                return Ok(());
+            }
+        }
         if let BoundExprKind::Conditional {
             condition,
             when_true,
@@ -207,21 +239,152 @@ impl Spiller<'_> {
             self.spill(expr, span, out);
             return Ok(());
         }
+        if let BoundExprKind::ElementAccess { receiver, indices } = &mut expr.kind
+            && matches!(receiver.ty, TypeSymbol::ByRef(_))
+            && let BoundExprKind::AddressOf { operand: first } = &mut receiver.kind
+            && let [index] = &mut indices[..]
+        {
+            // Indexing a movable buffer starts with a pointer to its first
+            // element (ECMA-334 7th ed 23.8.3, Fixed-size buffers in expressions).
+            // Save that address before evaluating an index that can change the owner.
+            self.hoist(first, span, out)?;
+            if holds(index) {
+                self.spill(receiver, span, out);
+                self.hoist(index, span, out)?;
+            }
+            return Ok(());
+        }
+        if let BoundExprKind::Assignment { operator, target, value, .. } = &mut expr.kind
+            && *operator != AssignmentOperator::Assign
+            && let Some(address) = buffer_element_address(target)
+        {
+            self.hoist(address, span, out)?;
+            if holds(value) {
+                // Save the address and the old element before evaluating the
+                // right operand (ECMA-334 2nd ed 14.13.2, Compound assignment).
+                // Update the saved value so the operator keeps its conversions.
+                self.spill(address, span, out);
+                let destination = target.clone();
+                self.spill(target, span, out);
+                self.hoist(value, span, out)?;
+                let update = core::mem::replace(&mut expr.kind, BoundExprKind::Error);
+                expr.kind = BoundExprKind::Assignment {
+                    operator: AssignmentOperator::Assign,
+                    target: destination,
+                    value: Box::new(BoundExpr { kind: update, ty: expr.ty.clone() }),
+                    checked: false,
+                };
+            }
+            return Ok(());
+        }
+        // A property's or an event's receiver saved by its address, `*(ref place, Temp(0))`: the
+        // allocations inside the place run first, and the address is still taken from the place,
+        // so the accessor sees the storage the place names (ECMA-334 7th ed 12.8.21, Stack allocation).
+        if let BoundExprKind::Dereference { operand } = &mut expr.kind
+            && let BoundExprKind::Sequence { spilled, value } = &mut operand.kind
+            && matches!(value.kind, BoundExprKind::Temp(0))
+            && let [BoundExpr { kind: BoundExprKind::Ref { operand: place, .. }, .. }] = &mut spilled[..]
+        {
+            return self.hoist(place, span, out);
+        }
         let is_value_type = |ty: &TypeSymbol| crate::expr::is_value_type(ty, self.tokens);
         let Some(mut operands) = ordered_operands(&mut expr.kind, &is_value_type) else {
             return Err(unsupported());
         };
+        self.hoist_operands(&mut operands, span, out)
+    }
+
+    /// The outer sequence saves the clone. The inner one stores each member
+    /// and returns that same clone. Give the clone a local so each store can
+    /// run as a statement before the next allocation (C# 9.0 proposal,
+    /// Records, `with` expression).
+    fn hoist_record_stores(
+        &mut self, copy: &mut BoundExpr, stores: &mut Vec<BoundExpr>, span: Span, out: &mut Vec<BoundStmt>,
+    ) -> Result<(), EmitError> {
+        self.hoist(copy, span, out)?;
+        self.spill(copy, span, out);
+        stores.pop();
+        for mut store in core::mem::take(stores) {
+            let BoundExprKind::Assignment { target, value, .. } = &mut store.kind else {
+                return Err(unsupported());
+            };
+            match &mut target.kind {
+                BoundExprKind::FieldAccess { receiver, .. } | BoundExprKind::PropertyAccess { receiver, .. }
+                    if matches!(receiver.kind, BoundExprKind::Temp(0)) => **receiver = copy.clone(),
+                _ => return Err(unsupported()),
+            }
+            self.hoist(value, span, out)?;
+            out.push(BoundStmt { span, kind: BoundStmtKind::Expression(store) });
+        }
+        Ok(())
+    }
+
+    fn hoist_operands(
+        &mut self, operands: &mut [Operand<'_>], span: Span, out: &mut Vec<BoundStmt>,
+    ) -> Result<(), EmitError> {
         let Some(last) = operands.iter().rposition(|operand| holds(operand.expr)) else {
             return Ok(());
         };
-        for operand in operands.iter_mut().take(last + 1) {
+        for (index, operand) in operands.iter_mut().take(last + 1).enumerate() {
+            if let BoundExprKind::Ref { operand: target, .. } = &mut operand.expr.kind
+                && matches!(operand.expr.ty, TypeSymbol::ByRef(_))
+            {
+                self.hoist(target, span, out)?;
+                if index < last {
+                    self.spill_input(target, span, out);
+                }
+                continue;
+            }
+            if let BoundExprKind::Ref { operand: target, .. } = &mut operand.expr.kind
+                && let Some(address) = buffer_element_address(target)
+            {
+                self.hoist(address, span, out)?;
+                if index < last {
+                    self.spill(address, span, out);
+                }
+                continue;
+            }
             if holds(operand.expr) {
+                // Evaluate operands from left to right (ECMA-334 2nd ed 14.2,
+                // Operators). Finish the index and save the element before a
+                // later allocation can change it.
+                let save = index < last && operand.spills && holds_buffer_address(operand.expr);
                 self.hoist(operand.expr, span, out)?;
+                if save {
+                    self.spill(operand.expr, span, out);
+                }
+            } else if operand.spills && operand.by_address {
+                // A receiver a reference names is stored as that reference: a copy of the struct would
+                // leave the call changing the copy (ECMA-334 7th ed 12.6.6, Function member invocation).
+                self.spill_input(operand.expr, span, out);
             } else if operand.spills {
                 self.spill(operand.expr, span, out);
             }
         }
         Ok(())
+    }
+
+    /// Save the input address before a later allocation evaluates its size.
+    /// Evaluating the operand as a call argument preserves the alias to a
+    /// variable or the temporary holding a converted value (ECMA-334 7th ed
+    /// 12.6.2.3, Run-time evaluation of argument lists).
+    fn spill_input(&mut self, target: &mut BoundExpr, span: Span, out: &mut Vec<BoundStmt>) {
+        let ty = TypeSymbol::ByRef(Box::new(target.ty.clone()));
+        let kind = core::mem::replace(&mut target.kind, BoundExprKind::Error);
+        let operand = Box::new(BoundExpr { kind, ty: target.ty.clone() });
+        let argument = BoundExpr {
+            kind: BoundExprKind::Ref { out: false, operand },
+            ty: ty.clone(),
+        };
+        let mut address = BoundExpr {
+            kind: BoundExprKind::Sequence {
+                spilled: alloc::vec![argument],
+                value: Box::new(BoundExpr { kind: BoundExprKind::Temp(0), ty: ty.clone() }),
+            },
+            ty,
+        };
+        self.spill(&mut address, span, out);
+        target.kind = address.kind;
     }
 
     /// Replaces `expr` with a read of a fresh temporary local, declared and initialized from it by
@@ -230,10 +393,18 @@ impl Spiller<'_> {
         let name: Box<str> = format!("<stackalloc>{}", self.next).into();
         self.next += 1;
         let ty = expr.ty.clone();
-        let read = BoundExpr {
-            ty: ty.clone(),
-            kind: BoundExprKind::Local(name.clone()),
+        let local = BoundExprKind::Local(name.clone());
+        let kind = match &ty {
+            // Reading a ref local loads the element. The saved buffer address
+            // must instead reach the index calculation or store unchanged.
+            TypeSymbol::ByRef(element) if matches!(expr.kind, BoundExprKind::AddressOf { .. }) => {
+                BoundExprKind::AddressOf {
+                    operand: Box::new(BoundExpr { kind: local, ty: (**element).clone() }),
+                }
+            }
+            _ => local,
         };
+        let read = BoundExpr { ty: ty.clone(), kind };
         let value = core::mem::replace(expr, read);
         out.push(BoundStmt {
             span,
@@ -254,6 +425,52 @@ impl Spiller<'_> {
 struct Operand<'e> {
     expr: &'e mut BoundExpr,
     spills: bool,
+    /// A receiver of a value type that a managed reference names, such as a call's `ref` return:
+    /// storing it first stores the reference, so the call still runs on the storage it names.
+    by_address: bool,
+}
+
+impl<'e> Operand<'e> {
+    fn value(expr: &'e mut BoundExpr) -> Self {
+        let spills = spills_as_value(expr);
+        Self { expr, spills, by_address: false }
+    }
+}
+
+/// Whether `expr` reads the storage a managed reference names, `*r`, as a call's `ref` return does.
+fn names_referenced_storage(expr: &BoundExpr) -> bool {
+    matches!(&expr.kind, BoundExprKind::Dereference { operand } if matches!(operand.ty, TypeSymbol::ByRef(_)))
+}
+
+fn saved_receiver<'e>(receiver: &BoundExpr, saved: &'e mut BoundExpr) -> Option<&'e mut BoundExpr> {
+    match &receiver.kind {
+        BoundExprKind::Temp(0) if matches!(saved.kind, BoundExprKind::Local(_) | BoundExprKind::This
+            | BoundExprKind::FieldAccess { .. } | BoundExprKind::Dereference { .. }) => Some(saved),
+        BoundExprKind::Dereference { operand } if matches!(operand.kind, BoundExprKind::Temp(0))
+            && matches!(saved.ty, TypeSymbol::ByRef(_))
+            && let BoundExprKind::Ref { operand, .. } = &mut saved.kind => Some(operand),
+        _ => None,
+    }
+}
+
+fn managed_buffer_address(expr: &BoundExpr) -> bool {
+    matches!(expr.ty, TypeSymbol::ByRef(_))
+        && matches!(&expr.kind, BoundExprKind::AddressOf { operand }
+            if matches!(&operand.kind, BoundExprKind::ElementAccess { receiver, .. }
+                if matches!(receiver.ty, TypeSymbol::ByRef(_))))
+}
+
+fn holds_buffer_address(expr: &BoundExpr) -> bool {
+    let mut found = false;
+    crate::awaitlower::visit_expr(expr, &mut |node| found |= managed_buffer_address(node));
+    found
+}
+
+fn buffer_element_address(expr: &mut BoundExpr) -> Option<&mut BoundExpr> {
+    match &mut expr.kind {
+        BoundExprKind::Dereference { operand } if managed_buffer_address(operand) => Some(operand),
+        _ => None,
+    }
 }
 
 /// The operands of `kind` in the order the emitter evaluates them, or `None` for a form this pass
@@ -262,15 +479,25 @@ fn ordered_operands<'e>(
     kind: &'e mut BoundExprKind,
     is_value_type: &dyn Fn(&TypeSymbol) -> bool,
 ) -> Option<Vec<Operand<'e>>> {
-    let value = |expr: &'e mut BoundExpr| {
-        let spills = spills_as_value(expr);
-        Operand { expr, spills }
-    };
+    let value = Operand::value;
     let receiver = |expr: &'e mut BoundExpr| {
         let spills = spills_as_value(expr) && !(is_value_type(&expr.ty) && is_variable(expr));
-        Operand { expr, spills }
+        let by_address = is_value_type(&expr.ty) && names_referenced_storage(expr);
+        Operand { expr, spills, by_address }
     };
     Some(match kind {
+        BoundExprKind::Postfix { operand, .. } | BoundExprKind::Ref { operand, .. } => {
+            alloc::vec![value(buffer_element_address(operand)?)]
+        }
+        BoundExprKind::Dereference { operand } if managed_buffer_address(operand) => {
+            alloc::vec![value(operand)]
+        }
+        BoundExprKind::AddressOf { operand }
+            if matches!(&operand.kind, BoundExprKind::ElementAccess { receiver, .. }
+                if matches!(receiver.ty, TypeSymbol::ByRef(_))) =>
+        {
+            alloc::vec![value(operand)]
+        }
         BoundExprKind::Conversion { operand, .. }
         | BoundExprKind::Cast { operand, .. }
         | BoundExprKind::Unary { operand, .. } => alloc::vec![value(operand)],
@@ -329,6 +556,9 @@ fn ordered_operands<'e>(
         } => {
             let mut operands = match &mut target.kind {
                 BoundExprKind::Local(_) => Vec::new(),
+                BoundExprKind::Dereference { operand } if managed_buffer_address(operand) => {
+                    alloc::vec![value(operand)]
+                }
                 BoundExprKind::FieldAccess { receiver: target, .. }
                 | BoundExprKind::PropertyAccess { receiver: target, .. } => {
                     alloc::vec![receiver(target)]

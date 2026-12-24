@@ -1,8 +1,6 @@
 # INSTANCE map: where each ESP32-C6 block copy sits.
-# The C6 has no RESETS-style bit table: module reset rides each slot's PCR
-# register, so the record is bases only. The GPIO matrix (0x60091000) joins when a binding
-# first routes a non-native pin. uart1 (register-identical at its own base) joins with its
-# first binding, verified against the TRM with it open.
+# The chip has no register with the reset bits of all blocks: each block's reset bit is in its own PCR
+# register (blocks/pcr.toml). So a row here gives a block's base address alone.
 
 [table]
 kind = "instances"
@@ -24,3 +22,24 @@ base = 0x60096000
 name = "io_mux"
 block = "io-mux"
 base = 0x60090000
+
+[[instances]]
+name = "gpio"
+block = "gpio"
+port = "g"                  # every pad is a GPIO<n>, and this block holds each one's output, enable and input bits
+base = 0x60091000
+
+[[instances]]
+name = "i2c0"
+block = "i2c"
+base = 0x60004000
+
+[[instances]]
+name = "spi2"
+block = "spi"
+base = 0x60081000
+
+[[instances]]
+name = "systimer"
+block = "systimer"
+base = 0x6000A000

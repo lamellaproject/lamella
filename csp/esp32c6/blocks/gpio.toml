@@ -1,0 +1,70 @@
+# BLOCK layout: the ESP32-C6 GPIO matrix. It joins a peripheral's signals to the pads, for a signal
+# that no pad carries by its IO MUX function. Offsets are instance-base-relative; the base lives in
+# ../instances.toml. Each pad's function, buffers and pulls are the IO MUX's (blocks/io-mux.toml).
+
+[table]
+kind = "block"
+family = "esp32c6"
+block = "gpio"
+sources = ["ESP32-C6 TRM v1.2 ch 7 (IO MUX and GPIO Matrix)", "espressif/svd esp32c6.svd (bit positions)"]
+notes = [
+    "A peripheral's output reaches GPIO n through FUNC0_OUT_SEL_CFG + 4 * n, which names the signal. Its input takes GPIO n through FUNC0_IN_SEL_CFG + 4 * signal, which names the pad, with SEL at 1 (7.4 and 7.5).",
+    "Table 7.11-1 numbers the signals. The main I2C controller's SCL is 45 and its SDA is 46, in and out. GP-SPI2's clock is 63 and its FSPID, a master's MOSI, 65, both out; its FSPIQ, a master's MISO, is 64, in.",
+]
+
+[registers.OUT_W1TS]
+offset = 0x8
+width = 32
+fields = { PINS = [0, 32] }
+notes = "Bit n written as 1 sets GPIO n's output level high."
+
+[registers.OUT_W1TC]
+offset = 0xC
+width = 32
+fields = { PINS = [0, 32] }
+notes = "Bit n written as 1 sets GPIO n's output level low."
+
+[registers.ENABLE_W1TS]
+offset = 0x24
+width = 32
+fields = { PINS = [0, 32] }
+notes = "Bit n written as 1 makes GPIO n an output, where its FUNC_OUT_SEL_CFG names the GPIO output registers."
+
+[registers.ENABLE_W1TC]
+offset = 0x28
+width = 32
+fields = { PINS = [0, 32] }
+notes = "Bit n written as 1 ends that: GPIO n is no output, where its FUNC_OUT_SEL_CFG names the GPIO output registers."
+
+[registers.IN]
+offset = 0x3C
+width = 32
+fields = { PINS = [0, 32] }
+notes = "Bit n is the level at GPIO n's pad, while the pad's input buffer is on."
+
+[registers.PIN0]
+offset = 0x74
+width = 32
+fields = { PAD_DRIVER = [2, 1] }
+notes = "GPIO0's register; GPIO n's is 4 * n bytes on. PAD_DRIVER 1 = open drain."
+
+[registers.FUNC0_IN_SEL_CFG]
+offset = 0x154
+width = 32
+fields = { IN_SEL = [0, 6], IN_INV_SEL = [6, 1], SEL = [7, 1] }
+notes = "Signal 0's register; signal s's is 4 * s bytes on."
+
+[registers.FUNC0_OUT_SEL_CFG]
+offset = 0x554
+width = 32
+fields = { OUT_SEL = [0, 8], INV_SEL = [8, 1], OEN_SEL = [9, 1], OEN_INV_SEL = [10, 1] }
+notes = "GPIO0's register; GPIO n's is 4 * n bytes on. OUT_SEL 128 = the GPIO output registers. OEN_SEL 0 = the peripheral's own output enable."
+
+[constants]
+STRIDE = 4
+SIG_I2CEXT0_SCL = 45
+SIG_I2CEXT0_SDA = 46
+SIG_FSPICLK = 63
+SIG_FSPIQ = 64
+SIG_FSPID = 65
+SIG_GPIO_OUT = 128

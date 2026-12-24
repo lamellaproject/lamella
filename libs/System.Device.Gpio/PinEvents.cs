@@ -18,6 +18,8 @@ namespace Lamella.Hardware
 
         private static int lost;
 
+        internal static bool Calling;
+
         /// <summary>How many times the queue between the interrupt handler and this class has
         /// dropped events because it was full.</summary>
         /// <remarks>
@@ -97,17 +99,26 @@ namespace Lamella.Hardware
         internal static void Dispatch(int token, bool level)
         {
             PinEventTypes changeType = level ? PinEventTypes.Rising : PinEventTypes.Falling;
-            for (int i = 0; i < count; i = i + 1)
+            bool within = Calling;
+            Calling = true;
+            try
             {
-                if (tokens[i] != token)
+                for (int i = 0; i < count; i = i + 1)
                 {
-                    continue;
+                    if (tokens[i] != token)
+                    {
+                        continue;
+                    }
+                    if ((wanted[i] & changeType) == PinEventTypes.None)
+                    {
+                        continue;
+                    }
+                    handlers[i](senders[i], new PinValueChangedEventArgs(changeType, pins[i]));
                 }
-                if ((wanted[i] & changeType) == PinEventTypes.None)
-                {
-                    continue;
-                }
-                handlers[i](senders[i], new PinValueChangedEventArgs(changeType, pins[i]));
+            }
+            finally
+            {
+                Calling = within;
             }
         }
 

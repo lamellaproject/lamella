@@ -4,6 +4,10 @@ using Lamella.Hardware;
 namespace System.Device.I2c
 {
     /// <summary>The communications channel to a device on an I2C bus.</summary>
+    /// <remarks>The transfers on a bus run one after another, whichever threads ask for them. A pin-change callback
+    /// interrupts the program's threads and cannot wait for one of them: a transfer that it asks for while a thread uses
+    /// the bus throws an <see cref="System.IO.IOException"/>. Let the callback wake a thread that does the
+    /// transfer.</remarks>
     public abstract class I2cDevice : System.IDisposable
     {
         /// <summary>Initializes the base class.</summary>
@@ -94,30 +98,72 @@ namespace System.Device.I2c
             int address = MessageAddress();
             if (buffer.Length == 0) throw new System.ArgumentException("buffer cannot be empty.", "buffer");
             RequireSevenBits(address);
-            Check(_driver.Read(address, buffer, buffer.Length), false);
+            int status;
+            EnterBus();
+            try
+            {
+                status = _driver.Read(address, buffer, buffer.Length);
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status, false);
         }
 
         public override byte ReadByte()
         {
             int address = MessageAddress();
             RequireSevenBits(address);
-            Check(_driver.Read(address, new System.Span<byte>(_one), 1), false);
-            return _one[0];
+            int status;
+            byte value;
+            EnterBus();
+            try
+            {
+                status = _driver.Read(address, new System.Span<byte>(_one), 1);
+                value = _one[0];
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status, false);
+            return value;
         }
 
         public override void Write(System.ReadOnlySpan<byte> buffer)
         {
             int address = MessageAddress();
             RequireSevenBits(address);
-            Check(_driver.Write(address, buffer, buffer.Length), true);
+            int status;
+            EnterBus();
+            try
+            {
+                status = _driver.Write(address, buffer, buffer.Length);
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status, true);
         }
 
         public override void WriteByte(byte value)
         {
             int address = MessageAddress();
             RequireSevenBits(address);
-            _one[0] = value;
-            Check(_driver.Write(address, new System.ReadOnlySpan<byte>(_one), 1), true);
+            int status;
+            EnterBus();
+            try
+            {
+                _one[0] = value;
+                status = _driver.Write(address, new System.ReadOnlySpan<byte>(_one), 1);
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status, true);
         }
 
         public override void WriteRead(System.ReadOnlySpan<byte> writeBuffer, System.Span<byte> readBuffer)
@@ -125,8 +171,32 @@ namespace System.Device.I2c
             int address = MessageAddress();
             if (readBuffer.Length == 0) throw new System.ArgumentException("readBuffer cannot be empty.", "readBuffer");
             RequireSevenBits(address);
-            Check(_driver.WriteRead(address, writeBuffer, writeBuffer.Length,
-                readBuffer, readBuffer.Length), true);
+            int status;
+            EnterBus();
+            try
+            {
+                status = _driver.WriteRead(address, writeBuffer, writeBuffer.Length, readBuffer, readBuffer.Length);
+            }
+            finally
+            {
+                ExitBus();
+            }
+            Check(status, true);
+        }
+
+        private void EnterBus()
+        {
+#if LAMELLA_SURFACE_THREADS
+            if (PinEvents.Calling) Buses.EnterFromCallback(_driver, "I2C bus ", _settings.BusId);
+            else System.Threading.Monitor.Enter(_driver);
+#endif
+        }
+
+        private void ExitBus()
+        {
+#if LAMELLA_SURFACE_THREADS
+            System.Threading.Monitor.Exit(_driver);
+#endif
         }
 
         private int MessageAddress()

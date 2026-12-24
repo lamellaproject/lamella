@@ -35,6 +35,8 @@ lamella-board-buses = { path = "../lamella-board-buses", optional = true }
 lamella-console-ring = { path = "../lamella-console-ring", optional = true }
 
 [dev-dependencies]
+lamella-assemble = { path = "../lamella-assemble" }
+lamella-syntax = { path = "../lamella-syntax" }
 lamella-dwarf = { path = "../lamella-dwarf" }
 lamella-debug-riscv = { path = "../lamella-debug-riscv" }
 lamella-riscv-debug = { path = "../lamella-riscv-debug", features = ["sim"] }

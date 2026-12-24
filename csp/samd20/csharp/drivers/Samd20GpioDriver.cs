@@ -44,6 +44,12 @@ internal sealed class Samd20GpioDriver : GpioDriver
         Mmio.Write8(PinCfgAddress(pinNumber), (byte)Samd20PortLayout.PINCFG0_INEN);
     }
 
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output) Write(pinNumber, initialValue);
+        SetPinMode(pinNumber, mode);
+    }
+
     protected internal override PinMode GetPinMode(int pinNumber)
     {
         if ((Mmio.Read32(GroupBase(pinNumber) + Samd20PortLayout.DIR_OFF) & PinMask(pinNumber)) != 0u)

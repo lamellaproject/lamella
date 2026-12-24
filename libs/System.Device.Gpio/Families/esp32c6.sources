@@ -1,0 +1,17 @@
+# The sources the esp32c6 build of System.Device.Gpio carries beside the library's own, one path per
+# line, from csp/esp32c6/csharp: the chip's GPIO, I2C and SPI drivers, and the bindings and the register
+# layouts that they take. build-managed compiles them into that build, and build-boards leaves them out
+# of each ESP32-C6 board's assembly, which references that build instead, so each of these types is in
+# exactly one assembly. The rest of csp/esp32c6/csharp is the boards'.
+drivers/Esp32C6GpioDriver.cs
+drivers/Esp32C6I2cDriver.cs
+drivers/Esp32C6SpiDriver.cs
+Esp32C6I2cBinding.cs
+Esp32C6SpiBinding.cs
+Esp32c6GpioLayout.g.cs
+Esp32c6I2cLayout.g.cs
+Esp32c6Instances.g.cs
+Esp32c6IoMuxLayout.g.cs
+Esp32c6PcrLayout.g.cs
+Esp32c6SpiLayout.g.cs
+Esp32c6SystimerLayout.g.cs

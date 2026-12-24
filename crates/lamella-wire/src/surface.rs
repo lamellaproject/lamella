@@ -10,7 +10,7 @@ pub const NETFX_1_1: u64 = 1 << 0;
 /// The .NET 2.0 era members of types the base contract already carries. Requires [`NETFX_1_1`] and
 /// [`GENERICS`].
 pub const NETFX_2_0: u64 = 1 << 1;
-/// The .NET 4.0 era members of types the base contract already carries. Requires [`NETFX_2_0`].
+/// The .NET 4.0 era members of types the base contract already carries. Requires [`NETFX_3_5`].
 pub const NETFX_4_0: u64 = 1 << 2;
 /// The .NET 4.5 era members of types the base contract already carries. Requires [`NETFX_4_0`].
 pub const NETFX_4_5: u64 = 1 << 3;
@@ -65,14 +65,18 @@ pub const NETCORE_2_1: u64 = 1 << 22;
 pub const NETCORE_3_0: u64 = 1 << 23;
 /// The .NET 5.0 members: the rung above [`NETCORE_3_0`], which it requires.
 pub const NET_5_0: u64 = 1 << 24;
+/// The .NET 3.5 era members of types the base contract already carries: the rung between [`NETFX_2_0`], which
+/// it requires, and [`NETFX_4_0`].
+pub const NETFX_3_5: u64 = 1 << 25;
+/// The .NET 7 members: the rung above [`NET_5_0`], which it requires.
+pub const NET_7_0: u64 = 1 << 26;
 
-/// The era bits together, so "which generation was this built against" is one mask rather than four
-/// tests.
+/// Masks the bits that identify the .NET Framework generation.
 ///
 /// It also cross-checks the version a target reports beside this bitmap for free: which era bits are
 /// set determines the generation, so a manifest whose bitmap and version disagree is detectably
 /// wrong rather than quietly wrong.
-pub const NETFX_MASK: u64 = NETFX_1_1 | NETFX_2_0 | NETFX_4_0 | NETFX_4_5;
+pub const NETFX_MASK: u64 = NETFX_1_1 | NETFX_2_0 | NETFX_3_5 | NETFX_4_0 | NETFX_4_5;
 
 /// Every named symbol, as its bit and the compilation symbol it stands for.
 ///
@@ -106,6 +110,8 @@ pub const NAMED: &[(u64, &str)] = &[
     (NETCORE_2_1, "LAMELLA_SURFACE_NETCORE_2_1"),
     (NETCORE_3_0, "LAMELLA_SURFACE_NETCORE_3_0"),
     (NET_5_0, "LAMELLA_SURFACE_NET_5_0"),
+    (NETFX_3_5, "LAMELLA_SURFACE_NETFX_3_5"),
+    (NET_7_0, "LAMELLA_SURFACE_NET_7_0"),
 ];
 
 /// The bit a compilation symbol stands for, or `None` when this build does not name it.

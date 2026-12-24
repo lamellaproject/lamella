@@ -18,5 +18,9 @@ lamella-ir = { path = "../lamella-ir" }
 lamella-metadata = { path = "../lamella-metadata" }
 lamella-token = { path = "../lamella-token" }
 
+[dev-dependencies]
+lamella-assemble = { path = "../lamella-assemble" }
+lamella-syntax = { path = "../lamella-syntax" }
+
 [lints]
 workspace = true

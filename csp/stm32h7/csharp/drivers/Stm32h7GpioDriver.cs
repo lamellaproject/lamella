@@ -140,6 +140,7 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
     private static void WritePull(int pinNumber, uint pull)
     {
         int port = PortOf(pinNumber);
+        EnsurePortClocked(port);
         WriteTwoBitField(PortBase(port) + Stm32h7GpioLayout.PUPDR_OFF, IndexOf(pinNumber), pull);
     }
 
@@ -159,6 +160,16 @@ internal sealed class Stm32h7GpioDriver : GpioDriver
 
         WriteMode(pinNumber,
             mode == PinMode.Output ? Stm32h7GpioLayout.MODER_MODE_OUTPUT : Stm32h7GpioLayout.MODER_MODE_INPUT);
+    }
+
+    protected internal override void SetPinMode(int pinNumber, PinMode mode, PinValue initialValue)
+    {
+        if (mode == PinMode.Output && !IsReserved(pinNumber))
+        {
+            EnsurePortClocked(PortOf(pinNumber));
+            Write(pinNumber, initialValue);
+        }
+        SetPinMode(pinNumber, mode);
     }
 
     protected internal override PinMode GetPinMode(int pinNumber)

@@ -2,6 +2,8 @@
 //! holds what it captures, and every site that names one becomes the delegate creation or call csc
 //! writes there (ECMA-334 7th ed 12.19, 13.6.4).
 
+pub(crate) mod generic;
+
 use crate::expr::EmitError;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -34,7 +36,10 @@ pub(crate) const DISPLAY_CLASS_PREFIX: &str = "<>c__DisplayClass";
 /// source's spelling, because `this` has none.
 pub(crate) const THIS_FIELD: &str = "<>4__this";
 
-/// The local holding the method body's display CLASS.
+/// The field that links a display class to an enclosing display class.
+const PARENT_FIELD: &str = "<>8__parent";
+
+/// The prefix of the local that holds a display class or struct.
 ///
 pub(crate) const LOCALS_LOCAL: &str = "<>8__locals";
 
@@ -79,20 +84,23 @@ pub(crate) struct DisplayClass {
     pub(crate) is_struct: bool,
     /// Its `S`: the environments' running number within the method, from 0.
     pub(crate) suffix: usize,
+    /// The environment that holds the enclosing instance, if reachable from here.
+    this_env: Option<usize>,
+    pub(crate) generic: Option<generic::ClosureParameters>,
 }
 
 impl DisplayClass {
-    /// Whether `<>4__this` is among its fields.
+    /// Whether a method on this display can reach the enclosing instance.
     #[must_use]
     pub(crate) fn hoists_this(&self) -> bool {
-        self.fields.iter().any(|field| *field == DisplayField::This)
+        self.this_env.is_some()
     }
 
     /// The local -- or, in a function that receives it by reference, the parameter -- that holds
     /// it. One name for both, so an access is spelled the same wherever it is written.
     #[must_use]
     pub(crate) fn local(&self) -> Box<str> {
-        if self.is_struct {
+        if self.is_struct || self.suffix != 0 {
             format!("{LOCALS_LOCAL}{}", self.suffix).into()
         } else {
             Box::from(LOCALS_LOCAL)
@@ -126,6 +134,10 @@ pub(crate) struct LocalFunctionShape {
 pub(crate) struct LoweredLambda {
     /// Which type the synthesized method belongs to.
     pub(crate) home: LambdaHome,
+    /// The number of the display class that owns this method, when it needs one.
+    pub(crate) display: Option<usize>,
+    /// The body constructs a closure over a variable declared inside it.
+    pub(crate) creates_display: bool,
     /// The synthesized method's name: `<M>b__N_K`/`<M>b__K` for a lambda,
     /// `<M>g__F|N_K`/`<M>g__F|K` for a local function -- the enclosing method's name, its ordinal
     /// within the declaring type, and the function's number within the method. The forms without
@@ -196,10 +208,8 @@ pub(crate) struct LambdaLowering {
     /// The lambdas and local functions found, in the order their sites were rewritten -- source
     /// order, which is the order csc emits their methods in.
     pub(crate) sites: Vec<LoweredLambda>,
-    /// The method body's display CLASS, when it needs one.
-    pub(crate) display: Option<DisplayClass>,
-    /// The display STRUCTS, in their number's order.
-    pub(crate) structs: Vec<DisplayClass>,
+    /// The displays in scope order, with each parent before its children.
+    pub(crate) displays: Vec<DisplayClass>,
 }
 
 /// The closure type as a symbol: the ENCLOSING type's path with `<>c` appended.
@@ -387,6 +397,7 @@ impl Function {
 #[derive(Debug, Clone)]
 struct Env {
     scope: ScopeId,
+    parent: Option<usize>,
     variables: Vec<Variable>,
     is_struct: bool,
     /// Dropped by step 4: a method body's environment holding only `this`.
@@ -590,6 +601,7 @@ fn plan(
         }
         envs.push(Env {
             scope: *scope,
+            parent: None,
             variables,
             is_struct,
             removed: false,
@@ -599,45 +611,23 @@ fn plan(
                 fields: Vec::new(),
                 is_struct,
                 suffix: 0,
+                this_env: None,
+                generic: None,
             },
         });
     }
-    for index in &visit {
-        let function = &functions[*index];
-        if function.envs.is_empty() {
-            continue;
-        }
-        let mut remaining = function.envs.clone();
-        let mut containing = None;
-        let mut current = Some(function.scope);
-        while let Some(scope) = current {
-            if let Some(env) = remaining
-                .iter()
-                .position(|env| envs[*env].scope == scope)
-                .map(|at| remaining.remove(at))
-            {
-                if !envs[env].is_struct {
-                    containing = Some(env);
-                    break;
-                }
-            }
-            current = shape.parents.get(&scope).copied();
-        }
-        if remaining.iter().any(|env| !envs[*env].is_struct) {
-            return Err(EmitError::Unsupported(
-                "a closure reached the lowering needing a chain of display classes",
-            ));
-        }
-        functions[*index].containing = containing;
+    // The survey visits outer scopes first. The last class a function needs
+    // supplies its receiver. Structs still travel as separate arguments.
+    for function in functions.iter_mut() {
+        function.containing = function.envs.iter().rev().copied().find(|&env| !envs[env].is_struct);
     }
     if has_this {
         if let Some(env) = envs.iter().position(|env| env.scope == root) {
             let only_this = matches!(envs[env].variables.as_slice(), [Variable::This]);
             if only_this {
-                let removable = !envs[env].is_struct
-                    || !functions
-                        .iter()
-                        .any(|function| function.envs.contains(&env) && function.containing.is_some());
+                let removable = !functions.iter().any(|function| {
+                    function.envs.contains(&env) && function.containing.is_some_and(|home| home != env)
+                });
                 if removable {
                     envs[env].removed = true;
                     for function in functions.iter_mut() {
@@ -650,14 +640,7 @@ fn plan(
             }
         }
     }
-    if envs
-        .iter()
-        .any(|env| !env.removed && !env.is_struct && env.scope != root)
-    {
-        return Err(EmitError::Unsupported(
-            "a closure reached the lowering needing a display class in a nested scope",
-        ));
-    }
+    link_environments(&mut envs, functions);
     for function in functions.iter_mut() {
         function.home = if function.containing.is_some() {
             LambdaHome::DisplayClass
@@ -673,19 +656,60 @@ fn plan(
         functions[*index].ordinal = ordinal;
     }
     let mut suffix = 0;
-    for scope in &shape.preorder {
-        for env in envs.iter_mut().filter(|env| env.scope == *scope && !env.removed) {
-            env.suffix = suffix;
-            env.class = DisplayClass {
-                symbol: display_class_symbol(enclosing, method_ordinal, suffix),
-                fields: env.variables.iter().map(Variable::field).collect(),
-                is_struct: env.is_struct,
-                suffix,
-            };
-            suffix += 1;
+    let mut receiver = None;
+    for index in 0..envs.len() {
+        if envs[index].removed {
+            continue;
         }
+        envs[index].suffix = suffix;
+        let env = &envs[index];
+        let mut fields: Vec<_> = env.variables.iter().map(Variable::field).collect();
+        if let Some(parent) = env.parent {
+            fields.push(DisplayField::Named(PARENT_FIELD.into(), envs[parent].class.symbol.clone()));
+        }
+        if fields.contains(&DisplayField::This) {
+            receiver = Some(index);
+        }
+        // A local function can receive the outer struct by reference
+        // even when its own receiver is an inner display class.
+        let this_env = receiver.filter(|&outer| {
+            outer == index || functions.iter().any(|function| {
+                function.containing == Some(index) && function.envs.contains(&outer)
+            })
+        });
+        envs[index].class = DisplayClass {
+            symbol: display_class_symbol(enclosing, method_ordinal, suffix),
+            fields,
+            is_struct: env.is_struct,
+            suffix,
+            this_env,
+            generic: None,
+        };
+        suffix += 1;
     }
     Ok(envs)
+}
+
+/// Methods on the same display can need different outer variables. Link the
+/// display to the closest class they need and pass the remaining requirements
+/// to that class. Each link then points to an earlier entry in scope order.
+fn link_environments(envs: &mut [Env], functions: &[Function]) {
+    let mut needed = alloc::vec![BTreeSet::new(); envs.len()];
+    for function in functions {
+        let Some(home) = function.containing else { continue };
+        for &env in &function.envs {
+            if env != home && !envs[env].is_struct {
+                needed[home].insert(env);
+            }
+        }
+    }
+    for child in (0..envs.len()).rev() {
+        let mut outer = core::mem::take(&mut needed[child]);
+        if let Some(parent) = outer.pop_last() {
+            envs[child].parent = Some(parent);
+            needed[parent].extend(outer);
+        }
+    }
 }
 
 /// The `<>9` field on the closure type: `public static readonly <>c <>9`, csc's flags.
@@ -779,16 +803,20 @@ fn capture_access(display: &DisplayClass, name: &str, ty: &TypeSymbol, receiver:
 #[must_use]
 fn assign(target: BoundExpr, value: BoundExpr, span: Span) -> BoundStmt {
     BoundStmt {
-        kind: BoundStmtKind::Expression(BoundExpr {
-            ty: target.ty.clone(),
-            kind: BoundExprKind::Assignment {
-                operator: lamella_syntax::ast::AssignmentOperator::Assign,
-                target: Box::new(target),
-                value: Box::new(value),
-                checked: false,
-            },
-        }),
+        kind: BoundStmtKind::Expression(assignment(target, value)),
         span,
+    }
+}
+
+fn assignment(target: BoundExpr, value: BoundExpr) -> BoundExpr {
+    BoundExpr {
+        ty: target.ty.clone(),
+        kind: BoundExprKind::Assignment {
+            operator: lamella_syntax::ast::AssignmentOperator::Assign,
+            target: Box::new(target),
+            value: Box::new(value),
+            checked: false,
+        },
     }
 }
 
@@ -874,7 +902,10 @@ pub(crate) fn lower_lambdas(
     body: &BoundStmt,
     params: &[(Box<str>, TypeSymbol)],
     tree: &dyn ScopeTree,
+    version: lamella_syntax::version::LanguageVersion,
     has_this: bool,
+    mut chain: Option<&mut crate::method::ConstructorPrologue>,
+    visit_initializer: &mut dyn FnMut(&lamella_binder::BoundInitializer),
 ) -> Result<Option<LambdaLowering>, EmitError> {
     let mut state = Lowering {
         enclosing,
@@ -883,6 +914,9 @@ pub(crate) fn lower_lambdas(
         cached: method_name != ".cctor",
         pass: Pass::Survey,
         tree,
+        version,
+        section_scopes: BTreeMap::new(),
+        visit_initializer,
         functions: Vec::new(),
         converted: BTreeSet::new(),
         lambda_index: 0,
@@ -893,6 +927,9 @@ pub(crate) fn lower_lambdas(
         span: body.span,
         temporaries: 0,
     };
+    if let Some(chain) = chain.as_deref_mut() {
+        state.lower_chain_operands(chain);
+    }
     let _ = state.statement(body);
     if let Some(error) = state.error {
         return Err(error);
@@ -917,6 +954,9 @@ pub(crate) fn lower_lambdas(
         function: None,
         active: root_env.into_iter().collect(),
     });
+    if let Some(chain) = chain.as_deref_mut() {
+        state.lower_chain_operands(chain);
+    }
     let rewritten = state.statement(body);
     if let Some(error) = state.error {
         return Err(error);
@@ -925,21 +965,16 @@ pub(crate) fn lower_lambdas(
         Some(env) => state.prologue(env, params, body.span),
         None => Vec::new(),
     };
-    let rewritten = prepend(prologue, rewritten, body.span);
-    let mut display = None;
-    let mut structs = Vec::new();
-    for env in state.envs.into_iter().filter(|env| !env.removed) {
-        if env.is_struct {
-            structs.push(env.class);
-        } else {
-            display = Some(env.class);
-        }
+    if let Some(chain) = chain {
+        // Allocate the display class and copy the captured parameters
+        // before evaluating any argument that refers to them.
+        chain.leading_body += prologue.len();
     }
+    let rewritten = prepend(prologue, rewritten, body.span);
     Ok(Some(LambdaLowering {
         body: rewritten,
         sites: state.sites,
-        display,
-        structs,
+        displays: state.envs.into_iter().filter(|env| !env.removed).map(|env| env.class).collect(),
     }))
 }
 
@@ -954,6 +989,9 @@ struct Lowering<'a> {
     /// Which walk this is; see [`Pass`].
     pass: Pass,
     tree: &'a dyn ScopeTree,
+    version: lamella_syntax::version::LanguageVersion,
+    section_scopes: BTreeMap<(u32, usize), ScopeId>,
+    visit_initializer: &'a mut dyn FnMut(&lamella_binder::BoundInitializer),
     /// SURVEY fills this, in walk order; the plan fills in each one's place.
     functions: Vec<Function>,
     /// SURVEY fills this: the local functions some conversion makes a delegate of.
@@ -1020,68 +1058,61 @@ impl Lowering<'_> {
             .find(|env| self.envs[*env].class.field_type(name).is_some())
     }
 
-    /// The expression that reaches environment `env` from the body being rewritten: the local
-    /// that holds it, the by-reference parameter that carries it -- both spelled by the same name
-    /// -- or, in a method of the display class itself, `this`.
+    /// The current body owns a display local, takes a struct by reference,
+    /// or follows the links from its receiver to the requested environment.
     fn environment_access(&mut self, env: usize) -> BoundExpr {
         let class = &self.envs[env].class;
         let symbol = class.symbol.clone();
         let local = class.local();
         let context = self.context();
         let owned = context.active.contains(&env);
-        let (received, lives_on) = match context.function.map(|index| &self.functions[index]) {
-            Some(function) => (
-                class.is_struct && function.envs.contains(&env),
-                function.containing == Some(env),
-            ),
-            None => (false, false),
-        };
+        let function = self.current_function();
+        let received = class.is_struct && function.is_some_and(|f| f.envs.contains(&env));
         if owned || received {
-            BoundExpr {
+            return BoundExpr {
                 ty: symbol,
                 kind: BoundExprKind::Local(local),
-            }
-        } else if lives_on {
-            BoundExpr {
-                ty: symbol,
+            };
+        }
+        if let Some(mut current) = function.and_then(|f| f.containing) {
+            let mut access = BoundExpr {
+                ty: self.envs[current].class.symbol.clone(),
                 kind: BoundExprKind::This,
+            };
+            while current != env {
+                let Some(parent) = self.envs[current].parent else { break };
+                access = capture_access(
+                    &self.envs[current].class,
+                    PARENT_FIELD,
+                    &self.envs[parent].class.symbol,
+                    access,
+                );
+                current = parent;
             }
-        } else {
-            self.fail("a closure environment was named where it cannot be reached");
-            BoundExpr {
-                ty: TypeSymbol::Error,
-                kind: BoundExprKind::Error,
+            if current == env {
+                return access;
             }
+        }
+        self.fail("a closure environment was named where it cannot be reached");
+        BoundExpr {
+            ty: TypeSymbol::Error,
+            kind: BoundExprKind::Error,
         }
     }
 
-    /// `this` -- the enclosing instance -- as the body being rewritten reaches it: its own `this`,
-    /// unless the body is a method of a display class, which holds the instance in `<>4__this`.
+    /// A method on a display reaches the source receiver through the
+    /// environment that holds the enclosing instance.
     fn enclosing_instance(&mut self) -> BoundExpr {
-        let lives_on = self.current_function().and_then(|function| match function.home {
-            LambdaHome::DisplayClass => function.containing,
-            _ => None,
-        });
-        match lives_on {
-            Some(env) => {
-                let class = self.envs[env].class.clone();
-                if !class.hoists_this() {
-                    self.fail("a display class method read `this` its class does not hold");
-                }
-                capture_access(
-                    &class,
-                    THIS_FIELD,
-                    self.enclosing,
-                    BoundExpr {
-                        ty: class.symbol.clone(),
-                        kind: BoundExprKind::This,
-                    },
-                )
+        if let Some(home) = self.current_function().filter(|f| f.captures_this).and_then(|f| f.containing) {
+            if let Some(env) = self.envs[home].class.this_env {
+                let access = self.environment_access(env);
+                return capture_access(&self.envs[env].class, THIS_FIELD, self.enclosing, access);
             }
-            None => BoundExpr {
-                ty: self.enclosing.clone(),
-                kind: BoundExprKind::This,
-            },
+            self.fail("a display method cannot reach the enclosing instance");
+        }
+        BoundExpr {
+            ty: self.enclosing.clone(),
+            kind: BoundExprKind::This,
         }
     }
 
@@ -1091,9 +1122,22 @@ impl Lowering<'_> {
     ///
     /// A class is allocated first, `newobj` ahead of everything; a struct is a zeroed local.
     fn prologue(&mut self, env: usize, params: &[(Box<str>, TypeSymbol)], span: Span) -> Vec<BoundStmt> {
+        self.environment_prologue(env, params, span, None)
+    }
+
+    /// Declare the display local once. For a captured condition variable,
+    /// allocate the object and set its parent link before each test so
+    /// earlier delegates keep their own instance (ECMA-334 7th ed 12.19.6.3,
+    /// Instantiation of local variables).
+    fn environment_prologue(
+        &mut self,
+        env: usize,
+        params: &[(Box<str>, TypeSymbol)],
+        span: Span,
+        condition: Option<&mut BoundExpr>,
+    ) -> Vec<BoundStmt> {
         let class = self.envs[env].class.clone();
-        let mut prologue: Vec<BoundStmt> = Vec::new();
-        let initializer = (!class.is_struct).then(|| BoundExpr {
+        let mut initializer = (!class.is_struct).then(|| BoundExpr {
             ty: class.symbol.clone(),
             kind: BoundExprKind::ObjectCreation {
                 constructor: Some(MethodReference {
@@ -1110,7 +1154,42 @@ impl Lowering<'_> {
                 initializer: None,
             },
         });
-        prologue.push(BoundStmt {
+        let instance = BoundExpr {
+            ty: class.symbol.clone(),
+            kind: BoundExprKind::Local(class.local()),
+        };
+        let mut stores = Vec::new();
+        if condition.is_some() && let Some(value) = initializer.take() {
+            stores.push(assignment(instance.clone(), value));
+        }
+        if let Some(parent) = self.envs[env].parent {
+            let value = self.environment_access(parent);
+            let target = capture_access(&class, PARENT_FIELD, &value.ty, instance.clone());
+            stores.push(assignment(target, value));
+        }
+        for field in &class.fields {
+            match field {
+                DisplayField::This => {
+                    let value = BoundExpr {
+                        ty: self.enclosing.clone(),
+                        kind: BoundExprKind::This,
+                    };
+                    let target = capture_access(&class, THIS_FIELD, self.enclosing, instance.clone());
+                    stores.push(assignment(target, value));
+                }
+                DisplayField::Named(name, ty) => {
+                    if let Some((_, param_ty)) = params.iter().find(|(param, _)| param == name) {
+                        let value = BoundExpr {
+                            ty: param_ty.clone(),
+                            kind: BoundExprKind::Local(name.clone()),
+                        };
+                        let target = capture_access(&class, name, ty, instance.clone());
+                        stores.push(assignment(target, value));
+                    }
+                }
+            }
+        }
+        let mut prologue = alloc::vec![BoundStmt {
             kind: BoundStmtKind::Local {
                 ty: class.symbol.clone(),
                 declarators: alloc::vec![lamella_binder::BoundDeclarator {
@@ -1120,32 +1199,18 @@ impl Lowering<'_> {
                 }],
             },
             span,
-        });
-        let instance = BoundExpr {
-            ty: class.symbol.clone(),
-            kind: BoundExprKind::Local(class.local()),
-        };
-        for field in &class.fields {
-            match field {
-                DisplayField::This => {
-                    let value = BoundExpr {
-                        ty: self.enclosing.clone(),
-                        kind: BoundExprKind::This,
-                    };
-                    let target = capture_access(&class, THIS_FIELD, self.enclosing, instance.clone());
-                    prologue.push(assign(target, value, span));
-                }
-                DisplayField::Named(name, ty) => {
-                    if let Some((_, param_ty)) = params.iter().find(|(param, _)| param == name) {
-                        let value = BoundExpr {
-                            ty: param_ty.clone(),
-                            kind: BoundExprKind::Local(name.clone()),
-                        };
-                        let target = capture_access(&class, name, ty, instance.clone());
-                        prologue.push(assign(target, value, span));
-                    }
-                }
-            }
+        }];
+        if let Some(test) = condition && !stores.is_empty() {
+            let kind = core::mem::replace(&mut test.kind, BoundExprKind::Error);
+            test.kind = BoundExprKind::Sequence {
+                spilled: stores,
+                value: Box::new(BoundExpr { kind, ty: test.ty.clone() }),
+            };
+        } else {
+            prologue.extend(stores.into_iter().map(|store| BoundStmt {
+                kind: BoundStmtKind::Expression(store),
+                span,
+            }));
         }
         prologue
     }
@@ -1246,6 +1311,7 @@ impl Lowering<'_> {
             invoke,
             parameters,
             parameter_modes,
+            anonymous_output_site: _,
             body,
             captures,
             captures_this,
@@ -1298,6 +1364,8 @@ impl Lowering<'_> {
         let slot = self.sites.len();
         self.sites.push(LoweredLambda {
             home,
+            display: self.functions[index].containing.map(|env| self.envs[env].suffix),
+            creates_display: false,
             method_name: method_name.clone(),
             cache_name: cache_name.clone(),
             delegate_type: delegate_type.clone(),
@@ -1315,6 +1383,11 @@ impl Lowering<'_> {
         let signature_parameters = self.sites[slot].signature_parameters();
         let rewritten = self.function_body(index, &block, parameters);
         self.sites[slot].body = rewritten;
+        if home == LambdaHome::ClosureType {
+            self.sites[slot].creates_display = self.sites[slot + 1..].iter().any(|child| {
+                child.display.is_some() || child.local.as_ref().is_some_and(|local| !local.environments.is_empty())
+            });
+        }
         let declaring = match home {
             LambdaHome::ClosureType => closure_symbol(self.enclosing),
             LambdaHome::DisplayClass => match self.functions[index].containing {
@@ -1419,6 +1492,8 @@ impl Lowering<'_> {
         let slot = self.sites.len();
         self.sites.push(LoweredLambda {
             home: self.functions[index].home,
+            display: self.functions[index].containing.map(|env| self.envs[env].suffix),
+            creates_display: false,
             method_name: self.method_name_of(index),
             cache_name: None,
             delegate_type: TypeSymbol::Error,
@@ -1511,6 +1586,11 @@ impl Lowering<'_> {
     /// declaration keeps its ordinary local slot.
     fn scoped_expression(&mut self, expr: &BoundExpr, scope: Option<ScopeId>) -> BoundExpr {
         crate::awaitlower::map_expr(expr, &mut |inner| {
+            if self.pass == Pass::Rewrite
+                && let BoundExprKind::ObjectCreation { initializer: Some(init), .. } = &inner.kind
+            {
+                (self.visit_initializer)(init);
+            }
             if let BoundExprKind::SwitchExpression { governing, subject, arms, fallback } = &inner.kind {
                 let governing = Box::new(self.scoped_expression(governing, scope));
                 let arms = arms.iter().map(|arm| {
@@ -1558,6 +1638,17 @@ impl Lowering<'_> {
             _ => return None,
         };
         Some(BoundExpr { kind, ty: expr.ty.clone() })
+    }
+
+    /// Both passes visit the saved operands before the arguments that
+    /// use them. This gives each lambda the same index in both passes.
+    fn lower_chain_operands(&mut self, chain: &mut crate::method::ConstructorPrologue) {
+        for value in chain.spilled.iter_mut().chain(&mut chain.arguments) {
+            let rewritten = self.expression(value);
+            if self.pass == Pass::Rewrite {
+                *value = rewritten;
+            }
+        }
     }
 
     /// The replacement [`Self::expression`] makes at `expr`, or `None` to keep walking.
@@ -1762,7 +1853,11 @@ impl Lowering<'_> {
     /// by the clause's span; when something captures the variable, the clause opens that scope's
     /// environment, the exception lands in a temporary, and the temporary is stored into the field
     /// before anything reads it -- ahead of the filter when there is one, else atop the body.
-    fn catch_clause(&mut self, catch: &lamella_binder::BoundCatch) -> lamella_binder::BoundCatch {
+    fn catch_clause(
+        &mut self,
+        catch: &lamella_binder::BoundCatch,
+        before_try: &mut Vec<BoundStmt>,
+    ) -> lamella_binder::BoundCatch {
         let opened = (self.pass == Pass::Rewrite)
             .then(|| self.opened_environment_at(catch.span))
             .flatten();
@@ -1836,6 +1931,12 @@ impl Lowering<'_> {
             (filter, None) => (filter, Vec::new()),
         };
         let mut declaration = self.prologue(env, &[], catch.body.span);
+        // The filter runs before any statement of the handler. Make the
+        // display available on entry to the try, then store the exception
+        // only when the filter runs.
+        if filter.is_some() && !class.is_struct {
+            before_try.append(&mut declaration);
+        }
         declaration.append(&mut prologue);
         lamella_binder::BoundCatch {
             exception_type: catch.exception_type.clone(),
@@ -1862,19 +1963,45 @@ impl Lowering<'_> {
                 !env.removed
                     && Some(env.scope) != root
                     && Some(env.scope) != body
-                    && !context.active.contains(index)
                     && self.tree.span(env.scope) == Some(span)
+                    // An expression lambda borrows its statement's span.
+                    // Its body cannot reopen the surrounding loop's display.
+                    && !self.contexts.iter().any(|outer| outer.active.contains(index))
             })
             .map(|(index, _)| index)
     }
 
-    /// The environment `stmt` opens, when it is the statement that opened a scope whose variables
-    /// this body owns and something captures.
-    fn opened_environment(&self, stmt: &BoundStmt) -> Option<usize> {
-        if self.pass != Pass::Rewrite {
-            return None;
+    /// Keep an environment active for all the expressions and statements
+    /// in its scope. The caller places the allocation at the point where
+    /// control enters that scope.
+    fn with_environment_at<R>(
+        &mut self,
+        span: Option<Span>,
+        rewrite: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Option<usize>) {
+        let opened = span.filter(|_| self.pass == Pass::Rewrite)
+            .and_then(|span| self.opened_environment_at(span));
+        if let (Some(env), Some(context)) = (opened, self.contexts.last_mut()) {
+            context.active.push(env);
         }
-        self.opened_environment_at(stmt.span)
+        let result = rewrite(self);
+        if opened.is_some() && let Some(context) = self.contexts.last_mut() {
+            context.active.pop();
+        }
+        (result, opened)
+    }
+
+    fn loop_iterators(&mut self, iterators: &[BoundStmt]) -> Vec<BoundStmt> {
+        let first = iterators.first().map(|iterator| iterator.span);
+        let (mut statements, opened) = self.with_environment_at(first, |this| {
+            iterators.iter().map(|s| this.statement(s)).collect::<Vec<_>>()
+        });
+        if let (Some(env), Some(span)) = (opened, first) {
+            let mut prologue = self.prologue(env, &[], span);
+            prologue.append(&mut statements);
+            return prologue;
+        }
+        statements
     }
 
     /// Rewrites one statement.
@@ -1882,22 +2009,126 @@ impl Lowering<'_> {
     /// **EXHAUSTIVE ON PURPOSE, WITH NO WILDCARD.** A statement kind added later fails to compile
     /// here rather than silently carrying an unlowered closure past the rewrite.
     fn statement(&mut self, stmt: &BoundStmt) -> BoundStmt {
-        if let Some(env) = self.opened_environment(stmt) {
-            if let Some(context) = self.contexts.last_mut() {
-                context.active.push(env);
+        let (mut inner, opened) = self.with_environment_at(Some(stmt.span), |this| {
+            this.statement_kind(stmt)
+        });
+        if let Some(env) = opened {
+            let condition = match &mut inner.kind {
+                BoundStmtKind::While { condition, .. }
+                | BoundStmtKind::DoWhile { condition, .. } => Some(condition),
+                _ => None,
+            };
+            let declaration = self.environment_prologue(env, &[], stmt.span, condition);
+            // The iteration variable moves inside the loop in ECMA-334
+            // 5th ed 13.9.5, The foreach statement. The body starts with
+            // the store of the converted element into its captured field.
+            if !self.envs[env].is_struct
+                && self.version >= lamella_syntax::version::LanguageVersion::CSharp5
+                && let Some(body) = Self::iteration_body(&mut inner)
+            {
+                let original = core::mem::replace(body, BoundStmt {
+                    kind: BoundStmtKind::Empty,
+                    span: stmt.span,
+                });
+                *body = prepend(declaration, original, stmt.span);
+                return inner;
             }
-            let inner = self.statement_kind(stmt);
-            if let Some(context) = self.contexts.last_mut() {
-                context.active.pop();
-            }
-            let declaration = self.prologue(env, &[], stmt.span);
             return prepend(declaration, inner, stmt.span);
         }
-        self.statement_kind(stmt)
+        inner
+    }
+
+    /// An array or string can retain a foreach node. The enumerator
+    /// expansion puts a while loop after the enumerator declaration,
+    /// inside a try when the enumerator needs disposal.
+    fn iteration_body(stmt: &mut BoundStmt) -> Option<&mut BoundStmt> {
+        match &mut stmt.kind {
+            BoundStmtKind::ForEach { body, .. } => Some(body),
+            BoundStmtKind::Block(items) => {
+                let [decl, tail] = items.as_mut_slice() else { return None };
+                let BoundStmtKind::Local { declarators, .. } = &decl.kind else { return None };
+                if !declarators.first().is_some_and(|d| d.name.starts_with("<enumerator>")) {
+                    return None;
+                }
+                let loop_stmt = match &mut tail.kind {
+                    BoundStmtKind::Try { body, .. } => &mut body.kind,
+                    other => other,
+                };
+                match loop_stmt {
+                    BoundStmtKind::While { body, .. } => Some(body),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The binder gives a section its own scope without a statement span.
+    /// Find it from the captures surveyed in this section. Its parent is
+    /// the switch, whose span distinguishes it from a nested switch.
+    fn switch_section(
+        &mut self,
+        span: Span,
+        index: usize,
+        section: &lamella_binder::BoundSwitchSection,
+        before_switch: &mut Vec<BoundStmt>,
+    ) -> lamella_binder::BoundSwitchSection {
+        let key = (span.start, index);
+        let first = self.functions.len();
+        let opened = self.section_scopes.get(&key).and_then(|scope| {
+            self.envs.iter().position(|env| !env.removed && env.scope == *scope)
+        });
+        if let Some(env) = opened {
+            before_switch.extend(self.prologue(env, &[], span));
+            self.contexts.last_mut().unwrap().active.push(env);
+        }
+        let result = lamella_binder::BoundSwitchSection {
+            label_variables: section.label_variables.clone(),
+            has_incoming_jump: section.has_incoming_jump,
+            labels: section
+                .labels
+                .iter()
+                .map(|label| match label {
+                    lamella_binder::BoundSwitchLabel::Pattern {
+                        test,
+                        guard,
+                        text,
+                        catch_all,
+                    } => lamella_binder::BoundSwitchLabel::Pattern {
+                        test: test.as_ref().map(|test| self.expression(test)),
+                        guard: guard.as_ref().map(|guard| self.expression(guard)),
+                        text: text.clone(),
+                        catch_all: *catch_all,
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+            statements: section
+                .statements
+                .iter()
+                .map(|s| self.statement(s))
+                .collect(),
+        };
+        if opened.is_some() {
+            self.contexts.last_mut().unwrap().active.pop();
+        }
+        if self.pass == Pass::Survey {
+            for variable in self.functions[first..].iter().flat_map(|f| &f.variables) {
+                if let Variable::Named { scope, .. } = variable
+                    && self.tree.span(*scope).is_none()
+                    && self.tree.parent(*scope).and_then(|p| self.tree.span(p)) == Some(span)
+                {
+                    self.section_scopes.insert(key, *scope);
+                    break;
+                }
+            }
+        }
+        result
     }
 
     fn statement_kind(&mut self, stmt: &BoundStmt) -> BoundStmt {
         self.span = stmt.span;
+        let mut before = Vec::new();
         let kind = match &stmt.kind {
             BoundStmtKind::Block(statements) => {
                 BoundStmtKind::Block(statements.iter().map(|s| self.statement(s)).collect())
@@ -1930,12 +2161,19 @@ impl Lowering<'_> {
                 condition,
                 iterators,
                 body,
-            } => BoundStmtKind::For {
-                initializer: initializer.iter().map(|s| self.statement(s)).collect(),
-                condition: self.optional(condition),
-                iterators: iterators.iter().map(|s| self.statement(s)).collect(),
-                body: self.boxed(body),
-            },
+            } => {
+                let initializer = initializer.iter().map(|s| self.statement(s)).collect();
+                // The binder uses the header span to distinguish the
+                // condition's scope from the initializer's enclosing scope.
+                let header = condition.as_ref().map(|_| Span::new(stmt.span.start, body.span.start));
+                let ((mut condition, iterators, body), opened) = self.with_environment_at(header, |this| {
+                    (this.optional(condition), this.loop_iterators(iterators), this.boxed(body))
+                });
+                if let Some(env) = opened {
+                    before.extend(self.environment_prologue(env, &[], stmt.span, condition.as_mut()));
+                }
+                BoundStmtKind::For { initializer, condition, iterators, body }
+            }
             BoundStmtKind::ForEach {
                 name,
                 element_type,
@@ -1995,33 +2233,8 @@ impl Lowering<'_> {
                 subject: subject.clone(),
                 sections: sections
                     .iter()
-                    .map(|section| lamella_binder::BoundSwitchSection {
-                        label_variables: section.label_variables.clone(),
-                        has_incoming_jump: section.has_incoming_jump,
-                        labels: section
-                            .labels
-                            .iter()
-                            .map(|label| match label {
-                                lamella_binder::BoundSwitchLabel::Pattern {
-                                    test,
-                                    guard,
-                                    text,
-                                    catch_all,
-                                } => lamella_binder::BoundSwitchLabel::Pattern {
-                                    test: test.as_ref().map(|test| self.expression(test)),
-                                    guard: guard.as_ref().map(|guard| self.expression(guard)),
-                                    text: text.clone(),
-                                    catch_all: *catch_all,
-                                },
-                                other => other.clone(),
-                            })
-                            .collect(),
-                        statements: section
-                            .statements
-                            .iter()
-                            .map(|s| self.statement(s))
-                            .collect(),
-                    })
+                    .enumerate()
+                    .map(|(i, section)| self.switch_section(stmt.span, i, section, &mut before))
                     .collect(),
             },
             BoundStmtKind::Try {
@@ -2030,7 +2243,7 @@ impl Lowering<'_> {
                 finally,
             } => BoundStmtKind::Try {
                 body: self.boxed(body),
-                catches: catches.iter().map(|catch| self.catch_clause(catch)).collect(),
+                catches: catches.iter().map(|catch| self.catch_clause(catch, &mut before)).collect(),
                 finally: finally.as_ref().map(|block| self.boxed(block)),
             },
             BoundStmtKind::Lock { expression, body } => BoundStmtKind::Lock {
@@ -2062,10 +2275,7 @@ impl Lowering<'_> {
             BoundStmtKind::GotoSwitch(jump) => BoundStmtKind::GotoSwitch(*jump),
             BoundStmtKind::Error => BoundStmtKind::Error,
         };
-        BoundStmt {
-            kind,
-            span: stmt.span,
-        }
+        prepend(before, BoundStmt { kind, span: stmt.span }, stmt.span)
     }
 }
 
