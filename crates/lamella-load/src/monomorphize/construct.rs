@@ -495,7 +495,7 @@ impl<'pe> Constructions<'_, 'pe> {
             self.instantiations,
             self.emitted,
             owner,
-            &OpenSite { operand_at: 0, token: call, opcode: Opcode::Initobj },
+            &OpenSite { operand_at: 0, token: call, opcode: Opcode::Initobj, caught: false },
             operand,
             &made.closed,
         )?;

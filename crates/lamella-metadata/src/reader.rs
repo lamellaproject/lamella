@@ -222,6 +222,9 @@ pub enum AttrArg<'a> {
     /// A `string` argument, as the borrowed UTF-8 bytes of the blob's SerString (the blob
     /// stores attribute strings as UTF-8, II.23.3, not UTF-16 like the `Constant` heap).
     Str(&'a str),
+    /// A `string` argument whose text has half a surrogate pair, as `"\uD842"` has, which no `str` can hold: the bytes that the
+    /// blob has for it. They are UTF-8, but for the three bytes of such a half, which are those of its number.
+    Units(&'a [u8]),
     /// A null reference (a null `string` / `Type` / `object` argument: SerString length `0xFF`).
     Null,
     /// A `System.Type` argument (`typeof(X)`): the borrowed type NAME the blob serializes
@@ -274,17 +277,24 @@ const SERIALIZATION_TYPE: u8 = 0x50;
 const SERIALIZATION_TAGGED_OBJECT: u8 = 0x51;
 const SERIALIZATION_ENUM: u8 = 0x55;
 
-/// Reads a SerString (II.23.3): a `PackedLen`-prefixed UTF-8 string, or the single byte
-/// `0xFF` for a null string. Returns `Some(None)` for the null case, `Some(Some(s))` for a
-/// present string, and `None` on a malformed/truncated blob.
-fn read_ser_string<'a>(reader: &mut Reader<'a>) -> Option<Option<&'a str>> {
+/// Reads the bytes of a SerString (ECMA-335 6th ed II.23.3): a `PackedLen`-prefixed UTF-8 string, or the single byte
+/// `0xFF` for a null string. Returns `Some(None)` for the null case, `Some(Some(bytes))` for a
+/// present string, and `None` on a truncated blob.
+fn read_ser_bytes<'a>(reader: &mut Reader<'a>) -> Option<Option<&'a [u8]>> {
     if reader.peek_u8().ok()? == 0xFF {
         reader.read_u8().ok()?;
         return Some(None);
     }
     let len = reader.read_compressed_u32().ok()? as usize;
-    let bytes = reader.read_bytes(len).ok()?;
-    Some(Some(core::str::from_utf8(bytes).ok()?))
+    Some(Some(reader.read_bytes(len).ok()?))
+}
+
+/// [`read_ser_bytes`] for a SerString that names a type or a member. `None` where the name is no valid UTF-8, too.
+fn read_ser_string<'a>(reader: &mut Reader<'a>) -> Option<Option<&'a str>> {
+    match read_ser_bytes(reader)? {
+        Some(bytes) => Some(Some(core::str::from_utf8(bytes).ok()?)),
+        None => Some(None),
+    }
 }
 
 /// Reads one fixed-argument value of the given element-type signature from a custom-attribute
@@ -310,8 +320,8 @@ fn read_attr_value<'a>(
         SigType::U8 => AttrArg::UInt(reader.read_u64().ok()?),
         SigType::R4 => AttrArg::R4(f32::from_bits(reader.read_u32().ok()?)),
         SigType::R8 => AttrArg::R8(f64::from_bits(reader.read_u64().ok()?)),
-        SigType::String => match read_ser_string(reader)? {
-            Some(text) => AttrArg::Str(text),
+        SigType::String => match read_ser_bytes(reader)? {
+            Some(bytes) => core::str::from_utf8(bytes).map_or(AttrArg::Units(bytes), AttrArg::Str),
             None => AttrArg::Null,
         },
         SigType::ValueType(_) => read_attr_value(reader, &SigType::I4, enum_width)?,
@@ -472,6 +482,23 @@ pub fn decode_custom_attribute<'a>(
     Some(DecodedAttribute { fixed, named })
 }
 
+/// How many types a walk outward from a nested one passes before it takes the metadata for malformed.
+const MOST_ENCLOSING_TYPES: usize = 128;
+
+/// Which of an assembly's own types a build of compiled code calls by the assembly's name and their full name
+/// ([`Assembly::qualifier`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToldApart<'a> {
+    /// None: each has its full name.
+    #[default]
+    None,
+    /// Each that is not seen outside the assembly ([`TypeDef::is_seen_outside`]). The assembly's friends name such a type all the same, and
+    /// call it as it does ([`Assembly::naming_hidden`]).
+    Hidden,
+    /// The ones at these `TypeDef` rows, which are in order.
+    Rows(&'a [u32]),
+}
+
 /// A read-only, navigable view of one assembly's metadata.
 #[derive(Debug, Clone, Copy)]
 pub struct Assembly<'a> {
@@ -480,6 +507,9 @@ pub struct Assembly<'a> {
     /// The whole PE file, kept so method bodies (addressed by RVA) can be read.
     /// `None` when built from a bare metadata image.
     file: Option<&'a [u8]>,
+    told_apart: ToldApart<'a>,
+    /// The rows that [`naming_hidden`](Self::naming_hidden) was given.
+    hidden_named: &'a [u32],
 }
 
 impl<'a> Assembly<'a> {
@@ -499,7 +529,64 @@ impl<'a> Assembly<'a> {
             image,
             tables,
             file: None,
+            told_apart: ToldApart::None,
+            hidden_named: &[],
         })
+    }
+
+    /// The same assembly, for a build that finds the types of several assemblies by their names and has to tell this one's from
+    /// another's.
+    ///
+    /// A type's name is scoped by the assembly that has its implementation (ECMA-335 6th ed I.8.5.2). The code of an image finds a
+    /// constructed type, an exception and an interface by name, though, and each assembly's code is made by itself. So the names have to
+    /// come out alike wherever one type is meant, and `which` says for which types that allows the assembly's name in them.
+    #[must_use]
+    pub fn telling_apart(mut self, which: ToldApart<'a>) -> Assembly<'a> {
+        self.told_apart = which;
+        self
+    }
+
+    /// The same assembly, for a build in which its `TypeRef` rows `rows`, in order, name hidden types of assemblies that have it for a friend
+    /// ([`rows_of_hidden_types`](Self::rows_of_hidden_types)). Such an assembly calls the type by its own name as well ([`ToldApart::Hidden`]),
+    /// and so do these rows.
+    #[must_use]
+    pub fn naming_hidden(mut self, rows: &'a [u32]) -> Assembly<'a> {
+        self.hidden_named = rows;
+        self
+    }
+
+    /// The `TypeRef` rows of this assembly, in order, that name a type of `other` which is not seen outside it. A friend of `other` can have some
+    /// (.NET's `InternalsVisibleToAttribute`), and a row says nothing of the type's visibility.
+    #[must_use]
+    pub fn rows_of_hidden_types(&self, other: &Assembly<'_>) -> Vec<u32> {
+        let name = other.assembly_name();
+        (1..=self.tables.row_count(table::TYPE_REF))
+            .filter(|&row| {
+                let token = Token::new(table::TYPE_REF, row);
+                name.is_some()
+                    && self.assembly_of_type_ref(token) == name
+                    && other.type_of_full_name(self, token).is_some_and(|named| !named.is_seen_outside())
+            })
+            .collect()
+    }
+
+    /// The name of the assembly by which the type at `token` is called beside its own full name: this one's for a type of its own
+    /// ([`telling_apart`](Self::telling_apart)), and for a type that it names the one's which hides it ([`naming_hidden`](Self::naming_hidden)).
+    /// `None` for a type that has its full name alone.
+    #[must_use]
+    pub fn qualifier(&self, token: Token) -> Option<&'a str> {
+        match token.table() {
+            table::TYPE_DEF => {
+                let apart = match self.told_apart {
+                    ToldApart::None => false,
+                    ToldApart::Hidden => self.type_def(token.row()).is_some_and(|own| !own.is_seen_outside()),
+                    ToldApart::Rows(rows) => rows.binary_search(&token.row()).is_ok(),
+                };
+                if apart { self.assembly_name() } else { None }
+            }
+            table::TYPE_REF if self.hidden_named.binary_search(&token.row()).is_ok() => self.assembly_of_type_ref(token),
+            _ => None,
+        }
     }
 
     /// The underlying metadata image.
@@ -651,6 +738,82 @@ impl<'a> Assembly<'a> {
                     .find_type_identified(namespace, name)
                     .map(|type_def| (ordinal, type_def))
             })
+    }
+
+    /// The type that `type_ref`, a `TypeRef` row of this assembly, names, and which of `references` declares it.
+    ///
+    /// **THE ROW SAYS WHICH ASSEMBLY IT MEANS** (ECMA-335 6th ed II.22.38, ResolutionScope), and a full name that two assemblies declare is two
+    /// types (I.8.5.2). So the reference of that name comes first, wherever it stands. When it is not there, or does not declare the type,
+    /// the row was written against a reference assembly (`System.Runtime`), or against one that has forwarded the type since (II.6.8), and
+    /// others declare it: the first of `references` that shows the type is meant.
+    #[must_use]
+    pub fn referenced_type<'x>(
+        &self,
+        type_ref: Token,
+        references: &[&Assembly<'x>],
+    ) -> Option<(usize, TypeDef<'x>)> {
+        if type_ref.table() != table::TYPE_REF {
+            return None;
+        }
+        let meant = self.assembly_of_type_ref(type_ref);
+        let declared = |(ordinal, reference): (usize, &&Assembly<'x>)| {
+            Some((ordinal, reference.type_of_full_name(self, type_ref)?))
+        };
+        let all = || references.iter().enumerate();
+        all()
+            .filter(|(_, reference)| meant.is_some() && reference.assembly_name() == meant)
+            .find_map(declared)
+            .or_else(|| all().filter_map(declared).find(|(_, type_def)| type_def.is_seen_outside()))
+    }
+
+    /// The name of the assembly that the `TypeRef` row `type_ref` gives as the declaring one (ECMA-335 6th ed II.22.38), read
+    /// through the types that enclose it. `None` where the row names no assembly.
+    #[must_use]
+    pub fn assembly_of_type_ref(&self, type_ref: Token) -> Option<&'a str> {
+        let mut at = type_ref;
+        for _ in 0..MOST_ENCLOSING_TYPES {
+            let scope = self.type_ref(at.row())?.resolution_scope();
+            match scope.table() {
+                table::TYPE_REF => at = scope,
+                table::ASSEMBLY_REF => return self.assembly_ref(scope.row())?.name(),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The type of this assembly that has the full name of `token`, a `TypeDef` or `TypeRef` row of `other`: the same name, the same
+    /// types around it, each by its name, and the same namespace around the outermost.
+    ///
+    /// `Entry` in a class `Log` and `Entry` in a namespace `Log` are two names: a type's row says what encloses it (ECMA-335 6th ed
+    /// II.22.32 and II.22.38).
+    #[must_use]
+    pub fn type_of_full_name(&self, other: &Assembly<'_>, token: Token) -> Option<TypeDef<'a>> {
+        let wanted = other.type_token_name(token)?;
+        self.type_defs().find(|type_def| {
+            type_def.name().is_some_and(|own| own.name == wanted.name)
+                && self.has_the_full_name_of(type_def.token(), other, token)
+        })
+    }
+
+    /// Whether the type rows `own` of this assembly and `token` of `other` have one full name ([`type_of_full_name`](Self::type_of_full_name)).
+    #[must_use]
+    pub fn has_the_full_name_of(&self, own: Token, other: &Assembly<'_>, token: Token) -> bool {
+        let (mut own, mut token) = (own, token);
+        for _ in 0..MOST_ENCLOSING_TYPES {
+            let (Some(a), Some(b)) = (self.type_token_name(own), other.type_token_name(token)) else {
+                return false;
+            };
+            if a.name != b.name {
+                return false;
+            }
+            match (self.enclosing_token(own), other.enclosing_token(token)) {
+                (None, None) => return a.namespace == b.namespace,
+                (Some(outer), Some(others)) => (own, token) = (outer, others),
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The positions in `available` of the assemblies `root` references, directly or through one
@@ -1420,8 +1583,15 @@ impl<'a> Assembly<'a> {
     /// ArgumentNullException and NullReferenceException are both 0x80004003). A future
     /// `[HResult(N)]` attribute will pin a chosen value; a well-known-BCL-HResult table is a
     /// later refinement layered on top.
+    ///
+    /// A type that a build calls by its assembly as well ([`qualifier`](Self::qualifier)) has the tag of that whole name.
     #[must_use]
     pub fn exception_tag(&self, type_token: Token) -> u32 {
+        if let Some(assembly) = self.qualifier(type_token)
+            && let Some((namespace, name)) = self.type_token_full_name(type_token)
+        {
+            return exception_tag_for_name(&alloc::format!("{assembly}::{namespace}"), &name);
+        }
         let Some(name) = self.type_token_name(type_token) else {
             return 0;
         };
@@ -1987,6 +2157,31 @@ impl<'a> TypeDef<'a> {
         flags::type_is_public(self.flags())
     }
 
+    /// Whether code of another assembly can name the type: it is public, or nested where such code or a class derived there sees it,
+    /// and so is each type around it (ECMA-335 6th ed II.23.1.15, VisibilityMask). An assembly's friends see more, which this does not count.
+    #[must_use]
+    pub fn is_seen_outside(&self) -> bool {
+        const MASK: u32 = 0x7;
+        const PUBLIC: u32 = 0x1;
+        // NestedPublic, NestedFamily and NestedFamORAssem.
+        const NESTED: [u32; 3] = [0x2, 0x4, 0x7];
+        let mut current = *self;
+        for _ in 0..MOST_ENCLOSING_TYPES {
+            let visibility = current.flags() & MASK;
+            if visibility == PUBLIC {
+                return true;
+            }
+            if !NESTED.contains(&visibility) {
+                return false;
+            }
+            let Some(outer) = current.enclosing_type() else {
+                return false;
+            };
+            current = outer;
+        }
+        false
+    }
+
     /// Whether the type is nested in another type (II.23.1.15): it has no namespace of its
     /// own and is named through its enclosing type, never by a simple name.
     #[must_use]
@@ -2340,6 +2535,18 @@ impl<'a> Field<'a> {
     #[must_use]
     pub fn is_literal(&self) -> bool {
         flags::field_is_literal(self.flags())
+    }
+
+    /// Whether only the type's initializer writes the field (`readonly`).
+    #[must_use]
+    pub fn is_init_only(&self) -> bool {
+        flags::field_is_init_only(self.flags())
+    }
+
+    /// Whether the field has initial data in the program file, which [`Assembly::field_rva_data`] reads.
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        flags::field_has_data(self.flags())
     }
 
     /// The field's constant value, if it has one (a `const` field or enum member).

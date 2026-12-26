@@ -275,6 +275,7 @@ impl ReflectedTypes<'_, '_> {
             world,
             signature,
             arguments,
+            &[],
             self.instantiations,
             self.emitted,
             self.same_names,

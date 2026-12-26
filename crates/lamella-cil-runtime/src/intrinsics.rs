@@ -3033,7 +3033,9 @@ pub fn exception_ctor(
 /// exception's message read as `""`.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if `this` is not an object reference.
+/// [`Trap::TypeMismatch`] if `this` is not an object reference, and [`Trap::OutOfMemory`] where the
+/// string is made only now, for an `OutOfMemoryException` raised on a full heap, and the heap cannot
+/// hold it now either.
 pub fn exception_runtime_message(
     vm: &mut Vm,
     _module: &Module,
@@ -3042,7 +3044,7 @@ pub fn exception_runtime_message(
     let Some(&Value::Object(this)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    Ok(Some(match vm.exception_message(this) {
+    Ok(Some(match vm.kept_message(this)? {
         Some(message) => Value::Object(message),
         None => Value::Null,
     }))
@@ -3108,7 +3110,7 @@ pub fn type_initialization_exception_runtime_type_name(
 /// none was given (`Message` is conventionally non-null). `this` is the exception.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if `this` is not an object reference.
+/// As [`exception_runtime_message`].
 pub fn exception_get_message(
     vm: &mut Vm,
     _module: &Module,
@@ -3117,7 +3119,7 @@ pub fn exception_get_message(
     let Some(&Value::Object(this)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    let message = match vm.exception_message(this) {
+    let message = match vm.kept_message(this)? {
         Some(message) => message,
         None => text_ref(vm, "")?,
     };
@@ -3973,76 +3975,17 @@ pub fn delegate_clone(
     Ok(Some(copy.map_or(Value::Null, Value::Object)))
 }
 
-/// `System.Threading.Interlocked.CompareExchange<T>(ref T location, T value, T comparand)`:
-/// if `*location` equals `comparand`, set `*location = value`; return the original `*location`
-/// either way. csc lowers a field-like event's `+=`/`-=` to a compare-and-swap retry loop
-/// around this. The interpreter is single-threaded, so the compare-and-set is a plain
-/// (non-atomic) one -- with no other thread to race, the swap always observes the comparand
-/// and the loop completes on its first iteration.
-///
-/// The first argument arrives as the raw managed pointer (`&`, un-dereferenced -- the call
-/// dispatch keeps it so for this intrinsic). Only a heap-reachable pointer is supported (a
-/// field, array element, static, or box -- which is what `ldflda` on an event's backing field
-/// yields); the comparison is by stack-value identity (reference identity for the delegate /
-/// object references compared here, matching `Interlocked`'s reference semantics).
+/// `System.Threading.Interlocked.CompareExchange<T>(ref T location, T value, T comparand)`. The call does it itself, because its
+/// location can stand in a frame, which no method here reaches, so this is never run.
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if the first argument is not a managed pointer the heap can reach.
+/// Always.
 pub fn interlocked_compare_exchange(
-    vm: &mut Vm,
+    _vm: &mut Vm,
     _module: &Module,
-    args: &[Value],
+    _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let location = match args.first() {
-        Some(Value::ByRef(location)) => location.clone(),
-        _ => return Err(Trap::TypeMismatch(Opcode::Call)),
-    };
-    let value = args.get(1).cloned().unwrap_or(Value::Null);
-    let comparand = args.get(2).cloned().unwrap_or(Value::Null);
-    let original = read_vm_location(vm, &location)?;
-    if original == comparand {
-        write_vm_location(vm, &location, value)?;
-    }
-    Ok(Some(original))
-}
-
-/// Reads the value at a heap-reachable managed pointer using only the `Vm` an intrinsic holds
-/// (it has no call frames, so a pointer into a frame local/argument is out of reach).
-fn read_vm_location(vm: &Vm, location: &crate::value::Location) -> Result<Value, Trap> {
-    use crate::value::Location;
-    let value = match *location {
-        Location::Field { object, slot } => vm.heap().instance_field(object, slot),
-        Location::Element { array, index, .. } => vm.heap().array_get(array, index),
-        Location::Static { slot } => vm.static_field(slot),
-        Location::Boxed { object } => vm.heap().boxed_value(object),
-        _ => return Err(Trap::TypeMismatch(Opcode::Call)),
-    };
-    Ok(value.unwrap_or(Value::Null))
-}
-
-/// Writes `value` at a heap-reachable managed pointer using only the `Vm` (see
-/// [`read_vm_location`]).
-fn write_vm_location(
-    vm: &mut Vm,
-    location: &crate::value::Location,
-    value: Value,
-) -> Result<(), Trap> {
-    use crate::value::Location;
-    let ok = match *location {
-        Location::Field { object, slot } => vm.heap_mut().set_instance_field(object, slot, value),
-        Location::Element { array, index, .. } => vm.heap_mut().array_set(array, index, value),
-        Location::Static { slot } => {
-            vm.set_static_field(slot, value);
-            true
-        }
-        Location::Boxed { object } => vm.heap_mut().set_boxed_value(object, value),
-        _ => return Err(Trap::TypeMismatch(Opcode::Call)),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(Trap::NullReference)
-    }
+    Err(Trap::TypeMismatch(Opcode::Call))
 }
 
 /// `System.GC.SuppressFinalize(object)`: cancels the object's finalization -- the
@@ -4172,6 +4115,15 @@ pub fn thread_start(
     let id = vm.alloc_thread_id();
     vm.request_spawn(id, invocations, background);
     Ok(Some(Value::Int32(id as i32)))
+}
+
+/// `Lamella.Hardware.PinEvents.StartThread()`: makes the thread that the pin-change callbacks run on, unless the
+/// program has it already.
+///
+/// # Errors
+/// [`Trap::OutOfMemory`] where there is no memory for it.
+pub fn pin_callback_thread(vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
+    if vm.make_callback_thread() { Ok(None) } else { Err(Trap::OutOfMemory) }
 }
 
 /// `System.Threading.Thread.ThreadFinished(int)`: whether thread `id` has run to completion.

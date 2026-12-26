@@ -11,6 +11,7 @@ use lamella_ir::{
 
 use crate::cil::{CheckStubs, InlineCheck};
 use crate::parallel_moves::SlotWord;
+use crate::stringgen::LiteralPool;
 use crate::target::{falls_through, TargetLowering};
 
 /// Why a [`Function`] could not be lowered by this first ARMv6-M tracer.
@@ -406,6 +407,7 @@ fn lower_inst(
         Inst::SemihostWrite { .. }
         | Inst::WriteInt { .. }
         | Inst::StringLiteral { .. }
+        | Inst::DataAddr { .. }
         | Inst::StringEquals { .. }
         | Inst::StringConcat { .. }
         | Inst::ArrayStoreTypeTest { .. }
@@ -510,19 +512,12 @@ fn extend_for(enc: &mut Encoder, rd: Reg, rm: Reg, kind: ConvKind) -> Result<(),
     }
 }
 
-/// Loads a 32-bit constant into `reg` -- inline if it fits a `MOVS #imm8`, else from the
-/// literal pool.
-/// Leaves the ADDRESS of static-region byte `offset` (in `owner`'s region) in r0. On the
-/// RELOCATING (object) path the address is a linker-resolved pool word: an OWN offset 0 -- the
-/// reserved MIR-level EH-tag marker (`cil::G_EXCEPTION_TAG_OFFSET`) -- resolves to the ONE
-/// VES-global `__lamella_eh_tag` word every assembly shares (a per-assembly row 0 would break a
-/// cross-assembly throw/catch), any other OWN offset resolves to THIS assembly's own region
-/// symbol plus the slot's addend, so two linked assemblies' statics can never stomp each other,
-/// and a REFERENCE-owned offset (a cross-assembly `ldsfld`/`stsfld`) resolves to the
-/// OWNING assembly's region symbol -- its slot 0 is reserved like every region's, so a reference
-/// offset is never 0 and needs no EH split. A constructed type's static field resolves to the type's
-/// own region. The linker-free flat path keeps the fixed `STATIC_FIELD_BASE` layout -- a
-/// self-contained single-assembly image with one region, where neither of those exists to address.
+/// Leaves the address of the static slot in r0. An object file uses a pool word that
+/// the linker resolves against the assembly that owns the field, or against the region of
+/// the constructed type that the field belongs to. Every assembly
+/// reserves the first two words so it can share the pending exception with callers
+/// in other assemblies. The tag is at `__lamella_eh_tag` and the object reference
+/// follows it at offset 4. A flat image has one region at `STATIC_FIELD_BASE`.
 fn static_slot_addr(
     enc: &mut Encoder,
     pool: &mut Vec<(Label, u32)>,
@@ -1189,14 +1184,13 @@ fn lower_spilled_inst(
     pool: &mut Vec<(Label, u32)>,
     sym_pool: &mut Vec<(Label, u32, i32)>,
     strings: &mut Vec<(Label, Box<[u8]>)>,
-    string_blobs: &mut Vec<(Label, Box<[u16]>)>,
     value_types: &[MirType],
     slot: &impl Fn(ValueId) -> u16,
     inst: &Inst,
     result_ty: Option<MirType>,
     func_labels: &[Label],
     relocate: bool,
-    blob_table: Option<&[Box<[u16]>]>,
+    literals: &mut LiteralPool<Label>,
     console_symbol: Option<u32>,
     stubs: &mut CheckStubs<Label>,
 ) -> Result<Option<u32>, LowerError> {
@@ -1904,25 +1898,33 @@ fn lower_spilled_inst(
             slot_load(enc, Reg::R0, slot(*value))?;
             emit_write_int(enc)?;
         }
-        Inst::StringLiteral { utf16 } => match blob_table {
-            Some(table) => {
-                let id = table
-                    .iter()
-                    .position(|b| b.as_ref() == utf16.as_ref())
-                    .expect("the emit_object_pass pre-scan registers every string literal")
-                    as u32;
+        Inst::DataAddr { bytes } => {
+            let (id, entry) = literals.intern_data(bytes, || enc.new_label());
+            if relocate {
+                let label = enc.new_label();
+                sym_pool.push((label, DATA_SYMBOL_FLAG | id as u32, 0));
+                enc.ldr_literal(Reg::R0, label)
+                    .map_err(|_| LowerError::TooManyValues)?;
+            } else {
+                enc.adr(Reg::R0, entry)
+                    .map_err(|_| LowerError::TooManyValues)?;
+            }
+        }
+        Inst::StringLiteral { utf16 } => {
+            let (id, entry) = unencodable(literals.intern(utf16, || enc.new_label()))?;
+            if relocate {
+                // The encoder can move a copy of this pointer next to a
+                // distant load while keeping one object for every caller.
+                let id = id as u32;
                 let label = enc.new_label();
                 sym_pool.push((label, STRING_SYMBOL_FLAG | id, 0));
                 enc.ldr_literal(Reg::R0, label)
                     .map_err(|_| LowerError::TooManyValues)?;
-            }
-            None => {
-                let entry = enc.new_label();
-                string_blobs.push((entry, utf16.clone()));
+            } else {
                 enc.adr(Reg::R0, entry)
                     .map_err(|_| LowerError::TooManyValues)?;
             }
-        },
+        }
         Inst::StringEquals { lhs, rhs } => {
             slot_load(enc, Reg::R0, slot(*lhs))?;
             slot_load(enc, Reg::R1, slot(*rhs))?;
@@ -3453,8 +3455,8 @@ struct RuntimeSymbols {
     local_memory: Option<(u32, u32)>,
 }
 
-/// Emits an uncaught heap-exhaustion diagnostic when the link supplies both the exception
-/// word and the allocator's failure record. A normal return preserves the result in r0.
+/// Reports uncaught heap exhaustion only if the allocator supplied a reporting
+/// function in the failure record. Otherwise the result stays in r0.
 pub fn emit_unhandled_heap_failure(
     enc: &mut Encoder,
     symbols: &[(alloc::string::String, u32)],
@@ -3473,10 +3475,12 @@ pub fn emit_unhandled_heap_failure(
     enc.cmp_imm(Reg::R1, crate::cil::HEAP_EXHAUSTED_TAG as u8).unwrap();
     enc.b_cond(Cond::Ne, resume);
     enc.ldr_literal(Reg::R2, record_word).unwrap();
+    enc.ldr_imm(Reg::R3, Reg::R2, 8).unwrap();
+    enc.cmp_imm(Reg::R3, 0).unwrap();
+    enc.b_cond(Cond::Eq, resume);
     enc.ldr_imm(Reg::R0, Reg::R2, 0).unwrap();
     enc.ldr_imm(Reg::R1, Reg::R2, 4).unwrap();
-    enc.ldr_imm(Reg::R2, Reg::R2, 8).unwrap();
-    enc.bx(Reg::R2);
+    enc.bx(Reg::R3);
     enc.align_to_word();
     enc.bind_label(tag_word);
     enc.emit_word(tag);
@@ -3524,9 +3528,8 @@ fn lower_spilled_into(
     stack_maps: &mut Vec<StackMapEntry>,
     vtables: &[TypeMeta],
     relocate: bool,
-    blob_table: Option<&[Box<[u16]>]>,
+    literals: &mut LiteralPool<Label>,
     runtime: RuntimeSymbols,
-    string_header: Option<(u32, i32)>,
     share_slots: bool,
 ) -> Result<(), LowerError> {
     let local_memory = if func.uses_local_memory() {
@@ -3633,7 +3636,6 @@ fn lower_spilled_into(
     let mut pool: Vec<(Label, u32)> = Vec::new();
     let mut sym_pool: Vec<(Label, u32, i32)> = Vec::new();
     let mut strings: Vec<(Label, Box<[u8]>)> = Vec::new();
-    let mut string_blobs: Vec<(Label, Box<[u16]>)> = Vec::new();
     let mut type_descs: Vec<(Label, Box<[u32]>)> = Vec::new();
     let mut type_desc_labels: Vec<(lamella_ir::TypeHandle, Label)> = Vec::new();
     let mut element_edges: Vec<(Label, lamella_ir::TypeHandle)> = Vec::new();
@@ -4345,14 +4347,13 @@ fn lower_spilled_into(
                 &mut pool,
                 &mut sym_pool,
                 &mut strings,
-                &mut string_blobs,
                 &func.value_types,
                 &slot,
                 inst,
                 func.value_type(*result),
                 func_labels,
                 relocate,
-                blob_table,
+                literals,
                 runtime.console,
                 &mut stubs,
             )?;
@@ -4546,17 +4547,6 @@ fn lower_spilled_into(
         let blob_start = enc.position();
         enc.emit_bytes(&text);
         enc.mark_blob(entry, enc.position() - blob_start);
-    }
-    for (entry, utf16) in string_blobs {
-        enc.align_to_word();
-        let header = if string_header.is_some() { 4 } else { 0 };
-        if let Some((handle, vtable_bytes)) = string_header {
-            enc.data_word_symbol_addend(DESC_SYMBOL_FLAG | handle, vtable_bytes);
-        }
-        enc.bind_label(entry);
-        let blob_start = enc.position();
-        enc.emit_bytes(&unencodable(crate::stringgen::string_blob_bytes(&utf16))?);
-        enc.mark_blob_with_prefix(entry, header, enc.position() - blob_start);
     }
     let mut ancestor_i = 0;
     while ancestor_i < type_desc_labels.len() {
@@ -4762,6 +4752,7 @@ fn prepare_as(func: &Function, debug: bool) -> Result<Assignment, LowerError> {
                     | Inst::LocalAlloc { .. }
                     | Inst::WriteInt { .. }
                     | Inst::StringLiteral { .. }
+                    | Inst::DataAddr { .. }
                     | Inst::StringEquals { .. }
                     | Inst::StringConcat { .. }
                     | Inst::IntToString { .. }
@@ -5654,10 +5645,23 @@ fn method_record_roots(func: &Function, externs: &[alloc::string::String], debug
     roots.into_iter().map(|r| r as u16).collect()
 }
 
+// Flat images have no canonical string descriptor. The address names the
+// length word directly. A distant Thumb load can use a relative offset
+// to reach the same object without copying the bytes.
+fn emit_flat_literals(enc: &mut Encoder, mut literals: LiteralPool<Label>) {
+    let data = literals.take_data();
+    for (label, bytes) in literals.into_blobs().into_iter().chain(data) {
+        enc.align_to_word();
+        enc.bind_label(label);
+        enc.emit_bytes(&bytes);
+    }
+}
+
 /// Lowers a single function to ARM32 machine code. A function that calls another
 /// must go through [`lower_module`], which resolves the call targets.
 pub fn lower(func: &Function) -> Result<Vec<u8>, LowerError> {
     let mut enc = Encoder::new();
+    let mut literals = LiteralPool::new();
     let mut _lines = Vec::new();
     match prepare(func)? {
         Assignment::Registers { regs, saved } => lower_into(
@@ -5699,12 +5703,12 @@ pub fn lower(func: &Function) -> Result<Vec<u8>, LowerError> {
             &mut Vec::new(),
             &[],
             false,
-            None,
+            &mut literals,
             RuntimeSymbols::default(),
-            None,
             true,
         )?,
     }
+    emit_flat_literals(&mut enc, literals);
     enc.finish()
         .map(|assembled| assembled.bytes)
         .map_err(reach_failure)
@@ -5719,6 +5723,7 @@ pub fn lower_debug(
 ) -> Result<(Vec<u8>, LineTable), LowerError> {
     let source_map = source.rows.as_slice();
     let mut enc = Encoder::new();
+    let mut literals = LiteralPool::new();
     let mut lines = Vec::new();
     match prepare(func)? {
         Assignment::Registers { regs, saved } => lower_into(
@@ -5760,12 +5765,12 @@ pub fn lower_debug(
             &mut Vec::new(),
             &[],
             false,
-            None,
+            &mut literals,
             RuntimeSymbols::default(),
-            None,
             true,
         )?,
     }
+    emit_flat_literals(&mut enc, literals);
     let assembled = enc.finish().map_err(reach_failure)?;
     let table = resolve_rows(&lines, &assembled);
     Ok((assembled.bytes, table))
@@ -5844,13 +5849,9 @@ const EXTERN_SYMBOL_FLAG: u32 = 0x8000_0000;
 /// to the descriptor's symbol-table index. Bit 30, distinct from `EXTERN_SYMBOL_FLAG`; type tokens are well
 /// under 2^30, so the handle never collides with the flag.
 const DESC_SYMBOL_FLAG: u32 = 0x4000_0000;
-/// A backend symbol whose low bits are a deduplicated STRING-LITERAL blob id (not a function index) -- a
-/// program-object reference to the `__lamella_str_<id>` blob symbol `emit_object_pass` lays after the
-/// descriptors. Bit 29, distinct from `EXTERN_SYMBOL_FLAG`/`DESC_SYMBOL_FLAG`; a blob id is a small
-/// first-appearance index, well under 2^29, so it never collides with the flag. Loading a literal through
-/// this ISLANDABLE pool word (rather than a direct `adr`) lets a literal in a >1020-byte function relax via
-/// `finish`'s literal islanding instead of hard-erroring. Program objects only -- a library's blob symbols
-/// would collide across a link (the assembly-unique-prefix fix descriptors also await is deferred).
+/// Bit 29 marks a reference to a string literal in an object file. The
+/// low bits give its index in the assembly's pool. Each object uses local
+/// symbols so its indices can start at zero.
 const STRING_SYMBOL_FLAG: u32 = 0x2000_0000;
 /// A backend symbol standing for a STATIC-REGION base (`__lamella_statics_<asmhash>`, see
 /// `lamella_elf::STATICS_BASE_PREFIX`) -- an object-path `ldsfld`/`stsfld` pool word references
@@ -5867,9 +5868,10 @@ const STATICS_BASE_SYMBOL_FLAG: u32 = 0x1000_0000;
 /// -- the split that keeps a corlib `throw` visible to a program `catch` (a per-region row 0 would
 /// silently break EH across assemblies). No payload bits. Bit 27, distinct from the flags above.
 const EH_TAG_SYMBOL_FLAG: u32 = 0x0800_0000;
-/// The name prefix of a deduplicated string-literal blob symbol. Backend-only (unlike `TYPE_DESC_PREFIX`
-/// the linker never special-cases it: `trim_object` keeps a reached non-descriptor data symbol already).
-const STR_BLOB_PREFIX: &str = "__lamella_str_";
+/// A backend symbol whose low bits are the place of constant bytes in the object's [`LiteralPool`], which
+/// `emit_object_pass` lays under `__lamella_data_<n>`. Bit 26. The payload stays under bit 24, so the top byte alone tells it, as it tells
+/// `STATICS_BASE_SYMBOL_FLAG`.
+const DATA_SYMBOL_FLAG: u32 = 0x0400_0000;
 
 pub use crate::resolver::DescQualifiers;
 use crate::resolver::{STRING_ALLOCATING_SEAMS, STRING_TYPEDESC_SYMBOL};
@@ -6738,12 +6740,11 @@ fn lower_one_func(
     enc: &mut Encoder,
     func_labels: &[Label],
     stack_maps: &mut Vec<StackMapEntry>,
-    blob_table: Option<&[Box<[u16]>]>,
+    literals: &mut LiteralPool<Label>,
     runtime: RuntimeSymbols,
     source: &crate::cil::CilSourceMap,
     lines: &mut PendingRows,
     spilled_homes: &mut Option<SpilledHomes>,
-    string_header: Option<(u32, i32)>,
     debug: bool,
 ) -> Result<(), LowerError> {
     if let Err(errors) = lamella_ir::verify(func) {
@@ -6789,9 +6790,8 @@ fn lower_one_func(
             stack_maps,
             &[],
             true,
-            blob_table,
+            literals,
             runtime,
-            string_header,
             !debug,
         ),
     }
@@ -6806,6 +6806,23 @@ fn lower_object_inner(
     statics_record: Option<&AssemblyStatics>,
     mode: &ObjectBuildMode,
     debug: Option<&crate::debugmap::ObjectDebug>,
+) -> Result<(Vec<u8>, LibraryStubReport, MethodLineTables), LowerError> {
+    lower_object_with_records(
+        funcs, names, extern_syms, descriptors, statics_record, mode, debug, &Default::default(), None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_object_with_records(
+    funcs: &[Function],
+    names: &[&str],
+    extern_syms: &[&str],
+    descriptors: &[TypeMeta],
+    statics_record: Option<&AssemblyStatics>,
+    mode: &ObjectBuildMode,
+    debug: Option<&crate::debugmap::ObjectDebug>,
+    records: &crate::build::reflection::Records,
+    resolver: Option<&crate::resolver::MetadataResolver<'_>>,
 ) -> Result<(Vec<u8>, LibraryStubReport, MethodLineTables), LowerError> {
     let mut externs: Vec<alloc::string::String> = extern_syms.iter().map(|s| (*s).into()).collect();
     let mut program = funcs.to_vec();
@@ -6823,6 +6840,9 @@ fn lower_object_inner(
     }
     let names: Vec<&str> = owned_names.iter().map(|s| s.as_str()).collect();
     let names = names.as_slice();
+    // Record each allocation while it still names its exact type. Expansion
+    // turns it into a call to the allocator shared by every class.
+    let dispatch_records = crate::dispatch::record_names(&program, names, descriptors, mode.qualifiers, resolver);
     let (funcs, origins): (Vec<Function>, Vec<Vec<Vec<u32>>>) = program
         .iter()
         .map(|f| lower_runtime_calls(f, &mut externs, descriptors))
@@ -6872,7 +6892,7 @@ fn lower_object_inner(
         .collect();
     for meta in descriptors
         .iter()
-        .filter(|meta| element_handles.contains(&meta.handle.0))
+        .filter(|meta| element_handles.contains(&meta.handle.0) || records.handles.contains(&meta.handle))
     {
         for entry in &meta.vtable {
             if let crate::resolver::VtableEntry::Extern(symbol) = entry {
@@ -6894,12 +6914,14 @@ fn lower_object_inner(
         match emit_object_pass(
             funcs,
             names,
+            &dispatch_records,
             &externs,
             descriptors,
             statics_record,
             &stubbed,
             mode,
             debug,
+            records,
         )? {
             PassOutcome::Object(bytes, mut stub_report, line_tables) => {
                 stub_report.extend(stubbed.iter().map(|&i| (i, LowerError::CodeTooLarge { site: None })));
@@ -6912,20 +6934,15 @@ fn lower_object_inner(
         }
     }
 }
-/// The descriptors this object will LAY, in emission order -- decided BEFORE any function is
-/// lowered, because the question a string literal's object header has to answer ("is
-/// `System.String`'s descriptor a LOCAL copy in this object, or a cross-assembly reference?") is
-/// exactly membership in this set, and the per-function blob path emits its header WHILE lowering.
-/// Deciding it once here leaves ONE source for that answer; a second derivation of the same
-/// predicate is how the addend rule below comes to disagree with itself.
-///
-/// Pure computation -- it reads `funcs`, the resolver's `descriptors` and the already-interned
-/// `externs`, and touches no encoder -- so hoisting it above the lowering loop moves no bytes.
+/// Returns the descriptors in emission order. A string header needs to
+/// know whether the descriptor is in this object because the relocation
+/// includes the owner's vtable size only for an external definition.
 fn descriptor_emit_set(
     funcs: &[Function],
     descriptors: &[TypeMeta],
     externs: &[alloc::string::String],
     emit_entry: bool,
+    records: &crate::build::reflection::Records,
 ) -> Vec<DescLayout> {
     let mut chosen: Vec<ChosenDesc> = Vec::new();
     for func in funcs {
@@ -6994,6 +7011,16 @@ fn descriptor_emit_set(
             let itable = itable_of(meta.handle.0);
             emit.push((meta.handle.0, words.to_vec(), vtable, itable, None));
         }
+    }
+    // A method signature can name a type that no allocation or cast names.
+    for meta in descriptors.iter().filter(|m| records.handles.contains(&m.handle)) {
+        if meta.laid_by_owner || emit.iter().any(|(h, ..)| *h == meta.handle.0) {
+            continue;
+        }
+        let words = meta.words.as_deref().unwrap_or(&[0, 0, meta.type_tag, 0]).to_vec();
+        let vtable = meta.vtable.iter().map(|e| encoded_impl(e, externs)).collect();
+        let element = records.vector_element(meta.handle).map(|ty| ty.0);
+        emit.push((meta.handle.0, words, vtable, itable_of(meta.handle.0), element));
     }
     let mut i = 0;
     while i < emit.len() {
@@ -7097,12 +7124,14 @@ pub type LibraryStubReport = Vec<(usize, LowerError)>;
 fn emit_object_pass(
     funcs: &[Function],
     names: &[&str],
+    dispatch_records: &[alloc::string::String],
     externs: &[alloc::string::String],
     descriptors: &[TypeMeta],
     statics_record: Option<&AssemblyStatics>,
     stubbed: &alloc::collections::BTreeSet<usize>,
     mode: &ObjectBuildMode,
     debug: Option<&crate::debugmap::ObjectDebug>,
+    records: &crate::build::reflection::Records,
 ) -> Result<PassOutcome, LowerError> {
     let (emit_entry, defer_encode, qualifiers) = (mode.emit_entry, mode.defer_encode, mode.qualifiers);
     let mut enc = Encoder::new();
@@ -7115,25 +7144,8 @@ fn emit_object_pass(
     };
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
     let mut stack_maps: Vec<StackMapEntry> = Vec::new();
-    let string_table: Vec<Box<[u16]>> = if emit_entry {
-        let mut table: Vec<Box<[u16]>> = Vec::new();
-        for func in funcs {
-            for block in &func.blocks {
-                for (_, inst) in &block.insts {
-                    if let Inst::StringLiteral { utf16 } = inst {
-                        if !table.iter().any(|b| b.as_ref() == utf16.as_ref()) {
-                            table.push(utf16.clone());
-                        }
-                    }
-                }
-            }
-        }
-        table
-    } else {
-        Vec::new()
-    };
-    let blob_table: Option<&[Box<[u16]>]> = emit_entry.then_some(string_table.as_slice());
-    let emit = descriptor_emit_set(funcs, descriptors, externs, emit_entry);
+    let mut literals = LiteralPool::new();
+    let emit = descriptor_emit_set(funcs, descriptors, externs, emit_entry, records);
     let header_for = |handle: u32| {
         let vtable_bytes = if emit.iter().any(|(h, ..)| *h == handle) {
             0
@@ -7171,12 +7183,11 @@ fn emit_object_pass(
                 &mut enc,
                 &func_labels,
                 &mut stack_maps,
-                blob_table,
+                &mut literals,
                 runtime,
                 source,
                 &mut lines,
                 &mut spilled_homes,
-                string_header,
                 debug_body,
             )?;
         } else if stubbed.contains(&index) {
@@ -7195,12 +7206,11 @@ fn emit_object_pass(
                 &mut scratch,
                 &scratch_labels,
                 &mut scratch_maps,
-                blob_table,
+                &mut LiteralPool::new(),
                 runtime,
                 source,
                 &mut Vec::new(),
                 &mut None,
-                string_header,
                 debug_body,
             ) {
                 Ok(()) => {
@@ -7209,12 +7219,11 @@ fn emit_object_pass(
                         &mut enc,
                         &func_labels,
                         &mut stack_maps,
-                        blob_table,
+                        &mut literals,
                         runtime,
                         source,
                         &mut lines,
                         &mut spilled_homes,
-                        string_header,
                         debug_body,
                     )
                     .expect("a method that lowered in the dry run lowers for real");
@@ -7347,6 +7356,11 @@ fn emit_object_pass(
                 itable_words += header_words + (blob.len() as u32).div_ceil(4);
                 enc.align_to_word();
             }
+            let group = records.bytes(lamella_ir::TypeHandle(*handle));
+            if !group.is_empty() {
+                enc.emit_bytes(group);
+                itable_words += group.len() as u32 / 4;
+            }
             desc_syms.push((
                 *handle,
                 vtable_label,
@@ -7356,17 +7370,26 @@ fn emit_object_pass(
             ));
         }
     }
-    let mut str_syms: Vec<(Label, u32)> = Vec::with_capacity(string_table.len());
-    for utf16 in &string_table {
+    let data = literals.take_data();
+    // Include the header in the symbol's extent so section collection
+    // keeps it with the payload. A load skips the header when present.
+    let mut str_syms = Vec::new();
+    for (label, bytes) in literals.into_blobs() {
         enc.align_to_word();
-        let label = enc.new_label();
         enc.bind_label(label);
         let start = enc.position();
         if let Some((handle, vtable_bytes)) = string_header {
             enc.data_word_symbol_addend(DESC_SYMBOL_FLAG | handle, vtable_bytes);
         }
-        enc.emit_bytes(&unencodable(crate::stringgen::string_blob_bytes(utf16))?);
+        enc.emit_bytes(&bytes);
         str_syms.push((label, enc.position() - start));
+    }
+    let mut data_syms: Vec<(Label, u32)> = Vec::with_capacity(data.len());
+    for (label, bytes) in data {
+        enc.align_to_word();
+        enc.bind_label(label);
+        enc.emit_bytes(&bytes);
+        data_syms.push((label, bytes.len() as u32));
     }
     if mode.emit_entry && string_header.is_none() && !descriptors.is_empty() {
         if let Some(seam) = STRING_ALLOCATING_SEAMS
@@ -7378,6 +7401,7 @@ fn emit_object_pass(
             });
         }
     }
+    // All libraries use the program's ambient descriptor word.
     let string_typedesc_label = if mode.emit_entry {
         enc.align_to_word();
         let label = enc.new_label();
@@ -7579,6 +7603,10 @@ fn emit_object_pass(
         .iter()
         .map(|(label, _)| assembled.label_position(*label).unwrap_or(0))
         .collect();
+    let data_positions: Vec<u32> = data_syms
+        .iter()
+        .map(|(label, _)| assembled.label_position(*label).unwrap_or(0))
+        .collect();
     let string_typedesc_position =
         string_typedesc_label.map(|label| assembled.label_position(label).unwrap_or(0));
     let mut text = assembled.bytes;
@@ -7687,7 +7715,7 @@ fn emit_object_pass(
         });
     }
     let str_names: Vec<alloc::string::String> = (0..str_syms.len())
-        .map(|id| alloc::format!("{STR_BLOB_PREFIX}{id}"))
+        .map(|id| crate::stringgen::local_literal_name(qualifiers.own.as_deref(), names, id))
         .collect();
     let str_index: Vec<u32> = (0..str_syms.len())
         .map(|id| symbols.len() as u32 + id as u32)
@@ -7697,11 +7725,31 @@ fn emit_object_pass(
             name: str_names[id].as_str(),
             value: str_positions[id],
             size: *size,
+            binding: lamella_elf::Binding::Local,
+            kind: lamella_elf::SymbolType::NoType,
+            section: lamella_elf::SymbolSection::Text,
+        });
+    }
+    let data_names: Vec<alloc::string::String> = (0..data_syms.len())
+        .map(|id| match &qualifiers.own {
+            Some(hash) => alloc::format!("{}{hash}_{id}", lamella_elf::CONSTANT_DATA_PREFIX),
+            None => alloc::format!("{}{id}", lamella_elf::CONSTANT_DATA_PREFIX),
+        })
+        .collect();
+    let first_data_symbol = symbols.len() as u32;
+    for (id, (_, size)) in data_syms.iter().enumerate() {
+        symbols.push(lamella_elf::Symbol {
+            name: data_names[id].as_str(),
+            value: data_positions[id],
+            size: *size,
             binding: lamella_elf::Binding::Global,
             kind: lamella_elf::SymbolType::NoType,
             section: lamella_elf::SymbolSection::Text,
         });
     }
+    // The runtime archive reads the string descriptor through a global
+    // symbol. Each literal above is local so the linker can discard it
+    // when no live method refers to it.
     if let Some(position) = string_typedesc_position {
         symbols.push(lamella_elf::Symbol {
             name: STRING_TYPEDESC_SYMBOL,
@@ -7725,6 +7773,8 @@ fn emit_object_pass(
         .map(|r| r.symbol & !DESC_SYMBOL_FLAG)
         .filter(|handle| !desc_index.contains_key(handle))
         .collect();
+    let imports = records.imports(descriptors);
+    undef_desc_handles.extend(imports.keys().copied());
     undef_desc_handles.sort_unstable();
     undef_desc_handles.dedup();
     let undef_desc_names: Vec<alloc::string::String> = undef_desc_handles
@@ -7773,6 +7823,8 @@ fn emit_object_pass(
         } else if r.symbol == EH_TAG_SYMBOL_FLAG {
             let index = eh_tag_index.expect("the eh-tag scan saw this relocation");
             (index, addend)
+        } else if r.symbol >> 24 == DATA_SYMBOL_FLAG >> 24 {
+            (first_data_symbol + (r.symbol & 0x00ff_ffff), addend)
         } else if r.symbol & EXTERN_SYMBOL_FLAG != 0 {
             (funcs.len() as u32 + (r.symbol & !EXTERN_SYMBOL_FLAG), addend)
         } else if r.symbol & DESC_SYMBOL_FLAG != 0 {
@@ -7789,6 +7841,7 @@ fn emit_object_pass(
                 None => (undef_desc_index[&handle], addend),
             }
         } else if r.symbol & STRING_SYMBOL_FLAG != 0 {
+            // The managed reference points at the length word.
             let header = if mode.qualifiers.string.is_some() { 4 } else { 0 };
             (
                 str_index[(r.symbol & !STRING_SYMBOL_FLAG) as usize],
@@ -7874,7 +7927,12 @@ fn emit_object_pass(
         &mut symbols,
         &mut relocations,
     );
-    let dispatch_records = crate::dispatch::record_names(funcs, names, descriptors, qualifiers);
+    records.emit(
+        &mut text, &mut symbols, &mut relocations, lamella_elf::Machine::Arm,
+        |handle| desc_index.get(&handle).copied().or_else(|| {
+            Some((*undef_desc_index.get(&handle)?, *imports.get(&handle)?))
+        }),
+    ).ok_or(LowerError::CallUnsupported)?;
     symbols.extend(
         dispatch_records
             .iter()
@@ -8046,6 +8104,7 @@ fn lower_module_inner(
     crate::build::lower_array_store_type_tests(&mut program);
     let funcs = &program;
     let mut enc = Encoder::new();
+    let mut literals = LiteralPool::new();
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
     let mut stack_maps: Vec<StackMapEntry> = Vec::new();
     let mut method_lines: Vec<(Label, PendingRows)> = Vec::new();
@@ -8100,9 +8159,8 @@ fn lower_module_inner(
                     &mut stack_maps,
                     vtables,
                     false,
-                    None,
+                    &mut literals,
                     RuntimeSymbols::default(),
-                    None,
                     true,
                 )?;
             }
@@ -8111,6 +8169,7 @@ fn lower_module_inner(
             method_lines.push((func_labels[index], lines));
         }
     }
+    emit_flat_literals(&mut enc, literals);
     enc.finish()
         .map(|assembled| {
             for entry in &mut stack_maps {
@@ -10872,6 +10931,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             }],
@@ -11577,6 +11637,8 @@ mod tests {
 
     #[test]
     fn lower_object_emits_a_far_islandable_string_blob() {
+        // Both loads use the same local symbol. Each references an Abs32
+        // pool word so the assembler can place it within reach of the load.
         let utf16: Box<[u16]> = alloc::vec![b'H' as u16, b'i' as u16].into_boxed_slice();
         let main = Function {
             params: Vec::new(),
@@ -11593,16 +11655,14 @@ mod tests {
             }],
         };
         let obj = lamella_elf::read_object(&lower_object(&[main], &["main"], &[]).unwrap()).unwrap();
-        let blob = obj
+        let mut literals = obj
             .symbols
             .iter()
-            .find(|s| s.name == "__lamella_str_0")
-            .expect("string blob symbol");
+            .filter(|s| s.name.starts_with(lamella_elf::LOCAL_LITERAL_PREFIX));
+        let blob = literals.next().expect("string blob symbol");
         assert!(blob.defined, "the blob is defined in this object");
-        assert!(
-            obj.symbols.iter().all(|s| s.name != "__lamella_str_1"),
-            "identical literals share one blob"
-        );
+        assert_eq!(blob.binding, lamella_elf::Binding::Local);
+        assert!(literals.next().is_none(), "identical literals share one blob");
         let at = (blob.value & !1) as usize;
         assert_eq!(
             u32::from_le_bytes(obj.text[at..at + 4].try_into().unwrap()),
@@ -11616,7 +11676,7 @@ mod tests {
             .collect();
         assert_eq!(str_relocs.len(), 2, "two ldstr pool words, one shared blob");
         for r in &str_relocs {
-            assert_eq!(obj.symbols[r.symbol as usize].name, "__lamella_str_0");
+            assert_eq!(obj.symbols[r.symbol as usize].name, blob.name);
         }
     }
 
@@ -12067,6 +12127,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12112,6 +12173,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: false,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12217,6 +12279,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12309,6 +12372,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12371,6 +12435,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12425,6 +12490,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -12432,6 +12498,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -12439,6 +12506,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -12485,6 +12553,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: Some(alloc::boxed::Box::from("Ns.Square")),
         }];
@@ -12580,6 +12649,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -12639,6 +12709,7 @@ mod tests {
             pointee: None,
             reflection_kind,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         };
@@ -12718,6 +12789,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: false,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         };

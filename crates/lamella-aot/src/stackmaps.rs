@@ -152,6 +152,7 @@ pub(crate) fn slot_roots(ty: MirType, pinned: bool) -> impl Iterator<Item = (u32
 pub(crate) const ANCHOR_SEAM_EXTERNS: &[&str] = &[
     "lamella_thread_yield",
     "lamella_thread_join",
+    "lamella_thread_join_timeout",
     "lamella_thread_sleep",
     "lamella_thread_connect_poll",
     "lamella_thread_accept_poll",
@@ -160,6 +161,10 @@ pub(crate) const ANCHOR_SEAM_EXTERNS: &[&str] = &[
     "lamella_thread_udp_send_to",
     "lamella_thread_udp_receive_from",
     "lamella_gc_alloc",
+    "lamella_gc_new",
+    "lamella_gc_force",
+    "lamella_gc_wait",
+    "lamella_gc_reregister",
     "lamella_monitor_enter",
     "lamella_monitor_wait",
     "lamella_string_substring",
@@ -184,15 +189,15 @@ pub struct AssemblyStatics {
     /// (fnv1a32 of the assembly's CIL bytes -- the same hash that prefixes a library object's
     /// internal `L<hash>.f<rid>` symbols). The linker's region matcher REQUIRES the 8-hex shape.
     pub suffix: alloc::string::String,
-    /// The region's size in bytes: `(2 + static field count) * 4` -- words 0 and 1 are the
-    /// reserved EH slots, the in-flight TAG and the in-flight MESSAGE (dense field slots start
-    /// past them), present in EVERY region so the entry assembly's word 0 can serve as the shared
-    /// `__lamella_eh_tag` home and its word 1 as the message the next byte over.
+    /// The region's size in bytes includes the two words reserved before the fields.
+    /// The linker uses the first region's pair for the pending exception. Only the
+    /// second word holds a reference that the collector must trace.
     pub region_bytes: u32,
     /// Root entries, encoded exactly like a method record's: word offset | kind << 14.
     pub roots: Vec<u16>,
-    /// The static fields of the constructed types that this build plans, each a region of its own. The code
-    /// names one by its place here ([`lamella_ir::StaticOwner::Constructed`]).
+    /// Code names a constructed type's static fields by their place here
+    /// ([`lamella_ir::StaticOwner::Constructed`]). The linker also uses this list to
+    /// drop exception storage when the code that needs it is absent.
     pub constructed: Vec<ConstructedRegion>,
     /// Where the first reference stands that its region's roots cannot name, in bytes from that region's start: past
     /// [`STATICS_RECORD_REACH`]. It is this region or a constructed type's. `None` when the records name every one. A
@@ -200,10 +205,10 @@ pub struct AssemblyStatics {
     pub unrecorded: Option<u32>,
 }
 
-/// The region of one constructed type's static fields, which every object of a link names alike.
+/// A static region that the linker keeps only when live code names it.
 #[derive(Debug, Clone, Default)]
 pub struct ConstructedRegion {
-    /// The type's canonical spelling.
+    /// The type's canonical spelling or the name of private exception storage.
     pub name: alloc::string::String,
     /// A hash over the assemblies that declare the types which the spelling names: two assemblies can each
     /// declare a type of one name, and those are two types.
@@ -441,13 +446,33 @@ pub(crate) fn pinned_values(func: &Function, externs: &[alloc::string::String]) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_and_prefixed_anchors_count_each_function_once() {
+        let source = r#"
+anchor_seam_shim!("first");
+emit_anchor!("__finalizing_", "first");
+emit_anchor!("__finalizing_", "second");
+emit_anchor!("", $name);
+"#;
+        assert_eq!(shims(source), ["first", "second"]);
+    }
+
     /// The functions that a runtime's source gives an anchor shim, in order of name.
     fn shims(source: &'static str) -> Vec<&'static str> {
         let mut names: Vec<&str> = source
             .lines()
-            .filter_map(|line| line.strip_prefix("anchor_seam_shim!(\"")?.strip_suffix("\");"))
+            .filter_map(|line| {
+                let line = line.trim().strip_suffix(");")?;
+                let name = if let Some(name) = line.strip_prefix("anchor_seam_shim!(") {
+                    name
+                } else {
+                    line.strip_prefix("emit_anchor!(")?.split_once(',')?.1
+                };
+                name.trim().strip_prefix('"')?.strip_suffix('"')
+            })
             .collect();
         names.sort_unstable();
+        names.dedup();
         names
     }
 
@@ -456,12 +481,26 @@ mod tests {
     /// the array was. With a name here that no runtime shims, the collector has no anchor to walk that thread from.
     #[test]
     fn every_function_a_thread_can_wait_in_is_on_the_list() {
-        let arm = shims(include_str!("../../../tools/runtime/runtime-support/src/lib.rs"));
-        let riscv = shims(include_str!("../../../tools/runtime/runtime-support-riscv/src/lib.rs"));
+        let shared = concat!(
+            include_str!("../../../tools/runtime/runtime-support/src/finalizers.rs"),
+            include_str!("../../../tools/runtime/runtime-support/src/gc_controls.rs"),
+        );
+        let mut arm = shims(include_str!(
+            "../../../tools/runtime/runtime-support/src/lib.rs"
+        ));
+        let mut riscv = shims(include_str!(
+            "../../../tools/runtime/runtime-support-riscv/src/lib.rs"
+        ));
+        assert!(
+            !riscv.is_empty(),
+            "the RISC-V runtime's shims are read at all"
+        );
+        arm.extend(shims(shared));
+        riscv.extend(shims(shared));
+        arm.sort_unstable();
         let mut listed = ANCHOR_SEAM_EXTERNS.to_vec();
         listed.sort_unstable();
         assert_eq!(arm, listed, "the ARM runtime's shims, and the list");
-        assert!(!riscv.is_empty(), "the RISC-V runtime's shims are read at all");
         let unlisted: Vec<_> = riscv.iter().filter(|&name| !listed.contains(name)).collect();
         assert!(unlisted.is_empty(), "the RISC-V runtime shims functions the list does not name: {unlisted:?}");
     }

@@ -50,8 +50,9 @@
 //! store-exclusive to any other memory still writes and reports failure (datasheet 2.1.6), so a
 //! load/store-exclusive loop on a PSRAM word would corrupt the word and never finish.
 
+use crate::finalization::Finalization;
 use crate::heap::{
-    ALIGN, Compacted, FreeChain, HEADER_SIZE, MARK_STACK, MAX_LEADING, MarkBits, Ref, RootKind,
+    ALIGN, Compacted, FreeChain, HEADER_SIZE, MAX_LEADING, MarkBits, Ref, RootKind,
     TypeResolver, align_up, free_block_length, pinned_within,
 };
 
@@ -304,6 +305,45 @@ fn build_index(
     }
 }
 
+// Keep the weak pass in the registry's specialization so that a program
+// without finalizers can omit the whole pass, including its slot visitor.
+fn prepare_finalizers(
+    finalizers: &mut impl Finalization,
+    segments: &mut [Segment<'_>],
+    marks: &[MarkBits<'_>],
+    resolver: &dyn TypeResolver,
+) -> bool {
+    if !finalizers.stage_pending(|object| {
+        segment_of(segments, object.0)
+            .is_some_and(|home| marks[home].test(segments[home].base, object.0))
+    }) {
+        return false;
+    }
+
+    // Clear short weak references before tracing newly pending objects. A weak
+    // slot can itself belong to an object that only a finalizer can reach.
+    for home in 0..segments.len() {
+        let mut payload = segments[home].base + ALIGN + HEADER_SIZE;
+        while starts_below(payload, segments[home].end()) {
+            let step = footprint(&segments[home], resolver, payload);
+            let header = segments[home].word(Ref(payload).header_addr());
+            if free_block_length(header).is_none() {
+                resolver.for_each_weak_offset(header, &mut |offset| {
+                    let slot = payload + offset;
+                    let old = segments[home].word(slot);
+                    if segment_of(segments, old)
+                        .is_some_and(|target| !marks[target].test(segments[target].base, old))
+                    {
+                        segments[home].put(slot, 0);
+                    }
+                });
+            }
+            payload += step;
+        }
+    }
+    true
+}
+
 /// Collects a heap of several segments without allocating: marks from the roots across every
 /// segment, rewrites every reference, then compacts each segment in place. On success it writes
 /// each segment's new top and the head of its free chain into `answers`, as offsets from that
@@ -314,17 +354,23 @@ fn build_index(
 /// it needs no clearing between collections. `enumerate_roots` is called twice, once to mark and once to rewrite, and
 /// must report the same slots both times. `pinned` names the addresses whose objects must not move;
 /// they may lie in any segment.
+/// Pending calls keep their objects alive. The collector queues newly
+/// unreachable registrations together and then traces their references.
 ///
 /// **Answers `false` having touched nothing** when a bitmap is short of its segment, when the counts
 /// disagree, or when two segments' regions overlap: an address in two segments has no single owner,
 /// and a collector that cannot prove an object dead must not reclaim it.
-pub(crate) fn mark_compact_segments<R>(
+// Inline through the heap wrappers so the hook for an ordinary heap
+// needs no code to trace a registry or forward its entries.
+#[inline(always)]
+pub(crate) fn mark_compact_segments<R, F: Finalization>(
     segments: &mut [Segment<'_>],
     marks: &mut [MarkBits<'_>],
     resolver: &dyn TypeResolver,
     mut enumerate_roots: R,
     pinned: &[u32],
     answers: &mut [Compacted],
+    mut finalizers: F,
 ) -> bool
 where
     R: FnMut(&mut dyn FnMut(&mut Ref, RootKind)),
@@ -352,9 +398,10 @@ where
     }
 
     // ---------------------------------------------------------------- MARK
-    {
+    let mut tracing_pending = false;
+    loop {
         let view: &[Segment<'_>] = segments;
-        let mut stack = [0u32; MARK_STACK];
+        let mut stack = F::mark_stack();
         let mut depth = 0usize;
         let mut overflowed = false;
 
@@ -364,8 +411,8 @@ where
                 if !reference.is_null() {
                     if let Some(home) = segment_of(view, reference.0) {
                         if $marks[home].set(view[home].base, reference.0) {
-                            if $depth < MARK_STACK {
-                                $stack[$depth] = reference.0;
+                            if let Some(slot) = $stack.as_mut().get_mut($depth) {
+                                *slot = reference.0;
                                 $depth += 1;
                             } else {
                                 $overflowed = true;
@@ -376,13 +423,18 @@ where
             }};
         }
 
-        enumerate_roots(&mut |slot: &mut Ref, kind: RootKind| match kind {
-            RootKind::Object => mark!(*slot, marks, stack, depth, overflowed),
-            RootKind::Interior => {
-                if let Some(owner) = owner_of(view, resolver, slot.0) {
-                    mark!(Ref(owner), marks, stack, depth, overflowed);
+        if !tracing_pending {
+            enumerate_roots(&mut |slot: &mut Ref, kind: RootKind| match kind {
+                RootKind::Object => mark!(*slot, marks, stack, depth, overflowed),
+                RootKind::Interior => {
+                    if let Some(owner) = owner_of(view, resolver, slot.0) {
+                        mark!(Ref(owner), marks, stack, depth, overflowed);
+                    }
                 }
-            }
+            });
+        }
+        finalizers.pending_roots(|object| {
+            mark!(object, marks, stack, depth, overflowed);
         });
 
         macro_rules! scan {
@@ -414,7 +466,7 @@ where
 
         while depth > 0 {
             depth -= 1;
-            let payload = stack[depth];
+            let payload = stack.as_mut()[depth];
             scan!(payload, marks, stack, depth, overflowed);
         }
 
@@ -434,7 +486,7 @@ where
                         }
                         while depth > 0 {
                             depth -= 1;
-                            let next = stack[depth];
+                            let next = stack.as_mut()[depth];
                             scan!(next, marks, stack, depth, overflowed);
                             added = true;
                         }
@@ -446,6 +498,11 @@ where
                 break;
             }
         }
+
+        if tracing_pending || !prepare_finalizers(&mut finalizers, segments, marks, resolver) {
+            break;
+        }
+        tracing_pending = true;
     }
 
     // ---------------------------------------------------------- INDEX
@@ -461,6 +518,7 @@ where
     {
         let view: &[Segment<'_>] = segments;
         let bits: &[MarkBits<'_>] = marks;
+        finalizers.forward_entries(|object| Ref(forwarded(view, bits, resolver, pinned, object.0)));
         enumerate_roots(&mut |slot: &mut Ref, kind: RootKind| match kind {
             RootKind::Object => {
                 if !slot.is_null() && segment_of(view, slot.0).is_some() {
@@ -573,7 +631,8 @@ mod tests {
     extern crate alloc;
 
     use super::*;
-    use crate::heap::{FREE_BLOCK, TableResolver, TypeDesc};
+    use crate::finalization::{Finalizers, Record};
+    use crate::heap::{FREE_BLOCK, MARK_STACK, TableResolver, TypeDesc};
     use alloc::collections::BTreeMap;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -685,8 +744,8 @@ mod tests {
         /// TWICE, with each segment's forwarding index and without, which must agree on every byte,
         /// every root and every answer: the index changes where a lookup starts and nothing else.
         fn collect(&mut self, roots: &mut [(Ref, RootKind)], pinned: &[u32]) -> [Compacted; 2] {
-            let (plain_regions, plain_roots, plain_answers) = self.run(roots, pinned, false);
-            let (regions, indexed_roots, answers) = self.run(roots, pinned, true);
+            let (plain_regions, plain_roots, plain_answers) = self.run(roots, pinned, false, ());
+            let (regions, indexed_roots, answers) = self.run(roots, pinned, true, ());
             assert_eq!(
                 answers, plain_answers,
                 "the forwarding index changed an answer"
@@ -705,8 +764,27 @@ mod tests {
             answers
         }
 
+        fn collect_registered(
+            &mut self,
+            roots: &mut [(Ref, RootKind)],
+            pinned: &[u32],
+            indexed: bool,
+            registry: &mut Finalizers<'_>,
+        ) {
+            let (regions, moved, answers) = self.run(roots, pinned, indexed, registry);
+            self.regions = regions;
+            roots.copy_from_slice(&moved);
+            self.tops = [answers[0].top, answers[1].top];
+        }
+
         /// One collection over copies of both segments, with forwarding indexes or without.
-        fn run(&self, roots: &[(Ref, RootKind)], pinned: &[u32], indexed: bool) -> Collected {
+        fn run(
+            &self,
+            roots: &[(Ref, RootKind)],
+            pinned: &[u32],
+            indexed: bool,
+            finalizers: impl Finalization,
+        ) -> Collected {
             let resolver = TableResolver {
                 type_descs: &self.descs,
                 weak_offsets: &self.weak,
@@ -758,6 +836,7 @@ mod tests {
                     },
                     pinned,
                     &mut answers,
+                    finalizers,
                 );
                 assert!(ran, "the collection refused");
             }
@@ -767,6 +846,178 @@ mod tests {
 
     fn object_roots(roots: &[Ref]) -> Vec<(Ref, RootKind)> {
         roots.iter().map(|&root| (root, RootKind::Object)).collect()
+    }
+
+    #[test]
+    fn both_finalizers_can_read_an_unreachable_cycle_after_compaction() {
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref()]);
+        let first = heap.alloc(0, LEAF);
+        let second = heap.alloc(1, LEAF);
+        let a = heap.alloc(0, ONE_REF);
+        let b = heap.alloc(1, ONE_REF);
+        heap.write(a.0, b.0);
+        heap.write(b.0, a.0);
+
+        let mut records = [Record::EMPTY; 2];
+        let mut registry = Finalizers::new(&mut records);
+        assert!(registry.register(a));
+        assert!(registry.register(b));
+        heap.collect_registered(&mut [], &[], true, &mut registry);
+        let mut count = 0;
+        for (this, other) in [(first, second), (second, first)] {
+            assert_eq!(registry.take_ready(), Some(this));
+            if heap.read(this.0) == other.0 && heap.read(other.0) == this.0 {
+                count += 1;
+            }
+            registry.complete();
+        }
+        assert_eq!(count, 2);
+        assert!(!registry.has_pending());
+        heap.collect_registered(&mut [], &[], true, &mut registry);
+        assert_eq!(heap.tops, [ALIGN; 2]);
+    }
+
+    #[test]
+    fn a_nested_collection_moves_the_active_call_the_queue_and_a_new_request() {
+        for indexed in [false, true] {
+            let mut heap = Heap2::new(256, vec![leaf(), one_ref()]);
+            let first = heap.alloc(0, LEAF);
+            let second = heap.alloc(1, LEAF);
+            let a = heap.alloc(0, ONE_REF);
+            let b = heap.alloc(1, LEAF);
+            let value = heap.alloc(1, LEAF);
+            heap.write(a.0, value.0);
+            heap.write(value.0, 3);
+            heap.write(b.0, 7);
+            let mut records = [Record::EMPTY; 3];
+            let mut registry = Finalizers::new(&mut records);
+            assert!(registry.register(a));
+            assert!(registry.register(b));
+            let mut roots = object_roots(&[first, second]);
+            heap.collect_registered(&mut roots, &[], indexed, &mut registry);
+            assert_eq!(registry.take_ready(), Some(a));
+            assert!(registry.reregister(a));
+            heap.collect_registered(&mut [], &[], indexed, &mut registry);
+            assert_eq!(heap.read(heap.read(first.0)), 3);
+            assert_eq!(registry.take_ready(), None);
+            registry.complete();
+            assert_eq!(registry.take_ready(), Some(second));
+            assert_eq!(heap.read(second.0), 7);
+            registry.complete();
+            assert!(!registry.has_pending());
+            heap.collect_registered(&mut [], &[], indexed, &mut registry);
+            assert_eq!(registry.take_ready(), Some(first));
+            assert_eq!(heap.read(heap.read(first.0)), 3);
+            registry.complete();
+            assert_eq!(registry.take_ready(), None);
+        }
+    }
+
+    #[test]
+    fn an_interior_root_keeps_the_registration_and_resurrection_does_not_repeat_it() {
+        let mut heap = Heap2::new(256, vec![leaf(), many_refs(2)]);
+        let first = heap.alloc(0, LEAF);
+        let a = heap.alloc(0, ONE_REF);
+        heap.alloc(1, LEAF);
+        let child = heap.alloc(1, LEAF);
+        heap.write(a.0, child.0);
+        heap.write(child.0, 42);
+        let mut records = [Record::EMPTY];
+        let mut registry = Finalizers::new(&mut records);
+        assert!(registry.register(a));
+        let mut roots = [(Ref(a.0 + 4), RootKind::Interior)];
+        heap.collect_registered(&mut roots, &[child.0], true, &mut registry);
+        assert_eq!(roots[0].0, Ref(first.0 + 4));
+        assert_eq!(heap.read(first.0), child.0);
+        assert!(!registry.has_pending());
+        assert!(!registry.has_room());
+
+        heap.collect_registered(&mut [], &[child.0], true, &mut registry);
+        let ready = registry.take_ready().unwrap();
+        assert_eq!(ready, first);
+        assert_eq!(heap.read(ready.0), child.0);
+        registry.complete();
+        let mut saved = object_roots(&[ready]);
+        heap.collect_registered(&mut saved, &[], true, &mut registry);
+        assert_eq!(heap.read(heap.read(saved[0].0.0)), 42);
+        heap.collect_registered(&mut [], &[], true, &mut registry);
+        assert!(!registry.has_pending());
+        assert_eq!(heap.tops, [ALIGN; 2]);
+    }
+
+    #[test]
+    fn short_weak_slots_observe_reachability_before_finalizers_keep_targets_alive() {
+        let holder = TypeDesc {
+            payload_size: 8,
+            ref_offsets: Vec::new(),
+            tagged_offsets: Vec::new(),
+        };
+        let mut heap = Heap2::new(256, vec![leaf(), one_ref(), holder]);
+        heap.weak.insert(2, vec![0, 4]);
+        let weak = heap.alloc(0, 2);
+        let other = heap.alloc(0, 2);
+        let hole = heap.alloc(1, LEAF);
+        let live = heap.alloc(1, LEAF);
+        let candidate = heap.alloc(1, ONE_REF);
+        heap.write(candidate.0, other.0);
+        for holder in [weak, other] {
+            heap.write(holder.0, candidate.0);
+            heap.write(holder.0 + 4, live.0);
+        }
+        let mut records = [Record::EMPTY];
+        let mut registry = Finalizers::new(&mut records);
+        assert!(registry.register(candidate));
+        let mut roots = object_roots(&[weak, live]);
+        heap.collect_registered(&mut roots, &[], true, &mut registry);
+        assert_eq!(roots[1].0, hole);
+        let ready = registry.take_ready().unwrap();
+        assert_eq!(ready, live);
+        for holder in [roots[0].0, Ref(heap.read(ready.0))] {
+            assert_eq!(heap.read(holder.0), 0);
+            assert_eq!(heap.read(holder.0 + 4), hole.0);
+        }
+        registry.complete();
+    }
+
+    #[test]
+    fn an_empty_finalizable_object_at_the_end_of_a_full_segment_moves() {
+        let mut heap = Heap2::new(16, vec![leaf(), empty()]);
+        let hole = heap.alloc(1, LEAF);
+        let object = heap.alloc(1, 1);
+        assert_eq!(object.0, SECOND_BASE + 16);
+        let mut records = [Record::EMPTY];
+        let mut registry = Finalizers::new(&mut records);
+        assert!(registry.register(object));
+        heap.collect_registered(&mut [], &[], true, &mut registry);
+        assert_eq!(registry.take_ready(), Some(hole));
+        assert_eq!(heap.tops[1], ALIGN + HEADER_SIZE);
+        registry.complete();
+    }
+
+    #[test]
+    fn a_finalizer_keeps_every_child_when_its_trace_overflows_the_mark_stack() {
+        let fan = MARK_STACK as u32 + 16;
+        let mut heap = Heap2::new(4096, vec![leaf(), one_ref(), many_refs(fan)]);
+        let hole = heap.alloc(0, LEAF);
+        let hub = heap.alloc(0, 2);
+        for i in 0..fan {
+            heap.alloc(1, LEAF);
+            let far = heap.alloc(1, ONE_REF);
+            let back = heap.alloc(0, LEAF);
+            heap.write(hub.0 + 4 * i, far.0);
+            heap.write(far.0, back.0);
+            heap.write(back.0, i + 1);
+        }
+        let mut records = [Record::EMPTY];
+        let mut registry = Finalizers::new(&mut records);
+        assert!(registry.register(hub));
+        heap.collect_registered(&mut [], &[], true, &mut registry);
+        assert_eq!(registry.take_ready(), Some(hole));
+        for i in 0..fan {
+            let far = heap.read(hole.0 + 4 * i);
+            assert_eq!(heap.read(heap.read(far)), i + 1);
+        }
+        registry.complete();
     }
 
     /// MARKING CROSSES SEGMENTS BOTH WAYS. An object in the first segment reaches one in the second,
@@ -1225,7 +1476,7 @@ mod tests {
     #[test]
     fn a_collection_it_cannot_prove_is_refused_untouched() {
         let mut heap = Heap2::new(256, vec![leaf(), one_ref()]);
-        let _dead = heap.alloc(0, LEAF);
+        let object = heap.alloc(0, LEAF);
         let _dead_too = heap.alloc(1, LEAF);
         let snapshot = heap.regions.clone();
         let resolver = TableResolver {
@@ -1255,6 +1506,9 @@ mod tests {
                 },
             ];
             let mut slots = [Compacted { top: 0, free: 0 }; 2];
+            let mut records = [Record::EMPTY];
+            let mut registry = Finalizers::new(&mut records);
+            assert!(registry.register(object));
             let ran = mark_compact_segments(
                 &mut segments,
                 &mut marks,
@@ -1262,7 +1516,10 @@ mod tests {
                 |_| {},
                 &[],
                 &mut slots[..answers],
+                &mut registry,
             );
+            assert_eq!(registry.has_pending(), ran);
+            assert!(!registry.has_room());
             if !ran {
                 assert_eq!(regions, snapshot, "a refused collection touched the heap");
             }

@@ -13,13 +13,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use lamella_metadata::Assembly;
+use lamella_metadata::tables::table;
+use lamella_metadata::{Assembly, ToldApart};
 
-use super::{BuildError, assembly_statics, library_prefix, read_assembly};
-use crate::generics::{
-    INSTANTIATION_HANDLE_TABLE, MonoPlan, Program, Refusal, Roots, csharp_spelling, instantiation_handle,
+use super::{
+    BuildError, assembly_statics, library_prefix, library_symbol_names, naming_hidden, read_assembly, read_library, rows_of_hidden_types,
+    rows_of_known_names,
 };
-use crate::resolver::instantiated_body_symbol;
+use crate::generics::{INSTANTIATION_HANDLE_TABLE, MonoPlan, Program, Refusal, Roots, csharp_spelling, instantiation_handle};
+use crate::resolver::{instantiated_body_symbol, symbol_type_name};
 
 /// How many of the largest instantiations a refusal names.
 const NAMED: usize = 3;
@@ -163,24 +165,30 @@ impl<'x> Planned<'x> {
     /// The canonical spelling of every constructed type that this assembly's object may describe: the
     /// types its plan has bodies for, and those without a body, which are its interfaces.
     fn constructed_types(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .plan
-            .instantiations()
-            .iter()
-            .map(|(name, _)| String::from(*name))
-            .collect();
+        let planned = self.plan.instantiations();
+        let planned = planned.iter().map(|(name, _)| String::from(*name));
+        planned.chain(self.declared_types().into_iter().map(|(name, _)| name)).collect()
+    }
+
+    /// The canonical spelling of each constructed type that the assembly's code reaches, and the same with the assembly that declares each
+    /// type in it ([`Program::spelled_with_assemblies`]).
+    fn declared_types(&self) -> Vec<(String, String)> {
         let mut assemblies = Vec::with_capacity(1 + self.references.len());
         assemblies.push(*self.assembly);
         assemblies.extend(self.references.iter().map(|reference| **reference));
-        if let Ok(closed) = Program::new(&assemblies).closed(Roots::Program) {
-            names.extend(closed.types.into_iter().map(|ty| String::from(ty.name)));
-        }
-        names
+        let program = Program::new(&assemblies).telling_names_apart();
+        let Ok(closed) = program.closed(Roots::Program) else {
+            return Vec::new();
+        };
+        closed.types.iter().map(|ty| (String::from(&*ty.name), program.spelled_with_assemblies(ty))).collect()
     }
 }
 
 impl LinkInputs<'_> {
     /// Refuses two constructed types that share a handle, where one image would hold both.
+    ///
+    /// Two libraries that each show a generic type of one full name share one too, where both close it over the same arguments: the name is what
+    /// a handle is made of. They are refused as two types of one name ([`Refusal::OneFullName`]).
     ///
     /// A handle is 24 bits of the hash of a type's name ([`instantiation_handle`]), and an image has one
     /// descriptor for each: an object of the second type would have the first one's size, table and
@@ -216,10 +224,10 @@ impl LinkInputs<'_> {
         if again.is_empty() {
             return Ok(());
         }
-        let mut names: BTreeMap<u32, String> = BTreeMap::new();
+        let mut names: BTreeMap<u32, (String, String)> = BTreeMap::new();
         let mut shared = None;
         self.each(&mut |position, planned| {
-            for name in planned.constructed_types() {
+            for (name, declared) in planned.declared_types() {
                 let handle = instantiation_handle(&name).0;
                 let counts = counted
                     .get(position)
@@ -228,21 +236,46 @@ impl LinkInputs<'_> {
                     continue;
                 }
                 match names.get(&handle) {
-                    Some(first) if *first != name => {
+                    Some((first, _)) if *first != name => {
                         shared = Some(Refusal::HandleCollision {
                             first: first.as_str().into(),
                             second: name.into_boxed_str(),
                             handle,
                         });
                     }
+                    Some((_, first)) if *first != declared => {
+                        shared = Some(Refusal::one_full_name(first, &declared));
+                    }
                     Some(_) => {}
                     None => {
-                        names.insert(handle, name);
+                        names.insert(handle, (name, declared));
                     }
                 }
             }
         });
         shared.map_or(Ok(()), |refusal| Err(BuildError::Instantiations(refusal)))
+    }
+
+    /// The type of which two libraries of the link each define a method under `symbol`, with its namespace and the types around it, and the names of the
+    /// two in the order of the link. `None` for a symbol that is no such method's, which keeps the linker's own words.
+    pub(super) fn type_behind(&self, symbol: &str) -> Option<(String, String, String)> {
+        let mut found = Vec::new();
+        self.each(&mut |position, planned| {
+            let (assembly, Some(library)) = (planned.assembly, planned.assembly.assembly_name().filter(|_| position != 0)) else {
+                return;
+            };
+            let methods = assembly.tables().row_count(table::METHOD_DEF) as usize + 1;
+            let names = library_symbol_names(assembly, &planned.references, methods, &planned.prefix);
+            let owner = assembly
+                .type_defs()
+                .find(|ty| ty.methods().any(|method| names.get(method.rid() as usize).is_some_and(|name| name == symbol)));
+            if let Some(owner) = owner {
+                found.push((symbol_type_name(assembly, owner.token()).replace('+', "."), String::from(library)));
+            }
+        });
+        let mut found = found.into_iter();
+        let ((name, first), (_, second)) = (found.next()?, found.next()?);
+        Some((name, first, second))
     }
 
     /// Visits each assembly of the link with its position and its plan: the program against the class library
@@ -252,20 +285,24 @@ impl LinkInputs<'_> {
     /// The build has read and planned them all by the time a refusal asks, so none fails here. One that
     /// did would be left out of the answer.
     fn each(&self, visit: &mut dyn FnMut(usize, &Planned<'_>)) {
-        let (Ok(program), Ok(corlib)) = (read_assembly(self.program), read_assembly(self.corlib))
+        let (Ok(program), Ok(corlib)) = (read_assembly(self.program), read_library(self.corlib))
         else {
             return;
         };
         let Ok(libraries) = self
             .libraries
             .iter()
-            .map(|bytes| read_assembly(bytes))
+            .map(|bytes| read_library(bytes))
             .collect::<Result<Vec<_>, _>>()
         else {
             return;
         };
+        let hidden = rows_of_hidden_types(&program, &libraries);
+        let (program, libraries) = (program.naming_hidden(&hidden[0]), naming_hidden(&libraries, &hidden[1..]));
         let mut planned = Vec::with_capacity(2 + libraries.len());
-        let references = core::iter::once(&corlib).chain(&libraries).collect();
+        let references: Vec<&Assembly<'_>> = core::iter::once(&corlib).chain(&libraries).collect();
+        let known_names = rows_of_known_names(&program, &references);
+        let program = program.telling_apart(ToldApart::Rows(&known_names));
         planned.push(Planned::of(
             self.program,
             &program,

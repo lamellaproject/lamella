@@ -16,6 +16,81 @@ use crate::resolver::ELEMENT_KIND_UTF16_STRING;
 
 pub(crate) use crate::resolver::STORAGE_IS_BYTES;
 
+/// Equal literals in one assembly refer to one string instance (ECMA-334
+/// 2nd ed 9.4.4.5, String literals). Index by the exact UTF-16 sequence
+/// and lay out the encoded objects in order of first use.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) struct LiteralPool<L> {
+    ids: alloc::collections::BTreeMap<alloc::boxed::Box<[u16]>, usize>,
+    blobs: Vec<(L, Vec<u8>)>,
+    #[cfg(feature = "arm32")]
+    data: Vec<(L, Vec<u8>)>,
+}
+
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+impl<L: Copy> LiteralPool<L> {
+    pub(crate) fn new() -> Self {
+        Self {
+            ids: Default::default(),
+            blobs: Vec::new(),
+            #[cfg(feature = "arm32")]
+            data: Vec::new(),
+        }
+    }
+
+    pub(crate) fn intern(
+        &mut self,
+        units: &[u16],
+        new_label: impl FnOnce() -> L,
+    ) -> Result<(usize, L), UnencodableUnit> {
+        if let Some(&id) = self.ids.get(units) {
+            return Ok((id, self.blobs[id].0));
+        }
+        // Encode during lowering so a trial that rejects a library method
+        // can report the offending unit and discard its entire pool.
+        let bytes = string_blob_bytes(units)?;
+        let id = self.blobs.len();
+        let label = new_label();
+        self.ids.insert(units.into(), id);
+        self.blobs.push((label, bytes));
+        Ok((id, label))
+    }
+
+    pub(crate) fn into_blobs(self) -> Vec<(L, Vec<u8>)> {
+        self.blobs
+    }
+
+    /// The place and the label of constant bytes, which the pool holds once for each content.
+    #[cfg(feature = "arm32")]
+    pub(crate) fn intern_data(&mut self, bytes: &[u8], new_label: impl FnOnce() -> L) -> (usize, L) {
+        if let Some(id) = self.data.iter().position(|(_, held)| held == bytes) {
+            return (id, self.data[id].0);
+        }
+        let label = new_label();
+        self.data.push((label, bytes.to_vec()));
+        (self.data.len() - 1, label)
+    }
+
+    /// The constant bytes in the order of their places.
+    #[cfg(feature = "arm32")]
+    pub(crate) fn take_data(&mut self) -> Vec<(L, Vec<u8>)> {
+        core::mem::take(&mut self.data)
+    }
+}
+
+/// The linker follows references by name even for local definitions.
+/// Qualify the index so a use in one object cannot keep another object's
+/// string alive. A standalone module can use its first function name.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) fn local_literal_name(
+    owner: Option<&str>,
+    names: &[&str],
+    id: usize,
+) -> alloc::string::String {
+    let owner = owner.unwrap_or_else(|| names.first().copied().unwrap_or_default());
+    alloc::format!("{}{owner}_{id}", lamella_elf::LOCAL_LITERAL_PREFIX)
+}
+
 /// The literal blob for `utf16`, in this build's storage encoding -- the ONE place the AOT's string
 /// layout is written down, so the three backends emit the same bytes by construction rather than by
 /// three transcriptions agreeing.

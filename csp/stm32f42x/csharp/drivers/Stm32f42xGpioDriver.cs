@@ -31,7 +31,10 @@ internal sealed class Stm32f42xGpioDriver : GpioDriver
 
     protected internal override int PinCount { get { return PortCount * PinsPerPort; } }
 
-    protected internal override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber)
+    {
+        if (pinNumber >= 0 && pinNumber < PinCount) EnsurePortClocked(PortOf(pinNumber));
+    }
 
     protected internal override void ClosePin(int pinNumber)
     {

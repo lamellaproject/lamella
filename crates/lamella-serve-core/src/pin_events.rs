@@ -4,7 +4,7 @@
 //!
 //! # The split, and why the queue is not simply here
 //!
-//! The rule -- ordering, capacity, what overflow means, how many events one drain takes -- is
+//! The rule -- ordering, capacity, what overflow means, how often a loss is asked for -- is
 //! `lamella-pin-events`, and only the storage is here. That is not tidiness: an ahead-of-time
 //! compiled image links an archive with no writable-data segment, where a `static` resolves into
 //! `.text` and writing it corrupts code, so that tier keeps the same queue in its caller-provided
@@ -14,9 +14,9 @@
 //! # What a BSP does with it
 //!
 //! Include this module, install [`source`] on the `Vm` at boot, and call `lamella_isr_notify` from
-//! the interrupt handler once per bound line found pending. The interpreter drains the queue between
-//! scheduler quanta and calls the managed dispatcher, which turns the token back into the pin and
-//! the delegates a driver registered for it.
+//! the interrupt handler once per bound line found pending. The interpreter takes the events from the
+//! queue and calls the managed dispatcher for each, one after the other, on a thread of its own. The
+//! dispatcher turns the token back into the pin and the delegates a driver registered for it.
 //!
 //! # A critical section, and why a lock-free ring does not express this
 //!
@@ -36,9 +36,10 @@ use lamella_pin_events::PinEventQueue;
 /// How many events the board may fall behind by before the oldest is dropped.
 ///
 /// Sized for a burst rather than for a backlog: a mechanical switch bounces for tens of
-/// milliseconds and the drain runs every scheduler quantum, so this holds one contact bounce
-/// comfortably. A deeper queue would not help a program that is not draining -- it would only make
-/// the loss report arrive later, and the loss is the thing worth reporting promptly.
+/// milliseconds and the interpreter looks for an event at every scheduler quantum, so this holds one
+/// contact bounce comfortably. The events wait here while a callback runs, so a callback that waits for
+/// long can lose some. A deeper queue would only make the report of that arrive later, and the loss is
+/// the thing worth reporting promptly.
 const CAPACITY: usize = 16;
 
 static PIN_EVENT_QUEUE: critical_section::Mutex<core::cell::RefCell<PinEventQueue<CAPACITY>>> =
@@ -74,7 +75,7 @@ static PIN_EVENT_QUEUE: critical_section::Mutex<core::cell::RefCell<PinEventQueu
 /// # Why it answers nothing
 ///
 /// A handler cannot act on a refusal: it has no caller to report to, nowhere to retry and no room
-/// to block. So loss is recorded in the queue and read once at drain time, where somebody can do
+/// to block. So loss is recorded in the queue and read once by its consumer, where somebody can do
 /// something about it.
 ///
 /// # It may be called several times from one entry
@@ -103,7 +104,7 @@ fn pin_events_overflowed() -> bool {
 }
 
 /// The queue above in the shape the interpreter takes it. Install it on the `Vm` at boot, before
-/// any program runs: until it is installed the interpreter attempts no drain at all, and queued events
+/// any program runs: until it is installed the interpreter does not look into the queue, and queued events
 /// simply accumulate until one overflows.
 #[must_use]
 pub fn source() -> PinEventSource {

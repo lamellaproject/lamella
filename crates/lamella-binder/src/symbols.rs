@@ -9,6 +9,7 @@ use lamella_syntax::ast::Literal;
 use lamella_syntax::version::{Feature, LanguageVersion};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// The flavour of a declared type (17.1, 18, 21, 22).
@@ -891,6 +892,9 @@ pub struct TypeInfo {
     pub hidden_instance_field_types: Vec<TypeSymbol>,
     /// Whether any source declaration of this class specifies `static`.
     pub(crate) declared_static: bool,
+    /// Whether a signature of this type names `System.IntPtr` or `System.UIntPtr`, in either of the two
+    /// notations that [`Model::configure_native_integers`] exchanges. Set when the type enters a model.
+    pub(crate) names_native_integers: bool,
     /// Slots for source members whose return type includes the readonly modifier.
     readonly_returns: Vec<ReadonlyReturn>,
     /// A class is static if any part declares it static (ECMA-334 4th ed
@@ -1283,6 +1287,7 @@ impl TypeInfo {
             enum_underlying: None,
             hidden_instance_field_types: Vec::new(),
             declared_static: false,
+            names_native_integers: false,
             readonly_returns: Vec::new(),
             is_static_class: false,
             is_private_protected: false,
@@ -1777,7 +1782,12 @@ pub struct FixedBufferInfo {
 /// for member lookup.
 #[derive(Debug, Default, Clone)]
 pub struct Model {
-    types: BTreeMap<(String, String), TypeInfo>,
+    /// A copy of the model shares its types with the original. `Arc::make_mut` gives a model a type of its
+    /// own before it changes one, so a pass over all types first asks which of them it changes.
+    ///
+    /// `Arc` needs a target with an atomic compare-and-swap. Every target that this crate is built for has
+    /// one, the hosts and WebAssembly. A target without it needs `Rc` here, and a compile on one thread.
+    types: BTreeMap<(String, String), Arc<TypeInfo>>,
     entry_request: Option<Box<str>>,
     pub(crate) reference_roots: BTreeMap<Box<str>, crate::reference::ReferenceRoot>,
     /// Source constants without a value, keyed by namespace, declaring type, and
@@ -1826,6 +1836,16 @@ pub struct Model {
     pub(crate) fixed_buffers: BTreeMap<Box<[Box<str>]>, FixedBufferInfo>,
     /// Buffer attributes use the full name of the core library when its simple name matches.
     pub(crate) buffer_element_assembly: Option<(Box<str>, Box<str>)>,
+    /// The types that the references name and none of them defines, by full name, each with the full
+    /// name of the assembly that does. Empty where every assembly that they need is referenced.
+    pub(crate) unreferenced_types: BTreeMap<Box<str>, Box<str>>,
+    /// The `init` setters of the references that name another `IsExternalInit` than the setters of this
+    /// program do, by assembly, type and setter, each with the assembly of the one that it names.
+    pub(crate) init_markers: BTreeMap<(Box<str>, Box<str>, Box<str>), Box<str>>,
+    /// The assembly whose `IsExternalInit` every other `init` setter of the references names.
+    pub(crate) usual_init_marker: Option<Box<str>>,
+    /// The simple names of the assemblies that a reference names as its friends, by the reference's own.
+    pub(crate) friends: BTreeMap<Box<str>, Vec<Box<str>>>,
 }
 
 /// The definitions shared by validation and each pass that writes the assembly.
@@ -2064,8 +2084,8 @@ impl Model {
         if enabled == self.native_members.is_some() {
             return;
         }
-        for info in self.types.values_mut().filter(|info| info.is_external) {
-            crate::native_integer::project_native_members(info, enabled);
+        for info in self.types.values_mut().filter(|info| info.is_external && info.names_native_integers) {
+            crate::native_integer::project_native_members(Arc::make_mut(info), enabled);
         }
         self.native_members = enabled.then(|| {
             Box::new(["IntPtr", "UIntPtr"].map(|name| {
@@ -2213,9 +2233,10 @@ impl Model {
     /// Adds a type, replacing any earlier one with the same namespace and name.
     pub fn insert(&mut self, mut info: TypeInfo) {
         info.link_parameter_arrays(&[]);
+        info.names_native_integers = crate::native_integer::names_native_integers(&mut info);
         let key = (String::from(&*info.namespace), String::from(&*info.name));
         self.source_parts.remove(&key);
-        self.types.insert(key, info);
+        self.types.insert(key, Arc::new(info));
     }
 
     /// Adds a type, MERGING it into an earlier declaration of the same name when either carries
@@ -2234,10 +2255,11 @@ impl Model {
 
     pub(crate) fn insert_type_part(&mut self, mut info: TypeInfo, origin: Option<(usize, u32)>) {
         info.link_parameter_arrays(&[]);
+        info.names_native_integers = crate::native_integer::names_native_integers(&mut info);
         let key = (String::from(&*info.namespace), String::from(&*info.name));
         let previous = self.types.get_mut(&key).filter(|existing| {
             !existing.is_external && !info.is_external && (existing.is_partial || info.is_partial)
-        });
+        }).map(Arc::make_mut);
         if let Some(origin) = origin {
             let part = SourcePart {
                 members: DeclaredMembers::of(&info, previous.as_deref()),
@@ -2254,7 +2276,7 @@ impl Model {
         if let Some(previous) = previous {
             previous.merge_part(info);
         } else {
-            self.types.insert(key, info);
+            self.types.insert(key, Arc::new(info));
         }
     }
 
@@ -2263,6 +2285,7 @@ impl Model {
     pub fn get(&self, namespace: &str, name: &str) -> Option<&TypeInfo> {
         self.types
             .get(&(String::from(namespace), String::from(name)))
+            .map(Arc::as_ref)
     }
 
     /// Namespace and type name form the map key. A static import
@@ -2289,7 +2312,7 @@ impl Model {
                         ns == scope.as_ref() && class.is_none_or(|target| name == target)
                     })
             })
-            .map(|(_, info)| info)
+            .map(|(_, info)| &**info)
             .filter(move |info| {
                 info.kind == TypeKind::Class && info.enclosing.is_none() && info.type_parameters.is_empty()
                     && (external.is_none() || root.is_some_and(|root| {
@@ -2303,12 +2326,13 @@ impl Model {
     pub fn get_mut(&mut self, namespace: &str, name: &str) -> Option<&mut TypeInfo> {
         self.types
             .get_mut(&(String::from(namespace), String::from(name)))
+            .map(Arc::make_mut)
     }
 
     /// Every type in the model, mutably. Used by the constant resolution pass for the step that
     /// applies to all of them rather than to one it can name.
     pub fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeInfo> {
-        self.types.values_mut()
+        self.types.values_mut().map(Arc::make_mut)
     }
 
     /// Stores the driver's choice before the diagnostic and emission passes copy the model.
@@ -2663,14 +2687,13 @@ impl Model {
             .types
             .iter()
             .filter_map(|(key, info)| {
-                info.bases
-                    .iter()
-                    .find_map(|base| self.resolve_class_base(base))
-                    .map(|base| (key.clone(), base))
+                let base = info.bases.iter().find_map(|base| self.resolve_class_base(base))?;
+                // A type from a reference has its base already and stays shared with the model's other copies.
+                (info.base.as_ref() != Some(&base)).then(|| (key.clone(), base))
             })
             .collect();
         for (key, base) in links {
-            if let Some(info) = self.types.get_mut(&key) {
+            if let Some(info) = self.types.get_mut(&key).map(Arc::make_mut) {
                 info.base = Some(base);
             }
         }
@@ -2687,7 +2710,7 @@ impl Model {
                 && info.enclosing.is_none()
                 && info.accessibility != Accessibility::Public
             {
-                info.accessibility = Accessibility::Internal;
+                Arc::make_mut(info).accessibility = Accessibility::Internal;
             }
         }
     }
@@ -2751,6 +2774,91 @@ impl Model {
         self.resolve_base_of_kind(base, TypeKind::Class)
     }
 
+    /// Whether `from`, a type of a library, reaches the `internal` members of `owner`, a type of a library.
+    pub(crate) fn library_reaches_internals(&self, from: &TypeInfo, owner: &TypeInfo) -> bool {
+        let (Some(from), Some(owner)) = (from.assembly.as_deref(), owner.assembly.as_deref()) else {
+            return false;
+        };
+        from.eq_ignore_ascii_case(owner)
+            || self.friends.get(owner).is_some_and(|friends| friends.iter().any(|friend| friend.eq_ignore_ascii_case(from)))
+    }
+
+    /// The assembly whose `IsExternalInit` the signature of `setter` names, a setter of `owner`, where it is
+    /// another than the one that this program's own setters name. A setter that overrides one of a library
+    /// has the modifiers of that one, because the CLI compares them with the rest of the signature (ECMA-335
+    /// 1st ed II.7.1.1, modreq and modopt).
+    #[must_use]
+    pub fn init_marker_library(&self, owner: &TypeSymbol, setter: &str) -> Option<&str> {
+        // A program that declares the type itself names its own, and each setter of a library another.
+        let (namespace, name) = crate::reference::INIT_MARKER;
+        let usual = self.usual_init_marker.as_deref()
+            .filter(|_| self.get(namespace, name).is_some_and(|marker| !marker.is_external));
+        if self.init_markers.is_empty() && usual.is_none() {
+            return None;
+        }
+        let property = setter.strip_prefix("set_")?;
+        for (_, info) in self.base_class_chain(owner).resolved() {
+            let overrides = info.properties.iter()
+                .find(|p| &*p.name == property && p.explicit_interface.is_none())
+                .map(|p| p.is_override)
+                .or_else(|| {
+                    info.methods_named(setter).find(|m| m.explicit_interface.is_none()).map(|m| m.is_override)
+                });
+            let Some(overrides) = overrides else { continue };
+            if info.is_external {
+                let namespace = crate::reference::unscoped_namespace(&info.namespace).unwrap_or(&info.namespace);
+                let name = crate::declaration::qualified_type_name(namespace, &info.name);
+                let key: (Box<str>, Box<str>, Box<str>) = (info.assembly.clone()?, name.into(), setter.into());
+                return self.init_markers.get(&key).map(|library| &**library).or(usual);
+            }
+            if !overrides {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Makes the `IsExternalInit` of `assembly` the one that this program's own setters name, unless the
+    /// program declares the type itself.
+    pub(crate) fn take_init_marker_from(&mut self, namespace: &str, name: &str, assembly: &str) {
+        self.usual_init_marker = Some(assembly.into());
+        if let Some(info) = self.types.get_mut(&(String::from(namespace), String::from(name))).map(Arc::make_mut) {
+            info.assembly = Some(assembly.into());
+            info.accessibility = Accessibility::Public;
+        }
+    }
+
+    /// Whether `class` is a class of a library that lists `interface`, itself or through an interface that
+    /// extends it. Such a class implements every member of the interface, with a public member or with an
+    /// explicit implementation, which its metadata keeps private. A class that derives from it and lists the
+    /// interface again takes over what it does not implement itself (ECMA-334 4th ed 20.4.4, Interface
+    /// re-implementation).
+    #[must_use]
+    pub fn library_class_implements(&self, class: &TypeSymbol, interface: &TypeSymbol) -> bool {
+        let Some(info) = self.get_by_symbol(class) else { return false };
+        if !info.is_external || info.kind != TypeKind::Class {
+            return false;
+        }
+        let listed = |bases: &[TypeSymbol]| -> Vec<TypeSymbol> {
+            bases.iter().filter_map(|base| self.resolve_interface_base(base)).collect()
+        };
+        let mut pending = listed(&info.bases);
+        let mut seen: Vec<TypeSymbol> = Vec::new();
+        while let Some(next) = pending.pop() {
+            if next == *interface {
+                return true;
+            }
+            if seen.contains(&next) {
+                continue;
+            }
+            if let Some(extended) = self.get_by_symbol(&next) {
+                pending.extend(listed(&extended.bases));
+            }
+            seen.push(next);
+        }
+        false
+    }
+
     /// Resolves a written base to an interface in the model -- the `InterfaceImpl` source
     /// for a class that implements an interface, named qualified or (via `using`) not.
     pub fn resolve_interface_base(&self, base: &TypeSymbol) -> Option<TypeSymbol> {
@@ -2784,6 +2892,16 @@ impl Model {
         };
         self.types.keys().any(|(type_namespace, _)| within(type_namespace))
             || self.declared_namespaces.iter().any(|declared| within(declared))
+    }
+
+    /// Whether `namespace` is a declared namespace although a type has that name too. The nested
+    /// types of a type are filed under its name, and for them [`Model::is_namespace`] says yes.
+    pub(crate) fn is_namespace_beside_a_type(&self, namespace: &str) -> bool {
+        let within = |declared: &str| {
+            declared.strip_prefix(namespace).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        self.declared_namespaces.iter().any(|declared| within(declared))
+            || self.types.iter().any(|((declared, _), info)| info.enclosing.is_none() && within(declared))
     }
 
     // One assembly can supply a namespace through several aliases
@@ -2889,6 +3007,7 @@ impl Model {
     pub(crate) fn info_mut(&mut self, namespace: &str, name: &str) -> Option<&mut TypeInfo> {
         self.types
             .get_mut(&(String::from(namespace), String::from(name)))
+            .map(Arc::make_mut)
     }
 
     /// Marks the type `(namespace, name)` as nested in `enclosing` (its full name).
@@ -2897,7 +3016,7 @@ impl Model {
             .types
             .get_mut(&(String::from(namespace), String::from(name)))
         {
-            info.enclosing = Some(enclosing.into());
+            Arc::make_mut(info).enclosing = Some(enclosing.into());
         }
     }
 
@@ -2990,7 +3109,7 @@ impl Model {
             }
         }
         for (key, parameters, constraints) in rebuilt {
-            if let Some(info) = self.types.get_mut(&key) {
+            if let Some(info) = self.types.get_mut(&key).map(Arc::make_mut) {
                 info.type_parameters = parameters;
                 info.type_parameter_constraints = constraints;
             }
@@ -3298,6 +3417,72 @@ fn symbol_from_key(namespace: &str, name: &str) -> TypeSymbol {
 mod tests {
     use super::*;
     use crate::special::SpecialType;
+
+    /// A copy of the model of a reference holds the same types without copying them. At the versions where
+    /// `Model::native_integer_mode` is off, a compilation changes none of them. Where it is on, a compilation changes
+    /// the types with a native integer in a signature, and only those become its own.
+    #[test]
+    fn a_copy_shares_every_type_that_it_does_not_change() {
+        // The class library is a test file of another crate. A source tree without that file checks nothing here.
+        let Ok(framework) = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../lamella-wasm/tests/fixtures/System.Runtime.dll"
+        )) else {
+            return;
+        };
+        let assembly = lamella_metadata::Assembly::read(&framework).expect("metadata image");
+        let original = crate::load_references(&[assembly], "app");
+        for version in [LanguageVersion::CSharp1, LanguageVersion::CSharp7_3, LanguageVersion::CSharp11] {
+            let native = version >= LanguageVersion::CSharp8;
+            let mut copy = original.clone();
+            copy.link_bases();
+            copy.default_toplevel_types_to_internal();
+            copy.language_version = version;
+            copy.configure_native_integers();
+            assert_eq!(copy.types.len(), original.types.len());
+            let mut own = 0;
+            for (key, before) in &original.types {
+                let after = &copy.types[key];
+                let mut expected = TypeInfo::clone(before);
+                crate::native_integer::project_native_members(&mut expected, native);
+                assert_eq!(**after, expected, "{version:?}: {key:?}");
+                assert_eq!(Arc::ptr_eq(before, after), **before == expected, "{version:?}: {key:?} is shared where it is unchanged");
+                own += usize::from(!Arc::ptr_eq(before, after));
+            }
+            assert_eq!(own > 0, native, "{version:?}: {own} of {} types are the copy's own", copy.types.len());
+        }
+    }
+
+    /// A copy that changes a type changes its own. The original keeps its type as it was, and so does every other copy,
+    /// whichever way the type is changed: by a second part of a partial type, through `info_mut`, or by the native
+    /// integers of a later version, which an earlier one takes back.
+    #[test]
+    fn a_change_to_a_copy_stays_in_the_copy() {
+        let named = |name: &str| TypeSymbol::Named([Box::from(name)].into());
+        let mut original = Model::new();
+        let mut part = TypeInfo::new("", "Part", TypeKind::Class);
+        part.is_partial = true;
+        original.insert_type_part(part.clone(), None);
+        original.insert(TypeInfo::new("", "Other", TypeKind::Class));
+        let before = original.clone();
+
+        let mut copy = original.clone();
+        let mut second = part.clone();
+        second.bases = alloc::vec![named("Other")];
+        copy.insert_type_part(second, None);
+        copy.info_mut("", "Other").expect("the type").is_sealed = true;
+        copy.set_enclosing("", "Other", "Part");
+        assert_eq!(copy.get("", "Part").expect("the type").bases, [named("Other")]);
+        assert!(copy.get("", "Other").expect("the type").is_sealed);
+
+        for untouched in [&original, &before] {
+            assert!(untouched.get("", "Part").expect("the type").bases.is_empty());
+            let other = untouched.get("", "Other").expect("the type");
+            assert!(!other.is_sealed && other.enclosing.is_none());
+        }
+        for (key, info) in &original.types {
+            assert!(Arc::ptr_eq(info, &before.types[key]) && !Arc::ptr_eq(info, &copy.types[key]), "{key:?}");
+        }
+    }
 
     /// A NESTED definition is qualified BY ITS ROOT, because the root is the only part a scope can
     /// hold: `Enumerator` is keyed under `` List`1 ``'s full name and under no namespace at all.

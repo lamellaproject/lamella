@@ -5,9 +5,7 @@ namespace System.Device.I2c
 {
     /// <summary>The communications channel to a device on an I2C bus.</summary>
     /// <remarks>The transfers on a bus run one after another, whichever threads ask for them. A pin-change callback
-    /// interrupts the program's threads and cannot wait for one of them: a transfer that it asks for while a thread uses
-    /// the bus throws an <see cref="System.IO.IOException"/>. Let the callback wake a thread that does the
-    /// transfer.</remarks>
+    /// runs on a thread of its own, so it waits for the bus too.</remarks>
     public abstract class I2cDevice : System.IDisposable
     {
         /// <summary>Initializes the base class.</summary>
@@ -58,10 +56,11 @@ namespace System.Device.I2c
         public static I2cDevice Create(I2cConnectionSettings settings)
         {
             if ((object)settings == null) throw new System.ArgumentNullException("settings");
-            return new DriverI2cDevice(settings.Clone(), I2cBus.Open(settings.BusId), false);
+            return new DriverI2cDevice(settings.Clone(), I2cBus.Open(settings.BusId), false, null);
         }
 
-        /// <summary>Disposes this instance.</summary>
+        /// <summary>Disposes this instance. It transfers no more, and its <see cref="I2cBus"/> can make another device at
+        /// its address.</summary>
         public void Dispose()
         {
             Dispose(true);
@@ -78,26 +77,33 @@ namespace System.Device.I2c
         private readonly I2cConnectionSettings _settings;
         private readonly I2cDriver _driver;
         private readonly bool _ownsDriver;
+        private readonly DriverI2cBus _bus;
         private readonly byte[] _one;
+        private bool _disposed;
 
-        internal DriverI2cDevice(I2cConnectionSettings settings, I2cDriver driver, bool ownsDriver)
+        internal DriverI2cDevice(I2cConnectionSettings settings, I2cDriver driver, bool ownsDriver, DriverI2cBus bus)
         {
             _settings = settings;
             _driver = driver;
             _ownsDriver = ownsDriver;
+            _bus = bus;
             _one = new byte[1];
         }
 
         public override I2cConnectionSettings ConnectionSettings
         {
-            get { return _settings.Clone(); }
+            get
+            {
+                RequireInUse();
+                return _settings.Clone();
+            }
         }
 
         public override void Read(System.Span<byte> buffer)
         {
             int address = MessageAddress();
             if (buffer.Length == 0) throw new System.ArgumentException("buffer cannot be empty.", "buffer");
-            RequireSevenBits(address);
+            RequireOpenBusAndSevenBits(address);
             int status;
             EnterBus();
             try
@@ -114,7 +120,7 @@ namespace System.Device.I2c
         public override byte ReadByte()
         {
             int address = MessageAddress();
-            RequireSevenBits(address);
+            RequireOpenBusAndSevenBits(address);
             int status;
             byte value;
             EnterBus();
@@ -134,7 +140,7 @@ namespace System.Device.I2c
         public override void Write(System.ReadOnlySpan<byte> buffer)
         {
             int address = MessageAddress();
-            RequireSevenBits(address);
+            RequireOpenBusAndSevenBits(address);
             int status;
             EnterBus();
             try
@@ -151,7 +157,7 @@ namespace System.Device.I2c
         public override void WriteByte(byte value)
         {
             int address = MessageAddress();
-            RequireSevenBits(address);
+            RequireOpenBusAndSevenBits(address);
             int status;
             EnterBus();
             try
@@ -170,7 +176,7 @@ namespace System.Device.I2c
         {
             int address = MessageAddress();
             if (readBuffer.Length == 0) throw new System.ArgumentException("readBuffer cannot be empty.", "readBuffer");
-            RequireSevenBits(address);
+            RequireOpenBusAndSevenBits(address);
             int status;
             EnterBus();
             try
@@ -187,8 +193,7 @@ namespace System.Device.I2c
         private void EnterBus()
         {
 #if LAMELLA_SURFACE_THREADS
-            if (PinEvents.Calling) Buses.EnterFromCallback(_driver, "I2C bus ", _settings.BusId);
-            else System.Threading.Monitor.Enter(_driver);
+            System.Threading.Monitor.Enter(_driver);
 #endif
         }
 
@@ -199,15 +204,25 @@ namespace System.Device.I2c
 #endif
         }
 
+        private void RequireInUse()
+        {
+            if (_disposed) throw new System.NullReferenceException("This I2C device is disposed.");
+        }
+
         private int MessageAddress()
         {
+            RequireInUse();
             int address = _settings.DeviceAddress;
             if (address < 0 || address > 0xFFFF) throw new System.ArgumentOutOfRangeException("deviceAddress");
             return address;
         }
 
-        private static void RequireSevenBits(int address)
+        private void RequireOpenBusAndSevenBits(int address)
         {
+            if ((object)_bus != null && _bus.IsDisposed)
+            {
+                throw new System.IO.IOException("I2C bus " + _settings.BusId + " is disposed.");
+            }
             if (address <= 0x7F) return;
             throw new System.IO.IOException("address 0x" + address.ToString("X2") + " is not a 7-bit I2C address");
         }
@@ -245,10 +260,10 @@ namespace System.Device.I2c
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _ownsDriver)
-            {
-                _driver.Dispose();
-            }
+            if (!disposing || _disposed) return;
+            _disposed = true;
+            if ((object)_bus != null) _bus.Release(_settings.DeviceAddress);
+            if (_ownsDriver) _driver.Dispose();
         }
     }
 }

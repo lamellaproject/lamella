@@ -13,10 +13,14 @@ namespace System.Device.I2c
 
         /// <summary>Creates a communication channel to the device at 7-bit
         /// <paramref name="deviceAddress"/> on this bus.</summary>
+        /// <exception cref="System.ArgumentException">The bus has a device at this address already, which is neither
+        /// removed nor disposed.</exception>
+        /// <exception cref="System.ObjectDisposedException">The bus is disposed.</exception>
         public abstract I2cDevice CreateDevice(int deviceAddress);
 
         /// <summary>Removes the device at <paramref name="deviceAddress"/> from this bus,
-        /// releasing the address for a later <see cref="CreateDevice"/>.</summary>
+        /// releasing the address for a later <see cref="CreateDevice"/>. Disposing the device releases it too.</summary>
+        /// <exception cref="System.ArgumentException">The bus has no device at this address.</exception>
         public abstract void RemoveDevice(int deviceAddress);
 
         /// <summary>Creates a bus channel for <paramref name="busId"/>, over the driver of that bus
@@ -25,7 +29,7 @@ namespace System.Device.I2c
         /// built for no board.</exception>
         public static I2cBus Create(int busId)
         {
-            return new DriverI2cBus(busId, Open(busId));
+            return new DriverI2cBus(busId, Open(busId), false);
         }
 
         internal static I2cDriver Open(int busId)
@@ -35,7 +39,7 @@ namespace System.Device.I2c
             return driver;
         }
 
-        /// <summary>Disposes this instance.</summary>
+        /// <summary>Disposes this instance. The devices that the bus made transfer no more.</summary>
         public void Dispose()
         {
             Dispose(true);
@@ -51,28 +55,44 @@ namespace System.Device.I2c
     {
         private readonly int _busId;
         private readonly I2cDriver _driver;
+        private readonly bool _ownsDriver;
         private readonly bool[] _claimed;
+        private bool _disposed;
 
-        internal DriverI2cBus(int busId, I2cDriver driver)
+        internal DriverI2cBus(int busId, I2cDriver driver, bool ownsDriver)
         {
             _busId = busId;
             _driver = driver;
+            _ownsDriver = ownsDriver;
             _claimed = new bool[128];
+        }
+
+        /// <summary>Whether the bus is disposed, so that its devices transfer no more.</summary>
+        internal bool IsDisposed
+        {
+            get { return _disposed; }
+        }
+
+        /// <summary>Releases the address of a device that is disposed.</summary>
+        internal void Release(int deviceAddress)
+        {
+            _claimed[deviceAddress] = false;
         }
 
         public override I2cDevice CreateDevice(int deviceAddress)
         {
+            if (_disposed) throw new System.ObjectDisposedException("I2cBus", "I2C bus " + _busId + " is disposed.");
             if (deviceAddress < 0 || deviceAddress > 127)
             {
                 throw new System.ArgumentOutOfRangeException("deviceAddress");
             }
             if (_claimed[deviceAddress])
             {
-                throw new System.InvalidOperationException(
-                    "address 0x" + deviceAddress.ToString("X2") + " already has a device on bus " + _busId);
+                throw new System.ArgumentException(
+                    "address 0x" + deviceAddress.ToString("X2") + " already has a device on bus " + _busId, "deviceAddress");
             }
             _claimed[deviceAddress] = true;
-            return new DriverI2cDevice(new I2cConnectionSettings(_busId, deviceAddress), _driver, false);
+            return new DriverI2cDevice(new I2cConnectionSettings(_busId, deviceAddress), _driver, false, this);
         }
 
         public override void RemoveDevice(int deviceAddress)
@@ -87,10 +107,10 @@ namespace System.Device.I2c
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                _driver.Dispose();
-            }
+            if (!disposing || _disposed) return;
+            _disposed = true;
+            System.Array.Clear(_claimed, 0, _claimed.Length);
+            if (_ownsDriver) _driver.Dispose();
         }
     }
 }

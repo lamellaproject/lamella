@@ -4,15 +4,25 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use lamella_elf::dispatch::{UNUSED_SLOT_TRAP, is_record};
+use lamella_elf::dispatch::{
+    UNREAD_EXCEPTION_PREFIX, UNUSED_SLOT_TRAP, dynamic_alloc_record, exception_escape_record,
+    finalizer_record, is_record,
+};
 use lamella_elf::{Archive, Binding, Machine, Object, ParsedRelocation, SymbolType, arm, riscv};
 
+mod descriptor_copies;
 mod slots;
 use slots::{Slots, TableEntry};
+
+const MANAGED_ENTRY: &str = "f0";
+const START_FINALIZERS: &str = "lamella_start_finalizers";
+const REGISTER_ALLOCATION: &str = "lamella_gc_new";
+const SERVICE_PREFIX: &str = "__finalizing_";
 
 /// A reason linking failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +41,12 @@ pub enum LinkError {
     NoObjects,
     /// The input objects target different machines (an ARM object cannot link with a RISC-V one).
     MixedMachines,
+    /// One managed object file passes the exception itself and another passes its message.
+    MixedExceptionPayloads,
+    /// The allocations of a type must agree on a finalizer in its vtable.
+    InvalidFinalizer(String),
+    /// The native entry has no direct call that can start the finalizer service.
+    MissingFinalizerStartup(String),
     /// An absolute relocation (`R_ARM_ABS32`, `R_RISCV_32`) was found, but the link is base-agnostic
     /// (use [`link_at_base`], which knows the load address an absolute reference needs).
     AbsoluteNeedsBase,
@@ -152,6 +168,18 @@ impl core::fmt::Display for LinkError {
             LinkError::MixedMachines => {
                 write!(f, "the input objects target different machines")
             }
+            LinkError::MixedExceptionPayloads => write!(
+                f,
+                "incompatible exception payload formats. Rebuild the program and its managed libraries together"
+            ),
+            LinkError::InvalidFinalizer(descriptor) => write!(
+                f,
+                "the finalizer records for `{descriptor}` must name one method in its vtable"
+            ),
+            LinkError::MissingFinalizerStartup(entry) => write!(
+                f,
+                "entry `{entry}` must call `{MANAGED_ENTRY}` directly to start the finalizer service"
+            ),
             LinkError::AbsoluteNeedsBase => write!(
                 f,
                 "an absolute relocation needs the address the image will be placed at, but this \
@@ -339,21 +367,20 @@ pub fn image_instantiations(objects: &[Object]) -> Vec<u32> {
 /// symbols and relocations remapped, so unused functions/descriptors and the undefined externs only they
 /// referenced drop out.
 ///
-/// A kept descriptor keeps its layout whole. A table entry whose method no kept function dispatches
-/// through is pointed at [`UNUSED_SLOT_TRAP`], one shared function that faults, and the method it named
-/// drops with everything only it reached.
+/// A kept descriptor keeps its layout whole. Uncalled entries point to
+/// [`UNUSED_SLOT_TRAP`]. When a call exists but no exception can reach it,
+/// the trap names the omitted method so the fault address identifies it.
 pub fn garbage_collect(objects: &[Object], entry: &str) -> Vec<Object> {
-    trim_all(
-        objects,
-        &reachable_from(objects, entry, &[], TableEntries::Called),
-    )
+    let (objects, keep) = live_objects(objects, entry, &[], TableEntries::Called);
+    trim_all(&objects, &keep, &[])
 }
 
 /// The names [`garbage_collect`] keeps from `entry`: a method a kept function dispatches to through
 /// a table entry is in it, with everything that method calls, and a method a kept type merely lists
 /// in its tables is not.
 pub fn kept_names(objects: &[Object], entry: &str) -> BTreeSet<String> {
-    reachable_from(objects, entry, &[], TableEntries::Called)
+    let (_, keep) = live_objects(objects, entry, &[], TableEntries::Called);
+    keep
 }
 
 /// The names [`garbage_collect`] keeps for a reason other than a vtable or itable slot: the same
@@ -361,11 +388,13 @@ pub fn kept_names(objects: &[Object], entry: &str) -> BTreeSet<String> {
 /// function. A descriptor carries no other function pointer, so each such reference is one of its
 /// vtable or itable slots.
 ///
+/// A reachable allocation keeps the finalizer it registers even on this walk.
 /// A method that only a slot keeps is absent here, and so is everything reached only through it:
 /// the methods it calls, and theirs. A name in this set is reached some other way: by a call, by
 /// code that takes its address (a delegate's target), or by data kept whole.
 pub fn reachable_without_table_slots(objects: &[Object], entry: &str) -> BTreeSet<String> {
-    reachable_from(objects, entry, &[], TableEntries::Ignored)
+    let (_, keep) = live_objects(objects, entry, &[], TableEntries::Ignored);
+    keep
 }
 
 /// Which of a kept descriptor's table entries a walk follows to the methods they name.
@@ -377,35 +406,58 @@ enum TableEntries {
     Ignored,
 }
 
+/// A live allocation can require a private scheduler place. Follow the
+/// selected scheduler's calls before discarding any functions or folding
+/// identical bodies. The caller audit and the link use the same selection.
+fn live_objects<'a>(
+    objects: &'a [Object],
+    entry: &str,
+    optional_roots: &[&str],
+    entries: TableEntries,
+) -> (Cow<'a, [Object]>, BTreeSet<String>) {
+    let mut objects = descriptor_copies::select(objects);
+    let mut keep = reachable_from(&objects, entry, optional_roots, entries);
+    if keep.contains(START_FINALIZERS) && keep.contains(MANAGED_ENTRY) {
+        let replacements = service_exports(&objects);
+        if !replacements.is_empty() {
+            select_scheduler(objects.to_mut(), &replacements);
+            keep = reachable_from(&objects, entry, optional_roots, entries);
+        }
+    }
+    (objects, keep)
+}
+
 /// Rebuilds every object against `keep`, EXCEPT the ones [`resolves_against_its_own_layout`] refuses
 /// to move, which are passed through whole.
 ///
-/// Before the rebuild, a kept descriptor's table entry whose method no kept function dispatches
-/// through is pointed at [`UNUSED_SLOT_TRAP`]. The entry stays, so the table keeps its numbering, and
-/// the method drops unless something else keeps it. The trap's definition is added the first time an
-/// entry needs it, and a later trim keeps it through the entries that name it.
-fn trim_all(objects: &[Object], keep: &BTreeSet<String>) -> Vec<Object> {
+/// A trap takes the place of each unused method. A later trim keeps the
+/// trap through the entries that name it.
+fn trim_all(objects: &[Object], keep: &BTreeSet<String>, folds: &[(String, String)]) -> Vec<Object> {
     let mut slots = Slots::new(objects);
-    for name in keep {
-        slots.keep_caller(name);
+    // Folded functions still run. Their aliases must contribute their
+    // calls and escaping receivers before we replace any entry.
+    let aliases: BTreeSet<&str> = folds.iter().map(|(alias, _)| alias.as_str()).collect();
+    for name in keep.iter().map(String::as_str).chain(aliases.iter().copied()) {
+        slots.keep_caller(name, core::iter::empty());
     }
     let functions = defined_functions(objects);
-    let mut needs_trap = false;
+    let mut traps = BTreeSet::new();
     let mut trimmed: Vec<Object> = objects
         .iter()
         .map(|obj| {
-            let obj = retarget_unused_entries(obj, keep, &slots, &functions, &mut needs_trap);
+            let obj = retarget_unused_entries(obj, keep, &slots, &functions, &mut traps);
             match resolves_against_its_own_layout(&obj) {
                 true => obj,
-                false => trim_object(&obj, keep),
+                false => trim_object(&obj, keep, &aliases),
             }
         })
         .collect();
-    if needs_trap
-        && !trimmed.iter().any(|obj| defines(obj, UNUSED_SLOT_TRAP))
-        && let Some(first) = objects.first()
-    {
-        trimmed.push(unused_slot_trap(first.machine));
+    if let Some(first) = objects.first() {
+        for name in traps {
+            if !trimmed.iter().any(|obj| defines(obj, &name)) {
+                trimmed.push(unused_slot_trap(first.machine, name));
+            }
+        }
     }
     trimmed
 }
@@ -428,26 +480,30 @@ fn defines(obj: &Object, name: &str) -> bool {
     obj.symbols.iter().any(|s| s.defined && s.name == name)
 }
 
-/// `obj` with each table entry of a kept descriptor that no kept function dispatches through
-/// pointed at [`UNUSED_SLOT_TRAP`], setting `needs_trap` when it pointed one. An object that does
-/// not record its dispatches, or a link the analysis is off for, comes back unchanged.
+/// Redirects unused entries of kept descriptors and collects the trap
+/// definitions the link needs. Each object imports each trap only once.
 fn retarget_unused_entries(
     obj: &Object,
     keep: &BTreeSet<String>,
     slots: &Slots<'_>,
     functions: &BTreeSet<&str>,
-    needs_trap: &mut bool,
+    traps: &mut BTreeSet<String>,
 ) -> Object {
     let mut rewritten = obj.clone();
     if !slots.active() || !slots::records_dispatches(obj) {
         return rewritten;
     }
-    let mut trap_index = None;
-    for descriptor in obj
-        .symbols
-        .iter()
-        .filter(|s| s.defined && s.name.starts_with(TYPE_DESC_PREFIX) && keep.contains(&s.name))
-    {
+    let mut trap_indices = BTreeMap::new();
+    for descriptor in &obj.symbols {
+        if !descriptor.defined
+            || descriptor.bss
+            || descriptor.data
+            || descriptor.section.is_some()
+            || !descriptor.name.starts_with(TYPE_DESC_PREFIX)
+            || !keep.contains(&descriptor.name)
+        {
+            continue;
+        }
         let start = descriptor.value & !1;
         let end = start + descriptor.size;
         for r in rewritten
@@ -458,16 +514,21 @@ fn retarget_unused_entries(
             let Some(target) = obj.symbols.get(r.symbol as usize) else {
                 continue;
             };
-            if !functions.contains(target.name.as_str())
-                || slots
-                    .follows(obj, &descriptor.name, r, &target.name)
-                    .is_ok()
-            {
+            if !functions.contains(target.name.as_str()) {
                 continue;
             }
-            r.symbol = *trap_index.get_or_insert_with(|| {
+            let Err(entry) = slots.follows(obj, &descriptor.name, r, &target.name) else {
+                continue;
+            };
+            let trap = if slots.called(&descriptor.name, entry) {
+                alloc::format!("{UNREAD_EXCEPTION_PREFIX}{}", target.name)
+            } else {
+                String::from(UNUSED_SLOT_TRAP)
+            };
+            r.symbol = *trap_indices.entry(trap).or_insert_with_key(|name| {
+                traps.insert(name.clone());
                 rewritten.symbols.push(lamella_elf::ParsedSymbol {
-                    name: String::from(UNUSED_SLOT_TRAP),
+                    name: name.clone(),
                     value: 0,
                     size: 0,
                     binding: Binding::Global,
@@ -479,15 +540,14 @@ fn retarget_unused_entries(
                 });
                 rewritten.symbols.len() as u32 - 1
             });
-            *needs_trap = true;
         }
     }
     rewritten
 }
 
-/// The object that defines [`UNUSED_SLOT_TRAP`] for `machine`: one instruction that faults with no
-/// debugger attached -- Thumb's `udf #0` on ARM, `ebreak` on RISC-V.
-fn unused_slot_trap(machine: Machine) -> Object {
+/// Defines one faulting instruction under the requested name. ARM uses
+/// Thumb's `udf #0` and RISC-V uses `ebreak`.
+fn unused_slot_trap(machine: Machine, name: String) -> Object {
     let (text, value) = match machine {
         Machine::Arm => (alloc::vec![0x00, 0xde], 1),
         Machine::RiscV => (alloc::vec![0x73, 0x00, 0x10, 0x00], 0),
@@ -510,7 +570,7 @@ fn unused_slot_trap(machine: Machine) -> Object {
                 data: false,
             },
             lamella_elf::ParsedSymbol {
-                name: String::from(UNUSED_SLOT_TRAP),
+                name,
                 value,
                 size,
                 binding: Binding::Global,
@@ -717,6 +777,8 @@ fn reachable_from(
     optional_roots: &[&str],
     entries: TableEntries,
 ) -> BTreeSet<String> {
+    // Include local definitions too. The trim keeps local functions by
+    // name, so the walk must follow their calls in every archive member.
     let mut defs: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
     for (oi, obj) in objects.iter().enumerate() {
         for (si, s) in obj.symbols.iter().enumerate() {
@@ -746,7 +808,10 @@ fn reachable_from(
             }
         }
     }
-    for obj in objects.iter().filter(|o| resolves_against_its_own_layout(o)) {
+    for obj in objects {
+        if !resolves_against_its_own_layout(obj) {
+            continue;
+        }
         for s in &obj.symbols {
             if s.defined && !s.name.is_empty() {
                 stack.push(s.name.clone());
@@ -772,7 +837,13 @@ fn reachable_from(
         if !reachable.insert(name.clone()) {
             continue;
         }
-        for key in slots.keep_caller(&name) {
+        let mut finalizers = slots.finalizers_of(&name).peekable();
+        if finalizers.peek().is_some() && defs.contains_key(MANAGED_ENTRY) {
+            stack.push(String::from(START_FINALIZERS));
+            stack.push(String::from(REGISTER_ALLOCATION));
+        }
+        stack.extend(finalizers.map(String::from));
+        for key in slots.keep_caller(&name, set_aside.keys().copied()) {
             for (descriptor, method) in set_aside.remove(&key).unwrap_or_default() {
                 if slots.live(&descriptor, key) {
                     stack.push(method);
@@ -895,6 +966,11 @@ fn kept_regardless(obj: &Object, sections: &[Option<usize>], i: usize) -> bool {
     if s.name.starts_with(STACKMAP_RECORD_PREFIX) || s.name.starts_with(STACKMAP_TYPE_STATICS_PREFIX) {
         return false;
     }
+    // A shared literal has its own extent, including the header that
+    // refers to the string descriptor. Follow the uses from live methods.
+    if s.binding == Binding::Local && s.name.starts_with(lamella_elf::LOCAL_LITERAL_PREFIX) {
+        return false;
+    }
     if !s.bss
         && sections
             .get(i)
@@ -904,7 +980,9 @@ fn kept_regardless(obj: &Object, sections: &[Option<usize>], i: usize) -> bool {
     {
         return false;
     }
-    s.kind != SymbolType::Func && !s.name.starts_with(TYPE_DESC_PREFIX)
+    s.kind != SymbolType::Func
+        && !s.name.starts_with(TYPE_DESC_PREFIX)
+        && !s.name.starts_with(lamella_elf::CONSTANT_DATA_PREFIX)
 }
 
 /// The value written in place of a relocation in a carried section whose target was dead-stripped
@@ -937,7 +1015,7 @@ fn carried_tombstone(section: &str) -> u32 {
 /// at least, so an aligned constant inside it stays aligned. A relocation's target is found by its
 /// INDEX in the original table, never by name: several nameless section symbols share the empty
 /// name.
-fn trim_object(obj: &Object, reachable: &BTreeSet<String>) -> Object {
+fn trim_object(obj: &Object, reachable: &BTreeSet<String>, aliases: &BTreeSet<&str>) -> Object {
     let sections = sections_of_symbols(obj);
     let retained = retained_sections(obj, &sections, reachable);
     let in_retained = |i: usize| sections[i].is_some_and(|section| retained.contains(&section));
@@ -1104,6 +1182,10 @@ fn trim_object(obj: &Object, reachable: &BTreeSet<String>) -> Object {
                     let old = symbol_offset(obj, target);
                     remap_text_offset(&ranges, old).map(|v| (v | (target.value - old), None))
                 }
+                // A debug reference to a discarded copy follows the
+                // surviving definition only if code or data kept it.
+                None if !target.defined && target.name.starts_with(TYPE_DESC_PREFIX)
+                    && !reachable.contains(&target.name) => None,
                 None => Some((target.value, None)),
             };
             let Some((value, section)) = remapped else {
@@ -1140,9 +1222,14 @@ fn trim_object(obj: &Object, reachable: &BTreeSet<String>) -> Object {
         sec.relocations = kept_relocs;
     }
 
-    for s in obj.symbols.iter().filter(|s| is_record(&s.name)) {
+    for s in obj.symbols.iter().filter(|s| {
+        is_record(&s.name) || s.name == lamella_elf::EH_OBJECT_RECORD
+    }) {
         let caller_kept = lamella_elf::dispatch::dispatch_record(&s.name)
-            .is_none_or(|(_, caller)| reachable.contains(caller));
+            .map(|(_, caller)| caller)
+            .or_else(|| exception_escape_record(&s.name))
+            .or_else(|| allocation_caller(&s.name))
+            .is_none_or(|caller| reachable.contains(caller) || aliases.contains(caller));
         if caller_kept {
             symbols.push(lamella_elf::ParsedSymbol {
                 value: 0,
@@ -1298,12 +1385,24 @@ fn link_with_base_ram(
     ram: Option<(u32, u32)>,
     data_init: DataInit,
 ) -> Result<LinkedImage, LinkError> {
+    // A link without dead stripping also needs the same descriptor
+    // for allocations, array elements and the finalizer table.
+    let selected = descriptor_copies::select(objects);
+    let objects = selected.as_ref();
+    let table = finalizer_table_object(objects)?;
+    let register = table.is_some() && objects.iter().any(|o| defines(o, MANAGED_ENTRY));
     let synthetic: Vec<Object> = stackmap_table_object(objects)
         .into_iter()
         .chain(gcmap_blob_object(objects))
+        .chain(table)
         .collect();
     if !synthetic.is_empty() {
         let mut with_synthetic: Vec<Object> = objects.to_vec();
+        let entry = if register {
+            bind_finalizers(&mut with_synthetic, entry)?
+        } else {
+            entry
+        };
         with_synthetic.extend(synthetic);
         return link_with_base_inner(&with_synthetic, entry, text_base, residents, ram, data_init);
     }
@@ -1489,6 +1588,198 @@ fn fill_gcmap_blob(text: &mut [u8], objects: &[Object], defined: &[Defined]) {
     }
 }
 
+fn allocation_caller(name: &str) -> Option<&str> {
+    finalizer_record(name)
+        .map(|(_, _, caller)| caller)
+        .or_else(|| dynamic_alloc_record(name))
+}
+
+/// The runtime gives a scheduler entry point a second definition with
+/// this prefix when it needs different code to handle a private place.
+fn service_exports(objects: &[Object]) -> BTreeSet<String> {
+    objects
+        .iter()
+        .flat_map(|o| &o.symbols)
+        .filter(|s| s.defined && s.binding != Binding::Local && s.kind == SymbolType::Func)
+        .filter_map(|s| s.name.strip_prefix(SERVICE_PREFIX))
+        .filter(|name| name.starts_with("lamella_"))
+        .map(String::from)
+        .collect()
+}
+
+/// Give the service entry points their public names. Imports from managed
+/// code and calls between service functions then reach the same scheduler.
+/// Each relocation to a definition in its own object keeps its symbol index.
+fn select_scheduler(objects: &mut [Object], replacements: &BTreeSet<String>) {
+    for s in objects.iter_mut().flat_map(|o| &mut o.symbols) {
+        if s.binding == Binding::Local {
+            continue;
+        }
+        if let Some(name) = s.name.strip_prefix(SERVICE_PREFIX)
+            && replacements.contains(name)
+        {
+            s.name = String::from(name);
+        } else if s.defined && replacements.contains(&s.name) {
+            s.name.insert_str(0, "__ordinary_");
+        }
+    }
+}
+
+/// Install the registry before the managed entry runs any initializer.
+/// Boot code either calls the linked entry directly or imports it from
+/// a native startup object. The runtime must still call the managed body.
+fn bind_finalizers<'a>(objects: &mut [Object], entry: &'a str) -> Result<&'a str, LinkError> {
+    // An untrimmed link reaches this point without a reachability walk.
+    let replacements = service_exports(objects);
+    if !replacements.is_empty() {
+        select_scheduler(objects, &replacements);
+    }
+    for name in [START_FINALIZERS, REGISTER_ALLOCATION] {
+        if !objects.iter().any(|o| defines(o, name)) {
+            return Err(LinkError::UndefinedSymbol(String::from(name)));
+        }
+    }
+    let mut redirected = false;
+    for obj in objects.iter_mut() {
+        if entry != MANAGED_ENTRY && defines(obj, entry) {
+            redirected |= redirect_calls(
+                obj,
+                &BTreeSet::from([String::from(entry)]),
+                MANAGED_ENTRY,
+                START_FINALIZERS,
+            );
+        }
+        let callers: BTreeSet<_> = obj
+            .symbols
+            .iter()
+            .filter_map(|s| allocation_caller(&s.name).map(String::from))
+            .collect();
+        if !callers.is_empty() {
+            // A function can also create ordinary objects. The wrapper
+            // checks each descriptor before registering the result.
+            redirect_calls(obj, &callers, "lamella_gc_alloc", REGISTER_ALLOCATION);
+        }
+    }
+    if entry == MANAGED_ENTRY {
+        Ok(START_FINALIZERS)
+    } else if redirected {
+        Ok(entry)
+    } else if objects.iter().any(|o| defines(o, entry)) {
+        Err(LinkError::MissingFinalizerStartup(String::from(entry)))
+    } else {
+        Err(LinkError::MissingEntry(String::from(entry)))
+    }
+}
+
+/// Change only the selected callers' relocations. The calls keep their
+/// return addresses and the collector can use their original stack maps.
+fn redirect_calls(
+    obj: &mut Object,
+    callers: &BTreeSet<String>,
+    original: &str,
+    replacement: &str,
+) -> bool {
+    let ranges = merged_spans(
+        obj.symbols
+            .iter()
+            .filter(|s| {
+                s.defined && s.kind == SymbolType::Func && callers.contains(s.name.as_str())
+            })
+            .map(|s| {
+                let start = symbol_offset(obj, s);
+                (start, start.saturating_add(s.size))
+            })
+            .collect(),
+    );
+    let mut import = None;
+    for r in &mut obj.relocations {
+        let Some(target) = obj.symbols.get(r.symbol as usize) else {
+            continue;
+        };
+        if target.defined || target.name != original {
+            continue;
+        }
+        let i = ranges.partition_point(|&(_, end)| end <= r.offset);
+        if i < ranges.len() && ranges[i].0 <= r.offset {
+            import.get_or_insert_with(|| {
+                let mut symbol = target.clone();
+                symbol.name = String::from(replacement);
+                symbol
+            });
+            r.symbol = obj.symbols.len() as u32;
+        }
+    }
+    if let Some(symbol) = import {
+        obj.symbols.push(symbol);
+        true
+    } else {
+        false
+    }
+}
+
+/// Each surviving allocation names the method to run for its exact type.
+/// Several callers can allocate the same type, and several types can inherit
+/// the same method. The runtime looks up the method by the descriptor address
+/// in the object header, so each descriptor needs just one pair of pointers.
+fn finalizer_table_object(objects: &[Object]) -> Result<Option<Object>, LinkError> {
+    let mut methods = BTreeMap::new();
+    for (descriptor, method, _) in objects
+        .iter()
+        .flat_map(|obj| &obj.symbols)
+        .filter_map(|s| finalizer_record(&s.name))
+    {
+        if methods
+            .insert(descriptor, method)
+            .is_some_and(|old| old != method)
+        {
+            return Err(LinkError::InvalidFinalizer(String::from(descriptor)));
+        }
+    }
+    if methods.is_empty() {
+        return Ok(None);
+    }
+
+    let mut pointers = Vec::with_capacity(2 * methods.len());
+    for (descriptor, method) in methods {
+        // The header relocation and the table share one definition.
+        // The descriptor symbol starts at the vtable.
+        // A slot's negative addend measures back from the descriptor words
+        // to that slot, even if a derived class adds more slots.
+        let (obj, symbol) = objects
+            .iter()
+            .flat_map(|obj| obj.symbols.iter().map(move |s| (obj, s)))
+            .filter(|(_, s)| s.defined && s.binding != Binding::Local && s.name == descriptor)
+            .min_by_key(|(_, s)| s.binding != Binding::Global)
+            .ok_or_else(|| LinkError::UndefinedSymbol(String::from(descriptor)))?;
+        let addend = obj.relocations.iter().find_map(|r| {
+            let site = r.offset.checked_sub(symbol.value)?;
+            if site >= symbol.size
+                || r.offset % 4 != 0
+                || !matches!(slots::table_entry(obj, r), Some(TableEntry::Slot(_)))
+                || obj.symbols.get(r.symbol as usize)?.name != method
+            {
+                return None;
+            }
+            let words = site.checked_add(r.addend.unsigned_abs())?;
+            let end = words.checked_add(4)?;
+            if end > symbol.size || symbol.value.checked_add(end)? as usize > obj.text.len() {
+                return None;
+            }
+            i32::try_from(words).ok()
+        });
+        let addend = addend.ok_or_else(|| LinkError::InvalidFinalizer(String::from(descriptor)))?;
+        pointers.push((String::from(descriptor), addend));
+        pointers.push((String::from(method), 0));
+    }
+    Ok(Some(pointer_table_object(
+        objects[0].machine,
+        "__lamella_finalizers",
+        "__lamella_finalizers_end",
+        pointers.len() / 2,
+        pointers.into_iter(),
+    )))
+}
+
 /// The stack-map pointer-table object over every record symbol in `objects` (see
 /// [`link_with_base`]), or `None` when no object carries one. Weak duplicate definitions of a
 /// record name resolve to one address at the link, so each name is tabled once.
@@ -1510,9 +1801,28 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
     }
     names.sort();
     names.dedup();
-    let mut text = Vec::with_capacity(4 + 4 * names.len());
-    text.extend_from_slice(&(names.len() as u32).to_le_bytes());
-    text.resize(4 + 4 * names.len(), 0);
+    Some(pointer_table_object(
+        machine,
+        STACKMAP_START_SYMBOL,
+        STACKMAP_END_SYMBOL,
+        names.len(),
+        names.into_iter().map(|name| (name, 0)),
+    ))
+}
+
+/// The first word counts records. A stack map uses one pointer per record,
+/// and a finalizer uses two. Absolute relocations supply the load address
+/// and set the Thumb bit on function pointers where required.
+fn pointer_table_object(
+    machine: Machine,
+    start: &str,
+    end: &str,
+    count: usize,
+    pointers: impl ExactSizeIterator<Item = (String, i32)>,
+) -> Object {
+    let mut text = Vec::with_capacity(4 + 4 * pointers.len());
+    text.extend_from_slice(&(count as u32).to_le_bytes());
+    text.resize(4 + 4 * pointers.len(), 0);
     let abs32 = match machine {
         Machine::Arm => arm::R_ARM_ABS32,
         Machine::RiscV => riscv::R_RISCV_32,
@@ -1530,7 +1840,7 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
         data: false,
     });
     symbols.push(lamella_elf::ParsedSymbol {
-        name: String::from(STACKMAP_START_SYMBOL),
+        name: String::from(start),
         value: 0,
         size: text.len() as u32,
         binding: Binding::Global,
@@ -1541,7 +1851,7 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
         data: false,
     });
     symbols.push(lamella_elf::ParsedSymbol {
-        name: String::from(STACKMAP_END_SYMBOL),
+        name: String::from(end),
         value: text.len() as u32,
         size: 0,
         binding: Binding::Global,
@@ -1551,13 +1861,13 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
         bss: false,
         data: false,
     });
-    let mut relocations: Vec<ParsedRelocation> = Vec::with_capacity(names.len());
-    for (i, name) in names.into_iter().enumerate() {
+    let mut relocations: Vec<ParsedRelocation> = Vec::with_capacity(pointers.len());
+    for (i, (name, addend)) in pointers.enumerate() {
         relocations.push(ParsedRelocation {
             offset: 4 + 4 * i as u32,
             symbol: symbols.len() as u32,
             kind: abs32,
-            addend: 0,
+            addend,
             implicit_addend: false,
         });
         symbols.push(lamella_elf::ParsedSymbol {
@@ -1572,7 +1882,7 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
             data: false,
         });
     }
-    Some(Object {
+    Object {
         machine,
         text,
         text_align: 4,
@@ -1586,7 +1896,7 @@ fn stackmap_table_object(objects: &[Object]) -> Option<Object> {
         data_align: 1,
         data_relocations: Vec::new(),
         data_sections: Vec::new(),
-    })
+    }
 }
 
 fn link_with_base_inner(
@@ -1740,20 +2050,37 @@ fn link_with_base_inner(
     let statics_live =
         !regions.is_empty() || !type_regions.is_empty() || eh_referenced || brackets_referenced;
     if statics_live {
-        if let Some(entry_region) = objects
-            .iter()
-            .find(|o| o.symbols.iter().any(|s| s.defined && s.name == entry))
-            .and_then(|o| {
-                o.symbols
-                    .iter()
-                    .find(|s| !s.defined && statics_region_suffix(&s.name).is_some())
-                    .map(|s| s.name.clone())
+        // Only the program's statics record traces the pending exception
+        // at word one. An earlier reference can name a library field, so
+        // match the region to the record the program defines. A native
+        // startup can call the managed entry f0 from a separate object.
+        let defining_object = |name: &str| {
+            let address = resolve(&defined, name)?;
+            objects.iter().zip(&bases).find_map(|(obj, &start)| {
+                let end = start + obj.text.len() as u32;
+                ((start..end).contains(&address) && defines(obj, name)).then_some(obj)
             })
+        };
+        let owner = [entry, "f0"].into_iter().find_map(|name| {
+            defining_object(name)?.symbols
+                .iter()
+                .filter(|s| s.defined)
+                .find_map(|s| s.name.strip_prefix(STACKMAP_STATICS_PREFIX))
+        });
+        let suffix = owner.or_else(|| {
+            // An entry without a statics record can still reference a region.
+            defining_object(entry)?.symbols
+                .iter()
+                .filter(|s| !s.defined)
+                .find_map(|s| statics_region_suffix(&s.name))
+        });
+        if let Some(suffix) = suffix
+            && let Some(pos) = regions
+                .iter()
+                .position(|(n, _)| statics_region_suffix(n) == Some(suffix))
         {
-            if let Some(pos) = regions.iter().position(|(n, _)| *n == entry_region) {
-                let lead = regions.remove(pos);
-                regions.insert(0, lead);
-            }
+            let lead = regions.remove(pos);
+            regions.insert(0, lead);
         }
         let base = text_base.ok_or(LinkError::AbsoluteNeedsBase)?;
         let laid = regions.iter().chain(&type_regions).map(|(_, size)| u64::from((*size).max(4)).next_multiple_of(4)).sum::<u64>();
@@ -1765,7 +2092,10 @@ fn link_with_base_inner(
             });
         }
         if regions.is_empty() {
-            cursor += if type_regions.is_empty() { 4 } else { 8 };
+            // The pending exception needs a tag and a reference before .bss, and before the region
+            // of a constructed type, which has no words for it.
+            // A link that uses only the statics boundaries keeps a one-word span.
+            cursor += if eh_referenced || !type_regions.is_empty() { 8 } else { 4 };
         }
         for (name, size) in regions.iter().chain(&type_regions) {
             defined.push((name.clone(), cursor.wrapping_sub(base), false));
@@ -2124,7 +2454,7 @@ pub fn link_with_archives(
     entry: &str,
     text_base: Option<u32>,
 ) -> Result<LinkedImage, LinkError> {
-    let included = include_on_demand(objects, archives, &[]);
+    let included = include_on_demand(objects, archives, &[], None);
     link_with_base(&included, entry, text_base, &[])
 }
 
@@ -2141,7 +2471,7 @@ pub fn link_with_archives_ram(
     text_base: Option<u32>,
     ram: (u32, u32),
 ) -> Result<LinkedImage, LinkError> {
-    let included = include_on_demand(objects, archives, &[]);
+    let included = include_on_demand(objects, archives, &[], None);
     link_with_base_ram(
         &included,
         entry,
@@ -2154,35 +2484,64 @@ pub fn link_with_archives_ram(
 
 /// The explicit objects plus the archive members pulled on demand (see [`link_with_archives`]),
 /// with each of `optional_roots` searched for as though something referenced it.
-fn include_on_demand(objects: &[Object], archives: &[Archive], optional_roots: &[&str]) -> Vec<Object> {
+fn include_on_demand(
+    objects: &[Object],
+    archives: &[Archive],
+    optional_roots: &[&str],
+    trim_entry: Option<&str>,
+) -> Vec<Object> {
     let mut included: Vec<Object> = objects.to_vec();
     let mut pulled: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut service = false;
     loop {
-        let undefined = undefined_symbols(&included, optional_roots);
-        if undefined.is_empty() {
-            break;
-        }
+        let undefined = undefined_symbols(&included, optional_roots, service);
         let mut progress = false;
-        for (ai, archive) in archives.iter().enumerate() {
-            for (mi, member) in archive.members.iter().enumerate() {
-                if pulled.contains(&(ai, mi)) || !defines_any(&member.object, &undefined) {
-                    continue;
+        if !undefined.is_empty() {
+            for (ai, archive) in archives.iter().enumerate() {
+                for (mi, member) in archive.members.iter().enumerate() {
+                    if pulled.contains(&(ai, mi)) || !defines_any(&member.object, &undefined) {
+                        continue;
+                    }
+                    pulled.insert((ai, mi));
+                    included.push(member.object.clone());
+                    progress = true;
                 }
-                pulled.insert((ai, mi));
-                included.push(member.object.clone());
-                progress = true;
             }
         }
-        if !progress {
+        if progress {
+            continue;
+        }
+        // A pulled member keeps all of its zero-initialized storage.
+        // Resolve ordinary imports first so even an allocation reached
+        // through an archive can decide whether the service needs RAM.
+        if service || !needs_service(&included, trim_entry, optional_roots) {
             break;
         }
+        service = true;
     }
     included
 }
 
+fn needs_service(objects: &[Object], entry: Option<&str>, optional_roots: &[&str]) -> bool {
+    objects.iter().any(|o| defines(o, MANAGED_ENTRY))
+        && objects
+            .iter()
+            .flat_map(|o| &o.symbols)
+            .any(|s| finalizer_record(&s.name).is_some())
+        && entry.is_none_or(|entry| {
+            let selected = descriptor_copies::select(objects);
+            let keep = reachable_from(&selected, entry, optional_roots, TableEntries::Called);
+            keep.contains(MANAGED_ENTRY) && keep.contains(START_FINALIZERS)
+        })
+}
+
 /// The global symbols referenced but not defined anywhere in `objects`, each of `optional_roots`
 /// counted as referenced.
-fn undefined_symbols(objects: &[Object], optional_roots: &[&str]) -> BTreeSet<String> {
+fn undefined_symbols(
+    objects: &[Object],
+    optional_roots: &[&str],
+    service: bool,
+) -> BTreeSet<String> {
     let mut defined: BTreeSet<&str> = BTreeSet::new();
     let mut referenced: BTreeSet<String> =
         optional_roots.iter().map(|root| String::from(*root)).collect();
@@ -2198,6 +2557,16 @@ fn undefined_symbols(objects: &[Object], optional_roots: &[&str]) -> BTreeSet<St
             }
         }
     }
+    if service {
+        let alternatives: Vec<_> = referenced
+            .iter()
+            .filter(|name| name.starts_with("lamella_"))
+            .map(|name| alloc::format!("{SERVICE_PREFIX}{name}"))
+            .collect();
+        referenced.extend(alternatives);
+        referenced.insert(String::from(START_FINALIZERS));
+        referenced.insert(String::from(REGISTER_ALLOCATION));
+    }
     referenced
         .into_iter()
         .filter(|n| !defined.contains(n.as_str()))
@@ -2212,12 +2581,27 @@ fn defines_any(obj: &Object, undefined: &BTreeSet<String>) -> bool {
         .any(|s| s.defined && s.binding != Binding::Local && undefined.contains(&s.name))
 }
 
-/// The single machine all `objects` target; the relocation set is selected from it. Errors if there
-/// are no objects, or if they disagree (ARM and RISC-V cannot be laid out together).
+/// Selects the relocation set for the target machine. All inputs must agree on the machine,
+/// and every managed input must agree on the meaning of the shared exception payload.
 fn link_machine(objects: &[Object]) -> Result<Machine, LinkError> {
     let machine = objects.first().ok_or(LinkError::NoObjects)?.machine;
     if objects.iter().any(|o| o.machine != machine) {
         return Err(LinkError::MixedMachines);
+    }
+    // Both managed emitters mark even a file with no dispatches. Native support files and
+    // linker-generated tables have no such record and never interpret the exception payload.
+    let mut formats = objects.iter().filter(|o| slots::records_dispatches(o)).map(|o| {
+        o.symbols.iter().any(|s| {
+            s.defined
+                && s.binding == Binding::Local
+                && s.size == 0
+                && s.name == lamella_elf::EH_OBJECT_RECORD
+        })
+    });
+    if let Some(first) = formats.next()
+        && formats.any(|format| format != first)
+    {
+        return Err(LinkError::MixedExceptionPayloads);
     }
     Ok(machine)
 }
@@ -2442,7 +2826,7 @@ pub fn link_gc_with_archives(
     text_base: Option<u32>,
 ) -> Result<LinkedImage, LinkError> {
     link_gc_inner(
-        &include_on_demand(objects, archives, &[]),
+        &include_on_demand(objects, archives, &[], Some(entry)),
         entry,
         &[],
         false,
@@ -2481,7 +2865,7 @@ pub fn link_gc_with_archives_ram(
     ram: (u32, u32),
 ) -> Result<LinkedImage, LinkError> {
     link_gc_inner(
-        &include_on_demand(objects, archives, optional_roots),
+        &include_on_demand(objects, archives, optional_roots, Some(entry)),
         entry,
         optional_roots,
         false,
@@ -2511,7 +2895,7 @@ pub fn link_gc_with_archives_ram_and_data(
     ram: (u32, u32),
 ) -> Result<LinkedImage, LinkError> {
     link_gc_inner(
-        &include_on_demand(objects, archives, optional_roots),
+        &include_on_demand(objects, archives, optional_roots, Some(entry)),
         entry,
         optional_roots,
         false,
@@ -2532,7 +2916,7 @@ pub fn link_icf_with_archives(
     text_base: Option<u32>,
 ) -> Result<LinkedImage, LinkError> {
     link_gc_inner(
-        &include_on_demand(objects, archives, &[]),
+        &include_on_demand(objects, archives, &[], Some(entry)),
         entry,
         &[],
         true,
@@ -2566,7 +2950,8 @@ fn link_gc_inner(
     data_init: DataInit,
 ) -> Result<LinkedImage, LinkError> {
     let machine = link_machine(objects)?;
-    let mut keep = reachable_from(objects, entry, optional_roots, TableEntries::Called);
+    let (selected, mut keep) = live_objects(objects, entry, optional_roots, TableEntries::Called);
+    let objects = selected.as_ref();
     let folds = match fold {
         true => plan_folds(objects, machine, &keep, entry),
         false => Vec::new(),
@@ -2574,7 +2959,7 @@ fn link_gc_inner(
     for (away, _) in &folds {
         keep.remove(away);
     }
-    let mut trimmed: Vec<Object> = trim_all(objects, &keep);
+    let mut trimmed: Vec<Object> = trim_all(objects, &keep, &folds);
     define_fold_aliases(&mut trimmed, &folds);
     link_with_base_ram(&trimmed, entry, text_base, &[], ram, data_init)
 }
@@ -2608,6 +2993,20 @@ fn plan_folds(
             }
         }
     }
+    // Two identical allocation calls can acquire different targets at link
+    // time. Keep both bodies when one of them must register the result.
+    let mut registering = BTreeSet::new();
+    if keep.contains(REGISTER_ALLOCATION) {
+        // The native entry and the runtime can both call the managed
+        // entry, but only the native entry needs to run setup.
+        registering.insert(entry);
+        registering.extend(
+            objects
+                .iter()
+                .flat_map(|o| &o.symbols)
+                .filter_map(|s| allocation_caller(&s.name)),
+        );
+    }
     let mut funcs: Vec<Func> = Vec::new();
     for (oi, obj) in objects.iter().enumerate() {
         if resolves_against_its_own_layout(obj) {
@@ -2623,6 +3022,7 @@ fn plan_folds(
                 || s.name.is_empty()
                 || s.binding == Binding::Local
                 || s.kind != SymbolType::Func
+                || s.name.starts_with(UNREAD_EXCEPTION_PREFIX)
                 || !keep.contains(&s.name)
                 || definitions.get(s.name.as_str()).copied().unwrap_or(0) != 1
             {
@@ -2635,7 +3035,7 @@ fn plan_folds(
     let Some(entry_fi) = funcs.iter().position(|(_, n, _, _)| n == entry) else {
         return Vec::new();
     };
-    compute_folds(&funcs, objects, machine, entry_fi)
+    compute_folds(&funcs, objects, machine, entry_fi, &registering)
         .into_iter()
         .enumerate()
         .filter_map(|(fi, rep)| Some((funcs[fi].1.clone(), funcs[rep?].1.clone())))
@@ -2712,6 +3112,7 @@ fn compute_folds(
     objects: &[Object],
     machine: Machine,
     entry_fi: usize,
+    distinct: &BTreeSet<&str>,
 ) -> Vec<Option<usize>> {
     let mut address_taken: BTreeSet<&str> = BTreeSet::new();
     for obj in objects {
@@ -2733,6 +3134,9 @@ fn compute_folds(
         .collect();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for fi in 0..funcs.len() {
+        if distinct.contains(funcs[fi].1.as_str()) {
+            continue;
+        }
         match groups.iter_mut().find(|g| fps[g[0]] == fps[fi]) {
             Some(g) => g.push(fi),
             None => groups.push(alloc::vec![fi]),
@@ -2976,6 +3380,8 @@ fn encode_abs32(text: &mut [u8], site: u32, value: i64, thumb: bool) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    mod descriptors;
+
     use super::*;
     use alloc::vec;
     use lamella_elf::{
@@ -3446,6 +3852,139 @@ mod tests {
         out.extend_from_slice(&(frame_words - 1).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    fn check_exception_region(machine: Machine, wrapper: bool) {
+        let (thumb, kind) = match machine {
+            Machine::Arm => (1, arm::R_ARM_ABS32),
+            Machine::RiscV => (0, riscv::R_RISCV_32),
+        };
+        let object = |text: &[u8], symbols: &[Symbol], relocs: &[Relocation]| {
+            read_object(&write_relocatable_object(machine, text, symbols, relocs)).unwrap()
+        };
+        let abs = |offset, symbol| Relocation { offset, symbol, kind, addend: 0 };
+        let own = "__lamella_statics_aaaaaaaa";
+        let other = "__lamella_statics_bbbbbbbb";
+        let record = "__lamella_smstat_aaaaaaaa";
+        // The program reads a library field before its own statics. Only its
+        // own stack map lists word one as a managed pointer.
+        let mut text = [0u8; 32];
+        text[16..20].copy_from_slice(&16u32.to_le_bytes());
+        text[20..22].copy_from_slice(&2u16.to_le_bytes());
+        text[26..28].copy_from_slice(&1u16.to_le_bytes());
+        text[28..30].copy_from_slice(&0x4001u16.to_le_bytes());
+        let program = object(
+            &text,
+            &[
+                func("f0", thumb, 12),
+                undef_sized(other, 12),
+                undef("raise"),
+                undef(EH_TAG_SYMBOL),
+                weak_data(record, 12, 20),
+                undef_sized(own, 16),
+            ],
+            &[abs(0, 1), abs(4, 2), abs(8, 3), abs(12, 5)],
+        );
+        let mut lib_text = [0u8; 20];
+        lib_text[8..12].copy_from_slice(&12u32.to_le_bytes());
+        lib_text[12..14].copy_from_slice(&2u16.to_le_bytes());
+        let library = object(
+            &lib_text,
+            &[
+                func("raise", thumb, 4),
+                undef_sized(other, 12),
+                weak_data("__lamella_smstat_bbbbbbbb", 4, 16),
+            ],
+            &[abs(0, 1), abs(4, 1)],
+        );
+        let mut objects = vec![program];
+        let entry = if wrapper {
+            objects.push(object(&[0; 4], &[func("_start", thumb, 4), undef("f0")], &[abs(0, 1)]));
+            "_start"
+        } else {
+            "f0"
+        };
+        let archives = [Archive {
+            members: vec![ArchiveMember { name: String::from("raise.o"), object: library.clone() }],
+        }];
+        let base = 0x100;
+        let from_archive = link_gc_with_archives(&objects, &archives, entry, Some(base)).unwrap();
+        objects.insert(0, library);
+        for image in [
+            from_archive,
+            link_at_base(&objects, entry, base).unwrap(),
+            link_at_base_gc(&objects, entry, base).unwrap(),
+        ] {
+            let tag = base + symbol_in(&image, EH_TAG_SYMBOL);
+            let roots = word_in(&image.text, symbol_in(&image, record));
+            assert_eq!(roots + 4, tag + 4, "the collector must visit the pending exception");
+            assert_eq!(roots, base + symbol_in(&image, own));
+            assert_eq!(roots + 16, base + symbol_in(&image, other));
+        }
+    }
+
+    #[test]
+    fn arm_exception_pair_precedes_bss_without_a_managed_region() {
+        check_exception_pair_before_bss(Machine::Arm);
+    }
+
+    #[test]
+    fn riscv_exception_pair_precedes_bss_without_a_managed_region() {
+        check_exception_pair_before_bss(Machine::RiscV);
+    }
+
+    fn check_exception_pair_before_bss(machine: Machine) {
+        let (thumb, kind) = match machine {
+            Machine::Arm => (1, arm::R_ARM_ABS32),
+            Machine::RiscV => (0, riscv::R_RISCV_32),
+        };
+        let mut program = read_object(&write_relocatable_object(
+            machine,
+            &[0; 8],
+            &[func("f0", thumb, 8), undef(EH_TAG_SYMBOL), data("state", 0, 4)],
+            &[
+                Relocation { offset: 0, symbol: 1, kind, addend: 0 },
+                Relocation { offset: 4, symbol: 2, kind, addend: 0 },
+            ],
+        )).unwrap();
+        // The object writer emits only text here. Put state in .bss as the reader does.
+        let state = program.symbols.iter().position(|s| s.name == "state").unwrap();
+        program.symbols[state].bss = true;
+        program.input_sections[0].symbols.retain(|&i| i as usize != state);
+        program.bss_len = 4;
+        program.bss_align = 4;
+
+        let objects = [program];
+        let base = 0x100;
+        for image in [
+            link_at_base(&objects, "f0", base).unwrap(),
+            link_at_base_gc(&objects, "f0", base).unwrap(),
+        ] {
+            let tag = base + symbol_in(&image, EH_TAG_SYMBOL);
+            let state = base + symbol_in(&image, "state");
+            assert_eq!(state, tag + 8, "the payload at tag + 4 needs its own word");
+            assert_eq!(word_in(&image.text, 0), tag);
+            assert_eq!(word_in(&image.text, 4), state);
+            assert_eq!(base + symbol_in(&image, STATICS_END_SYMBOL), state + 4);
+        }
+        assert!(matches!(
+            link_gc_with_archives_ram(&objects, &[], "f0", &[], Some(base), (0x2000_1000, 8)),
+            Err(LinkError::StaticsOverflow { needed: 12, cap: 8 })
+        ));
+    }
+
+    #[test]
+    fn the_programs_exception_region_precedes_a_referenced_library() {
+        for machine in [Machine::Arm, Machine::RiscV] {
+            check_exception_region(machine, false);
+        }
+    }
+
+    #[test]
+    fn a_native_startup_still_uses_the_programs_exception_region() {
+        for machine in [Machine::Arm, Machine::RiscV] {
+            check_exception_region(machine, true);
+        }
     }
 
     #[test]
@@ -4171,6 +4710,414 @@ mod tests {
         entries.into_iter().map(|(_, _, name)| name).collect()
     }
 
+    #[test]
+    fn the_finalizer_table_pairs_each_allocated_type_with_its_managed_entry() {
+        use lamella_elf::dispatch::finalizer_record_name;
+
+        const ITEM: &str = "__lamella_typedesc_item";
+        const LEAF: &str = "__lamella_typedesc_leaf";
+        const UNUSED: &str = "__lamella_typedesc_unused";
+        let base = 0x8000;
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut app = Managed::new(machine)
+                .function("main", &[LEAF, "make"])
+                .function("make", &[ITEM, LEAF])
+                .function("dead", &[UNUSED])
+                .function("hidden", &[])
+                .function("unused", &[])
+                .descriptor(ITEM, &["hidden", "finish"], &[])
+                .descriptor(LEAF, &["hidden", "finish", "hidden"], &[])
+                .descriptor(UNUSED, &["hidden", "unused"], &[]);
+            app.records.extend([
+                finalizer_record_name(LEAF, "finish", "main"),
+                finalizer_record_name(ITEM, "finish", "make"),
+                finalizer_record_name(LEAF, "finish", "make"),
+                finalizer_record_name(UNUSED, "unused", "dead"),
+            ]);
+            let lib = Managed::new(machine).function("finish", &[]).build();
+            let objects = [app.build(), lib];
+            let once = garbage_collect(&objects, "main");
+            let twice = garbage_collect(&once, "main");
+            for image in [
+                link_at_base_gc(&objects, "main", base).unwrap(),
+                link_at_base(&twice, "main", base).unwrap(),
+                link_icf(&once, "main", Some(base)).unwrap(),
+            ] {
+                let at = |name: &str| {
+                    image
+                        .symbols
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .unwrap_or_else(|| panic!("missing {name}"))
+                        .1
+                };
+                let start = at("__lamella_finalizers");
+                let word = |index: u32| rd32(&image.text, (start + 4 * index) as usize).unwrap();
+                assert_eq!(at("__lamella_finalizers_end") - start, 20);
+                assert_eq!(word(0), 2);
+                // Both classes inherit the same finalizer. The header points
+                // past the entire vtable, even when the class adds another slot.
+                let entry = (base + at("finish")) | u32::from(machine == Machine::Arm);
+                assert_eq!((word(1), word(2)), (base + at(ITEM) + 8, entry));
+                assert_eq!((word(3), word(4)), (base + at(LEAF) + 12, entry));
+            }
+            let plain = link_at_base_gc(&objects, "hidden", base).unwrap();
+            assert!(
+                !plain
+                    .symbols
+                    .iter()
+                    .any(|(n, _)| n.starts_with("__lamella_finalizers"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_startup_helper_cannot_bypass_finalizer_registration() {
+        const DESC: &str = "__lamella_typedesc_item";
+        let errors = [Machine::Arm, Machine::RiscV].map(|machine| {
+            let startup = Managed::new(machine)
+                .function("_start", &["helper"])
+                .function("helper", &["f0"])
+                .build();
+            let mut app = Managed::new(machine)
+                .function("f0", &[DESC, "lamella_gc_alloc"])
+                .function("finish", &[])
+                .descriptor(DESC, &["finish"], &[]);
+            app.records.push(lamella_elf::dispatch::finalizer_record_name(
+                DESC, "finish", "f0",
+            ));
+            let runtime = Managed::new(machine)
+                .function("lamella_start_finalizers", &["f0"])
+                .function("lamella_gc_alloc", &[])
+                .function("lamella_gc_new", &["lamella_gc_alloc"])
+                .build();
+            let objects = [startup, app.build(), runtime];
+            [link_at_base, link_at_base_gc].map(|link| {
+                link(&objects, "_start", 0x8000)
+                    .err()
+                    .map(|e| alloc::format!("{e}"))
+            })
+        });
+        for error in errors.iter().flatten() {
+            let text = error.as_ref().unwrap_or_else(|| panic!("{errors:?}"));
+            assert!(
+                text.contains("_start") && text.contains("f0") && text.contains("finalizer"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalizable_allocations_register_from_startup_through_cloning() {
+        const DESC: &str = "__lamella_typedesc_item";
+        const START: &str = "lamella_start_finalizers";
+        const NEW: &str = "lamella_gc_new";
+        const ALLOC: &str = "lamella_gc_alloc";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut program = Managed::new(machine)
+                .function("f0", &["init", "clone", "plain"])
+                .function("init", &[DESC, ALLOC, "constructor"])
+                .function("constructor", &[])
+                .function("clone", &[ALLOC])
+                .function("plain", &[ALLOC])
+                .function("finish", &[])
+                .descriptor(DESC, &["finish"], &[]);
+            program.records.extend([
+                lamella_elf::dispatch::finalizer_record_name(DESC, "finish", "init"),
+                String::from("__lamella_dynamic_alloc_clone"),
+            ]);
+            let app = program.build();
+            let startup = Managed::new(machine)
+                .function("_start", &["f0"])
+                .function("other", &["f0"])
+                .build();
+            let support = Archive {
+                members: [
+                    ("allocator", ALLOC, &[][..]),
+                    ("boot", START, &["f0"][..]),
+                    ("new", NEW, &[ALLOC][..]),
+                ]
+                .into_iter()
+                .map(|(name, function, calls)| ArchiveMember {
+                    name: String::from(name),
+                    object: Managed::new(machine).function(function, calls).build(),
+                })
+                .collect(),
+            };
+            let archives = core::slice::from_ref(&support);
+            let direct = core::slice::from_ref(&app);
+            let embedded = [startup, app.clone()];
+            let base = 0x8000;
+            assert_eq!(
+                link_with_archives(direct, &[], "f0", Some(base)).unwrap_err(),
+                LinkError::UndefinedSymbol(String::from(START)),
+            );
+            let trimmed = garbage_collect(&embedded, "_start");
+            for image in [
+                link_with_archives(direct, archives, "f0", Some(base)).unwrap(),
+                link_with_archives(&embedded, archives, "_start", Some(base)).unwrap(),
+                link_with_archives(&trimmed, archives, "_start", Some(base)).unwrap(),
+                link_gc_with_archives(&embedded, archives, "_start", Some(base)).unwrap(),
+                link_icf_with_archives(&embedded, archives, "_start", Some(base)).unwrap(),
+            ] {
+                let at = |name: &str| {
+                    image
+                        .symbols
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .unwrap_or_else(|| panic!("missing {name}"))
+                        .1
+                };
+                let call = |caller: &str, offset| {
+                    let word = rd32(&image.text, (at(caller) + offset) as usize).unwrap();
+                    (word - base) & !1
+                };
+                if image.symbols.iter().any(|(n, _)| n == "_start") {
+                    assert_eq!(image.entry_offset, at("_start"));
+                    assert_eq!(call("_start", 4), at(START));
+                    if image.symbols.iter().any(|(n, _)| n == "other") {
+                        assert_eq!(call("other", 4), at("f0"));
+                    }
+                } else {
+                    assert_eq!(image.entry_offset, at(START));
+                }
+                assert_eq!(call(START, 4), at("f0"));
+                assert_eq!(call("init", 8), at(NEW));
+                assert_eq!(call("init", 12), at("constructor"));
+                assert_eq!(call("clone", 4), at(NEW));
+                assert_eq!(call("plain", 4), at(ALLOC));
+                assert_eq!(call(NEW, 4), at(ALLOC));
+            }
+            let plain = garbage_collect(direct, "plain");
+            let image = link_with_archives(&plain, archives, "plain", Some(base)).unwrap();
+            assert!(!image.symbols.iter().any(|(n, _)| n == START || n == NEW));
+        }
+    }
+
+    #[test]
+    fn a_live_finalizer_selects_the_scheduler_with_a_private_place() {
+        const DESC: &str = "__lamella_typedesc_item";
+        const YIELD: &str = "lamella_thread_yield";
+        const SERVICE: &str = "__finalizing_lamella_thread_yield";
+        let base = 0x8000;
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut program = Managed::new(machine)
+                .function("f0", &[YIELD, "make"])
+                .function("make", &[DESC])
+                .function("finish", &[YIELD])
+                .descriptor(DESC, &["finish"], &[]);
+            program
+                .records
+                .push(lamella_elf::dispatch::finalizer_record_name(
+                    DESC, "finish", "make",
+                ));
+            let app = program.build();
+            let runtime = Managed::new(machine)
+                .function("lamella_start_finalizers", &["f0"])
+                .function("lamella_gc_new", &[])
+                .build();
+            let ordinary = Managed::new(machine)
+                .function(YIELD, &["ordinary_switch"])
+                .function("ordinary_switch", &[])
+                .build();
+            let service = Managed::new(machine)
+                .function(SERVICE, &["service_switch"])
+                .function("service_switch", &[])
+                .build();
+            let objects = [app, ordinary, runtime, service];
+            let archives = [Archive {
+                members: objects[1..]
+                    .iter()
+                    .map(|o| ArchiveMember {
+                        name: o.symbols[0].name.clone(),
+                        object: o.clone(),
+                    })
+                    .collect(),
+            }];
+            let trimmed = garbage_collect(&objects, "f0");
+            let twice = garbage_collect(&trimmed, "f0");
+            let direct = &objects[..1];
+            for (image, stripped) in [
+                (
+                    link_with_archives(direct, &archives, "f0", Some(base)).unwrap(),
+                    false,
+                ),
+                (
+                    link_with_archives(&objects, &[], "f0", Some(base)).unwrap(),
+                    false,
+                ),
+                (
+                    link_with_archives(&twice, &[], "f0", Some(base)).unwrap(),
+                    true,
+                ),
+                (
+                    link_gc_with_archives(direct, &archives, "f0", Some(base)).unwrap(),
+                    true,
+                ),
+                (
+                    link_icf_with_archives(direct, &archives, "f0", Some(base)).unwrap(),
+                    true,
+                ),
+            ] {
+                let at = |name| image_offset(&image, name);
+                let first_call = |name| (image_word(&image, at(name) + 4) - base) & !1;
+                assert_eq!(first_call("f0"), at(YIELD));
+                assert_eq!(first_call("finish"), at(YIELD));
+                assert_eq!(first_call(YIELD), at("service_switch"));
+                if stripped {
+                    assert!(!symbol_names(&image).contains(&"ordinary_switch"));
+                }
+            }
+            assert!(kept_names(&objects, "f0").contains("service_switch"));
+            assert!(reachable_without_table_slots(&objects, "f0").contains("service_switch"));
+        }
+    }
+
+    #[test]
+    fn a_dead_finalizer_costs_no_scheduler_storage() {
+        const DESC: &str = "__lamella_typedesc_item";
+        const YIELD: &str = "lamella_thread_yield";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut app = Managed::new(machine)
+                .function("f0", &[YIELD])
+                .function("unused", &[DESC])
+                .function("finish", &[])
+                .descriptor(DESC, &["finish"], &[]);
+            app.records
+                .push(lamella_elf::dispatch::finalizer_record_name(
+                    DESC, "finish", "unused",
+                ));
+            let mut service = Managed::new(machine)
+                .function("lamella_start_finalizers", &["f0"])
+                .function("lamella_gc_new", &[])
+                .function("__finalizing_lamella_thread_yield", &[])
+                .build();
+            service.bss_len = 256;
+            let archives = [Archive {
+                members: Vec::from([ArchiveMember {
+                    name: String::from("service"),
+                    object: service,
+                }]),
+            }];
+            let objects = [
+                app.build(),
+                Managed::new(machine).function(YIELD, &[]).build(),
+            ];
+            // Only the service needs RAM. A program with no live registration
+            // must fit even when the statics window cannot hold that storage.
+            let image = link_gc_with_archives_ram(
+                &objects,
+                &archives,
+                "f0",
+                &[],
+                Some(0x8000),
+                (0x1000, 64),
+            )
+            .unwrap();
+            assert!(symbol_names(&image).contains(&YIELD));
+            assert!(!symbol_names(&image).contains(&"lamella_start_finalizers"));
+            let rooted = link_gc_with_archives_ram(
+                &objects,
+                &archives,
+                "f0",
+                &["unused"],
+                Some(0x8000),
+                (0x1000, 256),
+            )
+            .unwrap();
+            assert!(symbol_names(&rooted).contains(&"lamella_start_finalizers"));
+            assert!(symbol_names(&rooted).contains(&"finish"));
+        }
+    }
+
+    #[test]
+    fn the_finalizer_must_have_a_slot_in_the_registered_descriptor() {
+        use lamella_elf::dispatch::finalizer_record_name;
+
+        const ITEM: &str = "__lamella_typedesc_item";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut app = Managed::new(machine).function("main", &[ITEM]);
+            app.records
+                .push(finalizer_record_name(ITEM, "finish", "main"));
+            let make = || Managed::new(machine).descriptor(ITEM, &["finish"], &[]);
+            let app = app.build();
+            let link = |desc| link_at_base(&[app.clone(), desc], "main", 0x1000);
+            assert_eq!(
+                link(make().build()).unwrap_err(),
+                LinkError::UndefinedSymbol(String::from("finish"))
+            );
+            let invalid = LinkError::InvalidFinalizer(String::from(ITEM));
+            let interface = Managed::new(machine)
+                .function("finish", &[])
+                .function("other", &[])
+                .descriptor(ITEM, &["other"], &[(1, "finish")]);
+            assert_eq!(link(interface.build()).unwrap_err(), invalid);
+            let mut conflict = Managed::new(machine)
+                .function("finish", &[])
+                .function("other", &[])
+                .descriptor(ITEM, &["finish", "other"], &[]);
+            conflict
+                .records
+                .push(finalizer_record_name(ITEM, "other", "main"));
+            assert_eq!(link(conflict.build()).unwrap_err(), invalid);
+            for size in [4, 5, 7] {
+                let mut truncated = make().function("finish", &[]).build();
+                let item = truncated
+                    .symbols
+                    .iter_mut()
+                    .find(|s| s.name == ITEM)
+                    .unwrap();
+                item.size = size;
+                assert_eq!(link(truncated).unwrap_err(), invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn the_finalizer_and_object_header_use_the_same_descriptor_definition() {
+        const ITEM: &str = "__lamella_typedesc_item";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut app = Managed::new(machine)
+                .function("main", &[ITEM])
+                .function("finish", &[]);
+            app.records
+                .push(lamella_elf::dispatch::finalizer_record_name(
+                    ITEM, "finish", "main",
+                ));
+            let small = Managed::new(machine)
+                .descriptor(ITEM, &["finish"], &[])
+                .build();
+            let mut large = Managed::new(machine)
+                .descriptor(ITEM, &["finish", "finish"], &[])
+                .build();
+            let mut weak = small.clone();
+            let weaken = |obj: &mut Object| {
+                obj.symbols
+                    .iter_mut()
+                    .find(|s| s.name == ITEM)
+                    .unwrap()
+                    .binding = Binding::Weak;
+            };
+            weaken(&mut weak);
+            weaken(&mut large);
+            let app = app.build();
+            let check = |first, second, offset| {
+                let image = link_at_base(&[app.clone(), first, second], "main", 0x1000).unwrap();
+                let entry = image
+                    .symbols
+                    .iter()
+                    .find(|(n, _)| n == "__lamella_finalizers")
+                    .unwrap()
+                    .1;
+                let header = rd32(&image.text, 4).unwrap() + offset;
+                assert_eq!(rd32(&image.text, entry as usize + 4).unwrap(), header);
+            };
+            check(large.clone(), small, 4);
+            check(weak.clone(), large.clone(), 4);
+            check(large, weak, 8);
+        }
+    }
+
     /// `Shape` lays two vtable slots, `Shape.ToText` at slot 0 and `Shape.Area` at slot 1, and
     /// `Shape.Area` calls `helper`. The entry `f0` refers to the descriptor, as an allocation does,
     /// and dispatches through each slot of `calls`, declared on `Shape`.
@@ -4190,6 +5137,65 @@ mod tests {
             object = object.calls_slot("f0", slot, "__lamella_typedesc_shape");
         }
         object.build()
+    }
+
+    #[test]
+    fn a_late_escape_activates_both_virtual_and_interface_calls() {
+        use lamella_elf::dispatch::{
+            EXCEPTION_RECORDS, exception_escape_record_name, exception_type_record_name,
+        };
+
+        const FAULT: &str = "__lamella_typedesc_fault";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let mut app = Managed::new(machine)
+                .function("main", &["save", FAULT])
+                .function("save", &[])
+                .function("dead", &[])
+                .function("format", &[])
+                .function("read", &[])
+                .function("unused", &[])
+                .descriptor(FAULT, &["format", "unused"], &[(7, "read"), (8, "format")])
+                .calls_slot("main", 0, FAULT)
+                .calls_tag("main", 7)
+                .calls_tag("main", 8)
+                .derives(FAULT, None);
+            app.records.extend([
+                String::from(EXCEPTION_RECORDS),
+                exception_type_record_name(FAULT),
+                exception_escape_record_name("dead"),
+            ]);
+            let mut object = app.build();
+            let once = garbage_collect(core::slice::from_ref(&object), "main");
+            let twice = garbage_collect(&once, "main");
+            let format = alloc::format!("{UNREAD_EXCEPTION_PREFIX}format");
+            let read = alloc::format!("{UNREAD_EXCEPTION_PREFIX}read");
+            for objects in [&once, &twice] {
+                assert_eq!(
+                    entries_of(objects, FAULT),
+                    [&format[..], UNUSED_SLOT_TRAP, &read, &format]
+                );
+                let image = link_icf(objects, "main", Some(0x1000)).unwrap();
+                let offsets: BTreeSet<_> = [&format[..], &read, UNUSED_SLOT_TRAP]
+                    .map(|name| image.symbols.iter().find(|(n, _)| n == name).unwrap().1)
+                    .into_iter()
+                    .collect();
+                assert_eq!(offsets.len(), 3);
+            }
+
+            // The walk visits the descriptor before it takes save off
+            // its stack. Both kinds of call must reach it on the next pass.
+            let record = object.symbols.iter_mut()
+                .find(|s| exception_escape_record(&s.name) == Some("dead"))
+                .unwrap();
+            record.name = exception_escape_record_name("save");
+            let kept = garbage_collect(&[object], "main");
+            for objects in [&kept, &garbage_collect(&kept, "main")] {
+                assert_eq!(
+                    entries_of(objects, FAULT),
+                    ["format", UNUSED_SLOT_TRAP, "read", "format"]
+                );
+            }
+        }
     }
 
     /// A SLOT NO KEPT FUNCTION CALLS NAMES THE TRAP, AND ITS METHOD DROPS WITH WHAT ONLY IT CALLED.
@@ -4537,41 +5543,138 @@ mod tests {
     }
 
     #[test]
-    fn gc_sections_follows_every_copy_of_a_multiply_defined_descriptor() {
-        let weak_desc = |name: &'static str, value: u32| Symbol {
-            name,
-            value,
-            size: 4,
-            binding: Binding::Weak,
-            kind: SymbolType::NoType,
-            section: SymbolSection::Text,
-        };
-        let prog = obj_arm(
-            &[0u8; 8],
-            &[func("f0", 1, 4), data("__lamella_typedesc_9", 4, 4)],
-            &[Relocation { offset: 0, symbol: 1, kind: arm::R_ARM_ABS32, addend: 0 }],
-        );
-        let corlib = obj_arm(
-            &[0u8; 8],
-            &[
-                weak_desc("__lamella_typedesc_9", 0),
-                weak_desc("__lamella_typedesc_5", 4),
-            ],
-            &[Relocation { offset: 0, symbol: 1, kind: arm::R_LAMELLA_REL_DESC, addend: 12 }],
-        );
-        let trimmed = garbage_collect(&[prog, corlib], "f0");
-        let defined: Vec<&str> = trimmed
-            .iter()
-            .flat_map(|o| &o.symbols)
-            .filter(|s| s.defined && !s.name.is_empty())
-            .map(|s| s.name.as_str())
-            .collect();
-        assert!(defined.contains(&"f0"), "the entry is kept");
-        assert!(defined.contains(&"__lamella_typedesc_9"), "the reached (shared) descriptor is kept");
-        assert!(
-            defined.contains(&"__lamella_typedesc_5"),
-            "the base descriptor reached ONLY through corlib's copy of the shared descriptor is kept"
-        );
+    fn gc_uses_one_descriptor_for_all_callers_and_the_finalizer() {
+        const ITEM: &str = "__lamella_typedesc_item";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let library = |caller, method| {
+                let mut lib = Managed::new(machine)
+                    .function(caller, &[ITEM])
+                    .function(method, &[])
+                    .descriptor(ITEM, &[method, "finish"], &[(7, method)]);
+                if caller == "second" {
+                    lib.records
+                        .push(lamella_elf::dispatch::finalizer_record_name(
+                            ITEM, "finish", caller,
+                        ));
+                }
+                let mut obj = lib.build();
+                obj.symbols
+                    .iter_mut()
+                    .find(|s| s.name == ITEM)
+                    .unwrap()
+                    .binding = Binding::Weak;
+                obj
+            };
+            let app = Managed::new(machine)
+                .function("main", &[ITEM, "first", "second"])
+                .function("read", &[])
+                .function("dispose", &[])
+                .function("finish", &[])
+                .descriptor(ITEM, &["read", "finish"], &[(7, "dispose")])
+                .calls_slot("main", 0, ITEM)
+                .calls_tag("main", 7)
+                .build();
+            // A weak definition precedes the strong one. The other library
+            // supplies the only record that registers a finalizer.
+            let objects = [library("first", "left"), app, library("second", "right")];
+            let once = garbage_collect(&objects, "main");
+            let twice = garbage_collect(&once, "main");
+            for trimmed in [&once, &twice] {
+                let names = names_defined_by(trimmed);
+                assert_eq!(
+                    names.iter().filter(|n| *n == ITEM).count(),
+                    1,
+                    "{machine:?}"
+                );
+                assert_eq!(entries_of(trimmed, ITEM), ["read", "finish", "dispose"]);
+                assert!(!names.iter().any(|n| n == "left" || n == "right"));
+                for lib in [&trimmed[0], &trimmed[2]] {
+                    assert_eq!(lib.text.len(), 8);
+                    assert_eq!(lib.relocations.len(), 1);
+                    let target = &lib.symbols[lib.relocations[0].symbol as usize];
+                    assert_eq!(target.name, ITEM);
+                    assert!(!target.defined);
+                }
+            }
+            let kept = kept_names(&objects, "main");
+            assert!(!kept.contains("left") && !kept.contains("right"));
+            let base = 0x8000;
+            for image in [
+                link_at_base_gc(&objects, "main", base).unwrap(),
+                link_at_base(&twice, "main", base).unwrap(),
+                link_icf(&objects, "main", Some(base)).unwrap(),
+            ] {
+                let at = |name: &str| image.symbols.iter().find(|(n, _)| n == name).unwrap().1;
+                let first_word = |name| rd32(&image.text, (at(name) + 4) as usize).unwrap();
+                for caller in ["main", "first", "second"] {
+                    assert_eq!(first_word(caller), base + at(ITEM));
+                }
+                assert_eq!(first_word("__lamella_finalizers"), base + at(ITEM) + 8);
+            }
+        }
+    }
+
+    #[test]
+    fn gc_follows_only_the_first_weak_descriptors_base() {
+        const ITEM: &str = "__lamella_typedesc_item";
+        const BASE: &str = "__lamella_typedesc_base";
+        const OTHER: &str = "__lamella_typedesc_other";
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let app = Managed::new(machine).function("main", &[ITEM]).build();
+            let relative = match machine {
+                Machine::Arm => arm::R_LAMELLA_REL_DESC,
+                Machine::RiscV => riscv::R_LAMELLA_REL_DESC,
+            };
+            let copy = |base| {
+                let symbols = [weak_data(ITEM, 0, 16), weak_data(base, 16, 16)];
+                let edge = Relocation {
+                    offset: 12,
+                    symbol: 1,
+                    kind: relative,
+                    addend: 12,
+                };
+                read_object(&write_relocatable_object(
+                    machine,
+                    &[0; 32],
+                    &symbols,
+                    &[edge],
+                ))
+                .unwrap()
+            };
+            for (first, second) in [(BASE, OTHER), (OTHER, BASE)] {
+                let objects = [app.clone(), copy(first), copy(second)];
+                for names in [
+                    kept_names(&objects, "main"),
+                    reachable_without_table_slots(&objects, "main"),
+                ] {
+                    assert!(names.contains(first));
+                    assert!(!names.contains(second), "{machine:?}");
+                }
+                let trimmed = garbage_collect(&objects, "main");
+                assert_eq!(trimmed[1].text.len(), 32);
+                assert!(trimmed[2].text.is_empty() && trimmed[2].relocations.is_empty());
+                let image = link_at_base_gc(&objects, "main", 0x8000).unwrap();
+                let at = |name: &str| image.symbols.iter().find(|(n, _)| n == name).unwrap().1;
+                assert_eq!(
+                    rd32(&image.text, (at(ITEM) + 12) as usize),
+                    Some(at(first) - at(ITEM))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gc_keeps_conflicting_strong_descriptors_and_unrelated_weak_data() {
+        const ITEM: &str = "__lamella_typedesc_item";
+        let app = Managed::new(Machine::Arm).function("main", &[ITEM]).build();
+        let part = obj_arm(&[0; 8], &[data(ITEM, 0, 4), weak_data("blob", 4, 4)], &[]);
+        let objects = [app, part.clone(), part];
+        let names = names_defined_by(&garbage_collect(&objects, "main"));
+        assert_eq!(names.iter().filter(|n| *n == "blob").count(), 2);
+        assert!(matches!(
+            link_at_base_gc(&objects, "main", 0x8000),
+            Err(LinkError::DuplicateSymbol(name)) if name == ITEM
+        ));
     }
 
     #[test]
@@ -4655,6 +5758,20 @@ mod tests {
             .collect();
         assert!(defined.contains(&"f0"), "the entry is kept");
         assert!(defined.contains(&"rodata_blob"), "unreached non-descriptor data is kept wholesale");
+    }
+
+    /// CONSTANT BYTES ARE IN THE IMAGE WHERE CODE THAT IS IN IT TAKES THEIR ADDRESS, and a library's other tables are not.
+    #[test]
+    fn constant_bytes_are_kept_by_the_code_that_takes_their_address() {
+        let obj = obj_arm(
+            &[0u8; 16],
+            &[func("f0", 1, 4), data("__lamella_data_0a0b0c0d_0", 4, 4), data("__lamella_data_0a0b0c0d_1", 8, 8)],
+            &[Relocation { offset: 0, symbol: 2, kind: arm::R_ARM_ABS32, addend: 0 }],
+        );
+        let trimmed = garbage_collect(&[obj], "f0");
+        let defined: Vec<&str> = trimmed.iter().flat_map(|o| &o.symbols).filter(|s| s.defined).map(|s| s.name.as_str()).collect();
+        assert!(defined.contains(&"__lamella_data_0a0b0c0d_1"), "`f0` refers to it: {defined:?}");
+        assert!(!defined.contains(&"__lamella_data_0a0b0c0d_0"), "nothing refers to it: {defined:?}");
     }
 
     /// DATA KEPT WHOLESALE IS ALSO A REACHABILITY ROOT, OR IT SURVIVES POINTING AT NOTHING.
@@ -4877,6 +5994,62 @@ mod tests {
         let rv = obj(&[0x13, 0x05, 0xa0, 0x02], &[func("a", 0, 4)], &[]);
         let arm = obj_arm(&[0x70, 0x47], &[func("b", 1, 2)], &[]);
         assert_eq!(link(&[rv, arm], "a").unwrap_err(), LinkError::MixedMachines);
+    }
+
+    fn exception_object(machine: Machine, caller: bool, carries_object: bool) -> Object {
+        let record = |name| Symbol { binding: Binding::Local, ..data(name, 0, 0) };
+        let (thumb, kind) = match machine {
+            Machine::Arm => (1, arm::R_ARM_ABS32),
+            Machine::RiscV => (0, riscv::R_RISCV_32),
+        };
+        let mut symbols = vec![func(if caller { "main" } else { "raise" }, thumb, 4)];
+        let mut relocations = Vec::new();
+        if caller {
+            symbols.push(undef("raise"));
+            relocations.push(Relocation { offset: 0, symbol: 1, kind, addend: 0 });
+        }
+        symbols.push(record(lamella_elf::dispatch::DISPATCH_RECORDS));
+        if carries_object {
+            symbols.push(record("__lamella_eh_object_v1"));
+        }
+        read_object(&write_relocatable_object(machine, &[0; 4], &symbols, &relocations)).unwrap()
+    }
+
+    #[test]
+    fn exception_formats_must_agree_through_trimming_and_archive_extraction() {
+        for machine in [Machine::Arm, Machine::RiscV] {
+            for object in [false, true] {
+                let caller = exception_object(machine, true, object);
+                let compatible = exception_object(machine, false, object);
+                let other = exception_object(machine, false, !object);
+                let archive = [Archive {
+                    members: vec![ArchiveMember { name: String::from("raise.o"), object: other.clone() }],
+                }];
+                let same = [caller.clone(), compatible];
+                let direct = link_at_base(&same, "main", 0).unwrap();
+                assert_eq!(link_at_base_gc(&same, "main", 0).unwrap().text, direct.text);
+                let unused = link_with_archives(&same, &archive, "main", Some(0)).unwrap();
+                assert_eq!(unused.text, direct.text);
+                let mut native = same[1].clone();
+                native.symbols.retain(|s| s.binding != Binding::Local || s.name.is_empty());
+                let support = link_at_base(&[caller.clone(), native], "main", 0).unwrap();
+                assert_eq!(support.text, direct.text);
+
+                let mixed = [caller, other];
+                let trimmed = garbage_collect(&mixed, "main");
+                for result in [
+                    link_at_base(&mixed, "main", 0),
+                    link_at_base(&[mixed[1].clone(), mixed[0].clone()], "main", 0),
+                    link_at_base_gc(&mixed, "main", 0),
+                    link_at_base_gc(&trimmed, "main", 0),
+                    link_with_archives(&mixed[..1], &archive, "main", Some(0)),
+                    link_gc_with_archives(&mixed[..1], &archive, "main", Some(0)),
+                ] {
+                    let error = result.expect_err("an exception object and a message use different layouts");
+                    assert!(alloc::format!("{error}").contains("exception payload"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

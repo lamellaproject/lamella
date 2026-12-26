@@ -749,6 +749,7 @@ fn declared_interfaces(model: &Model, bases: &[TypeSymbol]) -> Vec<TypeSymbol> {
 
 struct ExplicitSignature {
     interface: TypeSymbol,
+    is_static: bool,
     kind: core::mem::Discriminant<Member>,
     signature: DeclaredSignature,
     modes: Vec<crate::symbols::ParameterMode>,
@@ -772,7 +773,10 @@ impl ExplicitSignature {
             }
             _ => return None,
         };
-        if modifiers.contains(&Modifier::Static) {
+        let is_static = modifiers.contains(&Modifier::Static);
+        if is_static && (matches!(member, Member::Indexer { .. })
+            || !binder.language_version().supports(Feature::StaticAbstractMembersInInterfaces))
+        {
             return None;
         }
         let interface = binder.resolve_type_ref(qualifier);
@@ -784,7 +788,7 @@ impl ExplicitSignature {
         let result = binder.canonicalize(&bind_type(result));
         binder.exit_type_parameters(entered);
         Some(Self {
-            interface, kind: core::mem::discriminant(member), signature,
+            interface, is_static, kind: core::mem::discriminant(member), signature,
             modes: parameter_modes(parameters), result,
         })
     }
@@ -820,7 +824,9 @@ fn check_explicit_duplicates(binder: &mut Binder, declaration: &TypeDecl, signat
             {
                 continue;
             }
-            if previous.same_result(&current) {
+            // A static member and an instance member cannot implement the
+            // same interface member (C# 11 proposal, Static abstract members in interfaces).
+            if previous.is_static == current.is_static && previous.same_result(&current) {
                 matches += 1;
             }
             duplicate = true;
@@ -852,7 +858,7 @@ fn check_explicit_duplicates(binder: &mut Binder, declaration: &TypeDecl, signat
                 && let Some(info) = model.get_by_symbol(&current.interface)
                 && let Some(target) = crate::bound::explicit_implementation_target(
                     &current.interface, &info, member, &current.signature.parameters,
-                    &current.signature.slots, &current.result,
+                    &current.signature.slots, &current.result, current.is_static,
                 )
             {
                 let error = Diagnostic::new(DiagnosticKind::DuplicateExplicitImplementation(target), site);
@@ -2207,10 +2213,13 @@ pub fn bind_units_and_generated_types(
         .map(|(index, unit)| {
             binder.set_source_unit(index);
             bind_unit(&mut binder, unit, &mut declared_types);
-            binder.report_unused_fields();
+            binder.settle_unit_fields();
             binder.take_diagnostics()
         })
         .collect();
+    for (unit, warning) in binder.unused_field_warnings() {
+        per_unit[unit].push(warning);
+    }
     for namespace in declared_types.into_values() {
         for (unit, diagnostic) in namespace.earlier_unit_reports {
             per_unit[unit].push(diagnostic);
@@ -3224,8 +3233,9 @@ fn check_using_directive(
 ///
 /// The first name is looked up in the namespace body `enclosing` and then outward to the global
 /// namespace (16.3.2), so `using B;` inside `namespace A` names `A.B` when there is one; after
-/// `global::`, in the global namespace alone. It can be an alias of an enclosing scope, but not
-/// one that stands beside the directive (ECMA-334 2nd ed 16.3, Using directives).
+/// `global::`, in the global namespace alone. It can be an alias of an enclosing scope, or a type
+/// that a using directive there imports, but not one that stands beside the directive (ECMA-334
+/// 2nd ed 16.3, Using directives).
 ///
 /// **A TYPE IS ASKED FOR FIRST AT EVERY PART**, for the reason `using static` asks for one first:
 /// a type that declares a nested one is keyed the way a namespace is, so asking for a namespace
@@ -3267,11 +3277,15 @@ fn namespace_using_target(
         namespace
     } else {
         let head = name.parts.first()?;
-        let mut scope = enclosing;
-        while !scope.is_empty() && !names_member(binder, scope, head) {
-            scope = scope.rfind('.').map_or("", |dot| &scope[..dot]);
-        }
-        String::from(scope)
+        let found = binder.as_using_directive(enclosing, |binder| binder.using_target_namespace(head, enclosing));
+        let Some(found) = found else {
+            // Nothing has the name, two using directives bring it, or only a type has it that it cannot mean. The
+            // lookup of a type reports each of them.
+            let ty = TypeSymbol::Named([head.clone()].into());
+            binder.as_using_directive(enclosing, |binder| binder.resolve_named_type(&ty, part_span(0)));
+            return None;
+        };
+        String::from(found)
     };
     if namespace.is_empty() && let Some(head) = name.parts.get(first) && !names_member(binder, "", head) {
         let kind = if qualifier.is_some() {
@@ -3284,7 +3298,12 @@ fn namespace_using_target(
     }
     for index in first..name.parts.len() {
         let part = &name.parts[index];
-        if binder.type_named_in(&namespace, part) {
+        let member = namespace_member_name(&namespace, part);
+        // A namespace and a type with type parameters can have one name, and without type arguments it is the
+        // namespace's. So is the name of a type that is not accessible.
+        let beside_a_namespace = binder.means_the_namespace(&namespace, part)
+            || binder.model().namespace_type(&namespace, part).is_none() && binder.names_a_namespace(&member);
+        if binder.type_named_in(&namespace, part) && !beside_a_namespace {
             let mut parts: Vec<Box<str>> = namespace
                 .split('.')
                 .filter(|part| !part.is_empty())
@@ -3304,7 +3323,6 @@ fn namespace_using_target(
             }
             return None;
         }
-        let member = namespace_member_name(&namespace, part);
         if !binder.names_a_namespace(&member) {
             binder.report(Diagnostic::new(
                 DiagnosticKind::NamespaceMemberNotFound {
@@ -3335,6 +3353,15 @@ fn type_name_after_namespace(binder: &Binder, target: &QualifiedName) -> String 
     let parts = qualified_parts(target);
     let mut namespace = String::new();
     let mut index = 0;
+    if let Some(alias) = parts.first().and_then(|part| lamella_syntax::ast::alias_qualifier(part)) {
+        let alias = alias.strip_prefix('@').unwrap_or(alias);
+        if let Some(target) = binder.visible_alias_target(alias)
+            && let Some(root) = binder.aliased_namespace(&target)
+        {
+            namespace = root;
+        }
+        index = 1;
+    }
     while index + 1 < parts.len()
         && !binder.type_named_in(&namespace, &parts[index])
         && binder.names_a_namespace(&namespace_member_name(&namespace, &parts[index]))
@@ -5245,7 +5272,27 @@ fn static_indexer_name(binder: &mut Binder, declaring: &str, parameters: &[Param
 /// Checks the declared accessibility of a static class member and its accessors
 /// (ECMA-334 4th ed 17.1.1.3, Static classes).
 fn validate_static_member_accessibility(binder: &mut Binder, declaring: &str, member: &Member) {
+    let report = |binder: &mut Binder, member, span| {
+        binder.report(Diagnostic::new(DiagnosticKind::ProtectedMemberInStaticClass { member }, span));
+    };
     let (modifiers, accessors) = match member {
+        Member::NestedType(nested) => {
+            if !(LanguageVersion::CSharp2..LanguageVersion::CSharp8).contains(&binder.language_version()) {
+                return;
+            }
+            let (modifiers, name, span, parameters): (_, _, _, &[TypeParameter]) = match nested.as_ref() {
+                NamespaceMember::Type(ty) => (&ty.modifiers, &ty.name, ty.name_span, &ty.type_parameters),
+                NamespaceMember::Enum(ty) => (&ty.modifiers, &ty.name, ty.name_span, &[]),
+                NamespaceMember::Delegate(ty) => (&ty.modifiers, &ty.name, ty.name_span, &ty.type_parameters),
+                NamespaceMember::Namespace(_) => return,
+            };
+            if modifiers.contains(&Modifier::Protected) {
+                let names = parameters.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+                let nested = quoted_type_name(name, &names);
+                report(binder, alloc::format!("{declaring}.{nested}").into(), span);
+            }
+            return;
+        }
         Member::Property { modifiers, getter, setter, .. }
         | Member::Indexer { modifiers, getter, setter, .. } => {
             (&modifiers[..], [("get", getter.as_ref()), ("set", setter.as_ref())])
@@ -5262,9 +5309,6 @@ fn validate_static_member_accessibility(binder: &mut Binder, declaring: &str, me
     if !protected && !accessors.iter().any(|(_, a)| a.is_some_and(|a| a.modifiers.contains(&Modifier::Protected))) {
         return;
     }
-    let report = |binder: &mut Binder, member, span| {
-        binder.report(Diagnostic::new(DiagnosticKind::ProtectedMemberInStaticClass { member }, span));
-    };
     let (name, span) = match member {
         Member::Field { declarators, .. } | Member::EventField { declarators, .. } => {
             let suffixes: &[&str] = if matches!(member, Member::EventField { .. }) {
@@ -7086,8 +7130,21 @@ fn check_base_class_kind(
         return false;
     }
     let static_class = binder.is_static_class(&binder.current_type_as_value());
+    // A class base must precede the interfaces (ECMA-334 2nd ed
+    // 17.1.2, Class base specification). A misplaced class still
+    // determines whether the declaration is an attribute class.
+    if !static_class && bases.len() > 1
+        && binder.model().get_by_symbol(&bases[0]).is_some_and(|info| info.kind == crate::symbols::TypeKind::Interface)
+        && let Some(index) = bases.iter().position(|base| {
+            binder.model().get_by_symbol(base).is_some_and(|info| info.kind == crate::symbols::TypeKind::Class)
+        })
+    {
+        validate_static_class_header(binder, namespace, declaration, false, &bases);
+        check_generic_attribute_base(binder, namespace, declaration, &bases, index);
+        return true;
+    }
     if !has_parameter && !static_class && !bases.iter().any(|base| binder.is_static_class(base)) {
-        return check_generic_attribute_base(binder, namespace, declaration, &bases);
+        return check_generic_attribute_base(binder, namespace, declaration, &bases, 0);
     }
     validate_static_class_header(binder, namespace, declaration, static_class, &bases);
     true
@@ -7104,11 +7161,13 @@ fn check_generic_attribute_base(
     namespace: &str,
     declaration: &TypeDecl,
     bases: &[TypeSymbol],
+    index: usize,
 ) -> bool {
-    let Some(base) = bases.first() else { return false };
+    let Some(base) = bases.get(index) else { return false };
     let model = binder.model();
     let current = binder.language_version();
-    let sealed = model.get_by_symbol(base).is_some_and(|info| info.is_sealed);
+    // A misplaced base already has the order error at its name.
+    let sealed = index == 0 && model.get_by_symbol(base).is_some_and(|info| info.is_sealed);
     if (current >= LanguageVersion::CSharp11 && !sealed)
         || model.get_by_symbol(&binder.current_type_or_error())
             .is_none_or(|owner| owner.type_parameters.is_empty())
@@ -7134,9 +7193,36 @@ fn check_generic_attribute_base(
             required: "11.0".into(),
             current,
         },
-        declaration.bases[0].span,
+        declaration.bases[index].span,
     ));
     false
+}
+
+/// A written base of a declaration and the type that it means.
+struct ResolvedBase {
+    name: Box<str>,
+    kind: crate::symbols::TypeKind,
+    is_sealed: bool,
+    span: Span,
+}
+
+/// The bases of `declaration` that are found, in the order in which they are written. An annotated base, `B?`, has its own
+/// error and is left out.
+fn resolved_bases(binder: &mut Binder, enclosing: &TypeSymbol, declaration: &TypeDecl) -> Vec<ResolvedBase> {
+    binder.in_type_header(enclosing, |binder| {
+        let mut found = Vec::new();
+        for reference in &declaration.bases {
+            if binder.is_top_level_annotation(reference) {
+                continue;
+            }
+            let ty = binder.quietly(|binder| binder.resolve_type_ref(reference)).fold_builtin();
+            let Some((kind, is_sealed)) = binder.model().get_by_symbol(&ty).map(|info| (info.kind, info.is_sealed)) else {
+                continue;
+            };
+            found.push(ResolvedBase { name: binder.short_type_display(&ty), kind, is_sealed, span: reference.span });
+        }
+        found
+    })
 }
 
 /// Check each part's written list because the merged list loses
@@ -9084,93 +9170,37 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
         && !binder.in_type_header(&enclosing, |b| check_base_class_kind(b, namespace, declaration))
         && declaration.kind == TypeKind::Class
     {
-        let written: Vec<TypeSymbol> = declaration.bases.iter().map(bind_type).collect();
-        let class_bases: Vec<TypeSymbol> = {
-            let model = binder.model();
-            written
-                .iter()
-                .filter_map(|base| model.resolve_class_base(base))
-                .collect()
-        };
-        if class_bases.len() > 1 {
+        // The checks ask about the types that the bases mean, each found once by the rules for names. Another type of the
+        // same simple name, a private one inside a library too, says nothing about them.
+        let bases = resolved_bases(binder, &enclosing, declaration);
+        let mut classes = bases.iter().filter(|base| base.kind == crate::symbols::TypeKind::Class);
+        let first = classes.next();
+        if let (Some(first), Some(second)) = (first, classes.next()) {
             binder.report(Diagnostic::new(
                 DiagnosticKind::MultipleClassBases {
                     type_name: declaration.name.clone(),
-                    first: class_bases[0].to_string().into(),
-                    second: class_bases[1].to_string().into(),
+                    first: first.name.clone(),
+                    second: second.name.clone(),
                 },
-                declaration.span,
+                second.span,
             ));
         }
-        let resolvable: Vec<TypeSymbol> = {
-            let mut kept = Vec::new();
-            for reference in &declaration.bases {
-                if binder.is_top_level_annotation(reference) {
-                    continue;
-                }
-                let symbol = bind_type(reference);
-                if !binder
-                    .resolve_named_type_quietly(&symbol, reference.span)
-                    .is_error()
-                {
-                    kept.push(symbol);
-                }
-            }
-            kept
-        };
-        let base_candidate = {
-            let model = binder.model();
-            resolvable
-                .iter()
-                .find_map(|base| model.resolve_class_base(base))
-                .or_else(|| {
-                    resolvable
-                        .iter()
-                        .find_map(|base| model.resolve_sealed_base(base))
-                })
-        };
-        if let Some(base) = &base_candidate {
-            let derives_from_sealed = binder
-                .model()
-                .get_by_symbol(base)
-                .is_some_and(|info| info.is_sealed);
-            if derives_from_sealed {
-                binder.report(Diagnostic::new(
-                    DiagnosticKind::DeriveFromSealed {
-                        derived: declaration.name.clone(),
-                        base: base.to_string().into(),
-                    },
-                    declaration.span,
-                ));
-            }
+        // A class cannot derive from a sealed type (ECMA-334 2nd ed 17.1.2.1, Base classes). A struct, an enum and a
+        // delegate are sealed as well, and one of them counts where no class is named.
+        if let Some(base) = first.or_else(|| bases.iter().find(|base| base.is_sealed)).filter(|base| base.is_sealed) {
+            binder.report(Diagnostic::new(
+                DiagnosticKind::DeriveFromSealed { derived: declaration.name.clone(), base: base.name.clone() },
+                base.span,
+            ));
         }
     }
+    // The base list of a struct and of an interface names interfaces alone (ECMA-334 2nd ed 18.1.2, Struct interfaces, and
+    // 20.1.2, Base interfaces). A base that is not found has its own error.
     if matches!(declaration.kind, TypeKind::Struct | TypeKind::Interface) {
-        let mut written: Vec<TypeSymbol> = Vec::new();
-        for reference in &declaration.bases {
-            if !binder.is_top_level_annotation(reference) {
-                written.push(bind_type(reference));
+        for base in resolved_bases(binder, &enclosing, declaration) {
+            if base.kind != crate::symbols::TypeKind::Interface {
+                binder.report(Diagnostic::new(DiagnosticKind::BaseTypeNotInterface { base: base.name }, base.span));
             }
-        }
-        let offenders: Vec<TypeSymbol> = {
-            let model = binder.model();
-            written
-                .iter()
-                .filter(|base| {
-                    model.get_by_symbol(base).is_some_and(|info| {
-                        info.kind != crate::symbols::TypeKind::Interface
-                    })
-                })
-                .cloned()
-                .collect()
-        };
-        for base in offenders {
-            binder.report(Diagnostic::new(
-                DiagnosticKind::BaseTypeNotInterface {
-                    base: base.to_string().into(),
-                },
-                declaration.span,
-            ));
         }
     }
     if declaration.kind == TypeKind::Class && !declaration.modifiers.contains(&Modifier::Abstract) {
@@ -9178,8 +9208,8 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
             if let Member::Method {
                 modifiers,
                 name,
+                name_span,
                 parameters,
-                span,
                 ..
             } = member
                 && modifiers.contains(&Modifier::Abstract)
@@ -9190,7 +9220,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                         member: method_signature(&declaration.name, name, parameters),
                         type_name: declaration.name.clone(),
                     },
-                    *span,
+                    *name_span,
                 ));
             }
         }
@@ -10880,7 +10910,7 @@ fn receiver_default_error(
 /// The rules of a default's VALUE, asked of `bound`, the default `expr` as
 /// [`Binder::bind_parameter_default`] bound it for a parameter of type `declared`, when its binding drew no error:
 /// the C# 10 gate for an interpolated string in it ([`Binder::gate_constant_interpolated_strings`]), CS1736 for a
-/// value that is not constant (at the value), and the conversion rules (at the parameter).
+/// value that is not constant (at the value), and the conversion rules (at the parameter's name).
 pub(crate) fn check_default_value(
     binder: &mut Binder,
     parameter: &Parameter,
@@ -10897,9 +10927,7 @@ pub(crate) fn check_default_value(
     if let Some(kind) = binder.parameter_default_problem(bound, &parameter.name, declared) {
         let span = match kind {
             DiagnosticKind::DefaultValueNotConstant { .. } => expr.span,
-            DiagnosticKind::DefaultValueNullableNotSimple { .. }
-                if crate::bound::target_typed_creation(expr) => parameter.name_span,
-            _ => parameter.span,
+            _ => parameter.name_span,
         };
         binder.report(Diagnostic::new(kind, span));
     }

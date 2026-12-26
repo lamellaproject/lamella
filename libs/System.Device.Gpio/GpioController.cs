@@ -7,11 +7,10 @@ namespace System.Device.Gpio
         private GpioDriver _driver;
         private readonly GpioPin[] _pins;
 
-        private readonly byte[] _states;
+        private readonly bool[] _open;
         private readonly byte[] _levels;
-        private const byte Closed = 0;
-        private const byte Open = 1;
-        private const byte Drives = 2;
+
+        private readonly bool[] _outputs;
 
         /// <summary>Creates a controller over the board's GPIO driver.</summary>
         /// <exception cref="System.PlatformNotSupportedException">The program was built for no
@@ -38,8 +37,9 @@ namespace System.Device.Gpio
             _driver = driver;
             if ((object)driver != null)
             {
-                _states = new byte[driver.PinCount];
+                _open = new bool[driver.PinCount];
                 _levels = new byte[driver.PinCount];
+                _outputs = (object)driver.Outputs != null ? driver.Outputs : new bool[driver.PinCount];
                 _pins = new GpioPin[driver.PinCount];
             }
         }
@@ -77,11 +77,11 @@ namespace System.Device.Gpio
             if (!IsPinOpen(pinNumber))
             {
                 OpenPinCore(pinNumber);
-                if (pinNumber < 0 || pinNumber >= _states.Length)
+                if (pinNumber < 0 || pinNumber >= _open.Length)
                 {
                     throw new System.ArgumentOutOfRangeException("pinNumber", "This controller has no such pin.");
                 }
-                _states[pinNumber] = Open;
+                _open[pinNumber] = true;
             }
             GpioPin pin = _pins[pinNumber];
             if ((object)pin == null)
@@ -93,6 +93,8 @@ namespace System.Device.Gpio
         }
 
         /// <summary>Opens a pin and sets it to a specific mode.</summary>
+        /// <remarks>A pin of an I2C or SPI bus leaves the bus when a program sets it to a mode, and closing the pin does not
+        /// give it back.</remarks>
         public GpioPin OpenPin(int pinNumber, PinMode mode)
         {
             GpioPin pin = OpenPin(pinNumber);
@@ -103,6 +105,8 @@ namespace System.Device.Gpio
         /// <summary>Opens a pin and sets its mode. An output drives <paramref name="initialValue"/> from the start and does
         /// not pass through the other level. A pin that is no output keeps the value, and drives it when it becomes
         /// one.</summary>
+        /// <remarks>A pin of an I2C or SPI bus leaves the bus when a program sets it to a mode, and closing the pin does not
+        /// give it back.</remarks>
         public GpioPin OpenPin(int pinNumber, PinMode mode, PinValue initialValue)
         {
             GpioPin pin = OpenPin(pinNumber);
@@ -115,7 +119,7 @@ namespace System.Device.Gpio
         public virtual bool IsPinOpen(int pinNumber)
         {
             CheckDriverValid();
-            return pinNumber >= 0 && pinNumber < _states.Length && _states[pinNumber] != Closed;
+            return pinNumber >= 0 && pinNumber < _open.Length && _open[pinNumber];
         }
 
         /// <summary>Closes an open pin.</summary>
@@ -124,7 +128,8 @@ namespace System.Device.Gpio
         {
             CheckOpen(pinNumber, "Can not close pin ");
             ClosePinCore(pinNumber);
-            _states[pinNumber] = Closed;
+            _outputs[pinNumber] = false;
+            _open[pinNumber] = false;
             _levels[pinNumber] = 0;
             _pins[pinNumber] = null;
         }
@@ -148,6 +153,8 @@ namespace System.Device.Gpio
 
         /// <summary>Sets the mode of a pin. A pin that becomes an output drives the value that the program gave it last from
         /// the start.</summary>
+        /// <remarks>A pin of an I2C or SPI bus leaves the bus when a program sets it to a mode, and closing the pin does not
+        /// give it back.</remarks>
         /// <exception cref="System.InvalidOperationException">The pin is not open, or it does not support
         /// <paramref name="mode"/>.</exception>
         public virtual void SetPinMode(int pinNumber, PinMode mode)
@@ -159,10 +166,10 @@ namespace System.Device.Gpio
                 throw new System.InvalidOperationException(refusal + ModeName(mode) + ".");
             }
             int level = _levels[pinNumber];
-            _states[pinNumber] = Open;
+            _outputs[pinNumber] = false;
             if (level == 0) _driver.SetPinMode(pinNumber, mode);
             else _driver.SetPinMode(pinNumber, mode, level == 1 ? PinValue.Low : PinValue.High);
-            if (mode == PinMode.Output) _states[pinNumber] = Drives;
+            _outputs[pinNumber] = false;
         }
 
         private static string ModeName(PinMode mode)
@@ -207,8 +214,16 @@ namespace System.Device.Gpio
         {
             CheckOpen(pinNumber, "Can not write to pin ");
             _levels[pinNumber] = (byte)(value.Bit + 1);
-            if (_states[pinNumber] != Drives && _driver.GetPinMode(pinNumber) != PinMode.Output) return;
+            if (!_outputs[pinNumber] && !IsOutput(pinNumber)) return;
             _driver.Write(pinNumber, value);
+        }
+
+        private bool IsOutput(int pinNumber)
+        {
+            _outputs[pinNumber] = (object)_outputs == (object)_driver.Outputs;
+            if (_driver.GetPinMode(pinNumber) == PinMode.Output) return true;
+            _outputs[pinNumber] = false;
+            return false;
         }
 
         /// <summary>Toggles the current value of a pin.</summary>
@@ -221,6 +236,8 @@ namespace System.Device.Gpio
 
         /// <summary>Adds a callback that is invoked when <paramref name="pinNumber"/> has an event
         /// of type <paramref name="eventTypes"/>.</summary>
+        /// <remarks>The callbacks of all pins run one after the other on one background thread, so a callback that
+        /// waits holds up the others.</remarks>
         /// <exception cref="System.InvalidOperationException">The pin is not open.</exception>
         public virtual void RegisterCallbackForPinValueChangedEvent(
             int pinNumber, PinEventTypes eventTypes, PinChangeEventHandler callback)
@@ -253,12 +270,13 @@ namespace System.Device.Gpio
         {
             if (disposing && (object)_driver != null)
             {
-                for (int pin = 0; pin < _states.Length; pin = pin + 1)
+                for (int pin = 0; pin < _open.Length; pin = pin + 1)
                 {
-                    if (_states[pin] != Closed)
+                    if (_open[pin])
                     {
                         ClosePinCore(pin);
-                        _states[pin] = Closed;
+                        _outputs[pin] = false;
+                        _open[pin] = false;
                         _pins[pin] = null;
                     }
                 }

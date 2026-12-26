@@ -33,6 +33,18 @@ namespace System
         }
 #endif
 
+#if LAMELLA_SURFACE_NETFX_4_5
+        /// <summary>The number of the thread that asks, which is <c>Thread.CurrentThread.ManagedThreadId</c>.</summary>
+        public static int CurrentManagedThreadId
+        {
+#if LAMELLA_SURFACE_THREADS
+            get { return System.Threading.Thread.CurrentThread.ManagedThreadId; }
+#else
+            get { return 1; }
+#endif
+        }
+#endif
+
         [Lamella.Runtime.RuntimeProvided]
         [Lamella.Runtime.IntendedDefault]
         public static string GetEnvironmentVariable(string variable) { return null; }

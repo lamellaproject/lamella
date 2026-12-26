@@ -12,7 +12,7 @@ namespace Lamella.Hardware
     /// with <see cref="Configure"/> when another device's were applied last, asserting its chip
     /// select, the transfer, and releasing the select. Code that drives this driver directly can
     /// take the same lock to keep the bus's devices off it meanwhile: another thread's transfer
-    /// waits, and a pin-change callback's throws.</remarks>
+    /// waits.</remarks>
     internal abstract class SpiDriver : System.IDisposable
     {
         internal SpiDevice ConfiguredFor;
@@ -23,10 +23,10 @@ namespace Lamella.Hardware
         /// the chip's initialization sequence. Settings outside the chip's envelope (an
         /// unreachable clock, an unsupported word length or bit order) are rejected loudly here
         /// rather than silently degraded.</summary>
-        /// <remarks>The line is -1 or one of the <see cref="ChipSelectCount"/> lines of the bus:
-        /// <see cref="System.Device.Spi.SpiDevice"/> refuses any other before it calls this. A
-        /// driver may be configured again for another device's settings at any time, and the select
-        /// a previous configuration claimed stays idle.</remarks>
+        /// <remarks>The line is -1 or one of the <see cref="ChipSelectCount"/> lines of the bus, and
+        /// the mode is one of the four: <see cref="System.Device.Spi.SpiDevice"/> refuses any other
+        /// before it calls this. A driver may be configured again for another device's settings at any
+        /// time, and the select a previous configuration claimed stays idle.</remarks>
         public abstract void Configure(SpiConnectionSettings settings);
 
         /// <summary>How many chip selects the bus has: <see cref="SpiConnectionSettings.ChipSelectLine"/>

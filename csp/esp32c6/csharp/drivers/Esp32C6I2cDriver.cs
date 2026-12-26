@@ -27,6 +27,10 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
 
     const int StillLooks = 16;
     const uint ClockHighLimitUs = 50;
+    const int Nobody = 0;
+    const int ADevice = 1;
+    const int AController = 2;
+    const int Unknown = 3;
     const int TimerReadings = 1000;
     const int TimerPolls = 100;
     const uint LongestLimit = 23;
@@ -85,6 +89,7 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
     }
 
     bool _fast;
+    bool _othersBus;
 
     static void Route(uint pin, uint signal)
     {
@@ -113,6 +118,7 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
         Mmio.Write32(_binding.PcrConf, Esp32c6PcrLayout.I2C_CONF_CLK_EN | Esp32c6PcrLayout.I2C_CONF_RST_EN);
         Mmio.Write32(_binding.PcrConf, Esp32c6PcrLayout.I2C_CONF_CLK_EN);
         if (clear) ClearBus();
+        else _othersBus = true;
         Program();
     }
 
@@ -145,7 +151,9 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
     void ClearBus()
     {
         uint start = Now();
-        if (!IsHeld(start)) return;
+        int who = Watch(start);
+        if (who != Unknown) _othersBus = who == AController;
+        if (who != ADevice) return;
         uint sda = 1u << (int)_binding.Sda;
         uint scl = 1u << (int)_binding.Scl;
         uint matrix = Esp32c6Instances.GPIO_BASE;
@@ -162,6 +170,7 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
             Mmio.Write32(pull, scl);
             Pause();
             Mmio.Write32(pull, sda);
+            Pause();
             Mmio.Write32(release, scl);
             clocking = AwaitClock(start);
             Pause();
@@ -173,23 +182,35 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
         Mmio.Write32(matrix + Esp32c6GpioLayout.ENABLE_W1TC_OFF, sda | scl);
     }
 
-    bool IsHeld(uint start)
+    int Watch(uint start)
     {
+        bool sda = IsHigh(_binding.Sda);
+        bool scl = IsHigh(_binding.Scl);
+        bool moved = false;
+        int still = 0;
         uint since = start;
-        for (int still = 0; ; still++)
+        while (true)
         {
             uint now = Now();
-            if (still == 1) since = now;
-            if (IsHigh(_binding.Sda)) return false;
-            if (!IsHigh(_binding.Scl))
+            if (still == 0) since = now;
+            bool sdaNow = IsHigh(_binding.Sda);
+            bool sclNow = IsHigh(_binding.Scl);
+            if (sdaNow != sda || sclNow != scl)
             {
-                if (now - start > ClearLimitUs * Esp32c6SystimerLayout.TICKS_PER_US) return false;
-                still = -1;
+                sda = sdaNow;
+                scl = sclNow;
+                moved = true;
+                still = 0;
             }
-            else if (still >= StillLooks && now - since > ClockHighLimitUs * Esp32c6SystimerLayout.TICKS_PER_US)
+            else if (scl)
             {
-                return true;
+                still++;
+                if (still >= StillLooks && now - since > ClockHighLimitUs * Esp32c6SystimerLayout.TICKS_PER_US)
+                {
+                    return sda ? Nobody : ADevice;
+                }
             }
+            if (now - start > ClearLimitUs * Esp32c6SystimerLayout.TICKS_PER_US) return moved ? AController : Unknown;
         }
     }
 
@@ -249,10 +270,10 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
 
     int Address(int address, bool read, bool last)
     {
-        if (!IsHigh(_binding.Sda))
+        if (_othersBus || !IsHigh(_binding.Sda))
         {
             Restart(true);
-            if (!IsHigh(_binding.Sda)) return TimedOut;
+            if (_othersBus || !IsHigh(_binding.Sda)) return TimedOut;
         }
         ClearMemories();
         return SendAddress(address, read, last, false);
@@ -361,6 +382,7 @@ internal sealed class Esp32C6I2cDriver : I2cDriver
                 return TimedOut;
             }
         }
+        if ((Mmio.Read32(_intRaw) & Esp32c6I2cLayout.INT_RAW_ARBITRATION_LOST) != 0u) Restart(false);
         return nack;
     }
 

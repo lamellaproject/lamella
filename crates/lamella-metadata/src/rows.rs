@@ -134,26 +134,28 @@ fn row_size(table_number: u8, header: &TablesHeader) -> Option<usize> {
 #[derive(Debug, Clone, Copy)]
 pub struct Tables<'a> {
     header: TablesHeader<'a>,
-    starts: [usize; 64],
-    sizes: [usize; 64],
+    starts: [u32; 64],
+    sizes: [u8; 64],
 }
 
 impl<'a> Tables<'a> {
     /// Computes the row size and start offset of every present table. Errors if a
     /// present table has no known layout.
     pub fn new(header: TablesHeader<'a>) -> Result<Tables<'a>, TableError> {
-        let mut sizes = [0usize; 64];
-        let mut starts = [0usize; 64];
-        let mut offset = 0usize;
+        let mut sizes = [0u8; 64];
+        let mut starts = [0u32; 64];
+        let mut offset = 0u32;
         for table_number in 0u8..64 {
             let count = header.row_count(table_number);
             if count == 0 {
                 continue;
             }
             let size = row_size(table_number, &header).ok_or(TableError::Truncated)?;
+            let size = u8::try_from(size).map_err(|_| TableError::Truncated)?;
             sizes[table_number as usize] = size;
             starts[table_number as usize] = offset;
-            offset += size * count as usize;
+            let end = count.checked_mul(u32::from(size)).and_then(|taken| offset.checked_add(taken));
+            offset = end.ok_or(TableError::Truncated)?;
         }
         Ok(Tables {
             header,
@@ -180,8 +182,8 @@ impl<'a> Tables<'a> {
         if index == 0 || index > self.header.row_count(table_number) {
             return None;
         }
-        let size = self.sizes[table_number as usize];
-        let start = self.starts[table_number as usize] + (index as usize - 1) * size;
+        let size = usize::from(self.sizes[table_number as usize]);
+        let start = self.starts[table_number as usize] as usize + (index as usize - 1) * size;
         let bytes = self.header.rows_data().get(start..start + size)?;
         Some(Row {
             bytes,

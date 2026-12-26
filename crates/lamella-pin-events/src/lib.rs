@@ -16,17 +16,15 @@ pub struct PinEvent {
     pub level: bool,
 }
 
-/// The most events one drain takes before letting the program run again.
+/// How many events a runtime hands to their callbacks before it asks the queue whether it has lost any
+/// ([`PinEventQueue::drain_overflowed`]), where the queue does not run empty before that.
 ///
-/// A drain that ran until the queue was empty would be unbounded in the one case that matters: a
-/// line bouncing faster than managed code retires an event refills the queue behind the drain, and
-/// the program that registered the handler never runs again. Bounding the batch makes a saturated
-/// line degrade into a program that runs SLOWLY rather than one that stops, and the events not taken
-/// this time are still queued -- they are the next batch and not a loss.
+/// A line that never rests keeps the queue filled. A runtime that asked only once the queue is empty would then never
+/// tell the program that events are lost.
 ///
-/// It belongs here rather than with the storage because it is a rule about ordering and fairness,
-/// which is what this crate owns; a host that kept its own bound would be the second copy of it.
-pub const MAX_EVENTS_PER_DRAIN: usize = 16;
+/// It belongs here rather than with the storage because it is a rule about the queue, which is what this crate owns; a
+/// host that kept its own would be the second copy of it.
+pub const EVENTS_PER_REPORT: usize = 16;
 
 /// A fixed-capacity queue of pin events, filled from interrupt context and drained by whoever runs
 /// managed code.

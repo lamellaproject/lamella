@@ -286,7 +286,7 @@ pub fn live_intervals(func: &Function, live: &Liveness) -> Vec<Interval> {
                 Inst::WriteInt { value } => {
                     mark(&mut lo, &mut hi, &mut defined, *value, ip);
                 }
-                Inst::StringLiteral { .. } => {}
+                Inst::StringLiteral { .. } | Inst::DataAddr { .. } => {}
                 Inst::StringEquals { lhs, rhs } | Inst::StringConcat { lhs, rhs } => {
                     mark(&mut lo, &mut hi, &mut defined, *lhs, ip);
                     mark(&mut lo, &mut hi, &mut defined, *rhs, ip);
@@ -817,7 +817,7 @@ pub(crate) fn each_inst_use(inst: &Inst, mut f: impl FnMut(ValueId)) {
         Inst::CopyStruct { src } => f(*src),
         Inst::SemihostWrite { .. } => {}
         Inst::WriteInt { value } => f(*value),
-        Inst::StringLiteral { .. } => {}
+        Inst::StringLiteral { .. } | Inst::DataAddr { .. } => {}
         Inst::StringEquals { lhs, rhs } | Inst::StringConcat { lhs, rhs } => {
             f(*lhs);
             f(*rhs);

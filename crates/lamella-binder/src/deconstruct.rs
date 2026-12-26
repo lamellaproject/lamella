@@ -103,6 +103,11 @@ struct ElementBinding {
     fails: bool,
     /// The errors of the conversions to the targets' types. Nothing converts where the types are not all known.
     conversions: Vec<Diagnostic>,
+    /// A tuple has a type of its own only when every element has one
+    /// (ECMA-334 7th ed 12.8.6, Tuple expressions). Keep errors about
+    /// the original type arguments separate from conversion errors.
+    untyped: bool,
+    static_arguments: Vec<Diagnostic>,
 }
 
 /// What an element's value can meet between its evaluation and its assignment.
@@ -453,7 +458,11 @@ impl Binder {
     ) -> Destination {
         match target {
             DeconstructionTarget::Discard { ty, span } => Destination::Discard {
-                ty: ty.as_ref().map(|ty| self.resolve_type_ref(ty)),
+                ty: ty.as_ref().map(|ty| {
+                    let declared = self.resolve_type_ref(ty);
+                    self.check_static_local(ty, &declared);
+                    declared
+                }),
                 span: *span,
             },
             DeconstructionTarget::Declaration { ty, name, name_span, span } => {
@@ -872,14 +881,20 @@ impl Binder {
         written: &'a [TupleElementExpr],
         binding: &mut ElementBinding,
     ) -> Vec<Element<'a>> {
-        destinations
+        let elements = destinations
             .iter()
             .zip(written)
             .enumerate()
             .map(|(index, (destination, element))| {
                 self.bind_element(destination, &element.value, index, written.len(), binding)
             })
-            .collect()
+            .collect();
+        if !binding.untyped {
+            for error in binding.static_arguments.drain(..) {
+                self.report(error);
+            }
+        }
+        elements
     }
 
     /// Reports each element name that a tuple may not have (ECMA-334 7th ed 8.3.11, Tuple types). The names belong to the
@@ -912,7 +927,12 @@ impl Binder {
             Destination::Nested { targets, .. } => {
                 if let Some(elements) = tuple_elements(written, targets.len()) {
                     self.report_tuple_element_names(elements);
-                    return Element::Tuple(self.bind_elements(targets, elements, binding));
+                    let mut nested = ElementBinding::default();
+                    let values = self.bind_elements(targets, elements, &mut nested);
+                    binding.fails |= nested.fails;
+                    binding.conversions.extend(nested.conversions);
+                    binding.untyped |= nested.untyped;
+                    return Element::Tuple(values);
                 }
                 let typeless = DiagnosticKind::DeconstructedValueHasNoType;
                 let before = self.diagnostic_count();
@@ -951,6 +971,9 @@ impl Binder {
             self.report(Diagnostic::new(DiagnosticKind::TypeUsedAsValue { type_name }, written.span));
             return Some(error_expr());
         }
+        if let Some(error) = self.static_tuple_element_error(&value.ty, written.span) {
+            self.report(error);
+        }
         Some(if self.fits_in_a_tuple(&value, written.span, index, count) { value } else { error_expr() })
     }
 
@@ -971,9 +994,20 @@ impl Binder {
         if !of_another_shape
             && let Some(value) = self.bind_target_typed(written, ty)
         {
+            binding.untyped |= !Self::target_typed_element_has_type(&value, written);
+            if let Some(error) = self.static_tuple_element_error(ty, written.span) {
+                self.report(error);
+            }
             return value;
         }
         let value = self.bind_convertible(written);
+        binding.untyped |= !self.tuple_source_has_type(&value);
+        let original = self.static_tuple_element_error(&value.ty, written.span);
+        if let Some(target) = self.static_tuple_element_error(ty, written.span) {
+            self.report(original.unwrap_or(target));
+        } else if let Some(error) = original {
+            binding.static_arguments.push(error);
+        }
         if !self.fits_in_a_tuple(&value, written.span, index, count) {
             return error_expr();
         }

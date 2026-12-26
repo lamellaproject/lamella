@@ -3040,6 +3040,7 @@ mod tests {
                 },
                 pinned,
                 &mut answers,
+                (),
             );
             assert!(
                 ran,
@@ -3417,6 +3418,7 @@ mod tests {
                 },
                 &[],
                 &mut answers,
+                (),
             );
             assert!(!ran, "a bitmap short of the region must refuse");
             assert_eq!(bytes, before, "a refusal must not have moved anything");

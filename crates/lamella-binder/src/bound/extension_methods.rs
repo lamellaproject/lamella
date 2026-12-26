@@ -319,12 +319,7 @@ impl Binder {
     /// Only an applicable method ends the search (C# 3.0 spec, 7.5.5.2,
     /// Extension method invocations).
     pub(super) fn extension_scopes(&self, name: &str) -> Vec<ExtensionTier> {
-        let current = self.current_namespace().or_else(|| {
-            self.imported_namespaces.iter().rev().find_map(|entry| match entry {
-                NamespaceScope::Enclosing(namespace) => Some(namespace.clone()),
-                NamespaceScope::Import { .. } => None,
-            })
-        });
+        let current = self.current_namespace().or_else(|| self.lookup_declaration().map(Box::from));
         let mut namespace = current.as_deref().unwrap_or("");
         let mut tiers = Vec::new();
         loop {

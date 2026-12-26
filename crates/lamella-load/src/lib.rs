@@ -102,7 +102,7 @@ use lamella_cil_runtime::intrinsics::{
     marshal_read_int32, marshal_read_int64, marshal_write_byte, marshal_write_int16,
     marshal_write_int32, marshal_write_int64, marshal_size_of,
     intptr_from_raw_value, intptr_size, intptr_to_raw_value,
-    mmio_read32, mmio_write32, mmio_read8, mmio_write8, mmio_read16, mmio_write16,
+    mmio_read32, mmio_write32, mmio_read8, mmio_write8, mmio_read16, mmio_write16, pin_callback_thread,
     value_type_equals, value_type_get_hash_code,
 };
 #[cfg(feature = "board-buses")]
@@ -203,6 +203,9 @@ use lamella_cil_runtime::{
 };
 
 pub mod monomorphize;
+mod settle;
+#[cfg(feature = "generics")]
+mod zeros;
 #[cfg(feature = "reflection")]
 mod reflected_library;
 #[cfg(feature = "reflection")]
@@ -894,8 +897,15 @@ pub fn load<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Program, LoadError> {
         false,
     );
     let entry = entry.ok_or(LoadError::EntryHasNoBody)?;
+    settle_alone(&mut module, assembly);
     module.freeze();
     Ok(Program { module, entry })
+}
+
+/// Settles the calls of a module that holds `assembly` alone ([`settle::settle`]).
+fn settle_alone(module: &mut Module, assembly: &Assembly<'_>) {
+    let alone = [monomorphize::DefinitionSource { assembly: *assembly, asm: 0, type_offset: Some(0) }];
+    let _ = settle::settle(module, &alone, &[], &[], None, None);
 }
 
 /// [`load`] WITHOUT the final freeze -- the bake pipeline's entry: the reachability trim
@@ -924,6 +934,7 @@ pub fn load_unfrozen<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Program, Loa
         false,
     );
     let entry = entry.ok_or(LoadError::EntryHasNoBody)?;
+    settle_alone(&mut module, assembly);
     Ok(Program { module, entry })
 }
 
@@ -956,19 +967,19 @@ pub fn load_library<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Module, LoadE
         &mut heirs,
         &[],
     );
+    let sources = [monomorphize::DefinitionSource {
+        assembly: assembly.clone(),
+        asm: 0,
+        type_offset: Some(type_offset),
+    }];
+    #[cfg_attr(not(feature = "generics"), allow(unused_mut))]
+    let (mut constructed, mut sites) = (Vec::new(), Vec::new());
     #[cfg(feature = "generics")]
     {
         let plan = monomorphize::collect_instantiations(assembly, &[]);
         if !plan.is_empty() {
-            let sources = [monomorphize::DefinitionSource {
-                assembly: assembly.clone(),
-                asm: 0,
-                type_offset: Some(type_offset),
-            }];
             let lowering = monomorphize::monomorphize(
                 &mut module,
-                assembly,
-                0,
                 &sources,
                 &type_index,
                 &field_index,
@@ -978,11 +989,15 @@ pub fn load_library<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Module, LoadE
                 None,
             );
             relink_generic_base_heirs(&mut module, &heirs, &lowering);
-            monomorphize::name_unlowered_sites(&mut module, &sources, 0, &lowering);
+            monomorphize::name_unlowered_sites(&mut module, &sources, &lowering);
+            (constructed, sites) = (lowering.constructed, lowering.member_sites);
         }
     }
     #[cfg(not(feature = "generics"))]
-    let _ = (&heirs, type_offset);
+    let _ = &heirs;
+    let _ = settle::settle(&mut module, &sources, &constructed, &sites, None, None);
+    #[cfg(feature = "generics")]
+    zeros::fill(&mut module, &sources, &constructed);
     module.freeze();
     Ok(module)
 }
@@ -1012,6 +1027,7 @@ pub fn load_bootstrap<'pe>(assembly: &Assembly<'pe>) -> (Module, NameIndex, Type
         &mut field_index,
         false,
     );
+    settle_alone(&mut module, assembly);
     module.freeze();
     (module, index, type_index)
 }
@@ -1063,16 +1079,16 @@ pub fn load_bootstrap_with_corlib<'c, 'b>(
         &mut field_index,
         true,
     );
+    let sources = [
+        monomorphize::DefinitionSource { assembly: *bootstrap, asm: 1, type_offset: Some(bootstrap_offset) },
+        monomorphize::DefinitionSource { assembly: *corlib, asm: LAZY_CORLIB_ASM, type_offset: Some(0) },
+    ];
+    #[cfg(not(feature = "generics"))]
+    let (constructed, sites) = (Vec::new(), Vec::new());
     #[cfg(feature = "generics")]
-    {
-        let sources = [
-            monomorphize::DefinitionSource { assembly: *bootstrap, asm: 1, type_offset: Some(bootstrap_offset) },
-            monomorphize::DefinitionSource { assembly: *corlib, asm: LAZY_CORLIB_ASM, type_offset: Some(0) },
-        ];
+    let (constructed, sites) = {
         let lowering = monomorphize::monomorphize_with_reference_plans(
             &mut module,
-            bootstrap,
-            1,
             &sources,
             &type_index,
             &field_index,
@@ -1084,10 +1100,14 @@ pub fn load_bootstrap_with_corlib<'c, 'b>(
         );
         relink_generic_base_heirs(&mut module, &heirs, &lowering);
         rebind_relinked_field_refs(&mut module, &heirs, &sources, &mut field_index);
-        monomorphize::name_unlowered_sites(&mut module, &sources, 1, &lowering);
-    }
+        monomorphize::name_unlowered_sites(&mut module, &sources, &lowering);
+        (lowering.constructed, lowering.member_sites)
+    };
     #[cfg(not(feature = "generics"))]
-    let _ = (&heirs, bootstrap_offset);
+    let _ = &heirs;
+    let _ = settle::settle(&mut module, &sources, &constructed, &sites, None, None);
+    #[cfg(feature = "generics")]
+    zeros::fill(&mut module, &sources, &constructed);
     module.freeze();
     (module, index, type_index, instantiations)
 }
@@ -1214,15 +1234,15 @@ pub struct DeltaContext {
     /// this one is filled from the slots the module actually bound, which is the only place a
     /// delta's own declared-type fields appear.
     instance_field_index: BTreeMap<String, u32>,
-    /// The interface members the submissions so far call, and the bodies their types answer them with.
-    overrides: SessionOverrides,
+    /// The virtual generic methods that the submissions' types declare.
+    #[cfg(feature = "generics")]
+    generic_methods: SessionGenericMethods,
     /// The closed generic types the session has made.
     instantiations: monomorphize::SessionInstantiations,
     /// On the lazy tier, what of the class library the session has brought in for generics already.
     #[cfg(feature = "generics")]
     planned: PlannedLibrary,
-    /// The submissions that declare a generic type, newest first.
-    #[cfg(feature = "generics")]
+    /// The submissions that a later one can reach, newest first.
     held: Vec<HeldSubmission>,
     /// The assembly id the NEXT submission delta loads under. Starts at [`FIRST_DELTA_ASM`] (one
     /// past the bootstrap's asm 0) and advances per [`load_delta`], so every delta gets a DISTINCT
@@ -1231,9 +1251,10 @@ pub struct DeltaContext {
     next_delta_asm: u8,
 }
 
-/// A submission that declares a generic type, held whole because a later one can close the type over arguments of its
-/// own: a body copied for `Box<int>` is copied out of the assembly that declares `Box<T>`. No other submission is held.
-#[cfg(feature = "generics")]
+/// A submission that declares a type or a method for later ones, held whole ([`outlives_its_run`]). A later one can close
+/// a generic type over arguments of its own: a body copied for `Box<int>` is copied out of the assembly that declares
+/// `Box<T>`. And it can derive from a class, implement an interface or call either, and which method answers a call is
+/// settled by what all the classes of the line declare ([`settle`]).
 struct HeldSubmission {
     asm: u8,
     /// The module's type that its first `TypeDef` row is.
@@ -1250,47 +1271,100 @@ struct HeldSubmission {
 struct PlannedLibrary {
     methods: BTreeSet<u32>,
     types: BTreeSet<u32>,
+    seeded: Seeded,
+}
+
+/// What the lowering will copy out of a class library that is brought in member by member, for the walk that brings in what the
+/// copies call: a copy has every token of its original that does not depend on the type arguments.
+#[derive(Default)]
+struct Seeds {
+    /// The full names of the generic types' definitions.
+    definitions: Vec<String>,
+    /// The generic methods, by their `MethodDef` rows.
+    methods: Vec<u32>,
+    /// The primitive types among the type arguments, by their names in `System`.
+    arguments: Vec<String>,
+}
+
+impl Seeds {
+    #[cfg(feature = "generics")]
+    fn is_empty(&self) -> bool {
+        self.definitions.is_empty() && self.methods.is_empty() && self.arguments.is_empty()
+    }
+}
+
+/// The seeds that a walk has had.
+#[cfg(feature = "generics")]
+#[derive(Default)]
+struct Seeded {
     definitions: BTreeSet<String>,
+    methods: BTreeSet<u32>,
     arguments: BTreeSet<String>,
 }
 
 #[cfg(feature = "generics")]
-impl PlannedLibrary {
-    /// The definitions of `sets`, and the primitive type arguments, that the walk has not had yet; from now on it has.
-    fn fresh_seeds(&mut self, sets: &[&[monomorphize::Instantiation]]) -> (Vec<String>, Vec<String>) {
-        let mut definitions = definitions_of(sets);
-        definitions.retain(|definition| self.definitions.insert(definition.clone()));
-        let mut arguments = boxed_arguments_of(sets);
-        arguments.retain(|argument| self.arguments.insert(argument.clone()));
-        (definitions, arguments)
+impl Seeded {
+    /// Where the class library stands among the assemblies of a walk, behind the program.
+    const LIBRARY: usize = 1;
+
+    /// What `sets` need of the library that the walk has not had yet; from now on it has.
+    fn fresh(&mut self, sets: &[&monomorphize::Reached]) -> Seeds {
+        use lamella_generics::TypeArg;
+        let mut seeds = Seeds::default();
+        for reached in sets {
+            for wanted in &reached.types {
+                if self.definitions.insert(wanted.definition.clone()) {
+                    seeds.definitions.push(wanted.definition.clone());
+                }
+            }
+            let own = reached.methods.iter().filter(|method| method.owner == Self::LIBRARY);
+            seeds.methods.extend(own.map(|method| method.rid).filter(|&row| self.methods.insert(row)));
+            let of_types = reached.types.iter().flat_map(|wanted| &wanted.arguments);
+            let named = of_types.map(monomorphize::primitive_display_name).map(String::from);
+            let of_methods = reached.methods.iter().flat_map(|method| method.type_arguments.iter().chain(&method.arguments));
+            let primitive = of_methods.filter(|argument| matches!(argument, TypeArg::Primitive(_))).map(TypeArg::name);
+            let primitive = primitive.filter_map(|name| name.strip_prefix("System.").map(String::from));
+            for name in named.chain(primitive).filter(|name| !name.is_empty()) {
+                if self.arguments.insert(name.clone()) {
+                    seeds.arguments.push(name);
+                }
+            }
+        }
+        seeds.definitions.sort_unstable();
+        seeds.arguments.sort_unstable();
+        seeds
     }
 }
 
-/// What the submissions of a session leave for later ones where a type implements an interface member explicitly.
-///
-/// [`bind_explicit_overrides`] records such a body for each call site that names the member. The metadata that names the
-/// site and the metadata that names the body can be two submissions', and neither is held once its own is loaded.
-///
-/// An ordinary method that implements a member is not here. A call reaches it by its signature, from the class of the
-/// object up, and a later class can override it.
-#[derive(Default)]
-struct SessionOverrides {
-    /// Every interface a submission has declared or called a member of.
-    interfaces: BTreeSet<TypeId>,
-    /// The submissions' call sites of each interface member, by the interface and the member's signature.
-    sites: BTreeMap<(TypeId, String), Vec<(u8, Token)>>,
-    /// The explicit body each type the submissions declared answers such a member with, its own or one it inherits.
-    bodies: BTreeMap<(TypeId, String), BTreeMap<TypeId, MethodId>>,
-    /// Each declared class that derives from another class, with the interfaces it lists itself. It can inherit a body
-    /// that a session brings in only when a later submission calls the member.
-    derived: BTreeMap<TypeId, Vec<TypeId>>,
-    /// The virtual generic methods that each constructed type has from its definition, where it has any. The type's own
-    /// tables lack them, because such a method has no body until a call names its type arguments.
-    #[cfg(feature = "generics")]
-    generic_methods: BTreeMap<TypeId, Vec<GenericMethod>>,
+/// Whether a later submission can reach something that `submission` declares: a type, or a method beside the one that runs
+/// once. Most submissions are statements and declare neither.
+fn outlives_its_run(submission: &Assembly<'_>) -> bool {
+    let runs_once = |declared: TypeDef<'_>| {
+        let mut methods = declared.methods().peekable();
+        let is_module = declared.name().is_some_and(|name| name.name == "<Module>");
+        (is_module || methods.peek().is_some()) && methods.all(|method| method.name().is_some_and(is_submit))
+    };
+    !submission.type_defs().all(runs_once)
 }
 
-/// A virtual generic method of a constructed type ([`SessionOverrides::generic_methods`]).
+/// Whether `name` is that of a submission's own method, which runs once.
+fn is_submit(name: &str) -> bool {
+    name.starts_with("Submit$")
+}
+
+/// What the types of a session's submissions declare of virtual generic methods. A type's own tables lack them, because such
+/// a method has no body until a call names its type arguments ([`GenericCall::answer_on`]).
+#[cfg(feature = "generics")]
+#[derive(Default)]
+struct SessionGenericMethods {
+    /// By an interface's method, its signature and its interface, the method by which each declared class implements it
+    /// explicitly.
+    explicit: BTreeMap<(TypeId, String), BTreeMap<TypeId, MethodId>>,
+    /// Those that each constructed type has from its definition, where it has any.
+    of_constructed: BTreeMap<TypeId, Vec<GenericMethod>>,
+}
+
+/// A virtual generic method of a constructed type ([`SessionGenericMethods::of_constructed`]).
 #[cfg(feature = "generics")]
 struct GenericMethod {
     /// Its key in a dispatch map ([`sig_encode`]), or that of the interface's member that it implements explicitly.
@@ -1310,51 +1384,13 @@ enum GenericPlace {
     Member(TypeId),
 }
 
-impl SessionOverrides {
-    /// The explicit body among `bodies` that the declared class `type_id` inherits for a member of `interface`, from a
-    /// class above it. The walk ends at a class that lists the interface itself: what answers the member there was
-    /// settled when that class was loaded.
-    fn inherited_body(
-        &self,
-        module: &Module,
-        interface: TypeId,
-        bodies: &BTreeMap<TypeId, MethodId>,
-        type_id: TypeId,
-    ) -> Option<MethodId> {
-        let mut current = type_id;
-        for _ in 0..module.type_count() {
-            if let Some(&body) = bodies.get(&current) {
-                return Some(body);
-            }
-            let mut listed = self.derived.get(&current).into_iter().flatten();
-            if listed.any(|&listed| listed == interface || module.implements_interface(listed, interface)) {
-                return None;
-            }
-            current = module.type_base(current)?;
-        }
-        None
-    }
-
+#[cfg(feature = "generics")]
+impl SessionGenericMethods {
     /// The RAM this record holds, by [`DeltaContext::heap_report`]'s convention.
     fn heap_bytes(&self) -> usize {
-        let key = |(_, signature): &(TypeId, String)| signature.len() + 40;
-        self.interfaces.len() * 8
-            + self.sites.iter().map(|(member, sites)| key(member) + sites.len() * 8).sum::<usize>()
-            + self.bodies.iter().map(|(member, bodies)| key(member) + bodies.len() * 8).sum::<usize>()
-            + self.derived.values().map(|listed| 32 + listed.len() * 4).sum::<usize>()
-            + self.generic_methods_heap_bytes()
-    }
-
-    /// The part of [`Self::heap_bytes`] that the constructed types' generic methods take.
-    #[cfg(feature = "generics")]
-    fn generic_methods_heap_bytes(&self) -> usize {
-        self.generic_methods.values().flatten().map(|method| method.key.len() + 40).sum()
-    }
-
-    /// A build without generic types records none.
-    #[cfg(not(feature = "generics"))]
-    fn generic_methods_heap_bytes(&self) -> usize {
-        0
+        let explicit = self.explicit.iter().map(|((_, signature), bodies)| signature.len() + 40 + bodies.len() * 8);
+        let of_constructed = self.of_constructed.values().flatten().map(|method| method.key.len() + 40);
+        explicit.chain(of_constructed).sum()
     }
 }
 
@@ -1461,10 +1497,10 @@ impl DeltaContext {
                     + self.resolution.field_index.instances.keys().map(entry).sum::<usize>()
                     + self.instance_field_index.keys().map(entry).sum::<usize>(),
             ),
-            ("session interface members", self.overrides.heap_bytes()),
-            ("session generic types", self.instantiations.heap_bytes()),
             #[cfg(feature = "generics")]
-            ("session generic definitions", self.held.iter().map(|held| held.file.len()).sum::<usize>()),
+            ("session generic methods", self.generic_methods.heap_bytes()),
+            ("session generic types", self.instantiations.heap_bytes()),
+            ("session submissions held", self.held.iter().map(|held| held.file.len()).sum::<usize>()),
         ]
     }
 
@@ -1507,11 +1543,11 @@ impl DeltaContext {
             field_slots: BTreeMap::new(),
             resolution: CorlibResolution::seeded(index, type_index),
             instance_field_index: BTreeMap::new(),
-            overrides: SessionOverrides::default(),
+            #[cfg(feature = "generics")]
+            generic_methods: SessionGenericMethods::default(),
             instantiations: monomorphize::SessionInstantiations::default(),
             #[cfg(feature = "generics")]
             planned: PlannedLibrary::default(),
-            #[cfg(feature = "generics")]
             held: Vec::new(),
             next_delta_asm: first_delta_asm,
         }
@@ -1623,9 +1659,10 @@ pub fn load_delta<'pe>(
     delta: &Assembly<'pe>,
 ) -> Result<DeltaInfo, DeltaError> {
     context.instantiations.forget_redeclared(delta);
+    let first_type = Some(module.type_count() as TypeId);
     with_held_submissions(context, |context, held| {
-        let generics = SubmissionGenerics::of(delta, &held.references(None));
-        load_delta_reading(module, context, delta, SessionLibrary::None, held, generics)
+        let generics = SubmissionGenerics::of(delta, || held.references(None));
+        load_delta_reading(module, context, delta, SessionLibrary::None, held, generics, first_type)
     })
 }
 
@@ -1639,22 +1676,12 @@ enum SessionLibrary<'l, 'c> {
     Lazy(&'l SourceAssembly<'c>),
 }
 
-impl SessionLibrary<'_, '_> {
-    /// The library's metadata.
-    fn assembly(&self) -> Option<&Assembly<'_>> {
-        match self {
-            SessionLibrary::None => None,
-            SessionLibrary::Whole(corlib) => Some(corlib),
-            SessionLibrary::Lazy(corlib) => Some(corlib),
-        }
-    }
-}
-
-/// The submissions a session holds ([`HeldSubmission`]), read for the load of another one.
-#[derive(Default)]
+/// The submissions a session holds ([`HeldSubmission`]), read for the load of another one, the newest first.
+///
+/// They become the load's own list of sources ([`submission_sources`]). Each has the places and the sizes of all its tables in it, and
+/// a session holds one for every class that was typed in, so a second list of them is made only where one is asked for.
 struct HeldAssemblies<'h> {
-    /// Each one's assembly id, the module's type its first `TypeDef` row is, and its metadata; the newest first.
-    read: Vec<(u8, usize, Assembly<'h>)>,
+    read: Vec<monomorphize::DefinitionSource<'h>>,
 }
 
 impl<'h> HeldAssemblies<'h> {
@@ -1664,77 +1691,83 @@ impl<'h> HeldAssemblies<'h> {
     where
         'h: 'r,
     {
-        corlib.copied().into_iter().chain(self.read.iter().map(|&(_, _, held)| held)).collect()
+        let mut references = Vec::with_capacity(1 + self.read.len());
+        references.extend(corlib.copied());
+        references.extend(self.read.iter().map(|held| held.assembly));
+        references
     }
 }
 
 /// Runs `load` with the submissions `context` holds read beside it. They are taken out of the context for it, and those
 /// that `load` adds join them.
-#[cfg(feature = "generics")]
 fn with_held_submissions<R>(
     context: &mut DeltaContext,
-    load: impl FnOnce(&mut DeltaContext, &HeldAssemblies<'_>) -> R,
+    load: impl FnOnce(&mut DeltaContext, HeldAssemblies<'_>) -> R,
 ) -> R {
     let earlier = core::mem::take(&mut context.held);
-    let read = earlier.iter().filter_map(|held| Some((held.asm, held.type_offset, Assembly::read(&held.file).ok()?)));
-    let result = load(context, &HeldAssemblies { read: read.collect() });
+    let mut read = Vec::with_capacity(2 + earlier.len());
+    read.extend(earlier.iter().filter_map(|held| {
+        let assembly = Assembly::read(&held.file).ok()?;
+        Some(monomorphize::DefinitionSource { assembly, asm: held.asm, type_offset: Some(held.type_offset) })
+    }));
+    let result = load(context, HeldAssemblies { read });
     context.held.extend(earlier);
     result
-}
-
-/// Without generics no submission is held.
-#[cfg(not(feature = "generics"))]
-fn with_held_submissions<R>(
-    context: &mut DeltaContext,
-    load: impl FnOnce(&mut DeltaContext, &HeldAssemblies<'_>) -> R,
-) -> R {
-    load(context, &HeldAssemblies::default())
 }
 
 /// The closed generic types a submission needs: those it names, and those the members of the class library name that it
 /// brings into a lazy session.
 #[derive(Default)]
 struct SubmissionGenerics {
-    named: Vec<monomorphize::Instantiation>,
+    named: monomorphize::Reached,
     library: Vec<monomorphize::Instantiation>,
+    #[cfg(feature = "generics")]
+    names: monomorphize::names::Names,
 }
 
 impl SubmissionGenerics {
     /// The closed generic types `delta` names, over the definitions of `references` and its own. A submission that names
     /// none has no `TypeSpec` and no `MethodSpec`, as most have none, and then nothing is read.
     #[cfg(feature = "generics")]
-    fn of(delta: &Assembly<'_>, references: &[Assembly<'_>]) -> SubmissionGenerics {
+    fn of<'r>(delta: &Assembly<'_>, references: impl FnOnce() -> Vec<Assembly<'r>>) -> SubmissionGenerics {
         let first_row = |table| Token::new(table, 1);
         let names_generics = delta.type_spec_signature(first_row(TYPE_SPEC)).is_some()
             || delta.method_spec_method(first_row(METHOD_SPEC)).is_some();
-        let named = if names_generics { monomorphize::collect_instantiations(delta, references) } else { Vec::new() };
-        SubmissionGenerics { named, library: Vec::new() }
+        let mut names = monomorphize::names::Names::default();
+        let named = if names_generics {
+            monomorphize::reached_by_program(delta, &references(), &mut names)
+        } else {
+            monomorphize::Reached::default()
+        };
+        SubmissionGenerics { named, library: Vec::new(), names }
     }
 
     /// Without generics no definition is lowered, and a site that names one keeps its mark.
     #[cfg(not(feature = "generics"))]
-    fn of(_delta: &Assembly<'_>, _references: &[Assembly<'_>]) -> SubmissionGenerics {
+    fn of<'r>(_delta: &Assembly<'_>, _references: impl FnOnce() -> Vec<Assembly<'r>>) -> SubmissionGenerics {
         SubmissionGenerics::default()
     }
 }
 
 /// [`load_delta`], and the one load of a submission behind every kind of session: `library` is the class library the
-/// session holds, read for the interface members its types implement explicitly and for its generic definitions, `held`
-/// the earlier submissions it holds for theirs, and `generics` the closed generic types the submission needs.
+/// session holds and `held` the earlier submissions it holds, read for their generic definitions and for what their classes
+/// declare, and `generics` the closed generic types the submission needs. `first_type` is the first type of the module that
+/// came with this submission, or `None` where code of the library came with it, which can call what any class declares.
 fn load_delta_reading(
     module: &mut Module,
     context: &mut DeltaContext,
     delta: &Assembly<'_>,
     library: SessionLibrary<'_, '_>,
-    held: &HeldAssemblies<'_>,
+    held: HeldAssemblies<'_>,
     generics: SubmissionGenerics,
+    first_type: Option<TypeId>,
 ) -> Result<DeltaInfo, DeltaError> {
     let mut submit_row: Option<u32> = None;
     let mut method_row: u32 = 0;
     for type_def in delta.type_defs() {
         for method in type_def.methods() {
             method_row += 1;
-            if method.name().is_some_and(|name| name.starts_with("Submit$")) {
+            if method.name().is_some_and(is_submit) {
                 submit_row = Some(method_row);
             }
         }
@@ -1760,30 +1793,30 @@ fn load_delta_reading(
     // The number is this submission's from here on, also when a later step refuses it: its tokens are bound.
     context.next_delta_asm = delta_asm.saturating_add(1);
 
-    bind_session_overrides(
-        module,
-        &context.resolution.type_index,
-        &mut context.overrides,
-        library.assembly(),
-        delta,
-        delta_asm,
-    );
+    #[cfg(feature = "generics")]
+    let metadata = generics.names.metadata();
+    #[cfg_attr(not(feature = "generics"), allow(unused_mut))]
+    let mut sources = submission_sources(delta, (delta_asm, type_offset), &library, held);
+    #[cfg(feature = "generics")]
+    if let Some(assembly) = metadata.as_deref().and_then(monomorphize::names::read) {
+        sources.push(named_together(assembly, context.next_delta_asm));
+        context.next_delta_asm = context.next_delta_asm.saturating_add(1);
+    }
+    let earlier_sites = context.instantiations.sites.len();
     #[cfg(feature = "generics")]
     {
-        lower_submission(module, context, delta, (delta_asm, type_offset), (&library, held), generics, &heirs)?;
-        let mut declaring: Vec<(u8, &Assembly<'_>)> = alloc::vec![(delta_asm, delta)];
-        declaring.extend(library.assembly().map(|corlib| (LAZY_CORLIB_ASM, corlib)));
-        declaring.extend(held.read.iter().map(|(asm, _, held)| (*asm, held)));
+        record_explicit_generic_methods(module, context, delta, delta_asm);
+        lower_submission(module, context, delta, &sources, &library, generics, &heirs)?;
         let fresh = context.instantiations.take_fresh();
-        bind_made_overrides(module, context, &declaring, &fresh);
+        record_made_generic_methods(module, context, &sources, &fresh);
         refuse_earlier_generic_calls(module, context, (delta_asm, delta), type_offset, &fresh);
-        let declares_generics = delta.generic_params().next().is_some();
-        if let Some(file) = delta.file().filter(|_| declares_generics) {
-            context.held.insert(0, HeldSubmission { asm: delta_asm, type_offset, file: file.to_vec() });
-        }
     }
     #[cfg(not(feature = "generics"))]
-    let _ = (type_offset, &heirs, held, generics.named, generics.library);
+    let _ = (&heirs, generics.named, generics.library);
+    settle_submission(module, context, &sources, &library, first_type, earlier_sites);
+    if let Some(file) = delta.file().filter(|_| outlives_its_run(delta)) {
+        context.held.insert(0, HeldSubmission { asm: delta_asm, type_offset, file: file.to_vec() });
+    }
     index_instance_fields(module, delta, delta_asm, &mut context.instance_field_index);
 
     let submit = module
@@ -1798,10 +1831,64 @@ fn load_delta_reading(
     })
 }
 
+/// The assemblies beside which a submission is loaded, itself first: as assembly `at.0`, its types from `at.1` on. Then the
+/// session's class library, and the submissions that it holds.
+fn submission_sources<'a>(
+    delta: &Assembly<'a>,
+    at: (u8, usize),
+    library: &SessionLibrary<'_, 'a>,
+    held: HeldAssemblies<'a>,
+) -> Vec<monomorphize::DefinitionSource<'a>> {
+    let mut sources = held.read;
+    let library = match library {
+        SessionLibrary::None => None,
+        SessionLibrary::Whole(corlib) => Some((**corlib, Some(0))),
+        SessionLibrary::Lazy(corlib) => Some((**corlib, None)),
+    };
+    if let Some((assembly, type_offset)) = library {
+        sources.insert(0, monomorphize::DefinitionSource { assembly, asm: LAZY_CORLIB_ASM, type_offset });
+    }
+    sources.insert(0, monomorphize::DefinitionSource { assembly: *delta, asm: at.0, type_offset: Some(at.1) });
+    sources
+}
+
+/// Settles the calls that a submission makes, and those of the earlier ones on the classes that it brings
+/// ([`settle::settle`]), and gives the fields of the constructed structures that it names their zeros (`zeros::fill`).
+/// `first_type` is as for [`load_delta_reading`], and of the session's call sites of constructed types the first
+/// `earlier_sites` are the earlier submissions'.
+fn settle_submission(
+    module: &mut Module,
+    context: &mut DeltaContext,
+    sources: &[monomorphize::DefinitionSource<'_>],
+    library: &SessionLibrary<'_, '_>,
+    mut first_type: Option<TypeId>,
+    earlier_sites: usize,
+) {
+    let constructed = context.instantiations.constructed(sources);
+    let mut asked: BTreeSet<u32> = BTreeSet::new();
+    loop {
+        let sites = &context.instantiations.sites;
+        let submission =
+            first_type.map(|first_type| settle::Submission { first_type, sites: &sites[earlier_sites..] });
+        let called = matches!(library, SessionLibrary::Lazy(_)).then_some(&context.resolution.dispatch_keys);
+        let mut missing = settle::settle(module, sources, &constructed, sites, submission, called);
+        missing.retain(|&row| asked.insert(row));
+        let SessionLibrary::Lazy(corlib) = library else {
+            break;
+        };
+        if missing.is_empty() {
+            break;
+        }
+        materialize_corlib_rows(module, &mut context.resolution, corlib, missing);
+        first_type = None;
+    }
+    #[cfg(feature = "generics")]
+    zeros::fill(module, sources, &constructed);
+}
+
 /// Makes the closed generic types a submission needs and its session has not made, and binds the submission's sites to
-/// them and to those made before. The submission is loaded, as assembly `at.0`, its types from `at.1` on; `definitions`
-/// are the class library and the submissions held for their generic types, and `heirs` the classes it derives from a
-/// constructed type.
+/// them and to those made before. `sources` are the submission, which is loaded, and the assemblies whose generic types it
+/// can name ([`submission_sources`]), and `heirs` the classes it derives from a constructed type.
 ///
 /// It is the lowering a whole program gets ([`monomorphize`]), with the session's record beside it: an instantiation is
 /// one type for the whole session, whichever submission names it first.
@@ -1810,49 +1897,22 @@ fn lower_submission(
     module: &mut Module,
     context: &mut DeltaContext,
     delta: &Assembly<'_>,
-    at: (u8, usize),
-    definitions: (&SessionLibrary<'_, '_>, &HeldAssemblies<'_>),
+    sources: &[monomorphize::DefinitionSource<'_>],
+    library: &SessionLibrary<'_, '_>,
     generics: SubmissionGenerics,
     heirs: &[GenericBaseHeir<'_>],
 ) -> Result<(), DeltaError> {
     let calls_generic_method = delta.method_spec_method(Token::new(METHOD_SPEC, 1)).is_some();
-    if generics.named.is_empty() && generics.library.is_empty() && !calls_generic_method {
+    if generics.named.types.is_empty() && generics.library.is_empty() && !calls_generic_method {
         return Ok(());
     }
-    let (delta_asm, type_offset) = at;
-    let (library, held) = definitions;
-    let mut sources = alloc::vec![monomorphize::DefinitionSource {
-        assembly: *delta,
-        asm: delta_asm,
-        type_offset: Some(type_offset),
-    }];
-    match library {
-        SessionLibrary::None => {}
-        SessionLibrary::Whole(corlib) => sources.push(monomorphize::DefinitionSource {
-            assembly: **corlib,
-            asm: LAZY_CORLIB_ASM,
-            type_offset: Some(0),
-        }),
-        SessionLibrary::Lazy(corlib) => sources.push(monomorphize::DefinitionSource {
-            assembly: **corlib,
-            asm: LAZY_CORLIB_ASM,
-            type_offset: None,
-        }),
-    }
-    sources.extend(held.read.iter().map(|&(asm, type_offset, assembly)| monomorphize::DefinitionSource {
-        assembly,
-        asm,
-        type_offset: Some(type_offset),
-    }));
     let lowering = monomorphize::monomorphize_with_reference_plans(
         module,
-        delta,
-        delta_asm,
-        &sources,
+        sources,
         &context.resolution.type_index,
         &context.resolution.field_index,
         ram_cil,
-        &generics.named,
+        &generics.named.types,
         generics.library,
         heirs,
         Some(&mut context.instantiations),
@@ -1861,33 +1921,54 @@ fn lower_submission(
         return Err(DeltaError::SameNamedTypes(message.clone()));
     }
     if let SessionLibrary::Lazy(corlib) = library {
-        materialize_copied_corlib_definitions(module, &mut context.resolution, corlib, &lowering.copied_definitions);
+        materialize_copied_corlib_definitions(module, &mut context.resolution, corlib, &lowering);
     }
     relink_generic_base_heirs(module, heirs, &lowering);
-    rebind_relinked_field_refs(module, heirs, &sources, &mut context.resolution.field_index);
-    monomorphize::name_unlowered_sites(module, &sources, delta_asm, &lowering);
+    rebind_relinked_field_refs(module, heirs, sources, &mut context.resolution.field_index);
+    monomorphize::name_unlowered_sites(module, sources, &lowering);
     Ok(())
 }
 
-/// Hands the session's record of explicit interface implementations ([`SessionOverrides`]) the ones that the closed
-/// generic types made since the last submission have of a NON-generic interface's members, as `List<string>` has of
-/// `IEnumerable`'s: the submissions' call sites so far reach them, and so do later ones, which can name the interface
-/// alone and no generic type. `declaring` holds each assembly that can declare such a type's definition, by its id, and
-/// `fresh` those types. It records their virtual generic methods too, for [`GenericCall::answer_on`].
+/// Records the interfaces' generic methods that the classes of `delta`, loaded as assembly `delta_asm`, implement explicitly
+/// ([`SessionGenericMethods`]).
 #[cfg(feature = "generics")]
-fn bind_made_overrides(
-    module: &mut Module,
+fn record_explicit_generic_methods(module: &Module, context: &mut DeltaContext, delta: &Assembly<'_>, delta_asm: u8) {
+    for declared in delta.type_defs() {
+        let Some(type_id) = module.type_id_of(delta_asm, declared.token()) else {
+            continue;
+        };
+        for (body, declaration) in declared.method_impls() {
+            let member = interface_member_identity(module, delta, delta_asm, declaration, &context.resolution.type_index);
+            let member = member.filter(|(_, signature)| is_generic(signature));
+            if let Some((member, body)) = member.zip(module.resolve(delta_asm, body)) {
+                context.generic_methods.explicit.entry(member).or_default().insert(type_id, body);
+            }
+        }
+    }
+}
+
+/// Whether the method whose signature is `signature` ([`interface_override_signature`]), or whose key ([`sig_encode`]), is
+/// generic.
+#[cfg(feature = "generics")]
+fn is_generic(signature: &str) -> bool {
+    signature.split('|').next().is_some_and(|name| name.contains('`'))
+}
+
+/// Records the virtual generic methods of the closed generic types `fresh`, which a submission made of definitions that
+/// `sources` declare ([`SessionGenericMethods`]).
+#[cfg(feature = "generics")]
+fn record_made_generic_methods(
+    module: &Module,
     context: &mut DeltaContext,
-    declaring: &[(u8, &Assembly<'_>)],
+    sources: &[monomorphize::DefinitionSource<'_>],
     fresh: &[FreshInstantiation],
 ) {
-    for &(type_id, (asm, definition), ref methods) in fresh {
-        let assembly = declaring.iter().find(|(declares, _)| *declares == asm).map(|&(_, assembly)| assembly);
+    for &(type_id, (asm, definition)) in fresh {
+        let assembly = sources.iter().find(|source| source.asm == asm).map(|source| &source.assembly);
         let Some((assembly, type_def)) = assembly.and_then(|assembly| Some((assembly, assembly.type_def(definition)?)))
         else {
             continue;
         };
-        let rows: Vec<Token> = type_def.methods().map(|method| method.token()).collect();
         let mut generic: Vec<GenericMethod> = Vec::new();
         for method in type_def.methods().filter(|method| method.is_virtual()) {
             let Some((name, signature)) = method.name().zip(method.signature()).filter(|(_, sig)| sig.generic_param_count > 0)
@@ -1898,31 +1979,23 @@ fn bind_made_overrides(
             let key = sig_encode(assembly, name, &signature.parameters, signature.generic_param_count, &[]);
             generic.push(GenericMethod { key, place });
         }
-        for (body, declaration) in type_def.method_impls() {
-            let body = rows.iter().position(|row| *row == body).and_then(|at| methods.get(at).copied().flatten());
+        for (_, declaration) in type_def.method_impls() {
             let member = interface_member_identity(module, assembly, asm, declaration, &context.resolution.type_index);
-            if let Some((interface, signature)) = &member {
-                let key = without_result(signature).filter(|key| key.split('|').next().is_some_and(|name| name.contains('`')));
-                generic.extend(key.map(|key| GenericMethod { key, place: GenericPlace::Member(*interface) }));
-            }
-            let (Some(body), Some(member)) = (body, member) else {
-                continue;
-            };
-            for &(asm, site) in context.overrides.sites.get(&member).into_iter().flatten() {
-                module.add_explicit_override(asm, type_id, site, body);
-            }
-            context.overrides.bodies.entry(member).or_default().insert(type_id, body);
+            let member = member.filter(|(_, signature)| is_generic(signature));
+            generic.extend(member.and_then(|(interface, signature)| {
+                Some(GenericMethod { key: without_result(&signature)?, place: GenericPlace::Member(interface) })
+            }));
         }
         if !generic.is_empty() {
-            context.overrides.generic_methods.insert(type_id, generic);
+            context.generic_methods.of_constructed.insert(type_id, generic);
         }
     }
 }
 
-/// A closed generic type that a submission made: its type, where its definition is, and its methods in the order that the
-/// definition declares them ([`monomorphize::SessionInstantiations::take_fresh`]).
+/// A closed generic type that a submission made, and where its definition is
+/// ([`monomorphize::SessionInstantiations::take_fresh`]).
 #[cfg(feature = "generics")]
-type FreshInstantiation = (TypeId, (u8, u32), Vec<Option<MethodId>>);
+type FreshInstantiation = (TypeId, (u8, u32));
 
 /// Refuses the calls of virtual generic methods that earlier submissions made, on the types that this submission brings
 /// and on which another method answers them than on the type's base: that method's body was not made for those calls. The
@@ -1963,7 +2036,7 @@ fn refuse_earlier_generic_calls(
             let Some(call) = GenericCall::read(&key) else {
                 continue;
             };
-            let on = |type_id| call.answer_on(module, &context.overrides, type_id);
+            let on = |type_id| call.answer_on(module, &context.generic_methods, type_id);
             if on(type_id) == on(base) {
                 continue;
             }
@@ -2024,7 +2097,7 @@ impl<'k> GenericCall<'k> {
     /// implements it explicitly or lists the interface decides, and from there up its explicit implementation or else its
     /// method of the same key is the one, or the last override of that (ECMA-334 4th ed 20.4.2 to 20.4.4, Interface mapping
     /// to Interface re-implementation).
-    fn answer_on(&self, module: &Module, session: &SessionOverrides, type_id: TypeId) -> Option<(TypeId, bool)> {
+    fn answer_on(&self, module: &Module, session: &SessionGenericMethods, type_id: TypeId) -> Option<(TypeId, bool)> {
         let mut line: Vec<(TypeId, Option<GenericPlace>)> = Vec::new();
         let mut next = Some(type_id);
         while let Some(class) = next.filter(|_| line.len() < module.type_count()) {
@@ -2053,7 +2126,7 @@ impl<'k> GenericCall<'k> {
             return in_last_slot_of(class);
         }
         let bodies: Vec<&BTreeMap<TypeId, MethodId>> = session
-            .bodies
+            .explicit
             .iter()
             .filter(|((interface, signature), _)| named(*interface) && without_result(signature).as_ref() == Some(&self.method))
             .map(|(_, bodies)| bodies)
@@ -2063,7 +2136,7 @@ impl<'k> GenericCall<'k> {
             if let Some(&body) = bodies.iter().find_map(|bodies| bodies.get(&class)) {
                 return Some((module.method_type(body).unwrap_or(class), true));
             }
-            let mut made = session.generic_methods.get(&class).into_iter().flatten();
+            let mut made = session.of_constructed.get(&class).into_iter().flatten();
             if made.any(|made| matches!(made.place, GenericPlace::Member(interface) if named(interface)) && made.key == self.method) {
                 return Some((class, true));
             }
@@ -2078,8 +2151,8 @@ impl<'k> GenericCall<'k> {
 
     /// What `class` itself declares under the method's key: from its table of slots, or for a constructed type from the
     /// session's record.
-    fn declared_on(&self, module: &Module, session: &SessionOverrides, class: TypeId) -> Option<GenericPlace> {
-        if let Some(made) = session.generic_methods.get(&class) {
+    fn declared_on(&self, module: &Module, session: &SessionGenericMethods, class: TypeId) -> Option<GenericPlace> {
+        if let Some(made) = session.of_constructed.get(&class) {
             let own = made.iter().filter(|made| !matches!(made.place, GenericPlace::Member(_)));
             return own.into_iter().find(|made| made.key == self.method).map(|made| made.place);
         }
@@ -2629,49 +2702,31 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         references
     };
     #[cfg(feature = "generics")]
-    let (instantiations, library_plans) = (
-        monomorphize::collect_instantiations(program, &references),
-        monomorphize::collect_later_reference_plans(program, &references),
+    let mut names = monomorphize::names::Names::default();
+    #[cfg(feature = "generics")]
+    let (reached, by_libraries) = (
+        monomorphize::reached_by_program(program, &references, &mut names),
+        monomorphize::reached_by_later_references(program, &references, &mut names),
     );
     #[cfg(feature = "generics")]
-    let generic_definitions: Vec<String> = definitions_of(&[&instantiations, &library_plans]);
-    #[cfg(not(feature = "generics"))]
-    let generic_definitions: Vec<String> = Vec::new();
+    let mut seeded = Seeded::default();
     #[cfg(feature = "generics")]
-    let boxed_type_arguments: Vec<String> = boxed_arguments_of(&[&instantiations, &library_plans]);
+    let seeds = seeded.fresh(&[&reached, &by_libraries]);
     #[cfg(not(feature = "generics"))]
-    let boxed_type_arguments: Vec<String> = Vec::new();
+    let seeds = Seeds::default();
     for library in libraries {
-        materialize_corlib_refs(&mut module, &mut resolution, library, corlib, &[], &[], None);
+        materialize_corlib_refs(&mut module, &mut resolution, library, corlib, &Seeds::default(), None);
     }
-    materialize_corlib_refs(
-        &mut module,
-        &mut resolution,
-        program,
-        corlib,
-        &generic_definitions,
-        &boxed_type_arguments,
-        None,
-    );
+    materialize_corlib_refs(&mut module, &mut resolution, program, corlib, &seeds, None);
     #[cfg(feature = "generics")]
     let plans: Vec<monomorphize::Instantiation> = {
-        let mut seeded_definitions: BTreeSet<String> = generic_definitions.iter().cloned().collect();
-        let mut seeded_arguments: BTreeSet<String> = boxed_type_arguments.iter().cloned().collect();
         loop {
             let (methods, types) = materialized_corlib_rows(&module, &resolution, corlib);
-            let corlib_plan =
-                monomorphize::collect_reference_rows_plan(program, &references, &methods, &types);
-            let fresh_definitions: Vec<String> = definitions_of(&[&corlib_plan])
-                .into_iter()
-                .filter(|definition| !seeded_definitions.contains(definition))
-                .collect();
-            let fresh_arguments: Vec<String> = boxed_arguments_of(&[&corlib_plan])
-                .into_iter()
-                .filter(|argument| !seeded_arguments.contains(argument))
-                .collect();
-            if fresh_definitions.is_empty() && fresh_arguments.is_empty() {
-                let mut plans = library_plans;
-                plans.extend(corlib_plan);
+            let corlib_plan = monomorphize::reached_by_reference_rows(program, &references, &methods, &types, &mut names);
+            let fresh = seeded.fresh(&[&corlib_plan]);
+            if fresh.is_empty() {
+                let mut plans = by_libraries.types;
+                plans.extend(corlib_plan.types);
                 break plans;
             }
             let mut walk = CorlibWalk {
@@ -2684,17 +2739,8 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
                 tokens: BodyTokens::default(),
                 reads_object_types: false,
             };
-            seed_generic_definitions(
-                &mut module,
-                &mut resolution,
-                corlib,
-                &mut walk,
-                &fresh_definitions,
-                &fresh_arguments,
-            );
+            seed_generic_definitions(&mut module, &mut resolution, corlib, &mut walk, &fresh);
             drain_corlib_walk(&mut module, &mut resolution, corlib, walk);
-            seeded_definitions.extend(fresh_definitions);
-            seeded_arguments.extend(fresh_arguments);
         }
     };
     let mut heirs: Vec<GenericBaseHeir<'_>> = Vec::new();
@@ -2727,41 +2773,42 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         &mut heirs,
         &[corlib],
     );
-    let mut override_sources = alloc::vec![(LAZY_CORLIB_ASM, corlib), (program_asm, program)];
-    override_sources.extend(libraries.iter().enumerate().map(|(position, library)| {
-        (library_asm(position), library)
-    }));
-    bind_explicit_overrides(&mut module, &override_sources, &resolution.type_index, None);
+    let mut sources = alloc::vec![
+        monomorphize::DefinitionSource {
+            assembly: program.clone(),
+            asm: program_asm,
+            type_offset: Some(program_type_offset),
+        },
+        monomorphize::DefinitionSource {
+            assembly: corlib.clone(),
+            asm: LAZY_CORLIB_ASM,
+            type_offset: None,
+        },
+    ];
+    for (position, library) in libraries.iter().enumerate() {
+        sources.push(monomorphize::DefinitionSource {
+            assembly: library.clone(),
+            asm: library_asm(position),
+            type_offset: Some(library_type_offsets[position]),
+        });
+    }
     #[cfg(feature = "generics")]
-    {
-        let mut sources = alloc::vec![
-            monomorphize::DefinitionSource {
-                assembly: program.clone(),
-                asm: program_asm,
-                type_offset: Some(program_type_offset),
-            },
-            monomorphize::DefinitionSource {
-                assembly: corlib.clone(),
-                asm: LAZY_CORLIB_ASM,
-                type_offset: None,
-            },
-        ];
-        for (position, library) in libraries.iter().enumerate() {
-            sources.push(monomorphize::DefinitionSource {
-                assembly: library.clone(),
-                asm: library_asm(position),
-                type_offset: Some(library_type_offsets[position]),
-            });
-        }
+    let metadata = names.metadata();
+    #[cfg(feature = "generics")]
+    let metadata = metadata.as_deref().map(resident_bytes);
+    #[cfg(feature = "generics")]
+    sources.extend(metadata.and_then(monomorphize::names::read).map(|assembly| named_together(assembly, program_asm + 1)));
+    #[cfg(not(feature = "generics"))]
+    let (constructed, sites) = (Vec::new(), Vec::new());
+    #[cfg(feature = "generics")]
+    let (constructed, sites) = {
         let lowering = monomorphize::monomorphize_with_reference_plans(
             &mut module,
-            program,
-            program_asm,
             &sources,
             &resolution.type_index,
             &resolution.field_index,
             flash_cil,
-            &instantiations,
+            &reached.types,
             plans,
             &heirs,
             None,
@@ -2769,18 +2816,25 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         if let Some(message) = &lowering.exception_of_two_meanings {
             return Err(LoadError::SameNamedTypes(message.clone()).into());
         }
-        materialize_copied_corlib_definitions(
-            &mut module,
-            &mut resolution,
-            corlib,
-            &lowering.copied_definitions,
-        );
+        materialize_copied_corlib_definitions(&mut module, &mut resolution, corlib, &lowering);
         relink_generic_base_heirs(&mut module, &heirs, &lowering);
         rebind_relinked_field_refs(&mut module, &heirs, &sources, &mut resolution.field_index);
-        monomorphize::name_unlowered_sites(&mut module, &sources, program_asm, &lowering);
-    }
+        monomorphize::name_unlowered_sites(&mut module, &sources, &lowering);
+        (lowering.constructed, lowering.member_sites)
+    };
     #[cfg(not(feature = "generics"))]
-    let _ = (program_type_offset, &heirs, &library_type_offsets);
+    let _ = &heirs;
+    let mut asked: BTreeSet<u32> = BTreeSet::new();
+    loop {
+        let mut missing = settle::settle(&mut module, &sources, &constructed, &sites, None, Some(&resolution.dispatch_keys));
+        missing.retain(|&row| asked.insert(row));
+        if missing.is_empty() {
+            break;
+        }
+        materialize_corlib_rows(&mut module, &mut resolution, corlib, missing);
+    }
+    #[cfg(feature = "generics")]
+    zeros::fill(&mut module, &sources, &constructed);
     let entry = entry.ok_or(LoadError::EntryHasNoBody)?;
     if let Some(name) = first_unresolved_call(&module, program, program_asm, corlib, libraries, None) {
         return Err(LazyLoadError::UnresolvedMember(name));
@@ -2812,22 +2866,24 @@ fn load_lazily(
     context: &mut DeltaContext,
     delta: &Assembly<'_>,
     corlib: &SourceAssembly<'_>,
-    held: &HeldAssemblies<'_>,
+    held: HeldAssemblies<'_>,
 ) -> Result<DeltaInfo, DeltaError> {
+    let before = (module.type_count(), module.method_count());
     #[cfg_attr(not(feature = "generics"), allow(unused_mut))]
-    let mut generics = SubmissionGenerics::of(delta, &held.references(Some(corlib)));
+    let mut generics = SubmissionGenerics::of(delta, || held.references(Some(corlib)));
     #[cfg(feature = "generics")]
-    let (definitions, arguments) = context.planned.fresh_seeds(&[&generics.named]);
+    let seeds = context.planned.seeded.fresh(&[&generics.named]);
     #[cfg(not(feature = "generics"))]
-    let (definitions, arguments): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let seeds = Seeds::default();
     let delta_asm = context.next_delta_asm;
     context.resolution.constructs |= monomorphize::construct::constructs(delta);
-    materialize_corlib_refs(module, &mut context.resolution, delta, corlib, &definitions, &arguments, Some(delta_asm));
+    materialize_corlib_refs(module, &mut context.resolution, delta, corlib, &seeds, Some(delta_asm));
     #[cfg(feature = "generics")]
     {
-        generics.library = plan_library_members(module, context, delta, corlib, held);
+        generics.library = plan_library_members(module, context, delta, corlib, &held, &mut generics.names);
     }
-    let info = load_delta_reading(module, context, delta, SessionLibrary::Lazy(corlib), held, generics)?;
+    let first_type = ((module.type_count(), module.method_count()) == before).then_some(before.0 as TypeId);
+    let info = load_delta_reading(module, context, delta, SessionLibrary::Lazy(corlib), held, generics, first_type)?;
     if let Some(name) = first_unresolved_call(module, delta, delta_asm, corlib, &[], Some(&context.resolution.type_index)) {
         return Err(DeltaError::UnresolvedMember(name));
     }
@@ -2838,8 +2894,8 @@ fn load_lazily(
 /// bootstrap was loaded over ([`load_bootstrap_with_corlib`]).
 ///
 /// Every type and every body of the library is loaded already, so nothing is brought in here. What the module does not
-/// hold is which of those bodies a call in `delta` reaches where a library type implements an interface member
-/// explicitly: that is recorded for each call site, and `delta` adds call sites. So the library is read for them.
+/// hold is which of those bodies a call in `delta` reaches where the tables of a library type do not tell: that is
+/// recorded for each call site, and `delta` adds call sites. So the library is read for them ([`settle`]).
 ///
 /// # Errors
 /// As [`load_delta`].
@@ -2850,9 +2906,10 @@ pub fn load_delta_over_corlib<'d, 'c>(
     corlib: &Assembly<'c>,
 ) -> Result<DeltaInfo, DeltaError> {
     context.instantiations.forget_redeclared(delta);
+    let first_type = Some(module.type_count() as TypeId);
     with_held_submissions(context, |context, held| {
-        let generics = SubmissionGenerics::of(delta, &held.references(Some(corlib)));
-        load_delta_reading(module, context, delta, SessionLibrary::Whole(corlib), held, generics)
+        let generics = SubmissionGenerics::of(delta, || held.references(Some(corlib)));
+        load_delta_reading(module, context, delta, SessionLibrary::Whole(corlib), held, generics, first_type)
     })
 }
 
@@ -2866,8 +2923,9 @@ fn plan_library_members<'c>(
     delta: &Assembly<'_>,
     corlib: &SourceAssembly<'c>,
     held: &HeldAssemblies<'_>,
+    names: &mut monomorphize::names::Names,
 ) -> Vec<monomorphize::Instantiation> {
-    let references = held.references(Some(corlib));
+    let mut references = Vec::new();
     let mut plan = Vec::new();
     loop {
         let (mut methods, mut types) = materialized_corlib_rows(module, &context.resolution, corlib);
@@ -2876,10 +2934,13 @@ fn plan_library_members<'c>(
         if methods.is_empty() && types.is_empty() {
             return plan;
         }
-        let named = monomorphize::collect_reference_rows_plan(delta, &references, &methods, &types);
-        let (definitions, arguments) = context.planned.fresh_seeds(&[&named]);
-        plan.extend(named);
-        if definitions.is_empty() && arguments.is_empty() {
+        if references.is_empty() {
+            references = held.references(Some(corlib));
+        }
+        let named = monomorphize::reached_by_reference_rows(delta, &references, &methods, &types, names);
+        let seeds = context.planned.seeded.fresh(&[&named]);
+        plan.extend(named.types);
+        if seeds.is_empty() {
             return plan;
         }
         let resolution = &mut context.resolution;
@@ -2890,59 +2951,9 @@ fn plan_library_members<'c>(
             tokens: BodyTokens::default(),
             reads_object_types: false,
         };
-        seed_generic_definitions(module, resolution, corlib, &mut walk, &definitions, &arguments);
+        seed_generic_definitions(module, resolution, corlib, &mut walk, &seeds);
         drain_corlib_walk(module, resolution, corlib, walk);
     }
-}
-
-/// Records which bodies answer an interface member where a type implements it explicitly (ECMA-335 6th ed II.22.27), for
-/// the call sites of `delta`, just loaded under `delta_asm`, and for the types it declares: against the earlier
-/// submissions, by `session`, and against the class library `corlib`.
-///
-/// The library is read only where the delta names a member of one of its interfaces or derives a class from another,
-/// because that takes its reference rows and types, and most submissions do neither.
-fn bind_session_overrides(
-    module: &mut Module,
-    type_index: &TypeNameIndex,
-    session: &mut SessionOverrides,
-    corlib: Option<&Assembly<'_>>,
-    delta: &Assembly<'_>,
-    delta_asm: u8,
-) {
-    let mut reads_library = false;
-    for declared in delta.type_defs() {
-        let Some(type_id) = module.type_id_of(delta_asm, declared.token()) else {
-            continue;
-        };
-        if declared.is_interface() {
-            session.interfaces.insert(type_id);
-        }
-        let derives = delta.type_token_name(declared.extends()).is_some_and(|base| {
-            !matches!((base.namespace, base.name), ("System", "Object" | "ValueType" | "Enum" | "MulticastDelegate"))
-        });
-        if derives {
-            reads_library = true;
-            let listed = declared.interfaces();
-            let listed = listed.filter_map(|named| override_type_id(module, delta, delta_asm, named, type_index));
-            session.derived.insert(type_id, listed.collect());
-        }
-    }
-    let mut assemblies: Vec<(u8, &Assembly<'_>)> = Vec::new();
-    if let Some(corlib) = corlib {
-        for member in (1..).map_while(|row| delta.member_ref(row)) {
-            let parent = member.parent();
-            let named = delta.type_token_name(parent).and_then(|named| corlib_type_def(corlib, named));
-            if named.is_some_and(|named| named.is_interface()) {
-                reads_library = true;
-                session.interfaces.extend(override_type_id(module, delta, delta_asm, parent, type_index));
-            }
-        }
-        if reads_library {
-            assemblies.push((LAZY_CORLIB_ASM, corlib));
-        }
-    }
-    assemblies.push((delta_asm, delta));
-    bind_explicit_overrides(module, &assemblies, type_index, Some((delta_asm, session)));
 }
 
 /// The first `call` / `callvirt` / `newobj` MemberRef in any of `assembly`'s method bodies that
@@ -3042,7 +3053,7 @@ fn member_ref_display_name(assembly: &Assembly, token: Token) -> String {
 /// eagerly-loaded corlib. A reference already materialized (its key is in `resolution.index`) or
 /// naming a NON-corlib type is skipped, left to the ordinary load / the intrinsic fallback.
 ///
-/// # `generic_definitions` -- the references this walk cannot reach on its own
+/// # `seeds` -- the references this walk cannot reach on its own
 ///
 /// The walk follows what the subject's IL NAMES. A generic definition the subject instantiates is
 /// named through a `MemberRef` whose parent is a `TypeSpec`, which resolves to no corlib type by
@@ -3054,14 +3065,14 @@ fn member_ref_display_name(assembly: &Assembly, token: Token) -> String {
 /// `ArgumentOutOfRangeException::.ctor` and `ObjectArrayEnumerator::.ctor` are named only by
 /// `List<T>`'s own bodies. Seeding each definition's methods here is what puts their transitive
 /// closure in -- `materialize_corlib_method_row` already pushes a body's callees, so nothing new
-/// walks; the set just starts in the right place.
+/// walks; the set just starts in the right place. A generic METHOD of the corlib is the same case: the
+/// program names it through a `MethodSpec`, and a copy of its body runs.
 fn materialize_corlib_refs<'c>(
     module: &mut Module,
     resolution: &mut CorlibResolution,
     assembly: &Assembly,
     corlib: &SourceAssembly<'c>,
-    generic_definitions: &[String],
-    boxed_type_arguments: &[String],
+    seeds: &Seeds,
     submission: Option<u8>,
 ) {
     let mut seen: BTreeSet<Token> = BTreeSet::new();
@@ -3228,7 +3239,7 @@ fn materialize_corlib_refs<'c>(
             }
         }
     }
-    seed_generic_definitions(module, resolution, corlib, &mut walk, generic_definitions, boxed_type_arguments);
+    seed_generic_definitions(module, resolution, corlib, &mut walk, seeds);
     drain_corlib_walk(module, resolution, corlib, walk);
 }
 
@@ -3250,24 +3261,24 @@ fn construction_rows(assembly: &Assembly, corlib: &Assembly, named: &SignatureTy
         .collect()
 }
 
-/// Seeds `walk` with the generic definitions the monomorphizer will copy out of `corlib` and the
-/// primitives their instantiations take as type arguments: the seeding a program's walk does, and
+/// Seeds `walk` with what the monomorphizer will copy out of `corlib`, generic definitions and generic methods, and with the
+/// primitives among their type arguments: the seeding a program's walk does, and
 /// each round of the corlib's plan after it.
 fn seed_generic_definitions<'c>(
     module: &mut Module,
     resolution: &mut CorlibResolution,
     corlib: &SourceAssembly<'c>,
     walk: &mut CorlibWalk,
-    generic_definitions: &[String],
-    boxed_type_arguments: &[String],
+    seeds: &Seeds,
 ) {
-    for name in boxed_type_arguments {
+    walk.worklist.extend_from_slice(&seeds.methods);
+    for name in &seeds.arguments {
         let name = TypeName { namespace: "System", name };
         if corlib_defines_type(corlib, name) {
             materialize_corlib_type(module, resolution, corlib, name, walk);
         }
     }
-    for definition in generic_definitions {
+    for definition in &seeds.definitions {
         for type_def in corlib.type_defs() {
             let Some(name) = type_def.name() else {
                 continue;
@@ -3314,35 +3325,6 @@ fn materialized_corlib_rows(
         }
     }
     (methods, types)
-}
-
-/// The distinct definitions of `sets`' instantiations, sorted.
-#[cfg(feature = "generics")]
-fn definitions_of(sets: &[&[monomorphize::Instantiation]]) -> Vec<String> {
-    let mut names: Vec<String> = sets
-        .iter()
-        .flat_map(|set| set.iter())
-        .map(|want| want.definition.clone())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-/// The distinct primitive type arguments of `sets`' instantiations, by display name, sorted.
-#[cfg(feature = "generics")]
-fn boxed_arguments_of(sets: &[&[monomorphize::Instantiation]]) -> Vec<String> {
-    let mut names: Vec<String> = sets
-        .iter()
-        .flat_map(|set| set.iter())
-        .flat_map(|want| want.arguments.iter())
-        .map(monomorphize::primitive_display_name)
-        .filter(|name| !name.is_empty())
-        .map(String::from)
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
 }
 
 /// Drains `walk`: materializes each corlib method on its worklist and everything that method
@@ -3429,10 +3411,27 @@ fn materialize_copied_corlib_definitions<'c>(
     module: &mut Module,
     resolution: &mut CorlibResolution,
     corlib: &SourceAssembly<'c>,
-    copied: &[(u8, u32)],
+    lowering: &monomorphize::Lowering,
 ) {
-    let mut walk = CorlibWalk {
-        worklist: Vec::new(),
+    let own = |&&(asm, _): &&(u8, u32)| asm == LAZY_CORLIB_ASM;
+    let definitions = lowering.copied_definitions.iter().filter(own);
+    let definitions = definitions.filter_map(|&(_, def_row)| corlib.type_def(def_row));
+    let mut methods: Vec<u32> = lowering.copied_methods.iter().filter(own).map(|&(_, row)| row).collect();
+    for type_def in definitions {
+        methods.extend(type_def.methods().map(|method| method.rid()));
+    }
+    materialize_corlib_rows(module, resolution, corlib, methods);
+}
+
+/// Materializes the corlib methods at `rows` and everything that they reach.
+fn materialize_corlib_rows<'c>(
+    module: &mut Module,
+    resolution: &mut CorlibResolution,
+    corlib: &SourceAssembly<'c>,
+    rows: impl IntoIterator<Item = u32>,
+) {
+    let walk = CorlibWalk {
+        worklist: rows.into_iter().collect(),
         memberrefs: BTreeSet::new(),
         dispatch: DispatchKeys {
             wanted: core::mem::take(&mut resolution.dispatch_keys),
@@ -3441,14 +3440,6 @@ fn materialize_copied_corlib_definitions<'c>(
         tokens: BodyTokens::default(),
         reads_object_types: false,
     };
-    for &(asm, def_row) in copied {
-        if asm != LAZY_CORLIB_ASM {
-            continue;
-        }
-        if let Some(type_def) = corlib.type_def(def_row) {
-            walk.worklist.extend(type_def.methods().map(|method| method.rid()));
-        }
-    }
     drain_corlib_walk(module, resolution, corlib, walk);
 }
 
@@ -3549,7 +3540,7 @@ fn corlib_type_def<'c>(corlib: &Assembly<'c>, name: TypeName<'_>) -> Option<Type
 
 /// Materializes each method by which the corlib type `name` implements explicitly an interface member among `wanted`.
 ///
-/// Only the body is brought in. [`bind_explicit_overrides`] records the call sites that reach it once the assemblies
+/// Only the body is brought in. The last step of the load ([`settle`]) records the call sites that reach it once the assemblies
 /// are loaded, for this type and for every type that inherits the implementation.
 fn materialize_corlib_explicit_bodies<'c>(
     module: &mut Module,
@@ -3965,6 +3956,9 @@ fn materialize_corlib_method_row<'c>(
             let id = module.add_method(LAZY_CORLIB_ASM, flash_cil(raw_il), arg_count(&method));
             if !method.is_static() {
                 module.mark_takes_this(id);
+            }
+            if is_interlocked_type(&type_def) {
+                module.mark_uninterrupted(id);
             }
             let types = TypeSource { assembly: corlib, asm: LAZY_CORLIB_ASM, type_offset: None, type_index: None, references: &[] };
             record_slot_kinds(module, id, LAZY_CORLIB_ASM, &method, this_is_managed_pointer(&type_def), SlotGenerics::default(), Some(types));
@@ -4907,13 +4901,15 @@ fn load_assemblies_lowered<'c, 'l, 'p>(
     };
     let libraries: &[SourceAssembly<'l>] = &ordered;
     #[cfg(feature = "generics")]
+    let mut names = monomorphize::names::Names::default();
+    #[cfg(feature = "generics")]
     let collected: Vec<monomorphize::Instantiation> = match requested {
         Some(_) => Vec::new(),
         None => {
             let mut references: Vec<Assembly<'_>> = Vec::with_capacity(1 + libraries.len());
             references.push(corlib.clone());
             references.extend(libraries.iter().cloned());
-            monomorphize::collect_instantiations(program, &references)
+            monomorphize::reached_by_program(program, &references, &mut names).types
         }
     };
     #[cfg(not(feature = "generics"))]
@@ -4967,14 +4963,9 @@ fn load_assemblies_lowered<'c, 'l, 'p>(
         &mut heirs,
         &[],
     );
-    let mut override_sources = alloc::vec![(0, corlib), (program_asm, program)];
-    override_sources.extend(libraries.iter().enumerate().map(|(position, library)| {
-        (1 + position as u8, library)
-    }));
-    bind_explicit_overrides(&mut module, &override_sources, &type_index, None);
-    #[cfg(feature = "generics")]
-    let sources: Vec<monomorphize::DefinitionSource<'_>> = {
-        let mut sources = Vec::with_capacity(2 + libraries.len());
+    #[cfg_attr(not(feature = "generics"), allow(unused_mut))]
+    let mut every_source: Vec<monomorphize::DefinitionSource<'_>> = {
+        let mut sources = Vec::with_capacity(3 + libraries.len());
         sources.push(monomorphize::DefinitionSource {
             assembly: program.clone(),
             asm: program_asm,
@@ -4994,29 +4985,25 @@ fn load_assemblies_lowered<'c, 'l, 'p>(
         }
         sources
     };
-    #[cfg(not(feature = "generics"))]
-    let sources: Vec<monomorphize::DefinitionSource<'_>> = {
-        let _ = (corlib_type_offset, &library_type_offsets);
-        alloc::vec![monomorphize::DefinitionSource {
-            assembly: program.clone(),
-            asm: program_asm,
-            type_offset: Some(program_type_offset),
-        }]
-    };
     #[cfg(feature = "generics")]
     let plans = {
         let mut references: Vec<Assembly<'_>> = Vec::with_capacity(1 + libraries.len());
         references.push(corlib.clone());
         references.extend(libraries.iter().cloned());
-        monomorphize::collect_reference_plans(program, &references)
+        monomorphize::reached_by_references(program, &references, &mut names).types
     };
     #[cfg(not(feature = "generics"))]
     let plans: Vec<monomorphize::Instantiation> = Vec::new();
+    #[cfg(feature = "generics")]
+    let metadata = names.metadata();
+    #[cfg(feature = "generics")]
+    let metadata = metadata.as_deref().map(resident_bytes);
+    #[cfg(feature = "generics")]
+    every_source.extend(metadata.and_then(monomorphize::names::read).map(|assembly| named_together(assembly, program_asm + 1)));
+    let sources = if cfg!(feature = "generics") { &every_source[..] } else { &every_source[..1] };
     let lowering = monomorphize::monomorphize_with_reference_plans(
         &mut module,
-        program,
-        program_asm,
-        &sources,
+        sources,
         &type_index,
         &field_index,
         flash_cil,
@@ -5029,9 +5016,19 @@ fn load_assemblies_lowered<'c, 'l, 'p>(
         return Err(LoadError::SameNamedTypes(message.clone()));
     }
     relink_generic_base_heirs(&mut module, &heirs, &lowering);
-    rebind_relinked_field_refs(&mut module, &heirs, &sources, &mut field_index);
-    monomorphize::name_unlowered_sites(&mut module, &sources, program_asm, &lowering);
+    rebind_relinked_field_refs(&mut module, &heirs, sources, &mut field_index);
+    monomorphize::name_unlowered_sites(&mut module, sources, &lowering);
+    let _ = settle::settle(&mut module, &every_source, &lowering.constructed, &lowering.member_sites, None, None);
+    #[cfg(feature = "generics")]
+    zeros::fill(&mut module, &every_source, &lowering.constructed);
     Ok((module, entry, lowering))
+}
+
+/// The assembly of names ([`monomorphize::names`]) as a source of a load, loaded as `asm`. It declares no type, so it needs no place among
+/// the module's types.
+#[cfg(feature = "generics")]
+fn named_together(assembly: Assembly<'_>, asm: u8) -> monomorphize::DefinitionSource<'_> {
+    monomorphize::DefinitionSource { assembly, asm, type_offset: Some(0) }
 }
 
 /// [`load_with_corlib`] WITHOUT the final freeze -- see [`load_unfrozen`].
@@ -5511,9 +5508,19 @@ fn load_assembly_collecting<'pe>(
                     }
                 }
             }
-            let id = module.add_method(asm, materialize(raw_il), arg_count(&method));
+            let cil = if method.is_static() && method.is_virtual() {
+                let declaring = key_type_name(assembly, &type_def)
+                    .map_or_else(String::new, |(ns, tn)| full_type_name(TypeName { namespace: &ns, name: &tn }));
+                ram_cil(&monomorphize::static_virtual_body(module, asm, method.rid(), &declaring, &name))
+            } else {
+                materialize(raw_il)
+            };
+            let id = module.add_method(asm, cil, arg_count(&method));
             if !method.is_static() {
                 module.mark_takes_this(id);
+            }
+            if is_interlocked_type(&type_def) {
+                module.mark_uninterrupted(id);
             }
             let types = TypeSource { assembly, asm, type_offset: Some(type_offset), type_index: Some(&*type_index), references };
             record_slot_kinds(module, id, asm, &method, this_is_managed_pointer(&type_def), SlotGenerics::default(), Some(types));
@@ -5738,7 +5745,6 @@ fn load_assembly_collecting<'pe>(
         type_index,
         &type_interfaces,
     );
-    bind_explicit_overrides(module, &[(asm, assembly)], type_index, None);
     record_custom_attributes(assembly, module, asm, type_index);
     record_field_offsets(module, assembly, type_offset, type_index);
     if let Some(method) = entry {
@@ -6125,7 +6131,7 @@ fn bind_own_generic_member(
 /// missing" is then visible only to a reader who decodes the token's table byte.
 ///
 /// That arrangement holds exactly as long as no code path can bind a `MethodSpec`, and
-/// [`monomorphize::lower_method_pairs`] is one. So the mark is written here, at the one place that
+/// the method axis of [`monomorphize`] is one. So the mark is written here, at the one place that
 /// knows the token is a generic call, and withdrawn per token AFTER the bind -- the same contract
 /// the type axis has, so a PARTIAL lowering stops the bake by name on either axis.
 fn bind_generic_calls(
@@ -6139,11 +6145,41 @@ fn bind_generic_calls(
         if bind_recognized_generic_call(assembly, module, asm, index, *token) {
             continue;
         }
-        if module.resolve(asm, *token).is_some() {
+        if module.resolve(asm, *token).is_some() || bind_open_generic_call(assembly, module, asm, *token) {
             continue;
         }
         module.mark_unlowered_generic(asm, *token);
     }
+}
+
+/// Binds `token`, a `MethodSpec` whose arguments mention a type parameter, to the generic method itself, or to its dispatch
+/// key where it has no body. `true` when it did.
+///
+/// `Inner<!!0>` named from inside `Outer<T>` is not a call that has to be lowered. No call runs the body that names it: each
+/// runs a copy of `Outer<T>`'s body for its own arguments, and the copy has a token of its own in this one's place
+/// ([`monomorphize`]). But an image keeps that body where a type's tables hold it, because `Outer<T>` is virtual, and a bake
+/// refuses a call without a target. An open member reference is bound for the same reason ([`bind_own_generic_member`]).
+fn bind_open_generic_call(assembly: &Assembly, module: &mut Module, asm: u8, token: Token) -> bool {
+    let is_open = |arguments: Vec<SigType>| arguments.iter().any(monomorphize::mentions_parameter);
+    if !assembly.method_spec_instantiation(token).is_some_and(is_open) {
+        return false;
+    }
+    let Some(definition) = assembly.method_spec_method(token) else {
+        return false;
+    };
+    if let Some(own) = module.resolve(asm, definition) {
+        module.bind_token(asm, token, own);
+        return true;
+    }
+    let method = Some(definition).filter(|definition| definition.table() == METHOD_DEF);
+    let method = method.and_then(|definition| assembly.method(definition.row())).filter(Method::is_virtual);
+    let Some((name, signature)) = method.and_then(|method| Some((method.name()?, method.signature()?))) else {
+        return false;
+    };
+    let key = sig_encode(assembly, name, &signature.parameters, signature.generic_param_count, &[]);
+    let arg_count = u16::try_from(signature.parameters.len() + 1).unwrap_or(u16::MAX);
+    module.bind_call_target(asm, token, key, arg_count);
+    true
 }
 
 /// The NON-GENERIC overload that serves an instantiated generic BCL call, as the declaring type,
@@ -6186,7 +6222,27 @@ fn recognized_generic_overload(
     Some((namespace, type_name, "Reverse", key))
 }
 
-/// Binds one `MethodSpec` if it names a generic BCL method with an intrinsic. `true` when it did.
+/// The method that serves the generic call at `token` for every type argument, once the call is bound to it
+/// ([`bind_recognized_generic_call`]). A copy of generic code that calls `Array.Reverse<T>` calls the same method as any other.
+pub(crate) fn served_for_every_argument(module: &Module, assembly: &Assembly, asm: u8, token: Token) -> Option<MethodId> {
+    let is_recognized = recognized_generic_overload(assembly, token).is_some() || recognized_intrinsic(assembly, token).is_some();
+    module.resolve(asm, token).filter(|_| is_recognized)
+}
+
+/// The runtime's own method that serves an instantiated generic call of the class library, and its parameter count.
+fn recognized_intrinsic(assembly: &Assembly, token: Token) -> Option<((IntrinsicFn, u32), u16)> {
+    let method_token = assembly.method_spec_method(token).filter(|method| method.table() == MEMBER_REF)?;
+    let member = assembly.member_ref(method_token.row())?;
+    let parent = Some(member.parent()).filter(|parent| parent.table() == TYPE_REF)?;
+    let (namespace, type_name) = assembly.type_token_full_name(parent)?;
+    match (namespace.as_str(), type_name.as_str(), member.name()?) {
+        ("System", "Array", "Empty") => Some((intrinsic!(array_empty), 0)),
+        ("System.Threading", "Interlocked", "CompareExchange") => Some((intrinsic!(interlocked_compare_exchange), 3)),
+        _ => None,
+    }
+}
+
+/// Binds one `MethodSpec` if it names a generic BCL method that one method serves for every argument. `true` when it did.
 fn bind_recognized_generic_call(
     assembly: &Assembly,
     module: &mut Module,
@@ -6194,22 +6250,6 @@ fn bind_recognized_generic_call(
     index: &NameIndex,
     token: Token,
 ) -> bool {
-    let Some(method_token) = assembly.method_spec_method(token) else {
-        return false;
-    };
-    if method_token.table() != MEMBER_REF {
-        return false;
-    }
-    let Some(member) = assembly.member_ref(method_token.row()) else {
-        return false;
-    };
-    let parent = member.parent();
-    if parent.table() != TYPE_REF {
-        return false;
-    }
-    let Some((parent_namespace, parent_name)) = assembly.type_token_full_name(parent) else {
-        return false;
-    };
     if let Some((_, _, _, key)) = recognized_generic_overload(assembly, token) {
         let Some(&target) = index.get(&key) else {
             return false;
@@ -6217,16 +6257,7 @@ fn bind_recognized_generic_call(
         module.bind_token(asm, token, target);
         return true;
     }
-
-    let recognized: Option<((IntrinsicFn, u32), u16)> =
-        match (parent_namespace.as_str(), parent_name.as_str(), member.name()) {
-            ("System", "Array", Some("Empty")) => Some((intrinsic!(array_empty), 0)),
-            ("System.Threading", "Interlocked", Some("CompareExchange")) => {
-                Some((intrinsic!(interlocked_compare_exchange), 3))
-            }
-            _ => None,
-        };
-    let Some(((function, intr_id), arg_count)) = recognized else {
+    let Some(((function, intr_id), arg_count)) = recognized_intrinsic(assembly, token) else {
         return false;
     };
     let id = module.add_intrinsic(asm, function, intr_id, arg_count);
@@ -6686,6 +6717,9 @@ fn bcl_intrinsic(
             "Write16" => return Some(intrinsic!(mmio_write16)),
             _ => {}
         }
+    }
+    if namespace == "Lamella.Hardware" && type_name == "PinEvents" && method == "StartThread" {
+        return Some(intrinsic!(pin_callback_thread));
     }
     #[cfg(feature = "board-buses")]
     if namespace == "Lamella.Hardware" && type_name == "BoardBuses" {
@@ -8438,6 +8472,7 @@ fn attr_arg_to_value(argument: &AttrArg, assembly: &Assembly, module: &Module, a
         AttrArg::R4(value) => AttrValue::R4(*value),
         AttrArg::R8(value) => AttrValue::R8(*value),
         AttrArg::Str(text) => AttrValue::Str(text.encode_utf16().collect()),
+        AttrArg::Units(bytes) => AttrValue::string_of(bytes),
         AttrArg::Null => AttrValue::Null,
         AttrArg::Type(name) => AttrValue::Type(attr_type_handle(name, assembly, module, asm).unwrap_or(0)),
         AttrArg::Array(element, elements) => AttrValue::Array {
@@ -9578,6 +9613,14 @@ fn is_wall_clock_type(type_def: &TypeDef<'_>) -> bool {
         .is_some_and(|name| name.namespace == "Lamella.Runtime" && name.name == "Clock")
 }
 
+/// Whether `type_def` is `System.Threading.Interlocked`, whose members are one step to every other thread
+/// ([`lamella_cil_runtime::Module::mark_uninterrupted`]).
+fn is_interlocked_type(type_def: &TypeDef<'_>) -> bool {
+    type_def
+        .name()
+        .is_some_and(|name| name.namespace == "System.Threading" && name.name == "Interlocked")
+}
+
 /// Whether `type_def` is `Lamella.Hardware.PinEvents`. Matched on the FULL name, exactly as the
 /// clock's is: `Dispatch` is an ordinary identifier and a program is free to declare its own.
 fn is_pin_events_type(type_def: &TypeDef<'_>) -> bool {
@@ -10176,143 +10219,9 @@ fn bind_call_targets(
     }
 }
 
-/// Binds MethodImpl bodies and their inherited mappings to every token naming the member.
-/// The shared pass runs after the referenced assemblies and program have loaded: a caller's
-/// MemberRef and the interface's MethodDef must reach the same implementation. Interface
-/// identity and the full signature distinguish members with otherwise identical names.
-///
-/// `session` is the submission among `assemblies` and what the ones before it left: their call sites reach the types
-/// loaded now, their types answer the call sites loaded now, and the submission's own are added to it.
-fn bind_explicit_overrides(
-    module: &mut Module,
-    assemblies: &[(u8, &Assembly<'_>)],
-    type_index: &TypeNameIndex,
-    mut session: Option<(u8, &mut SessionOverrides)>,
-) {
-    let mut definitions = BTreeMap::new();
-    let mut sites: BTreeMap<(TypeId, String), Vec<(u8, Token)>> = BTreeMap::new();
-    let mut inherited: BTreeMap<(TypeId, String), InterfaceOverride> = BTreeMap::new();
-    if let Some((_, earlier)) = &session {
-        for ((interface_id, signature), bodies) in &earlier.bodies {
-            let implementation =
-                InterfaceOverride { interface_id: *interface_id, signature: signature.clone(), bodies: bodies.clone() };
-            inherited.insert((*interface_id, signature.clone()), implementation);
-        }
-    }
-    for &(asm, assembly) in assemblies {
-        // Preserve local aliases for constructed interfaces not yet assigned a TypeId.
-        let mut rows_by_member: BTreeMap<String, Vec<Token>> = BTreeMap::new();
-        for row in 1..=u32::from(u16::MAX) {
-            let Some(member) = assembly.member_ref(row) else {
-                break;
-            };
-            let token = Token::new(MEMBER_REF, row);
-            if let Some(key) = member_ref_row_identity(assembly, &member) {
-                rows_by_member.entry(key).or_default().push(token);
-            }
-            if let Some(key) = interface_member_identity(module, assembly, asm, token, type_index) {
-                sites.entry(key).or_default().push((asm, token));
-            }
-        }
-        for type_def in assembly.type_defs() {
-            let Some(type_id) = module.type_id_of(asm, type_def.token()) else {
-                continue;
-            };
-            definitions.insert(type_id, (asm, assembly, type_def.token()));
-            if type_def.is_interface() {
-                for method in type_def.methods() {
-                    if let Some(signature) = method.signature() {
-                        let key = (type_id, interface_override_signature(
-                            assembly, method.name().unwrap_or(""), &signature,
-                        ));
-                        sites.entry(key).or_default().push((asm, method.token()));
-                    }
-                }
-            }
-            for (body_token, declaration_token) in type_def.method_impls() {
-                let Some(body) = module.resolve(asm, body_token) else {
-                    continue;
-                };
-                module.add_explicit_override(asm, type_id, declaration_token, body);
-                let identity = match declaration_token.table() {
-                    METHOD_DEF => method_def_identity(assembly, declaration_token),
-                    MEMBER_REF => assembly.member_ref(declaration_token.row())
-                        .and_then(|member| member_ref_row_identity(assembly, &member)),
-                    _ => None,
-                };
-                if let Some(tokens) = identity.and_then(|key| rows_by_member.get(&key)) {
-                    for &token in tokens {
-                        module.add_explicit_override(asm, type_id, token, body);
-                    }
-                }
-                let Some((interface_id, signature)) = interface_member_identity(
-                    module, assembly, asm, declaration_token, type_index,
-                ) else {
-                    continue;
-                };
-                if !module.implements_interface(type_id, interface_id) {
-                    continue;
-                }
-                let key = (interface_id, signature.clone());
-                let declarations = sites.entry(key.clone()).or_default();
-                if !declarations.contains(&(asm, declaration_token)) {
-                    declarations.push((asm, declaration_token));
-                }
-                let entry = inherited.entry(key).or_insert_with(|| InterfaceOverride {
-                    interface_id,
-                    signature,
-                    bodies: BTreeMap::new(),
-                });
-                entry.bodies.insert(type_id, body);
-            }
-        }
-    }
-    for (identity, implementation) in &inherited {
-        let mut bodies: BTreeMap<TypeId, MethodId> = BTreeMap::new();
-        for &type_id in definitions.keys() {
-            if let Some(body) = inherited_interface_override(
-                module, &definitions, type_index, type_id, implementation,
-            ) {
-                bodies.insert(type_id, body);
-            }
-        }
-        if let Some((submission, session)) = &mut session {
-            let explicit: BTreeSet<MethodId> = implementation.bodies.values().copied().collect();
-            let mut declared = bodies.clone();
-            declared.retain(|type_id, body| {
-                explicit.contains(body) && definitions.get(type_id).is_some_and(|&(asm, ..)| asm == *submission)
-            });
-            if !declared.is_empty() {
-                session.bodies.entry(identity.clone()).or_default().extend(declared);
-            }
-            bodies.extend(session.bodies.get(identity).into_iter().flatten());
-            for &type_id in session.derived.keys() {
-                // The submission's own classes are answered above, from their metadata.
-                if definitions.contains_key(&type_id) {
-                    continue;
-                }
-                if let Some(body) = session.inherited_body(module, identity.0, &implementation.bodies, type_id) {
-                    bodies.insert(type_id, body);
-                }
-            }
-        }
-        let earlier = session.as_ref().and_then(|(_, session)| session.sites.get(identity));
-        for &(asm, declaration) in sites.get(identity).into_iter().chain(earlier).flatten() {
-            for (&type_id, &body) in &bodies {
-                module.add_explicit_override(asm, type_id, declaration, body);
-            }
-        }
-    }
-    if let Some((submission, session)) = session {
-        for (identity, mut declarations) in sites {
-            declarations.retain(|&(asm, _)| asm == submission);
-            if !declarations.is_empty() && session.interfaces.contains(&identity.0) {
-                session.sites.entry(identity).or_default().extend(declarations);
-            }
-        }
-    }
-}
-
+/// The interface that declares the method `token`, a row of `assembly`, and the method's name and signature
+/// ([`interface_override_signature`]).
+#[cfg(feature = "generics")]
 fn interface_member_identity(
     module: &Module,
     assembly: &Assembly<'_>,
@@ -10336,6 +10245,7 @@ fn interface_member_identity(
     Some((type_id, interface_override_signature(assembly, name, &signature)))
 }
 
+#[cfg(feature = "generics")]
 fn override_type_id(
     module: &Module,
     assembly: &Assembly<'_>,
@@ -10348,108 +10258,12 @@ fn override_type_id(
     })
 }
 
-struct InterfaceOverride {
-    interface_id: TypeId,
-    signature: String,
-    bodies: BTreeMap<TypeId, MethodId>,
-}
-
+/// A method's name and whole signature, the result first, spelled as [`sig_encode`] spells a key.
+#[cfg(feature = "generics")]
 fn interface_override_signature(assembly: &Assembly, name: &str, signature: &MethodSig) -> String {
     let mut types = alloc::vec![signature.return_type.clone()];
     types.extend_from_slice(&signature.parameters);
     sig_encode(assembly, name, &types, signature.generic_param_count, &[])
-}
-
-/// Inherits a MethodImpl mapping unless a nearer interface reimplementation replaces it.
-/// A fresh mapping searches each class before its base, with explicit bodies preceding
-/// public virtual members in that class. Without re-listing, hiding preserves the mapping.
-fn inherited_interface_override(
-    module: &Module,
-    definitions: &BTreeMap<TypeId, (u8, &Assembly<'_>, Token)>,
-    type_index: &TypeNameIndex,
-    runtime_type: TypeId,
-    implementation: &InterfaceOverride,
-) -> Option<MethodId> {
-    if !module.implements_interface(runtime_type, implementation.interface_id) {
-        return None;
-    }
-    let mut current = Some(runtime_type);
-    let mut fresh_mapping = false;
-    for _ in 0..module.type_count() {
-        let type_id = current?;
-        if let Some(&body) = implementation.bodies.get(&type_id) {
-            return Some(body);
-        }
-        let &(asm, assembly, token) = definitions.get(&type_id)?;
-        let definition = assembly.type_def(token.row())?;
-        fresh_mapping |= definition.interfaces().any(|token| {
-            override_type_id(module, assembly, asm, token, type_index).is_some_and(|interface| {
-                interface == implementation.interface_id
-                    || module.implements_interface(interface, implementation.interface_id)
-            })
-        });
-        if fresh_mapping {
-            for method in definition.methods() {
-                // An implicit CLI interface implementation is a public instance virtual.
-                if method.flags() & (0x0007 | 0x0010 | METHOD_VIRTUAL) != (0x0006 | METHOD_VIRTUAL) {
-                    continue;
-                }
-                let Some(signature) = method.signature() else {
-                    continue;
-                };
-                if interface_override_signature(assembly, method.name().unwrap_or(""), &signature)
-                    != implementation.signature
-                {
-                    continue;
-                }
-                let body = module.resolve(asm, Token::new(METHOD_DEF, method.rid()))?;
-                return Some(match module.method_slot(body) {
-                    Some(slot) => module.vtable_entry(runtime_type, slot).unwrap_or(body),
-                    None => overriding_body(module, definitions, runtime_type, type_id, &implementation.signature)
-                        .unwrap_or(body),
-                });
-            }
-        }
-        current = module.type_base(type_id);
-    }
-    None
-}
-
-/// The body by which `runtime_type` overrides the virtual method of `signature` that its ancestor `declaring`
-/// introduces or overrides, the most derived one, or `None` where no type between them overrides it.
-///
-/// A method marked `newslot` is a method of its own and ends the overrides of the one it is named like: a method of the
-/// same signature declared below it overrides the new one (ECMA-335 6th ed II.10.3 and II.10.3.1).
-fn overriding_body(
-    module: &Module,
-    definitions: &BTreeMap<TypeId, (u8, &Assembly<'_>, Token)>,
-    runtime_type: TypeId,
-    declaring: TypeId,
-    signature: &str,
-) -> Option<MethodId> {
-    let mut derived: Vec<TypeId> = Vec::new();
-    let mut current = runtime_type;
-    while current != declaring && derived.len() < module.type_count() {
-        derived.push(current);
-        current = module.type_base(current)?;
-    }
-    let mut body = None;
-    for type_id in derived.into_iter().rev() {
-        let &(asm, assembly, token) = definitions.get(&type_id)?;
-        let declared = assembly.type_def(token.row())?.methods().find(|method| {
-            method.flags() & METHOD_VIRTUAL != 0
-                && method.signature().is_some_and(|sig| {
-                    interface_override_signature(assembly, method.name().unwrap_or(""), &sig) == signature
-                })
-        });
-        if let Some(method) = declared {
-            if method.flags() & METHOD_NEWSLOT != 0 {
-                break;
-            }
-            body = module.resolve(asm, Token::new(METHOD_DEF, method.rid())).or(body);
-        }
-    }
-    body
 }
 
 /// What a `MemberRef` row MEANS -- its parent, name and signature -- as a comparable key, so two
@@ -11521,7 +11335,8 @@ pub(crate) struct TypeSource<'a, 'pe> {
 /// resolves to in the loaded types' index.
 fn enum_underlying(module: &Module, asm: u8, token: Token, types: Option<TypeSource<'_, '_>>) -> Option<PrimKind> {
     let recorded = |handle| module.enum_underlying_prim_by_handle(handle).and_then(CastPrim::prim_kind);
-    if let Some(kind) = recorded(asm_key(asm, token.0)) {
+    let of_type = |type_id| module.type_handle_of(type_id).and_then(recorded);
+    if let Some(kind) = recorded(asm_key(asm, token.0)).or_else(|| of_type(module.type_id_of(asm, token)?)) {
         return Some(kind);
     }
     let source = types.filter(|source| source.asm == asm)?;

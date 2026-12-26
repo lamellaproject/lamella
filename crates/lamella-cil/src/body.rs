@@ -5,6 +5,7 @@ use crate::codec::{self, DecodeError, EncodeError};
 use crate::instruction::Instruction;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 use lamella_token::Token;
 
@@ -285,6 +286,34 @@ pub fn read_body_layout(bytes: &[u8]) -> Result<BodyLayout, BodyError> {
     })
 }
 
+/// Where a method body names the type of each typed `catch` clause (ECMA-335 6th ed II.24.4.6): the offset of the token's four
+/// bytes, from the body's first byte, and the token.
+///
+/// It is for a copy of a generic method's body, `catch (Problem<T>)`: no instruction names that type.
+///
+/// # Errors
+/// As [`read_body_layout`]'s.
+pub fn caught_types(bytes: &[u8]) -> Result<Vec<(usize, Token)>, BodyError> {
+    let first = *bytes.first().ok_or(BodyError::UnexpectedEnd)?;
+    let mut found = Vec::new();
+    // A body with a tiny header has no sections (II.25.4.2).
+    if first & FORMAT_MASK == FAT_FORMAT {
+        let (header_len, _, _, _, code_size, more_sections) = read_fat_header(bytes)?;
+        if more_sections {
+            let places = RefCell::new(&mut found);
+            read_sections(bytes, round_up_to_4(header_len.saturating_add(code_size)), &|clause| {
+                let last_at = clause.last_at;
+                let clause = byte_clause(clause)?;
+                if let EhKind::Catch(token) = clause.kind {
+                    places.borrow_mut().push((last_at, token));
+                }
+                Ok(clause)
+            })?;
+        }
+    }
+    Ok(found)
+}
+
 type FatHeader = (usize, u16, bool, Option<Token>, usize, bool);
 
 fn read_fat_header(bytes: &[u8]) -> Result<FatHeader, BodyError> {
@@ -339,8 +368,10 @@ fn read_sections(
         let clauses = bytes
             .get(pos + 4..pos + 4 + count * clause_len)
             .ok_or(BodyError::UnexpectedEnd)?;
-        for clause in clauses.chunks_exact(clause_len) {
-            handlers.push(make_clause(read_raw_clause(clause, fat))?);
+        for (index, clause) in clauses.chunks_exact(clause_len).enumerate() {
+            // The last four bytes of a clause, in either form.
+            let last_at = pos + 4 + (index + 1) * clause_len - 4;
+            handlers.push(make_clause(read_raw_clause(clause, fat, last_at))?);
         }
         let section_end = pos + data_size;
         if kind & SECT_MORE_SECTS == 0 {
@@ -359,9 +390,11 @@ struct RawClause {
     handler_offset: u32,
     handler_len: u32,
     last: u32,
+    /// Where `last` stands, from the body's first byte.
+    last_at: usize,
 }
 
-fn read_raw_clause(clause: &[u8], fat: bool) -> RawClause {
+fn read_raw_clause(clause: &[u8], fat: bool, last_at: usize) -> RawClause {
     let (flags, try_offset, try_len, handler_offset, handler_len, last) = if fat {
         (
             le32(clause, 0),
@@ -388,6 +421,7 @@ fn read_raw_clause(clause: &[u8], fat: bool) -> RawClause {
         handler_offset,
         handler_len,
         last,
+        last_at,
     }
 }
 

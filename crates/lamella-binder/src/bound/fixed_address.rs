@@ -436,8 +436,8 @@ impl Binder {
     // A captured variable can supply an array, an index or another part
     // of the initializer without having its own address taken (ECMA-334
     // 4th ed 27.6, The fixed statement). C# 3 and 4 allow these uses
-    // (C# 3.0 spec, 18.6, The fixed statement). The restriction returns
-    // in ECMA-334 5th ed 23.7, The fixed statement.
+    // (C# 3.0 spec, 18.6, and C# 4.0 spec, 18.6, The fixed statement).
+    // The restriction returns in ECMA-334 5th ed 23.7, The fixed statement.
     pub(super) fn record_fixed_initializer_uses(&mut self, name: &str, depth: usize, span: Span) {
         let Some((initializer, outer_scopes)) = self.fixed_initializer else {
             return;

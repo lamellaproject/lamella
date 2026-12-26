@@ -28,6 +28,16 @@ use alloc::string::String;
 /// in the format this module reads. An object without it keeps every table entry it lays.
 pub const DISPATCH_RECORDS: &str = "__lamella_dispatch_records_v1";
 
+/// The emitter identifies exception descriptors and accounts for each
+/// function that can make an exception available as a receiver.
+pub const EXCEPTION_RECORDS: &str = "__lamella_exception_records_v1";
+const EXCEPTION_TYPE_PREFIX: &str = "__lamella_exception_type_";
+const EXCEPTION_ESCAPE_PREFIX: &str = "__lamella_exception_escape_";
+
+/// A trap with this prefix identifies the method omitted because no
+/// exception can reach a virtual or interface call.
+pub const UNREAD_EXCEPTION_PREFIX: &str = "__lamella_unread_exception.";
+
 /// The prefix of a virtual-slot record whose declaring type is named.
 const VIRTUAL_PREFIX: &str = "__lamella_dispatch_v_";
 /// The prefix of a virtual-slot record whose call site could not name the declaring type.
@@ -36,6 +46,8 @@ const ANY_VIRTUAL_PREFIX: &str = "__lamella_dispatch_any_";
 const INTERFACE_PREFIX: &str = "__lamella_dispatch_i_";
 /// The prefix of a descriptor's immediate-base record.
 const HIERARCHY_PREFIX: &str = "__lamella_hierarchy_";
+const FINALIZER_PREFIX: &str = "__lamella_finalizer_";
+const DYNAMIC_ALLOC_PREFIX: &str = "__lamella_dynamic_alloc_";
 
 /// The function a link points every table entry at whose method no kept function dispatches to.
 ///
@@ -129,11 +141,80 @@ pub fn hierarchy_record(name: &str) -> Option<(&str, Option<&str>)> {
     Some((descriptor, (!base.is_empty()).then_some(base)))
 }
 
-/// Whether a symbol name is a record of either kind, or the mark -- the names a trim keeps without
-/// a byte span to copy.
+/// An allocation names the exact type and the body that must run when an
+/// instance becomes eligible for finalization. The caller determines whether
+/// the allocation survives linking.
+#[must_use]
+pub fn finalizer_record_name(descriptor: &str, method: &str, caller: &str) -> String {
+    format!(
+        "{FINALIZER_PREFIX}{}_{descriptor}{}_{method}{caller}",
+        descriptor.len(),
+        method.len()
+    )
+}
+
+/// Reads the descriptor, finalizer and allocating function from a record name.
+#[must_use]
+pub fn finalizer_record(name: &str) -> Option<(&str, &str, &str)> {
+    let (descriptor, rest) = length_prefixed(name.strip_prefix(FINALIZER_PREFIX)?)?;
+    let (method, caller) = length_prefixed(rest)?;
+    if descriptor.is_empty() || method.is_empty() || caller.is_empty() {
+        return None;
+    }
+    Some((descriptor, method, caller))
+}
+
+/// A clone takes its descriptor from the source object. The caller needs
+/// registration only if the image contains a type with a finalizer.
+#[must_use]
+pub fn dynamic_alloc_record_name(caller: &str) -> String {
+    format!("{DYNAMIC_ALLOC_PREFIX}{caller}")
+}
+
+/// Reads the allocating function when the type is known only at run time.
+#[must_use]
+pub fn dynamic_alloc_record(name: &str) -> Option<&str> {
+    name.strip_prefix(DYNAMIC_ALLOC_PREFIX)
+        .filter(|caller| !caller.is_empty())
+}
+
+/// Names the descriptor of an exception class.
+#[must_use]
+pub fn exception_type_record_name(descriptor: &str) -> String {
+    format!("{EXCEPTION_TYPE_PREFIX}{descriptor}")
+}
+
+/// Reads the descriptor named by an exception record.
+#[must_use]
+pub fn exception_type_record(name: &str) -> Option<&str> {
+    name.strip_prefix(EXCEPTION_TYPE_PREFIX)
+        .filter(|descriptor| !descriptor.is_empty())
+}
+
+/// Names a function that can expose an exception object to a caller or a handler.
+#[must_use]
+pub fn exception_escape_record_name(caller: &str) -> String {
+    format!("{EXCEPTION_ESCAPE_PREFIX}{caller}")
+}
+
+/// Reads the function named by an escape record.
+#[must_use]
+pub fn exception_escape_record(name: &str) -> Option<&str> {
+    name.strip_prefix(EXCEPTION_ESCAPE_PREFIX)
+        .filter(|caller| !caller.is_empty())
+}
+
+/// The linker keeps records and their format marker without copying any bytes.
 #[must_use]
 pub fn is_record(name: &str) -> bool {
-    name == DISPATCH_RECORDS || dispatch_record(name).is_some() || hierarchy_record(name).is_some()
+    name == DISPATCH_RECORDS
+        || name == EXCEPTION_RECORDS
+        || exception_type_record(name).is_some()
+        || exception_escape_record(name).is_some()
+        || dispatch_record(name).is_some()
+        || hierarchy_record(name).is_some()
+        || finalizer_record(name).is_some()
+        || dynamic_alloc_record(name).is_some()
 }
 
 /// Splits `<length>_<that many bytes><rest>` into the counted part and the rest.
@@ -178,6 +259,41 @@ mod tests {
         assert_eq!(hierarchy_record(&name), Some((DESCRIPTOR, Some(base))));
         let end = hierarchy_record_name(DESCRIPTOR, None);
         assert_eq!(hierarchy_record(&end), Some((DESCRIPTOR, None)));
+    }
+
+    #[test]
+    fn an_allocation_names_its_descriptor_its_finalizer_and_its_caller() {
+        let clone = dynamic_alloc_record_name(CALLER);
+        assert_eq!(dynamic_alloc_record(&clone), Some(CALLER));
+        assert!(is_record(&clone));
+        assert!(!is_record(DYNAMIC_ALLOC_PREFIX));
+        let method = "Device_Handle.Finalize..v";
+        let name = finalizer_record_name(DESCRIPTOR, method, CALLER);
+        assert_eq!(finalizer_record(&name), Some((DESCRIPTOR, method, CALLER)));
+        assert!(is_record(&name));
+        for malformed in [
+            finalizer_record_name("", method, CALLER),
+            finalizer_record_name(DESCRIPTOR, "", CALLER),
+            finalizer_record_name(DESCRIPTOR, method, ""),
+            format!("{FINALIZER_PREFIX}3_abc100_f"),
+        ] {
+            assert_eq!(finalizer_record(&malformed), None);
+            assert!(!is_record(&malformed));
+        }
+    }
+
+    #[test]
+    fn an_exception_record_names_a_descriptor_or_a_caller() {
+        let class = exception_type_record_name(DESCRIPTOR);
+        let escape = exception_escape_record_name(CALLER);
+        assert_eq!(exception_type_record(&class), Some(DESCRIPTOR));
+        assert_eq!(exception_escape_record(&escape), Some(CALLER));
+        for record in [EXCEPTION_RECORDS, &class, &escape] {
+            assert!(is_record(record));
+        }
+        for name in [EXCEPTION_TYPE_PREFIX, EXCEPTION_ESCAPE_PREFIX, UNREAD_EXCEPTION_PREFIX] {
+            assert!(!is_record(name));
+        }
     }
 
     #[test]

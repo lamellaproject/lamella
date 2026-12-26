@@ -367,18 +367,11 @@ internal sealed class Rp2350I2cDriver : I2cDriver
             Pause(ClearHalfPeriodUs);
             Mmio.Write32(_binding.IoSclCtrl, _pinLow);
             Pause(ClearHalfPeriodUs);
-            Mmio.Write32(_binding.IoSclCtrl, _pinReleased);
-            clocking = AwaitPadHigh(_sclStatus, start);
-        }
-        if (clocking)
-        {
-            Pause(ClearHalfPeriodUs);
-            Mmio.Write32(_binding.IoSclCtrl, _pinLow);
-            Pause(ClearHalfPeriodUs);
             Mmio.Write32(_binding.IoSdaCtrl, _pinLow);
             Pause(ClearHalfPeriodUs);
             Mmio.Write32(_binding.IoSclCtrl, _pinReleased);
-            if (AwaitPadHigh(_sclStatus, start)) Pause(ClearHalfPeriodUs);
+            clocking = AwaitPadHigh(_sclStatus, start);
+            Pause(ClearHalfPeriodUs);
             Mmio.Write32(_binding.IoSdaCtrl, _pinReleased);
             Pause(ClearHalfPeriodUs);
         }

@@ -47,6 +47,8 @@ namespace System.Device.Gpio
         public virtual void Toggle() { _controller.Toggle(_pinNumber); }
 
         /// <summary>Occurs when the value of this pin changes.</summary>
+        /// <remarks>The handlers of all pins run one after the other on one background thread, so a handler that
+        /// waits holds up the others.</remarks>
         public virtual event PinChangeEventHandler ValueChanged
         {
             add

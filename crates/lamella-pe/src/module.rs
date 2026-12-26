@@ -778,6 +778,17 @@ impl ImageBuilder {
         }
     }
 
+    /// Adds bits to an already-written `TypeDef` row's `Flags` (II.23.1.15), for an attribute that is
+    /// read after the row exists, as [`set_field_flags`](Self::set_field_flags) does for a field.
+    pub fn add_type_flags(&mut self, ty: Token, flags: u32) {
+        if ty.table() != table::TYPE_DEF {
+            return;
+        }
+        if let Some(&Column::U32(old)) = self.tables.cell(table::TYPE_DEF, ty.row(), 0) {
+            self.tables.set_cell(table::TYPE_DEF, ty.row(), 0, Column::U32(old | flags));
+        }
+    }
+
     /// The token of this module's single `Assembly` row (II.22.2, always row 1) -- the
     /// `HasCustomAttribute` parent an `[assembly: ...]` global attribute (24.2) attaches to.
     #[must_use]

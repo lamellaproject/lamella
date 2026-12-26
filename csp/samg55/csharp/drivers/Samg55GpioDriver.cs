@@ -7,7 +7,12 @@ internal sealed class Samg55GpioDriver : GpioDriver
 {
     protected internal override int PinCount { get { return 48; } }
 
-    protected internal override void OpenPin(int pinNumber) { }
+    protected internal override void OpenPin(int pinNumber)
+    {
+        if (pinNumber < 0 || pinNumber >= PinCount) return;
+        Mmio.Write32(Samg55Instances.PMC_BASE + Samg55PmcLayout.PCER0_OFF,
+            1u << (int)(pinNumber < 32 ? Samg55Instances.PIOA_PID : Samg55Instances.PIOB_PID));
+    }
 
     protected internal override void ClosePin(int pinNumber)
     {

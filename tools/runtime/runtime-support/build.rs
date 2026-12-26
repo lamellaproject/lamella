@@ -8,6 +8,9 @@
 //! build for the Cortex-M33 is an RP2350's, since every other board links the Thumb-1 archive, and the
 //! image plan of that part keeps the RAM those stacks lie in. `worker-stacks-16k` asks for them without a
 //! board.
+//!
+//! Says whether this is a board's build (`board_build`): one with a `board-*` feature, or with one of the two that only
+//! a board has, its radio and its PSRAM. The library refuses a feature that is for testing alone there.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -19,6 +22,11 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(guarded_stacks)");
     let board = std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CARGO_FEATURE_BOARD_"));
+    println!("cargo::rustc-check-cfg=cfg(board_build)");
+    let of_a_board = ["CARGO_FEATURE_WIFI", "CARGO_FEATURE_PSRAM_HEAP"];
+    if board || of_a_board.iter().any(|name| std::env::var_os(name).is_some()) {
+        println!("cargo::rustc-cfg=board_build");
+    }
     let asked = std::env::var_os("CARGO_FEATURE_WORKER_STACKS_16K").is_some();
     if target.starts_with("thumbv8m.main") {
         if board || asked {

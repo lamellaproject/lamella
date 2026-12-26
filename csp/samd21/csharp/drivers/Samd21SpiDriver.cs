@@ -264,19 +264,11 @@ internal sealed class Samd21SpiDriver : SpiDriver
 
     static void BadArgument(string why)
     {
-#if LAMELLA_CORLIB_LINKED
         throw new System.ArgumentException(why);
-#else
-        throw new System.Exception(why);
-#endif
     }
 
     static void Invalid(string why)
     {
-#if LAMELLA_CORLIB_LINKED
         throw new System.InvalidOperationException(why);
-#else
-        throw new System.Exception(why);
-#endif
     }
 }

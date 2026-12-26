@@ -14,7 +14,7 @@ use crate::resolver::{
     ARRAY_DESC_MARK, STRING_ALLOCATING_SEAMS, STRING_TYPEDESC_SYMBOL, TypeMeta, VtableEntry,
     descriptor_symbol,
 };
-use crate::stringgen::CONSOLE_WRITE_BYTES;
+use crate::stringgen::{CONSOLE_WRITE_BYTES, LiteralPool};
 use crate::target::falls_through;
 pub use crate::resolver::DescQualifiers;
 pub use crate::stackmaps::AssemblyStatics;
@@ -956,6 +956,7 @@ fn lower_module_inner(
         None,
         None,
         None,
+        &Default::default(),
     )
         .map(|(bytes, ..)| bytes)
 }
@@ -980,6 +981,14 @@ pub type LibraryStubReport = alloc::vec::Vec<(usize, LowerError)>;
 /// `LineTable` newtype of its own.
 pub type MethodLineTables = Vec<(u32, Vec<(u32, u32)>)>;
 
+#[derive(Default)]
+struct LiteralLayout {
+    // Each span starts at the optional object header and includes the payload.
+    spans: Vec<(u32, u32)>,
+    // A method holds one relative word per literal it uses.
+    sites: Vec<(u32, usize)>,
+}
+
 type LoweredModule = (
     Vec<u8>,
     Vec<u32>,
@@ -992,8 +1001,10 @@ type LoweredModule = (
     LibraryStubReport,
     Vec<Vec<(u32, u32)>>,
     Option<u32>,
+    // The last function ends before the shared literals and descriptors.
     u32,
     Vec<FrameFacts>,
+    LiteralLayout,
 );
 
 /// One function's `.lamella_stackmaps` METHOD_SLOTS record material (the shared format in
@@ -1139,6 +1150,7 @@ fn lower_module_to_image(
     debug: Option<&crate::debugmap::ObjectDebug>,
     string_handle: Option<u32>,
     type_handle: Option<u32>,
+    records: &crate::build::reflection::Records,
 ) -> Result<LoweredModule, LowerError> {
     let mut program = funcs.to_vec();
     if !relocate {
@@ -1163,6 +1175,8 @@ fn lower_module_to_image(
     let mut abs_desc_relocs: Vec<DescReloc> = Vec::new();
     let mut if_kept_desc_relocs: Vec<DescReloc> = Vec::new();
     let string_header: Option<u32> = string_handle.filter(|_| relocate);
+    let mut literals = LiteralPool::new();
+    let mut literal_layout = LiteralLayout::default();
     let mut type_descs: TypeDescs = Vec::new();
     let mut type_desc_labels: Vec<(TypeHandle, Label)> = Vec::new();
     let mut method_records: Vec<Option<MethodRecordInfo>> = Vec::with_capacity(funcs.len());
@@ -1187,7 +1201,6 @@ fn lower_module_to_image(
             let mut s_desc_labels: Vec<(TypeHandle, Label)> = Vec::new();
             let mut s_call_relocs: Vec<(u32, u32)> = Vec::new();
             let mut s_desc_relocs: Vec<DescReloc> = Vec::new();
-            let mut s_abs_desc_relocs: Vec<DescReloc> = Vec::new();
             let mut s_externs = externs.clone();
             let lowered = if let Err(errors) = lamella_ir::verify(func) {
                 Err(LowerError::NotWellFormed { errors })
@@ -1204,8 +1217,8 @@ fn lower_module_to_image(
                     profile,
                     &mut s_call_relocs,
                     &mut s_desc_relocs,
-                    &mut s_abs_desc_relocs,
-                    string_header,
+                    &mut LiteralPool::new(),
+                    &mut Vec::new(),
                     relocate,
                     source_map,
                     &mut Vec::new(),
@@ -1231,8 +1244,8 @@ fn lower_module_to_image(
                         profile,
                         &mut call_relocs,
                         &mut desc_relocs,
-                        &mut abs_desc_relocs,
-                        string_header,
+                        &mut literals,
+                        &mut literal_layout.sites,
                         relocate,
                         source_map,
                         &mut lines,
@@ -1254,8 +1267,8 @@ fn lower_module_to_image(
                 profile,
                 &mut call_relocs,
                 &mut desc_relocs,
-                &mut abs_desc_relocs,
-                string_header,
+                &mut literals,
+                &mut literal_layout.sites,
                 relocate,
                 source_map,
                 &mut lines,
@@ -1266,6 +1279,23 @@ fn lower_module_to_image(
         method_frames.push(frame);
     }
     let mut code_end = enc.position();
+    // Put the objects outside every method's extent. The linker can then
+    // discard the first caller without losing a string another method uses.
+    for (label, bytes) in literals.into_blobs() {
+        let start = enc.position();
+        if let Some(handle) = string_header {
+            abs_desc_relocs.push((start, DESC_SYMBOL_FLAG | handle, 0));
+            enc.emit_word(0);
+        }
+        enc.bind_label(label);
+        enc.emit_bytes(&bytes);
+        while !enc.position().is_multiple_of(4) {
+            enc.emit_bytes(&[0]);
+        }
+        if relocate {
+            literal_layout.spans.push((start, enc.position() - start));
+        }
+    }
     let names_want_header = !cfg!(feature = "strip-type-names")
         && descriptors.iter().any(|m| m.full_name.is_some());
     let lays_ambient_word = relocate && !tolerant;
@@ -1291,6 +1321,9 @@ fn lower_module_to_image(
                 type_desc_labels.push((handle, label));
             }
         }
+    }
+    for &handle in &records.handles {
+        descriptor_label(&mut enc, handle, descriptors, 0, &[], &mut type_descs, &mut type_desc_labels, externs);
     }
     let type_handle = type_handle.filter(|_| relocate && !descriptors.is_empty()).and_then(|handle| {
         let handle = TypeHandle(handle);
@@ -1322,6 +1355,7 @@ fn lower_module_to_image(
             });
         }
     }
+    // The program supplies the descriptor word for all libraries.
     let mut string_typedesc_position = lays_ambient_word.then(|| {
         debug_assert_eq!(
             enc.position() % 4,
@@ -1371,10 +1405,13 @@ fn lower_module_to_image(
                 }
             }
         }
-        lay_base_chains(&mut enc, descriptors, &mut type_descs, &mut type_desc_labels, externs, relocate);
     }
+    lay_base_chains(&mut enc, descriptors, &mut type_descs, &mut type_desc_labels, externs, relocate);
     let mut arrayi = 0;
     while arrayi < type_descs.len() {
+        if type_descs[arrayi].element.is_none() {
+            type_descs[arrayi].element = records.vector_element(type_desc_labels[arrayi].0);
+        }
         let Some(element) = type_descs[arrayi].element else {
             arrayi += 1;
             continue;
@@ -1432,6 +1469,7 @@ fn lower_module_to_image(
         &func_labels,
         DescEmitCtx {
             descriptors,
+            records,
             relocate,
             desc_relocs: &mut desc_relocs,
             abs_desc_relocs: &mut abs_desc_relocs,
@@ -1464,6 +1502,12 @@ fn lower_module_to_image(
         }
         for (at, _) in &mut call_relocs {
             *at = lamella_asm_riscv32::shift_position(shifts, *at);
+        }
+        for (at, _) in &mut literal_layout.sites {
+            *at = lamella_asm_riscv32::shift_position(shifts, *at);
+        }
+        for (start, _) in &mut literal_layout.spans {
+            *start = lamella_asm_riscv32::shift_position(shifts, *start);
         }
         for (_, vtable_start, _, _) in &mut desc_syms {
             *vtable_start = lamella_asm_riscv32::shift_position(shifts, *vtable_start);
@@ -1504,6 +1548,7 @@ fn lower_module_to_image(
         string_typedesc_position,
         code_end,
         method_frames,
+        literal_layout,
     ))
 }
 
@@ -1759,6 +1804,26 @@ fn lower_object_relocatable(
     tolerant: bool,
     debug: Option<&crate::debugmap::ObjectDebug>,
 ) -> Result<(Vec<u8>, LibraryStubReport, MethodLineTables), LowerError> {
+    lower_object_with_records(
+        funcs, names, externs, descriptors, statics, reference_statics, qualifiers, profile, tolerant, debug, &Default::default(), None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_object_with_records(
+    funcs: &[Function],
+    names: &[&str],
+    externs: &[&str],
+    descriptors: &[TypeMeta],
+    statics: Option<&AssemblyStatics>,
+    reference_statics: &[&str],
+    qualifiers: &DescQualifiers,
+    profile: RiscvProfile,
+    tolerant: bool,
+    debug: Option<&crate::debugmap::ObjectDebug>,
+    records: &crate::build::reflection::Records,
+    resolver: Option<&crate::resolver::MetadataResolver<'_>>,
+) -> Result<(Vec<u8>, LibraryStubReport, MethodLineTables), LowerError> {
     let mut extern_names: Vec<alloc::string::String> =
         externs.iter().map(|s| (*s).into()).collect();
     let mut expanded: Vec<Function> = funcs.to_vec();
@@ -1800,6 +1865,7 @@ fn lower_object_relocatable(
         string_typedesc_position,
         code_end,
         method_frames,
+        literal_layout,
     ) = lower_module_to_image(
         &program,
         alloc,
@@ -1811,6 +1877,7 @@ fn lower_object_relocatable(
         debug,
         qualifiers.string,
         qualifiers.type_object_class,
+        records,
     )?;
     let method_records: Vec<(usize, MethodRecordInfo)> = method_records
         .into_iter()
@@ -1891,6 +1958,8 @@ fn lower_object_relocatable(
         .map(|&(_, target, _)| target & !DESC_SYMBOL_FLAG)
         .filter(|handle| !desc_index.iter().any(|(h, _, _)| h == handle))
         .collect();
+    let imports = records.imports(descriptors);
+    undef_desc_handles.extend(imports.keys().copied());
     undef_desc_handles.sort_unstable();
     undef_desc_handles.dedup();
     let undef_desc_names: Vec<alloc::string::String> = undef_desc_handles
@@ -1989,6 +2058,30 @@ fn lower_object_relocatable(
             addend: 0,
         })
         .collect();
+    let first_literal = symbols.len() as u32;
+    let literal_names: Vec<_> = (0..literal_layout.spans.len())
+        .map(|id| crate::stringgen::local_literal_name(qualifiers.own.as_deref(), names, id))
+        .collect();
+    for (name, (value, size)) in literal_names.iter().zip(literal_layout.spans) {
+        symbols.push(lamella_elf::Symbol {
+            name,
+            value,
+            size,
+            binding: lamella_elf::Binding::Local,
+            kind: lamella_elf::SymbolType::NoType,
+            section: lamella_elf::SymbolSection::Text,
+        });
+    }
+    // A reference points at the unit count. The descriptor pointer,
+    // when present, occupies the preceding word in the same symbol.
+    for (offset, id) in literal_layout.sites {
+        relocations.push(lamella_elf::Relocation {
+            offset,
+            symbol: first_literal + id as u32,
+            kind: lamella_elf::riscv::R_LAMELLA_REL_DESC,
+            addend: if qualifiers.string.is_some() { 4 } else { 0 },
+        });
+    }
     for (&(offset, target, addend), kind) in desc_relocs
         .iter()
         .map(|r| (r, lamella_elf::riscv::R_LAMELLA_REL_DESC))
@@ -2111,7 +2204,15 @@ fn lower_object_relocatable(
         &mut symbols,
         &mut relocations,
     );
-    let dispatch_records = crate::dispatch::record_names(&program, names, descriptors, qualifiers);
+    records.emit(
+        &mut text, &mut symbols, &mut relocations, lamella_elf::Machine::RiscV,
+        |handle| desc_index.iter().find(|(h, ..)| *h == handle)
+            .map(|&(_, index, bytes)| (index, bytes as i32))
+            .or_else(|| Some((*undef_desc_index.get(&handle)?, *imports.get(&handle)?))),
+    ).ok_or(LowerError::Unsupported)?;
+    // Read the calls before rewriting imports to indices so that an
+    // external constructor still carries its managed symbol.
+    let dispatch_records = crate::dispatch::record_names(&expanded, names, descriptors, qualifiers, resolver);
     symbols.extend(
         dispatch_records
             .iter()
@@ -2269,8 +2370,8 @@ fn lower_function(
     profile: RiscvProfile,
     relocs: &mut Vec<(u32, u32)>,
     desc_relocs: &mut Vec<DescReloc>,
-    abs_desc_relocs: &mut Vec<DescReloc>,
-    string_header: Option<u32>,
+    literals: &mut LiteralPool<Label>,
+    literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
@@ -2289,8 +2390,8 @@ fn lower_function(
         profile,
         relocs,
         desc_relocs,
-        abs_desc_relocs,
-        string_header,
+        literals,
+        literal_sites,
         relocate,
         source_map,
         line_table,
@@ -2320,8 +2421,8 @@ fn lower_function_body(
     profile: RiscvProfile,
     relocs: &mut Vec<(u32, u32)>,
     desc_relocs: &mut Vec<DescReloc>,
-    abs_desc_relocs: &mut Vec<DescReloc>,
-    string_header: Option<u32>,
+    literals: &mut LiteralPool<Label>,
+    literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
@@ -2367,10 +2468,12 @@ fn lower_function_body(
             )
         })
     });
+    // The spilled path emits the references to shared string objects
+    // and the separate raw byte buffers for console writes and constant data.
     let has_string_literal = func.blocks.iter().any(|b| {
         b.insts
             .iter()
-            .any(|(_, i)| matches!(i, Inst::StringLiteral { .. } | Inst::SemihostWrite { .. }))
+            .any(|(_, i)| matches!(i, Inst::StringLiteral { .. } | Inst::SemihostWrite { .. } | Inst::DataAddr { .. }))
     });
     let has_stack_call = func.blocks.iter().any(|b| {
         b.insts
@@ -2413,8 +2516,8 @@ fn lower_function_body(
             profile,
             relocs,
             desc_relocs,
-            abs_desc_relocs,
-            string_header,
+            literals,
+            literal_sites,
             relocate,
             source_map,
             line_table,
@@ -2966,8 +3069,8 @@ fn lower_function_spilled(
     profile: RiscvProfile,
     relocs: &mut Vec<(u32, u32)>,
     desc_relocs: &mut Vec<DescReloc>,
-    abs_desc_relocs: &mut Vec<DescReloc>,
-    string_header: Option<u32>,
+    literals: &mut LiteralPool<Label>,
+    literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
@@ -3074,7 +3177,9 @@ fn lower_function_spilled(
         }
     });
     let slot = |v: ValueId| offsets[v.index()];
-    let mut string_blobs: Vec<(Label, Vec<u16>)> = Vec::new();
+    // Keep the pointer words inside the referring method so section
+    // collection follows their relocations. Console writes use raw bytes.
+    let mut literal_words = alloc::collections::BTreeMap::new();
     let mut byte_blobs: Vec<(Label, Vec<u8>)> = Vec::new();
     let mut desc_ptr_pool: Vec<(TypeHandle, Label)> = Vec::new();
     let mut func_ptr_pool: Vec<(u32, Label)> = Vec::new();
@@ -3177,7 +3282,8 @@ fn lower_function_spilled(
                 descriptors,
                 type_descs,
                 type_desc_labels,
-                &mut string_blobs,
+                literals,
+                &mut literal_words,
                 &mut byte_blobs,
                 &mut desc_ptr_pool,
                 &mut func_ptr_pool,
@@ -3309,7 +3415,6 @@ fn lower_function_spilled(
             frame_facts.returned(enc);
         })?;
     }
-    lay_base_chains(enc, descriptors, type_descs, type_desc_labels, externs, relocate);
     for (handle, label) in &desc_ptr_pool {
         enc.bind_label(*label);
         let vtable_bytes = descriptors
@@ -3329,22 +3434,10 @@ fn lower_function_spilled(
         desc_relocs.push((enc.position(), *target, *addend));
         enc.emit_word(0);
     }
-    for (label, units) in &string_blobs {
-        if let Some(handle) = string_header {
-            abs_desc_relocs.push((enc.position(), DESC_SYMBOL_FLAG | handle, 0));
-            enc.emit_word(0);
-        }
-        enc.bind_label(*label);
-        let blob = crate::stringgen::string_blob_bytes(units).map_err(|e| {
-            LowerError::UnencodableStringUnit {
-                unit: e.unit,
-                index: e.index,
-            }
-        })?;
-        enc.emit_bytes(&blob);
-        for _ in 0..((4 - (blob.len() % 4)) % 4) {
-            enc.emit_bytes(&[0]);
-        }
+    for (id, label) in literal_words {
+        enc.bind_label(label);
+        literal_sites.push((enc.position(), id));
+        enc.emit_word(0);
     }
     for (label, bytes) in &byte_blobs {
         enc.bind_label(*label);
@@ -3468,7 +3561,8 @@ fn lower_inst_spilled(
     descriptors: &[TypeMeta],
     type_descs: &mut TypeDescs,
     type_desc_labels: &mut Vec<(TypeHandle, Label)>,
-    string_blobs: &mut Vec<(Label, Vec<u16>)>,
+    literals: &mut LiteralPool<Label>,
+    literal_words: &mut alloc::collections::BTreeMap<usize, Label>,
     byte_blobs: &mut Vec<(Label, Vec<u8>)>,
     desc_ptr_pool: &mut Vec<(TypeHandle, Label)>,
     func_ptr_pool: &mut Vec<(u32, Label)>,
@@ -4674,14 +4768,30 @@ fn lower_inst_spilled(
             slot_store(enc, t0, slot(result));
         }
         Inst::StringLiteral { utf16 } => {
-            let label = match string_blobs
-                .iter()
-                .find(|(_, u)| u.as_slice() == utf16.as_ref())
-            {
+            let (id, label) = literals.intern(utf16, || enc.new_label()).map_err(|e| {
+                LowerError::UnencodableStringUnit {
+                    unit: e.unit,
+                    index: e.index,
+                }
+            })?;
+            if relocate {
+                // The linker can move the object independently of this
+                // method. Add the relocated difference to the word's address.
+                let word = *literal_words.entry(id).or_insert_with(|| enc.new_label());
+                enc.la(t0, word);
+                enc.lw(t1, t0, 0);
+                enc.add(t0, t0, t1);
+            } else {
+                enc.la(t0, label);
+            }
+            slot_store(enc, t0, slot(result));
+        }
+        Inst::DataAddr { bytes } => {
+            let label = match byte_blobs.iter().find(|(_, b)| b.as_slice() == bytes.as_ref()) {
                 Some((l, _)) => *l,
                 None => {
                     let l = enc.new_label();
-                    string_blobs.push((l, utf16.to_vec()));
+                    byte_blobs.push((l, bytes.to_vec()));
                     l
                 }
             };
@@ -5160,6 +5270,7 @@ fn descriptor_vtable(
 /// header is read from `[obj - 4]` by code holding only the pointer, so it cannot be relative -- and
 /// ABSOLUTE WITHOUT KEEPING, a `Type` object's header), and the name-word inputs.
 struct DescEmitCtx<'a> {
+    records: &'a crate::build::reflection::Records,
     /// The per-type metadata the words, vtable, itable and NAME are read from.
     descriptors: &'a [TypeMeta],
     /// Object path: slots become relocations rather than in-image label diffs.
@@ -5191,6 +5302,7 @@ fn emit_descriptors(
 ) -> Vec<DescSym> {
     let DescEmitCtx {
         descriptors,
+        records,
         relocate,
         desc_relocs,
         abs_desc_relocs,
@@ -5348,6 +5460,7 @@ fn emit_descriptors(
             }
             _ => {}
         }
+        enc.emit_bytes(records.bytes(*handle));
         desc_syms.push((
             handle.0,
             vtable_start,
@@ -5363,7 +5476,7 @@ fn emit_descriptors(
 /// pre-region form). Object path (`relocate`): an indirection pool word -- `region - word` as an
 /// exact-target `R_LAMELLA_REL_DESC` against the assembly's OWN `__lamella_statics_<hash>`
 /// region symbol (the field's byte offset rides as the reloc addend), or the shared
-/// `__lamella_eh_tag` for the reserved PAIR, word 0 at addend 0 and the in-flight message at
+/// `__lamella_eh_tag` for the reserved pair, with the tag at addend 0 and the object reference at
 /// addend 4 -- reconstituted `la dst, word; lw tmp; add`, so
 /// the linker's RAM-window placement and any `--gc-sections` re-layout stay authoritative.
 /// A REFERENCE-owned static (`StaticOwner::Reference`) addresses the OWNER's region -- the same
@@ -5477,7 +5590,8 @@ fn emit_desc_words_addr(
 /// `CastClassScan` can walk the whole chain. The list grows while it is walked: a new base's own base is
 /// visited in turn. A base that a reference declares is left to its owner's descriptor, across the link.
 ///
-/// An ordinary base takes a stand-in with its tag alone, because no object has such a descriptor. An
+/// An ordinary base takes a stand-in with its tag alone, because no object has such a descriptor: this runs when every
+/// function is lowered, so a class that one of them makes an object of has its own. An
 /// instantiation's is laid whole on the object path: its descriptor has one symbol in every object of a link,
 /// and each object counts the table before the words in its own copy.
 fn lay_base_chains(
@@ -6141,6 +6255,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         };
@@ -8935,6 +9050,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -8948,6 +9064,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -8989,6 +9106,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -9070,6 +9188,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -9173,6 +9292,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -9186,6 +9306,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -9199,6 +9320,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -9622,6 +9744,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -9718,6 +9841,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         };
@@ -9790,6 +9914,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }

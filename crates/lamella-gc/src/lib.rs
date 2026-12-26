@@ -7,6 +7,9 @@
 
 pub mod heap;
 
+#[cfg(feature = "gc-collect")]
+pub mod finalization;
+
 #[allow(unsafe_code)]
 pub mod device;
 #[allow(unsafe_code)]

@@ -41,6 +41,48 @@ namespace System.Runtime.CompilerServices
             if (exception == null) throw new ArgumentNullException("exception");
             _task.SetException(exception);
         }
+
+        /// <summary>Runs the state machine to its first suspension or to its end. Compiler-generated code calls it.</summary>
+        /// <typeparam name="TStateMachine">The type of the state machine.</typeparam>
+        /// <param name="stateMachine">The state machine of the method.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="stateMachine"/> is null.</exception>
+        public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
+        {
+            AsyncMethodBuilderCore.Start<TStateMachine>(ref stateMachine);
+        }
+
+        /// <summary>Gives the builder the state machine that was put on the heap. This builder does not need it.</summary>
+        /// <param name="stateMachine">The state machine of the method.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="stateMachine"/> is null.</exception>
+        public void SetStateMachine(IAsyncStateMachine stateMachine)
+        {
+            AsyncMethodBuilderCore.SetStateMachine(stateMachine);
+        }
+
+        /// <summary>Goes on with the state machine when <paramref name="awaiter"/> has finished.</summary>
+        /// <typeparam name="TAwaiter">The type of the awaiter.</typeparam>
+        /// <typeparam name="TStateMachine">The type of the state machine.</typeparam>
+        /// <param name="awaiter">The awaiter of the operation that the method waits for.</param>
+        /// <param name="stateMachine">The state machine of the method.</param>
+        public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : INotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            awaiter.OnCompleted(AsyncMethodBuilderCore.Continuation<TStateMachine>(ref stateMachine));
+        }
+
+        /// <summary>Goes on with the state machine when <paramref name="awaiter"/> has finished. The awaiter is told by
+        /// <see cref="ICriticalNotifyCompletion.UnsafeOnCompleted"/>.</summary>
+        /// <typeparam name="TAwaiter">The type of the awaiter.</typeparam>
+        /// <typeparam name="TStateMachine">The type of the state machine.</typeparam>
+        /// <param name="awaiter">The awaiter of the operation that the method waits for.</param>
+        /// <param name="stateMachine">The state machine of the method.</param>
+        public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : ICriticalNotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            awaiter.UnsafeOnCompleted(AsyncMethodBuilderCore.Continuation<TStateMachine>(ref stateMachine));
+        }
     }
 }
 #endif

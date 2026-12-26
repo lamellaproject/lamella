@@ -7,9 +7,10 @@
 extern crate alloc;
 
 mod answers;
+mod endless;
 mod methods;
 
-pub use answers::{Answer, RowAt};
+pub use answers::{Answer, RowAt, TypeAt};
 pub use methods::{CYCLE_DEPTH, Callee, Closed, MethodInstantiation, Roots, Seam, Unanswered};
 
 use alloc::borrow::ToOwned;
@@ -18,19 +19,21 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use lamella_cil::Operand;
 use lamella_ir::TypeHandle;
 use lamella_metadata::signature::element;
 use lamella_metadata::tables::table;
 use lamella_metadata::{
-    Assembly, Method, SigType, TypeDef, exception_tag_for_name, fnv1a32, parse_local_vars, parse_method, parse_method_spec,
+    Assembly, Method, MethodSig, SigType, TypeDef, exception_tag_for_name, fnv1a32, parse_local_vars, parse_method,
+    parse_method_spec,
 };
 use lamella_token::Token;
 
 use lamella_metadata::signature::element_byte as sig_element_byte;
 
-use methods::{method_name, nests_too_deep};
+use methods::{MOST_LEVELS, method_name, nests_too_deep};
 
 /// A backstop on the recursion depth of the closure walk. It is NOT the refusal criterion --
 /// [`Refusal::GrowthOnCycle`] is, and a bare depth cap is explicitly not equivalent to it, because a
@@ -143,6 +146,16 @@ impl TypeArg {
         }
     }
 
+    /// Whether a value of this type is a reference to an object. Of a type parameter it is not known, and this says no.
+    fn is_reference_type(&self) -> bool {
+        match self {
+            TypeArg::Primitive(byte) => matches!(*byte, element::STRING | element::OBJECT),
+            TypeArg::Named { value_type, .. } | TypeArg::Instance { value_type, .. } => !value_type,
+            TypeArg::SzArray(_) | TypeArg::Array { .. } => true,
+            TypeArg::Var(_) | TypeArg::MVar(_) | TypeArg::Pointer(_) | TypeArg::ByRef(_) => false,
+        }
+    }
+
     /// This type with `!n` replaced by `type_args[n]` and `!!n` by `method_args[n]`.
     ///
     /// `None` when a parameter number has no argument -- a signature referring to `!3` of a
@@ -239,6 +252,34 @@ impl TypeArg {
         let mut out = String::new();
         self.spell(&mut out);
         out
+    }
+
+    /// The same type with `name` of each full name in it, a generic type's definition included.
+    fn renamed(&self, name: &dyn Fn(&str) -> Box<str>) -> TypeArg {
+        let within = |inner: &TypeArg| Box::new(inner.renamed(name));
+        match self {
+            TypeArg::Named { name: full, value_type } => TypeArg::Named {
+                name: name(full),
+                value_type: *value_type,
+            },
+            TypeArg::Instance {
+                definition,
+                value_type,
+                arguments,
+            } => TypeArg::Instance {
+                definition: name(definition),
+                value_type: *value_type,
+                arguments: arguments.iter().map(|argument| argument.renamed(name)).collect(),
+            },
+            TypeArg::SzArray(inner) => TypeArg::SzArray(within(inner)),
+            TypeArg::Array { element, rank } => TypeArg::Array {
+                element: within(element),
+                rank: *rank,
+            },
+            TypeArg::Pointer(inner) => TypeArg::Pointer(within(inner)),
+            TypeArg::ByRef(inner) => TypeArg::ByRef(within(inner)),
+            TypeArg::Primitive(_) | TypeArg::Var(_) | TypeArg::MVar(_) => self.clone(),
+        }
     }
 }
 
@@ -498,6 +539,102 @@ pub fn type_arg_to_sig(
 #[must_use]
 pub fn spell_sig(assembly: &Assembly<'_>, ty: &SigType) -> Option<String> {
     sig_to_type_arg(assembly, ty).ok().map(|arg| arg.name())
+}
+
+/// A method's signature as a call in one assembly and the method in another have it in common: the generic (uninstantiated) signature
+/// by which a member of a constructed type is named (ECMA-335 6th ed II.9.8), with each type by its canonical name.
+///
+/// A type's token is a row of the assembly that wrote it, so the tokens of the two never compare. And the result belongs to the
+/// signature: `op_Explicit` can be declared once for each type that an operand converts to (I.10.2, CLS Rule 38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpelledSignature {
+    /// How many type parameters the method has itself.
+    arity: u32,
+    /// Whether it is called on an object.
+    has_this: bool,
+    /// Whether it takes a list of arguments of any number (ECMA-335 6th ed II.23.2.3).
+    is_vararg: bool,
+    /// The type of the result, then those of the parameters. A type parameter is spelled by its number.
+    types: Vec<String>,
+}
+
+impl SpelledSignature {
+    /// `signature`, whose tokens are rows of `assembly`. `None` when a type in it has no name.
+    #[must_use]
+    pub fn of(assembly: &Assembly<'_>, signature: &MethodSig) -> Option<SpelledSignature> {
+        Self::spelled_by(signature, |ty| spell_sig(assembly, ty))
+    }
+
+    /// `signature` with each of its types as `name` spells it.
+    fn spelled_by(
+        signature: &MethodSig,
+        name: impl Fn(&SigType) -> Option<String>,
+    ) -> Option<SpelledSignature> {
+        let own = signature.sentinel_index.unwrap_or(signature.parameters.len());
+        Some(SpelledSignature {
+            arity: signature.generic_param_count,
+            has_this: signature.has_this,
+            is_vararg: signature.is_vararg,
+            types: core::iter::once(&signature.return_type)
+                .chain(signature.parameters.iter().take(own))
+                .map(name)
+                .collect::<Option<_>>()?,
+        })
+    }
+}
+
+/// Whether `one` and `other`, signatures that are spelled alike ([`SpelledSignature`]), have the same types. `same` says it of two rows, one of each
+/// signature's assembly.
+///
+/// Two libraries can each show a type of one full name, and a class can have an overload for either (ECMA-335 6th ed I.8.5.2). Their signatures
+/// are spelled alike, and only what their rows mean tells them apart.
+#[must_use]
+pub fn same_types(one: &MethodSig, other: &MethodSig, same: &dyn Fn(Token, Token) -> bool) -> bool {
+    fn alike(one: &SigType, other: &SigType, same: &dyn Fn(Token, Token) -> bool) -> bool {
+        match (one, other) {
+            (SigType::Class(one) | SigType::ValueType(one), SigType::Class(other) | SigType::ValueType(other)) => {
+                same(*one, *other)
+            }
+            (
+                SigType::GenericInst { definition: one, arguments: given },
+                SigType::GenericInst { definition: other, arguments: also },
+            ) => alike(one, other, same) && given.iter().zip(also).all(|(one, other)| alike(one, other, same)),
+            (SigType::SzArray(one), SigType::SzArray(other))
+            | (SigType::Array { element: one, .. }, SigType::Array { element: other, .. })
+            | (SigType::Pointer(one), SigType::Pointer(other))
+            | (SigType::ByRef(one), SigType::ByRef(other)) => alike(one, other, same),
+            _ => true,
+        }
+    }
+    alike(&one.return_type, &other.return_type, same)
+        && one.parameters.iter().zip(&other.parameters).all(|(one, other)| alike(one, other, same))
+}
+
+/// The method of `type_def`, a type of `declaring`, that a reference written in `caller` names by `name` and `signature`
+/// (ECMA-335 6th ed II.22.25). `None` when the type declares none. `same` says whether a type row of `caller` and one of `declaring` mean one type, and
+/// is asked only where the type has several methods whose signatures are spelled alike ([`same_types`]).
+#[must_use]
+pub fn member_named<'a>(
+    declaring: &Assembly<'a>,
+    type_def: &TypeDef<'a>,
+    caller: &Assembly<'_>,
+    name: &str,
+    signature: &MethodSig,
+    same: &dyn Fn(Token, Token) -> bool,
+) -> Option<Method<'a>> {
+    let wanted = SpelledSignature::of(caller, signature)?;
+    let mut alike = type_def.methods().filter(|candidate| {
+        candidate.name() == Some(name)
+            && candidate.signature().is_some_and(|declared| {
+                SpelledSignature::of(declaring, &declared).as_ref() == Some(&wanted)
+            })
+    });
+    let first = alike.next()?;
+    let Some(second) = alike.next() else {
+        return Some(first);
+    };
+    let means = |method: &Method<'a>| method.signature().is_some_and(|declared| same_types(signature, &declared, same));
+    [first, second].into_iter().chain(alike).find(means)
 }
 
 /// The canonical spelling of an OPEN signature whose `!n` are filled from a DIFFERENT assembly --
@@ -915,10 +1052,21 @@ pub enum Refusal {
     /// spellings with no assembly in them ([`Instantiation::name`]). With both in one program, one type would
     /// have the other's layout, or one call would run the other's body.
     OneFullName {
-        /// One of the two, as a program that tells names apart calls it
-        /// ([`Program::telling_names_apart`]): `` Cell`1[Item] ``.
+        /// One of the two, with the assembly before the type's name where the two differ ([`Refusal::one_full_name`]):
+        /// `` Cell`1[A::Item] ``.
         first: Box<str>,
-        /// The other: `` Cell`1[Lib::Item] ``.
+        /// The other: `` Cell`1[B::Item] ``.
+        second: Box<str>,
+    },
+    /// Two virtual methods of one class or of its base classes, or two methods of one interface, that differ only in the assembly of a type
+    /// in their signatures. A build finds a slot, and a compiled program an interface's method, by the full names of those types, so one of
+    /// the two would run for both.
+    OneTableEntry {
+        /// The class or the interface and the method's name: `Scale.Read`.
+        method: Box<str>,
+        /// The type of the one, with its assembly before it: `A::Item`.
+        first: Box<str>,
+        /// That of the other: `B::Item`.
         second: Box<str>,
     },
     /// [`Program::closed`] found more types and methods than any program needs: a generic instantiates
@@ -926,6 +1074,8 @@ pub enum Refusal {
     TooMany {
         /// How many it had found when it stopped.
         count: usize,
+        /// The generic type or method that most of them are of, by its name without arguments: `` Twice`1 ``.
+        most: Box<str>,
     },
     /// A call names a generic method that none of the given assemblies declares: the type is in an
     /// assembly that was not given, or it has no method of that name with that signature.
@@ -948,6 +1098,29 @@ pub enum Refusal {
     },
 }
 
+impl Refusal {
+    /// [`Refusal::OneFullName`] for two types, or two generic methods, that have one canonical spelling. `one` and `other` spell them with the
+    /// assembly before each type ([`Program::spelled_with_assemblies`]). The refusal keeps the assembly where the two differ alone.
+    #[must_use]
+    pub fn one_full_name(one: &str, other: &str) -> Refusal {
+        let parts = |spelling: &str| -> Vec<String> {
+            spelling.split_inclusive(['[', ',', ']', '*', '&']).map(String::from).collect()
+        };
+        let (one, other) = (parts(one), parts(other));
+        let told = |these: &[String], those: &[String]| {
+            let each = these.iter().enumerate().map(|(place, part)| match those.get(place) == Some(part) {
+                true => without_assemblies(part),
+                false => part.clone(),
+            });
+            each.collect::<String>().into_boxed_str()
+        };
+        Refusal::OneFullName {
+            first: told(&one, &other),
+            second: told(&other, &one),
+        }
+    }
+}
+
 /// A program and the assemblies its definitions live in.
 ///
 /// Index 0 is the program; the rest are its references. Every assembly in the slice, the program
@@ -968,6 +1141,10 @@ pub struct Program<'a> {
     later_declarations: BTreeMap<Box<str>, Vec<(usize, u32)>>,
     /// Whether [`telling_names_apart`](Self::telling_names_apart) was asked for.
     names_apart: bool,
+    /// Whether [`naming_each_assembly`](Self::naming_each_assembly) was asked for.
+    each_assembly: bool,
+    /// Whether [`with_caught_types`](Self::with_caught_types) was asked for.
+    caught_types: bool,
 }
 
 /// What stands between an assembly and a type's full name in the name that
@@ -998,7 +1175,19 @@ impl<'a> Program<'a> {
             definitions,
             later_declarations,
             names_apart: false,
+            each_assembly: false,
+            caught_types: false,
         }
+    }
+
+    /// The same program, whose sets hold the types that only a `catch` clause of a generic body names, too: `catch (Problem<T>)`.
+    ///
+    /// It is for a tier that finds the type of such a clause in the set. One that makes the clause's tag from the type's spelling
+    /// needs no such type: an object of the type is found where some code makes it.
+    #[must_use]
+    pub fn with_caught_types(mut self) -> Program<'a> {
+        self.caught_types = true;
+        self
     }
 
     /// The same program, for a tier that has to know which of two types of one full name a [`TypeArg`] means.
@@ -1019,10 +1208,22 @@ impl<'a> Program<'a> {
         self
     }
 
+    /// The same program, which calls each type by its assembly's name and its own, `Lib::N.Item`, whether or not two
+    /// assemblies declare the name.
+    ///
+    /// Then a type has the same name in another program with other assemblies beside its own, whichever comes first in it.
+    /// It is for [`answer_on`](Self::answer_on), whose caller keeps the arguments of a type from one program to the next.
+    #[must_use]
+    pub fn naming_each_assembly(mut self) -> Program<'a> {
+        self.each_assembly = true;
+        self
+    }
+
     /// What this program calls the type that the `TypeDef` or `TypeRef` row `token` of `assembly` names.
     fn name_of(&self, assembly: &Assembly<'a>, token: Token) -> Option<String> {
         let name = type_def_full_name(assembly, token)?;
-        if !self.names_apart || !self.later_declarations.contains_key(name.as_str()) {
+        let has_two = || self.names_apart && self.later_declarations.contains_key(name.as_str());
+        if !self.each_assembly && !has_two() {
             return Some(name);
         }
         let position = self
@@ -1033,6 +1234,10 @@ impl<'a> Program<'a> {
         let Some(position) = position else {
             return Some(name);
         };
+        if self.each_assembly {
+            let declaring = self.type_declared(position, token).and_then(|meant| self.assemblies[meant.0].assembly_name());
+            return Some(declaring.map_or(name.clone(), |assembly| format!("{assembly}{OF_ASSEMBLY}{name}")));
+        }
         let meant = self.type_declared(position, token)?;
         if self.definitions.get(name.as_str()) == Some(&meant) {
             return Some(name);
@@ -1044,6 +1249,9 @@ impl<'a> Program<'a> {
     /// The type's full name in `name`, one of this program's own, and the position of the assembly before it
     /// when [`name_of`](Self::name_of) put one there.
     fn parts_of<'n>(&self, name: &'n str) -> (Option<usize>, &'n str) {
+        if self.definitions.contains_key(name) {
+            return (None, name);
+        }
         let named = |assembly: &str| {
             self.assemblies
                 .iter()
@@ -1077,38 +1285,33 @@ impl<'a> Program<'a> {
         if !self.names_apart || self.later_declarations.is_empty() {
             return ty.name();
         }
-        self.without_assemblies(ty).name()
+        ty.renamed(&|name| Box::from(self.parts_of(name).1)).name()
     }
 
-    fn without_assemblies(&self, ty: &TypeArg) -> TypeArg {
-        let plain = |name: &str| Box::from(self.parts_of(name).1);
-        let within = |inner: &TypeArg| Box::new(self.without_assemblies(inner));
-        match ty {
-            TypeArg::Named { name, value_type } => TypeArg::Named {
-                name: plain(name),
-                value_type: *value_type,
-            },
-            TypeArg::Instance {
-                definition,
-                value_type,
-                arguments,
-            } => TypeArg::Instance {
-                definition: plain(definition),
-                value_type: *value_type,
-                arguments: arguments
-                    .iter()
-                    .map(|argument| self.without_assemblies(argument))
-                    .collect(),
-            },
-            TypeArg::SzArray(inner) => TypeArg::SzArray(within(inner)),
-            TypeArg::Array { element, rank } => TypeArg::Array {
-                element: within(element),
-                rank: *rank,
-            },
-            TypeArg::Pointer(inner) => TypeArg::Pointer(within(inner)),
-            TypeArg::ByRef(inner) => TypeArg::ByRef(within(inner)),
-            TypeArg::Primitive(_) | TypeArg::Var(_) | TypeArg::MVar(_) => ty.clone(),
-        }
+    /// The canonical spelling of `ty` with the assembly that declares each type before the type's name: two assemblies mean one type by one
+    /// canonical spelling exactly when these are equal too. A primitive type has no assembly in a signature, so none has one here. For a
+    /// program that tells names apart ([`telling_names_apart`](Self::telling_names_apart)).
+    #[must_use]
+    pub fn spelled_with_assemblies(&self, ty: &Instantiation) -> String {
+        self.with_assemblies(&TypeArg::Instance {
+            definition: ty.definition.clone(),
+            value_type: ty.value_type,
+            arguments: ty.arguments.clone(),
+        })
+    }
+
+    /// [`spelled_with_assemblies`](Self::spelled_with_assemblies) for any type.
+    fn with_assemblies(&self, ty: &TypeArg) -> String {
+        let told = |name: &str| {
+            let plain = self.parts_of(name).1;
+            let primitive = (0x01..=0x20u8).any(|byte| primitive_name(byte) == plain);
+            let declared = self.declarations(name).first().and_then(|&(owner, _)| self.assemblies[owner].assembly_name());
+            match declared.filter(|_| !primitive && !plain.contains(OF_ASSEMBLY)) {
+                Some(assembly) => format!("{assembly}{OF_ASSEMBLY}{plain}").into_boxed_str(),
+                None => Box::from(plain),
+            }
+        };
+        ty.renamed(&told).name()
     }
 
     /// Whether a definition named by the set lives in an assembly this `Program` was given, and can
@@ -1300,7 +1503,7 @@ impl<'a> Program<'a> {
         while next < walk.found.len() {
             for root in derive(&walk.found[next]) {
                 debug_assert!(root.is_closed(), "a derived root must be closed: {}", root.name());
-                walk.visit(&root, None)?;
+                walk.visit_derived(&root, next)?;
             }
             next += 1;
         }
@@ -1434,6 +1637,28 @@ impl<'a> Program<'a> {
         }
     }
 
+    /// What the type at `TypeDef` row `row` of assembly `index` names: its base type and interfaces, its fields, and what its
+    /// methods name ([`body_edges`](Self::body_edges)), with the calls of generic methods in them.
+    fn named_in_type(&self, index: usize, row: u32) -> (Edges, Vec<Token>) {
+        let (mut edges, mut calls) = (Edges::default(), Vec::new());
+        let assembly = &self.assemblies[index];
+        let Some(type_def) = assembly.type_def(row) else {
+            return (edges, calls);
+        };
+        for token in core::iter::once(type_def.extends()).chain(type_def.interfaces()) {
+            if token.table() == table::TYPE_SPEC {
+                edges.take(self.type_spec(assembly, token));
+            }
+        }
+        for field in type_def.fields() {
+            edges.take(self.field_signature(assembly, field.token()));
+        }
+        for method in type_def.methods() {
+            self.body_edges(assembly, &method, &mut edges, &mut calls);
+        }
+        (edges, calls)
+    }
+
     /// What a generic definition's method names, for the walk to close at an instantiation's
     /// arguments: the types of its signature and locals, each `TypeSpec` its instructions name, the
     /// type arguments of each generic method it calls, and the constructed type that declares each
@@ -1468,6 +1693,15 @@ impl<'a> Program<'a> {
                 }
                 table::MEMBER_REF => self.parent_edge(assembly, token, edges),
                 _ => {}
+            }
+        }
+        if self.caught_types {
+            for clause in body.handlers.iter() {
+                if let lamella_cil::EhKind::Catch(token) = clause.kind
+                    && token.table() == table::TYPE_SPEC
+                {
+                    edges.take(self.type_spec(assembly, token));
+                }
             }
         }
     }
@@ -1662,12 +1896,17 @@ struct Step {
     nesting: u32,
     /// The type or method whose definition names this one, by its place in [`Ways`]. A root has none.
     above: Option<usize>,
+    /// The constructed type that this one is a method of, when a call of a virtual method brings it. The
+    /// call, which is above, gives the method its own arguments, and this type gives it the others.
+    receiver: Option<usize>,
+    /// How deep the arguments of the roots of its ways nest: what code that is not generic wrote.
+    written: u32,
     /// How many steps lead to it.
     length: usize,
 }
 
 /// The generic type or method that a [`Step`] is an instantiation of.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Definition {
     /// A type, by its full name.
     Type(Box<str>),
@@ -1681,12 +1920,22 @@ enum Definition {
 struct Ways(Vec<Step>);
 
 impl Ways {
-    /// The step to `definition` below `above`. It has no place here until it is held.
-    fn below(&self, above: Option<usize>, definition: Definition, nesting: u32) -> Step {
+    /// The step to `definition` below `above`, and below `receiver` where it is an override in a generic class.
+    /// It has no place here until it is held.
+    fn below(
+        &self,
+        above: Option<usize>,
+        receiver: Option<usize>,
+        definition: Definition,
+        nesting: u32,
+    ) -> Step {
+        let written = above.into_iter().chain(receiver).map(|way| self.0[way].written);
         Step {
             definition,
             nesting,
             above,
+            receiver,
+            written: written.max().unwrap_or(nesting),
             length: above.map_or(0, |above| self.0[above].length + 1),
         }
     }
@@ -1699,14 +1948,26 @@ impl Ways {
 
     /// The shallowest nesting that the definition of `step` already has on the way to it, when it nests
     /// deeper here. A definition that comes back deeper can come back again, deeper each time.
+    ///
+    /// Two ways lead to an override in a generic class, that of the call and that of the receiver's type. Its
+    /// arguments come from both, so either way can be the one that grows.
     fn grown_from(&self, step: &Step) -> Option<u32> {
         let mut shallowest: Option<u32> = None;
-        let mut at = step.above;
-        while let Some(above) = at.map(|at| &self.0[at]) {
-            if above.definition == step.definition {
-                shallowest = Some(shallowest.map_or(above.nesting, |seen| seen.min(above.nesting)));
+        let mut receivers: Vec<usize> = step.receiver.into_iter().collect();
+        let (mut at, mut followed) = (step.above, 0);
+        loop {
+            while let Some(above) = at.map(|at| &self.0[at]) {
+                if above.definition == step.definition {
+                    shallowest = Some(shallowest.map_or(above.nesting, |seen| seen.min(above.nesting)));
+                }
+                receivers.extend(above.receiver.filter(|receiver| !receivers.contains(receiver)));
+                at = above.above;
             }
-            at = above.above;
+            let Some(&next) = receivers.get(followed) else {
+                break;
+            };
+            at = Some(next);
+            followed += 1;
         }
         shallowest.filter(|was| step.nesting > *was)
     }
@@ -1740,6 +2001,8 @@ struct Walk<'p, 'a> {
     cut: Vec<Box<str>>,
     /// Under [`Rule::LeaveOut`], the calls of generic methods in the bodies of the types found.
     calls: VecDeque<Call>,
+    /// Whether each definition that came back too deep is one without an end ([`Program::endless`]).
+    endless: RefCell<BTreeMap<Definition, bool>>,
 }
 
 impl<'p, 'a> Walk<'p, 'a> {
@@ -1753,6 +2016,7 @@ impl<'p, 'a> Walk<'p, 'a> {
             ways: Ways::default(),
             cut: Vec::new(),
             calls: VecDeque::new(),
+            endless: RefCell::default(),
         }
     }
 
@@ -1769,8 +2033,11 @@ impl<'p, 'a> Walk<'p, 'a> {
     /// for a cycle when `too_deep` says so.
     ///
     /// Under [`Rule::Refuse`] a definition that comes back deeper refuses the set at once. Under
-    /// [`Rule::LeaveOut`] it goes on to [`CYCLE_DEPTH`], because a definition can come back deeper and
-    /// still end: `Describe<T>` that calls `Describe<List<int>>` needs one body more, not one for each.
+    /// [`Rule::LeaveOut`] it goes on to [`CYCLE_DEPTH`], and past that where the definition has an end
+    /// ([`Program::endless`]): `Describe<T>` that calls `Describe<List<int>>` needs one body more, not one for each.
+    ///
+    /// **BOTH END AT [`MOST_LEVELS`] WHATEVER LEADS THERE,** so no walk goes on because this did not see what comes
+    /// back.
     fn ends_at(
         &self,
         step: &Step,
@@ -1778,6 +2045,8 @@ impl<'p, 'a> Walk<'p, 'a> {
         too_deep: impl FnOnce() -> bool,
     ) -> Result<bool, Refusal> {
         let grown_from = self.ways.grown_from(step);
+        let far_deeper = step.nesting > step.written + MOST_LEVELS;
+        let grown_from = grown_from.or(far_deeper.then_some(step.written));
         match self.rule {
             Rule::Refuse => {
                 if let Some(was) = grown_from {
@@ -1796,8 +2065,18 @@ impl<'p, 'a> Walk<'p, 'a> {
                 }
                 Ok(false)
             }
-            Rule::LeaveOut => Ok(grown_from.is_some() && too_deep()),
+            Rule::LeaveOut => Ok(far_deeper || grown_from.is_some() && too_deep() && self.is_endless(&step.definition)),
         }
+    }
+
+    /// [`Program::endless`], asked once for each definition.
+    fn is_endless(&self, definition: &Definition) -> bool {
+        let known = self.endless.borrow().get(definition).copied();
+        known.unwrap_or_else(|| {
+            let endless = self.program.endless(definition);
+            self.endless.borrow_mut().insert(definition.clone(), endless);
+            endless
+        })
     }
 
     /// Adds `ty` to the set if it is a closed instantiation that is not in it. `above` is the way to what
@@ -1808,6 +2087,23 @@ impl<'p, 'a> Walk<'p, 'a> {
     /// a type that a short way leads to is then not met first at the end of a long one, and a long way
     /// takes no stack.
     fn visit(&mut self, ty: &TypeArg, above: Option<usize>) -> Result<(), Refusal> {
+        self.visit_written(ty, above, None)
+    }
+
+    /// [`visit`](Self::visit) for a root that a consumer derives from the type found at `index`. It is no deeper
+    /// than what the code wrote when that type is not, so a consumer cannot go on deriving without end either.
+    fn visit_derived(&mut self, ty: &TypeArg, index: usize) -> Result<(), Refusal> {
+        let written = self.ways.0[self.steps_to[index]].written;
+        self.visit_written(ty, None, Some(written))
+    }
+
+    /// [`visit`](Self::visit), with how deep the roots' arguments nest where `above` does not say it.
+    fn visit_written(
+        &mut self,
+        ty: &TypeArg,
+        above: Option<usize>,
+        written: Option<u32>,
+    ) -> Result<(), Refusal> {
         let TypeArg::Instance {
             definition,
             value_type,
@@ -1824,9 +2120,10 @@ impl<'p, 'a> Walk<'p, 'a> {
             return Ok(());
         }
         let nesting = self.nesting(arguments);
-        let step = self
+        let mut step = self
             .ways
-            .below(above, Definition::Type(definition.clone()), nesting);
+            .below(above, None, Definition::Type(definition.clone()), nesting);
+        step.written = written.unwrap_or(step.written);
         if self.ends_at(&step, &name, || nests_too_deep(ty, &mut Vec::new()))? {
             if !self.cut.contains(&name) {
                 self.cut.push(name);
@@ -1883,24 +2180,7 @@ impl<'p, 'a> Walk<'p, 'a> {
         arguments: &[TypeArg],
         way: usize,
     ) -> Result<(), Refusal> {
-        let program = self.program;
-        let assembly = &program.assemblies[index];
-        let Some(type_def) = assembly.type_def(row) else {
-            return Ok(());
-        };
-        let mut edges = Edges::default();
-        let mut calls = Vec::new();
-        for token in core::iter::once(type_def.extends()).chain(type_def.interfaces()) {
-            if token.table() == table::TYPE_SPEC {
-                edges.take(program.type_spec(assembly, token));
-            }
-        }
-        for field in type_def.fields() {
-            edges.take(program.field_signature(assembly, field.token()));
-        }
-        for method in type_def.methods() {
-            program.body_edges(assembly, &method, &mut edges, &mut calls);
-        }
+        let (edges, calls) = self.program.named_in_type(index, row);
         if self.rule == Rule::LeaveOut {
             self.calls.extend(calls.into_iter().map(|site| Call {
                 assembly: index,
@@ -1958,30 +2238,20 @@ fn refuse_collisions(found: &[Instantiation]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Refuses `other` beside `known`, two constructed types of one canonical spelling, when an argument of theirs is a
-/// structure of one type here and of another there ([`Refusal::OneFullName`]).
+/// Refuses `other` beside `known`, two constructed types of one canonical spelling, when they are not one type
+/// ([`Refusal::OneFullName`]): a type in the one is another assembly's than in the other.
 ///
-/// One table and one set of bodies serve a spelling. Where the two differ in classes alone, the fields and the
-/// code are the same for both, and the first stands for the second.
-fn refuse_two_structures(known: &TypeArg, other: &TypeArg) -> Result<(), Refusal> {
-    let (
-        TypeArg::Instance { arguments: one, .. },
-        TypeArg::Instance { arguments: two, .. },
-    ) = (known, other)
-    else {
+/// An image has one table, one set of bodies and one set of static fields for a spelling. Where a build tells the types apart that only one
+/// assembly can name ([`Assembly::telling_apart`]), these have two spellings, and two types that two libraries show are left.
+fn refuse_two_types(program: &Program<'_>, known: &TypeArg, other: &TypeArg) -> Result<(), Refusal> {
+    if known.name() == other.name() {
         return Ok(());
-    };
-    if one.iter().zip(two).any(|(one, two)| are_two_structures(one, two)) {
-        return Err(Refusal::OneFullName {
-            first: known.name().into_boxed_str(),
-            second: other.name().into_boxed_str(),
-        });
     }
-    Ok(())
+    Err(Refusal::one_full_name(&program.with_assemblies(known), &program.with_assemblies(other)))
 }
 
 /// Refuses two argument lists of one virtual generic method that have one canonical spelling and name different
-/// types, `Same<Item>` and `Same<Lib::Item>` ([`Refusal::OneFullName`]).
+/// types, `Same<A::Item>` and `Same<B::Item>` ([`Refusal::OneFullName`]).
 ///
 /// A dispatch table has one slot, and an interface's table one tag, for each argument list by its canonical
 /// spelling, so both calls would run the body of one.
@@ -1998,13 +2268,13 @@ fn refuse_two_bodies_for_one_slot(
     };
     // A call of a slot, with its type arguments as a program that tells names apart spells them.
     type Told<'a> = (&'a MethodPair, String);
+    let arguments_of = |pair: &MethodPair| {
+        let arguments = pair.arguments.iter().map(|argument| program.from_sig(module, argument));
+        arguments.collect::<Result<Vec<_>, _>>()
+    };
     let mut slots: BTreeMap<(&str, u32, String), Vec<Told<'_>>> = BTreeMap::new();
     for pair in pairs {
-        let arguments = pair
-            .arguments
-            .iter()
-            .map(|argument| program.from_sig(module, argument))
-            .collect::<Result<Vec<_>, _>>()?;
+        let arguments = arguments_of(pair)?;
         let spelled = |spelling: &dyn Fn(&TypeArg) -> String| -> String {
             arguments.iter().map(spelling).collect::<Vec<_>>().join(",")
         };
@@ -2012,41 +2282,49 @@ fn refuse_two_bodies_for_one_slot(
         let slot = slots
             .entry((&*pair.method, pair.arity, spelled(&|argument| program.canonical(argument))))
             .or_default();
-        let method = |pair: &MethodPair, arguments: &str| {
-            let name = method_name(&pair.declaring, &pair.method, pair.arguments.len());
-            format!("{name}[{arguments}]").into_boxed_str()
-        };
-        if let Some((other, arguments)) = slot
+        if let Some((other, _)) = slot
             .iter()
-            .find(|(other, arguments)| other.parameters == pair.parameters && *arguments != apart)
+            .find(|(other, arguments)| can_be_one_method(&other.parameters, &pair.parameters) && *arguments != apart)
         {
-            return Err(Refusal::OneFullName {
-                first: method(other, arguments),
-                second: method(pair, &apart),
-            });
+            let method = |pair: &MethodPair, arguments: &[TypeArg]| {
+                let name = method_name(&pair.declaring, &pair.method, pair.arguments.len());
+                let arguments: Vec<String> = arguments.iter().map(|argument| program.with_assemblies(argument)).collect();
+                format!("{name}[{}]", arguments.join(","))
+            };
+            return Err(Refusal::one_full_name(&method(other, &arguments_of(other)?), &method(pair, &arguments)));
         }
         slot.push((pair, apart));
     }
     Ok(())
 }
 
-/// Whether two type arguments of one canonical spelling are values of two types, so that a field or a parameter
-/// of one can have another size than the other's.
-fn are_two_structures(one: &TypeArg, two: &TypeArg) -> bool {
-    match (one, two) {
-        (
-            TypeArg::Named { name: a, value_type: x },
-            TypeArg::Named { name: b, value_type: y },
-        ) => a != b && (*x || *y),
-        (
-            TypeArg::Instance { definition: a, value_type: x, arguments: of_a },
-            TypeArg::Instance { definition: b, value_type: y, arguments: of_b },
-        ) => {
-            (*x || *y)
-                && (a != b || of_a.iter().zip(of_b).any(|(a, b)| are_two_structures(a, b)))
+/// Whether two methods of one name and number of type parameters, whose parameters have these types, can be one virtual method and its override, or
+/// an interface's method and its implementation, in some class. A type parameter of the type that declares a method (`!0`) stands there for any
+/// type but one with a type parameter of the method in it (ECMA-335 6th ed II.9.9 and II.12.2).
+fn can_be_one_method(one: &[SigType], other: &[SigType]) -> bool {
+    fn of_the_method(ty: &SigType) -> bool {
+        match ty {
+            SigType::MVar(_) => true,
+            SigType::GenericInst { arguments, .. } => arguments.iter().any(of_the_method),
+            SigType::SzArray(inner) | SigType::Array { element: inner, .. } | SigType::Pointer(inner) | SigType::ByRef(inner) => of_the_method(inner),
+            _ => false,
         }
-        _ => false,
     }
+    fn can_be_one(one: &SigType, other: &SigType) -> bool {
+        match (one, other) {
+            (SigType::Var(_), ty) | (ty, SigType::Var(_)) => !of_the_method(ty),
+            (
+                SigType::GenericInst { definition: one, arguments: given },
+                SigType::GenericInst { definition: other, arguments: also },
+            ) => one == other && can_be_one_method(given, also),
+            (SigType::Array { element: one, rank }, SigType::Array { element: other, rank: also }) => rank == also && can_be_one(one, other),
+            (SigType::SzArray(one), SigType::SzArray(other))
+            | (SigType::Pointer(one), SigType::Pointer(other))
+            | (SigType::ByRef(one), SigType::ByRef(other)) => can_be_one(one, other),
+            _ => one == other,
+        }
+    }
+    one.len() == other.len() && one.iter().zip(other).all(|(one, other)| can_be_one(one, other))
 }
 
 /// One (generic method, call-site type arguments) pair -- the unit a tier emits a body for.
@@ -2186,22 +2464,24 @@ pub fn definition_named<'a>(
     references: &[&Assembly<'a>],
     full: &str,
 ) -> Option<(Option<usize>, TypeDef<'a>)> {
-    if let Some((of, name)) = full.split_once(OF_ASSEMBLY)
-        && let Some(ordinal) = references.iter().position(|each| each.assembly_name() == Some(of))
-    {
-        let (_, type_def) = definition_named(references[ordinal], &[], name)?;
-        return Some((Some(ordinal), type_def));
-    }
-    let nested = full.rsplit_once('+').map(|(enclosing, name)| (enclosing.replace('+', "."), name));
-    let (enclosing, name) = nested.unwrap_or_else(|| {
-        let (namespace, name) = full.rsplit_once('.').unwrap_or(("", full));
-        (namespace.to_owned(), name)
-    });
-    if let Some(type_def) = assembly.find_type_identified(&enclosing, name) {
+    let declared = |assembly: &Assembly<'a>, full: &str| {
+        assembly.type_defs().find(|type_def| {
+            type_def.name().is_some_and(|own| full.ends_with(own.name))
+                && type_def_full_name(assembly, type_def.token()).as_deref() == Some(full)
+        })
+    };
+    if let Some(type_def) = declared(assembly, full) {
         return Some((None, type_def));
     }
-    let (ordinal, type_def) = Assembly::find_in_references_identified(references, &enclosing, name)?;
-    Some((Some(ordinal), type_def))
+    let of_a_reference = references
+        .iter()
+        .enumerate()
+        .find_map(|(ordinal, reference)| Some((Some(ordinal), declared(reference, full)?)));
+    of_a_reference.or_else(|| {
+        let (of, name) = full.split_once(OF_ASSEMBLY)?;
+        let ordinal = references.iter().position(|each| each.assembly_name() == Some(of))?;
+        Some((Some(ordinal), declared(references[ordinal], name)?))
+    })
 }
 
 /// A type token's full name: the enclosing chain joined with `+`, prefixed by the OUTERMOST type's
@@ -2209,6 +2489,9 @@ pub fn definition_named<'a>(
 ///
 /// It works for a `TypeRef` as well as a `TypeDef`, and that is load-bearing: a reference carries
 /// its own namespace and name, so the spelling never needs the defining assembly to be present.
+///
+/// Where the build tells the type from another assembly's of its name, the assembly's name comes first, `Lib::N.Item`
+/// ([`Assembly::qualifier`]).
 ///
 /// **PUBLIC BECAUSE A CONSUMER OF THE PLAN HAS TO ASK THE SAME QUESTION AND MUST NOT RE-SPELL IT.**
 /// [`MonoBody::definition`] and [`MonoMethodBody::declaring`] are written by this function, and a
@@ -2261,7 +2544,21 @@ pub fn type_def_full_name(assembly: &Assembly<'_>, token: Token) -> Option<Strin
         }
         out.push_str(part);
     }
-    Some(out)
+    Some(match assembly.qualifier(token) {
+        Some(assembly) => format!("{assembly}{OF_ASSEMBLY}{out}"),
+        None => out,
+    })
+}
+
+/// `spelling` as .NET's `Type.ToString()` writes the type: without the assembly's name that a build of compiled code puts before some
+/// types' names ([`Assembly::qualifier`]).
+#[must_use]
+pub fn without_assemblies(spelling: &str) -> String {
+    let mut out = String::with_capacity(spelling.len());
+    for part in spelling.split_inclusive(['[', ',', ']', '*', '&']) {
+        out.push_str(part.split_once(OF_ASSEMBLY).map_or(part, |(_, name)| name));
+    }
+    out
 }
 
 /// One MONOMORPHIZED BODY a build emits: which definition's CIL supplies it, which instantiation it
@@ -2311,23 +2608,19 @@ pub struct MonoBody {
     pub rid: u32,
     /// The method's name.
     pub name: Box<str>,
-    /// The definition's declared parameters, still spelled with `!n` -- the OVERLOAD half of the
-    /// call-site key.
+    /// The definition's own signature, still open where it mentions `!n`: what tells the method from the
+    /// others of its name.
     ///
-    /// A `MemberRef` whose parent is a `TypeSpec` carries the DEFINITION's signature verbatim
-    /// (ECMA-335 II.22.25), so a call site's parameters and these compare directly with no
-    /// substitution on either side. Matching on the NAME alone would bind an overload to its
-    /// sibling, which is the fabricated-nullary collision one more layer out.
-    pub parameters: Vec<SigType>,
+    /// A `MemberRef` whose parent is a `TypeSpec` carries the definition's signature (ECMA-335 6th ed II.9.8), so a
+    /// call site's and this one compare with no substitution on either side.
+    pub signature: SpelledSignature,
     /// WHICH ASSEMBLY'S METADATA `rid` INDEXES. See [`BodyOwner`].
     pub owner: BodyOwner,
     /// An abstract class method or an unsupported asynchronous delegate method reserves a
-    /// virtual slot (ECMA-335 6th ed II.10.3, II.14.6), and so does a [`generic`](Self::generic) method. The
+    /// virtual slot (ECMA-335 6th ed II.10.3, II.14.6), and so does a method that is generic itself: a call of
+    /// one runs a body that is made for its own arguments ([`MonoMethodBody`]). The
     /// emitter places a trap at that index to preserve slot numbering.
     pub declaration_only: bool,
-    /// Whether the method has type parameters of its own. A call of it runs a body that is made for its own
-    /// arguments ([`MonoMethodBody`]), so the index here stands for the slot of one that nothing calls.
-    pub generic: bool,
 }
 
 /// A planned method either has an implementation or reserves a dispatch slot (ECMA-335 6th ed
@@ -2418,8 +2711,7 @@ pub struct MonoMethodBody {
     /// The call site's type arguments, closed, in `!!n` order -- what `!!0` substitutes to.
     pub arguments: Vec<SigType>,
     /// The arguments of the constructed type that declares the method, closed, in `!n` order -- what `!0`
-    /// substitutes to: `Box<int>.With<string>` has `int` here. Empty for a method of any other type, and
-    /// for a virtual method, which has one body for all the instantiations of its class.
+    /// substitutes to: `Box<int>.With<string>` has `int` here. Empty for a method of any other type.
     pub type_arguments: Vec<SigType>,
     /// The canonical spelling of that constructed type, `` Box`1[System.Int32] ``, or `None` where
     /// [`type_arguments`](Self::type_arguments) is empty.
@@ -2434,9 +2726,7 @@ pub struct MonoMethodBody {
     /// the call site is.
     pub instantiation: Box<str>,
     /// The canonical spelling of the pair, `` Program+Pick``1[System.Int32] ``
-    /// ([`MethodInstantiation::name`]), which [`csharp_spelling`] reads as `Program.Pick<int>`. A
-    /// generic class's override of a virtual method has one body for all the class's instantiations,
-    /// and the spelling is the first one's.
+    /// ([`MethodInstantiation::name`]), which [`csharp_spelling`] reads as `Program.Pick<int>`.
     pub spelling: Box<str>,
     /// WHICH ASSEMBLY'S METADATA `rid` INDEXES -- the same field [`MonoBody`] carries, for the same
     /// reason. See [`BodyOwner`].
@@ -2465,9 +2755,9 @@ pub struct MonoMethodBody {
 ///
 /// - A call of a generic method in code that is copied out of a reference. Its `MethodSpec` row is the
 ///   reference's, and the calls bound here are named by the module's rows.
-/// - A generic method of a constructed type, `Box<int>.With<string>`, which needs the type's arguments
-///   and its own at once.
 /// - An instantiation over a type that no row of the module names.
+/// - A generic method of a constructed interface, where an object implements the interface at other arguments and is taken for this one
+///   by variance ([`Unanswered::ByVariance`]).
 ///
 /// Each of these leaves the call without a body, and the build refuses it. It never falls back to the
 /// definition's own body, which would be one body serving every instantiation.
@@ -2489,7 +2779,8 @@ pub struct MonoPlan {
     method_sites: BTreeMap<CallSite, u32>,
     /// The same map for a call that names a VIRTUAL generic method: the site, and the index of the
     /// body ITS OWN `MethodDef` contributes -- the base's declaration, which is the right answer for a
-    /// base receiver and the WRONG one for every derived receiver.
+    /// base receiver and the WRONG one for every derived receiver. A method without code, an abstract one or an interface's, has no
+    /// such body, and its site is here all the same: a call that is not here has no dispatch ([`Self::is_dispatched_in`]).
     ///
     /// **IT IS A SECOND FIELD RATHER THAN A FLAG, AND THAT IS THE WHOLE SAFETY PROPERTY.** A caller
     /// reading [`Self::method_index_of`] gets exactly what it always got: a body it may bind
@@ -2498,7 +2789,7 @@ pub struct MonoPlan {
     /// Folding the two into one map with a boolean beside it would make the safe read the DEFAULT
     /// read, and a caller that forgot to consult the boolean would emit a direct call to the base --
     /// a program that builds, links, runs and answers 5 where 42 is correct.
-    virtual_sites: BTreeMap<CallSite, u32>,
+    virtual_sites: BTreeMap<CallSite, Option<u32>>,
     /// Every distinct VIRTUAL generic pair that a call in the module's code means: those that its
     /// `MethodSpec` table spells, in table order, and then those of the rows that a planned body closes.
     ///
@@ -2511,6 +2802,8 @@ pub struct MonoPlan {
     /// For each planned body with a call that no body is made for, because the method it names
     /// instantiates itself without end: the first such method, by its canonical spelling.
     endless_calls: BTreeMap<u32, Box<str>>,
+    /// The types that [`stopped_before`](Self::stopped_before) answers for.
+    endless_types: BTreeSet<Box<str>>,
 }
 
 /// A call of a generic method in the module's code: the `MethodSpec` row that names it, and, when the row
@@ -2518,8 +2811,8 @@ pub struct MonoPlan {
 /// arguments close it. A row that is closed by itself means one method wherever it stands, and has `None`.
 type CallSite = (Option<u32>, Token);
 
-/// The body that `sites` gives the call at `spec` in the planned body `within`.
-fn body_at(sites: &BTreeMap<CallSite, u32>, within: Option<u32>, spec: Token) -> Option<u32> {
+/// What `sites` has for the call at `spec` in the planned body `within`.
+fn at_site<T: Copy>(sites: &BTreeMap<CallSite, T>, within: Option<u32>, spec: Token) -> Option<T> {
     sites
         .get(&(within, spec))
         .or_else(|| sites.get(&(None, spec)))
@@ -2544,8 +2837,8 @@ struct MethodAxis {
     method_bodies: Vec<MonoMethodBody>,
     /// The body of each call that a caller may bind DIRECTLY.
     method_sites: BTreeMap<CallSite, u32>,
-    /// The base's body, for each call that must DISPATCH.
-    virtual_sites: BTreeMap<CallSite, u32>,
+    /// The base's body, when it has one, for each call that must DISPATCH.
+    virtual_sites: BTreeMap<CallSite, Option<u32>>,
     virtual_pairs: Vec<MethodPair>,
     endless_calls: BTreeMap<u32, Box<str>>,
     /// The body of each planned method, by the assembly that declares it, its row there, the arguments of
@@ -2651,10 +2944,7 @@ impl MethodAxis {
         let Some(definition) = program.definition(method) else {
             return;
         };
-        let type_arguments = match definition.is_virtual() {
-            true => Vec::new(),
-            false => method.type_arguments.clone(),
-        };
+        let type_arguments = method.type_arguments.clone();
         let first = program.definitions.get(&method.declaring).map(|&(owner, _)| owner);
         if !type_arguments.is_empty() && first != Some(method.owner) {
             return;
@@ -2716,17 +3006,14 @@ impl MethodAxis {
             Ok(Callee::Seam(..)) | Err(_) => return,
         };
         match closed.why_unanswered(&method) {
-            None => {}
+            None | Some(Unanswered::Explicit) => {}
             Some(Unanswered::Endless) => {
                 if let (Some(body), _) = site {
                     self.endless_calls.entry(body).or_insert(method.name);
                 }
                 return;
             }
-            Some(Unanswered::OnConstructedType | Unanswered::Explicit) => return,
-        }
-        if dispatched && !method.type_arguments.is_empty() {
-            return;
+            Some(Unanswered::ByVariance) => return,
         }
         if dispatched {
             let Some(pair) = Self::virtual_pair(program, &method, tokens) else {
@@ -2740,13 +3027,10 @@ impl MethodAxis {
             .planned
             .get(&(method.owner, method.rid, method.type_arguments, method.arguments))
             .copied();
-        if let Some(index) = planned {
-            let sites = if dispatched {
-                &mut self.virtual_sites
-            } else {
-                &mut self.method_sites
-            };
-            sites.insert(site, index);
+        if dispatched {
+            self.virtual_sites.insert(site, planned);
+        } else if let Some(index) = planned {
+            self.method_sites.insert(site, index);
         }
     }
 
@@ -2817,7 +3101,7 @@ impl MonoPlan {
                 arguments: instantiation.arguments.clone(),
             };
             if let Some(known) = planned.get(&instantiation.name) {
-                refuse_two_structures(known, &ty)?;
+                refuse_two_types(program, known, &ty)?;
                 continue;
             }
             let Some(arguments) = expressed(&instantiation.arguments, tokens) else {
@@ -2853,7 +3137,10 @@ impl MonoPlan {
                 let Some(method_name) = method.name() else {
                     continue;
                 };
-                let Some(signature) = method.signature() else {
+                let signature = method
+                    .signature()
+                    .and_then(|signature| SpelledSignature::of(&program.assemblies[position], &signature));
+                let Some(signature) = signature else {
                     continue;
                 };
                 bodies.push(MonoBody {
@@ -2864,8 +3151,7 @@ impl MonoPlan {
                     spec: Token::new(table::TYPE_SPEC, 0),
                     rid: method.rid(),
                     name: Box::from(method_name),
-                    generic: signature.generic_param_count > 0,
-                    parameters: signature.parameters,
+                    signature,
                     owner,
                     declaration_only,
                 });
@@ -2903,6 +3189,7 @@ impl MonoPlan {
         assemblies.push(*assembly);
         assemblies.extend(references.iter().map(|reference| **reference));
         let program = Program::new(&assemblies).telling_names_apart();
+        program.refuse_one_table_entry()?;
         let mut bodies = Vec::new();
         let mut planned: BTreeMap<Box<str>, TypeArg> = BTreeMap::new();
         let mut next = first_index;
@@ -2920,7 +3207,7 @@ impl MonoPlan {
             }
             let name = program.canonical(&type_arg).into_boxed_str();
             if let Some(known) = planned.get(&name) {
-                refuse_two_structures(known, &type_arg)?;
+                refuse_two_types(&program, known, &type_arg)?;
                 continue;
             }
             planned.insert(name.clone(), type_arg);
@@ -2928,21 +3215,18 @@ impl MonoPlan {
                 continue;
             };
             let owned = *token;
-            let (owner, type_def) = if owned.table() == table::TYPE_DEF {
+            let (owner, declaring, type_def) = if owned.table() == table::TYPE_DEF {
                 match assembly.type_def(owned.row()) {
-                    Some(type_def) => (BodyOwner::Own, type_def),
+                    Some(type_def) => (BodyOwner::Own, assembly, type_def),
                     None => continue,
                 }
             } else if owned.table() == table::TYPE_REF {
-                let Some((enclosing, name)) = assembly.type_token_full_name(owned) else {
-                    continue;
-                };
-                match Assembly::find_in_references_identified(references, &enclosing, &name) {
+                match assembly.referenced_type(owned, references) {
                     Some((ordinal, type_def)) => {
                         let Ok(ordinal) = u8::try_from(ordinal) else {
                             continue;
                         };
-                        (BodyOwner::Reference(ordinal), type_def)
+                        (BodyOwner::Reference(ordinal), references[usize::from(ordinal)], type_def)
                     }
                     None => continue,
                 }
@@ -2961,6 +3245,7 @@ impl MonoPlan {
                     .ok_or_else(|| undecodable("monomorphized method name"))?;
                 let signature = method
                     .signature()
+                    .and_then(|signature| SpelledSignature::of(declaring, &signature))
                     .ok_or_else(|| undecodable("monomorphized method signature"))?;
                 bodies.push(MonoBody {
                     index: next,
@@ -2970,8 +3255,7 @@ impl MonoPlan {
                     spec,
                     rid: method.rid(),
                     name: Box::from(method_name),
-                    generic: signature.generic_param_count > 0,
-                    parameters: signature.parameters,
+                    signature,
                     owner,
                     declaration_only,
                 });
@@ -2998,6 +3282,7 @@ impl MonoPlan {
             virtual_sites: axis.virtual_sites,
             virtual_pairs: axis.virtual_pairs,
             endless_calls: axis.endless_calls,
+            endless_types: closed.cut_types.into_iter().collect(),
         })
     }
 
@@ -3035,7 +3320,7 @@ impl MonoPlan {
     /// in each body it stands in: `Inner<!!0>` in `Outer<int>` is `Inner<int>`.
     #[must_use]
     pub fn method_index_in(&self, within: Option<u32>, spec: Token) -> Option<u32> {
-        body_at(&self.method_sites, within, spec)
+        at_site(&self.method_sites, within, spec)
     }
 
     /// The index of the body the `MethodSpec` at `spec` names when that pair is VIRTUAL -- the
@@ -3055,7 +3340,14 @@ impl MonoPlan {
     /// `within`, as [`Self::method_index_in`] is for a direct call.
     #[must_use]
     pub fn virtual_method_index_in(&self, within: Option<u32>, spec: Token) -> Option<u32> {
-        body_at(&self.virtual_sites, within, spec)
+        at_site(&self.virtual_sites, within, spec).flatten()
+    }
+
+    /// Whether the call of a virtual generic method at the `MethodSpec` at `spec`, in the planned body `within`, has a dispatch: the plan has a body
+    /// for every object that it can be made on. A call that has none is refused, because the receiver's table has no entry for it.
+    #[must_use]
+    pub fn is_dispatched_in(&self, within: Option<u32>, spec: Token) -> bool {
+        at_site(&self.virtual_sites, within, spec).is_some()
     }
 
     /// The generic method that the planned body at function index `body` calls and that no body is made
@@ -3064,6 +3356,13 @@ impl MonoPlan {
     #[must_use]
     pub fn endless_call(&self, body: u32) -> Option<&str> {
         self.endless_calls.get(&body).map(|name| &**name)
+    }
+
+    /// Whether the plan stopped before the constructed type spelled `name`, because the type instantiates itself without end
+    /// ([`Closed::cut_types`]). Code that needs one of its bodies or its layout has none.
+    #[must_use]
+    pub fn stopped_before(&self, name: &str) -> bool {
+        self.endless_types.contains(name)
     }
 
     /// The distinct argument lists a virtual generic method is called at anywhere in the module: one
@@ -3078,6 +3377,10 @@ impl MonoPlan {
     /// The key is the declaration's identity as ECMA-335 II.9.9 defines it for overriding -- name,
     /// generic ARITY and declared parameters -- and not the declaring type, because the whole point
     /// is that several types share these slots.
+    ///
+    /// **A TYPE PARAMETER OF THE DECLARING CLASS STANDS FOR ANY TYPE THERE,** because overriding is decided with the class's arguments in
+    /// the place of its parameters: `Tag<T>(int, T)` in a class below `Box<int>` overrides `Tag<T>(B, T)` of `Box<B>`, and has every slot
+    /// that a call of either one names.
     ///
     /// **THE PRICE IS PAID IN SLOTS AND NEVER IN CORRECTNESS.** Two UNRELATED hierarchies declaring
     /// the same signature share this list, so each expands into the union of both their argument
@@ -3096,7 +3399,7 @@ impl MonoPlan {
         for pair in &self.virtual_pairs {
             if pair.method.as_ref() != method
                 || pair.arity != arity
-                || pair.parameters != parameters
+                || !can_be_one_method(&pair.parameters, parameters)
             {
                 continue;
             }
@@ -3109,17 +3412,27 @@ impl MonoPlan {
 
     /// The index of the body of the module's own method at `MethodDef` row `rid`, at `arguments`, or `None`
     /// when it has none: an abstract declaration, or a method that no call reaches at these arguments.
+    /// `constructed` is the canonical spelling of the constructed type whose method it is, `None` for a type
+    /// that is not generic: `Lined<string>.Check<int>` and `Lined<long>.Check<int>` have a body each.
     ///
     /// This is what fills a slot of a dispatch table. Which slots there are is a property of the program
     /// ([`Self::virtual_method_instantiations`]), and which body sits in one is a property of the method
     /// that the type declares for it. **THE ROW IS THE KEY, BECAUSE A NAME IS NOT ONE:** a type can declare
     /// two methods of one name that are called at the same type arguments.
     #[must_use]
-    pub fn own_method_body(&self, rid: u32, arguments: &[SigType]) -> Option<u32> {
+    pub fn own_method_body(
+        &self,
+        rid: u32,
+        constructed: Option<&str>,
+        arguments: &[SigType],
+    ) -> Option<u32> {
         self.method_bodies
             .iter()
             .find(|body| {
-                body.owner == BodyOwner::Own && body.rid == rid && body.arguments == arguments
+                body.owner == BodyOwner::Own
+                    && body.rid == rid
+                    && body.constructed.as_deref() == constructed
+                    && body.arguments == arguments
             })
             .map(|body| body.index)
     }
@@ -3130,22 +3443,33 @@ impl MonoPlan {
         &self.method_bodies
     }
 
-    /// The function index a call on `instantiation` naming `name` with `parameters` binds to, or
-    /// `None` when this plan does not carry that body.
+    /// The function index of the body that the constructed type spelled `instantiation` has for its method
+    /// `name` with `signature`, or `None` when this plan does not carry that body.
     ///
-    /// `Tag(L x)` and `Tag<T>(L x)` in one class have the name and the parameters in common, and a call of the
-    /// second has a `MethodSpec` row, which nobody asks about here. So the one that is not generic is meant.
+    /// **THE WHOLE SIGNATURE IS THE KEY.** Two conversions of one type differ in the result alone, and
+    /// `Tag(L x)` and `Tag<T>(L x)` in the number of their type parameters.
+    ///
+    /// `meant` says whether a body is the one, and is asked only where the type has several methods whose signatures are spelled alike
+    /// ([`same_types`]).
     #[must_use]
-    pub fn index_of(&self, instantiation: &str, name: &str, parameters: &[SigType]) -> Option<u32> {
-        self.bodies
-            .iter()
-            .filter(|body| {
-                &*body.instantiation == instantiation
-                    && &*body.name == name
-                    && body.parameters == parameters
-            })
-            .min_by_key(|body| body.generic)
-            .map(|body| body.index)
+    pub fn index_of(
+        &self,
+        instantiation: &str,
+        name: &str,
+        signature: &SpelledSignature,
+        meant: &dyn Fn(&MonoBody) -> bool,
+    ) -> Option<u32> {
+        let mut alike = self.bodies.iter().filter(|body| {
+            &*body.instantiation == instantiation
+                && &*body.name == name
+                && body.signature == *signature
+        });
+        let first = alike.next()?;
+        let Some(second) = alike.next() else {
+            return Some(first.index);
+        };
+        let mut all = [first, second].into_iter().chain(alike);
+        all.find(|body| meant(body)).map(|body| body.index)
     }
 
     /// The `(definition full name, closed arguments)` a CLOSURE-FOUND instantiation carries, or
@@ -3256,7 +3580,7 @@ mod tests {
     /// A plan entry, so the LOOKUP can be tested without a generic-bearing assembly. Building the
     /// plan needs one; deciding which entry a call site binds to does not, and that decision is
     /// where a wrong answer would be silent.
-    fn body(index: u32, instantiation: &str, name: &str, parameters: Vec<SigType>) -> MonoBody {
+    fn body(index: u32, instantiation: &str, name: &str, signature: SpelledSignature) -> MonoBody {
         MonoBody {
             index,
             instantiation: instantiation.to_owned().into_boxed_str(),
@@ -3265,10 +3589,27 @@ mod tests {
             spec: Token::new(table::TYPE_SPEC, 1),
             rid: 4,
             name: name.to_owned().into_boxed_str(),
-            parameters,
+            signature,
             owner: BodyOwner::Own,
             declaration_only: false,
-            generic: false,
+        }
+    }
+
+    /// [`MonoPlan::index_of`] in a plan whose bodies all have signatures of their own, so that nobody is asked which one is meant.
+    fn index_of(plan: &MonoPlan, instantiation: &str, name: &str, signature: &SpelledSignature) -> Option<u32> {
+        plan.index_of(instantiation, name, signature, &|body| panic!("`{}` is the only one: {}", body.name, body.index))
+    }
+
+    /// The signature of an instance method that gives `result` and takes `parameters`.
+    fn signature(result: &str, parameters: &[&str]) -> SpelledSignature {
+        SpelledSignature {
+            arity: 0,
+            has_this: true,
+            is_vararg: false,
+            types: core::iter::once(result)
+                .chain(parameters.iter().copied())
+                .map(ToOwned::to_owned)
+                .collect(),
         }
     }
 
@@ -3281,46 +3622,41 @@ mod tests {
     fn two_instantiations_of_one_definition_bind_to_different_bodies() {
         let plan = MonoPlan {
             bodies: alloc::vec![
-                body(11, "Box`1[System.Int32]", "Get", Vec::new()),
-                body(12, "Box`1[System.String]", "Get", Vec::new()),
+                body(11, "Box`1[System.Int32]", "Get", signature("!0", &[])),
+                body(12, "Box`1[System.String]", "Get", signature("!0", &[])),
             ],
             ..MonoPlan::default()
         };
-        assert_eq!(plan.index_of("Box`1[System.Int32]", "Get", &[]), Some(11));
-        assert_eq!(plan.index_of("Box`1[System.String]", "Get", &[]), Some(12));
-        assert_eq!(plan.index_of("Box`1[System.Int64]", "Get", &[]), None);
+        let get = signature("!0", &[]);
+        assert_eq!(index_of(&plan, "Box`1[System.Int32]", "Get", &get), Some(11));
+        assert_eq!(index_of(&plan, "Box`1[System.String]", "Get", &get), Some(12));
+        assert_eq!(index_of(&plan, "Box`1[System.Int64]", "Get", &get), None);
     }
 
-    /// The parameters are half the key because a name alone binds an overload to its sibling -- the
-    /// fabricated-nullary collision one layer out. Both rows here are the SAME instantiation and the
-    /// SAME method name, so only the signature separates them.
+    /// A name alone binds a method to another one of its name. All of these belong to ONE instantiation, and each differs from the
+    /// first in one part of its signature: a parameter, the result, the number of its own type parameters, whether it is static, whether it takes a list
+    /// of arguments of any number.
     #[test]
-    fn an_overload_binds_by_its_parameters_and_not_by_its_name() {
+    fn a_method_binds_by_its_whole_signature_and_not_by_its_name() {
+        let first = signature("System.Void", &["!0"]);
+        let another_parameter = signature("System.Void", &["!0", "System.Int32"]);
+        let another_result = signature("System.Int32", &["!0"]);
+        let generic = SpelledSignature { arity: 1, ..first.clone() };
+        let fixed = SpelledSignature { has_this: false, ..first.clone() };
+        let of_any_number = SpelledSignature { is_vararg: true, ..first.clone() };
+        let declared = [first, another_parameter, another_result, generic, fixed, of_any_number];
         let plan = MonoPlan {
-            bodies: alloc::vec![
-                body(11, "Box`1[System.Int32]", "Set", alloc::vec![SigType::Var(0)]),
-                body(
-                    12,
-                    "Box`1[System.Int32]",
-                    "Set",
-                    alloc::vec![SigType::Var(0), SigType::I4]
-                ),
-            ],
+            bodies: (11..)
+                .zip(&declared)
+                .map(|(index, each)| body(index, "Box`1[System.Int32]", "Set", each.clone()))
+                .collect(),
             ..MonoPlan::default()
         };
-        assert_eq!(
-            plan.index_of("Box`1[System.Int32]", "Set", &[SigType::Var(0)]),
-            Some(11)
-        );
-        assert_eq!(
-            plan.index_of(
-                "Box`1[System.Int32]",
-                "Set",
-                &[SigType::Var(0), SigType::I4]
-            ),
-            Some(12)
-        );
-        assert_eq!(plan.index_of("Box`1[System.Int32]", "Set", &[]), None);
+        for (index, each) in (11..).zip(&declared) {
+            assert_eq!(index_of(&plan, "Box`1[System.Int32]", "Set", each), Some(index), "{each:?}");
+        }
+        let undeclared = signature("System.Void", &[]);
+        assert_eq!(index_of(&plan, "Box`1[System.Int32]", "Set", &undeclared), None);
     }
 
     /// The property that keeps every non-generic program byte-identical: an empty plan answers
@@ -3331,7 +3667,7 @@ mod tests {
         let plan = MonoPlan::default();
         assert!(plan.is_empty());
         assert_eq!(plan.len(), 0);
-        assert_eq!(plan.index_of("Box`1[System.Int32]", "Get", &[]), None);
+        assert_eq!(index_of(&plan, "Box`1[System.Int32]", "Get", &signature("!0", &[])), None);
     }
 
     fn list_of(argument: TypeArg) -> TypeArg {

@@ -45,14 +45,13 @@ internal sealed class Esp32C6SpiDriver : SpiDriver
     /// <summary>Brings the controller up as the bus's master for <paramref name="settings"/>: their mode,
     /// their bit order, and the fastest clock that is not above their rate, or the slowest one where every
     /// clock is above it. The chip select they name becomes an output at its idle level.</summary>
-    /// <exception cref="System.ArgumentException">The frames are not 8 bits long, the clock is not above
-    /// zero, or the mode is none of the four.</exception>
+    /// <exception cref="System.ArgumentException">The frames are not 8 bits long, or the clock is not above
+    /// zero.</exception>
     public override void Configure(SpiConnectionSettings settings)
     {
         SpiMode mode = settings.Mode;
         if (settings.DataBitLength != 8) throw new ArgumentException("this driver speaks 8-bit frames");
         if (settings.ClockFrequency <= 0) throw new ArgumentException("the SPI clock must be above zero");
-        if (mode < SpiMode.Mode0 || mode > SpiMode.Mode3) throw new ArgumentException("Invalid SPI mode.", "mode");
         int line = settings.ChipSelectLine;
         _select = line >= 0 ? _binding.ChipSelectPins[line] : -1;
         _selectActiveHigh = settings.ChipSelectLineActiveState == PinValue.High;

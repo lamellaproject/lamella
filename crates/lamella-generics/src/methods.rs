@@ -8,16 +8,17 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use lamella_cil::{MethodBodyImage, Operand};
 use lamella_metadata::tables::table;
-use lamella_metadata::{Assembly, Method, MethodSig, SigType};
+use lamella_metadata::{Assembly, Method, SigType};
 use lamella_token::Token;
 
-use crate::answers::constructed;
+use crate::answers::{TypeAt, constructed};
 use crate::{
-    Call, Definition, Edges, Instantiation, PATH_BACKSTOP, Program, Refusal, RowAt, Rule, TypeArg,
-    Walk, spell_sig, type_def_full_name, undecodable,
+    Call, Definition, Edges, Instantiation, Program, Refusal, RowAt, Rule, TypeArg, Walk, member_named,
+    type_def_full_name, undecodable,
 };
 
 /// One generic method at closed type arguments: the unit that a tier makes a body for.
@@ -147,7 +148,8 @@ impl Seam {
 
     /// The seam that the generic method `method` of the type `declaring` is, with that many parameters, if it
     /// is one.
-    fn named(declaring: &str, method: &str, parameters: usize) -> Option<Seam> {
+    #[must_use]
+    pub fn named(declaring: &str, method: &str, parameters: usize) -> Option<Seam> {
         Seam::ALL
             .into_iter()
             .find(|seam| seam.method() == (declaring, method, parameters))
@@ -161,20 +163,17 @@ impl Seam {
 /// bodies before the program runs has to stop somewhere: [`Program::closed`] makes the ones that nest `Gate`
 /// up to four deep, and leaves out the one that nests it five deep.
 ///
-/// It binds on such a cycle only. A type that a program writes itself can nest deeper than this.
+/// It binds on such a cycle only ([`Program::endless`]). A type that a program writes itself can nest deeper than this, and so can
+/// one that a finite chain of generic code makes.
 pub const CYCLE_DEPTH: usize = 4;
+
+/// How many levels deeper than the code that is not generic writes its types [`Program::closed`] follows generic
+/// code, whether or not it saw a generic come back. No program that has an end comes near it.
+pub(crate) const MOST_LEVELS: u32 = 64;
 
 /// The largest set that [`Program::closed`] makes. Only a generic that instantiates itself in several ways
 /// at once comes near it, because each way multiplies the others.
 const MOST_INSTANTIATIONS: usize = 1 << 14;
-
-/// Refuses a set of more than [`MOST_INSTANTIATIONS`].
-pub(crate) fn refuse_too_many(count: usize) -> Result<(), Refusal> {
-    if count > MOST_INSTANTIATIONS {
-        return Err(Refusal::TooMany { count });
-    }
-    Ok(())
-}
 
 /// Whether one generic type stands more than [`CYCLE_DEPTH`] times inside itself in `ty`, or arrays nest
 /// deeper than that. `within` holds the generic types that `ty` stands inside.
@@ -253,10 +252,10 @@ pub enum Unanswered {
     /// It instantiates itself without end, and the walk stopped at it ([`CYCLE_DEPTH`]). Or it is virtual,
     /// and the walk stopped at a method that overrides or implements it.
     Endless,
-    /// It is virtual, and a constructed type declares it. What overrides it is decided with the type's
-    /// arguments in the place of its parameters (ECMA-335 6th ed II.9.9), and [`Program::answers`] looks at
-    /// the declaration alone. The set has the method's own body and no other.
-    OnConstructedType,
+    /// It is a constructed interface's, and some type implements the interface at other arguments that .NET can take for these by variance
+    /// (ECMA-335 6th ed II.9.5, Generics variance): an object that is an `IOut<string>` can be called as an `IOut<object>`. The set has
+    /// no body for it at the arguments of this call.
+    ByVariance,
     /// It is an interface's, and a type implements it explicitly. The set has that body, but the method's name
     /// does not lead to it: `ITag.Tag`, and not `Tag`. [`Program::answers`] says which types have it.
     Explicit,
@@ -299,8 +298,9 @@ impl<'a> Program<'a> {
     ///
     /// **A VIRTUAL METHOD BRINGS ITS OVERRIDES**, which no call names: every method that
     /// [`answers`](Self::answers) says a receiver runs, in any of the given assemblies, once for each
-    /// instantiation of a generic class. A virtual method of a constructed type brings its own body alone.
-    /// [`Closed::unanswered`] lists the methods whose calls these bodies do not answer.
+    /// instantiation of a generic class. For a virtual method of a constructed type, `Box<int>.Tag<string>`, that is asked of
+    /// each class and of each instantiation found, with the type's arguments in the place of its parameters: a class below
+    /// `Box<string>` brings nothing. [`Closed::unanswered`] lists the methods whose calls these bodies do not answer.
     ///
     /// # Errors
     ///
@@ -330,6 +330,8 @@ impl<'a> Program<'a> {
             dispatched: Vec::new(),
             declared: BTreeSet::new(),
             overriders: BTreeMap::new(),
+            ordinary: BTreeMap::new(),
+            below: RefCell::default(),
             seams: Vec::new(),
             served: BTreeSet::new(),
             cut: Vec::new(),
@@ -347,7 +349,7 @@ impl<'a> Program<'a> {
                         "a derived root must be closed: {}",
                         root.name()
                     );
-                    set.types.visit(&root, None)?;
+                    set.types.visit_derived(&root, next_type)?;
                 }
                 set.types.expand_found(next_type)?;
                 set.hold_overrides_in(next_type, next_dispatched);
@@ -363,7 +365,10 @@ impl<'a> Program<'a> {
             } else {
                 break;
             }
-            refuse_too_many(set.types.found.len() + set.methods.len())?;
+            let count = set.types.found.len() + set.methods.len();
+            if count > MOST_INSTANTIATIONS {
+                return Err(Refusal::TooMany { count, most: set.most_of() });
+            }
         }
 
         let unanswered = set.unanswered();
@@ -386,6 +391,17 @@ impl<'a> Program<'a> {
             seams,
             unanswered,
         })
+    }
+
+    /// Whether [`closed`](Self::closed) leaves out the generic method `method`, a `MethodDef` row, at `arguments`, because it
+    /// instantiates itself without end and they nest past [`CYCLE_DEPTH`].
+    ///
+    /// It is for a tier that finds its bodies from call to call and does not ask for the set. Both then end at one body.
+    #[must_use]
+    pub fn is_cut(&self, method: RowAt, arguments: &[TypeArg]) -> bool {
+        let far = |argument: &TypeArg| argument.levels() > MOST_LEVELS;
+        arguments.iter().any(|argument| nests_too_deep(argument, &mut Vec::new()))
+            && (arguments.iter().any(far) || self.endless(&Definition::Method(method.0, method.1)))
     }
 
     /// The definition that a method of the set is an instantiation of, in the assembly that declares it.
@@ -451,6 +467,12 @@ impl<'a> Program<'a> {
         found
     }
 
+    /// The classes and structures without type parameters that are below the type at `of` or implement it, at any arguments.
+    fn ordinary_classes_of(&self, of: RowAt) -> Vec<RowAt> {
+        let generic: Vec<BTreeSet<u32>> = self.assemblies.iter().map(|assembly| assembly.type_parameter_names().into_keys().collect()).collect();
+        self.classes().filter(|&(owner, row)| !generic[owner].contains(&row) && self.is_of((owner, row), of)).collect()
+    }
+
     fn overrider(&self, at: RowAt) -> Option<Overrider> {
         let (owner, rid) = at;
         let assembly = &self.assemblies[owner];
@@ -505,7 +527,22 @@ impl Overrider {
     }
 }
 
-/// What can answer a call of one virtual method, whatever its arguments are.
+/// A method that answers a call of a virtual one, at the arguments of the call.
+struct Override {
+    method: MethodInstantiation,
+    /// The step to the constructed type that is the receiver, when it is one: the type gives the method the arguments that the call does not.
+    receiver: Option<usize>,
+    /// Whether it implements an interface's method explicitly, as far as [`Program::answer_for`] was asked.
+    explicit: bool,
+}
+
+impl Override {
+    fn new(method: MethodInstantiation) -> Override {
+        Override { method, receiver: None, explicit: false }
+    }
+}
+
+/// What can answer a call of one virtual method of an ordinary type, whatever its arguments are.
 #[derive(Default)]
 struct Overriders {
     methods: Vec<Overrider>,
@@ -518,7 +555,19 @@ struct Dispatched {
     declaration: MethodInstantiation,
     /// The step to it.
     way: usize,
-    overriders: Rc<Overriders>,
+    answered_by: AnsweredBy,
+    /// Whether a type implements the method explicitly, as far as the types are found.
+    explicit: bool,
+}
+
+/// What can answer a call of a virtual method.
+#[derive(Clone)]
+enum AnsweredBy {
+    /// These, each at every instantiation of the type that declares it: the method is an ordinary type's.
+    Overriders(Rc<Overriders>),
+    /// What [`Program::answer_for`] says of each receiver by itself, because the method is that of a constructed type, this one. The rows
+    /// are the classes without type parameters that are below the type's definition or implement it, at any arguments.
+    Receivers(TypeAt, Rc<Vec<RowAt>>),
 }
 
 /// The state of [`Program::closed`].
@@ -531,9 +580,13 @@ struct Closing<'p, 'a> {
     /// The virtual methods that calls name, whether or not they have a body, and the same to look one up.
     dispatched: Vec<Dispatched>,
     declared: BTreeSet<MethodInstantiation>,
-    /// What can answer each virtual method that a call names, by its `MethodDef` row: it is the same at every
+    /// What can answer each virtual method of an ordinary type that a call names, by its `MethodDef` row: it is the same at every
     /// argument list, and finding it goes through every type.
     overriders: BTreeMap<RowAt, Rc<Overriders>>,
+    /// The classes without type parameters that are below a generic type or implement it, by its `TypeDef` row, for the same reason.
+    ordinary: BTreeMap<RowAt, Rc<Vec<RowAt>>>,
+    /// Whether the generic class at the first row is below the generic type at the second one, or implements it.
+    below: RefCell<BTreeMap<(RowAt, RowAt), bool>>,
     /// The seams that calls name, and the same to look one up.
     seams: Vec<(Seam, Vec<TypeArg>)>,
     served: BTreeSet<(Seam, Vec<TypeArg>)>,
@@ -552,27 +605,36 @@ impl Closing<'_, '_> {
             &call.arguments,
         );
         match callee {
-            Ok(Callee::Method(method)) => self.hold(method, call.above),
+            Ok(Callee::Method(method)) => self.hold(method, call.above, None),
             Ok(Callee::Dispatched(declaration)) => {
                 if self.declared.contains(&declaration) {
                     return;
                 }
-                let Some(way) = self.step_to(&declaration, call.above) else {
+                let Some(way) = self.step_to(&declaration, call.above, None) else {
                     return;
                 };
                 self.declared.insert(declaration.clone());
-                self.hold(declaration.clone(), call.above);
-                let overriders = if declaration.type_arguments.is_empty() {
-                    let row = (declaration.owner, declaration.rid);
-                    let known = self.overriders.entry(row);
-                    Rc::clone(known.or_insert_with(|| Rc::new(program.overriders(row))))
-                } else {
-                    Rc::default()
+                self.hold(declaration.clone(), call.above, None);
+                let row = (declaration.owner, declaration.rid);
+                let of = if declaration.type_arguments.is_empty() { None } else { program.declaring_type(row) };
+                let (answered_by, explicit) = match of {
+                    Some(at) => {
+                        let ordinary = self.ordinary.entry(at).or_insert_with(|| Rc::new(program.ordinary_classes_of(at)));
+                        let of = TypeAt { at, arguments: declaration.type_arguments.clone() };
+                        (AnsweredBy::Receivers(of, Rc::clone(ordinary)), false)
+                    }
+                    None => {
+                        let known = self.overriders.entry(row);
+                        let overriders = Rc::clone(known.or_insert_with(|| Rc::new(program.overriders(row))));
+                        let explicit = overriders.explicit;
+                        (AnsweredBy::Overriders(overriders), explicit)
+                    }
                 };
                 self.dispatched.push(Dispatched {
                     declaration,
                     way,
-                    overriders,
+                    answered_by,
+                    explicit,
                 });
             }
             Ok(Callee::Seam(seam, arguments)) => {
@@ -586,29 +648,39 @@ impl Closing<'_, '_> {
     }
 
     /// Puts `method` into the set, when it has a body and is not there yet. `above` is the way to the body
-    /// whose call needs it.
-    fn hold(&mut self, method: MethodInstantiation, above: Option<usize>) {
+    /// whose call needs it, and `receiver` that to the constructed type whose override it is.
+    fn hold(
+        &mut self,
+        method: MethodInstantiation,
+        above: Option<usize>,
+        receiver: Option<usize>,
+    ) {
         let has_body = |method: Method<'_>| method.body().is_some();
         if self.held.contains(&method)
             || !self.types.program.definition(&method).is_some_and(has_body)
         {
             return;
         }
-        if let Some(way) = self.step_to(&method, above) {
+        if let Some(way) = self.step_to(&method, above, receiver) {
             self.held.insert(method.clone());
             self.methods.push((method, way));
         }
     }
 
-    /// The step to `method` below `above`, or `None` where the walk goes no further, which puts the method
-    /// among those left out.
-    fn step_to(&mut self, method: &MethodInstantiation, above: Option<usize>) -> Option<usize> {
+    /// The step to `method` below `above` and `receiver`, or `None` where the walk goes no further, which puts
+    /// the method among those left out.
+    fn step_to(
+        &mut self,
+        method: &MethodInstantiation,
+        above: Option<usize>,
+        receiver: Option<usize>,
+    ) -> Option<usize> {
         let nesting = self
             .types
             .nesting(&method.type_arguments)
             .max(self.types.nesting(&method.arguments));
         let definition = Definition::Method(method.owner, method.rid);
-        let step = self.types.ways.below(above, definition, nesting);
+        let step = self.types.ways.below(above, receiver, definition, nesting);
         let too_deep = || {
             let deep = |arguments: &[TypeArg], outside: Option<&str>| {
                 arguments
@@ -627,34 +699,119 @@ impl Closing<'_, '_> {
     }
 
     /// What answers the virtual method dispatched at `index`: each method that overrides or implements it,
-    /// once for each instantiation found so far of a generic type that declares one.
-    fn overrides_of(&self, index: usize) -> Vec<MethodInstantiation> {
-        let Dispatched {
-            declaration,
-            overriders,
-            ..
-        } = &self.dispatched[index];
+    /// once for each instantiation found so far of a generic type that has one, with the step to that
+    /// instantiation.
+    fn overrides_of(&self, index: usize) -> Vec<Override> {
+        let dispatched = &self.dispatched[index];
+        let arguments = &dispatched.declaration.arguments;
         let mut found = Vec::new();
-        for overrider in &overriders.methods {
-            if !overrider.generic {
-                found.push(overrider.at(Vec::new(), &declaration.arguments));
-                continue;
+        match &dispatched.answered_by {
+            AnsweredBy::Overriders(overriders) => {
+                for overrider in &overriders.methods {
+                    if !overrider.generic {
+                        found.push(Override::new(overrider.at(Vec::new(), arguments)));
+                        continue;
+                    }
+                    for (ty, &receiver) in self.types.found.iter().zip(&self.types.steps_to) {
+                        if ty.definition == overrider.definition {
+                            let method = overrider.at(ty.arguments.clone(), arguments);
+                            found.push(Override { receiver: Some(receiver), ..Override::new(method) });
+                        }
+                    }
+                }
             }
-            for ty in &self.types.found {
-                if ty.definition == overrider.definition {
-                    found.push(overrider.at(ty.arguments.clone(), &declaration.arguments));
+            AnsweredBy::Receivers(of, ordinary) => {
+                let ordinary = ordinary.iter().map(|&at| TypeAt { at, arguments: Vec::new() });
+                found.extend(ordinary.filter_map(|receiver| self.answer_on(receiver, of, dispatched)));
+                for index in 0..self.types.found.len() {
+                    found.extend(self.overrides_in(index, dispatched));
                 }
             }
         }
         found
     }
 
+    /// What the type found at `index` answers to `dispatched`, with the step to that type, when a generic type declares it.
+    fn overrides_in(&self, index: usize, dispatched: &Dispatched) -> Vec<Override> {
+        let (ty, receiver) = (&self.types.found[index], self.types.steps_to[index]);
+        let found: Vec<Override> = match &dispatched.answered_by {
+            AnsweredBy::Overriders(overriders) => {
+                let of_the_type = overriders.methods.iter().filter(|overrider| overrider.generic && overrider.definition == ty.definition);
+                let at = |overrider: &Overrider| overrider.at(ty.arguments.clone(), &dispatched.declaration.arguments);
+                of_the_type.map(|overrider| Override::new(at(overrider))).collect()
+            }
+            AnsweredBy::Receivers(of, _) => {
+                let receivers = self.receivers(ty, of.at).into_iter();
+                receivers.filter_map(|receiver| self.answer_on(receiver, of, dispatched)).collect()
+            }
+        };
+        found.into_iter().map(|found| Override { receiver: Some(receiver), ..found }).collect()
+    }
+
+    /// The classes that `ty` can be a receiver as, where it is below the generic type at `of` or implements it: one, unless several assemblies
+    /// declare its name and the program does not tell them apart.
+    fn receivers(&self, ty: &Instantiation, of: RowAt) -> Vec<TypeAt> {
+        let program = self.types.program;
+        let is_below = |class: RowAt| {
+            let known = self.below.borrow().get(&(class, of)).copied();
+            known.unwrap_or_else(|| {
+                let below = program.is_class(class) && program.is_of(class, of);
+                self.below.borrow_mut().insert((class, of), below);
+                below
+            })
+        };
+        let declared = program.declarations(&ty.definition).into_iter().filter(|&at| is_below(at));
+        declared.map(|at| TypeAt { at, arguments: ty.arguments.clone() }).collect()
+    }
+
+    /// What an object of `receiver` runs for `dispatched`, a method of the constructed type `of`, at the arguments of the call.
+    fn answer_on(&self, receiver: TypeAt, of: &TypeAt, dispatched: &Dispatched) -> Option<Override> {
+        let program = self.types.program;
+        let declaration = &dispatched.declaration;
+        let (declaring, method, explicit) = program.answer_for(receiver, of, (declaration.owner, declaration.rid))?;
+        let method = program.overrider(method)?.at(declaring.arguments, &declaration.arguments);
+        Some(Override { explicit, ..Override::new(method) })
+    }
+
+    /// Puts `found` into the set, which answers the virtual method dispatched at `index`.
+    fn hold_overrides(&mut self, index: usize, found: Vec<Override>) {
+        let way = self.dispatched[index].way;
+        for Override { method, receiver, explicit } in found {
+            self.dispatched[index].explicit |= explicit;
+            self.hold(method, Some(way), receiver);
+        }
+    }
+
     /// Puts into the set what answers the virtual method dispatched at `index`.
     fn hold_overrides_of(&mut self, index: usize) {
-        let way = self.dispatched[index].way;
-        for method in self.overrides_of(index) {
-            self.hold(method, Some(way));
+        let found = self.overrides_of(index);
+        self.hold_overrides(index, found);
+    }
+
+    /// Whether an object that implements the interface at other arguments can be the receiver of a call of `dispatched` ([`Unanswered::ByVariance`]).
+    fn is_called_by_variance(&self, dispatched: &Dispatched) -> bool {
+        let AnsweredBy::Receivers(of, ordinary) = &dispatched.answered_by else {
+            return false;
+        };
+        let program = self.types.program;
+        let ordinary = ordinary.iter().map(|&at| TypeAt { at, arguments: Vec::new() });
+        let constructed = self.types.found.iter().flat_map(|ty| self.receivers(ty, of.at));
+        ordinary.chain(constructed).any(|receiver| !program.variants_of(&receiver, of).is_empty() && self.answer_on(receiver, of, dispatched).is_none())
+    }
+
+    /// The name, without arguments, of the generic type or method that the set has the most instantiations of.
+    fn most_of(&self) -> Box<str> {
+        let types = self.types.found.iter().map(|ty| String::from(&*ty.definition));
+        let methods = self.methods.iter().map(|(method, _)| {
+            let own = method.name.find("``").map_or(&*method.name, |at| &method.name[..at]);
+            format!("{own}``{}", method.arguments.len())
+        });
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for name in types.chain(methods) {
+            *counts.entry(name).or_default() += 1;
         }
+        let most = counts.into_iter().max_by_key(|&(_, count)| count);
+        most.map(|(name, _)| name).unwrap_or_default().into_boxed_str()
     }
 
     /// The methods whose calls the finished set does not answer for every receiver ([`Closed::unanswered`]).
@@ -669,12 +826,15 @@ impl Closing<'_, '_> {
             .map(|method| (method.clone(), Unanswered::Endless))
             .collect();
         for (index, dispatched) in self.dispatched.iter().enumerate() {
-            let cut = || self.overrides_of(index).iter().any(|method| endless.contains(method));
+            let cut = || {
+                let overrides = self.overrides_of(index);
+                overrides.iter().any(|found| endless.contains(&found.method))
+            };
             let why = if !endless.is_empty() && cut() {
                 Unanswered::Endless
-            } else if !dispatched.declaration.type_arguments.is_empty() {
-                Unanswered::OnConstructedType
-            } else if dispatched.overriders.explicit {
+            } else if self.is_called_by_variance(dispatched) {
+                Unanswered::ByVariance
+            } else if dispatched.explicit {
                 Unanswered::Explicit
             } else {
                 continue;
@@ -684,26 +844,11 @@ impl Closing<'_, '_> {
         unanswered
     }
 
-    /// Puts into the set what the type found at `index` answers to the first `dispatched` virtual methods,
-    /// when a generic type declares it.
+    /// Puts into the set what the type found at `index` answers to the first `dispatched` virtual methods.
     fn hold_overrides_in(&mut self, index: usize, dispatched: usize) {
-        let ty = &self.types.found[index];
-        let mut found = Vec::new();
-        for Dispatched {
-            declaration,
-            way,
-            overriders,
-        } in &self.dispatched[..dispatched]
-        {
-            for overrider in &overriders.methods {
-                if overrider.generic && overrider.definition == ty.definition {
-                    let method = overrider.at(ty.arguments.clone(), &declaration.arguments);
-                    found.push((method, *way));
-                }
-            }
-        }
-        for (method, way) in found {
-            self.hold(method, Some(way));
+        for method in 0..dispatched {
+            let found = self.overrides_in(index, &self.dispatched[method]);
+            self.hold_overrides(method, found);
         }
     }
 
@@ -740,7 +885,7 @@ pub(crate) struct Named {
     parameters: usize,
     /// The declaring type's arguments when the reference names a constructed type. They can be type
     /// parameters of the body that the call stands in.
-    type_arguments: Vec<SigType>,
+    pub(crate) type_arguments: Vec<SigType>,
     /// The assembly that declares it and its `MethodDef` row there, when one of the given assemblies does.
     pub(crate) declared: Option<RowAt>,
 }
@@ -868,15 +1013,8 @@ impl<'a> Program<'a> {
             .type_declared(assembly, declaring)
             .and_then(|(owner, row)| {
                 let declaring = &self.assemblies[owner];
-                let wanted = spelled_signature(caller, &signature)?;
-                let found = declaring.type_def(row)?.methods().find(|candidate| {
-                    candidate.name() == Some(name)
-                        && candidate.signature().is_some_and(|declared| {
-                            declared.generic_param_count == signature.generic_param_count
-                                && declared.has_this == signature.has_this
-                                && spelled_signature(declaring, &declared).as_ref() == Some(&wanted)
-                        })
-                })?;
+                let same = |wanted, declared| self.type_declared(assembly, wanted) == self.type_declared(owner, declared);
+                let found = member_named(declaring, &declaring.type_def(row)?, caller, name, &signature, &same)?;
                 Some((owner, found.rid()))
             });
         Ok(Named {
@@ -905,28 +1043,13 @@ impl<'a> Program<'a> {
         let Some(later) = self.later_declarations.get(name.as_str()) else {
             return Some(first);
         };
-        let meant = referenced_assembly(caller, token);
+        let meant = caller.assembly_of_type_ref(token);
         let declared = || core::iter::once(first).chain(later.iter().copied());
         declared()
             .find(|(owner, _)| meant.is_some() && self.assemblies[*owner].assembly_name() == meant)
             .or_else(|| declared().find(|(owner, _)| *owner != assembly && *owner != 0))
             .or(Some(first))
     }
-}
-
-/// The name of the assembly that the `TypeRef` `token` gives as the declaring one (ECMA-335 6th ed
-/// II.22.38), read through the types that enclose it.
-fn referenced_assembly<'a>(assembly: &Assembly<'a>, token: Token) -> Option<&'a str> {
-    let mut at = token;
-    for _ in 0..PATH_BACKSTOP {
-        let scope = assembly.type_ref(at.row())?.resolution_scope();
-        match scope.table() {
-            table::TYPE_REF => at = scope,
-            table::ASSEMBLY_REF => return assembly.assembly_ref(scope.row())?.name(),
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// How many type parameters the type at `TypeDef` row `row` has, those of the types it is nested in
@@ -936,13 +1059,4 @@ pub(crate) fn type_parameter_count(assembly: &Assembly<'_>, row: u32) -> u32 {
         .generic_params()
         .filter(|&(_, _, owner, _)| owner & 1 == 0 && owner >> 1 == row);
     u32::try_from(owned.count()).unwrap_or(u32::MAX)
-}
-
-/// The types of a method's signature by their names, the return type before the parameters: the form in
-/// which two assemblies' signatures are compared. `None` when one of them does not decode.
-fn spelled_signature(assembly: &Assembly<'_>, signature: &MethodSig) -> Option<Vec<String>> {
-    core::iter::once(&signature.return_type)
-        .chain(&signature.parameters)
-        .map(|ty| spell_sig(assembly, ty))
-        .collect()
 }

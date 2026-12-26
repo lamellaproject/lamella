@@ -5,9 +5,7 @@ namespace System.Device.Spi
 {
     /// <summary>The communications channel to a device on a SPI bus.</summary>
     /// <remarks>The transfers on a bus run one after another, whichever threads ask for them. A pin-change callback
-    /// interrupts the program's threads and cannot wait for one of them: a transfer that it asks for while a thread uses
-    /// the bus throws an <see cref="System.IO.IOException"/>. Let the callback wake a thread that does the
-    /// transfer.</remarks>
+    /// runs on a thread of its own, so it waits for the bus too.</remarks>
     public abstract class SpiDevice : System.IDisposable
     {
         /// <summary>Initializes the base class.</summary>
@@ -55,12 +53,16 @@ namespace System.Device.Spi
         /// another device's, the device applies its own settings to the shared driver, and it holds
         /// the bus from then until its chip select is released, so two threads' transfers never
         /// interleave. Creating the device applies its settings once, which drives its chip select
-        /// idle before any other device's transfer.</para>
+        /// idle before any other device's transfer. Settings that the chip cannot make, such as a
+        /// clock that is not above zero or frames that are not 8 bits long, are refused then, with an
+        /// <see cref="System.ArgumentException"/>.</para>
         /// <para>A bus the board does not have, or any bus of a program built for no board, and a
         /// <see cref="SpiConnectionSettings.ChipSelectLine"/> that is neither -1 nor one of the bus's
         /// chip selects, are refused at the device's first transfer with an
         /// <see cref="System.IO.IOException"/> that says which, as dotnet/iot's Linux device refuses
-        /// them when it opens <c>/dev/spidev</c><i>B</i>.<i>C</i> at its first transfer.</para>
+        /// them when it opens <c>/dev/spidev</c><i>B</i>.<i>C</i> at its first transfer. A
+        /// <see cref="SpiConnectionSettings.Mode"/> that is none of the four is refused at that point
+        /// too, with an <see cref="System.ArgumentException"/>.</para>
         /// </remarks>
         public static SpiDevice Create(SpiConnectionSettings settings)
         {
@@ -85,7 +87,7 @@ namespace System.Device.Spi
         private readonly SpiConnectionSettings _settings;
         private readonly SpiDriver _driver;
         private readonly bool _ownsDriver;
-        private readonly bool _selectable;
+        private readonly bool _usable;
         private readonly byte[] _oneOut;
         private readonly byte[] _oneIn;
         private readonly byte[] _none;
@@ -98,9 +100,8 @@ namespace System.Device.Spi
             _oneOut = new byte[1];
             _oneIn = new byte[1];
             _none = new byte[0];
-            int line = settings.ChipSelectLine;
-            _selectable = (object)driver != null && (line == -1 || (line >= 0 && line < driver.ChipSelectCount));
-            if (_selectable)
+            _usable = (object)driver != null && HasLine() && settings.Mode >= SpiMode.Mode0 && settings.Mode <= SpiMode.Mode3;
+            if (_usable)
             {
                 EnterBus();
                 try
@@ -131,7 +132,7 @@ namespace System.Device.Spi
 
         public override byte ReadByte()
         {
-            RefuseUnlessSelectable();
+            RefuseUnlessUsable();
             int status;
             byte value;
             EnterBus();
@@ -155,7 +156,7 @@ namespace System.Device.Spi
 
         public override void WriteByte(byte value)
         {
-            RefuseUnlessSelectable();
+            RefuseUnlessUsable();
             int status;
             EnterBus();
             try
@@ -172,7 +173,7 @@ namespace System.Device.Spi
 
         public override void TransferFullDuplex(System.ReadOnlySpan<byte> writeBuffer, System.Span<byte> readBuffer)
         {
-            RefuseUnlessSelectable();
+            RefuseUnlessUsable();
             if (writeBuffer.Length != readBuffer.Length)
             {
                 throw new System.ArgumentException("The write and read buffers must be the same length.");
@@ -182,7 +183,7 @@ namespace System.Device.Spi
 
         private void Transfer(System.ReadOnlySpan<byte> writeBuffer, System.Span<byte> readBuffer, int count)
         {
-            RefuseUnlessSelectable();
+            RefuseUnlessUsable();
             int status;
             EnterBus();
             try
@@ -224,11 +225,18 @@ namespace System.Device.Spi
             _driver.ConfiguredFor = this;
         }
 
-        private void RefuseUnlessSelectable()
+        private void RefuseUnlessUsable()
         {
-            if (_selectable) return;
+            if (_usable) return;
             if ((object)_driver == null) throw new System.IO.IOException(Buses.MissingSpi(_settings.BusId));
-            throw new System.IO.IOException(NotAChipSelect());
+            if (!HasLine()) throw new System.IO.IOException(NotAChipSelect());
+            throw new System.ArgumentException("Invalid SPI mode.", "mode");
+        }
+
+        private bool HasLine()
+        {
+            int line = _settings.ChipSelectLine;
+            return line == -1 || (line >= 0 && line < _driver.ChipSelectCount);
         }
 
         private string NotAChipSelect()
@@ -251,8 +259,7 @@ namespace System.Device.Spi
         private void EnterBus()
         {
 #if LAMELLA_SURFACE_THREADS
-            if (PinEvents.Calling) Buses.EnterFromCallback(_driver, "SPI bus ", _settings.BusId);
-            else System.Threading.Monitor.Enter(_driver);
+            System.Threading.Monitor.Enter(_driver);
 #endif
         }
 

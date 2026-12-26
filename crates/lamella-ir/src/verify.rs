@@ -301,6 +301,8 @@ fn check_inst(
         }
         Inst::TypeDescAddr { .. } => {
         }
+        Inst::DataAddr { .. } => {
+        }
         Inst::TypeDescLiteral { .. } => {
         }
         Inst::CopyStruct { src } => {

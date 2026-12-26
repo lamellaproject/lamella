@@ -65,6 +65,13 @@ pub fn tag_is_subtype(catch_tag: u32, thrown_chain: &[u32]) -> bool {
     thrown_chain.contains(&catch_tag)
 }
 
+/// [`tag_is_subtype`] for a thrown type whose chain is given by name: whether `tag` is the tag of one of the types that
+/// `chain` names.
+#[cfg(feature = "exceptions")]
+pub(crate) fn tag_names_one_of(tag: u32, chain: &[&str]) -> bool {
+    chain.iter().any(|name| exception_tag(name) == tag)
+}
+
 /// Whether `catch_tag` matches the thrown exception EXACTLY -- equal to the leaf (`thrown_chain[0]`,
 /// the thrown type's own tag), no subtyping. This is the compiler's current `DispatchMatch::ExactTag`
 /// rule; [`tag_is_subtype`] is the membership (full subtyping) form that supersedes it.
@@ -93,6 +100,10 @@ pub(crate) const NULL_REF: &[&str] = &[
     "System.Exception",
     "System.Object",
 ];
+/// The message that .NET gives the `OutOfMemoryException` it raises for an allocation that the heap cannot hold, the text
+/// `Exception.Message` has for an exception made without one. `new OutOfMemoryException()` says the class library
+/// constructor's own, "Insufficient memory to continue the execution of the program.".
+pub(crate) const OUT_OF_MEMORY_MESSAGE: &str = "Exception of type 'System.OutOfMemoryException' was thrown.";
 pub(crate) const OUT_OF_MEMORY: &[&str] = &[
     "System.OutOfMemoryException",
     "System.SystemException",

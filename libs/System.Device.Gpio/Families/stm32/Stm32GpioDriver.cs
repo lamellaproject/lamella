@@ -55,6 +55,7 @@ internal sealed class Stm32GpioDriver : GpioDriver
     protected internal override void OpenPin(int pinNumber)
     {
         CheckPad(pinNumber);
+        EnsurePortClocked(pinNumber / PinsPerPort);
     }
 
     protected internal override void ClosePin(int pinNumber)

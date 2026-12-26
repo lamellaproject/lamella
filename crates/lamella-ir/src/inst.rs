@@ -875,6 +875,12 @@ pub enum Inst {
         /// The type whose TypeDesc address this is.
         handle: TypeHandle,
     },
+    /// The address of constant bytes, which the image holds beside its code and never writes: the initial data of a field that has some
+    /// (ECMA-335 6th ed II.16.3), such as the elements of an array that a compiler writes as one block. The bytes start at a multiple of four.
+    DataAddr {
+        /// The bytes.
+        bytes: Box<[u8]>,
+    },
     /// The address of a type's canonical TypeDesc on the object/linked path, identified by `handle`. The
     /// backend emits ONE named descriptor symbol per type (`__lamella_typedesc_<handle>`), laid once per
     /// object, and references it here by an absolute relocation -- so every `new` of a type shares one

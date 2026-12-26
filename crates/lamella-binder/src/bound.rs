@@ -56,6 +56,7 @@ mod patterns;
 
 pub use patterns::{PatternSlot, PatternTest};
 mod type_parameter_creation;
+mod unreferenced_types;
 mod iterator;
 mod ranges;
 mod with_expression;
@@ -1544,6 +1545,8 @@ pub struct Binder {
     /// Report an invalid readonly modifier at the first part that uses it.
     /// The full name includes the arity of each enclosing type.
     pub(crate) reported_readonly_partial_types: alloc::collections::BTreeSet<String>,
+    /// The partial classes, by namespace and name, whose inherited abstract members are judged already.
+    judged_partial_classes: alloc::collections::BTreeSet<(Box<str>, Box<str>)>,
     /// A static modifier on any part makes the whole class static
     /// (ECMA-334 4th ed 17.1.1.3, Static classes).
     pub(crate) static_partial_classes: alloc::collections::BTreeSet<(String, String)>,
@@ -1820,12 +1823,12 @@ pub struct Binder {
     /// The preprocessor symbols defined for this compilation (from `#define`), so a call to a
     /// `[Conditional("X")]` method with no `X` here is omitted (24.4.2). Empty by default.
     defined_symbols: alloc::collections::BTreeSet<Box<str>>,
-    /// CS0414 field-use tracking, accumulated across a whole compilation unit. Each pair is a
+    /// CS0414 field-use tracking, accumulated across the whole compilation. Each pair is a
     /// field's declaring type (dotted name) and its name. A WRITE is a simple `=` target or an
-    /// initializer; a READ is every other access. A private, non-const field that the unit
-    /// writes but never reads is warned. Deferred to a final pass (not per method or per type)
-    /// because a nested type may read an enclosing field either side of its declaration; reset
-    /// per unit by [`Binder::report_unused_fields`].
+    /// initializer; a READ is every other access. A private, non-const field that the program
+    /// writes but never reads is warned. Decided last, by [`Binder::unused_field_warnings`],
+    /// because a nested type can read a field on either side of its declaration, and another
+    /// part of a partial type, or another type, can use one from another file.
     field_reads: alloc::collections::BTreeSet<(Box<str>, Box<str>)>,
     field_writes: alloc::collections::BTreeSet<(Box<str>, Box<str>)>,
     /// Candidate CS0414/CS0169 fields, one per declarator. The final pass warns a
@@ -1834,7 +1837,7 @@ pub struct Binder {
     /// Fields whose only assignment is itself an error -- a readonly violation (CS0191) or a value
     /// that does not convert (CS0029). csc suppresses every unused-field warning (CS0414/CS0169/
     /// CS0649) for such a field: it is referenced (so not "never used") but not validly written (so
-    /// not "assigned but unused"). Keyed like [`Self::field_writes`]; cleared per unit.
+    /// not "assigned but unused"). Keyed like [`Self::field_writes`].
     fields_with_errors: alloc::collections::BTreeSet<(Box<str>, Box<str>)>,
     /// True while binding a field's variable initializer (17.4.5): the expression runs with no
     /// instance, so an implicit-`this` reference to a non-static field, method, or property of the
@@ -1992,6 +1995,8 @@ enum BufferReceiver<'a> {
 /// One candidate for the unused-field warnings (CS0414 / CS0169 / CS0649).
 #[derive(Debug)]
 struct PrivateField {
+    /// The source unit that declares the field, whose diagnostics the warning joins.
+    unit: usize,
     /// The declaring type's dotted name, as a lookup KEY -- it must match the key every field
     /// read and write is recorded under, so it keeps the metadata spelling.
     declaring: Box<str>,
@@ -2006,7 +2011,7 @@ struct PrivateField {
     span: Span,
     /// The byte range from the start of the field DECLARATION up to the first declarator: the
     /// modifiers, the attributes and the TYPE, which every declarator in the declaration shares.
-    /// A diagnostic landing in here belongs to all of them; see [`Binder::report_unused_fields`].
+    /// A diagnostic landing in here belongs to all of them; see [`Binder::settle_unit_fields`].
     shared_prefix: Span,
     /// Whether the field is eligible for the CS0169 "never used" warning: additionally a
     /// resolved type, no initializer, and not a duplicate.
@@ -3067,6 +3072,7 @@ impl Binder {
         let declaring_display = self.declaring_display_name(declaring);
         if let Some(declaring) = crate::flow::field_type_key(declaring) {
             self.private_fields.push(PrivateField {
+                unit: self.source_unit,
                 declaring,
                 declaring_display,
                 name: name.into(),
@@ -3100,13 +3106,17 @@ impl Binder {
         }
     }
 
-    /// Emits `CS0414` for every private, non-const field the unit assigned (an initializer or a
-    /// simple `=`) but never read, then clears the field-use accumulators for the next unit. A
-    /// private field's every access is within its own type, so once the whole unit is bound the
-    /// read set is complete -- including a read from a nested type on either side of the field's
-    /// declaration, which a per-type pass would miss.
+    /// [`Self::settle_unit_fields`] and [`Self::unused_field_warnings`] for a compilation of one source unit.
     pub(crate) fn report_unused_fields(&mut self) {
-        let first_unused_field_diagnostic = self.diagnostics.len();
+        self.settle_unit_fields();
+        for (_, warning) in self.unused_field_warnings() {
+            self.diagnostics.push(warning);
+        }
+    }
+
+    /// Ends a source unit for the unused-field warnings. A field whose declaration has an error draws none, and the
+    /// diagnostics of the unit are here to say so.
+    pub(crate) fn settle_unit_fields(&mut self) {
         let declaration_errors: alloc::vec::Vec<Span> = self.diagnostics.iter()
             .filter(|d| d.severity() == lamella_syntax::diagnostic::Severity::Error)
             .map(|d| d.span)
@@ -3117,11 +3127,19 @@ impl Binder {
                 within(field.span) || within(field.shared_prefix)
             })
         };
+        let unit = self.source_unit;
+        self.private_fields.retain(|field| field.unit != unit || !suppressed(field));
+    }
+
+    /// The unused-field warnings of the whole compilation, each with the source unit that declares the field:
+    /// `CS0414` for a private field that is assigned (an initializer or a simple `=`) and never read, `CS0169` for
+    /// one that is never used, and `CS0649` for a field that is never assigned. They are decided once every unit is
+    /// bound. Another file can use a field that is not private, and a private one of a partial type.
+    pub(crate) fn unused_field_warnings(&mut self) -> Vec<(usize, Diagnostic)> {
+        let mut warnings = Vec::new();
         for field in core::mem::take(&mut self.private_fields) {
-            if suppressed(&field) {
-                continue;
-            }
             let PrivateField {
+                unit,
                 declaring,
                 declaring_display,
                 name,
@@ -3155,13 +3173,15 @@ impl Binder {
                 None
             };
             if let Some(kind) = kind {
-                self.report(Diagnostic::new(kind, span));
+                let mut warning = Diagnostic::new(kind, span);
+                warning.phase = crate::diagnostic::DiagnosticPhase::Body;
+                warnings.push((unit, warning));
             }
         }
-        self.mark_body_phase(first_unused_field_diagnostic);
         self.field_reads.clear();
         self.field_writes.clear();
         self.fields_with_errors.clear();
+        warnings
     }
 
     /// Records the locals a `switch` case-label expression references, so the
@@ -4417,8 +4437,20 @@ impl Binder {
             return None;
         };
         let namespace = parts.join(".");
-        (self.model.is_namespace(&namespace) && self.model.namespace_type(&leading.join("."), last).is_none())
+        let leading = leading.join(".");
+        ((self.model.is_namespace(&namespace) && self.model.namespace_type(&leading, last).is_none())
+            || self.means_the_namespace(&leading, last))
             .then_some(namespace)
+    }
+
+    /// Whether `name` in `scope` is a namespace although a type of `scope` has the name too: a type
+    /// that is not accessible leaves its name to the namespace beside it. Each enclosing namespace is
+    /// searched for a namespace and an accessible type of the name before the next one out (ECMA-334
+    /// 2nd ed 10.8, Namespace and type names).
+    pub(crate) fn means_the_namespace(&self, scope: &str, name: &str) -> bool {
+        self.model.get(scope, name).is_some()
+            && !self.type_is_accessible_here(&type_symbol_in(scope, name))
+            && self.model.is_namespace_beside_a_type(&namespace_member(scope, name))
     }
 
     /// `ty` with a leading `using` alias of a NAMESPACE replaced by that namespace (16.3.1):
@@ -4806,10 +4838,15 @@ impl Binder {
                 let nullable = crate::bind::nullable_of(resolved.clone());
                 self.check_written_arguments(&[argument], &nullable, written.span);
             }
-            (TypeRefKind::Tuple(elements), TypeSymbol::Instantiation { arguments, .. })
-                if elements.len() == arguments.len() =>
-            {
+            (TypeRefKind::Tuple(elements), TypeSymbol::Instantiation { .. }) => {
+                // Match the written elements to their type arguments across
+                // the nested ValueTuple types (ECMA-334 7th ed 8.3.11, Tuple types).
+                let Some(arguments) = tuple_elements(resolved, self.language_version) else { return };
                 for (element, resolved_element) in elements.iter().zip(arguments) {
+                    if self.is_static_class(resolved_element) {
+                        let kind = DiagnosticKind::StaticTypeArgument(self.short_type_display(resolved_element));
+                        self.report_type_argument_error(kind, element.ty.span);
+                    }
                     self.check_written_type_arguments_of(&element.ty, resolved_element);
                 }
             }
@@ -7495,13 +7532,13 @@ impl Binder {
             let mut missing_modifier = false;
             for (index, (parameter, &mode)) in parameters.iter().zip(&parameter_modes).enumerate() {
                 // An inferred list excludes ref and out (C# 3.0 spec, 6.5,
-                // Anonymous function conversions) but admits an input
-                // parameter (ECMA-334 7th ed 10.7.1, General).
+                // Anonymous function conversions). Its parameters are value
+                // parameters, so none of them is an input parameter either.
                 let keyword = match mode {
                     ParameterMode::Ref => "ref",
                     ParameterMode::Out => "out",
-                    ParameterMode::In if self.language_version >= LanguageVersion::CSharp8 => "in",
-                    ParameterMode::In | ParameterMode::Value => continue,
+                    ParameterMode::In => "in",
+                    ParameterMode::Value => continue,
                 };
                 self.report(Diagnostic::new(
                     DiagnosticKind::LambdaParameterModifierRequired {
@@ -7578,6 +7615,9 @@ impl Binder {
         // required modifier InAttribute (ECMA-335 1st ed II.7.1.1, modreq and modopt).
         let readonly_return = matches!(invoke.return_type, TypeSymbol::ByRef(_))
             && invoke.return_required_modifiers.contains(&type_symbol_in("System.Runtime.InteropServices", "InAttribute"));
+        if self.check_unreferenced_candidates(target, core::slice::from_ref(&invoke), &alloc::vec![None; invoke.parameters.len()], whole) {
+            return error_expr();
+        }
         let invoke = self.delegate_invoke_reference(target, invoke);
         let mut bound_parameters: Vec<(Box<str>, TypeSymbol)> = Vec::new();
         let mut report_at_delegate = recover_anonymous_modes;
@@ -8734,6 +8774,15 @@ impl Binder {
         self.imported_namespaces.push(NamespaceScope::Enclosing(namespace.into()));
     }
 
+    /// The declaration that [`enter_lookup_namespace`](Self::enter_lookup_namespace) recorded last:
+    /// a namespace, or the type around a nested declaration.
+    fn lookup_declaration(&self) -> Option<&str> {
+        self.imported_namespaces.iter().rev().find_map(|entry| match entry {
+            NamespaceScope::Enclosing(name) => Some(&**name),
+            NamespaceScope::Import { .. } => None,
+        })
+    }
+
     /// Brings a `using X = N.T;` alias into the global namespace's scope (16.3.1).
     pub fn import_alias(&mut self, name: &str, target: TypeSymbol) {
         self.aliases.push(UsingAlias { name: name.into(), target, namespace: "".into(), is_extern: false });
@@ -8791,18 +8840,31 @@ impl Binder {
         if lamella_syntax::ast::alias_qualifier(first).is_some() {
             return target.clone();
         }
+        // A name that is not found, or that is ambiguous, stays as it is written. The check of the directive looks
+        // it up again and reports it.
+        let Some(namespace) = self.using_target_namespace(first, enclosing) else {
+            return target.clone();
+        };
+        TypeSymbol::Named(
+            namespace.split('.').filter(|part| !part.is_empty()).map(Box::from).chain(parts.iter().cloned()).collect(),
+        )
+    }
+
+    /// The namespace in which the first name of a using directive of `enclosing` is found: that one or one around it,
+    /// or one whose types a using directive there imports. A type that the name cannot mean does not end the search.
+    /// The name has no type arguments, so it is none with type parameters, and a type that is not accessible hides
+    /// nothing (ECMA-334 4th ed 10.8, Namespace and type names).
+    pub(crate) fn using_target_namespace(&self, first: &str, enclosing: &str) -> Option<Box<str>> {
         let mut scope = enclosing;
         loop {
-            if self.type_named_in(scope, first)
-                || self.model.is_namespace(&namespace_member(scope, first))
-            {
-                let mut qualified: Vec<Box<str>> = scope
-                    .split('.')
-                    .filter(|part| !part.is_empty())
-                    .map(Box::from)
-                    .collect();
-                qualified.extend(parts.iter().cloned());
-                return TypeSymbol::Named(qualified.into());
+            // A type is asked for first, for the nested types of a class make its name look like a namespace.
+            let found = match self.model.namespace_type(scope, first) {
+                Some(_) => self.type_is_accessible_here(&type_symbol_in(scope, first))
+                    || self.means_the_namespace(scope, first),
+                None => self.model.is_namespace(&namespace_member(scope, first)),
+            };
+            if found {
+                return Some(scope.into());
             }
             // The using directives of the scopes around the directive bring the types of a namespace
             // into scope, and no namespaces (ECMA-334 2nd ed 16.3.2, Using namespace directives).
@@ -8812,25 +8874,26 @@ impl Binder {
                 if **declared_in != *scope {
                     continue;
                 }
-                let found = if namespace.starts_with("<extern:") {
-                    self.model.rooted_types(namespace, first).next()
+                let types: Vec<&TypeInfo> = if namespace.starts_with("<extern:") {
+                    self.model.rooted_types(namespace, first).collect()
                 } else {
-                    self.model.get(namespace, first)
-                        .filter(|_| self.type_is_accessible_here(&type_symbol_in(namespace, first)))
+                    self.model.get(namespace, first).into_iter().collect()
                 };
-                let Some(info) = found else { continue };
-                // Two types of the name are ambiguous. The name stays as it is written, and the check
-                // of the directive reports it.
-                if imported.is_some_and(|(other, _)| !core::ptr::eq(other, info)) {
-                    return target.clone();
+                for info in types {
+                    if !self.type_is_accessible_here(&type_symbol_in(&info.namespace, first)) {
+                        continue;
+                    }
+                    if imported.is_some_and(|(other, _)| !core::ptr::eq(other, info)) {
+                        return None;
+                    }
+                    imported = Some((info, namespace));
                 }
-                imported = Some((info, namespace));
             }
             if let Some((_, namespace)) = imported {
-                return TypeSymbol::Named(namespace.split('.').map(Box::from).chain(parts.iter().cloned()).collect());
+                return Some(namespace.into());
             }
             if scope.is_empty() {
-                return target.clone();
+                return None;
             }
             scope = scope.rsplit_once('.').map_or("", |(parent, _)| parent);
         }
@@ -8919,7 +8982,7 @@ impl Binder {
             }
             UsingKind::Static(name) => {
                 let target = self.using_directive_target(name, namespace);
-                self.import_static_type_in(target, namespace);
+                self.import_static_type_in(self.aliased_type(&target), namespace);
             }
             UsingKind::Alias { name, target, name_span } => {
                 let is_extern = matches!(target, UsingAliasTarget::Extern(_));
@@ -8986,7 +9049,7 @@ impl Binder {
     /// Explicit `alias::` lookup uses `alias_target` instead and is unaffected by
     /// such members.
     pub(crate) fn visible_alias_target(&self, name: &str) -> Option<TypeSymbol> {
-        self.visible_alias(name).map(|alias| alias.target.clone())
+        self.visible_alias(name).map(|alias| self.aliased_type(&alias.target))
     }
 
     // A complete type name must denote a type (ECMA-334 2nd ed 10.8,
@@ -9002,8 +9065,8 @@ impl Binder {
         })
     }
 
-    /// The type that an alias stands for. Its target can end in a nested type that the type before it
-    /// inherits, and then it is the type of the base class that declares it.
+    /// The type that an alias or a `using static` directive stands for. Its target can end in a nested type that
+    /// the type before it inherits, and then it is the type of the base class that declares it.
     fn aliased_type(&self, target: &TypeSymbol) -> TypeSymbol {
         self.absolute_nested_type(target).and_then(Result::ok).unwrap_or_else(|| target.clone())
     }
@@ -9040,7 +9103,13 @@ impl Binder {
 
     fn visible_alias(&self, name: &str) -> Option<&UsingAlias> {
         let alias = self.aliases.iter().rev().find(|alias| &*alias.name == name)?;
-        for (scope, imported) in self.type_lookup_scopes(name) {
+        let (scopes, passed) = self.type_lookup(name);
+        // A type beside the alias that is not accessible leaves the name to the alias. The search
+        // came to that type, so no nearer scope has the name.
+        if passed.iter().any(|(scope, imported)| !imported && *scope == alias.namespace) {
+            return Some(alias);
+        }
+        for (scope, imported) in scopes {
             if !imported && scope == alias.namespace {
                 // Keep both meanings for the ambiguity check (ECMA-334 4th ed
                 // 10.8, Namespace and type names, and 14.5.2, Simple names).
@@ -9079,7 +9148,7 @@ impl Binder {
         let scope = alias.namespace.as_ref();
         let name = alias.name.as_ref();
         if self.model.get(scope, name).is_some() {
-            if !self.type_is_accessible_here(&type_symbol_in(scope, name)) {
+            if !self.type_is_accessible_here(&type_symbol_in(scope, name)) && !self.means_the_namespace(scope, name) {
                 return None;
             }
         } else if !self.model.is_namespace(&namespace_member(scope, name)) {
@@ -9208,7 +9277,10 @@ impl Binder {
             } else {
                 alloc::format!("{prefix}.{name}")
             };
-            if self.model.is_namespace(&candidate) {
+            // A type that declares others looks like a namespace to the model.
+            if self.model.is_namespace(&candidate)
+                && (self.model.get(prefix, name).is_none() || self.means_the_namespace(prefix, name))
+            {
                 return Some(candidate.into());
             }
             scope = if prefix.is_empty() {
@@ -9267,7 +9339,11 @@ impl Binder {
         name: &str,
         mut arguments: &[TypeSymbol],
     ) -> Option<Result<TypeSymbol, TypeSymbol>> {
-        if self.inaccessible_in_type_header(&qualifier) {
+        let means_the_namespace = || Self::type_scope_key(&qualifier).is_some_and(|key| {
+            let (scope, name) = key.rsplit_once('.').unwrap_or(("", &key));
+            self.means_the_namespace(scope, name)
+        });
+        if self.inaccessible_in_type_header(&qualifier) && !means_the_namespace() {
             return Some(Err(qualifier));
         }
         for part in rest {
@@ -9510,6 +9586,12 @@ impl Binder {
     /// Searches each namespace's declarations and imports before moving to its parent
     /// (ECMA-334 2nd ed 10.8, Namespace and type names). The flag marks an import.
     fn type_lookup_scopes(&self, name: &str) -> Vec<(Box<str>, bool)> {
+        self.type_lookup(name).0
+    }
+
+    /// The scopes of [`type_lookup_scopes`](Self::type_lookup_scopes), and beside them the scopes
+    /// that the search passed because their type of the name is not accessible.
+    fn type_lookup(&self, name: &str) -> (Vec<(Box<str>, bool)>, Vec<(Box<str>, bool)>) {
         let mut search: Vec<(Box<str>, bool)> = Vec::new();
         if let Some(TypeSymbol::Named(parts)) = &self.current_type
             && !self.resolving_type_header
@@ -9528,24 +9610,15 @@ impl Binder {
             );
             search.insert(0, (enclosing.into(), false));
         }
-        let current = self.current_namespace().or_else(|| {
-            self.imported_namespaces.iter().rev().find_map(|entry| match entry {
-                NamespaceScope::Enclosing(namespace) => Some(namespace.clone()),
-                NamespaceScope::Import { .. } => None,
-            })
-        });
+        let current = self.current_namespace().or_else(|| self.lookup_declaration().map(Box::from));
         if let Some(current) = current.filter(|namespace| !namespace.is_empty()) {
             let mut namespace = Some(current.as_ref());
             while let Some(scope) = namespace {
                 search.push((scope.into(), false));
-                if self.model.get_by_symbol(&named_symbol_from_dotted(scope))
-                    .is_some_and(|info| info.type_parameters.is_empty())
-                {
-                    search.extend(self.inherited_type_scopes(scope).into_iter()
-                        .filter(|base| self.model.get_by_symbol(&named_symbol_from_dotted(base))
-                            .is_some_and(|info| info.type_parameters.is_empty()))
-                        .filter(|base| self.type_is_accessible_here(&type_symbol_in(base, name)))
-                        .map(|base| (base, false)));
+                // An enclosing type's inherited types stand beside its own. Where the base class that
+                // declares one is generic, `inherited_enclosing_arguments` supplies its arguments.
+                if self.model.get_by_symbol(&named_symbol_from_dotted(scope)).is_some() {
+                    search.extend(self.inherited_type_scopes(scope).into_iter().map(|base| (base, false)));
                 }
                 namespace = scope.rsplit_once('.').map(|(parent, _)| parent);
             }
@@ -9554,17 +9627,21 @@ impl Binder {
         let mut scopes = Vec::new();
         let mut inaccessible = Vec::new();
         for (scope, _) in search {
-            if self.access_from_enclosing_type && self.model.get(&scope, name).is_some()
-                && !self.type_is_accessible_here(&type_symbol_in(&scope, name))
-            {
-                inaccessible.push((scope, false));
-                continue;
-            }
-            scopes.push((scope.clone(), false));
+            // The search takes the nested ACCESSIBLE type (ECMA-334 2nd ed 10.8, Namespace and type
+            // names). One that is not accessible stands behind every other, for the error's sake.
+            // A namespace beside it has the name, and the search ends there.
             if self.model.get(&scope, name).is_some()
-                || self.model.is_namespace(&namespace_member(&scope, name))
+                && !self.type_is_accessible_here(&type_symbol_in(&scope, name))
+                && !self.means_the_namespace(&scope, name)
             {
-                return scopes;
+                inaccessible.push((scope.clone(), false));
+            } else {
+                scopes.push((scope.clone(), false));
+                if self.model.get(&scope, name).is_some()
+                    || self.model.is_namespace(&namespace_member(&scope, name))
+                {
+                    return (scopes, inaccessible);
+                }
             }
             let before = scopes.len();
             for entry in &self.imported_namespaces {
@@ -9587,11 +9664,11 @@ impl Binder {
                 }
             }
             if scopes.len() != before {
-                return scopes;
+                return (scopes, inaccessible);
             }
         }
-        scopes.extend(inaccessible);
-        scopes
+        scopes.extend(inaccessible.iter().cloned());
+        (scopes, inaccessible)
     }
 
     /// Returns the distinct declaration spaces found at the selected lookup level.
@@ -9599,6 +9676,7 @@ impl Binder {
         let mut hits: Vec<(Box<str>, bool)> = Vec::new();
         for (namespace, imported) in self.type_lookup_scopes(name) {
             if self.model.get(&namespace, name).is_some()
+                && (imported || !self.means_the_namespace(&namespace, name))
                 && !hits.iter().any(|(seen, _)| *seen == namespace)
             {
                 hits.push((namespace, imported));
@@ -10246,6 +10324,9 @@ impl Binder {
             .filter(|constructor| self.accessible_from(enclosing, &target, constructor.accessibility))
             .cloned()
             .collect();
+        if self.check_unreferenced_candidates(&target, &accessible, &names, initializer.span) {
+            return None;
+        }
         let has_method_group = arguments.iter()
             .any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
         let deferred = !inferred.is_empty() || !trials.is_empty();
@@ -10980,7 +11061,7 @@ impl Binder {
     /// ```text
     ///     CS1736  int a = F()          not a constant, not default(T), not a struct's new S()
     ///     CS1750  int a = 1L           no implicit conversion, or only a user-defined one
-    ///     CS1763  object o = 5         a boxing, or a string given to an object
+    ///     CS1763  object o = 5         a boxing, or a string given to another reference type
     ///     CS1770  S? s = default(S)    a nullable parameter of a type with no constants
     /// ```
     ///
@@ -10996,7 +11077,13 @@ impl Binder {
             });
         }
         let from = &bound.ty;
-        let standard = crate::conversion::converts(&self.model, from, parameter_type)
+        // `null` converts to a type parameter that is known to be a reference type (ECMA-334 4th ed
+        // 13.1.4, Implicit reference conversions).
+        let null_for_parameter = *from == TypeSymbol::Special(SpecialType::Null)
+            && self.is_bare_type_parameter(parameter_type)
+            && self.known_to_be_reference_type(parameter_type);
+        let standard = null_for_parameter
+            || crate::conversion::converts(&self.model, from, parameter_type)
             || self.implicit_constant_conversion(bound, parameter_type)
             || self.enum_from_zero(bound, parameter_type);
         if !standard {
@@ -11005,10 +11092,9 @@ impl Binder {
                 to: parameter_type.to_string().into(),
             });
         }
-        let object = TypeSymbol::Special(SpecialType::Object);
         let string = TypeSymbol::Special(SpecialType::String);
         let boxing = self.is_value_type(from) && !self.is_value_type(parameter_type);
-        if boxing || (*from == string && *parameter_type == object) {
+        if boxing || (*from == string && *parameter_type != string) {
             return Some(DiagnosticKind::DefaultValueReferenceNotNull {
                 parameter: parameter.into(),
                 ty: parameter_type.to_string().into(),
@@ -11240,6 +11326,9 @@ impl Binder {
                         DiagnosticKind::NamespaceMemberNotFound { namespace: Self::namespace_display(namespace), name: name.into() }
                     });
                 };
+                if self.means_the_namespace(namespace, name) {
+                    return Ok(Namespace(namespace_member(namespace, name).into()));
+                }
                 type_symbol_in(&info.namespace, name).fold_builtin()
             }
             Some(Type(owner)) => self.nested_type_member(owner, name, &[]).ok_or_else(|| {
@@ -11618,7 +11707,8 @@ impl Binder {
         self.constant_value(value).map(AttributeValue::Constant)
     }
 
-    /// A `ref` local, or a local of a ref struct type, in an async method: C# 13's "ref and unsafe
+    /// A `ref` local, or a local of a ref struct type, in an async method, written or hidden (the
+    /// enumerator of a `foreach` loop, the resource of a `using` statement): C# 13's "ref and unsafe
     /// in async and iterator methods", which is above every dialect this build selects, so it draws
     /// csc's gate at the dialect being compiled -- measured at 7.3, 10 and 11, where the code names
     /// that dialect and the message asks for 13.0. The state machine holds every local in a field
@@ -14538,6 +14628,7 @@ impl Binder {
         if !self.observe_iterator_operand(expr, &bound) {
             self.check_pointer_value(expr, &bound);
         }
+        let bound = self.check_unreferenced_member(bound, expr);
         if matches!(expr.kind, ExprKind::Name { .. } | ExprKind::MemberAccess { .. }) {
             self.check_obsolete_member_use(&bound, expr);
             self.check_property_read(&bound, expr.span);
@@ -15539,7 +15630,7 @@ impl Binder {
     fn bind_type_or_group(&mut self, name: &Expr, type_arguments: &[TypeRef], span: Span) -> BoundExpr {
         let arity = type_arguments.len();
         if let ExprKind::Name { name: id, .. } = &name.kind
-            && let Some(group) = self.explicit_name_lookup(id, name.span, arity)
+            && let Some(group) = self.explicit_name_lookup(id, name.span, arity, false)
         {
             if !matches!(group.kind, BoundExprKind::MethodGroup { .. }) {
                 return group;
@@ -15550,7 +15641,16 @@ impl Binder {
         if let ExprKind::MemberAccess { receiver, name: id } = &name.kind {
             let mark = self.diagnostics.len();
             let mut value = self.bind_native_receiver(receiver, mark);
-            if let Some(ty) = self.color_color_type_receiver(receiver, &value, id) {
+            if self.refuse_member_of_group(receiver, &value, mark) {
+                return error_expr();
+            }
+            // The name can stand for its type before a generic nested type, too.
+            let as_type = self.color_color_type_receiver(receiver, &value, id).or_else(|| {
+                let key = crate::symbols::metadata_type_name(id, arity);
+                self.identically_named_type_receiver(receiver, &value)
+                    .filter(|_| self.declares_nested_type(&value.ty, None, &key))
+            });
+            if let Some(ty) = as_type {
                 self.diagnostics.truncate(mark);
                 value = ty;
             }
@@ -15562,7 +15662,18 @@ impl Binder {
                 let ordinary = self.invocable_method_tiers(
                     &value.ty, id, self.receiver_member_walk(&value.ty),
                 );
-                if ordinary.iter().any(|(_, methods)| methods.iter().any(matching))
+                let declaring = ordinary.iter().find(|(_, methods)| methods.iter().any(matching));
+                if let BoundExprKind::TypeReference(owner) = &value.kind
+                    && let Some((method_owner, methods)) = declaring
+                {
+                    let key = crate::symbols::metadata_type_name(id, arity);
+                    let reached = methods.iter().filter(|m| matching(m))
+                        .any(|m| self.is_accessible(&definition_of(method_owner), m.accessibility));
+                    if self.declares_nested_type(owner, reached.then_some(method_owner), &key) {
+                        return self.bind_nested_generic_type(owner, id, type_arguments, None);
+                    }
+                }
+                if declaring.is_some()
                     || (self.extension_group_receiver(&value, true)
                         && self.extension_scopes(id).iter().flatten()
                             .any(|(_, methods)| methods.iter().any(matching)))
@@ -15615,33 +15726,42 @@ impl Binder {
 
     /// With a nonempty argument list, start at the enclosing type. A local
     /// variable of the same name cannot supply a method group here
-    /// (ECMA-334 4th ed 14.5.2, Simple names).
-    fn explicit_name_lookup(&mut self, name: &str, span: Span, arity: usize) -> Option<BoundExpr> {
+    /// (ECMA-334 4th ed 14.5.2, Simple names). A nested type hides the methods
+    /// of its name in the base classes, except where the name is `invoked`. A
+    /// method that is not accessible is found only if nothing else is
+    /// (ECMA-334 4th ed 14.3, Member lookup).
+    fn explicit_name_lookup(&mut self, name: &str, span: Span, arity: usize, invoked: bool) -> Option<BoundExpr> {
+        let key = crate::symbols::metadata_type_name(name, arity);
         let mut scope = self.current_type.clone();
         let mut wrong_arity = None;
+        let mut inaccessible = None;
         while let Some(owner) = scope {
-            let methods = self.methods_in_chain(&owner, name);
-            let mut matching = methods.iter().filter(|m| m.type_parameters.len() == arity).peekable();
-            if matching.peek().is_some() {
-                if Some(&owner) != self.current_type.as_ref() {
-                    return self.member_expr_on_type(&owner, name, span, MemberResolution::MethodGroup);
+            let walk = self.member_lookup_walk(&self.lookup_type_of(&owner), true);
+            let tiers = self.declaration_tiers(&owner, name, None, walk, false);
+            let matching = |m: &&MethodSymbol| m.type_parameters.len() == arity;
+            let declaring = tiers.iter().find(|(_, methods)| methods.iter().any(|m| matching(&m)));
+            let reached = declaring.filter(|(method_owner, methods)| {
+                let definition = definition_of(method_owner);
+                methods.iter().filter(matching).any(|m| self.is_accessible(&definition, m.accessibility))
+            });
+            if !invoked && self.declares_nested_type(&owner, reached.map(|(method_owner, _)| method_owner), &key) {
+                return None;
+            }
+            if declaring.is_some() {
+                let instance = tiers.iter().flat_map(|(_, methods)| methods).filter(matching).any(|m| !m.is_static);
+                if reached.is_some() {
+                    return self.explicit_group(&owner, name, instance, span);
                 }
-                return Some(BoundExpr {
-                    kind: BoundExprKind::MethodGroup {
-                        receiver_is_explicit: false,
-                        receiver: Box::new(self.implicit_receiver(matching.any(|m| !m.is_static), span)),
-                        name: name.into(),
-                    },
-                    ty: TypeSymbol::Error,
-                });
+                inaccessible.get_or_insert((owner.clone(), instance));
+            } else if !tiers.is_empty() && wrong_arity.is_none() {
+                let methods = tiers.into_iter().flat_map(|(_, methods)| methods).collect();
+                wrong_arity = Some((owner.clone(), methods));
             }
             scope = self.type_info_of(&owner)?.enclosing.as_deref().map(named_symbol_from_dotted);
-            if !methods.is_empty() && wrong_arity.is_none() {
-                wrong_arity = Some((owner, methods));
-            }
         }
-        if wrong_arity.is_some() || !self.imported_static_types.is_empty() || self.local_is_visible(name) {
-            let key = crate::symbols::metadata_type_name(name, arity);
+        if wrong_arity.is_some() || inaccessible.is_some()
+            || !self.imported_static_types.is_empty() || self.local_is_visible(name)
+        {
             let hits = self.type_namespaces_containing(&key);
             if let Some(Ok((owner, MemberResolution::MethodGroup))) = self.lookup_imported_static(name, &hits) {
                 let methods = self.methods_in_chain(&owner, name);
@@ -15667,12 +15787,43 @@ impl Binder {
                 }
                 return Some(local);
             }
+            if let Some((owner, instance)) = inaccessible {
+                return self.explicit_group(&owner, name, instance, span);
+            }
             if let Some((owner, methods)) = wrong_arity {
                 self.report_method_arity(&owner, &methods, span);
                 return Some(error_expr());
             }
         }
         None
+    }
+
+    /// The methods of `owner`, the current type or one around it, as the group that a simple name denotes.
+    fn explicit_group(&mut self, owner: &TypeSymbol, name: &str, instance: bool, span: Span) -> Option<BoundExpr> {
+        if Some(owner) != self.current_type.as_ref() {
+            return self.member_expr_on_type(owner, name, span, MemberResolution::MethodGroup);
+        }
+        Some(BoundExpr {
+            kind: BoundExprKind::MethodGroup {
+                receiver_is_explicit: false,
+                receiver: Box::new(self.implicit_receiver(instance, span)),
+                name: name.into(),
+            },
+            ty: TypeSymbol::Error,
+        })
+    }
+
+    /// Whether `owner` or a base class declares an accessible nested type with the metadata name `key`,
+    /// among the classes before `method_owner` if that is given: those hide its methods
+    /// (ECMA-334 4th ed 14.3, Member lookup).
+    fn declares_nested_type(&self, owner: &TypeSymbol, method_owner: Option<&TypeSymbol>, key: &str) -> bool {
+        let last = method_owner.and_then(Self::type_scope_key);
+        self.model.base_class_chain(owner).resolved()
+            .filter_map(|(class, _)| Self::type_scope_key(&class))
+            .take_while(|scope| Some(scope) != last.as_ref())
+            .any(|scope| {
+                self.model.get(&scope, key).is_some() && self.type_is_accessible_here(&type_symbol_in(&scope, key))
+            })
     }
 
     /// Resolve the type first (ECMA-334 4th ed 25.5.1, Type arguments).
@@ -15707,6 +15858,10 @@ impl Binder {
     }
 
     fn bind_group_arguments(&mut self, mut group: BoundExpr, written: &[TypeRef], span: Span) -> BoundExpr {
+        if self.in_nameof {
+            self.report(Diagnostic::new(DiagnosticKind::MethodTypeArgumentsInNameof, span));
+            return error_expr();
+        }
         let arguments: Vec<_> = written.iter().map(|t| self.resolve_method_type_argument(t)).collect();
         let mut invalid = arguments.iter().any(TypeSymbol::is_error);
         for argument in &arguments {
@@ -16656,6 +16811,9 @@ impl Binder {
         } else {
             if let Some(call) = self.bind_user_binary_operator(operator, &left, &right, span) {
                 return call;
+            }
+            if let Some(lifted) = self.bind_value_beside_null(operator, &left, &right, span) {
+                return lifted;
             }
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticKind::OperatorNotApplicable {
@@ -20434,6 +20592,84 @@ impl Binder {
         }
     }
 
+    /// Binds a value beside the literal `null` with the lifted operator, whose parameters are the
+    /// nullable types: the value and the literal convert to the nullable type of the value
+    /// (ECMA-334 4th ed 14.2.7, Lifted operators). The result never varies, so it draws a warning.
+    /// `None` where no operator of the value's type can be lifted. No version before C# 2 has one.
+    fn bind_value_beside_null(
+        &mut self,
+        operator: BinaryOperator,
+        left: &BoundExpr,
+        right: &BoundExpr,
+        span: Span,
+    ) -> Option<BoundExpr> {
+        use BinaryOperator as Op;
+        let is_null = |e: &BoundExpr| matches!(e.kind, BoundExprKind::Literal(Literal::Null));
+        let (value, null, value_on_left) = match (is_null(left), is_null(right)) {
+            (false, true) => (left, right, true),
+            (true, false) => (right, left, false),
+            _ => return None,
+        };
+        let ty = value.ty.clone();
+        if self.language_version < LanguageVersion::CSharp2
+            || !self.is_value_type(&ty)
+            || ty.is_void()
+            || self.is_bare_type_parameter(&ty)
+            || self.type_is_by_ref_like(&ty)
+            || crate::conversion::nullable_underlying(&ty).is_some()
+        {
+            return None;
+        }
+        let nullable = self.nullable_of(&ty);
+        let value = self.convert(value.clone(), &nullable);
+        // The count of a shift is an int, whatever the type of the shifted value.
+        let null = if matches!(operator, Op::LeftShift | Op::RightShift) && value_on_left {
+            let count = self.nullable_of(&TypeSymbol::Special(SpecialType::Int32));
+            self.convert(null.clone(), &count)
+        } else {
+            null.clone()
+        };
+        let (left, right) = if value_on_left { (value, null) } else { (null, value) };
+        let equality = matches!(operator, Op::Equal | Op::NotEqual);
+        let predefined = ty == TypeSymbol::Special(SpecialType::Decimal) || self.equality_comparable(&ty, &ty);
+        // `==` compares any nullable value with null. A value that is not nullable needs an operator
+        // of its type to lift.
+        let bound = if !equality {
+            self.bind_lifted_binary(operator, left, right, span)?
+        } else if predefined
+            || matches!(self.resolve_binary_operator(operator, &left, &right, span, true, false), Some(Ok(_)))
+        {
+            self.bind_nullable_null_comparison(operator, &left, &right, span)?
+        } else {
+            return None;
+        };
+        if bound.ty.is_error() {
+            return Some(bound);
+        }
+        let promoted = || match as_special(&ty) {
+            Some(special) => binary_numeric_promotion(special, special).map_or(ty.clone(), TypeSymbol::Special),
+            None => ty.clone(),
+        };
+        let warning = match operator {
+            Op::Equal | Op::NotEqual if predefined => Some(DiagnosticKind::ValueComparedWithNull {
+                result: operator == Op::NotEqual,
+                value_type: promoted().to_string().into(),
+                null_type: self.nullable_of(&promoted()).to_string().into(),
+            }),
+            Op::Equal | Op::NotEqual => None,
+            Op::LessThan | Op::LessThanOrEqual | Op::GreaterThan | Op::GreaterThanOrEqual => {
+                Some(DiagnosticKind::OrderingWithNull(self.nullable_of(&promoted()).to_string().into()))
+            }
+            // `false & null` and `true | null` have a value.
+            Op::BitwiseAnd | Op::BitwiseOr if ty == TypeSymbol::Special(SpecialType::Boolean) => None,
+            _ => Some(DiagnosticKind::LiftedResultAlwaysNull(bound.ty.to_string().into())),
+        };
+        if let Some(kind) = warning {
+            self.report(Diagnostic::new(kind, span));
+        }
+        Some(bound)
+    }
+
     fn bind_nullable_null_comparison(
         &mut self,
         operator: BinaryOperator,
@@ -20706,8 +20942,9 @@ impl Binder {
         holder: Option<&str>,
         bind_access: impl FnOnce(&mut Self) -> T,
     ) -> Option<ConditionalAccessParts<T>> {
+        let mark = self.diagnostics.len();
         let bound = self.bind_expression(receiver);
-        if bound.ty.is_error() {
+        if self.refuse_member_of_group(receiver, &bound, mark) || bound.ty.is_error() {
             return None;
         }
         let nullable_underlying = crate::conversion::nullable_underlying(&bound.ty).cloned();
@@ -24307,6 +24544,9 @@ impl Binder {
         let naming_member = core::mem::take(&mut self.naming_member);
         let receiver = self.bind_native_receiver(receiver_expr, mark);
         self.naming_member = naming_member;
+        if self.refuse_member_of_group(receiver_expr, &receiver, mark) {
+            return error_expr();
+        }
         if let Some(type_receiver) = self.color_color_type_receiver(receiver_expr, &receiver, name) {
             self.diagnostics.truncate(mark);
             return self.member_access_at(type_receiver, name, span, name.span, None);
@@ -24929,9 +25169,11 @@ impl Binder {
         {
             return ReceiverUse::Original;
         }
-        if self.type_info_of(&receiver.ty).is_some_and(|info| info.readonly.is_struct)
-            || self.language_version >= LanguageVersion::CSharp8 && readonly()
-        {
+        if self.type_info_of(&receiver.ty).is_some_and(|info| info.readonly.is_struct) {
+            // Below C# 7.2 there is no read-only reference to save. The call itself copies the value
+            // of a readonly field when it takes the receiver.
+            if self.language_version < LanguageVersion::CSharp7_2 { ReceiverUse::Original } else { ReceiverUse::Address }
+        } else if self.language_version >= LanguageVersion::CSharp8 && readonly() {
             ReceiverUse::Address
         } else {
             ReceiverUse::Copy
@@ -25598,13 +25840,13 @@ impl Binder {
     /// The type a single identifier denotes as a type-name -- an alias, or a type in the
     /// namespaces in scope (including a nested type of the current type) -- if any. Used for the
     /// color-color rule (7.6.4.1), where a name is both a value and a type of the same type.
+    /// A name of a predefined type's struct or class in `System` gives the predefined type.
     fn simple_name_as_type(&self, id: &str) -> Option<TypeSymbol> {
-        if let Some(target) = self.visible_alias_target(id) {
-            return Some(target);
-        }
-        self.type_namespaces_containing(id)
-            .first()
-            .map(|(namespace, _)| type_symbol_in(namespace, id))
+        let ty = self.visible_alias_target(id).or_else(|| {
+            self.type_namespaces_containing(id).first()
+                .map(|(namespace, _)| self.type_in_declaring_scope(namespace, id, &[], &[]))
+        })?;
+        Some(ty.fold_builtin())
     }
 
     /// A name that denotes both a value and its type can qualify a static member or a nested
@@ -25902,6 +26144,9 @@ impl Binder {
         };
         let mark = self.diagnostics.len();
         let recv = self.bind_native_receiver(receiver, mark);
+        if self.refuse_member_of_group(receiver, &recv, mark) {
+            return (error_expr(), None);
+        }
         if let BoundExprKind::NamespaceReference(namespace) = &recv.kind {
             let namespace = namespace.clone();
             return (self.bind_qualified_name(&namespace, name, target.span), None);
@@ -26415,7 +26660,14 @@ impl Binder {
             self.gate_feature(Feature::LambdaArgument, lambda.span);
             return error_expr();
         }
-        self.bind_argument_expression(value)
+        let argument = self.bind_argument_expression(value);
+        if let ExprKind::RefArgument { operand, out: true, .. } = &value.kind
+            && let ExprKind::DeclarationExpression { ty, .. } = &operand.kind
+            && !self.is_implicitly_typed(ty)
+        {
+            self.check_static_local(ty, &argument.ty);
+        }
+        argument
     }
 
     /// An ARGUMENT's value as overload resolution sees it: a `default` literal as the
@@ -26708,6 +26960,9 @@ impl Binder {
                         return error_expr();
                     }
                 };
+                if self.check_unreferenced_candidates(&receiver_ty, &set.candidates, &names, receiver_expr.span) {
+                    return error_expr();
+                }
                 let overload_span = if set.interface_owners.windows(2).any(|pair| pair[0] != pair[1]) {
                     let at = match &receiver_expr.kind {
                         ExprKind::MemberAccess { name, .. } => name.span,
@@ -30190,6 +30445,10 @@ impl Binder {
         let ty = if target_ty.is_error() {
             TypeSymbol::Error
         } else {
+            let constructors = self.type_info_of(&target_ty).map(|info| info.constructors.clone()).unwrap_or_default();
+            if self.check_unreferenced_candidates(&target_ty, &constructors, &names, constructor_span) {
+                return error_expr();
+            }
             if !real_error && !is_abstract {
                 if arguments.is_empty() && self.is_value_type(&target_ty) {
                     constructor = Some(MethodReference {
@@ -30883,12 +31142,9 @@ impl Binder {
         let declaring = &definition_of(declaring);
         match accessibility {
             Accessibility::Public => true,
-            Accessibility::Internal => {
-                !self.type_is_external(declaring) || self.internals_are_visible(declaring)
-            }
+            Accessibility::Internal => self.reaches_internals(from, declaring),
             Accessibility::ProtectedInternal => {
-                !self.type_is_external(declaring)
-                    || self.internals_are_visible(declaring)
+                self.reaches_internals(from, declaring)
                     || self.protected_vantage(from, declaring, None).is_some()
             }
             Accessibility::Private => self.within_private_scope(from, declaring),
@@ -30937,6 +31193,19 @@ impl Binder {
         self.type_info_of(ty).is_some_and(|info| info.is_external)
     }
 
+    /// Whether the code of `from` reaches the `internal` members of `declaring`: both are in one
+    /// assembly, or the assembly of `declaring` names the other one a friend. `from` is a class of a
+    /// library where an override that a library has already is matched with its base method.
+    fn reaches_internals(&self, from: &TypeSymbol, declaring: &TypeSymbol) -> bool {
+        let Some(owner) = self.type_info_of(declaring).filter(|info| info.is_external) else {
+            return true;
+        };
+        match self.type_info_of(from).filter(|info| info.is_external) {
+            Some(from) => self.model.library_reaches_internals(&from, &owner),
+            None => owner.internals_visible,
+        }
+    }
+
     /// Whether `ty`'s assembly named this compilation a friend, so its `internal` members are
     /// reachable from here exactly as a same-assembly `internal` member is.
     fn internals_are_visible(&self, ty: &TypeSymbol) -> bool {
@@ -30944,13 +31213,17 @@ impl Binder {
             .is_some_and(|info| info.internals_visible)
     }
 
+    /// The type in whose program text the use lies. A nested delegate's signature is resolved
+    /// without a current type, and then it is the type around the delegate.
     fn current_access_type(&self) -> Option<TypeSymbol> {
         if self.access_from_enclosing_type {
             let info = self.type_info_of(self.current_type.as_ref()?)?;
-            info.enclosing.as_deref().map(named_symbol_from_dotted)
-        } else {
-            self.current_type.clone()
+            return info.enclosing.as_deref().map(named_symbol_from_dotted);
         }
+        self.current_type.clone().or_else(|| {
+            let around = named_symbol_from_dotted(self.lookup_declaration()?);
+            self.type_info_of(&around).is_some().then_some(around)
+        })
     }
 
     fn inaccessible_in_type_header(&self, ty: &TypeSymbol) -> bool {
@@ -31252,7 +31525,9 @@ impl Binder {
         span: Span,
     ) {
         let kind = match receiver {
-            Receiver::ViaType if !is_static => DiagnosticKind::ObjectReferenceRequired {
+            // The operand of nameof is not evaluated, so no object is needed
+            // (ECMA-334 6th ed 11.7.20, Nameof expressions).
+            Receiver::ViaType if !is_static && !self.in_nameof => DiagnosticKind::ObjectReferenceRequired {
                 member: qualified_member(declaring, member),
             },
             Receiver::Instance if is_static => DiagnosticKind::StaticMemberViaInstance {
@@ -32048,6 +32323,12 @@ impl Binder {
                 // Ordinary property lookup excludes them and has different hiding rules.
                 let (provider, chain_resolved) =
                     self.interface_property_match(class_ty, wanted_interface, property, |_| true);
+                if provider.is_none()
+                    && self.model.base_class_chain(class_ty)
+                        .any(|link| self.model.library_class_implements(&link.ty, wanted_interface))
+                {
+                    continue;
+                }
                 if let Some((owner, provider)) = provider {
                     for (accessor, wanted_by_interface, supplied) in [
                         ("get", property.has_getter, provider.has_getter),
@@ -33133,6 +33414,9 @@ impl Binder {
         let mut chain = self.model.base_class_chain(class_ty);
         for link in chain.by_ref() {
             let info = link.info?;
+            if self.model.library_class_implements(&link.ty, interface) {
+                return None;
+            }
             for candidate in &info.events {
                 let accessible = match &candidate.explicit_interface {
                     Some(qualifier) if qualifier == interface
@@ -33186,7 +33470,8 @@ impl Binder {
     /// Finds a property by name, type and interface through successive classes, explicit
     /// implementations first within each class (ECMA-334 2nd ed 20.4.2, Interface mapping). Other interfaces'
     /// explicit properties and non-public or static ordinary properties do not participate.
-    /// The caller diagnoses missing accessors. The boolean is false for an unresolved chain.
+    /// The caller diagnoses missing accessors. The boolean is false for an unresolved chain, and
+    /// for one that reaches a class of a library with an implementation of its own.
     fn interface_property_match(
         &self,
         class_ty: &TypeSymbol,
@@ -33200,6 +33485,9 @@ impl Binder {
             let Some(info) = link.info else {
                 return (None, false);
             };
+            if self.model.library_class_implements(&link.ty, interface) {
+                return (None, false);
+            }
             for explicit in [true, false] {
                 for candidate in &info.properties {
                     if candidate.name != property.name || candidate.is_static
@@ -33318,41 +33606,54 @@ impl Binder {
         class_ty: &TypeSymbol,
         declaration: &lamella_syntax::ast::TypeDecl,
     ) {
-        if declaration
-            .modifiers
-            .iter()
-            .any(|modifier| matches!(modifier, lamella_syntax::ast::Modifier::Abstract))
-        {
+        // Any part can declare the class abstract (ECMA-334 4th ed 17.1.1.1, Abstract classes).
+        let Some(info) = self.model.get_by_symbol(class_ty)
+            .filter(|info| info.kind == TypeKind::Class && !info.is_abstract)
+        else {
             return;
-        }
-        if !self
-            .model
-            .get_by_symbol(class_ty)
-            .is_some_and(|info| info.kind == TypeKind::Class)
-        {
+        };
+        // The parts are one class, and the first of them has the error for all.
+        let parts = info.is_partial.then(|| (info.namespace.clone(), info.name.clone()));
+        if parts.is_some_and(|class| !self.judged_partial_classes.insert(class)) {
             return;
         }
         let mut overrides: Vec<(TypeSymbol, MethodSymbol)> = Vec::new();
         let mut missing_methods = Vec::new();
-        let mut accessor_slots: Vec<(Box<str>, Vec<TypeSymbol>, bool, bool, Box<str>)> = Vec::new();
+        let mut accessor_overrides: Vec<(TypeSymbol, AccessorSlot)> = Vec::new();
+        let mut missing_accessors = Vec::new();
         let mut chain = self.model.base_class_chain(class_ty);
         for (position, link) in chain.by_ref().enumerate() {
             let declared_here = position == 0;
             let Some(info) = link.info else {
                 break;
             };
+            // A class that is not abstract overrides each abstract member that it inherits
+            // (ECMA-334 2nd ed 17.1.1.1, Abstract classes), so it leaves none to the classes below
+            // it. A class of this program that does leave one has the error itself.
+            if !declared_here && !info.is_abstract {
+                break;
+            }
             let declaring = info.name.clone();
+            // C# has no private virtual member, so one that a library has under this access is
+            // `private protected`, which a derived class reaches as it does an `internal` one.
+            let to_a_derived_class = |access| match access {
+                Accessibility::Private if info.is_external => Accessibility::Internal,
+                access => access,
+            };
             for method in &info.methods {
                 if method.is_static || is_special_member_name(&method.name) {
                     continue;
                 }
+                let access = to_a_derived_class(method.accessibility);
                 // An override targets the nearest accessible method with its signature
                 // (ECMA-334 2nd ed 17.5.4, Override methods).
                 if let Some(index) = overrides.iter().position(|(from, derived)| {
                     derived.name == method.name
                         && derived.same_signature_parameters(method)
                         && derived.signature_parameter_modes().eq(method.signature_parameter_modes())
-                        && self.accessible_from(from, &link.ty, method.accessibility)
+                        && (derived.is_override
+                            || !derived.same_signature_type(&derived.return_type, method, &method.return_type))
+                        && self.accessible_from(from, &link.ty, access)
                 }) {
                     overrides.swap_remove(index);
                 } else if method.is_abstract && !declared_here {
@@ -33362,78 +33663,40 @@ impl Binder {
                         &method.parameters,
                     ));
                 }
-                if method.is_override {
+                // An override with a more derived result (C# 9.0 proposal, Covariant return types) has a slot of
+                // its own in metadata, so only its result shows what it is in a library. A virtual member with the
+                // same result hides the abstract one, which C# allows where no other assembly reaches it.
+                if method.is_override || (info.is_external && method.is_virtual) {
                     overrides.push((link.ty.clone(), method.clone()));
                 }
             }
-            for method in &info.methods {
-                let accessor = match &*method.name {
-                    "get_Item" => "get",
-                    "set_Item" => "set",
-                    _ => continue,
-                };
-                if method.is_static {
-                    continue;
+            // An accessor is overridden as a method is, by the nearest override below it. A member that
+            // only has its name, or that implements an interface explicitly, leaves it abstract.
+            for slot in accessor_slots(&declaring, &info) {
+                let access = to_a_derived_class(slot.accessibility);
+                if let Some(index) = accessor_overrides.iter().position(|(from, derived)| {
+                    derived.name == slot.name
+                        && derived.indices == slot.indices
+                        && (derived.is_override || derived.result != slot.result)
+                        && self.accessible_from(from, &link.ty, access)
+                }) {
+                    accessor_overrides.swap_remove(index);
+                } else if slot.is_abstract && !declared_here {
+                    missing_accessors.push(slot.display.clone());
                 }
-                let indices = if accessor == "set" {
-                    method.parameters.split_last().map_or(&[][..], |(_, rest)| rest)
-                } else {
-                    &method.parameters[..]
-                };
-                let key: Vec<TypeSymbol> = indices
-                    .iter()
-                    .cloned()
-                    .map(fold_builtins_deep)
-                    .collect();
-                push_accessor_slot(
-                    &mut accessor_slots,
-                    &alloc::format!("this.{accessor}"),
-                    &key,
-                    method.is_abstract,
-                    declared_here,
-                    accessor_member(&declaring, &indexer_display(&key), accessor),
-                );
-            }
-            for property in &info.properties {
-                if property.is_static {
-                    continue;
-                }
-                for (present, accessor) in
-                    [(property.has_getter, "get"), (property.has_setter, "set")]
-                {
-                    if !present {
-                        continue;
-                    }
-                    push_accessor_slot(
-                        &mut accessor_slots,
-                        &alloc::format!("{}.{accessor}", property.name),
-                        &[],
-                        property.is_abstract,
-                        declared_here,
-                        accessor_member(&declaring, &property.name, accessor),
-                    );
-                }
-            }
-            for event in &info.events {
-                if event.is_static {
-                    continue;
-                }
-                for accessor in ["add", "remove"] {
-                    push_accessor_slot(
-                        &mut accessor_slots,
-                        &alloc::format!("{}.{accessor}", event.name),
-                        &[],
-                        event.is_abstract,
-                        declared_here,
-                        accessor_member(&declaring, &event.name, accessor),
-                    );
+                if slot.is_override || (info.is_external && slot.can_derive_result) {
+                    accessor_overrides.push((link.ty.clone(), slot));
                 }
             }
         }
+        if missing_methods.is_empty() && missing_accessors.is_empty() {
+            return;
+        }
+        chain.by_ref().for_each(drop);
         if chain.is_circular() {
             return;
         }
-        for member in missing_methods {
+        for member in missing_methods.into_iter().chain(missing_accessors) {
             self.diagnostics.push(Diagnostic::new(
                 DiagnosticKind::AbstractMemberNotImplemented {
                     type_name: declaration.name.clone(),
@@ -33441,17 +33704,6 @@ impl Binder {
                 },
                 declaration.name_span,
             ));
-        }
-        for (_, _, is_abstract, declared_here, member) in &accessor_slots {
-            if *is_abstract && !declared_here {
-                self.diagnostics.push(Diagnostic::new(
-                    DiagnosticKind::AbstractMemberNotImplemented {
-                        type_name: declaration.name.clone(),
-                        member: member.clone(),
-                    },
-                    declaration.span,
-                ));
-            }
         }
     }
 
@@ -33925,7 +34177,9 @@ impl Binder {
         let return_type = fold_builtins_deep(member.return_type.clone());
         let property = property_accessor_signature(member);
         for (owner, info) in self.model.base_class_chain(&self.lookup_type_of(class_ty)).resolved() {
-            if self.explicitly_implements(&owner, interface, member) {
+            if self.explicitly_implements(&owner, interface, member)
+                || self.model.library_class_implements(&owner, interface)
+            {
                 return InterfaceMemberStatus::Implemented;
             }
             // Imported interfaces expose property accessors as methods. A matching source
@@ -33984,7 +34238,7 @@ impl Binder {
                 };
             }
         }
-        if failure.is_none() && self.accessor_provided_by_event(class_ty, member) {
+        if failure.is_none() && self.accessor_provided_by_event(class_ty, interface, member) {
             return InterfaceMemberStatus::Implemented;
         }
         failure.unwrap_or(InterfaceMemberStatus::Missing)
@@ -34021,12 +34275,14 @@ impl Binder {
         })
     }
 
-    /// Whether a field-like event supplies an accessor invisible to the method table.
+    /// Whether an event supplies an accessor invisible to the method table. An explicit
+    /// implementation names the interface and has its name behind the interface's.
     /// Property accessors use the exact interface and signature mapping in
     /// [`Self::interface_member_status`].
     fn accessor_provided_by_event(
         &self,
         class_ty: &TypeSymbol,
+        interface: &TypeSymbol,
         member: &MethodSymbol,
     ) -> bool {
         let event = member
@@ -34039,7 +34295,16 @@ impl Binder {
         }
         for (_, info) in self.model.base_class_chain(&self.lookup_type_of(class_ty)).resolved() {
             if let Some(name) = event {
-                if info.events.iter().any(|candidate| &*candidate.name == name) {
+                if info.events.iter().any(|candidate| match candidate.explicit_interface.as_ref() {
+                    Some(written) => {
+                        written == interface
+                            && candidate.name.strip_suffix(name).is_some_and(|prefix| prefix.ends_with('.'))
+                            && member.parameters.first().is_some_and(|handler| {
+                                fold_builtins_deep(handler.clone()) == fold_builtins_deep(candidate.ty.clone())
+                            })
+                    }
+                    None => &*candidate.name == name,
+                }) {
                     return true;
                 }
             }
@@ -35469,7 +35734,7 @@ impl Binder {
         if let Some(arity) = invoked_arity
             && arity != 0
             && self.local_is_visible(name)
-            && let Some(group) = self.explicit_name_lookup(name, span, arity)
+            && let Some(group) = self.explicit_name_lookup(name, span, arity, true)
         {
             return group;
         }
@@ -35654,7 +35919,10 @@ impl Binder {
         if let Some((namespace, imported)) = hits.first() {
             let ambiguous_import = *imported && hits.get(1).is_some_and(|(_, other)| *other);
             if !ambiguous_import {
-                return self.named_type_reference(type_symbol_in(namespace, name), span);
+                // An inherited nested type has the arguments of the base class that declares it
+                // (ECMA-334 4th ed 25.5.4, Members of a constructed type).
+                let ty = self.type_in_declaring_scope(namespace, name, &[], &[]);
+                return self.named_type_reference(ty, span);
             }
             let kind = if crate::reference::is_scoped_namespace(namespace)
                 || crate::reference::is_scoped_namespace(&hits[1].0)
@@ -35670,12 +35938,9 @@ impl Binder {
             self.diagnostics.push(Diagnostic::new(kind, span));
             return error_expr();
         }
-        if self.model.is_namespace(name) {
-            return BoundExpr {
-                kind: BoundExprKind::NamespaceReference(name.into()),
-                ty: TypeSymbol::Error,
-            };
-        }
+        // A namespace, the receiver of a qualified name: `System` in `System.Console`, or `A` for
+        // `N.A` inside `N.B`. Of two with one name the nearest is meant (ECMA-334 2nd ed 14.5.2,
+        // Simple names).
         if let Some(full) = self.resolve_partial_namespace(name) {
             return BoundExpr {
                 kind: BoundExprKind::NamespaceReference(full),
@@ -35766,7 +36031,7 @@ impl Binder {
                 return error_expr();
             }
         };
-        if let Some(info) = candidate {
+        if let Some(info) = candidate && !self.means_the_namespace(namespace, name) {
             return self.named_type_reference(
                 type_symbol_in(&info.namespace, name),
                 member_name_span(span, name),
@@ -39256,30 +39521,79 @@ fn is_special_member_name(name: &str) -> bool {
         || name == ".cctor"
 }
 
-/// Records the most-derived declaration of one accessor slot, keyed by name and index types. The
-/// walk runs derived-first, so the first entry for a key wins and a base's abstract accessor is
-/// forgotten once a derived type declares it -- which is exactly what "implemented" means.
-fn push_accessor_slot(
-    slots: &mut Vec<(Box<str>, Vec<TypeSymbol>, bool, bool, Box<str>)>,
-    key: &str,
-    params: &[TypeSymbol],
+/// One accessor of a property, an indexer or an event, as the search for abstract members without an
+/// override compares it.
+struct AccessorSlot {
+    /// The member's name, `this` for an indexer, and the accessor's.
+    name: (Box<str>, &'static str),
+    /// The types of an indexer's indices.
+    indices: Vec<TypeSymbol>,
+    /// The type of the property, the indexer or the event.
+    result: TypeSymbol,
+    accessibility: Accessibility,
     is_abstract: bool,
-    declared_here: bool,
-    member: Box<str>,
-) {
-    if slots
-        .iter()
-        .any(|(seen, seen_params, ..)| **seen == *key && *seen_params == *params)
-    {
-        return;
+    is_override: bool,
+    /// Whether the accessor is a virtual getter, the only one that can override another with a more
+    /// derived result (C# 9.0 proposal, Covariant return types).
+    can_derive_result: bool,
+    /// The accessor as a message names it.
+    display: Box<str>,
+}
+
+/// The accessors of the instance properties, indexers and events that `info` declares under their own
+/// names. An indexer's accessors can have any name in metadata, which `IndexerNameAttribute` gives them.
+fn accessor_slots(declaring: &str, info: &TypeInfo) -> Vec<AccessorSlot> {
+    let mut slots = Vec::new();
+    for method in info.methods.iter().filter(|method| !method.is_static) {
+        let Some((indices, element)) = hiding::indexer_signature(method) else { continue };
+        let accessor = if method.name.starts_with("get_") { "get" } else { "set" };
+        let result = fold_builtins_deep(element.clone());
+        let indices: Vec<TypeSymbol> = indices.iter().cloned().map(fold_builtins_deep).collect();
+        slots.push(AccessorSlot {
+            name: ("this".into(), accessor),
+            display: accessor_member(declaring, &indexer_display(&indices), accessor),
+            indices,
+            result,
+            accessibility: method.accessibility,
+            is_abstract: method.is_abstract,
+            is_override: method.is_override,
+            can_derive_result: accessor == "get" && method.is_virtual,
+        });
     }
-    slots.push((
-        key.into(),
-        params.to_vec(),
-        is_abstract,
-        declared_here,
-        member,
-    ));
+    for property in info.properties.iter().filter(|p| !p.is_static && p.explicit_interface.is_none()) {
+        for (present, accessor, own) in [
+            (property.has_getter, "get", property.getter_accessibility),
+            (property.has_setter, "set", property.setter_accessibility),
+        ] {
+            if present {
+                slots.push(AccessorSlot {
+                    name: (property.name.clone(), accessor),
+                    indices: Vec::new(),
+                    result: fold_builtins_deep(property.ty.clone()),
+                    accessibility: own.unwrap_or(property.accessibility),
+                    is_abstract: property.is_abstract,
+                    is_override: property.is_override,
+                    can_derive_result: accessor == "get" && property.is_virtual,
+                    display: accessor_member(declaring, &property.name, accessor),
+                });
+            }
+        }
+    }
+    for event in info.events.iter().filter(|e| !e.is_static && e.explicit_interface.is_none()) {
+        for accessor in ["add", "remove"] {
+            slots.push(AccessorSlot {
+                name: (event.name.clone(), accessor),
+                indices: Vec::new(),
+                result: fold_builtins_deep(event.ty.clone()),
+                accessibility: event.accessibility,
+                is_abstract: event.is_abstract,
+                is_override: event.is_override,
+                can_derive_result: false,
+                display: accessor_member(declaring, &event.name, accessor),
+            });
+        }
+    }
+    slots
 }
 
 /// How csc names an unimplemented accessor in a `CS0534` message: `B.P.get`, `B.this[int].set`,
@@ -39418,6 +39732,7 @@ pub(crate) fn explicit_implementation_target(
     indices: &[TypeSymbol],
     slots: &[TypeParameterSymbol],
     result: &TypeSymbol,
+    is_static: bool,
 ) -> Option<Box<str>> {
     use lamella_syntax::ast::Member;
 
@@ -39426,7 +39741,7 @@ pub(crate) fn explicit_implementation_target(
         Member::Method { name, parameters, .. } => {
             let modes = crate::program::parameter_modes(parameters);
             let method = info.methods_named(name).find(|m| {
-                !m.is_static && !m.is_accessor && !m.is_operator
+                m.is_static == is_static && !m.is_accessor && !m.is_operator
                     && crate::symbols::same_parameter_list(&m.parameters, &m.type_parameters, indices, slots)
                     && m.signature_parameter_modes().eq(modes.iter().copied())
                     && m.return_type.same_signature_type(result, &m.type_parameters, slots)
@@ -39435,11 +39750,11 @@ pub(crate) fn explicit_implementation_target(
         }
         Member::Property { name, .. } => {
             let property = info.find_property(name)?;
-            (!property.is_static && same_result(&property.ty)).then(|| format!("{interface}.{name}").into())
+            (property.is_static == is_static && same_result(&property.ty)).then(|| format!("{interface}.{name}").into())
         }
         Member::Event { name, .. } => {
             let event = info.find_event(name)?;
-            (!event.is_static && same_result(&event.ty)).then(|| format!("{interface}.{name}").into())
+            (event.is_static == is_static && same_result(&event.ty)).then(|| format!("{interface}.{name}").into())
         }
         Member::Indexer { .. } => info.methods.iter().find_map(|method| {
             let (args, element) = hiding::indexer_signature(method)?;

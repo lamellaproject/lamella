@@ -64,8 +64,8 @@ internal sealed class Rp2350SpiDriver : SpiDriver
     /// even-prescaler divisor with the port disabled (SSE last). Envelope rejects are LOUD, and
     /// come before any register is written: the PL022 is MSB-first only, this driver speaks
     /// 8-bit frames, and a chip select must be a pin SIO's bank-0 registers drive.</summary>
-    /// <exception cref="ArgumentException">The bit order is LSB first, the frames are not 8 bits,
-    /// or the binding's chip select for the line is past GPIO31.</exception>
+    /// <exception cref="ArgumentException">The bit order is LSB first, the frames are not 8 bits, the
+    /// clock is not above zero, or the binding's chip select for the line is past GPIO31.</exception>
     public override void Configure(SpiConnectionSettings settings)
     {
         if (settings.DataFlow != System.Device.Spi.DataFlow.MsbFirst)
@@ -76,6 +76,7 @@ internal sealed class Rp2350SpiDriver : SpiDriver
         {
             throw new ArgumentException("this driver speaks 8-bit frames");
         }
+        if (settings.ClockFrequency <= 0) throw new ArgumentException("the SPI clock must be above zero");
         int line = settings.ChipSelectLine;
         int pin = -1;
         if (line >= 0)

@@ -41,7 +41,114 @@ pub fn load_references(references: &[Assembly], compiling_assembly: &str) -> Mod
         load_assembly(&mut model, reference, compiling_assembly);
     }
     model.buffer_element_assembly = buffer_element_identity(&model, references);
+    model.unreferenced_types = unreferenced_types(&model, references);
+    settle_init_markers(&mut model, references);
     model
+}
+
+/// The namespace and the name of the type that marks an `init` setter.
+pub(crate) const INIT_MARKER: (&str, &str) = ("System.Runtime.CompilerServices", "IsExternalInit");
+
+/// Chooses the `IsExternalInit` that this program's `init` setters name, and records each setter of a
+/// reference that names another one. A library for .NET Standard 2.0 has to declare the type itself, and a
+/// call finds the setter only by the type that stands in its signature (ECMA-335 1st ed II.7.1.1, modreq and
+/// modopt). The core library's type comes before a public one of another library, and an internal one serves
+/// only the library that has it.
+fn settle_init_markers(model: &mut Model, references: &[Assembly]) {
+    let (namespace, name) = INIT_MARKER;
+    let declaring: Vec<_> = references.iter()
+        .filter_map(|assembly| Some((assembly, assembly.find_type(namespace, name)?)))
+        .collect();
+    let chosen = declaring.iter().find(|(assembly, _)| assembly.is_core_library())
+        .or_else(|| declaring.iter().find(|(_, marker)| marker.is_public()));
+    let chosen = chosen.and_then(|(assembly, _)| assembly.assembly_name());
+    if let Some(chosen) = chosen {
+        model.take_init_marker_from(namespace, name, chosen);
+    }
+    let others: BTreeSet<&str> = declaring.iter()
+        .filter_map(|(assembly, _)| assembly.assembly_name())
+        .filter(|&assembly| Some(assembly) != chosen)
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    for assembly in references {
+        let Some(library) = assembly.assembly_name() else { continue };
+        if !others.contains(library)
+            && !assembly.assembly_refs().any(|used| used.name().is_some_and(|used| others.contains(used)))
+        {
+            continue;
+        }
+        for ty in assembly.type_defs() {
+            for method in ty.methods() {
+                let Some(setter) = method.name().filter(|setter| setter.starts_with("set_")) else { continue };
+                let Some(signature) = method.signature() else { continue };
+                let owner = signature.return_type_required_modifiers.iter()
+                    .find(|&&modifier| {
+                        assembly.type_token_full_name(modifier)
+                            .is_some_and(|(space, simple)| space == namespace && simple == name)
+                    })
+                    .and_then(|&modifier| signature_owner(assembly, modifier));
+                let Some(owner) = owner.filter(|owner| others.contains(owner)) else { continue };
+                let Some((space, simple)) = assembly.type_token_full_name(ty.token()) else { continue };
+                let declared = qualified_type_name(&space, &simple);
+                model.init_markers.insert((library.into(), declared.into(), setter.into()), owner.into());
+            }
+        }
+    }
+}
+
+/// The types that a signature of a reference can name and no reference defines, each with the full name of
+/// the assembly that does. A type of a referenced assembly is none of them. Nor is one whose name another
+/// reference has: an assembly that forwards its types can be left out where the one that defines them is there.
+fn unreferenced_types(model: &Model, references: &[Assembly]) -> BTreeMap<Box<str>, Box<str>> {
+    let referenced: BTreeSet<&str> = references.iter().filter_map(Assembly::assembly_name).collect();
+    let mut types = BTreeMap::new();
+    for assembly in references {
+        // Most programs reference every assembly that their references need, and nothing is looked up for them.
+        let needed = 1..=assembly.tables().row_count(table::ASSEMBLY_REF);
+        let absent: BTreeSet<u32> = needed.filter(|&row| {
+            assembly.assembly_ref(row).and_then(|owner| owner.name()).is_some_and(|name| !referenced.contains(name))
+        }).collect();
+        if absent.is_empty() {
+            continue;
+        }
+        let rows = assembly.tables().row_count(table::TYPE_REF);
+        for token in (1..=rows).map(|row| Token::new(table::TYPE_REF, row)) {
+            let mut scope = token;
+            for _ in 0..rows {
+                if scope.table() != table::TYPE_REF {
+                    break;
+                }
+                let Some(outer) = assembly.type_ref(scope.row()) else { break };
+                scope = outer.resolution_scope();
+            }
+            if scope.table() != table::ASSEMBLY_REF || !absent.contains(&scope.row()) {
+                continue;
+            }
+            let Some(owner) = assembly.assembly_ref(scope.row()) else { continue };
+            let Some(owner_name) = owner.name() else { continue };
+            let Some((namespace, name)) = assembly.type_token_full_name(token) else { continue };
+            if special_for_named(&namespace, &name).is_some() || model.get(&namespace, &name).is_some() {
+                continue;
+            }
+            types.entry(qualified_type_name(&namespace, &name).into()).or_insert_with(|| {
+                let (major, minor, build, revision) = owner.version();
+                let key = owner.public_key_or_token();
+                // The reference has the token of the key, or no key at all (ECMA-335 1st ed II.21.5,
+                // AssemblyRef). A whole key is left out: its token is a hash that nothing here computes.
+                let token = if key.len() == 8 {
+                    key.iter().map(|byte| alloc::format!("{byte:02x}")).collect()
+                } else {
+                    String::from("null")
+                };
+                alloc::format!(
+                    "{owner_name}, Version={major}.{minor}.{build}.{revision}, Culture=neutral, PublicKeyToken={token}"
+                ).into()
+            });
+        }
+    }
+    types
 }
 
 /// Each assembly contributes its own definitions. A private prefix can
@@ -227,6 +334,8 @@ pub fn load_scoped_references(
     }
     model.references = references.len();
     model.buffer_element_assembly = buffer_element_identity(&model, references);
+    model.unreferenced_types = unreferenced_types(&model, references);
+    settle_init_markers(&mut model, references);
     model
 }
 
@@ -363,11 +472,12 @@ fn load_assembly_in_scope(
     let scope = assembly.assembly_name().and_then(|name| private.get(name));
     let reference = model.references;
     model.references += 1;
+    let friends = assembly.friend_assemblies();
     let internals_visible = !compiling_assembly.is_empty()
-        && assembly
-            .friend_assemblies()
-            .iter()
-            .any(|friend| friend.eq_ignore_ascii_case(compiling_assembly));
+        && friends.iter().any(|friend| friend.eq_ignore_ascii_case(compiling_assembly));
+    if let Some(name) = assembly.assembly_name().filter(|_| !friends.is_empty()) {
+        model.friends.insert(name.into(), friends.into_iter().map(Box::from).collect());
+    }
     let param_array = assembly.param_array_params();
     let conditional = assembly.conditional_symbols();
     let type_parameters = assembly.type_parameter_names();

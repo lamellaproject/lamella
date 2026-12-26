@@ -16,6 +16,8 @@ use core::slice;
 
 use crate::heap::{align_up, Ref, ALIGN, HEADER_SIZE};
 #[cfg(feature = "gc-collect")]
+use crate::finalization::{Finalization, Finalizers};
+#[cfg(feature = "gc-collect")]
 use crate::heap::TypeResolver;
 #[cfg(all(feature = "gc-collect", feature = "host-heap"))]
 use crate::heap::{mark_compact, StackMapTable};
@@ -103,6 +105,12 @@ pub const ARRAY_DESC_MARK_MASK: u32 = 0xFF00_0000;
 /// and relocates. Collision-free by construction: the primitive code space starts at 1.
 pub const ELEMENT_KIND_REFERENCE: u32 = 0;
 
+/// An unmanaged pointer occupies one native word (ECMA-335 1st ed I.11.1.1.1,
+/// Unmanaged Pointers as Type Native Unsigned Int). The collector leaves its
+/// bits alone even when it points into the managed heap (ECMA-335 1st ed
+/// II.13.4.1, Unmanaged Pointers).
+pub const ELEMENT_KIND_POINTER: u32 = 0xFC;
+
 /// Element kind for a value type that is not one of the frozen primitives (a struct element). It
 /// deliberately carries NO width, because a struct holding references needs per-element offsets this
 /// word cannot express. The device resolver strides and scans such an array through the element
@@ -143,7 +151,7 @@ fn array_shape(word0: u32, word1: u32) -> Option<(u32, u32)> {
 #[cfg_attr(not(feature = "gc-collect"), allow(dead_code))]
 fn element_width(element_kind: u32) -> Option<u32> {
     Some(match element_kind {
-        ELEMENT_KIND_REFERENCE => 4,
+        ELEMENT_KIND_REFERENCE | ELEMENT_KIND_POINTER => 4,
         1 | 2 => 1,
         3 | 4 => 2,
         5 | 7 => 4,
@@ -635,8 +643,25 @@ impl DeviceHeap {
     where
         R: FnMut(&mut dyn FnMut(&mut Ref, crate::heap::RootKind)),
     {
-        let none = SegmentScratch { marks: &mut [], index: &mut [] };
-        self.collect_spanning_with(&PtrResolver, None, enumerate_roots, pinned, scratch, none)
+        self.collect_spanning_with(&PtrResolver, None, enumerate_roots, pinned, scratch, ())
+    }
+
+    /// Collects as [`Self::collect_no_alloc`] does and keeps objects alive
+    /// for their pending finalizers. The runtime must supply the same
+    /// registry on every collection of this heap.
+    #[cfg(feature = "gc-collect")]
+    #[inline(always)]
+    pub fn collect_with_registry<R>(
+        &mut self,
+        enumerate_roots: R,
+        pinned: &[u32],
+        scratch: SegmentScratch<'_>,
+        finalizers: &mut Finalizers<'_>,
+    ) -> bool
+    where
+        R: FnMut(&mut dyn FnMut(&mut Ref, crate::heap::RootKind)),
+    {
+        self.collect_spanning_with(&PtrResolver, None, enumerate_roots, pinned, scratch, finalizers)
     }
 
     /// [`Self::collect_no_alloc`] over this heap AND a SECOND SEGMENT: a region at an unrelated address
@@ -664,26 +689,54 @@ impl DeviceHeap {
     {
         self.collect_spanning_with(
             &PtrResolver,
-            second,
+            second.map(|heap| (heap, second_scratch)),
             enumerate_roots,
             pinned,
             scratch,
-            second_scratch,
+            (),
         )
     }
 
-    /// [`Self::collect_no_alloc_spanning`] through any resolver, so a host test can collect a heap
-    /// whose headers are table indices rather than descriptor addresses. With `second` absent it is
-    /// [`Self::collect_no_alloc`], and `second_scratch` is unread.
-    #[cfg(feature = "gc-collect")]
-    fn collect_spanning_with<R>(
+    /// Collects both segments as [`Self::collect_no_alloc_spanning`] does.
+    /// The segments share a registry because an object in either segment
+    /// can keep an object in the other alive.
+    #[cfg(all(feature = "gc-collect", any(test, feature = "second-segment")))]
+    #[inline(always)]
+    pub fn collect_spanning_registered<R>(
         &mut self,
-        resolver: &dyn TypeResolver,
         second: Option<&mut DeviceHeap>,
         enumerate_roots: R,
         pinned: &[u32],
         scratch: SegmentScratch<'_>,
         second_scratch: SegmentScratch<'_>,
+        finalizers: &mut Finalizers<'_>,
+    ) -> bool
+    where
+        R: FnMut(&mut dyn FnMut(&mut Ref, crate::heap::RootKind)),
+    {
+        self.collect_spanning_with(
+            &PtrResolver,
+            second.map(|heap| (heap, second_scratch)),
+            enumerate_roots,
+            pinned,
+            scratch,
+            finalizers,
+        )
+    }
+
+    /// The resolver reads type descriptors for both segments. Each segment
+    /// supplies its own scratch space, and the collector traces the roots
+    /// and pending calls across both regions together.
+    #[cfg(feature = "gc-collect")]
+    #[inline(always)]
+    fn collect_spanning_with<R>(
+        &mut self,
+        resolver: &dyn TypeResolver,
+        second: Option<(&mut DeviceHeap, SegmentScratch<'_>)>,
+        enumerate_roots: R,
+        pinned: &[u32],
+        scratch: SegmentScratch<'_>,
+        finalizers: impl Finalization,
     ) -> bool
     where
         R: FnMut(&mut dyn FnMut(&mut Ref, crate::heap::RootKind)),
@@ -709,11 +762,12 @@ impl DeviceHeap {
                     enumerate_roots,
                     pinned,
                     &mut answers[..1],
+                    finalizers,
                 ) {
                     return false;
                 }
             }
-            Some(second) => {
+            Some((second, second_scratch)) => {
                 let mut bits = [
                     MarkBits::new(scratch.marks),
                     MarkBits::new(second_scratch.marks),
@@ -735,6 +789,7 @@ impl DeviceHeap {
                     enumerate_roots,
                     pinned,
                     &mut answers,
+                    finalizers,
                 ) {
                     return false;
                 }
@@ -1164,6 +1219,18 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gc-collect")]
+    fn pointer_elements_take_one_word_and_never_keep_an_object_alive() {
+        let kind = 0xFC;
+        assert!(!is_struct_element(kind));
+        assert_eq!(payload_extent(ARRAY_RANK1, kind, &[0]), 4);
+        assert_eq!(payload_extent(ARRAY_RANK1, kind, &[3]), 16);
+        assert_eq!(payload_extent(ARRAY_DESC_MARK | 2, kind, &[2, 3]), 32);
+        assert!(collected_ref_offsets(kind, 3).is_empty());
+        for_each_array_ref_offset(2, kind, &[2, 3], &mut |_| panic!("traced a raw pointer"));
+    }
+
+    #[test]
+    #[cfg(feature = "gc-collect")]
     fn a_reference_array_traces_every_element_slot() {
         assert_eq!(collected_ref_offsets(ELEMENT_KIND_REFERENCE, 3), vec![4, 8, 12]);
         assert_eq!(collected_ref_offsets(ELEMENT_KIND_REFERENCE, 0), Vec::<u32>::new());
@@ -1451,7 +1518,10 @@ mod tests {
                 collections += 1;
                 f.collect_spanning_with(
                     &resolver,
-                    s,
+                    s.map(|heap| (heap, SegmentScratch {
+                        marks: &mut second_marks,
+                        index: &mut second_index,
+                    })),
                     |visit: &mut dyn FnMut(&mut Ref, RootKind)| {
                         for root in &mut roots {
                             visit(root, RootKind::Object);
@@ -1462,10 +1532,7 @@ mod tests {
                         marks: &mut marks,
                         index: &mut index,
                     },
-                    SegmentScratch {
-                        marks: &mut second_marks,
-                        index: &mut second_index,
-                    },
+                    (),
                 )
             })
         };
@@ -1497,6 +1564,68 @@ mod tests {
             "b's field names a's new place"
         );
         assert_eq!(second.top(), ALIGN + 8, "the second segment kept b alone");
+    }
+
+    #[cfg(all(feature = "gc-collect", feature = "host-heap"))]
+    #[test]
+    fn an_allocation_retry_preserves_the_objects_waiting_for_finalizers() {
+        use crate::finalization::Record;
+        use crate::heap::{TableResolver, TypeDesc};
+        let resolver = TableResolver {
+            type_descs: &[TypeDesc {
+                payload_size: 4,
+                ref_offsets: Vec::new(),
+                tagged_offsets: Vec::new(),
+            }],
+            weak_offsets: &alloc::collections::BTreeMap::new(),
+        };
+        for spanning in [false, true] {
+            let (mut first, mut second) = two_segments(20);
+            let mut storage = [Record::EMPTY; 2];
+            let mut registry = Finalizers::new(&mut storage);
+            let count = if spanning { 2 } else { 1 };
+            let mut moved = [Ref::NULL; 2];
+            for (i, heap) in [&mut first, &mut second].into_iter().take(count).enumerate() {
+                // The header is a table index. Only the table resolver reads it.
+                let object = unsafe {
+                    moved[i] = heap.alloc(4, table_type(0)).unwrap();
+                    heap.alloc(4, table_type(0)).unwrap()
+                };
+                put_in(heap, object.0, 12 + i as u32);
+                assert!(registry.register(object));
+            }
+            let mut collections = 0;
+            let collect = |heap: &mut DeviceHeap, other: Option<&mut DeviceHeap>| {
+                collections += 1;
+                let second_scratch = SegmentScratch { marks: &mut [0], index: &mut [0; 2] };
+                heap.collect_spanning_with(
+                    &resolver,
+                    other.map(|heap| (heap, second_scratch)),
+                    |_| {},
+                    &[],
+                    SegmentScratch { marks: &mut [0], index: &mut [0; 2] },
+                    &mut registry,
+                )
+            };
+            // The retry allocates another object with the same table index.
+            let fresh = unsafe {
+                DeviceHeap::alloc_spanning(
+                    &mut first,
+                    spanning.then_some(&mut second),
+                    4,
+                    table_type(0),
+                    collect,
+                )
+            };
+            assert_eq!(collections, 1);
+            assert_eq!(first.reference_at(fresh), Ref(moved[0].0 + 8));
+            for (i, expected) in moved.into_iter().take(count).enumerate() {
+                assert_eq!(registry.take_ready(), Some(expected));
+                assert_eq!(word_in([&first, &second], expected.0), 12 + i as u32);
+                registry.complete();
+            }
+            assert!(!registry.has_pending());
+        }
     }
 
     /// A DECLINED COLLECTION IS OUT OF MEMORY: nothing was reclaimed, so nothing is retried onto.

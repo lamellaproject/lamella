@@ -111,11 +111,11 @@ impl From<ReadError> for TableError {
 #[derive(Debug, Clone, Copy)]
 pub struct TablesHeader<'a> {
     rows: [u32; 64],
-    /// Row counts of type-system tables that live in another module, seeded from a
-    /// standalone Portable PDB's `#Pdb` stream. These tables are NOT present in this
+    /// How many bits the row count of each type-system table takes that lives in another module, seeded
+    /// from a standalone Portable PDB's `#Pdb` stream. These tables are NOT present in this
     /// stream's row data, so they affect column WIDTHS (an `Idx`/coded index into them
     /// is 2 vs 4 bytes) but never the row layout -- see [`TablesHeader::sizing_row_count`].
-    external_rows: [u32; 64],
+    external_bits: [u8; 64],
     string_index_size: u8,
     guid_index_size: u8,
     blob_index_size: u8,
@@ -143,7 +143,7 @@ impl<'a> TablesHeader<'a> {
             .ok_or(TableError::Truncated)?;
         Ok(TablesHeader {
             rows,
-            external_rows: [0u32; 64],
+            external_bits: [0u8; 64],
             string_index_size: if heap_sizes & 0x01 != 0 { 4 } else { 2 },
             guid_index_size: if heap_sizes & 0x02 != 0 { 4 } else { 2 },
             blob_index_size: if heap_sizes & 0x04 != 0 { 4 } else { 2 },
@@ -160,7 +160,7 @@ impl<'a> TablesHeader<'a> {
         for table in 0..64 {
             if referenced & (1u64 << table) != 0 {
                 if let Some(&count) = counts.next() {
-                    self.external_rows[table] = count;
+                    self.external_bits[table] = (u32::BITS - count.leading_zeros()) as u8;
                 }
             }
         }
@@ -177,10 +177,17 @@ impl<'a> TablesHeader<'a> {
     /// rows present here and any external count seeded from a `#Pdb` stream. A
     /// standalone PDB indexes type-system tables that live in another module, so an
     /// `Idx`/coded width must account for their size even though they are absent here.
+    ///
+    /// An external count is answered as the largest power of two in it. A width depends on
+    /// whether a count is below a power of two (ECMA-335 6th ed II.24.2.6), and that is the
+    /// same for both.
     #[must_use]
     pub fn sizing_row_count(&self, table: u8) -> u32 {
         let present = self.rows.get(table as usize).copied().unwrap_or(0);
-        let external = self.external_rows.get(table as usize).copied().unwrap_or(0);
+        let external = match self.external_bits.get(table as usize) {
+            Some(&bits) if bits > 0 => 1 << (bits - 1),
+            _ => 0,
+        };
         present.max(external)
     }
 

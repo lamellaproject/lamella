@@ -34,7 +34,7 @@ pub use pe::{PeError, PeImage};
 pub use reader::{
     Assembly, AssemblyRef, AttrArg, AttrElement, AttrNamed, CharSet, CustomAttribute, DecodedAttribute, Event,
     ExceptionClause, ExceptionHandlerKind, Field, MemberRef, Method, MethodKind, MethodOwners, Param,
-    Property, ResolvedMethod, TypeDef, TypeName, TypeRef, decode_custom_attribute,
+    Property, ResolvedMethod, ToldApart, TypeDef, TypeName, TypeRef, decode_custom_attribute,
     encode_exception_base_chain, exception_tag_for_name, fnv1a32,
 };
 pub use rows::{Col, Row, Tables, columns};

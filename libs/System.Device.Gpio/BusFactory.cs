@@ -26,15 +26,16 @@ namespace Lamella.Hardware
         {
             if ((object)settings == null) throw new System.ArgumentNullException("settings");
             if ((object)driver == null) throw new System.ArgumentNullException("driver");
-            return new DriverI2cDevice(settings.Clone(), driver, true);
+            return new DriverI2cDevice(settings.Clone(), driver, true, null);
         }
 
         /// <summary>Creates an I2C bus channel for <paramref name="busId"/> over
-        /// <paramref name="driver"/>. Devices created from the bus share it.</summary>
+        /// <paramref name="driver"/>. Devices created from the bus share it. The returned bus owns the driver and disposes
+        /// it.</summary>
         public static I2cBus CreateI2cBus(int busId, I2cDriver driver)
         {
             if ((object)driver == null) throw new System.ArgumentNullException("driver");
-            return new DriverI2cBus(busId, driver);
+            return new DriverI2cBus(busId, driver, true);
         }
     }
 }

@@ -96,6 +96,25 @@ fn into_elements(tuple: BoundExpr) -> Vec<BoundExpr> {
 }
 
 impl Binder {
+    pub(crate) fn static_tuple_element_error(&self, ty: &TypeSymbol, span: Span) -> Option<Diagnostic> {
+        (self.language_version >= LanguageVersion::CSharp8 && self.is_static_class(ty)).then(|| {
+            Diagnostic::new(DiagnosticKind::StaticTypeArgument(self.short_type_display(ty)), span)
+        })
+    }
+
+    pub(crate) fn target_typed_element_has_type(value: &BoundExpr, syntax: &Expr) -> bool {
+        !value.ty.is_error() && has_a_type_of_its_own(syntax)
+    }
+
+    pub(crate) fn tuple_source_has_type(&self, value: &BoundExpr) -> bool {
+        // The binder uses the error type for a method group until a
+        // conversion supplies the delegate type.
+        if self.language_version >= LanguageVersion::CSharp8 && matches!(value.kind, BoundExprKind::MethodGroup { .. }) {
+            return false;
+        }
+        own_type(&value.ty).is_some()
+    }
+
     /// Binds a tuple expression as far as it binds without a target: its elements, in order. What converts the result finishes it
     /// ([`Binder::finish_tuple_expression`]), and where nothing does it takes its own type ([`Binder::tuple_value`]).
     pub(super) fn bind_tuple_expression(&mut self, written: &[TupleElementExpr]) -> BoundExpr {
@@ -117,7 +136,15 @@ impl Binder {
                 error_expr()
             })
             .collect();
-        self.report_invalid_tuple_names(written, values.iter().all(|value| own_type(&value.ty).is_some()));
+        let typed = values.iter().all(|value| self.tuple_source_has_type(value));
+        if typed {
+            for (element, value) in written.iter().zip(&values) {
+                if let Some(error) = self.static_tuple_element_error(&value.ty, element.value.span) {
+                    self.report(error);
+                }
+            }
+        }
+        self.report_invalid_tuple_names(written, typed);
         let failed = values
             .iter()
             .any(|value| value.ty.is_error() && !matches!(value.kind, BoundExprKind::MethodGroup { .. }));
@@ -203,17 +230,24 @@ impl Binder {
         match tuple_target(target, written.len(), version) {
             Some(to) if !to.wrapped || written.iter().any(|element| needs_a_target(&element.value)) => {
                 let mut typed = true;
+                // Only a tuple with a type of its own uses the original
+                // element types as type arguments (ECMA-334 7th ed 12.8.6,
+                // Tuple expressions). Save errors until we know that type.
+                let mut static_errors = Vec::new();
                 let elements: Vec<BoundExpr> = written
                     .iter()
                     .zip(&to.elements)
                     .enumerate()
                     .map(|(index, (element, ty))| {
                         if let Some(value) = self.bind_target_typed(&element.value, ty) {
-                            typed &= !value.ty.is_error() && has_a_type_of_its_own(&element.value);
+                            typed &= Self::target_typed_element_has_type(&value, &element.value);
                             return value;
                         }
                         let value = self.bind_convertible(&element.value);
-                        typed &= own_type(&value.ty).is_some();
+                        typed &= self.tuple_source_has_type(&value);
+                        if typed && let Some(error) = self.static_tuple_element_error(&value.ty, element.value.span) {
+                            static_errors.push(error);
+                        }
                         if self.fits_in_a_tuple(&value, element.value.span, index, written.len()) {
                             self.convert_tuple_element(value, &element.value, ty)
                         } else {
@@ -221,6 +255,11 @@ impl Binder {
                         }
                     })
                     .collect();
+                if typed {
+                    for error in static_errors {
+                        self.report(error);
+                    }
+                }
                 self.report_invalid_tuple_names(written, typed);
                 self.report_ignored_tuple_names(written, typed, to.tuple);
                 self.tuple_of(to, elements, target)

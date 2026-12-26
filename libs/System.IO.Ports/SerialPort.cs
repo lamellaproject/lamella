@@ -45,19 +45,19 @@ namespace System.IO.Ports
 
         public SerialPort(string portName, int baudRate, Parity parity, int dataBits, StopBits stopBits)
         {
-            if ((object)portName == null) throw new ArgumentNullException("portName");
-            if (portName.Length == 0) throw new ArgumentException("The PortName cannot be empty.", "portName");
-            _portName = portName;
-            _baudRate = baudRate;
-            _parity = parity;
-            _dataBits = dataBits;
-            _stopBits = stopBits;
+            _handle = -1;
             _handshake = Handshake.None;
             _readTimeout = InfiniteTimeout;
             _writeTimeout = InfiniteTimeout;
-            _handle = -1;
             _newLine = "\n";
             _encoding = System.Text.Encoding.ASCII;
+            if ((object)portName == null) throw new ArgumentNullException("PortName");
+            if (portName.Length == 0) throw new ArgumentException("The PortName cannot be empty.", "PortName");
+            _portName = portName;
+            BaudRate = baudRate;
+            Parity = parity;
+            DataBits = dataBits;
+            StopBits = stopBits;
         }
 
         public string PortName { get { return _portName; } }
@@ -69,7 +69,7 @@ namespace System.IO.Ports
             get { return _baudRate; }
             set
             {
-                if (value <= 0) throw new ArgumentOutOfRangeException("value");
+                if (value <= 0) throw new ArgumentOutOfRangeException("BaudRate", "Positive number required.");
                 EnsureNotOpen();
                 _baudRate = value;
             }
@@ -80,8 +80,7 @@ namespace System.IO.Ports
             get { return _parity; }
             set
             {
-                if ((int)value < (int)Parity.None || (int)value > (int)Parity.Space)
-                    throw new ArgumentOutOfRangeException("value");
+                if ((int)value < (int)Parity.None || (int)value > (int)Parity.Space) throw NoSuchValue("Parity");
                 EnsureNotOpen();
                 _parity = value;
             }
@@ -92,7 +91,8 @@ namespace System.IO.Ports
             get { return _dataBits; }
             set
             {
-                if (value < 5 || value > 8) throw new ArgumentOutOfRangeException("value");
+                if (value < 5 || value > 8)
+                    throw new ArgumentOutOfRangeException("DataBits", "Argument must be between 5 and 8.");
                 EnsureNotOpen();
                 _dataBits = value;
             }
@@ -104,7 +104,7 @@ namespace System.IO.Ports
             set
             {
                 if ((int)value < (int)StopBits.One || (int)value > (int)StopBits.OnePointFive)
-                    throw new ArgumentOutOfRangeException("value");
+                    throw NoSuchValue("StopBits");
                 EnsureNotOpen();
                 _stopBits = value;
             }
@@ -116,7 +116,7 @@ namespace System.IO.Ports
             set
             {
                 if ((int)value < (int)Handshake.None || (int)value > (int)Handshake.RequestToSendXOnXOff)
-                    throw new ArgumentOutOfRangeException("value");
+                    throw NoSuchValue("Handshake");
                 EnsureNotOpen();
                 _handshake = value;
             }
@@ -128,7 +128,7 @@ namespace System.IO.Ports
             set
             {
                 if (value < 0 && value != InfiniteTimeout)
-                    throw new ArgumentOutOfRangeException("value");
+                    throw new ArgumentOutOfRangeException("ReadTimeout", "The timeout must be greater than or equal to -1.");
                 _readTimeout = value;
             }
         }
@@ -138,8 +138,8 @@ namespace System.IO.Ports
             get { return _writeTimeout; }
             set
             {
-                if (value < 0 && value != InfiniteTimeout)
-                    throw new ArgumentOutOfRangeException("value");
+                if (value <= 0 && value != InfiniteTimeout)
+                    throw new ArgumentOutOfRangeException("WriteTimeout", "The timeout must be either a positive number or -1.");
                 _writeTimeout = value;
             }
         }
@@ -216,7 +216,8 @@ namespace System.IO.Ports
             get { return _receivedBytesThreshold; }
             set
             {
-                if (value <= 0) throw new ArgumentOutOfRangeException("value");
+                if (value <= 0)
+                    throw new ArgumentOutOfRangeException("ReceivedBytesThreshold", "Positive number required.");
                 _receivedBytesThreshold = value;
             }
         }
@@ -574,6 +575,11 @@ namespace System.IO.Ports
         private void EnsureOpen()
         {
             if (_handle < 0) throw new InvalidOperationException("The port is closed.");
+        }
+
+        private static ArgumentOutOfRangeException NoSuchValue(string property)
+        {
+            return new ArgumentOutOfRangeException(property, "Enum value was out of legal range.");
         }
 
         private void EnsureNotOpen()

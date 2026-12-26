@@ -1563,6 +1563,10 @@ pub(crate) fn emit_argument(
 /// the converted value (ECMA-334 7th ed 12.6.2.3, Run-time evaluation of
 /// argument lists). Follow a readonly field all the way to its storage.
 /// Copying its containing struct would lose changes made by later arguments.
+///
+/// Below C# 7.2 there is no read-only reference, and a readonly field's address is not taken outside
+/// a constructor: the value of the outermost one is copied, which keeps the code verifiable
+/// (ECMA-335 1st ed III.4.10, ldflda).
 fn emit_input_address(
     operand: &BoundExpr,
     frame: &Frame,
@@ -1574,7 +1578,9 @@ fn emit_input_address(
             emit_input_address(inner, frame, tokens, out)
         }
         BoundExprKind::FieldAccess { receiver, field: Some(field), .. }
-            if field.constant.is_none() =>
+            if field.constant.is_none()
+                && !(field.is_readonly
+                    && tokens.language_version < lamella_syntax::version::LanguageVersion::CSharp7_2) =>
         {
             let token = tokens.field(&field.declaring_type, &field.name)
                 .ok_or(EmitError::Unsupported("input field has no metadata token"))?;

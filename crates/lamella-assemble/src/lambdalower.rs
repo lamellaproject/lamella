@@ -799,6 +799,22 @@ fn capture_access(display: &DisplayClass, name: &str, ty: &TypeSymbol, receiver:
     }
 }
 
+/// Adds `lowered`, which the statement `source` became, to the statements of its list. A declaration of captured locals
+/// comes as a block, and only what is in that block is added. A label stays with the first of them.
+fn add_to_list(source: &BoundStmt, lowered: BoundStmt, list: &mut Vec<BoundStmt>) {
+    let BoundStmt { kind, span } = lowered;
+    match (&source.kind, kind) {
+        (BoundStmtKind::Local { .. }, BoundStmtKind::Block(statements)) => list.extend(statements),
+        (BoundStmtKind::Labeled { body: source, .. }, BoundStmtKind::Labeled { label, body }) => {
+            let first = list.len();
+            add_to_list(source, *body, list);
+            let body = if first < list.len() { list.remove(first) } else { BoundStmt { kind: BoundStmtKind::Empty, span } };
+            list.insert(first, BoundStmt { kind: BoundStmtKind::Labeled { label, body: Box::new(body) }, span });
+        }
+        (_, kind) => list.push(BoundStmt { kind, span }),
+    }
+}
+
 /// `<target> = <value>;`
 #[must_use]
 fn assign(target: BoundExpr, value: BoundExpr, span: Span) -> BoundStmt {
@@ -1781,6 +1797,19 @@ impl Lowering<'_> {
         Box::new(self.statement(stmt))
     }
 
+    /// Lowers the statements of one list. A declaration that becomes several statements adds them all to the list,
+    /// without a block around them: a variable that an initializer declares, `y` in `int x = Make(out int y);`, belongs
+    /// to the block that holds the declaration (ECMA-334 7th ed 12.17, Declaration expressions), and the emitter ends
+    /// the scope of such a variable with the block that it stands in.
+    fn statement_list(&mut self, statements: &[BoundStmt]) -> Vec<BoundStmt> {
+        let mut lowered = Vec::with_capacity(statements.len());
+        for statement in statements {
+            let result = self.statement(statement);
+            add_to_list(statement, result, &mut lowered);
+        }
+        lowered
+    }
+
     /// A local declaration, with any HOISTED declarator turned into a field store.
     ///
     /// **A CAPTURED LOCAL HAS NO SLOT AT ALL.** Its storage is the environment's field, so
@@ -2103,11 +2132,7 @@ impl Lowering<'_> {
                     other => other.clone(),
                 })
                 .collect(),
-            statements: section
-                .statements
-                .iter()
-                .map(|s| self.statement(s))
-                .collect(),
+            statements: self.statement_list(&section.statements),
         };
         if opened.is_some() {
             self.contexts.last_mut().unwrap().active.pop();
@@ -2131,7 +2156,7 @@ impl Lowering<'_> {
         let mut before = Vec::new();
         let kind = match &stmt.kind {
             BoundStmtKind::Block(statements) => {
-                BoundStmtKind::Block(statements.iter().map(|s| self.statement(s)).collect())
+                BoundStmtKind::Block(self.statement_list(statements))
             }
             BoundStmtKind::LocalFunction(function) => self.local_function(function),
             BoundStmtKind::Empty => BoundStmtKind::Empty,
@@ -2162,7 +2187,7 @@ impl Lowering<'_> {
                 iterators,
                 body,
             } => {
-                let initializer = initializer.iter().map(|s| self.statement(s)).collect();
+                let initializer = self.statement_list(initializer);
                 // The binder uses the header span to distinguish the
                 // condition's scope from the initializer's enclosing scope.
                 let header = condition.as_ref().map(|_| Span::new(stmt.span.start, body.span.start));
@@ -2251,7 +2276,7 @@ impl Lowering<'_> {
                 body: self.boxed(body),
             },
             BoundStmtKind::Using { resource, body } => BoundStmtKind::Using {
-                resource: resource.iter().map(|s| self.statement(s)).collect(),
+                resource: self.statement_list(resource),
                 body: self.boxed(body),
             },
             BoundStmtKind::Fixed {

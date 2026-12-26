@@ -1121,6 +1121,11 @@ pub enum Feature {
     /// The `extern alias` directive names an external namespace
     /// (ECMA-334 4th ed 16.3, Extern alias directives).
     ExternAlias,
+    /// The disposal of a `ref struct` by its own accessible `void Dispose()`, without an interface
+    /// (C# 8.0 proposal, "pattern-based using" and "using declarations", pattern-based using).
+    /// The binder checks it on the resource of a `using` statement, and on the collection of a
+    /// `foreach` loop whose enumerator has the method.
+    PatternBasedDisposal,
 }
 
 impl Feature {
@@ -1272,6 +1277,7 @@ impl Feature {
             Feature::WithOnStructs => false,
             Feature::RefExtensionDeconstruct => false,
             Feature::ExternAlias => true,
+            Feature::PatternBasedDisposal => true,
         }
     }
 
@@ -1287,7 +1293,7 @@ impl Feature {
     /// Two things keep this honest and they are both compiler-enforced, not remembered: the
     /// exhaustive `match` in `every_feature_is_in_all` fails to compile when a variant is added,
     /// and the length assertion beside it fails until the variant is added HERE too.
-    pub const ALL: [Feature; 136] = [
+    pub const ALL: [Feature; 137] = [
         Feature::Generics,
         Feature::StaticClasses,
         Feature::AnonymousMethods,
@@ -1424,6 +1430,7 @@ impl Feature {
         Feature::WithOnStructs,
         Feature::RefExtensionDeconstruct,
         Feature::ExternAlias,
+        Feature::PatternBasedDisposal,
     ];
 
     /// The first language version in which this feature is available.
@@ -1557,6 +1564,7 @@ impl Feature {
             Feature::WithOnStructs => LanguageVersion::CSharp10,
             Feature::RefExtensionDeconstruct => LanguageVersion::CSharp7_2,
             Feature::ExternAlias => LanguageVersion::CSharp2,
+            Feature::PatternBasedDisposal => LanguageVersion::CSharp8,
         }
     }
 
@@ -1713,6 +1721,7 @@ impl Feature {
             Feature::WithOnStructs => "with on structs",
             Feature::RefExtensionDeconstruct => "extension Deconstruct with a ref receiver",
             Feature::ExternAlias => "extern alias",
+            Feature::PatternBasedDisposal => "pattern-based disposal",
         }
     }
 
@@ -2093,11 +2102,12 @@ mod tests {
                 Feature::WithOnStructs => {}
                 Feature::RefExtensionDeconstruct => {}
                 Feature::ExternAlias => {}
+                Feature::PatternBasedDisposal => {}
             }
         }
         assert_eq!(
             Feature::ALL.len(),
-            136,
+            137,
             "a Feature variant was added without being added to Feature::ALL"
         );
     }

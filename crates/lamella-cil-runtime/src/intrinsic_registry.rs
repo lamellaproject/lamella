@@ -390,6 +390,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(object_memberwise_clone),
     entry!(object_reference_equals),
     entry!(object_to_string),
+    entry!(pin_callback_thread),
     #[cfg(feature = "collections")]
     entry!(queue_dequeue),
     #[cfg(feature = "collections")]

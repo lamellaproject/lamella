@@ -187,7 +187,7 @@ tls-test-server = ["tls-rustls", "lamella-runtime-support-net/tls-test-server"]
 tls-test-root = ["tls-test-server", "lamella-runtime-support-net/tls-test-root"]
 # For testing only, and slow: a garbage collection runs before every allocation. A program that then gives another
 # result holds a reference that the collector does not see. Without this feature a collection runs only when the
-# heap is full.
+# heap is full. It is for an emulator: a board's build with it is refused.
 gc-stress = []
 
 [lib]

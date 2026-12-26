@@ -10,16 +10,16 @@
 //! **IT IS ON ONLY WHEN EVERY MANAGED OBJECT IN THE LINK RECORDS ITS DISPATCHES.** A function with no
 //! records is invisible to this analysis, and an entry it dispatches through would be pointed at the
 //! trap. A function that dispatches makes a call, every call is a safepoint, and every safepoint-
-//! bearing managed function has a stack-map record -- so an object that defines a descriptor or a
-//! stack-map record and carries no mark switches the whole analysis off, and every entry is kept, as
-//! a link always kept them.
+//! bearing managed function has a stack-map record. When an unmarked object
+//! names a descriptor or defines a stack-map record, keep every entry.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use lamella_elf::dispatch::{
-    DISPATCH_RECORDS, DispatchSlot, UNUSED_SLOT_TRAP, dispatch_record, hierarchy_record,
+    DISPATCH_RECORDS, DispatchSlot, EXCEPTION_RECORDS, UNREAD_EXCEPTION_PREFIX, UNUSED_SLOT_TRAP,
+    dispatch_record, exception_escape_record, exception_type_record, finalizer_record, hierarchy_record,
 };
 use lamella_elf::{Machine, Object, ParsedRelocation, STACKMAP_RECORD_PREFIX, TYPE_DESC_PREFIX};
 
@@ -66,6 +66,12 @@ pub(crate) struct Slots<'o> {
     active: bool,
     /// Each calling function's records, by its symbol name.
     calls: BTreeMap<&'o str, Vec<DispatchSlot>>,
+    /// Each allocating function names the exact types it creates and their finalizers.
+    finalizers: BTreeMap<&'o str, Vec<(&'o str, &'o str)>>,
+    live_finalizers: BTreeSet<(&'o str, &'o str)>,
+    exceptions: BTreeSet<&'o str>,
+    escapes: BTreeSet<&'o str>,
+    exception_receiver: bool,
     /// Each descriptor's ancestors, itself included, or `None` when some descriptor on its chain
     /// records no base -- a chain this cannot see the end of.
     ancestry: BTreeMap<&'o str, Option<BTreeSet<&'o str>>>,
@@ -80,20 +86,43 @@ pub(crate) struct Slots<'o> {
 impl<'o> Slots<'o> {
     /// Reads every object's records. Nothing is live until callers are activated.
     pub(crate) fn new(objects: &'o [Object]) -> Slots<'o> {
-        let active = objects.iter().all(|obj| {
+        let mut active = true;
+        let mut exception_receiver = false;
+        for obj in objects {
             let managed = obj.symbols.iter().any(|s| {
-                s.defined
-                    && (s.name.starts_with(TYPE_DESC_PREFIX)
-                        || s.name.starts_with(STACKMAP_RECORD_PREFIX))
+                // A discarded descriptor is now an import. Its callers
+                // still need the conservative rule for unmarked objects.
+                s.name.starts_with(TYPE_DESC_PREFIX)
+                    || (s.defined && s.name.starts_with(STACKMAP_RECORD_PREFIX))
             });
-            !managed || records_dispatches(obj)
-        });
+            let recorded = records_dispatches(obj);
+            active &= !managed || recorded;
+            // A library can expose an exception that another assembly
+            // creates. Every managed object must account for its uses.
+            if (managed || recorded || obj.symbols.iter().any(|s| s.name == lamella_elf::EH_OBJECT_RECORD))
+                && !obj.symbols.iter().any(|s| s.name == EXCEPTION_RECORDS)
+            {
+                exception_receiver = true;
+            }
+        }
+        let mut exceptions = BTreeSet::new();
+        let mut escapes = BTreeSet::new();
         let mut calls: BTreeMap<&'o str, Vec<DispatchSlot>> = BTreeMap::new();
+        let mut finalizers: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
         let mut bases: BTreeMap<&'o str, BTreeSet<&'o str>> = BTreeMap::new();
         for obj in objects.iter().filter(|obj| records_dispatches(obj)) {
             for s in &obj.symbols {
                 if let Some((slot, caller)) = dispatch_record(&s.name) {
                     calls.entry(caller).or_default().push(slot);
+                } else if let Some(descriptor) = exception_type_record(&s.name) {
+                    exceptions.insert(descriptor);
+                } else if let Some(caller) = exception_escape_record(&s.name) {
+                    escapes.insert(caller);
+                } else if let Some((descriptor, method, caller)) = finalizer_record(&s.name) {
+                    finalizers
+                        .entry(caller)
+                        .or_default()
+                        .push((descriptor, method));
                 } else if let Some((descriptor, base)) = hierarchy_record(&s.name) {
                     let edges = bases.entry(descriptor).or_default();
                     if let Some(base) = base {
@@ -109,6 +138,11 @@ impl<'o> Slots<'o> {
         Slots {
             active,
             calls,
+            finalizers,
+            live_finalizers: BTreeSet::new(),
+            exceptions,
+            escapes,
+            exception_receiver,
             ancestry,
             any_slots: BTreeSet::new(),
             declared_slots: BTreeMap::new(),
@@ -121,10 +155,32 @@ impl<'o> Slots<'o> {
         self.active
     }
 
-    /// Marks `caller` kept: every table entry it dispatches through becomes live. Returns the
-    /// entries' keys that were not live before -- a slot index or a tag -- so a walk can look again
-    /// at the entries it set aside under them.
-    pub(crate) fn keep_caller(&mut self, caller: &str) -> Vec<TableEntry> {
+    /// A reachable allocation keeps its finalizer through the same walk as a
+    /// direct call. That walk also visits objects allocated by the finalizer.
+    pub(crate) fn finalizers_of(&self, caller: &str) -> impl Iterator<Item = &'o str> + '_ {
+        self.finalizers
+            .get(caller)
+            .into_iter()
+            .flatten()
+            .map(|&(_, method)| method)
+    }
+
+    /// Returns the slots and tags to check again after keeping this caller.
+    /// The first function that exposes an exception can make an earlier
+    /// call reach a new receiver, even if it makes no calls of its own.
+    pub(crate) fn keep_caller(
+        &mut self,
+        caller: &str,
+        pending: impl Iterator<Item = TableEntry>,
+    ) -> Vec<TableEntry> {
+        if let Some(pairs) = self.finalizers.get(caller) {
+            self.live_finalizers.extend(pairs.iter().copied());
+        }
+        let mut newly = Vec::new();
+        if !self.exception_receiver && self.escapes.contains(caller) {
+            self.exception_receiver = true;
+            newly.extend(pending);
+        }
         let Slots {
             calls,
             any_slots,
@@ -132,7 +188,6 @@ impl<'o> Slots<'o> {
             tags,
             ..
         } = self;
-        let mut newly = Vec::new();
         for record in calls.get(caller).into_iter().flatten() {
             let (key, added) = match record {
                 DispatchSlot::Virtual { slot, declaring } => (
@@ -157,6 +212,12 @@ impl<'o> Slots<'o> {
     /// Whether the entry `entry` of the descriptor named `descriptor` is live: some kept function
     /// dispatches through it on a receiver that can be of the descriptor's type.
     pub(crate) fn live(&self, descriptor: &str, entry: TableEntry) -> bool {
+        (self.exception_receiver || !self.exceptions.contains(descriptor))
+            && self.called(descriptor, entry)
+    }
+
+    /// A call through this slot or tag can name the method if a receiver exists.
+    pub(crate) fn called(&self, descriptor: &str, entry: TableEntry) -> bool {
         match entry {
             TableEntry::Tag(tag) => self.tags.contains(&tag),
             TableEntry::Slot(slot) => {
@@ -188,7 +249,12 @@ impl<'o> Slots<'o> {
         r: &ParsedRelocation,
         target: &str,
     ) -> Result<(), TableEntry> {
-        if !self.active || !records_dispatches(obj) || target == UNUSED_SLOT_TRAP {
+        if !self.active
+            || !records_dispatches(obj)
+            || target == UNUSED_SLOT_TRAP
+            || target.starts_with(UNREAD_EXCEPTION_PREFIX)
+            || self.live_finalizers.contains(&(descriptor, target))
+        {
             return Ok(());
         }
         match table_entry(obj, r) {

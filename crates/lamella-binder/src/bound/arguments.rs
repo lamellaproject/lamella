@@ -360,9 +360,10 @@ impl Binder {
     }
 }
 
-/// C# 3 and 4 test compatibility with the underlying delegate before
-/// checking whether the body can be represented as a tree (C# 3.0 spec,
-/// 6.5, Anonymous function conversions, and 4.6, Expression tree types).
+/// C# 3 and 4 test compatibility with the underlying delegate first
+/// (C# 3.0 spec, 6.5, and C# 4.0 spec, 6.5, Anonymous function conversions).
+/// They then check whether the body can be represented as a tree
+/// (C# 3.0 spec, 4.6, and C# 4.0 spec, 4.6, Expression tree types).
 /// The chosen conversion still uses the original parameter type.
 fn anonymous_trial_target<'a>(version: LanguageVersion, value: &Expr, target: &'a TypeSymbol) -> &'a TypeSymbol {
     if matches!(version, LanguageVersion::CSharp3 | LanguageVersion::CSharp4)

@@ -194,3 +194,23 @@ pub(crate) fn map_native_slots(ty: &mut TypeSymbol, enabled: bool) {
 pub(crate) fn project_native_members(info: &mut TypeInfo, enabled: bool) {
     crate::symbols::map_imported_types(info, |ty| map_native_slots(ty, enabled));
 }
+
+/// Whether [`map_native_slots`] finds something to change in `ty`, in either direction.
+fn is_native_slot(ty: &TypeSymbol) -> bool {
+    match ty {
+        TypeSymbol::Named(_) => native_special(ty).is_some(),
+        TypeSymbol::Special(special) => matches!(special, SpecialType::NInt | SpecialType::NUInt),
+        TypeSymbol::Array { element, .. }
+        | TypeSymbol::Pointer(element)
+        | TypeSymbol::ByRef(element) => is_native_slot(element),
+        TypeSymbol::Instantiation { arguments, .. } => arguments.iter().any(is_native_slot),
+        _ => false,
+    }
+}
+
+/// Whether [`project_native_members`] changes `info`: it asks the same signatures and changes none of them.
+pub(crate) fn names_native_integers(info: &mut TypeInfo) -> bool {
+    let mut found = false;
+    crate::symbols::map_imported_types(info, |ty| found |= is_native_slot(ty));
+    found
+}

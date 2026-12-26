@@ -5259,6 +5259,14 @@ pub fn resolve_board(set: &FamilySet, board: BoardTable) -> Result<ResolvedBoard
             ));
         }
     }
+    if set.family == "esp32c6" {
+        let bound = bindings.iter().flat_map(|binding| binding.pins.iter().map(|(_, pin)| pin.pin.as_str()));
+        let lines = board.devices.iter().chain(module_pins.iter()).flat_map(|line| [line.pin.as_str(), line.twin.as_str()]);
+        let brought_out = board.connectors.iter().flat_map(|connector| connector.pins.iter().map(|line| line.pin.as_str()));
+        for pin in bound.chain(lines).chain(brought_out).filter(|pin| !pin.is_empty()) {
+            esp32c6_line(&format!("board {}", board.board), pin)?;
+        }
+    }
     validate_bindings(set, &bindings, &part, &board.board)?;
     for line in board.devices.iter().chain(module_pins.iter()) {
         if line.reserved && line.pin.is_empty() {
@@ -5309,6 +5317,13 @@ pub fn resolve_board(set: &FamilySet, board: BoardTable) -> Result<ResolvedBoard
                 return Err(format!(
                     "board {}: device '{}' names a twin, {}, but no pin -- a twin is a second pad of a pin-wired line",
                     board.board, line.name, line.twin
+                ));
+            }
+            let keeps = line.reserved && BUS_TABLE_FAMILIES.contains(&set.family.as_str());
+            if set.family != "rp2350" && !keeps {
+                return Err(format!(
+                    "board {}: device '{}' names a twin, {}, and the {} family's GPIO driver knows no pairs of pads: a program could drive the two against each other",
+                    board.board, line.name, line.twin, set.family
                 ));
             }
             if !part_row.has_pin(&line.twin) {
@@ -8820,14 +8835,8 @@ fn resolve_uart_esp32c6(
     let (Some(tx), Some(rx)) = (tx, rx) else {
         return Err(format!("{board}: uart binding '{}' needs tx and rx pins", binding.role));
     };
-    let pin_index = |pin: &str| -> Result<i64, String> {
-        match split_pin(pin) {
-            Some(('g', index)) => Ok(i64::from(index)),
-            _ => Err(format!("{board}: '{pin}' is not a GPIO<n> pin (the esp-family spelling)")),
-        }
-    };
-    let io_mux_tx = io_base + gpio0.offset.value + stride * pin_index(&tx.pin)?;
-    let io_mux_rx = io_base + gpio0.offset.value + stride * pin_index(&rx.pin)?;
+    let io_mux_tx = io_base + gpio0.offset.value + stride * i64::from(esp32c6_line(board, &tx.pin)?);
+    let io_mux_rx = io_base + gpio0.offset.value + stride * i64::from(esp32c6_line(board, &rx.pin)?);
 
     let mcu_sel = binding
         .function
@@ -10436,6 +10445,9 @@ fn resolve_chip_selects(set: &FamilySet, resolved: &ResolvedBoard, binding: &Bin
 /// part's `PG7` as the same port and index, and they are pins 7 and 103. A family with no arm here
 /// is refused rather than guessed, because a wrong number is a wrong pin.
 fn logical_pin(family: &str, board: &str, pin: &str) -> Result<i64, String> {
+    if family == "esp32c6" {
+        return esp32c6_line(board, pin).map(i64::from);
+    }
     let unknown = || format!("{board}: '{pin}' has no logical number this generator knows on the {family} family");
     let (port, index) = split_pin(pin).ok_or_else(unknown)?;
     let index = i64::from(index);
@@ -10443,13 +10455,21 @@ fn logical_pin(family: &str, board: &str, pin: &str) -> Result<i64, String> {
         port.is_ascii_lowercase().then(|| i64::from(u32::from(port) - u32::from('a')) * width + index)
     };
     let numbered = match family {
-        "rp2350" | "esp32c6" => (port == 'g').then_some(index),
+        "rp2350" => (port == 'g').then_some(index),
         "nrf51" | "nrf52833" => port.to_digit(10).map(|port| i64::from(port) * 32 + index),
         "samd21" => group(32),
         _ if family.starts_with("stm32") => group(16),
         _ => None,
     };
     numbered.ok_or_else(unknown)
+}
+
+/// The number of the ESP32-C6's GPIO line that `pin` names, 0 to 30, spelled `GPIO` and the number and in no other way.
+fn esp32c6_line(board: &str, pin: &str) -> Result<u32, String> {
+    match split_pin(pin) {
+        Some(('g', index @ 0..=30)) if pin == format!("GPIO{index}") => Ok(index),
+        _ => Err(format!("{board}: '{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")),
+    }
 }
 
 /// A select table as every language emits it, from ONE derivation: the count, then each entry under
@@ -15605,9 +15625,10 @@ fn rp2350_bus_rows(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<BusR
 /// port, port A first, through the last port the family's instances place. A word's low sixteen bits
 /// mark the pads of that port the part's package bonds, from the part's whole pad set; its high
 /// sixteen mark the pads the board keeps from a program -- the pins of its default carrier's binding,
-/// the link a program is deployed over, and every device row it marks `reserved`. On a board with a
-/// device row it marks `input_only`, a second half follows, again one word a port: its low sixteen
-/// bits mark the pads a program may open only as inputs. A board without one has no second half.
+/// the link a program is deployed over, and every line that it or its module marks `reserved`, with the
+/// second pad that the board wires to such a line. On a board with a line that it or its module marks
+/// `input_only`, a second half follows, again one word a port: its low sixteen bits mark the pads a program
+/// may open only as inputs. A board without one has no second half.
 ///
 /// # Errors
 /// When the family places no port A, when the part does not state its whole pad set, when a pad is
@@ -15648,10 +15669,13 @@ fn stm32_gpio_words(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<u32
         let (port, index) = place(&pin)?;
         words[port] |= 1 << index;
     }
+    let lines = || resolved.board.devices.iter().chain(resolved.module_pins.iter());
     let carrier = resolved.bindings.iter().filter(|binding| binding.role == resolved.board.carrier.role);
     let kept = carrier
         .flat_map(|binding| binding.pins.iter().map(|(_, pin)| pin.pin.as_str()))
-        .chain(resolved.board.devices.iter().filter(|device| device.reserved).map(|device| device.pin.as_str()));
+        .chain(lines().filter(|line| line.reserved).flat_map(|line| {
+            [line.pin.as_str(), line.twin.as_str()].into_iter().filter(|pin| !pin.is_empty())
+        }));
     for pin in kept {
         let (port, index) = place(pin)?;
         if words[port] & (1 << index) == 0 {
@@ -15660,7 +15684,7 @@ fn stm32_gpio_words(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<u32
         words[port] |= 1 << (16 + index);
     }
     let mut input_only = vec![0u32; ports];
-    for device in resolved.board.devices.iter().filter(|device| device.input_only) {
+    for device in lines().filter(|line| line.input_only) {
         let (port, index) = place(&device.pin)?;
         if words[port] & (1 << index) == 0 {
             return Err(format!("{id}: the board holds {} to input, which part '{}' does not bond", device.pin, resolved.part));
@@ -15721,10 +15745,7 @@ fn esp32c6_gpio_words(set: &FamilySet, resolved: &ResolvedBoard) -> Result<Vec<u
             resolved.part
         ));
     }
-    let line = |pin: &str| match split_pin(pin) {
-        Some(('g', index @ 0..=30)) if pin == format!("GPIO{index}") => Ok(1u32 << index),
-        _ => Err(format!("{id}: '{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")),
-    };
+    let line = |pin: &str| esp32c6_line(id, pin).map(|index| 1u32 << index);
     let mut bonded = 0u32;
     for pin in expand_part_pins(id, &part.pins)? {
         bonded |= line(&pin)?;
@@ -15791,7 +15812,8 @@ fn pwm_line_members(set: &FamilySet, resolved: &ResolvedBoard, facts: &TargetBoa
     ))
 }
 
-/// The GPIO lines the board reserves, as the masks of bank 0 and bank 1.
+/// The GPIO lines the board reserves, each with the second pad that the board wires to it, as the masks of bank 0 and
+/// bank 1.
 fn rp2350_reserved_masks(resolved: &ResolvedBoard) -> Result<(u32, u32), String> {
     let id = &resolved.board.board;
     let mut reserved = 0u32;
@@ -15800,14 +15822,16 @@ fn rp2350_reserved_masks(resolved: &ResolvedBoard) -> Result<(u32, u32), String>
         if !line.reserved {
             continue;
         }
-        let index = split_pin(&line.pin)
-            .map(|(_, index)| index)
-            .ok_or_else(|| format!("{id}: '{}' is not a GPIO, and the GPIO row numbers its pins", line.pin))?;
-        match index {
-            0..=31 => reserved |= 1 << index,
-            32..=47 => reserved_bank1 |= 1 << (index - 32),
-            _ => {
-                return Err(format!("{id}: device '{}' reserves {}, and the RP2350 has GP0 to GP47", line.name, line.pin));
+        for pin in [&line.pin, &line.twin].into_iter().filter(|pin| !pin.is_empty()) {
+            let index = split_pin(pin)
+                .map(|(_, index)| index)
+                .ok_or_else(|| format!("{id}: '{pin}' is not a GPIO, and the GPIO row numbers its pins"))?;
+            match index {
+                0..=31 => reserved |= 1 << index,
+                32..=47 => reserved_bank1 |= 1 << (index - 32),
+                _ => {
+                    return Err(format!("{id}: device '{}' reserves {pin}, and the RP2350 has GP0 to GP47", line.name));
+                }
             }
         }
     }
@@ -18219,9 +18243,133 @@ resolution_bits = "16..20, depending only on the oversampling setting"
         let words = bus_table(&c6, &module).expect("its bus table");
         assert_eq!(words[8], kept | 1 << 5, "the module's reserved line, and not its other one");
         module.module_pins[0].twin = String::from("GPIO7");
-        module.module_pins[1].twin = String::from("GPIO8");
         let words = bus_table(&c6, &module).expect("its bus table");
         assert_eq!(words[8], kept | 1 << 5 | 1 << 7, "both pads of the reserved line");
+    }
+
+    /// A pin of the ESP32-C6 has one spelling, `GPIO0` to `GPIO30`, wherever a board names it: in the GPIO row, for a line
+    /// that a bus or a program names by its number, for the pads of a UART, for a line that the board does not keep, for the
+    /// second pad of one that it keeps, and for a line of a connector. Any other is refused, a line past the last one too,
+    /// whose register would be behind those of the pads, and a second name for a pin that a bus has already.
+    #[test]
+    fn a_pin_of_the_esp32_c6_has_one_spelling_everywhere() {
+        let (c6, board) = devkitc_1();
+        let uart = |tx: &str| {
+            let pin = |name: &str| PinRef { pin: String::from(name), pad: -1, soft: false };
+            let binding = Binding {
+                role: String::from("vcp"),
+                kind: String::from("uart"),
+                instance: String::from("uart0"),
+                function: String::from("F0"),
+                pins: vec![(String::from("tx"), pin(tx)), (String::from("rx"), pin("GPIO17"))],
+                ..Binding::default()
+            };
+            resolve_uart_esp32c6(&c6, &board, &binding).map(|uart| uart.io_mux_tx)
+        };
+        assert_eq!(uart("GPIO16"), Ok(0x6009_0004 + 4 * 16), "the register of GPIO16's pad");
+        assert_eq!(logical_pin("esp32c6", "b", "GPIO12"), Ok(12));
+        for pin in ["GP12", "PG12", "GPIO+12", "GPIO012", "GPIO31"] {
+            let line = logical_pin("esp32c6", "b", pin).expect_err("no line of the chip");
+            assert!(line.contains(&format!("'{pin}'")), "{line}");
+            let refused = uart(pin).expect_err("no pad of the chip");
+            assert!(refused.contains(&format!("'{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")), "{refused}");
+        }
+
+        let line = |pin: &str, twin: &str| ControlPin {
+            name: String::from("led2"),
+            pin: String::from(pin),
+            twin: String::from(twin),
+            active: String::from("none"),
+            reserved: !twin.is_empty(),
+            ..ControlPin::default()
+        };
+        let mut wrong = Vec::new();
+        // The board's SDA is GPIO23.
+        for pin in ["GP9", "PG9", "GPIO+9", "GPIO009", "PG23"] {
+            let mut of_the_board = board.board.clone();
+            of_the_board.devices.push(line(pin, ""));
+            let mut second_pad = board.board.clone();
+            second_pad.devices.push(line("GPIO10", pin));
+            let mut of_a_connector = board.board.clone();
+            of_a_connector.connectors.push(Connector {
+                name: String::from("socket"),
+                standard: String::from("mikrobus"),
+                source: String::from("a test"),
+                buses: Vec::new(),
+                pins: vec![ConnectorPin { signal: String::from("int"), pin: String::from(pin) }],
+            });
+            for (place, table) in [("a line", of_the_board), ("a second pad", second_pad), ("a connector's line", of_a_connector)] {
+                match resolve_board(&c6, table).map(|_| ()) {
+                    Err(refused) if refused.contains(&format!("'{pin}' is not a GPIO line, and the ESP32-C6 has GPIO0 to GPIO30")) => {}
+                    other => wrong.push(format!("{pin} as {place}: {other:?}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A line that the board keeps is kept with the second pad that the board wires to it, in each family whose GPIO row is
+    /// generated. A program could drive the two pads of any other line against each other, so such a line is refused where
+    /// the family's GPIO driver knows no pairs of pads, and so is any second pad where no generated row keeps it.
+    #[test]
+    fn the_second_pad_of_a_line_is_kept_with_it_or_refused() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let table = |id: &str| {
+            let Strata::Board(board) = parse(&read(&crate::boards::board_dir(&repo, id).join("board.toml")).expect("reads"))
+                .expect("parses")
+            else {
+                panic!("{id} is a board")
+            };
+            board
+        };
+        let kept = |pin: &str, twin: &str| ControlPin {
+            name: String::from("kept"),
+            pin: String::from(pin),
+            twin: String::from(twin),
+            active: String::from("none"),
+            reserved: true,
+            ..ControlPin::default()
+        };
+
+        let rp2350 = load_family(&repo, "rp2350").expect("the rp2350 family loads");
+        let mut pico = resolve_board(&rp2350, table("raspberrypi-pico-2")).expect("the Pico 2 resolves");
+        let (bank0, bank1) = rp2350_reserved_masks(&pico).expect("its masks");
+        pico.board.devices.push(kept("GP2", "GP40"));
+        assert_eq!(rp2350_reserved_masks(&pico), Ok((bank0 | 1 << 2, bank1 | 1 << 8)), "GP2, and GP40 in the second bank");
+
+        for (family, id) in [("stm32f7", "st-stm32f746g-disco"), ("stm32u5a5", "st-nucleo-u5a5zj-q")] {
+            let set = load_family(&repo, family).expect("the family loads");
+            let board = resolve_board(&set, table(id)).expect("the board resolves");
+            let before = stm32_gpio_words(&set, &board).expect("its row");
+            let mut of_the_board = board.clone();
+            of_the_board.board.devices.push(kept("PB0", "PC1"));
+            let mut of_its_module = board;
+            of_its_module.module_pins.push(kept("PB0", "PC1"));
+            for (whose, board) in [("its own line", of_the_board), ("its module's line", of_its_module)] {
+                let words = stm32_gpio_words(&set, &board).expect("its row");
+                assert_eq!((words[1], words[2]), (before[1] | 1 << 16, before[2] | 1 << (16 + 1)), "{id}: PB0 and PC1 of {whose}");
+            }
+        }
+
+        for (family, id, keeps) in [
+            ("esp32c6", "espressif-esp32-c6-devkitc-1", false),
+            ("stm32f7", "st-stm32f746g-disco", false),
+            ("stm32u5a5", "st-nucleo-u5a5zj-q", false),
+            ("samd21", "microchip-sam-d21-xplained-pro", true),
+            ("nrf52833", "bbc-micro-bit-v2", true),
+            ("rp2040", "adafruit-feather-rp2040-adalogger", true),
+        ] {
+            let set = load_family(&repo, family).expect("the family loads");
+            for reserved in [Some(false), Some(true).filter(|_| keeps)].into_iter().flatten() {
+                let mut board = table(id);
+                let device = board.devices.iter_mut().find(|device| !device.pin.is_empty() && !device.input_only);
+                let device = device.expect("a pin-wired row");
+                device.reserved = reserved;
+                device.twin = device.pin.clone();
+                let refused = resolve_board(&set, board).map(|_| ()).expect_err("a second pad that no driver knows");
+                assert!(refused.contains(&format!("the {family} family's GPIO driver knows no pairs of pads")), "{id}: {refused}");
+            }
+        }
     }
 
     /// The ESP32-C6's family and its one board, the ESP32-C6-DevKitC-1.

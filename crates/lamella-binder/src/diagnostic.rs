@@ -951,6 +951,12 @@ pub enum DiagnosticKind {
         /// The type's name.
         type_name: Box<str>,
     },
+    /// `CS0119`: a method group stands before the dot of a member access, where a namespace, a
+    /// type or a value is required.
+    MethodUsedAsValue {
+        /// The first method of the group, with its parameter types.
+        method: Box<str>,
+    },
     /// `CS0019`: an operator cannot be applied to operands of the given types.
     OperatorNotApplicable {
         /// The operator symbol, e.g. `+`.
@@ -3682,6 +3688,13 @@ pub enum DiagnosticKind {
     /// A type name must denote a type (ECMA-334 4th ed 10.8, Namespace
     /// and type names). The alias led to a namespace instead.
     NamespaceUsedLikeType(Box<str>),
+    /// `CS0012`: a member that the program uses names a type of an assembly that is not referenced.
+    TypeNotReferenced {
+        /// The type's simple name, with `<>` for a generic one.
+        name: Box<str>,
+        /// The full name of the assembly that defines it.
+        assembly: Box<str>,
+    },
     /// Two referenced assemblies supply the same fully qualified name
     /// (ECMA-334 4th ed 10.8.2, Fully qualified names).
     TypeInTwoAssemblies {
@@ -3953,6 +3966,9 @@ pub enum DiagnosticKind {
     /// Calling a mutable member requires a copy of the current instance
     /// (C# 8.0 proposal, Readonly Instance Members, Summary).
     ReadonlyReceiverCopy(Box<str>),
+    /// A method group used in `nameof` has an explicit type argument list
+    /// (ECMA-334 6th ed 11.7.20, Nameof expressions).
+    MethodTypeArgumentsInNameof,
 }
 
 impl DiagnosticKind {
@@ -4088,6 +4104,7 @@ impl DiagnosticKind {
             DiagnosticKind::AmbiguousUserConversion { .. } => 457,
             DiagnosticKind::CannotConvertNullToValueType { .. } => 37,
             DiagnosticKind::TypeUsedAsValue { .. } => 119,
+            DiagnosticKind::MethodUsedAsValue { .. } => 119,
             DiagnosticKind::OperatorNotApplicable { .. } => 19,
             DiagnosticKind::UnaryOperatorNotApplicable { .. } => 23,
             DiagnosticKind::ConditionalTypeMismatch { .. } => 173,
@@ -4606,6 +4623,7 @@ impl DiagnosticKind {
             DiagnosticKind::MissingExternAlias(_) => 430,
             DiagnosticKind::GlobalExternAlias => 1681,
             DiagnosticKind::NamespaceUsedLikeType(_) => 118,
+            DiagnosticKind::TypeNotReferenced { .. } => 12,
             DiagnosticKind::TypeInTwoAssemblies { .. } => 433,
             DiagnosticKind::CapturedFixedInitializer(_) => 1686,
             DiagnosticKind::AnonymousMethodNeedsSignature(_) => 1688,
@@ -4679,6 +4697,7 @@ impl DiagnosticKind {
             DiagnosticKind::ReadonlyThisAssignment => 1604,
             DiagnosticKind::ReadonlyMemberWrite { reference, .. } => if *reference { 1605 } else { 1604 },
             DiagnosticKind::ReadonlyReceiverCopy(_) => 8656,
+            DiagnosticKind::MethodTypeArgumentsInNameof => 8084,
         }
     }
 
@@ -5233,6 +5252,9 @@ impl fmt::Display for DiagnosticKind {
                 f,
                 "Cannot convert null to '{to}' because it is a non-nullable value type"
             ),
+            DiagnosticKind::MethodUsedAsValue { method } => {
+                write!(f, "'{method}' is a method, which is not valid in the given context")
+            }
             DiagnosticKind::TypeUsedAsValue { type_name } => write!(
                 f,
                 "'{type_name}' is a type, which is not valid in the given context"
@@ -7129,6 +7151,9 @@ impl fmt::Display for DiagnosticKind {
             ),
             DiagnosticKind::GlobalExternAlias => f.write_str("You cannot redefine the global extern alias"),
             DiagnosticKind::NamespaceUsedLikeType(name) => write!(f, "'{name}' is a namespace but is used like a type"),
+            DiagnosticKind::TypeNotReferenced { name, assembly } => write!(
+                f, "The type '{name}' is defined in an assembly that is not referenced. You must add a reference to assembly '{assembly}'."
+            ),
             DiagnosticKind::TypeInTwoAssemblies { name, first, second } => {
                 write!(f, "The type '{name}' exists in both '{first}' and '{second}'")
             }
@@ -7330,6 +7355,9 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::ReadonlyReceiverCopy(member) => write!(
                 f, "Call to non-readonly member '{member}' from a 'readonly' member results in an implicit copy of 'this'."
             ),
+            DiagnosticKind::MethodTypeArgumentsInNameof => {
+                f.write_str("Type parameters are not allowed on a method group as an argument to 'nameof'.")
+            }
         }
     }
 }

@@ -8,6 +8,15 @@ use core::fmt::Write;
 use lamella_binder::{SignatureCanon, SpecialType, TypeSymbol};
 use lamella_token::Token;
 
+/// Which `IsExternalInit` the signature of an `init` setter names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InitMarker {
+    /// The one that this program's own setters name: its own type, or the core library's.
+    Program,
+    /// The one of this assembly, because the setter is, overrides or implements one of a library.
+    Library(Box<str>),
+}
+
 /// A method's identity as a string key: `Declaring::Name(p0,p1,...)`.
 fn method_key(declaring: &TypeSymbol, name: &str, parameters: &[TypeSymbol]) -> String {
     let mut key = String::new();
@@ -189,17 +198,18 @@ pub struct Tokens {
     /// `modreq(System.Runtime.InteropServices.UnmanagedType) System.ValueType`.
     pub(crate) unmanaged_constraint_spec: Option<lamella_token::Token>,
     /// Set just before emitting an `init` accessor: its return type is written
-    /// `void modreq(System.Runtime.CompilerServices.IsExternalInit)` rather than plain `void`.
+    /// `void modreq(System.Runtime.CompilerServices.IsExternalInit)` rather than plain `void`,
+    /// with the type of this name that the value says.
     /// CONSUMED (cleared) by the emit that reads it, so a forgotten reset cannot reach the next
     /// member -- the same pre-set-and-self-clear shape `Binder::next_method_vararg` already uses,
     /// and for the same reason: `emit_method_body` takes seventeen parameters and an eighteenth
     /// would be `None` at twelve of its thirteen call sites.
     ///
-    pub(crate) next_return_is_external_init: bool,
+    pub(crate) next_init_marker: Option<InitMarker>,
     /// Set just before emitting a member whose return type was written `ref readonly T`: its
     /// return is `T& modreq(System.Runtime.InteropServices.InAttribute)` rather than a plain
     /// `T&`. CONSUMED (cleared) by the emit that reads it, the same pre-set-and-self-clear shape
-    /// as [`Tokens::next_return_is_external_init`] beside it, and for the same reason: the
+    /// as [`Tokens::next_init_marker`] beside it, and for the same reason: the
     /// signature is built from a `TypeSymbol`, and `ref readonly T` and `ref T` are the SAME type.
     /// The difference is a fact about the member's signature, which no symbol can carry.
     ///

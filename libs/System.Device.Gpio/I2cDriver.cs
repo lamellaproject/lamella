@@ -7,8 +7,7 @@ namespace Lamella.Hardware
     /// <remarks>Every device on a bus shares the bus's one driver. A
     /// <see cref="System.Device.I2c.I2cDevice"/> holds this driver's lock (the one the C# <c>lock</c>
     /// statement takes on it) for the whole of a transfer. Code that drives this driver directly can take
-    /// the same lock to keep the bus's devices off it meanwhile: another thread's transfer waits, and a
-    /// pin-change callback's throws.</remarks>
+    /// the same lock to keep the bus's devices off it meanwhile: another thread's transfer waits.</remarks>
     internal abstract class I2cDriver : System.IDisposable
     {
         /// <summary>The transfer completed; every byte was acknowledged.</summary>

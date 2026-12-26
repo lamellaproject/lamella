@@ -245,6 +245,16 @@ impl Binder {
             } else {
                 self.local_function_symbol(function, declaration, scope)
             };
+            // A local function has the same signature rules as a method
+            // (ECMA-334 7th ed 13.6.4, Local function declarations).
+            for (parameter, (_, ty)) in function.parameters.iter().zip(&symbol.parameters) {
+                self.check_static_parameter_type(ty, parameter.ty.span);
+            }
+            if self.language_version() < lamella_syntax::version::LanguageVersion::CSharp8
+                && let Some(name) = self.invalid_static_signature_type(&symbol.method.return_type)
+            {
+                self.report(Diagnostic::new(DiagnosticKind::StaticReturnType(name), function.name_span));
+            }
             if !preceding.is_empty() {
                 self.exit_scope();
             }
@@ -632,7 +642,7 @@ impl Binder {
     }
 
     /// The function as csc renders it in a diagnostic: its name and parameter types, `F(bool)`.
-    fn local_function_signature(&self, symbol: &LocalFunctionSymbol) -> Box<str> {
+    pub(crate) fn local_function_signature(&self, symbol: &LocalFunctionSymbol) -> Box<str> {
         let mut text = String::from(&*symbol.name);
         text.push('(');
         for (index, ty) in symbol.method.parameters.iter().enumerate() {

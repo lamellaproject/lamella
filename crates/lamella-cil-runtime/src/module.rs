@@ -171,6 +171,24 @@ pub enum AttrValue {
     Null,
 }
 
+impl AttrValue {
+    /// The string that a custom attribute's blob has as `bytes`: UTF-8 (ECMA-335 6th ed II.23.3, SerString), in which half of a
+    /// surrogate pair, which a C# string can hold alone, has the three bytes of its number.
+    #[must_use]
+    pub fn string_of(bytes: &[u8]) -> AttrValue {
+        let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while let Some((code, width)) = lamella_wtf8::next_code_point(bytes, at) {
+            match char::from_u32(code) {
+                Some(character) => units.extend_from_slice(character.encode_utf16(&mut [0; 2])),
+                None => units.push(u16::try_from(code).unwrap_or(0xFFFD)),
+            }
+            at += width;
+        }
+        AttrValue::Str(units.into_boxed_slice())
+    }
+}
+
 /// One custom attribute applied to a target, decoded and resolved at load: the constructor to
 /// run, its positional arguments, and the named arguments to apply after. The interpreter
 /// instantiates it by allocating the attribute type, running `ctor` with `positional`, then
@@ -1176,6 +1194,8 @@ pub enum Method {
         arg_count: u16,
         /// Whether the first of them is `this` ([`Module::mark_takes_this`]).
         takes_this: bool,
+        /// Whether a thread's turn goes on until the method has returned ([`Module::mark_uninterrupted`]).
+        uninterrupted: bool,
     },
     /// A native intrinsic implemented in Rust.
     Intrinsic {
@@ -1207,6 +1227,12 @@ impl Method {
         match self {
             Method::Managed { takes_this, .. } | Method::Intrinsic { takes_this, .. } => *takes_this,
         }
+    }
+
+    /// Whether a thread's turn goes on until this method has returned. An intrinsic is one instruction, and needs no mark.
+    #[must_use]
+    pub fn uninterrupted(&self) -> bool {
+        matches!(self, Method::Managed { uninterrupted: true, .. })
     }
 }
 
@@ -2577,10 +2603,17 @@ fn image_word(bytes: &[u8], index: usize) -> Option<u64> {
 #[cfg(feature = "code-in-place")]
 const RECORD_TAKES_THIS: u32 = 1 << 31;
 
+/// In the argument word of a baked method record: a thread's turn does not end in the method
+/// ([`Module::mark_uninterrupted`]).
+#[cfg(feature = "code-in-place")]
+const RECORD_UNINTERRUPTED: u32 = 1 << 30;
+
 /// The argument word of `method`'s baked record.
 #[cfg(feature = "code-in-place")]
 fn record_arguments(method: &Method) -> u32 {
-    u32::from(method.arg_count()) | if method.takes_this() { RECORD_TAKES_THIS } else { 0 }
+    u32::from(method.arg_count())
+        | if method.takes_this() { RECORD_TAKES_THIS } else { 0 }
+        | if method.uninterrupted() { RECORD_UNINTERRUPTED } else { 0 }
 }
 
 /// Word `index` (0 to 5) of a baked method record, little-endian. The record is a fixed-size array,
@@ -3349,6 +3382,7 @@ impl Module {
                 body: ManagedBody::from_raw(raw_il),
                 arg_count,
                 takes_this: false,
+                uninterrupted: false,
             },
         )
     }
@@ -3370,6 +3404,7 @@ impl Module {
                 body: ManagedBody::from_raw(raw_il),
                 arg_count,
                 takes_this: slot.takes_this(),
+                uninterrupted: slot.uninterrupted(),
             };
         }
     }
@@ -3395,6 +3430,25 @@ impl Module {
         self.methods.get(id as usize).is_some_and(Method::takes_this)
     }
 
+    /// Records that a thread's turn goes on until the managed method `id` has returned, so that no other thread runs
+    /// in the middle of it: a member of `System.Threading.Interlocked`, which reads a location and then writes it.
+    pub fn mark_uninterrupted(&mut self, id: MethodId) {
+        if let Some(Method::Managed { uninterrupted, .. }) = self.methods.get_mut(id as usize) {
+            *uninterrupted = true;
+        }
+    }
+
+    /// Whether a thread's turn goes on until the method `id` has returned ([`Module::mark_uninterrupted`]). An image
+    /// that was baked before the loader recorded it says so of no method.
+    #[must_use]
+    pub fn is_uninterrupted(&self, id: MethodId) -> bool {
+        #[cfg(feature = "code-in-place")]
+        if self.baked.is_some() {
+            return self.baked_method_record(id).is_some_and(|record| record_word(record, 1) & RECORD_UNINTERRUPTED != 0);
+        }
+        self.methods.get(id as usize).is_some_and(Method::uninterrupted)
+    }
+
     /// Adds a managed method from an already-DECODED body, pre-populating the lazy cache -- a
     /// convenience for callers (and tests) that build a [`MethodBodyImage`] directly rather than
     /// holding the method's raw bytes. The body runs as-is, with no encode/decode round-trip.
@@ -3405,6 +3459,7 @@ impl Module {
                 body: ManagedBody::from_image(body),
                 arg_count,
                 takes_this: false,
+                uninterrupted: false,
             },
         )
     }
@@ -4823,8 +4878,8 @@ impl Module {
     /// module is baked and has one. Its six words are `[kind, argument count, code offset, code
     /// length, exception-clause offset, exception-clause count]`; an intrinsic's record (kind not 0)
     /// holds its registry id and registry-index hint in the code words. The argument count is the low
-    /// half of its word, and [`RECORD_TAKES_THIS`] a bit of the high half. Each accessor reads only the
-    /// words it uses, through [`record_word`].
+    /// half of its word, and [`RECORD_TAKES_THIS`] and [`RECORD_UNINTERRUPTED`] are bits of the high half. Each
+    /// accessor reads only the words it uses, through [`record_word`].
     #[cfg(feature = "code-in-place")]
     fn baked_method_record(&self, id: MethodId) -> Option<&'static [u8; 24]> {
         let baked = self.baked.as_ref()?;
@@ -4906,7 +4961,7 @@ impl Module {
     /// `None` for an intrinsic or unknown method. On the default `on_use` build it decodes lazily on
     /// the first call and caches; under `code-preload` it is a direct read of the resident body.
     /// Absent under `code-in-place`, which never materializes a decoded body -- an in-place consumer
-    /// reads [`Module::method_code_bytes`] and [`Module::method_eh`] instead.
+    /// reads [`Module::method_code_bytes`] and [`Module::method_eh_clause`] instead.
     #[must_use]
     #[cfg(not(feature = "code-in-place"))]
     pub fn method_body(&self, id: MethodId) -> Option<&MethodBodyImage> {
@@ -4990,23 +5045,21 @@ impl Module {
         }
     }
 
-    /// A managed method's exception clauses with BYTE-OFFSET regions (directly comparable to the
-    /// `code-in-place` byte instruction pointer), or `None` for an intrinsic or unknown method.
+    /// Exception clause `index` of a managed method, in file order, with BYTE-OFFSET regions (directly
+    /// comparable to the `code-in-place` byte instruction pointer): one of [`Module::method_eh_count`],
+    /// and `None` past them. It needs no memory.
     #[must_use]
     #[cfg(feature = "code-in-place")]
-    pub fn method_eh(&self, id: MethodId) -> Option<Vec<EhClause>> {
+    pub fn method_eh_clause(&self, id: MethodId, index: usize) -> Option<EhClause> {
         if self.baked.is_some() {
             let record = self.baked_method_record(id)?;
-            if record_word(record, 0) != 0 {
+            if record_word(record, 0) != 0 || index >= record_word(record, 5) as usize {
                 return None;
             }
-            return Some(self.decode_baked_eh(
-                record_word(record, 4) as usize,
-                record_word(record, 5) as usize,
-            ));
+            return Some(self.decode_baked_eh(record_word(record, 4) as usize + index * 24));
         }
         match self.method(id)? {
-            Method::Managed { body, .. } => Some(body.eh().to_vec()),
+            Method::Managed { body, .. } => body.eh().get(index).cloned(),
             Method::Intrinsic { .. } => None,
         }
     }
@@ -5028,34 +5081,28 @@ impl Module {
         }
     }
 
-    /// Materializes a baked method's 24-byte exception records (throw-path only, so the copy is
-    /// off the hot path).
+    /// The exception clause that a baked image's 24-byte record at `at` of the arena holds.
     #[cfg(feature = "code-in-place")]
-    fn decode_baked_eh(&self, eh_offset: usize, eh_count: usize) -> Vec<EhClause> {
-        (0..eh_count)
-            .map(|clause| {
-                let at = eh_offset + clause * 24;
-                let read = |delta: usize| self.arena.read_u32(at + delta).unwrap_or(0);
-                EhClause {
-                    try_range: lamella_cil::InstructionRange {
-                        start: read(0),
-                        end: read(4),
-                    },
-                    handler_range: lamella_cil::InstructionRange {
-                        start: read(8),
-                        end: read(12),
-                    },
-                    kind: match read(16) {
-                        0 => lamella_cil::EhKind::Catch(Token(read(20))),
-                        1 => lamella_cil::EhKind::Filter {
-                            filter_start: read(20),
-                        },
-                        3 => lamella_cil::EhKind::Fault,
-                        _ => lamella_cil::EhKind::Finally,
-                    },
-                }
-            })
-            .collect()
+    fn decode_baked_eh(&self, at: usize) -> EhClause {
+        let read = |delta: usize| self.arena.read_u32(at + delta).unwrap_or(0);
+        EhClause {
+            try_range: lamella_cil::InstructionRange {
+                start: read(0),
+                end: read(4),
+            },
+            handler_range: lamella_cil::InstructionRange {
+                start: read(8),
+                end: read(12),
+            },
+            kind: match read(16) {
+                0 => lamella_cil::EhKind::Catch(Token(read(20))),
+                1 => lamella_cil::EhKind::Filter {
+                    filter_start: read(20),
+                },
+                3 => lamella_cil::EhKind::Fault,
+                _ => lamella_cil::EhKind::Finally,
+            },
+        }
     }
 
     /// Eagerly decode every managed method's body, populating the lazy cache up front -- the
@@ -5894,8 +5941,8 @@ impl Module {
 
     /// The method a `callvirt` of `token`, in the code of assembly `asm`, dispatches to when its receiver is
     /// an instance of `class`, by the rule the interpreter dispatches with.
-    #[cfg(feature = "code-in-place")]
-    fn dispatch_target_for(&self, class: TypeId, asm: u8, token: Token) -> Option<MethodId> {
+    #[must_use]
+    pub fn dispatch_target_for(&self, class: TypeId, asm: u8, token: Token) -> Option<MethodId> {
         let static_method = self.resolve(asm, token);
         let sig_key = self.call_target(asm, token).map(|(key, _)| key);
         let explicit_override = self.explicit_override(asm, class, token);
@@ -6122,6 +6169,7 @@ impl Module {
                         body: ManagedBody::from_raw(empty_raw.clone()),
                         arg_count: *arg_count,
                         takes_this: *takes_this,
+                        uninterrupted: false,
                     };
                 }
             }
@@ -6760,6 +6808,21 @@ impl Module {
         self.array_defaults.insert(asm_key(asm, token.0), default);
     }
 
+    /// Gives each `newarr` element-type token that has a zero value bound and names one of the types in `zeros` the zero that
+    /// stands beside it. For a loader, which binds the zero of a generic body's `new T[n]` before every structure is laid out.
+    ///
+    /// A token of an enum among them gets one in any case: without one, `newarr` makes an instance of the type out of its field.
+    pub fn renew_array_defaults(&mut self, zeros: &[(TypeId, Value)]) {
+        for (key, named) in &self.type_tokens {
+            let Some((_, zero)) = zeros.iter().find(|(type_id, _)| type_id == named) else {
+                continue;
+            };
+            if !matches!(zero, Value::Struct(_)) || self.array_defaults.contains_key(key) {
+                self.array_defaults.insert(*key, zero.clone());
+            }
+        }
+    }
+
     /// The zero value of a `newarr` element-type token's elements in assembly `asm`, if bound.
     #[must_use]
     pub fn array_default(&self, asm: u8, token: Token) -> Option<Value> {
@@ -6841,6 +6904,17 @@ impl Module {
         }
     }
 
+    /// Puts `method` into the slot `slot` of `type_id`'s virtual method table, where the table has one.
+    pub fn set_vtable_entry(&mut self, type_id: TypeId, slot: u32, method: MethodId) {
+        let slot = slot as usize;
+        if let Some(held) = self.types.get_mut(type_id as usize).and_then(|info| info.vtable.get_mut(slot)) {
+            *held = method;
+        }
+        if let Some((_, held)) = self.vtable_slot_keys.get_mut(&type_id).and_then(|slots| slots.get_mut(slot)) {
+            *held = method;
+        }
+    }
+
     /// Records `type_id`'s vtable as `(signature key, implementation)` slots in slot order, so a
     /// later type whose base is reached by a cross-assembly `TypeRef` can inherit this layout
     /// (the loader seeds the derived vtable from these slots, matching overrides by key).
@@ -6906,6 +6980,12 @@ impl Module {
     /// Records a virtual method's vtable slot (for `callvirt` dispatch).
     pub fn bind_method_slot(&mut self, method: MethodId, slot: u32) {
         self.method_slots.insert(method, slot);
+    }
+
+    /// Takes `method`'s vtable slot from it, so that a `callvirt` that names it goes by its name and
+    /// parameters: for an override of a method that has none, as an abstract one.
+    pub fn unbind_method_slot(&mut self, method: MethodId) {
+        self.method_slots.remove(&method);
     }
 
     /// The vtable slot of `method`, if it is virtual.
@@ -9698,8 +9778,7 @@ mod tests {
         Option<bool>,
         Option<u16>,
         Option<Vec<u8>>,
-        Option<Vec<EhClause>>,
-        usize,
+        Vec<Option<EhClause>>,
         Option<u32>,
     );
 
@@ -9709,8 +9788,7 @@ mod tests {
             module.method_kind(id).map(|kind| matches!(kind, MethodKind::Managed)),
             module.method_arg_count(id),
             module.method_code_bytes(id).map(<[u8]>::to_vec),
-            module.method_eh(id),
-            module.method_eh_count(id),
+            (0..=module.method_eh_count(id)).map(|index| module.method_eh_clause(id, index)).collect(),
             module.intrinsic_id(id),
         )
     }
@@ -9763,7 +9841,7 @@ mod tests {
         );
         let ids = [guarded, plain, native];
         let before: Vec<RecordAnswers> = ids.iter().map(|&id| record_answers(&module, id)).collect();
-        assert_eq!(before[0].4, 1, "the guarded body carries its finally clause");
+        assert!(matches!(before[0].3[..], [Some(_), None]), "the guarded body carries its finally clause");
         assert_ne!(before[0].2, before[1].2, "the two bodies differ, so a crossed record would show");
 
         let image = module.write_baked(Some(plain)).expect("bake");
@@ -9773,7 +9851,7 @@ mod tests {
         }
         assert_eq!(
             record_answers(&booted, native + 1),
-            (None, None, None, None, 0, None),
+            (None, None, None, Vec::from([None]), None),
             "an id past the table has no record"
         );
     }
@@ -9870,7 +9948,7 @@ mod tests {
         let (instruction, next) = decode_at(code, 0).expect("decode the first instruction");
         assert_eq!(instruction.opcode, Opcode::Ret);
         assert_eq!(next, code.len());
-        assert!(module.method_eh(id).expect("clauses").is_empty());
+        assert_eq!((module.method_eh_count(id), module.method_eh_clause(id, 0)), (0, None));
     }
 
     #[test]

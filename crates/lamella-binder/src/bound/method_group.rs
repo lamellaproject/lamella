@@ -3,8 +3,8 @@
 use super::{
     Better, Binder, BoundExpr, BoundExprKind, ClosedFrom, Diagnostic, DiagnosticKind, Judged,
     LanguageVersion, MemberLookupWalk, MethodInstantiation, MethodSymbol, Receiver, Span, TypeKind,
-    TypeSymbol, argument_display, argument_type, best_candidate, better_conversion, map_arguments,
-    qualified_method_with_modes, receiver_category, without_parentheses,
+    TypeSymbol, argument_display, argument_type, best_candidate, better_conversion, definition_of,
+    map_arguments, qualified_method_with_modes, receiver_category, without_parentheses,
 };
 use alloc::{boxed::Box, format, string::ToString, vec::Vec};
 use lamella_syntax::ast::{Expr, ExprKind};
@@ -492,6 +492,65 @@ impl Binder {
             ));
         }
         Ok((declaring, target))
+    }
+
+    /// A member access takes a namespace, a type or a value before its dot, and a method group is
+    /// none of them (ECMA-334 2nd ed 14.1, Expression classifications, and 14.5.4, Member access).
+    /// A null-conditional access takes a value (6th ed 11.7.7, Null Conditional Member Access).
+    /// The error stands at the group's name and names its first method; where none is accessible it
+    /// says so. A group that already has an error draws no second one.
+    pub(super) fn refuse_member_of_group(&mut self, written: &Expr, group: &BoundExpr, mark: usize) -> bool {
+        let BoundExprKind::MethodGroup { receiver, name, .. } = &group.kind else {
+            return false;
+        };
+        if self.errors_since(mark) {
+            return true;
+        }
+        let arity = match &group.ty {
+            TypeSymbol::Instantiation { arguments, .. } => arguments.len(),
+            _ => 0,
+        };
+        let (method, accessible) = self.first_of_group(receiver, name, arity).unwrap_or_else(|| (name.clone(), true));
+        let mut place = without_parentheses(written);
+        if let ExprKind::ConstructedType { name, .. } = &place.kind {
+            place = name;
+        }
+        let span = match &place.kind {
+            ExprKind::MemberAccess { name, .. } => name.span,
+            _ => place.span,
+        };
+        let kind = if accessible {
+            DiagnosticKind::MethodUsedAsValue { method }
+        } else {
+            DiagnosticKind::Inaccessible { member: method }
+        };
+        self.report(Diagnostic::new(kind, span));
+        true
+    }
+
+    /// The first method of the group `name` on `receiver`, as an error shows it, and whether it is
+    /// accessible: a local function, a member with `arity` type parameters where the group has type
+    /// arguments, or an extension method.
+    fn first_of_group(&self, receiver: &BoundExpr, name: &str, arity: usize) -> Option<(Box<str>, bool)> {
+        if let Some(id) = crate::local_function::LocalFunctionId::from_reference_name(name) {
+            return self.local_functions.iter().find(|f| f.id == id).map(|f| (self.local_function_signature(f), true));
+        }
+        let first = |tiers: &[(TypeSymbol, Vec<MethodSymbol>)], extension: bool| {
+            tiers.iter().find_map(|(owner, methods)| {
+                let method = methods.iter().find(|method| {
+                    (arity == 0 || method.type_parameters.len() == arity)
+                        && (!extension || self.extension_group_match(receiver, method))
+                })?;
+                let accessible = self.is_accessible(&definition_of(owner), method.accessibility);
+                Some((self.conditional_method_display(owner, method), accessible))
+            })
+        };
+        let ty = match &receiver.kind {
+            BoundExprKind::TypeReference(ty) => ty,
+            _ => &receiver.ty,
+        };
+        first(&self.invocable_method_tiers(ty, name, self.receiver_member_walk(ty)), false)
+            .or_else(|| self.extension_scopes(name).iter().find_map(|tier| first(tier, true)))
     }
 
     /// A method group conversion can exist even when applying it fails

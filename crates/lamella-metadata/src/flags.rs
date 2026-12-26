@@ -35,6 +35,8 @@ pub mod field_attr {
     pub const INIT_ONLY: u32 = 0x0020;
     /// The field is a compile-time constant (`const`).
     pub const LITERAL: u32 = 0x0040;
+    /// The field has initial data in the program file.
+    pub const HAS_FIELD_RVA: u32 = 0x0100;
 }
 
 /// `MethodAttributes` bits (II.23.1.10).
@@ -147,6 +149,18 @@ pub fn field_is_static(flags: u32) -> bool {
 #[must_use]
 pub fn field_is_literal(flags: u32) -> bool {
     flags & field_attr::LITERAL != 0
+}
+
+/// Whether a field's flags say that only its type's initializer writes it (`readonly`).
+#[must_use]
+pub fn field_is_init_only(flags: u32) -> bool {
+    flags & field_attr::INIT_ONLY != 0
+}
+
+/// Whether a field's flags say that it has initial data in the program file (`HasFieldRVA`, ECMA-335 6th ed II.16.3).
+#[must_use]
+pub fn field_has_data(flags: u32) -> bool {
+    flags & field_attr::HAS_FIELD_RVA != 0
 }
 
 /// Whether a method's flags mark it static.

@@ -10,6 +10,8 @@ namespace System.Device.Gpio
             Dispose(false);
         }
 
+        internal bool[] Outputs;
+
         /// <summary>The number of pins provided by the driver.</summary>
         protected internal abstract int PinCount { get; }
 

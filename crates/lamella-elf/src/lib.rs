@@ -166,6 +166,13 @@ pub enum SymbolType {
 /// method); shared here so the two crates agree on one string.
 pub const TYPE_DESC_PREFIX: &str = "__lamella_typedesc_";
 
+/// The name prefix of the constant bytes that an object's code takes the address of, such as a table that a compiler wrote as one block:
+/// `__lamella_data_<n>` in a program and `__lamella_data_<asmhash>_<n>` in a library. A link has them where something it keeps refers to them.
+pub const CONSTANT_DATA_PREFIX: &str = "__lamella_data_";
+/// A local string literal with this prefix occupies its own span in the
+/// text section. The linker keeps it when a live method refers to it.
+pub const LOCAL_LITERAL_PREFIX: &str = "__lamella_literal_";
+
 /// The prefix on a per-method GC stack-map record's data symbol (`__lamella_smrec_<function symbol>`).
 /// The AOT backend emits one METHOD_SLOTS record per safepoint-bearing function; the record is
 /// code-UNreferenced (only the collector reads it at runtime), so the linker applies the INVERSE
@@ -248,9 +255,8 @@ pub const STACKMAP_STATICS_PREFIX: &str = "__lamella_smstat_";
 /// statics record's base word, carrying the region's byte size in the reference's `st_size`;
 /// `lamella-linker` lays each referenced region out in a RAM window, defines the symbol, and brackets
 /// the span with [`STATICS_START_SYMBOL`]/[`STATICS_END_SYMBOL`]. Words 0 AND 1 of every region are
-/// RESERVED (dense field slots start past them): offset 0 is the MIR-level EH-tag marker, split out
-/// to [`EH_TAG_SYMBOL`], and offset 4 is the in-flight exception MESSAGE, reached as that same
-/// symbol plus 4 rather than through a second symbol that could come to disagree with it.
+/// reserved for [`EH_TAG_SYMBOL`] and the reference that follows it. The first field starts after
+/// both words.
 pub const STATICS_BASE_PREFIX: &str = "__lamella_statics_";
 
 /// The prefix on the region symbol of one CONSTRUCTED TYPE's static fields,
@@ -270,15 +276,16 @@ pub const TYPE_STATICS_PREFIX: &str = "__lamella_typestatics_";
 /// code would keep the region's RAM.
 pub const STACKMAP_TYPE_STATICS_PREFIX: &str = "__lamella_smtype_";
 
-/// The ONE VES-global in-flight exception word, shared by EVERY assembly's throw/catch lowering
-/// (`__lamella_eh_tag`). Splitting it out of the per-assembly static regions is what keeps EH
-/// working across assemblies: a corlib `throw` and a program `catch` must read the SAME word, so
-/// it cannot be "row 0 of the thrower's region". `lamella-linker` defines it as the ENTRY object's
-/// region word 0 (reserved by the dense layout, and covered by that record's row-0 ManagedPtr
-/// root), falling back to the first laid region / a standalone word. **The in-flight MESSAGE is
-/// the word AFTER it**, addressed as this symbol + 4 -- one reserved pair, one symbol, so the two
-/// halves of the propagating state cannot be placed apart.
+/// Every assembly reads and writes the pending exception at the same address so that a caller
+/// can catch an exception from another assembly. The linker puts the tag at the start of the
+/// first statics region, giving the entry assembly priority. The collector traces the reference
+/// at this symbol plus four bytes. A zero tag means that no exception is pending.
 pub const EH_TAG_SYMBOL: &str = "__lamella_eh_tag";
+
+/// This local symbol of size zero marks a managed object file whose exception payload is a
+/// reference to the thrown object. A file with [`dispatch::DISPATCH_RECORDS`] alone passes a
+/// message string in that word. The linker must reject a mixture of the two formats.
+pub const EH_OBJECT_RECORD: &str = "__lamella_eh_object_v1";
 
 /// The symbol at the start of the linker-laid statics RAM span (every region plus the EH word).
 /// A boot stub zeroes `[start, end)` before calling the entry -- C# statics are zero-initialized

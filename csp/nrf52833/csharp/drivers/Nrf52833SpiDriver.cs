@@ -223,10 +223,6 @@ internal sealed class Nrf52833SpiDriver : SpiDriver
 
     static void Refuse(string why)
     {
-#if LAMELLA_CORLIB_LINKED
         throw new System.ArgumentException(why);
-#else
-        throw new System.Exception(why);
-#endif
     }
 }

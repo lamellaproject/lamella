@@ -61,9 +61,9 @@ pub use exception::{RAISED_EXCEPTIONS, exception_tag, tag_is_exact, tag_is_subty
 #[cfg(not(feature = "exceptions"))]
 pub const RAISED_EXCEPTIONS: [&[&str]; 0] = [];
 pub use interp::{
-    CodeLocation, FrameView, NamedValue, PInvokeArg, PInvokeHostFn, PendingOp, PinEventSource, Ran,
+    CodeLocation, FrameView, NamedValue, PInvokeArg, PInvokeHostFn, PinEventSource, Ran,
     Session, Slice, Status, Stop, StopReason, Threads, Vm, Watch, boot_baked, entry_args, run,
-    run_interruptible, run_method, run_serviced, set_wall_clock, take_pending_op,
+    run_interruptible, run_method, run_serviced, set_wall_clock,
     wall_clock_source,
 };
 /// The pin-change event a board's interrupt handler queues, re-exported from the crate that owns

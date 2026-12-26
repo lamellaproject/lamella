@@ -1295,17 +1295,45 @@ enum RunStop {
     Aborted(u16),
 }
 
-/// The debugged program's current `(method_id, offset)` -- the innermost frame. On the
-/// baked (`in_place`) tier the offset is the CIL BYTE offset.
+/// The program of a debug session: its threads, which run as they do without the debugger, and the
+/// one that the host is looking at.
 #[cfg(feature = "baked-image")]
-fn debug_location(session: &lamella_cil_runtime::Session) -> (u32, u32) {
-    let depth = session.depth();
-    if depth == 0 {
-        return (0, 0);
+struct Debugged {
+    threads: lamella_cil_runtime::Threads,
+    /// The thread that the last stop happened on: the host is given its stack, and a step moves it.
+    selected: u32,
+    /// The thread parked on a breakpoint already reported to the host. It steps off that when the
+    /// program goes on, so the breakpoint does not fire again at once.
+    reported: Option<u32>,
+}
+
+#[cfg(feature = "baked-image")]
+impl Debugged {
+    /// The selected thread's session. It has one at every stop, because a thread that has finished
+    /// is none that the program stops on.
+    fn session(&self) -> Option<&lamella_cil_runtime::Session> {
+        self.threads.session(self.selected)
     }
-    session
-        .frame(depth - 1)
-        .map_or((0, 0), |frame| (frame.method, frame.ip))
+
+    /// How many calls the selected thread is in.
+    fn depth(&self) -> usize {
+        self.session().map_or(0, lamella_cil_runtime::Session::depth)
+    }
+
+    /// The selected thread's current `(method_id, offset)` -- the innermost frame. On the
+    /// baked (`in_place`) tier the offset is the CIL BYTE offset.
+    fn location(&self) -> (u32, u32) {
+        self.session()
+            .and_then(|session| session.frame(session.depth().checked_sub(1)?))
+            .map_or((0, 0), |frame| (frame.method, frame.ip))
+    }
+
+    /// Selects the thread that ran last, for a stop that the host asked for while the program ran.
+    fn select_running(&mut self) {
+        if let Some(thread) = self.threads.current() {
+            self.selected = thread;
+        }
+    }
 }
 
 /// Announce that execution stopped: `reason(u8)`, `method_id(u32 LE)`, `offset(u32 LE)`, and for a
@@ -1365,10 +1393,11 @@ fn run_result_of(module: &lamella_cil_runtime::Module, vm: &Vm, value: &Option<V
 /// interpreter, THAT variant -- and only it -- would need the byte->index conversion here.
 ///
 /// Shared by the halted command loop and the mid-run poll, so setting a breakpoint WHILE the
-/// program runs behaves identically to setting one while it is stopped.
+/// program runs behaves identically to setting one while it is stopped. Every thread stops at it,
+/// one that the program starts later too.
 #[cfg(feature = "baked-image")]
-fn apply_breakpoints(session: &mut lamella_cil_runtime::Session, payload: &[u8]) {
-    session.clear_breakpoints();
+fn apply_breakpoints(program: &mut Debugged, payload: &[u8]) {
+    let mut breakpoints = Vec::new();
     let count = payload
         .get(0..2)
         .map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]) as usize);
@@ -1379,8 +1408,9 @@ fn apply_breakpoints(session: &mut lamella_cil_runtime::Session, payload: &[u8])
         };
         let method = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let offset = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        session.add_breakpoint(method, offset);
+        breakpoints.push((method, offset));
     }
+    program.threads.set_breakpoints(&breakpoints);
 }
 
 /// Appends the [`debug::val`] location descriptor of a managed pointer: `kind(u8)` + three
@@ -1783,69 +1813,11 @@ pub fn report_abort(text: &str, exit: i32, sink: &mut dyn FnMut(u8)) {
     lamella_wire::write_frame(debug::EVT_STOPPED, 0, &[&stop[..len]], sink);
 }
 
-/// Step until the call stack is no deeper than `floor`, or -- with `floor` `None` -- exactly one
-/// instruction.
-///
-/// This is the whole of step-OVER and step-OUT, and it is deliberately one predicate rather than
-/// two: over is *do not go deeper than where I am*, out is *do not stop until I am shallower*, and
-/// both are a bound on depth checked at a boundary the single-step loop already crosses.
-///
-/// **A breakpoint inside the skipped call still stops it.** A step-over that ran straight past a
-/// breakpoint the user set in the callee would be a debugger that ignores breakpoints when it feels
-/// like it, which is worse than not having step-over.
-///
-/// **The carrier is serviced on the same cadence a resume uses**, so a step-over of a call that
-/// never returns is abortable rather than a wedged board. That is not a nicety here: taking the
-/// depth predicate off the host is what makes stepping usable on a serial carrier, and it also
-/// makes the target the only thing that can end a runaway callee.
-#[cfg(feature = "baked-image")]
-fn step_to_depth(
-    transport: &mut impl Transport,
-    module: &lamella_cil_runtime::Module,
-    vm: &mut Vm,
-    session: &mut lamella_cil_runtime::Session,
-    floor: Option<usize>,
-    caps: lamella_wire::Capabilities,
-) -> Result<RunStop, TransportError> {
-    use lamella_cil_runtime::Status;
-    let mut until_service = RUN_SERVICE_STEPS;
-    loop {
-        match session.step(module, vm) {
-            Ok(Status::Done(value)) => {
-                stream_output(transport, vm)?;
-                return Ok(RunStop::Done(run_result_of(module, vm, &value)));
-            }
-            Err(trap) => {
-                stream_output(transport, vm)?;
-                return Ok(RunStop::Trap(fault(transport, vm, &format!("TRAP: {trap}"), trap.exit_code())?));
-            }
-            Ok(Status::Running | Status::Paused) => {}
-        }
-        let landed = floor.is_none_or(|floor| session.depth() <= floor && session.depth() > 0);
-        if session.is_at_breakpoint() {
-            stream_output(transport, vm)?;
-            return Ok(RunStop::Breakpoint);
-        }
-        if landed {
-            stream_output(transport, vm)?;
-            return Ok(RunStop::Stepped);
-        }
-        until_service -= 1;
-        if until_service == 0 {
-            until_service = RUN_SERVICE_STEPS;
-            stream_output(transport, vm)?;
-            if let Some(stop) = service_wire(transport, session, caps)? {
-                return Ok(stop);
-            }
-        }
-    }
-}
-
 /// Report one stop to the host, and say whether the debug session CONTINUES.
 ///
 /// One place rather than one per command, because every stop answers the same three questions --
 /// which reason, whether a result tail belongs on it, and whether anything is left to resume -- and
-/// three copies of that would gain their next case in one of them. `at_reported_breakpoint` is the
+/// three copies of that would gain their next case in one of them. [`Debugged::reported`] is the
 /// parked state the next resume steps off first, so it is settled here beside the reason that sets
 /// it.
 #[cfg(feature = "baked-image")]
@@ -1853,22 +1825,22 @@ fn report_stop(
     transport: &mut impl Transport,
     seq: u16,
     stop: RunStop,
-    session: &lamella_cil_runtime::Session,
-    at_reported_breakpoint: &mut bool,
+    program: &mut Debugged,
 ) -> Result<bool, TransportError> {
     use debug::reason;
-    *at_reported_breakpoint = matches!(stop, RunStop::Breakpoint);
+    program.reported = matches!(stop, RunStop::Breakpoint).then_some(program.selected);
+    let location = program.location();
     match stop {
         RunStop::Stepped => {
-            send_stopped(transport, seq, reason::STEP, debug_location(session), None)?;
+            send_stopped(transport, seq, reason::STEP, location, None)?;
             Ok(true)
         }
         RunStop::Breakpoint => {
-            send_stopped(transport, seq, reason::BREAKPOINT, debug_location(session), None)?;
+            send_stopped(transport, seq, reason::BREAKPOINT, location, None)?;
             Ok(true)
         }
         RunStop::Paused => {
-            send_stopped(transport, seq, reason::PAUSED, debug_location(session), None)?;
+            send_stopped(transport, seq, reason::PAUSED, location, None)?;
             Ok(true)
         }
         RunStop::Done(result) => {
@@ -1880,19 +1852,41 @@ fn report_stop(
             Ok(false)
         }
         RunStop::Aborted(abort_seq) => {
-            send_stopped(transport, abort_seq, reason::ABORTED, debug_location(session), None)?;
+            send_stopped(transport, abort_seq, reason::ABORTED, location, None)?;
             Ok(false)
         }
         RunStop::Detached => Ok(false),
     }
 }
 
-/// Run until a breakpoint, completion, a trap, or a [`debug::DBG_PAUSE`]: bounded bursts
-/// of steps with a wire poll between bursts, so a running target stays pause-able.
+/// A step's end: the selected thread has run an instruction, and its call stack is no deeper than
+/// `floor`; without one, that instruction alone.
+///
+/// This is the whole of step-OVER and step-OUT, and it is deliberately one predicate rather than
+/// two: over is *do not go deeper than where I am*, out is *do not stop until I am shallower*, and
+/// both are a bound on depth checked at a boundary the single step already crosses.
+#[cfg(feature = "baked-image")]
+#[derive(Clone, Copy)]
+struct StepEnd {
+    floor: Option<usize>,
+}
+
+/// Runs the program until `step` is done, or without one until a breakpoint, completion, a trap, or
+/// a [`debug::DBG_PAUSE`], in slices with a wire poll between them, so a running target stays
+/// pause-able.
 /// A mid-run `HELLO` is answered with `caps` and the program KEEPS RUNNING; a mid-run
 /// [`debug::ABORT`] ends it, and a mid-run detach is acked and ends the session. Without those, a
 /// resume over a non-terminating program would leave the Lamella Link permanently deaf on every
-/// carrier.
+/// carrier, and so would a step over a call that never returns.
+///
+/// **The threads run as they do without the debugger** ([`lamella_cil_runtime::Threads::debug_run`]):
+/// a started thread runs, a wait ends when what it waits for happens, a pin-change callback is
+/// called, and while a step moves one thread the others run, as on .NET. A program whose threads are
+/// all blocked has not ended either: it waits here until the host ends it.
+///
+/// **A breakpoint inside a call that a step skips still stops it**, on whichever thread reaches it. A
+/// step-over that ran straight past a breakpoint the user set in the callee would be a debugger that
+/// ignores breakpoints when it feels like it, which is worse than not having step-over.
 ///
 /// Console output is streamed as it appears ([`debug::EVT_OUTPUT`]) rather than only in the
 /// terminal frame, so a long-running program is visible while it runs.
@@ -1901,102 +1895,81 @@ fn run_until_stop(
     transport: &mut impl Transport,
     module: &lamella_cil_runtime::Module,
     vm: &mut Vm,
-    session: &mut lamella_cil_runtime::Session,
+    program: &mut Debugged,
+    mut step: Option<StepEnd>,
     caps: lamella_wire::Capabilities,
 ) -> Result<RunStop, TransportError> {
-    use lamella_cil_runtime::{PendingOp, Status};
+    use lamella_cil_runtime::{Slice, Watch};
+    if let Some(thread) = program.reported.take() {
+        program.threads.step_off(thread);
+    }
+    let mut until_service = RUN_SERVICE_STEPS;
     loop {
-        for _ in 0..RUN_SERVICE_STEPS {
-            match session.step(module, vm) {
-                Ok(Status::Done(value)) => {
-                    stream_output(transport, vm)?;
-                    return Ok(RunStop::Done(run_result_of(module, vm, &value)));
-                }
-                Err(trap) => {
-                    stream_output(transport, vm)?;
-                    return Ok(RunStop::Trap(fault(
-                        transport,
-                        vm,
-                        &format!("TRAP: {trap}"),
-                        trap.exit_code(),
-                    )?));
-                }
-                Ok(Status::Running | Status::Paused) => {
-                    if session.is_at_breakpoint() {
+        let watch = Watch { step: step.map(|_| program.selected), budget: RUN_SERVICE_STEPS, until: vm.now_millis() };
+        let slice = program.threads.debug_run(module, vm, &watch);
+        if let (Ok(Slice::Stepped(thread)), Some(StepEnd { floor })) = (&slice, step) {
+            match program.threads.session(*thread) {
+                None => step = None,
+                Some(session) => {
+                    let landed = floor.is_none_or(|floor| session.depth() <= floor);
+                    let stop = if !program.threads.is_waiting(*thread) && session.is_at_breakpoint() {
+                        Some(RunStop::Breakpoint)
+                    } else {
+                        landed.then_some(RunStop::Stepped)
+                    };
+                    if let Some(stop) = stop {
                         stream_output(transport, vm)?;
-                        return Ok(RunStop::Breakpoint);
-                    }
-                }
-            }
-            match lamella_cil_runtime::take_pending_op(vm) {
-                PendingOp::None | PendingOp::Yield => {}
-                PendingOp::SleepUntil(deadline) => {
-                    stream_output(transport, vm)?;
-                    if let Some(stop) = wait_until(transport, vm, session, deadline, caps)? {
                         return Ok(stop);
                     }
                 }
-                PendingOp::NeedsScheduler(what) => {
-                    stream_output(transport, vm)?;
-                    return Ok(RunStop::Trap(fault(
-                        transport,
-                        vm,
-                        &format!(
-                            "{what} needs the scheduler, which a debug session does not run: \
-                             attach steps ONE thread. Deploy it and EXEC it to use threads."
-                        ),
-                        lamella_cil_runtime::exit_code::FATAL_STOP,
-                    )?));
-                }
+            }
+            until_service -= 1;
+            if until_service > 0 {
+                continue;
             }
         }
+        until_service = RUN_SERVICE_STEPS;
         stream_output(transport, vm)?;
-        if let Some(stop) = service_wire(transport, session, caps)? {
+        match slice {
+            Ok(Slice::Running | Slice::Waiting | Slice::Stepped(_)) => {}
+            Ok(Slice::Breakpoint(thread)) => {
+                program.selected = thread;
+                return Ok(RunStop::Breakpoint);
+            }
+            Ok(Slice::Finished(value)) => return Ok(RunStop::Done(run_result_of(module, vm, &value))),
+            Err(trap) => {
+                return Ok(RunStop::Trap(fault(transport, vm, &format!("TRAP: {trap}"), trap.exit_code())?));
+            }
+        }
+        if let Some(stop) = service_wire(transport, program, caps)? {
             return Ok(stop);
         }
     }
 }
 
-/// Hold the session until `deadline` (monotonic ms), keeping the carrier serviced.
+/// One pass of the mid-run wire contract: a `DBG_PAUSE` stops, an `ABORT` ends the run, a `HELLO` is
+/// answered while the program keeps running, a `DBG_DETACH` acks and ends, breakpoints may be edited
+/// without pausing first, and anything else is dropped. `None` = keep running.
 ///
-/// A sleeping program executes no instructions, so the burst loop's poll never comes round: without
-/// this the target would stop answering for the length of the sleep, and a host could neither pause
-/// it nor take it back. `None` means the deadline arrived; a `Some` is the host ending the run.
-///
-/// It spins on the clock rather than asking the board to sleep, which keeps the poll continuous --
-/// there is nothing else for this tier to run while one thread waits.
-#[cfg(feature = "baked-image")]
-fn wait_until(
-    transport: &mut impl Transport,
-    vm: &mut Vm,
-    session: &mut lamella_cil_runtime::Session,
-    deadline: u64,
-    caps: lamella_wire::Capabilities,
-) -> Result<Option<RunStop>, TransportError> {
-    while vm.now_millis().is_some_and(|now| now < deadline) {
-        if let Some(stop) = service_wire(transport, session, caps)? {
-            return Ok(Some(stop));
-        }
-    }
-    Ok(None)
-}
-
-/// One pass of the mid-run wire contract, shared by the burst loop and the sleep wait so the two
-/// cannot drift: a `DBG_PAUSE` stops, an `ABORT` ends the run, a `HELLO` is answered while the
-/// program keeps running, a `DBG_DETACH` acks and ends, breakpoints may be edited without pausing
-/// first, and anything else is dropped. `None` = keep running.
+/// A stop that the host asks for here is on the thread that ran last.
 #[cfg(feature = "baked-image")]
 fn service_wire(
     transport: &mut impl Transport,
-    session: &mut lamella_cil_runtime::Session,
+    program: &mut Debugged,
     caps: lamella_wire::Capabilities,
 ) -> Result<Option<RunStop>, TransportError> {
     let Some(frame) = transport.poll()? else {
         return Ok(None);
     };
     match frame.msg_type {
-        debug::DBG_PAUSE => return Ok(Some(RunStop::Paused)),
-        debug::ABORT => return Ok(Some(RunStop::Aborted(frame.seq))),
+        debug::DBG_PAUSE => {
+            program.select_running();
+            return Ok(Some(RunStop::Paused));
+        }
+        debug::ABORT => {
+            program.select_running();
+            return Ok(Some(RunStop::Aborted(frame.seq)));
+        }
         lamella_wire::msg::HELLO => {
             hello_reply_caps(transport, &frame, caps)?;
         }
@@ -2005,7 +1978,7 @@ fn service_wire(
             return Ok(Some(RunStop::Detached));
         }
         debug::DBG_BREAK => {
-            apply_breakpoints(session, &frame.payload);
+            apply_breakpoints(program, &frame.payload);
             transport.send(debug::DBG_ACK, frame.seq, &[])?;
         }
         _ => {}
@@ -2050,7 +2023,6 @@ pub fn run_debug_session_static(
     configure: &mut dyn FnMut(&mut Vm),
 ) -> Result<(), TransportError> {
     use debug::reason;
-    use lamella_cil_runtime::Session;
 
     let (module, entry) = match load_deployed(image, corlib) {
         Ok(booted) => booted,
@@ -2066,13 +2038,12 @@ pub fn run_debug_session_static(
         }
     };
     let args = lamella_cil_runtime::entry_args(&module, &mut vm, entry);
-    let mut session = match Session::new(&module, entry, args) {
-        Ok(session) => session,
+    let mut program = match lamella_cil_runtime::Threads::new(&module, entry, args) {
+        Ok(threads) => Debugged { threads, selected: 0, reported: None },
         Err(trap) => return fault_stop(transport, image_seq, &format!("session: {trap}"), trap.exit_code()),
     };
-    let mut at_reported_breakpoint = false;
     stream_output(transport, &mut vm)?;
-    send_stopped(transport, image_seq, reason::ENTRY, debug_location(&session), None)?;
+    send_stopped(transport, image_seq, reason::ENTRY, program.location(), None)?;
 
     loop {
         let Some(frame) = transport.poll()? else {
@@ -2082,61 +2053,54 @@ pub fn run_debug_session_static(
             debug::DBG_STEP => {
                 let mode = frame.payload.first().copied().unwrap_or(debug::step_mode::IN);
                 let floor = match mode {
-                    debug::step_mode::OVER => Some(session.depth()),
-                    debug::step_mode::OUT => Some(session.depth().saturating_sub(1)),
+                    debug::step_mode::OVER => Some(program.depth()),
+                    debug::step_mode::OUT => Some(program.depth().saturating_sub(1)),
                     _ => None,
                 };
-                let stop =
-                    step_to_depth(transport, &module, &mut vm, &mut session, floor, caps)?;
-                if !report_stop(transport, frame.seq, stop, &session, &mut at_reported_breakpoint)? {
+                let step = Some(StepEnd { floor });
+                let stop = run_until_stop(transport, &module, &mut vm, &mut program, step, caps)?;
+                if !report_stop(transport, frame.seq, stop, &mut program)? {
                     return Ok(());
                 }
             }
             debug::DBG_RESUME => {
-                if at_reported_breakpoint {
-                    let stepped =
-                        step_to_depth(transport, &module, &mut vm, &mut session, None, caps)?;
-                    if !matches!(stepped, RunStop::Stepped) {
-                        if !report_stop(transport, frame.seq, stepped, &session, &mut at_reported_breakpoint)? {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    at_reported_breakpoint = false;
-                }
-                let stop = run_until_stop(transport, &module, &mut vm, &mut session, caps)?;
-                if !report_stop(transport, frame.seq, stop, &session, &mut at_reported_breakpoint)? {
+                let stop = run_until_stop(transport, &module, &mut vm, &mut program, None, caps)?;
+                if !report_stop(transport, frame.seq, stop, &mut program)? {
                     return Ok(());
                 }
             }
             debug::DBG_BREAK => {
-                apply_breakpoints(&mut session, &frame.payload);
+                apply_breakpoints(&mut program, &frame.payload);
                 transport.send(debug::DBG_ACK, frame.seq, &[])?;
             }
             debug::DBG_STACK => {
-                let depth = session.depth();
+                let depth = program.depth();
                 let mut payload = Vec::with_capacity(2 + depth * 8);
                 payload.extend_from_slice(&(depth as u16).to_le_bytes());
                 for index in (0..depth).rev() {
-                    let (method, offset) =
-                        session.frame(index).map_or((0, 0), |frame| (frame.method, frame.ip));
+                    let (method, offset) = program
+                        .session()
+                        .and_then(|session| session.frame(index))
+                        .map_or((0, 0), |frame| (frame.method, frame.ip));
                     payload.extend_from_slice(&method.to_le_bytes());
                     payload.extend_from_slice(&offset.to_le_bytes());
                 }
                 transport.send(debug::DBG_FRAMES, frame.seq, &payload)?;
             }
             debug::DBG_LOCALS => {
-                let payload =
-                    locals_reply(&session, &vm, &module, &frame.payload, string_values_now());
+                let payload = program.session().map_or_else(Vec::new, |session| {
+                    locals_reply(session, &vm, &module, &frame.payload, string_values_now())
+                });
                 transport.send(debug::DBG_VARS, frame.seq, &payload)?;
             }
             debug::DBG_EXPAND => {
-                let payload =
-                    expand_reply(&session, &vm, &module, &frame.payload, string_values_now());
+                let payload = program.session().map_or_else(Vec::new, |session| {
+                    expand_reply(session, &vm, &module, &frame.payload, string_values_now())
+                });
                 transport.send(debug::DBG_CHILDREN, frame.seq, &payload)?;
             }
             debug::DBG_PAUSE => {
-                send_stopped(transport, frame.seq, reason::PAUSED, debug_location(&session), None)?;
+                send_stopped(transport, frame.seq, reason::PAUSED, program.location(), None)?;
             }
             debug::ABORT => {
                 stream_output(transport, &mut vm)?;
@@ -2144,12 +2108,12 @@ pub fn run_debug_session_static(
                     transport,
                     frame.seq,
                     reason::ABORTED,
-                    debug_location(&session),
+                    program.location(),
                     None,
                 );
             }
             exec::EXEC_STATUS => {
-                send_stopped(transport, frame.seq, reason::PAUSED, debug_location(&session), None)?;
+                send_stopped(transport, frame.seq, reason::PAUSED, program.location(), None)?;
             }
             load::LOAD_PE | load::LOAD_IMAGE | load::LOAD_BUNDLE | load::LOAD_CLEAR => {
                 let payload = lamella_wire::error::unknown_message_type(frame.msg_type);

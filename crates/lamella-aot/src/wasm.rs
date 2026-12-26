@@ -217,6 +217,7 @@ fn lower_module_inner(
         &mut program,
         (STATIC_BASE as u32 + region).next_multiple_of(8),
     )?;
+    let (constants, constants_end) = layout_constant_bytes(&mut program, strings.heap_base as u32);
 
     for func in &program {
         if let Err(errors) = lamella_ir::verify(func) {
@@ -233,7 +234,7 @@ fn lower_module_inner(
         &program,
         descriptors,
         string_handle,
-        strings.heap_base as u32,
+        constants_end,
         import_count,
     );
     patch_string_headers(
@@ -318,6 +319,7 @@ fn lower_module_inner(
     }
     let has_memory = uses_stack
         || !strings.segments.is_empty()
+        || !constants.is_empty()
         || !desc_segments.is_empty()
         || bodies
             .iter()
@@ -332,7 +334,7 @@ fn lower_module_inner(
         if uses_stack {
             module.add_global(ValType::I32, true, i64::from(heap_base));
         }
-        for (offset, blob) in strings.segments {
+        for (offset, blob) in strings.segments.into_iter().chain(constants) {
             module.add_data(offset, blob);
         }
         for (offset, blob) in desc_segments {
@@ -560,6 +562,30 @@ fn layout_strings(program: &mut [Function], base: u32) -> Result<StringLayout, L
         segments,
         heap_base: i64::from(next.next_multiple_of(8)),
     })
+}
+
+/// Lays the bytes of each `DataAddr` in a read-only segment from `base` on, each content once and at a multiple of eight, and makes the
+/// instruction a constant, their address. The result is the segments and the first multiple of eight past them.
+fn layout_constant_bytes(program: &mut [Function], base: u32) -> (Vec<(u32, Vec<u8>)>, u32) {
+    let mut segments: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut next = base;
+    for func in program.iter_mut() {
+        for (result, inst) in func.blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            let Inst::DataAddr { bytes } = inst else { continue };
+            let address = match segments.iter().find(|(_, laid)| laid.as_slice() == bytes.as_ref()) {
+                Some((address, _)) => *address,
+                None => {
+                    segments.push((next, bytes.to_vec()));
+                    let address = next;
+                    next = (next + bytes.len() as u32).next_multiple_of(8);
+                    address
+                }
+            };
+            let ty = func.value_types[result.index()];
+            *inst = Inst::ConstInt { ty, value: i64::from(address) };
+        }
+    }
+    (segments, next)
 }
 
 /// Writes `desc` into the reserved header word of every literal segment [`layout_strings`] laid.
@@ -4165,6 +4191,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -4238,6 +4265,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -4299,6 +4327,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -4312,6 +4341,7 @@ mod tests {
                 pointee: None,
                 reflection_kind: 0,
                 exported: true,
+                finalizer_slot: None,
                 laid_by_owner: false,
                 full_name: None,
             },
@@ -4389,6 +4419,7 @@ mod tests {
             pointee: None,
             reflection_kind: 0,
             exported: true,
+            finalizer_slot: None,
             laid_by_owner: false,
             full_name: None,
         }];
@@ -5192,6 +5223,29 @@ mod tests {
             string_desc,
             "and so does the array's element word -- ONE identity, reached two ways"
         );
+    }
+
+    /// CONSTANT BYTES ARE LAID ONCE FOR EACH CONTENT, at a multiple of eight, and an instruction that takes their address becomes that number.
+    #[test]
+    fn constant_bytes_are_laid_once_and_their_address_is_a_constant() {
+        let taking = |contents: &[&[u8]]| Function {
+            params: Vec::new(),
+            ret: None,
+            entry: BlockId(0),
+            value_types: alloc::vec![MirType::ManagedPtr; contents.len()],
+            blocks: alloc::vec![BasicBlock {
+                params: Vec::new(),
+                insts: contents.iter().enumerate().map(|(i, &bytes)| (ValueId(i as u32), Inst::DataAddr { bytes: bytes.into() })).collect(),
+                terminator: Some(Terminator::Return(None)),
+            }],
+        };
+        let mut program = alloc::vec![taking(&[b"three", b"seven bytes"]), taking(&[b"seven bytes"])];
+        let (segments, end) = layout_constant_bytes(&mut program, 64);
+        assert_eq!(segments, [(64, b"three".to_vec()), (72, b"seven bytes".to_vec())]);
+        assert_eq!(end, 88);
+        let addresses: Vec<_> = program.iter().flat_map(|f| &f.blocks[0].insts).map(|(_, inst)| inst.clone()).collect();
+        let at = |value| Inst::ConstInt { ty: MirType::ManagedPtr, value };
+        assert_eq!(addresses, [at(64), at(72), at(72)]);
     }
 
     /// The literal's `ObjectRef` points PAST its header, at the length word -- so `String.Length`,

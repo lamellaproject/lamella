@@ -1837,6 +1837,9 @@ impl Binder {
             _ => None,
         };
         let (collection, get_enumerator) = self.foreach_collection(collection, span)?;
+        if self.check_unreferenced_enumerator(&collection.ty, &get_enumerator.return_type, collection_span) {
+            return None;
+        }
         let collection = self.prepare_enumerable(collection, &get_enumerator, collection_span);
         let enumerator_type = get_enumerator.return_type.clone();
         // Lookup includes inherited interface members, including IEnumerator's members on
@@ -1940,7 +1943,7 @@ impl Binder {
             span,
         };
 
-        let loop_stmt = match self.dispose_enumerator(enumerator_ref(), span, statement_span) {
+        let loop_stmt = match self.dispose_enumerator(enumerator_ref(), span, statement_span, collection_span) {
             Some(finally) => BoundStmt {
                 kind: BoundStmtKind::Try {
                     body: Box::new(while_stmt),
@@ -1964,11 +1967,23 @@ impl Binder {
         enumerator: BoundExpr,
         span: Span,
         statement_span: Span,
+        collection_span: Span,
     ) -> Option<BoundStmt> {
         if self.type_is_by_ref_like(&enumerator.ty) {
-            // The interface test would box a by-ref-like enumerator.
             self.gate_iterator_ref_or_unsafe(statement_span);
-            return None;
+            self.gate_async_ref_local(statement_span);
+            // The interface test would box a ref struct. C# 8 calls its own Dispose method, on the
+            // local that MoveNext uses (C# 8.0 proposal, "pattern-based using" and "using
+            // declarations", pattern-based using). One without such a method is not disposed.
+            let call = self.bind_dispose_pattern(enumerator)?;
+            self.gate_feature(Feature::PatternBasedDisposal, collection_span);
+            return Some(BoundStmt {
+                kind: BoundStmtKind::Block(alloc::vec![BoundStmt {
+                    kind: BoundStmtKind::Expression(call),
+                    span,
+                }]),
+                span: Span::HIDDEN,
+            });
         }
         let idisposable = TypeSymbol::Named([Box::from("System"), Box::from("IDisposable")].into());
         let dispose = self.resolve_instance_method(&idisposable, "Dispose", span)?;
@@ -2080,7 +2095,8 @@ impl Binder {
 
     /// A resource must convert implicitly to `IDisposable` (ECMA-334 fourth edition 15.13;
     /// seventh edition 13.14). Nullable boxing uses the payload's interfaces (11.3.1).
-    /// C# 8 also permits a ref struct with an accessible instance `void Dispose()` pattern.
+    /// C# 8 also permits a ref struct with an accessible instance `void Dispose()` pattern, and an
+    /// earlier version draws its version error for it.
     /// A missing base or interface prevents a definitive conversion error.
     fn check_disposable(&mut self, ty: &TypeSymbol, span: Span) {
         if ty.is_error() {
@@ -2092,10 +2108,8 @@ impl Binder {
         if self.satisfies_named_constraint(resource, &disposable) {
             return;
         }
-        if self.language_version() >= LanguageVersion::CSharp8
-            && self.type_is_by_ref_like(resource)
-            && self.resolve_dispose_pattern(resource).is_some()
-        {
+        if self.type_is_by_ref_like(resource) && self.resolve_dispose_pattern(resource).is_some() {
+            self.gate_feature(Feature::PatternBasedDisposal, span);
             return;
         }
         if !self.has_complete_type_hierarchy(resource) {
@@ -2110,9 +2124,11 @@ impl Binder {
     }
 
     // A closure can observe changes that Dispose makes to a value resource.
-    // C# 3 and 4 dispose of a boxed copy (C# 3.0 spec, 8.13, The using
-    // statement, and 6.1.7, Boxing conversions). C# 2 and C# 5 require an
-    // unboxed call (ECMA-334 4th ed 15.13 and 5th ed 13.14, The using statement).
+    // C# 3 and 4 call Dispose through IDisposable (C# 3.0 spec, 8.13, and
+    // C# 4.0 spec, 8.13, The using statement). The conversion boxes a copy
+    // (C# 3.0 spec, 6.1.7, and C# 4.0 spec, 6.1.7, Boxing conversions).
+    // C# 2 and C# 5 require an unboxed call (ECMA-334 4th ed 15.13 and
+    // 5th ed 13.14, The using statement).
     fn using_dispose_receiver(
         &self,
         resource: BoundExpr,
@@ -2152,6 +2168,9 @@ impl Binder {
                     _ => TypeSymbol::Error,
                 };
                 // Every declarator shares the type, so admission is checked once.
+                if self.is_implicitly_typed(ty) {
+                    self.check_static_local(ty, &resource_ty);
+                }
                 self.check_disposable(&resource_ty, ty.span);
                 let mut first = Some(first);
                 for declarator in declarators {
@@ -2173,6 +2192,9 @@ impl Binder {
                     DiagnosticKind::UsingRequiresDisposable { ty: "anonymous method".into() }
                 });
                 self.check_disposable(&bound.ty, span);
+                if self.type_is_by_ref_like(&bound.ty) {
+                    self.gate_async_ref_local(span);
+                }
                 let resource_ty = if matches!(bound.ty, TypeSymbol::Special(SpecialType::Null)) {
                     TypeSymbol::Special(SpecialType::Object)
                 } else {
@@ -2480,7 +2502,7 @@ impl Binder {
                 let kind = self.with_for_declarators(declarators, |binder| {
                     binder.bind_local(ty, declarators)
                 });
-                if self.language_version() < LanguageVersion::CSharp8
+                if (self.language_version() < LanguageVersion::CSharp8 || self.is_implicitly_typed(ty))
                     && let BoundStmtKind::Local { ty: declared, .. } = &kind
                 {
                     self.check_static_local(ty, declared);
@@ -2547,12 +2569,14 @@ impl Binder {
     /// A local declaration cannot name a static class as its type
     /// (ECMA-334 4th ed 17.1.1.3, Static classes). Check the written type
     /// once even when several variables share it.
-    fn check_static_local(&mut self, written: &TypeRef, declared: &TypeSymbol) {
+    pub(crate) fn check_static_local(&mut self, written: &TypeRef, declared: &TypeSymbol) {
         let (written, declared) = match (&written.kind, declared) {
             (TypeRefKind::ByRef { referent, .. }, TypeSymbol::ByRef(ty)) => (&**referent, &**ty),
             _ => (written, declared),
         };
-        if self.is_static_class(declared) && !self.is_implicitly_typed(written) {
+        if self.is_static_class(declared)
+            && (self.language_version() >= LanguageVersion::CSharp8 || !self.is_implicitly_typed(written))
+        {
             self.report(Diagnostic::new(
                 DiagnosticKind::StaticPatternType(self.short_type_display(declared)),
                 written.span,
