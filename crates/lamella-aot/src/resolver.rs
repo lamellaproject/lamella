@@ -387,23 +387,7 @@ pub(crate) fn qualified_type_name(namespace: &str, name: &str) -> alloc::boxed::
 /// namespace and name alone give only `Inner`. `None` for a token that names no type, and for a
 /// nesting cycle, which only malformed metadata can hold.
 pub(crate) fn dotnet_type_name(assembly: &Assembly<'_>, token: Token) -> Option<alloc::boxed::Box<str>> {
-    let own = assembly.type_token_name(token)?;
-    let mut names = alloc::vec![own.name];
-    let mut namespace = own.namespace;
-    let mut seen = alloc::vec![token];
-    let mut current = assembly.enclosing_token(token);
-    while let Some(outer) = current {
-        if seen.contains(&outer) {
-            return None;
-        }
-        seen.push(outer);
-        let outer_name = assembly.type_token_name(outer)?;
-        names.push(outer_name.name);
-        namespace = outer_name.namespace;
-        current = assembly.enclosing_token(outer);
-    }
-    names.reverse();
-    Some(qualified_type_name(namespace, &names.join("+")))
+    assembly.type_full_name(token).map(String::into_boxed_str)
 }
 
 /// The type `token` names, as the keys of a dispatch table and the names of interfaces compare it: its full name with the types around it,
@@ -530,8 +514,6 @@ pub struct MetadataResolver<'a> {
     reference_owner: Option<ReferenceOwner>,
     /// [`Self::library_exceptions`], once a clause has asked.
     library_exceptions: OnceCell<Vec<LibraryException>>,
-    /// [`Self::numbering_plan`] for the code of a library, once a table has asked.
-    owner_plan: OnceCell<crate::generics::MonoPlan>,
 }
 
 /// A constructed exception type that a library's own code makes ([`MetadataResolver::library_exceptions`]).
@@ -796,7 +778,6 @@ impl<'a> MetadataResolver<'a> {
             generic_type_init_thunks: Vec::new(),
             reference_owner: None,
             library_exceptions: OnceCell::new(),
-            owner_plan: OnceCell::new(),
         }
     }
 
@@ -894,7 +875,6 @@ impl<'a> MetadataResolver<'a> {
             generic_type_init_thunks: self.generic_type_init_thunks.clone(),
             reference_owner: Some(reference_owner),
             library_exceptions: self.library_exceptions.clone(),
-            owner_plan: OnceCell::new(),
         })
     }
 
@@ -1225,6 +1205,27 @@ impl<'a> MetadataResolver<'a> {
             )),
             None => Some(CallTarget::Internal(self.function_index(rid).unwrap_or(rid))),
         }
+    }
+
+    /// Where a call to the array method at `token` goes when nothing it copies or stores is converted
+    /// ([`crate::as_stored`]). `None` where the class library does not declare the method, or has no other for it.
+    fn target_as_stored(&self, token: Token) -> Option<CallTarget> {
+        let (_, owner, declaring) = self.method_home(self.assembly, token)?;
+        if !owner.is_core_library() {
+            return None;
+        }
+        let method = self.method_owners.resolve_method(token)?;
+        let row = crate::as_stored::counterpart(&declaring, method.name?, method.signature.as_ref()?.parameters.len())?;
+        if core::ptr::eq(owner, self.assembly) {
+            return self.own_call_target(row);
+        }
+        Some(CallTarget::External(generic_body_symbol(owner, row)?.into()))
+    }
+
+    /// Sends each call in `body`, the body of `method`, that cannot convert an array element past the code that converts.
+    pub(crate) fn mark_calls_as_stored(&self, method: &lamella_metadata::Method<'_>, body: &mut lamella_cil::MethodBodyImage) {
+        let reaches = |token| self.resolve(&Operand::Token(token)).is_some();
+        crate::as_stored::mark(self.assembly, method, body, &reaches);
     }
 
     /// A call on a generic INSTANTIATION resolved to the monomorphized body's function index, or
@@ -1877,7 +1878,7 @@ impl<'a> MetadataResolver<'a> {
     /// type axis substitutes with the TypeSpec's: a generic definition's signature returns `!!0`,
     /// and typing the call from that gives every instantiation the same answer.
     fn monomorphized_method_call(&self, token: Token) -> Option<CallInfo> {
-        if self.mono.is_empty() || token.table() != table::METHOD_SPEC {
+        if token.table() != table::METHOD_SPEC {
             return None;
         }
         if self.reference_owner.is_some() {
@@ -1993,8 +1994,11 @@ impl<'a> MetadataResolver<'a> {
     ///   numbering this build invented would index past the end of a real object's table.
     /// * **A call the plan did not bind**, which is every shape that `MonoPlan`'s documentation says it
     ///   does not cover.
-    /// * **A method of a constructed type, in a library.** The program that links the library lays a table of its own for `Box<int>` and for
-    ///   each of its classes below it, and those have no slot and no tag for a call that only the library makes.
+    ///
+    /// # A call in a library
+    ///
+    /// The program that links the library lays tables of its own, for its classes and for the constructed types that both use. Its plan has the
+    /// library's calls ([`MonoPlan::library`](crate::generics::MonoPlan::library)), so those tables have a place for each, and the bodies.
     ///
     /// # A method of a constructed type
     ///
@@ -2012,9 +2016,6 @@ impl<'a> MetadataResolver<'a> {
             return None;
         }
         let (type_def, method, constructed) = self.generic_declaration(token)?;
-        if constructed.is_some() && self.linked_library {
-            return None;
-        }
         let name = method.name()?;
         let signature = decodable_signature(&method)?;
         let arguments = self.close_arguments(self.assembly.method_spec_instantiation(token)?)?;
@@ -2265,7 +2266,6 @@ impl<'a> MetadataResolver<'a> {
             generic_type_init_thunks: Vec::new(),
             reference_owner: None,
             library_exceptions: OnceCell::new(),
-            owner_plan: OnceCell::new(),
         }
     }
 
@@ -2546,7 +2546,7 @@ impl<'a> MetadataResolver<'a> {
                         Some((spelled, arguments)) => {
                             self.referenced_instantiation_slots(reference, ref_td, &spelled, &arguments)
                         }
-                        None => reference_vtable_slots(&self.references, reference, ref_td),
+                        None => reference_vtable_slots(&self.references, &self.mono, reference, ref_td),
                     };
                     read_in_the_class_below(&mut slots, &key_arguments(self.assembly, base, &[]));
                 }
@@ -2567,6 +2567,23 @@ impl<'a> MetadataResolver<'a> {
                 let filled = (self.assembly, rid);
                 let newslot = method.flags() & 0x0100 != 0;
                 let bodies = Self::slots_for(self.assembly, || self.numbering_plan(), &method, constructed.as_deref());
+                // A library's table has a place for each list of type arguments that the library calls the method with. This module can lack
+                // a name for one of the types, and then it has no body for that place. The class overrides the method, so the library's body
+                // must not stay there. The method's open row stands in its place, which is a trap.
+                if !newslot {
+                    let unwritten = |slot: &VSlot<'a>| {
+                        slot.name == name && !slot.at.is_empty() && slot.returns == returns && !bodies.iter().any(|(at, _)| *at == slot.at)
+                    };
+                    let lists: alloc::collections::BTreeSet<String> = slots.iter().filter(|slot| unwritten(slot)).map(|slot| slot.at.clone()).collect();
+                    for at in lists {
+                        let key = alloc::format!("{of_the_method}{at}");
+                        if let Some(index) = lamella_metadata::overridden_slot(&slots, |slot| unwritten(slot) && slot.key == key) {
+                            slots[index].impl_ = SlotImpl::Rid(rid);
+                            slots[index].filled = filled;
+                            slots[index].own.push(filled);
+                        }
+                    }
+                }
                 for (at, impl_) in bodies {
                     let key = alloc::format!("{of_the_method}{at}");
                     let impl_ = self.instantiated_slot_impl(link.through.as_deref(), &method, impl_);
@@ -2606,10 +2623,18 @@ impl<'a> MetadataResolver<'a> {
     /// The plan that says how many places a virtual generic method of this assembly has in a table. In the code of a library that this build
     /// compiles, that is the plan of the library's own build: the tables have its numbers ([`reference_vtable_slots`]).
     fn numbering_plan(&self) -> &crate::generics::MonoPlan {
-        if self.reference_owner.is_none() {
-            return &self.mono;
+        let of_the_library = self.reference_owner.as_ref().and_then(|owner| self.mono.library(usize::from(owner.ordinal)));
+        of_the_library.unwrap_or(&self.mono)
+    }
+
+    /// The plan of `assembly`, this module or a library that it references, as the assembly's own build makes it. It says which lists of type
+    /// arguments the assembly calls its virtual generic methods with. `None` for a library without such a method in it and below it.
+    fn plan_of(&self, assembly: &Assembly<'_>) -> Option<&crate::generics::MonoPlan> {
+        if core::ptr::eq(assembly, self.assembly) {
+            return Some(self.numbering_plan());
         }
-        self.owner_plan.get_or_init(|| plan_of_its_own_build(&self.references, self.assembly))
+        let position = self.references.iter().position(|reference| core::ptr::eq(*reference, assembly))?;
+        self.mono.library(position)
     }
 
     /// The canonical spelling of the constructed type at `link`, a class of this assembly in a chain of base classes, or `None`
@@ -2639,7 +2664,7 @@ impl<'a> MetadataResolver<'a> {
         if core::ptr::eq(class.assembly, self.assembly) {
             self.vtable_methods(class.type_def)
         } else {
-            reference_vtable_slots(&self.references, class.assembly, class.type_def)
+            reference_vtable_slots(&self.references, &self.mono, class.assembly, class.type_def)
         }
     }
 
@@ -2842,7 +2867,7 @@ impl<'a> MetadataResolver<'a> {
         let reference = *self.references.get(ordinal)?;
         let type_def = reference.type_def(token & 0x00ff_ffff)?;
         let key = param_key(reference, 0, &[]);
-        reference_vtable_slots(&self.references, reference, type_def)
+        reference_vtable_slots(&self.references, &self.mono, reference, type_def)
             .iter()
             .position(|slot| slot.name == Some(name) && slot.key == key)
     }
@@ -3436,7 +3461,7 @@ impl<'a> MetadataResolver<'a> {
         name: &str,
         arguments: &[SigType],
     ) -> Vec<VSlot<'a>> {
-        let mut slots = reference_vtable_slots(&self.references, owner, type_def);
+        let mut slots = reference_vtable_slots(&self.references, &self.mono, owner, type_def);
         let mut links = self.cross_class_chain(owner, type_def, arguments);
         links.reverse();
         self.name_constructed_bodies(&mut slots, &links, Some(name));
@@ -3450,7 +3475,7 @@ impl<'a> MetadataResolver<'a> {
     /// slot that the class inherits from a constructed type, `Case<int>` for `class Ints : Case<int>`, names
     /// that type's body, which the library's object has under [`instantiated_body_symbol`].
     fn library_class_slots(&self, owner: &'a Assembly<'a>, type_def: TypeDef<'a>) -> Vec<VSlot<'a>> {
-        let mut slots = reference_vtable_slots(&self.references, owner, type_def);
+        let mut slots = reference_vtable_slots(&self.references, &self.mono, owner, type_def);
         let mut links = self.cross_class_chain(owner, type_def, &[]);
         links.reverse();
         if links.iter().any(|link| !link.arguments.is_empty()) {
@@ -3480,20 +3505,31 @@ impl<'a> MetadataResolver<'a> {
             }) else {
                 continue;
             };
-            let body = if depth == 0 {
-                head.and_then(|name| self.planned_method(name, links[depth].assembly, &method))
-                    .map(SlotImpl::Mono)
-            } else if method.body().is_some()
-                && decodable_signature(&method).is_some_and(|signature| signature.generic_param_count == 0)
-            {
-                self.constructed_base_body(&links[..=depth], &method)
-            } else {
+            let is_generic = decodable_signature(&method).is_none_or(|signature| signature.generic_param_count > 0);
+            let body = if is_generic && slot.at.is_empty() || method.body().is_none() {
                 None
+            } else if depth == 0 {
+                match head {
+                    Some(name) if is_generic => self.constructed_generic_body(name, &links[0], method.rid(), &slot.at),
+                    Some(name) => self.planned_method(name, links[0].assembly, &method),
+                    None => None,
+                }
+                .map(SlotImpl::Mono)
+            } else {
+                self.constructed_base_body(&links[..=depth], &method, &slot.at)
             };
             if let Some(body) = body {
                 slot.impl_ = body;
             }
         }
+    }
+
+    /// The body in this build's plan of the generic method at row `rid` that the constructed type spelled `name`, the class at `link`, has for
+    /// the type arguments that a table's keys spell `at`.
+    fn constructed_generic_body(&self, name: &str, link: &ChainLink<'a>, rid: u32, at: &str) -> Option<u32> {
+        let declaring = crate::generics::type_def_full_name(link.assembly, link.type_def.token())?;
+        let meant = |given: &[SigType]| instantiated_slot_key(self.argument_world(), "", given) == at;
+        self.mono.constructed_method_body((&declaring, name), rid, &meant)
     }
 
     fn instantiation_dispatch(
@@ -3807,7 +3843,7 @@ impl<'a> MetadataResolver<'a> {
         reference: &'a Assembly<'a>,
         type_def: TypeDef<'a>,
     ) -> Vec<(u32, VtableEntry)> {
-        let impls = reference_vtable_slots(&self.references, reference, type_def);
+        let impls = reference_vtable_slots(&self.references, &self.mono, reference, type_def);
         let mut entries = self.marker_entries(reference, type_def, &[]);
         let mut chain = self.cross_class_chain(reference, type_def, &[]);
         chain.reverse();
@@ -3827,29 +3863,19 @@ impl<'a> MetadataResolver<'a> {
                     let Some(signature) = decodable_signature(&method) else {
                         continue;
                     };
-                    let params = signature.parameters;
-                    let Some(tag) = interface_method_tag(iface_assembly, &iface_name, name, &params)
-                    else {
-                        continue;
-                    };
-                    let key = param_key_under(
-                        iface_assembly,
-                        signature.generic_param_count,
-                        &params,
-                        &row_arguments,
-                    );
-                    if entries.iter().any(|(t, _)| *t == tag) {
-                        continue;
-                    }
                     let returns = return_key(iface_assembly, &method, &row_arguments);
-                    let place = implementing_slot(&table, name, &key, &returns);
-                    let Some(slot) = place.and_then(|place| impls.get(place)) else {
-                        continue;
-                    };
-                    let Some(entry) = slot_entry(slot, &|rid| Some(rid)) else {
-                        continue;
-                    };
-                    entries.push((tag, entry));
+                    for (tag, key) in self.interface_method_keys(iface_assembly, &iface_name, name, &signature, &row_arguments) {
+                        if entries.iter().any(|(t, _)| *t == tag) {
+                            continue;
+                        }
+                        let place = implementing_slot(&table, name, &key, &returns);
+                        let Some(slot) = place.and_then(|place| impls.get(place)) else {
+                            continue;
+                        };
+                        if let Some(entry) = slot_entry(slot, &|rid| Some(rid)) {
+                            entries.push((tag, entry));
+                        }
+                    }
                 }
             }
         }
@@ -4036,9 +4062,8 @@ impl<'a> MetadataResolver<'a> {
     /// resolution: the tag keys the itable entry, and the interface name is what decides whether a more
     /// derived type has RE-IMPLEMENTED the mapping this row establishes.
     ///
-    /// An ordinary method has one tag. A generic one has a tag for each list of type arguments that the module calls it with, as in
-    /// [`Self::interface_method_keys`], and each stands beside its list. Only the module's own interface can have such calls
-    /// ([`Self::virtual_generic_dispatch`]), so the generic method of any other has no tag here.
+    /// An ordinary method has one tag. A generic one has a tag for each list of type arguments that the assembly which declares the interface
+    /// calls it with, as in [`Self::interface_method_keys`], and each stands beside what a slot's key ends with for the list ([`VSlot::at`]).
     ///
     /// `MethodImpl` covers BOTH explicit interface implementations and explicit overrides of a base
     /// CLASS's virtual, and only the first belongs in an itable -- a class virtual is a vtable SLOT, and
@@ -4063,32 +4088,32 @@ impl<'a> MetadataResolver<'a> {
             return None;
         }
         let interface = InterfaceIdentity::named(home, interface_def.token())?;
-        let own_interface = core::ptr::eq(home, self.assembly);
-        let tags = self.interface_method_tags(assembly, &interface.type_name(), declared.name?, declared.signature.as_ref()?, own_interface)?;
+        let tags = self.interface_method_tags(assembly, &interface.type_name(), declared.name?, declared.signature.as_ref()?)?;
         Some((identified_type_name(home, interface_def.token())?, tags))
     }
 
     /// The tags of the interface method that a `MethodImpl` row of `assembly` names, by its interface, its name and the signature in the row.
-    /// `own_interface` says whether this module declares the interface.
+    ///
+    /// The lists of type arguments are those of the assembly's own plan. That has the calls of each library that the assembly references as well,
+    /// where one of the assembly's types answers them.
     fn interface_method_tags(
         &self,
         assembly: &Assembly<'_>,
         interface: &TypeName,
         name: &str,
         signature: &MethodSig,
-        own_interface: bool,
     ) -> Option<Vec<InterfaceTag>> {
         let parameters = &signature.parameters;
         if signature.generic_param_count == 0 {
-            return Some(alloc::vec![(interface_method_tag(assembly, interface, name, parameters)?, Vec::new())]);
+            return Some(alloc::vec![(interface_method_tag(assembly, interface, name, parameters)?, String::new())]);
         }
-        if !own_interface {
+        let Some(plan) = self.plan_of(assembly) else {
             return Some(Vec::new());
-        }
-        let lists = self.mono.virtual_method_instantiations(name, signature.generic_param_count, parameters);
+        };
+        let lists = plan.virtual_method_instantiations(name, signature.generic_param_count, parameters);
         let tagged = lists.into_iter().filter_map(|of| {
-            let tag = instantiated_interface_method_tag(assembly, interface, name, parameters, self.assembly, of)?;
-            Some((tag, of.to_vec()))
+            let tag = instantiated_interface_method_tag(assembly, interface, name, parameters, assembly, of)?;
+            Some((tag, instantiated_slot_key(assembly, "", of)))
         });
         Some(tagged.collect())
     }
@@ -4122,8 +4147,7 @@ impl<'a> MetadataResolver<'a> {
         if parent.table() != table::TYPE_SPEC {
             return None;
         }
-        let (interface_assembly, interface, _) = self.instantiated_parent(parent)?;
-        let own_interface = core::ptr::eq(interface_assembly, self.assembly);
+        let (_, interface, _) = self.instantiated_parent(parent)?;
         if !interface.is_interface() {
             return None;
         }
@@ -4135,7 +4159,7 @@ impl<'a> MetadataResolver<'a> {
         };
         let identity = InterfaceIdentity::instantiated(self.assembly, &closed)?;
         let spelled = identity.type_name();
-        let tags = self.interface_method_tags(assembly, &spelled, declared.name?, declared.signature.as_ref()?, own_interface)?;
+        let tags = self.interface_method_tags(assembly, &spelled, declared.name?, declared.signature.as_ref()?)?;
         Some((joined_full_name(&spelled), tags))
     }
 
@@ -4147,7 +4171,7 @@ impl<'a> MetadataResolver<'a> {
     /// class with the explicit implementation, that implementation stays. The slot number stays
     /// fixed when a subclass hides the method.
     ///
-    /// A generic method has a slot for each list of type arguments, and `of` is the list that is meant. It is empty for any
+    /// A generic method has a slot for each list of type arguments, and `at` says which is meant ([`VSlot::at`]). It is empty for any
     /// other method.
     fn reimplementation_slot(
         &self,
@@ -4155,7 +4179,7 @@ impl<'a> MetadataResolver<'a> {
         base: &ChainLink<'a>,
         interface: &str,
         declaration: Token,
-        of: &[SigType],
+        at: &str,
     ) -> Option<usize> {
         let declared = base.assembly.resolve_method(declaration)?;
         let name = declared.name?;
@@ -4196,16 +4220,15 @@ impl<'a> MetadataResolver<'a> {
                                 .as_ref() == Some(&types)
                     })
             })?;
-            if core::ptr::eq(link.assembly, self.assembly) {
-                let found = (self.assembly, method.rid());
-                let at = if of.is_empty() { String::new() } else { instantiated_slot_key(self.assembly, "", of) };
+            if core::ptr::eq(link.assembly, self.assembly) || !at.is_empty() {
+                let found = (link.assembly, method.rid());
                 return self
-                    .vtable_methods(link.type_def)
+                    .own_table(link)
                     .iter()
                     .position(|slot| slot.at == at && slot.own.iter().any(|&row| same_row(row, found)));
             }
             let entry = reference_explicit_entry(link.assembly, link.type_def, method.token())?;
-            reference_vtable_slots(&self.references, link.assembly, link.type_def)
+            reference_vtable_slots(&self.references, &self.mono, link.assembly, link.type_def)
                 .iter()
                 .position(|slot| slot_entry(slot, &Some).as_ref() == Some(&entry))
         })
@@ -4230,19 +4253,19 @@ impl<'a> MetadataResolver<'a> {
                 else {
                     continue;
                 };
-                for (tag, of) in tags {
+                for (tag, at) in tags {
                     if !seen.insert(tag) {
                         continue;
                     }
                     let slot = if depth == 0 {
                         None
                     } else {
-                        self.reimplementation_slot(&links[..depth], link, &interface, declaration, &of)
+                        self.reimplementation_slot(&links[..depth], link, &interface, declaration, &at)
                     };
                     let implementation = match slot {
                         Some(index) => slot_impl(index),
-                        None if of.is_empty() => body_impl(&links[..=depth], body),
-                        None => self.explicit_generic_body(link, body, &of),
+                        None if at.is_empty() => body_impl(&links[..=depth], body),
+                        None => self.explicit_generic_body(&links[..=depth], body, &at),
                     };
                     match implementation {
                         Some(entry) => match entries.iter_mut().find(|(other, _)| *other == tag) {
@@ -4256,18 +4279,31 @@ impl<'a> MetadataResolver<'a> {
         }
     }
 
-    /// The planned body, at the type arguments `of`, of the generic method `body` by which the class at `link` implements a method
-    /// of an interface explicitly. Both are this module's, as every class that implements an interface of it is. `None` where the plan
-    /// has no body.
-    fn explicit_generic_body(&self, link: &ChainLink<'a>, body: Token, of: &[SigType]) -> Option<VtableEntry> {
-        if !core::ptr::eq(link.assembly, self.assembly) {
-            return None;
-        }
+    /// The body, at the type arguments that `at` spells ([`VSlot::at`]), of the generic method `body` by which the last of `links`, a class,
+    /// implements a method of an interface explicitly. `links` runs from the object's own class. A library's ordinary class has the body in the
+    /// library's object. `None` where no plan has one.
+    fn explicit_generic_body(&self, links: &[ChainLink<'a>], body: Token, at: &str) -> Option<VtableEntry> {
+        let link = links.last()?;
         let MethodKind::Definition(rid) = link.assembly.resolve_method(body)?.kind else {
             return None;
         };
-        let constructed = self.constructed_spelling(link.type_def, &link.arguments);
-        self.mono.own_method_body(rid, constructed.as_deref(), of).map(VtableEntry::Func)
+        let meant = |given: &[SigType]| instantiated_slot_key(link.assembly, "", given) == at;
+        if core::ptr::eq(link.assembly, self.assembly) {
+            let constructed = self.constructed_spelling(link.type_def, &link.arguments);
+            return self.mono.own_method_body_meant(rid, constructed.as_deref(), &meant).map(VtableEntry::Func);
+        }
+        if link.arguments.is_empty() {
+            let index = self.plan_of(link.assembly)?.own_method_body_meant(rid, None, &meant)?;
+            return generic_body_symbol(link.assembly, index).map(VtableEntry::Extern);
+        }
+        if links.len() == 1 {
+            let parameters = (0..link.arguments.len() as u32).map(SigType::Var).collect();
+            let open = SigType::GenericInst { definition: Box::new(SigType::Class(link.type_def.token())), arguments: parameters };
+            let name = crate::generics::spell_sig_across(link.assembly, self.argument_world(), &open, &link.arguments)?;
+            return self.constructed_generic_body(&name, link, rid, at).map(VtableEntry::Func);
+        }
+        let method = link.type_def.methods().find(|method| method.rid() == rid)?;
+        slot_impl_entry(self.constructed_base_body(links, &method, at)?)
     }
 
     /// The itable entry for `method`, an explicit implementation that the last of `links` declares, where
@@ -4281,10 +4317,7 @@ impl<'a> MetadataResolver<'a> {
             return None;
         };
         let method = link.type_def.methods().find(|candidate| candidate.rid() == rid)?;
-        Some(match self.constructed_base_body(links, &method)? {
-            SlotImpl::Rid(index) | SlotImpl::Mono(index) => VtableEntry::Func(index),
-            SlotImpl::Extern(symbol) => VtableEntry::Extern(symbol),
-        })
+        slot_impl_entry(self.constructed_base_body(links, &method, "")?)
     }
 
     /// The body of `method`, which the last of `links` declares, for the constructed type that this link
@@ -4293,14 +4326,28 @@ impl<'a> MetadataResolver<'a> {
     ///
     /// A body that the plan does not hold is named by the constructed type and the method. No object
     /// defines that symbol, so a program that calls the member is refused at link.
+    ///
+    /// `at` is what the slot's key ends with ([`VSlot::at`]): the type arguments that the body of a generic method is for.
     fn constructed_base_body(
         &self,
         links: &[ChainLink<'a>],
         method: &lamella_metadata::Method<'a>,
+        at: &str,
     ) -> Option<SlotImpl> {
         let base = self.constructed_base(links)?;
         let method_name = method.name()?;
         let signature = decodable_signature(method)?;
+        if signature.generic_param_count > 0 {
+            let link = links.last()?;
+            if base.ours_first && let Some(index) = self.constructed_generic_body(&base.name, link, method.rid(), at) {
+                return Some(SlotImpl::Mono(index));
+            }
+            let library = base.library?;
+            let declaring = crate::generics::type_def_full_name(link.assembly, link.type_def.token())?;
+            let meant = |given: &[SigType]| instantiated_slot_key(library, "", given) == at;
+            let index = self.plan_of(library)?.constructed_method_body((&declaring, &base.name), method.rid(), &meant)?;
+            return generic_body_symbol(library, index).map(SlotImpl::Extern);
+        }
         if base.ours_first
             && let Some(index) =
                 self.planned_member(&base.name, links.last()?.assembly, method_name, &signature)
@@ -4468,8 +4515,8 @@ impl<'a> MetadataResolver<'a> {
     ///
     /// The PARAMETERS are read against the interface's own assembly, so the interface's signature
     /// and the implementor's compare equal across a boundary -- `param_key`'s existing rule. The
-    /// ARGUMENTS are the calling module's, spelled against `self.assembly`, because that is where
-    /// the `MethodSpec` rows they were decoded from live.
+    /// ARGUMENTS are the interface's assembly's too. Only that one calls the interface's generic methods
+    /// ([`Self::virtual_generic_dispatch`]), so its plan has the lists, and its rows write them.
     ///
     /// The KEY is the implementing method's, so it reads the interface's type parameters as the
     /// implementing type's `InterfaceImpl` row gives them: `row_arguments` has their spellings
@@ -4496,8 +4543,10 @@ impl<'a> MetadataResolver<'a> {
                 None => Vec::new(),
             };
         }
-        self.mono
-            .virtual_method_instantiations(name, signature.generic_param_count, params)
+        let Some(plan) = self.plan_of(iface_assembly) else {
+            return Vec::new();
+        };
+        plan.virtual_method_instantiations(name, signature.generic_param_count, params)
             .into_iter()
             .filter_map(|arguments| {
                 let tag = instantiated_interface_method_tag(
@@ -4505,10 +4554,10 @@ impl<'a> MetadataResolver<'a> {
                     iface_name,
                     name,
                     params,
-                    self.assembly,
+                    iface_assembly,
                     arguments,
                 )?;
-                Some((tag, instantiated_slot_key(self.assembly, &base, arguments)))
+                Some((tag, instantiated_slot_key(iface_assembly, &base, arguments)))
             })
             .collect()
     }
@@ -4780,9 +4829,9 @@ impl InterfaceIdentity<'_> {
     }
 }
 
-/// The dispatch tag of an interface's method, and the type arguments that it is for where the method is a generic one. The list is
-/// empty for any other method.
-type InterfaceTag = (u32, Vec<SigType>);
+/// The dispatch tag of an interface's method, and what the key of a slot that answers it ends with where the method is a generic one
+/// ([`VSlot::at`]): the type arguments that the tag is for. That is empty for any other method.
+type InterfaceTag = (u32, String);
 
 /// How a `callvirt` on a VIRTUAL GENERIC METHOD reaches the body that runs: through a vtable slot
 /// keyed by the call site's type arguments.
@@ -5561,6 +5610,14 @@ struct ChainLink<'a> {
     arguments: Vec<SigType>,
 }
 
+/// The entry of an interface table for `body`, which this build has at an index or another object under a symbol.
+fn slot_impl_entry(body: SlotImpl) -> Option<VtableEntry> {
+    Some(match body {
+        SlotImpl::Rid(index) | SlotImpl::Mono(index) => VtableEntry::Func(index),
+        SlotImpl::Extern(symbol) => VtableEntry::Extern(symbol),
+    })
+}
+
 /// A constructed type among an object's base classes, and the build whose object has its bodies.
 struct ConstructedBase<'a> {
     /// The closed spelling, which is the name its bodies have in a plan: `` Shelf`1[System.Int32] ``.
@@ -5624,25 +5681,6 @@ fn generic_base_definition(assembly: &Assembly<'_>, base: Token) -> Option<Token
     }
 }
 
-/// Those of `references` that the build of `assembly`'s own object is given: the class library, and what the assembly references, in the order
-/// that they have here. Its plan must be made with no other. A class of another library that overrides a method of `assembly` brings bodies
-/// into the plan, and those behind them would have other numbers than in the object.
-fn references_of_its_own_build<'x>(references: &[&'x Assembly<'x>], assembly: &'x Assembly<'x>) -> Vec<&'x Assembly<'x>> {
-    let available: Vec<Assembly<'x>> = references.iter().map(|reference| **reference).collect();
-    let referenced = Assembly::referenced_assemblies(assembly, &available);
-    let given = |(position, reference): &(usize, &&'x Assembly<'x>)| {
-        !core::ptr::eq(**reference, assembly) && (reference.is_core_library() || referenced.contains(position))
-    };
-    references.iter().enumerate().filter(given).map(|(_, reference)| *reference).collect()
-}
-
-/// The plan of `assembly`, a library, as the build of its own object makes it. `references` has what the library references.
-fn plan_of_its_own_build<'x>(references: &[&'x Assembly<'x>], assembly: &'x Assembly<'x>) -> crate::generics::MonoPlan {
-    let its_own = references_of_its_own_build(references, assembly);
-    let first = assembly.tables().row_count(table::METHOD_DEF) + 1;
-    crate::generics::MonoPlan::for_assembly_with_references(assembly, &its_own, first).unwrap_or_default()
-}
-
 /// `type_def`'s vtable slots as `assembly` numbers them, INCLUDING inherited virtuals from a base
 /// declared in a FURTHER referenced assembly. Same root-first newslot/override walk as
 /// [`MetadataResolver::vtable_methods`], and -- the fix a 3-assembly inheritance chain forced -- the
@@ -5657,16 +5695,21 @@ fn plan_of_its_own_build<'x>(references: &[&'x Assembly<'x>], assembly: &'x Asse
 /// constant. Each slot's implementation is its stable extern symbol (what the owning library object
 /// exports it as), ready to seed a derived type's numbering or answer a `MemberRef`'s slot. The base
 /// walk is bounded like every other so a malformed cross-assembly cycle cannot loop.
+///
+/// `plan` is that of the module which the references are those of. It has the plan of each library with a virtual generic method, whose places
+/// in a table are those that the library's own calls need. A module without a plan has none, and the plans are made here.
 fn reference_vtable_slots<'x>(
     references: &[&'x Assembly<'x>],
+    plan: &crate::generics::MonoPlan,
     assembly: &'x Assembly<'x>,
     type_def: TypeDef<'x>,
 ) -> Vec<VSlot<'x>> {
-    reference_vtable_slots_seeded(references, assembly, type_def, 0)
+    reference_vtable_slots_seeded(references, plan, assembly, type_def, 0)
 }
 
 fn reference_vtable_slots_seeded<'x>(
     references: &[&'x Assembly<'x>],
+    plan: &crate::generics::MonoPlan,
     assembly: &'x Assembly<'x>,
     type_def: TypeDef<'x>,
     depth: u32,
@@ -5679,7 +5722,7 @@ fn reference_vtable_slots_seeded<'x>(
             if base.row() != 0 && base.table() != table::TYPE_DEF {
                 let definition = generic_base_definition(assembly, base).unwrap_or(base);
                 if let Some((owner, base_td)) = referenced_definition(references, assembly, definition) {
-                    slots = reference_vtable_slots_seeded(references, owner, base_td, depth + 1);
+                    slots = reference_vtable_slots_seeded(references, plan, owner, base_td, depth + 1);
                     read_in_the_class_below(&mut slots, &key_arguments(assembly, base, &[]));
                 }
             }
@@ -5689,9 +5732,15 @@ fn reference_vtable_slots_seeded<'x>(
     // that makes none of those calls still needs the next slot and the
     // start of the descriptor words at the same offsets. Only a generic
     // virtual needs the library's plan.
-    let owner_plan = core::cell::OnceCell::new();
-    let plan = || owner_plan.get_or_init(|| plan_of_its_own_build(references, assembly));
-    let prefix = core::cell::OnceCell::new();
+    let position = references.iter().position(|reference| core::ptr::eq(*reference, assembly));
+    let made = core::cell::OnceCell::new();
+    let its_plan = || match position.and_then(|position| plan.library(position)) {
+        Some(plan) => plan,
+        None => &**made.get_or_init(|| {
+            let mut plans = crate::generics::MonoPlan::of_libraries(references);
+            position.and_then(|position| plans.swap_remove(position)).unwrap_or_default()
+        }),
+    };
     for (place, link) in chain.iter().enumerate().rev() {
         let td = link.type_def;
         let declaring = symbol_type_name(assembly, td.token());
@@ -5706,14 +5755,10 @@ fn reference_vtable_slots_seeded<'x>(
             let filled = (assembly, method.rid());
             let symbol = reference_method_symbol(assembly, &declaring, &method);
             let newslot = method.flags() & 0x0100 != 0;
-            for (at, body) in MetadataResolver::slots_for(assembly, plan, &method, link.through.as_deref()) {
+            for (at, body) in MetadataResolver::slots_for(assembly, its_plan, &method, link.through.as_deref()) {
                 let key = alloc::format!("{method_key}{at}");
                 let symbol = match body {
-                    SlotImpl::Mono(index) => prefix
-                        .get_or_init(|| symbol_prefix(assembly))
-                        .as_ref()
-                        .map(|prefix| alloc::format!("{prefix}f{index}"))
-                        .unwrap_or_else(|| symbol.clone()),
+                    SlotImpl::Mono(index) => generic_body_symbol(assembly, index).unwrap_or_else(|| symbol.clone()),
                     _ => symbol.clone(),
                 };
                 if !newslot
@@ -7099,6 +7144,70 @@ impl<'a> MetadataResolver<'a> {
         crate::generics::substitute_sig_with(&signature, &self.type_arguments, &self.method_arguments)
     }
 
+    /// Decide whether the declared type T implements I<T>. A type parameter
+    /// names a type in the caller's assembly. Each InterfaceImpl row names
+    /// types in the assembly that declares the row (ECMA-335 II.22.23).
+    fn implements_self_interface(&self, target: Token, source: Token) -> Option<bool> {
+        let parameter = self.assembly.type_spec_signature(source)?;
+        let SigType::GenericInst { arguments, .. } = self.assembly.type_spec_signature(target)? else {
+            return None;
+        };
+        if arguments.as_slice() != [parameter] {
+            return None;
+        }
+        let (owner, interface, _) = self.instantiated_parent(target)?;
+        if !interface.is_interface() {
+            return None;
+        }
+        let refs = self.argument_world_references();
+        let definition = |assembly: &'a Assembly<'a>, sig: &SigType| match sig {
+            SigType::Class(token) | SigType::ValueType(token) => resolve_value_type_def(assembly, *token, refs),
+            _ => {
+                let (namespace, name) = row_free_element_name(sig)?;
+                let core = if assembly.is_core_library() {
+                    assembly
+                } else {
+                    *refs.iter().find(|a| a.is_core_library())?
+                };
+                Some((core, core.find_type(namespace, name)?))
+            }
+        };
+        let (home, ty) = definition(self.argument_world(), &self.closed_type_parameter(source)?)?;
+        let mut pending = alloc::vec![(home, ty)];
+        let mut seen = Vec::new();
+        let mut answer = Some(false);
+        while let Some((assembly, current)) = pending.pop() {
+            let row = (assembly, current.token().row());
+            if seen.iter().any(|&other| same_row(row, other)) {
+                continue;
+            }
+            seen.push(row);
+            let base = current.extends();
+            for token in current.interfaces().chain((base.row() != 0).then_some(base)) {
+                if token.table() != table::TYPE_SPEC {
+                    pending.push(resolve_value_type_def(assembly, token, refs)?);
+                    continue;
+                }
+                // An exact match proves membership. A different constructed
+                // base or interface can still imply it by inheritance or
+                // variance, so do not infer a negative result in that case.
+                answer = None;
+                let (generic, instance) = resolve_value_type_def(
+                    assembly, generic_base_definition(assembly, token)?, refs,
+                )?;
+                if same_row((generic, instance.token().row()), (owner, interface.token().row()))
+                    && let SigType::GenericInst { arguments, .. } = assembly.type_spec_signature(token)?
+                    && let [argument] = arguments.as_slice()
+                    && let Some((actual, arg)) = definition(assembly, argument)
+                    && same_row((actual, arg.token().row()), (home, ty.token().row()))
+                {
+                    return Some(true);
+                }
+            }
+        }
+        answer
+    }
+
     /// The descriptor a `box` of the `System` primitive `namespace.name` writes: this assembly's own
     /// definition when it declares one (the corlib), else the owning reference's.
     ///
@@ -8384,6 +8493,10 @@ impl CallResolver for MetadataResolver<'_> {
         let Operand::Token(token) = operand else {
             return None;
         };
+        if let Some(written) = crate::as_stored::unmarked(*token) {
+            let target = self.target_as_stored(written)?;
+            return Some(CallInfo { target, ..self.resolve(&Operand::Token(written))? });
+        }
         if let Some(info) = self.monomorphized_method_call(*token) {
             return Some(info);
         }
@@ -9737,6 +9850,32 @@ impl CallResolver for MetadataResolver<'_> {
         interface_tag_of_token(self.assembly, &self.references, target, None)
     }
 
+    fn type_literal_assignability(
+        &self,
+        target: &Operand,
+        source: &Operand,
+        get_type: &Operand,
+        test: &Operand,
+    ) -> Option<bool> {
+        let (Operand::Token(target), Operand::Token(source)) = (target, source) else { return None };
+        if target.table() != table::TYPE_SPEC || source.table() != table::TYPE_SPEC {
+            return None;
+        }
+        for (operand, name, instance) in [(get_type, "GetTypeFromHandle", false), (test, "IsAssignableFrom", true)] {
+            let Operand::Token(token) = operand else { return None };
+            let (owner, rid) = declared_method(self.references(), self.assembly, *token)?;
+            let method = owner.method(rid)?;
+            let ty = owner.method_def_owner(method.token())?.name()?;
+            let signature = method.signature()?;
+            if !owner.is_core_library() || (ty.namespace, ty.name) != ("System", "Type")
+                || method.name() != Some(name) || signature.has_this != instance || signature.parameters.len() != 1
+            {
+                return None;
+            }
+        }
+        self.implements_self_interface(*target, *source)
+    }
+
     fn runtime_type_handle(&self, operand: &Operand) -> Option<TypeHandle> {
         let Operand::Token(token) = operand else { return None };
         match token.table() {
@@ -10143,7 +10282,7 @@ impl CallResolver for MetadataResolver<'_> {
                         )
                     } else {
                         (
-                            reference_vtable_slots(&self.references, owner, type_def),
+                            reference_vtable_slots(&self.references, &self.mono, owner, type_def),
                             reference_declared_virtual(
                                 &self.references,
                                 owner,
@@ -10164,7 +10303,7 @@ impl CallResolver for MetadataResolver<'_> {
                 }
                 let name = method.name?;
                 call_site_slot(
-                    &reference_vtable_slots(&self.references, reference, ref_td),
+                    &reference_vtable_slots(&self.references, &self.mono, reference, ref_td),
                     name,
                     &key,
                     reference_declared_virtual(&self.references, reference, ref_td, name, &key, 0, &[]),
@@ -10743,6 +10882,12 @@ pub(crate) fn type_init_thunk_symbol(assembly: &Assembly, type_row: u32) -> Opti
 /// bytes to hash -- see [`cross_assembly_type_init`].
 fn symbol_prefix(assembly: &Assembly) -> Option<String> {
     Some(alloc::format!("L{:08x}.", lamella_metadata::fnv1a32(0x811c_9dc5, assembly.file()?)))
+}
+
+/// The symbol under which the object of `library` has the body of a generic method, the one at `index` in the library's plan, or
+/// of a method that no other assembly can name, by its row.
+fn generic_body_symbol(library: &Assembly, index: u32) -> Option<String> {
+    Some(alloc::format!("{}f{index}", symbol_prefix(library)?))
 }
 
 /// The symbol under which a library's object has the body of `method` for a constructed type of its plan:
@@ -12045,6 +12190,15 @@ fn primitive_sig_type(namespace: &str, name: &str) -> Option<SigType> {
         "UIntPtr" => SigType::UIntPtr,
         _ => return None,
     })
+}
+
+/// How a signature spells the class library's type of this name, where it has a spelling without a token.
+pub(crate) fn sig_type_of_a_core_name(namespace: &str, name: &str) -> Option<SigType> {
+    match (namespace, name) {
+        ("System", "String") => Some(SigType::String),
+        ("System", "Object") => Some(SigType::Object),
+        _ => primitive_sig_type(namespace, name),
+    }
 }
 
 /// The `System` type a closed type ARGUMENT names, for the arguments that name no metadata row: the

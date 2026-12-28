@@ -4,6 +4,11 @@
 use super::*;
 use lamella_syntax::ast::CollectionElement;
 
+mod initializers;
+mod indexed;
+mod collection_calls;
+mod collection_members;
+
 impl Binder {
     pub(super) fn bind_parameter_creation(
         &mut self,
@@ -29,6 +34,7 @@ impl Binder {
         &mut self,
         ty: &TypeSymbol,
         initializer: &Initializer,
+        receiver: Span,
     ) -> BoundInitializer {
         match initializer {
             Initializer::Object(members) => {
@@ -36,7 +42,7 @@ impl Binder {
                 self.check_nested_parameter_targets(&bound, initializer);
                 bound
             }
-            Initializer::Collection(elements) => self.parameter_collection_initializer(ty, elements),
+            Initializer::Collection(elements) => self.parameter_collection_initializer(ty, elements, receiver),
         }
     }
 
@@ -47,9 +53,12 @@ impl Binder {
         &mut self,
         ty: &TypeSymbol,
         elements: &[CollectionElement],
+        receiver: Span,
     ) -> BoundInitializer {
+        self.check_element_assignments(elements);
         let enumerable = type_symbol_in("System.Collections", "IEnumerable");
         let tiers = if self.satisfies_named_constraint(ty, &enumerable) {
+            if let Some(bound) = self.reject_non_method_add(ty, elements) { return bound; }
             Some(self.invocable_method_tiers(ty, "Add", self.receiver_member_walk(ty)))
         } else if let Some(first) = elements.first() {
             self.report(Diagnostic::new(
@@ -65,7 +74,7 @@ impl Binder {
         BoundInitializer::Collection(
             elements
                 .iter()
-                .map(|element| self.parameter_collection_element(ty, tiers.as_deref(), element))
+                .map(|element| self.parameter_collection_element(ty, tiers.as_deref(), element, receiver))
                 .collect(),
         )
     }
@@ -145,12 +154,15 @@ impl Binder {
         ty: &TypeSymbol,
         tiers: Option<&[(TypeSymbol, Vec<MethodSymbol>)]>,
         element: &CollectionElement,
+        receiver: Span,
     ) -> BoundCollectionElement {
         let start = self.diagnostic_count();
+        let mut trials = arguments::CallTrials::default();
         let mut arguments: Vec<_> = element
             .arguments
             .iter()
-            .map(|expr| self.bind_argument_expression(expr))
+            .enumerate()
+            .map(|(index, expr)| trials.bind_argument(self, index, expr))
             .collect();
         let element_failed = self.errors_since(start);
         let Some(tiers) = tiers else {
@@ -167,10 +179,13 @@ impl Binder {
         // As on a class receiver, a generic or static Add is resolved as a written
         // call is (C# 3.0 spec, 7.5.10.3, Collection initializers, and 7.5.5.1,
         // Method invocations).
-        let resolve_as_call = tiers.iter().any(|(_, methods)| methods.iter().any(Self::add_resolves_as_a_call));
-        let resolved = if resolve_as_call {
-            let group = arguments.iter().any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
-            super::arguments::CallTrials::default().resolve_element_add(
+        let extension_trials = trials.with_receiver();
+        let group = arguments.iter().any(|argument| matches!(argument.kind, BoundExprKind::MethodGroup { .. }));
+        let resolve_as_call = group || trials.has_deferred() || tiers.iter().any(|(_, methods)| methods.iter().any(Self::add_resolves_as_a_call));
+        let resolved = if tiers.is_empty() {
+            None
+        } else if resolve_as_call {
+            trials.resolve_element_add(
                 self,
                 &owner,
                 &element.arguments,
@@ -181,26 +196,18 @@ impl Binder {
         } else {
             self.resolve_collection_add(&owner, &arguments, element.span)
         };
-        let Some((add, omitted, params)) = resolved else {
-            // As on a class receiver: an extension method can answer the element's
-            // Add (ECMA-334 7th ed 12.8.16.4, Collection initializers), and this
-            // build calls an instance method only, so it refuses the element by name.
+        if !element_failed && (resolved.is_none() || self.diagnostics[mark..].iter().any(|d| matches!(d.kind, DiagnosticKind::Inaccessible { .. }))) {
             let collection = BoundExpr { kind: BoundExprKind::DefaultValue(ty.clone()), ty: ty.clone() };
-            let trials = super::arguments::CallTrials::default().with_receiver();
-            if !element_failed
-                && !self.static_add_ends_the_search(mark)
-                && self.extension_answers_call(
-                    &collection, "Add", &element.arguments, &arguments, &trials, element.span,
-                )
-            {
-                self.truncate_diagnostics(mark);
-                self.gate_feature(Feature::ExtensionCollectionAdd, element.span);
-            } else {
-                self.report_element_add_error(ty, tiers, element, mark);
+            if let Some(call) = self.try_extension_add(&collection, receiver, element, &arguments, &extension_trials, mark) {
+                return call;
             }
+        }
+        let Some((add, omitted, params)) = resolved else {
+            self.report_element_add_error(ty, tiers, element, mark);
             return BoundCollectionElement { arguments, add: None };
         };
         self.check_parameter_add(ty, tiers, &add, element.span);
+        self.check_obsolete_add(&add, element.span);
         for (written, value) in element.arguments.iter().zip(&arguments) {
             if typeless_kind(&value.ty).is_some() {
                 self.report_target_typed_conditionals(value, written);
@@ -278,13 +285,7 @@ impl Binder {
     ) {
         let [error] = &self.diagnostics()[mark..] else {
             if self.diagnostic_count() == mark {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::MemberNotFoundOnExpression {
-                        type_name: ty.to_string().into(),
-                        member: "Add".into(),
-                    },
-                    element.span,
-                ));
+                self.report(Diagnostic::new(self.missing_add_error(ty), element.span));
             }
             return;
         };
@@ -330,6 +331,7 @@ impl Binder {
         let mut names = alloc::collections::BTreeSet::new();
         let mut bound = Vec::with_capacity(members.len());
         for member in members {
+            if let Some(error) = self.misplaced_element(member) { bound.push(error); continue; }
             if !names.insert(&member.name) {
                 self.report(Diagnostic::new(
                     DiagnosticKind::DuplicateMemberInitializer(member.name.clone()),
@@ -598,7 +600,7 @@ impl Binder {
             }
         };
         if let Some(initializer) =
-            initializer.take_if(|init| self.check_nested_parameter_targets(init, syntax))
+            initializer.take_if(|init| self.check_nested_parameter_targets(init, syntax) || self.needs_add_effects(init))
         {
             return self.initialize_parameter_value(creation, initializer);
         }
@@ -695,7 +697,7 @@ impl Binder {
             BoundInitializer::Collection(elements) => {
                 for element in elements {
                     effects.push(match element.add {
-                        Some(add) => parameter_initializer_call(receiver, add, element.arguments),
+                        Some(add) => self.collection_call_effect(receiver, add, element.arguments),
                         // Flow analysis still needs the reads and writes in
                         // each argument when the call fails to bind.
                         None => Self::spilling(error_expr(), element.arguments),

@@ -21,6 +21,7 @@ impl Binder {
         call: Option<(MethodReference, Vec<BoundExpr>, Vec<BoundExpr>)>,
         initializer: &ConstructorInitializer,
     ) {
+        self.select_initializer_locals(initializer);
         self.next_initializer_call = Some(match call {
             Some((called, arguments, spilled)) => {
                 let call = BoundExpr {

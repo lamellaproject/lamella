@@ -1239,7 +1239,8 @@ const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(20);
 /// `OutOfMemoryException`, which the program can catch, rather than taking this machine's memory.
 const RUN_OBJECT_BUDGET: usize = 1_000_000;
 
-/// The most console output, in UTF-16 units, a `lamella_run` program's run keeps.
+/// The most console output, in bytes, that a `lamella_run` program's answer holds; the answer says how much more
+/// there was.
 const RUN_OUTPUT_CAP: usize = 1_000_000;
 
 /// How much longer than its deadline the process a run is done in lets itself live: its own stop,
@@ -1401,7 +1402,8 @@ fn run_child() -> ! {
 fn child_repl() -> Result<Repl, String> {
     let compiler = LcscCompiler::discover().map_err(|error| error.to_string())?.keeping(|_| false);
     let corlib = corlib_of(&compiler)?;
-    Ok(Repl::new(Box::new(compiler), Box::new(LoopbackLink::new(corlib, configure_run))))
+    let link = LoopbackLink::new(corlib, configure_run).with_output_limit(RUN_OUTPUT_CAP);
+    Ok(Repl::new(Box::new(compiler), Box::new(link)))
 }
 
 /// What a `lamella_run` compile failure adds for each library the program uses: that this tool runs
@@ -1422,12 +1424,11 @@ fn library_on_this_machine(check: &LcscCompiler, code: &str) -> String {
     )
 }
 
-/// The machine a `lamella_run` program runs on: this machine's clock, and bounds on what the
+/// The machine a `lamella_run` program runs on: this machine's clock, and a bound on what the
 /// program may hold.
 fn configure_run(vm: &mut lamella_cil_runtime::Vm) {
     install_host_clock(vm);
     vm.set_object_budget(Some(RUN_OBJECT_BUDGET));
-    vm.set_output_cap(Some(RUN_OUTPUT_CAP));
 }
 
 /// What a route to a board's firmware does once the image is stored there.

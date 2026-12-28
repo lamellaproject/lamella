@@ -25,6 +25,8 @@ use alloc::vec::Vec;
 use lamella_syntax::ast::{TypeDecl, TypeKind as SyntaxTypeKind, TypeParameterConstraint};
 use lamella_syntax::span::Span;
 
+mod variance;
+
 /// What one part states about its type.
 pub(crate) struct StatedPart {
     kind: NestedTypeKind,
@@ -39,6 +41,7 @@ pub(crate) struct StatedPart {
     /// The constraints of each type parameter that a clause of this part constrains, by the
     /// parameter's place in the list.
     constraints: BTreeMap<usize, StatedConstraints>,
+    variance: Vec<crate::symbols::Variance>,
 }
 
 /// The constraints that one part gives a type parameter. The model's own constraints leave `notnull`
@@ -98,6 +101,7 @@ impl StatedPart {
             base,
             type_parameters: type_parameter_names(declaration),
             constraints,
+            variance: crate::program::variance::interface_variance(declaration, 0),
         }
     }
 }
@@ -132,6 +136,7 @@ impl Parts {
             return Vec::new();
         };
         let mut kinds = Vec::new();
+        first.check_partial_variance(&part, &mut kinds);
         let name = &first.part.quoted;
         if disagree(&mut first.part.accessibility, part.accessibility, PartialEq::eq) && !first.accessibility {
             first.accessibility = true;
@@ -198,4 +203,11 @@ fn equivalent(first: &StatedConstraints, second: &StatedConstraints) -> bool {
         && one.default_constructor == other.default_constructor
         && one.types.iter().all(|ty| holds(&other.types, ty))
         && other.types.iter().all(|ty| holds(&one.types, ty))
+}
+
+pub(crate) fn method_constraints_agree(first: &TypeParameterConstraints, second: TypeParameterConstraints) -> bool {
+    equivalent(
+        &StatedConstraints { declared: first.clone(), not_null: false },
+        &StatedConstraints { declared: second, not_null: false },
+    )
 }

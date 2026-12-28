@@ -499,14 +499,14 @@ impl<'pe> MethodAxis<'_, 'pe> {
                     Some(made) => self.type_at(program, made).ok_or_else(unreadable)?,
                     None => TypeAt { at, arguments: Vec::new() },
                 };
-                let variants = if is_of { Vec::new() } else { program.variants_of(&receiver, &of) };
-                let meant = match &variants[..] {
-                    [] if is_of => &of,
-                    [] => continue,
-                    [one] => one,
+                let own = if is_of { program.answer_on(&receiver, &of, method) } else { None };
+                let variants = if own.is_some() { Vec::new() } else { program.variants_of(&receiver, &of) };
+                let answer = match &variants[..] {
+                    [] => own,
+                    [one] => program.answer_on(&receiver, one, method),
                     _ => return Err(Refusal::VirtualGenericByVariance { token: call.written, method: self.method_name(method) }),
                 };
-                answers.extend(program.answer_on(&receiver, meant, method).map(|(_, answer)| (type_id, answer)));
+                answers.extend(answer.map(|(_, answer)| (type_id, answer)));
             }
         } else {
             for answer in rules.program().answers(method) {

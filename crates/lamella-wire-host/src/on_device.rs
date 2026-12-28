@@ -1111,7 +1111,7 @@ fn follow(
     err: &mut dyn Write,
     watch: Watch<'_>,
 ) -> RunEnd {
-    let mut run = RunCollector::new(seq);
+    let mut run = RunCollector::new(seq).keeping_at_most(0);
     let mut terminal = TerminalOutput::new(out, err);
     let mut heard = Instant::now();
     let until = watch.limit.map(|limit| heard + limit);

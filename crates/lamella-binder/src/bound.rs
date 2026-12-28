@@ -30,27 +30,37 @@ use lamella_syntax::ast::{
 use lamella_syntax::span::Span;
 use lamella_syntax::token::{IntegerSuffix, RealSuffix};
 
+mod accessibility;
 pub(crate) mod attribute_arguments;
 mod coalescing_assignment;
 mod anonymous;
 mod arguments;
+mod async_receivers;
 mod constant_cast;
 mod conditional_logical;
 pub(crate) mod conditional_methods;
 mod constructor_calls;
+mod constructor_locals;
 mod delegate_signature;
 mod enum_operators;
+mod expression_scopes;
 mod extension_methods;
+mod extension_pin;
+mod field_initializers;
 mod fixed_address;
 mod foreach;
+mod foreach_reference;
 mod hiding;
 #[cfg(test)]
 mod explicit_property_tests;
 mod infer3;
 mod method_group;
 mod obsolete;
+mod omitted_calls;
+mod partial_methods;
 mod parameter_array;
 mod tuple_expression;
+mod tuple_equality;
 pub(crate) mod pattern_space;
 mod patterns;
 
@@ -58,8 +68,27 @@ pub use patterns::{PatternSlot, PatternTest};
 mod type_parameter_creation;
 mod unreferenced_types;
 mod iterator;
+mod task_returns;
 mod ranges;
 mod with_expression;
+pub mod caller_info;
+mod imported_names;
+mod import_conflicts;
+mod imported_methods;
+mod property_store;
+mod query;
+mod variance;
+mod record_inputs;
+pub(crate) mod record_reads;
+mod reference_lifetimes;
+mod ref_struct_contexts;
+pub(crate) mod reference_assignment;
+mod conditional_reference;
+mod reference_delegates;
+pub(crate) mod reference_results;
+mod reference_contracts;
+pub(crate) mod switch_references;
+mod input_calls;
 
 #[cfg(test)]
 mod receiver_capture_tests;
@@ -106,6 +135,7 @@ enum InterfaceMemberStatus {
     WrongReturnType,
     /// The corresponding method type parameters have different constraints.
     WrongConstraints(usize),
+    WrongReferenceKind { owner: TypeSymbol, index: usize },
 }
 
 struct BaseMethodMatch {
@@ -566,7 +596,7 @@ impl InferenceArguments<'_> {
     ) -> Option<Vec<TypeSymbol>> {
         let infer = |normal| {
             if binder.language_version >= LanguageVersion::CSharp3 {
-                infer3::infer_call(binder, method, self, mapping, normal)
+                self.infer_function_types(binder, method, mapping, normal)
             } else if normal {
                 infer_method_type_arguments(binder, method, self.types)
             } else {
@@ -1316,13 +1346,11 @@ impl LambdaReturn {
 }
 
 impl MethodContext {
-    /// The seventh edition gives both reference and output parameters caller context
-    /// (ECMA-334 7th ed 9.7.2.3, Parameter ref safe context). From C# 8 an ordinary
-    /// output parameter is scoped to the method.
+    /// The selected rules determine whether an output can be returned
+    /// (ECMA-334 7th ed 9.7.2.3, Parameter ref safe context, and C# 11
+    /// proposal, Low Level Struct Improvements).
     fn parameter_has_caller_context(&self, name: &str, version: LanguageVersion) -> bool {
-        self.ref_parameter_names.iter().any(|p| &**p == name)
-            || ((LanguageVersion::CSharp7..=LanguageVersion::CSharp7_3).contains(&version)
-                && self.out_parameter_names.iter().any(|p| &**p == name))
+        self.parameter_reference(name, version).can_reach(reference_lifetimes::Context::ReturnOnly)
     }
 
     /// The type a `return e;` converts `e` to (15.9.4): the declared return type, except in an
@@ -1450,6 +1478,7 @@ pub(crate) struct LambdaFrame {
     /// Each later use of an outer reference or output parameter pairs
     /// its source position with the index of the original capture.
     repeated_parameter_uses: Vec<(usize, Span)>,
+    pub(crate) repeated_capture_uses: Vec<(usize, Span)>,
 }
 
 /// A local variable, a local constant or a parameter as a scope holds it: its type, and what its
@@ -1476,6 +1505,7 @@ struct LocalDeclaration {
     stack_bound: bool,
     /// Whether this declaration introduces an input parameter.
     input: bool,
+    contexts: Option<reference_lifetimes::DeclaredContexts>,
 }
 
 impl LocalDeclaration {
@@ -1488,6 +1518,7 @@ impl LocalDeclaration {
             unavailable_tuple_names: Vec::new(),
             stack_bound: false,
             input: false,
+            contexts: None,
         }
     }
 }
@@ -1958,6 +1989,22 @@ pub struct Binder {
     pub(crate) reported_static_bases: alloc::collections::BTreeSet<(String, String)>,
     /// Remember the first part that names an attribute base.
     pub(crate) reported_attribute_bases: alloc::collections::BTreeSet<(String, String)>,
+    query: query::State,
+    /// Map a custom task method's body to its name for end point errors in this file.
+    task_method_names: BTreeMap<u32, (usize, Span)>,
+    /// Keep a lambda's builder errors separate until its delegate type is known.
+    task_lambdas: task_returns::TaskLambdaChecks,
+    /// Keep the builder choice for each attributed async method in this file.
+    method_builders: BTreeMap<Span, task_returns::MethodBuilder>,
+    deconstruction_names: Vec<expression_scopes::DeconstructionNames>,
+    closed_names: patterns::declaration_spaces::ClosedNames,
+    initializer_locals: Option<constructor_locals::InitializerLocals>,
+    delegate_trials: crate::symbols::DelegateTrials,
+    instance_initializer: bool,
+    record_reads: record_reads::RecordReads,
+    /// The full base type and the identifier that an access error should underline.
+    record_base_location: Option<(Span, Span)>,
+    reassignment_sites: reference_assignment::RefSites,
 }
 
 /// Flow analysis identifies the statement with an unresolved jump or
@@ -2042,12 +2089,13 @@ fn assignable_from_outside_assembly(model: &Model, declaring: &TypeSymbol, acces
     reaches_outside(access) && type_is_externally_visible(model, declaring)
 }
 
-/// Whether `access` lets code in another assembly touch the member at all, IGNORING where it is
-/// declared. `protected` counts: a class in another assembly may derive and assign it.
+/// For CS0649, count each form of protected access on the field and on
+/// its enclosing types. This test does not grant access to a caller.
 fn reaches_outside(access: Accessibility) -> bool {
     matches!(
         access,
         Accessibility::Public | Accessibility::Protected | Accessibility::ProtectedInternal
+            | Accessibility::PrivateProtected
     )
 }
 
@@ -2787,11 +2835,6 @@ impl Binder {
         self.top_level_locals = Some(locals);
     }
 
-    /// Whether the program has top-level statements, which are then its entry point.
-    pub(crate) fn has_top_level_statements(&self) -> bool {
-        self.top_level_locals.is_some()
-    }
-
     /// Binds what follows under `context`, the nullable context of the file it comes from.
     pub fn set_nullable_context(&mut self, context: lamella_syntax::lexer::NullableContext) {
         self.nullable_context = context;
@@ -3115,7 +3158,8 @@ impl Binder {
     }
 
     /// Ends a source unit for the unused-field warnings. A field whose declaration has an error draws none, and the
-    /// diagnostics of the unit are here to say so.
+    /// diagnostics of the unit are here to say so. The unit with the last part of a record settles the warnings for
+    /// the parameters that no initializer reads.
     pub(crate) fn settle_unit_fields(&mut self) {
         let declaration_errors: alloc::vec::Vec<Span> = self.diagnostics.iter()
             .filter(|d| d.severity() == lamella_syntax::diagnostic::Severity::Error)
@@ -3129,6 +3173,9 @@ impl Binder {
         };
         let unit = self.source_unit;
         self.private_fields.retain(|field| field.unit != unit || !suppressed(field));
+        let first_unread_parameter = self.diagnostics.len();
+        self.report_unread_record_parameters();
+        self.mark_body_phase(first_unread_parameter);
     }
 
     /// The unused-field warnings of the whole compilation, each with the source unit that declares the field:
@@ -3314,7 +3361,7 @@ impl Binder {
     /// errors, at `f` and at `g`). Every other diagnostic stays where the type is written.
     pub(crate) fn resolve_declared_type(&mut self, ty: &TypeRef, names: &[Span]) -> TypeSymbol {
         let enclosing = core::mem::replace(&mut self.constraint_report, ConstraintReport::AtNames(names.to_vec()));
-        let resolved = self.resolve_type_ref(ty);
+        let resolved = self.resolve_declaration_with_record_base(ty);
         self.constraint_report = enclosing;
         resolved
     }
@@ -3843,16 +3890,17 @@ impl Binder {
     /// member arm uses, rather than a second statement of the same rule.
     fn check_type_is_accessible(&mut self, resolved: &TypeSymbol, span: Span) -> bool {
         if self.type_is_accessible_here(resolved) {
-            return true;
+            return self.check_import_identity(resolved, span);
         }
         let definition = definition_of(resolved);
         let Some(info) = self.model.get_by_symbol(&definition) else {
             return true;
         };
+        if let Some(d) = self.friend_denial(&definition, info.accessibility, None, span) { self.report(d); return false; }
         let rendered = self.inaccessible_type_display(resolved, &info);
         self.report(Diagnostic::new(
             DiagnosticKind::Inaccessible { member: rendered },
-            span,
+            self.record_access_span(&info, span),
         ));
         false
     }
@@ -3925,7 +3973,7 @@ impl Binder {
     fn named_type_reference(&mut self, ty: TypeSymbol, span: Span) -> BoundExpr {
         // The name can be just the last part of a qualified expression.
         // Check for an obsolete type at the whole expression's span.
-        self.check_type_is_accessible(&ty, span);
+        if !self.check_receiver_type(&ty, span) { return error_expr(); }
         BoundExpr {
             kind: BoundExprKind::TypeReference(ty.clone()),
             ty,
@@ -5473,6 +5521,7 @@ impl Binder {
     pub(crate) fn builtin_implicit_conversion(&self, from: &TypeSymbol, to: &TypeSymbol) -> bool {
         converts(&self.model, from, to)
             || self.parameter_conversion(from, to, false)
+            || self.scoped_variance_conversion(from, to, self.language_version())
             || self.tuple_type_converts(from, to)
     }
 
@@ -5603,7 +5652,7 @@ impl Binder {
                     && (self.is_delegate_type(target) || is_value_tuple(target)));
         }
         if matches!(value.kind, BoundExprKind::MethodGroup { .. }) {
-            return self.method_group_matches_delegate(value, target);
+            return self.group_assignable(value, target);
         }
         if is_throw_marker(&value.ty) || is_default_literal_marker(&value.ty) {
             return !target.is_void();
@@ -5636,6 +5685,8 @@ impl Binder {
         // conversion draws the language-version error for C# 1, at the operand as it is written
         // where the caller records it, and otherwise at the span this check is given.
         if let BoundExprKind::MethodGroup { name, receiver_is_explicit, .. } = &value.kind {
+            let span = self.imported_conversion_span(value, span);
+            if self.check_group_base(value, target, span) { return; }
             let to_delegate = self
                 .type_info_of(target)
                 .is_some_and(|info| info.kind == TypeKind::Delegate);
@@ -6201,6 +6252,7 @@ impl Binder {
             self.report(Diagnostic::new(DiagnosticKind::ArglistOutsideCall, span));
             return;
         }
+        if self.report_variant_assignment(from, to, span) { return; }
         let mut source = from.to_string().into();
         let mut target = to.to_string().into();
         let source_scoped = Self::show_reference(&self.model, &mut source);
@@ -6336,6 +6388,7 @@ impl Binder {
         if typeless_kind(&expr.ty).is_some() && !target.is_error() {
             return self.convert_arms(expr, target);
         }
+        if let Some(result) = self.convert_group_base(&expr, target, allow_user_defined) { return result; }
         if matches!(expr.kind, BoundExprKind::MethodGroup { .. })
             && self
                 .type_info_of(target)
@@ -6652,6 +6705,7 @@ impl Binder {
                     Some(self.bind_stackalloc_to_non_span(expr, target))
                 }
             }
+            ExprKind::Conditional { when_true, when_false, .. } if Self::reference_arms(when_true, when_false) => None,
             ExprKind::Conditional { condition, when_true, when_false }
                 if self.language_version >= LanguageVersion::CSharp9
                     && (target_typed_creation(when_true) || target_typed_creation(when_false))
@@ -7478,6 +7532,7 @@ impl Binder {
         if target.is_error() {
             return error_expr();
         }
+        if let Some(value) = self.bind_function_target(expr, target) { return value; }
         let Some(invoke) = self.delegate_invoke_signature(target) else {
             if anonymous_method {
                 return self.anonymous_target_error(expr, target);
@@ -7733,7 +7788,7 @@ impl Binder {
                 ParameterMode::In | ParameterMode::Value => {}
             }
         }
-        let returns = LambdaReturn::of(&invoke.return_type, is_async);
+        let returns = self.check_lambda_task(&invoke.return_type, is_async, &body, whole);
         let handlers = self.enter_function_body();
         // A `return ref` in the body answers to the delegate's return, as its `return`s answer to
         // the delegate's return type, so the enclosing method's read-only return does not reach it.
@@ -7753,6 +7808,7 @@ impl Binder {
                 };
                 BoundLambdaBody::Expression(self.bind_throw_expression(operand, ty))
             }
+            Lambda(LambdaBody::Expression(e)) if let Some(body) = self.bind_lambda_reference(e, &invoke.return_type) => body,
             Lambda(LambdaBody::Expression(expression))
                 if matches!(returns, LambdaReturn::Nothing)
                     && matches!(expression.kind, ExprKind::ConditionalAccess { .. }) =>
@@ -7788,7 +7844,7 @@ impl Binder {
                     }
                     LambdaReturn::Value(result) => {
                         self.check_lambda_result(&value, result, expression.span);
-                        BoundLambdaBody::Expression(self.convert(value, result))
+                        BoundLambdaBody::Expression(self.convert_lambda_value(value, result, expression))
                     }
                     LambdaReturn::NotATask => BoundLambdaBody::Expression(value),
                 }
@@ -7846,7 +7902,7 @@ impl Binder {
                     before_parameters_and_body,
                 )
             } else {
-                self.report_unhoistable_captures(&captures, expr.span)
+                self.report_reference_captures(&captures, &frame.capture_spans, &frame.repeated_capture_uses)
             };
             let hoisted: Vec<&Capture> = captures
                 .iter()
@@ -7969,7 +8025,8 @@ impl Binder {
         else {
             return;
         };
-        let required = match (LambdaReturn::of(&return_type, is_async), value) {
+        if self.reject_lambda_value_return(&return_type, span) { return; }
+        let required = match (self.lambda_task_return(&return_type, is_async, Some(span), written.map(|e| e.span)), value) {
             (LambdaReturn::Nothing, Some(value)) if !value.ty.is_error() => {
                 let kind = if return_type.is_void() {
                     DiagnosticKind::LambdaReturnsValueToVoidDelegate
@@ -8116,7 +8173,7 @@ impl Binder {
         let inferred = if values.clone().any(|value| value.ty.is_void()) {
             None
         } else {
-            infer3::common_type(self, values.clone().map(|value| &value.ty))
+            match self.common_function_element(&elements, &leaves) { Ok(ty) => ty, Err(()) => return error_expr() }
         };
         let Some(element_ty) = inferred else {
             // If the only candidate needs an ambiguous operator, report
@@ -8143,7 +8200,7 @@ impl Binder {
                 DiagnosticKind::NoBestTypeForImplicitArray,
                 span,
             ));
-            return error_expr();
+            return self.failed_function_array(&elements, &leaves);
         };
         let elements = elements
             .into_iter()
@@ -8477,13 +8534,13 @@ impl Binder {
     pub(crate) fn current_return_type(&self) -> Option<TypeSymbol> {
         self.current_method
             .as_ref()
-            .map(|method| method.return_value_type().clone())
+            .map(|method| self.effective_value(method).clone())
     }
 
     pub(crate) fn convert_to_return_type(&self, value: BoundExpr) -> BoundExpr {
         match &self.current_method {
             Some(method) => {
-                let target = match method.return_value_type() {
+                let target = match self.effective_value(method) {
                     TypeSymbol::ByRef(_) => return value,
                     other => other.clone(),
                 };
@@ -8713,7 +8770,9 @@ impl Binder {
         ) {
             return None;
         }
-        (!self.is_value_type(other)).then(|| TypeSymbol::Special(SpecialType::Boolean))
+        // A type parameter can be null, unless its constraint says that it is a struct.
+        (!self.is_value_type(other) && !self.satisfies_value_type_constraint(other))
+            .then(|| TypeSymbol::Special(SpecialType::Boolean))
     }
 
     /// The diagnostics gathered so far.
@@ -9230,7 +9289,9 @@ impl Binder {
             self.scopes.iter_mut().map(core::mem::take).collect();
         let names = core::mem::take(&mut self.simple_names);
         let outputs = core::mem::take(&mut self.output_declarations);
-        let result = bind(self);
+        let query = core::mem::take(&mut self.query);
+        let result = self.with_initializer_declarations(bind);
+        self.query = query;
         self.output_declarations = outputs;
         self.simple_names = names;
         for (scope, names) in self.scopes.iter_mut().zip(hidden) {
@@ -9948,7 +10009,7 @@ impl Binder {
             self.gate_feature(Feature::AsyncFunction, body_span);
         }
         let outer_type = core::mem::replace(&mut self.current_type, enclosing_type);
-        if is_async && is_system_task_of_t(&return_type) {
+        if is_async && self.task_has_result(&return_type) {
             returns_value = true;
         }
         self.current_method = Some(MethodContext {
@@ -9979,6 +10040,7 @@ impl Binder {
         for (parameter, ty) in parameters {
             self.declare_local(parameter, ty.clone());
         }
+        self.declare_initializer_locals(name);
         self.enter_inputs();
         let readonly = self.readonly_this_context(body_span);
         let outer_receiver = core::mem::replace(&mut self.readonly_receiver, readonly);
@@ -10038,6 +10100,7 @@ impl Binder {
             &self.method_local_functions,
             constructor,
             initializer.as_ref(),
+            core::mem::take(&mut self.reassignment_sites),
         );
         self.input_flow_span(unassigned);
         let unused_functions = self.unused_local_functions(first_local_function);
@@ -10282,6 +10345,7 @@ impl Binder {
         let outer_initializer = core::mem::replace(&mut self.in_constructor_initializer, true);
         let result = self.bind_constructor_chain_inner(enclosing, initializer);
         self.in_constructor_initializer = outer_initializer;
+        self.save_initializer_locals(initializer, parameters);
         self.exit_scope();
         self.current_type = outer_type;
         // Argument binding, overload resolution and conversion all belong to the constructor's
@@ -10411,6 +10475,7 @@ impl Binder {
         self.report_target_typed_arguments(syntax, &arguments);
         self.report_ignored_names_in_call(&chosen, &initializer.arguments);
         self.check_obsolete_call(&target, &chosen, None, initializer.call_span, &|_, other| *other == chosen);
+        let chosen = self.caller_chain_defaults(&chosen, initializer, &names, &arguments);
         // The constructor prologue carries the spill separately from its parameter-order
         // arguments, so conversions and ref/out addresses evaluate in source order.
         let mut chain_named = false;
@@ -10458,6 +10523,7 @@ impl Binder {
         } else {
             arguments
         };
+        self.check_chain_store(&reference, &arguments, &spilled, syntax, initializer);
         Some((reference, arguments, spilled))
     }
 
@@ -10501,7 +10567,7 @@ impl Binder {
         let was_in_initializer = core::mem::replace(&mut self.in_field_initializer, true);
         let native_constant = constant_required
             && matches!(field_type, TypeSymbol::Special(SpecialType::NInt | SpecialType::NUInt));
-        let span = if native_constant {
+        let span = if native_constant || self.boxes_ref_struct(&value.ty, field_type) {
             initializer_conversion_span(self, &value.ty, field_type, initializer, initializer.span)
         } else {
             initializer.span
@@ -10592,7 +10658,7 @@ impl Binder {
         }
         if !value.ty.is_error() && self.assignable(&value, field_type) {
             if let Some(key) = crate::flow::field_type_key(&enclosing) {
-                self.field_writes.insert((key, field_name.into()));
+                self.record_field_initializer(key, field_name, field_type, &value);
             }
         }
         crate::flow::collect_field_uses(&value, &mut self.field_reads, &mut self.field_writes);
@@ -10611,6 +10677,7 @@ impl Binder {
     ) -> BoundExpr {
         let previous_type = self.current_type.replace(enclosing.clone());
         self.enter_scope();
+        self.declare_primary_parameters(enclosing);
         let was_in_initializer = core::mem::replace(&mut self.in_field_initializer, true);
         let value = match self.bind_target_typed(initializer, field_type) {
             Some(bound) => bound,
@@ -10751,18 +10818,9 @@ impl Binder {
         Some(value)
     }
 
-    /// Use the span of the whole cast for an overflow and the identifier
-    /// for a missing member. Follow only the operand containing the error.
+    /// Use the span of the whole cast for an overflow. Follow only the operand containing the error.
     fn locate_buffer_length_error(mut expr: &Expr, diagnostic: &mut Diagnostic) {
-        use DiagnosticKind::{
-            CheckedConstantConversionOverflow, MemberNotFound, MemberNotFoundOnExpression,
-        };
-        if !matches!(
-            diagnostic.kind,
-            CheckedConstantConversionOverflow { .. }
-                | MemberNotFound { .. }
-                | MemberNotFoundOnExpression { .. }
-        ) {
+        if !matches!(diagnostic.kind, DiagnosticKind::CheckedConstantConversionOverflow { .. }) {
             return;
         }
         let span = diagnostic.span;
@@ -10770,18 +10828,6 @@ impl Binder {
             expr = match &expr.kind {
                 ExprKind::Cast { target, .. } if target.span == span => {
                     diagnostic.span = expr.span;
-                    return;
-                }
-                ExprKind::MemberAccess { receiver, name } if expr.span == span => {
-                    diagnostic.span = name.span;
-                    if matches!(receiver.kind, ExprKind::Base)
-                        && let MemberNotFoundOnExpression { type_name, member } = &diagnostic.kind
-                    {
-                        diagnostic.kind = MemberNotFound {
-                            type_name: type_name.clone(),
-                            member: member.clone(),
-                        };
-                    }
                     return;
                 }
                 ExprKind::Parenthesized(inner) | ExprKind::Checked(inner) | ExprKind::Unchecked(inner)
@@ -10937,6 +10983,7 @@ impl Binder {
     ) -> bool {
         self.diagnostics[diagnostics_before..].iter().any(|diagnostic| {
             diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
+                && !matches!(diagnostic.kind, DiagnosticKind::RecordParameterUnavailable(_))
         }) || (failed_read && self.is_unresolved_constant_expression(value))
     }
 
@@ -11545,6 +11592,7 @@ impl Binder {
             attribute.span,
             &positional.values,
         )?;
+        let constructor = self.caller_attribute_defaults(constructor, attribute, &positional, &arguments);
         let reference = MethodReference {
             declaring_type: class.clone(),
             name: ".ctor".into(),
@@ -11727,6 +11775,35 @@ impl Binder {
         ));
     }
 
+    /// [`gate_async_ref_local`](Self::gate_async_ref_local) for a variable of the type `ty` that an `out` argument, a
+    /// loop, a pattern or a deconstruction declares.
+    pub(crate) fn gate_async_ref_struct(&mut self, ty: &TypeSymbol, span: Span) {
+        if self.type_is_by_ref_like(ty) {
+            self.gate_async_ref_local(span);
+        }
+    }
+
+    /// Whether the `ref struct` `ty` implements `IDisposable`: C# 13's "ref struct interfaces", which is above every
+    /// dialect this build selects. A `foreach` loop or a `using` statement that disposes one of a library draws csc's
+    /// version error. A `ref struct` of the program that names an interface has an error at its declaration.
+    pub(crate) fn gate_ref_struct_interface(&mut self, ty: &TypeSymbol, span: Span) -> bool {
+        let disposable = TypeSymbol::Named(["System".into(), "IDisposable".into()].into());
+        if !self.type_reaches(ty, &disposable) {
+            return false;
+        }
+        if self.type_is_external(&definition_of(ty)) {
+            self.report(Diagnostic::new(
+                DiagnosticKind::FeatureRequiresLaterVersion {
+                    feature: "ref struct interfaces".into(),
+                    required: "13.0".into(),
+                    current: self.language_version,
+                },
+                span,
+            ));
+        }
+        true
+    }
+
     /// Checks a `return` statement against the enclosing method's return type
     /// (15.9.4): `CS0127` for a value in a `void` method, `CS0126` for a missing
     /// value, `CS0029` for a value that does not convert.
@@ -11756,6 +11833,7 @@ impl Binder {
             self.check_lambda_return(value, syntax, span);
             return;
         }
+        if self.check_custom_task_return(&method, value, syntax, span) { return; }
         if method.is_async && is_system_task(&method.return_type) {
             if value.is_some_and(|expr| !expr.ty.is_error()) {
                 self.diagnostics.push(Diagnostic::new(
@@ -11843,7 +11921,7 @@ impl Binder {
         if let Some(ExprKind::RefArgument { operand: written, .. }) =
             syntax.map(|e| &without_parentheses(e).kind)
         {
-            let variable = without_parentheses(written);
+            let variable = address_place_syntax(written);
             // An input can escape only by read-only reference (ECMA-334
             // 7th ed 9.7.2.3, Parameter ref safe context).
             if !self.returns_readonly_ref
@@ -11886,12 +11964,7 @@ impl Binder {
     /// Reports a reference return whose storage cannot escape the method
     /// (ECMA-334 7th ed 9.7.2.1, General).
     fn check_returnable_by_reference(&mut self, operand: &BoundExpr, syntax: &Expr) {
-        if let Some(storage) = self.restricted_ref_storage(operand) {
-            let member = matches!(operand.kind, BoundExprKind::FieldAccess { .. });
-            self.report_ref_storage(storage, member, syntax);
-        } else if let Some(limit) = self.limited_ref_call(operand, false) {
-            self.report_ref_call_limit(limit, syntax);
-        }
+        self.check_reference_return(operand, syntax);
     }
 
     fn report_ref_storage(&mut self, storage: RestrictedRefStorage<'_>, member: bool, syntax: &Expr) {
@@ -11972,14 +12045,7 @@ impl Binder {
     pub(crate) fn declare_ref_local_from_initializer(
         &mut self, name: &str, returnable: bool, is_readonly: bool, initializer: Option<&BoundExpr>,
     ) {
-        let depth = match initializer.map(|expr| &expr.kind) {
-            Some(BoundExprKind::Ref { operand, .. }) => self.ref_safe_depth(operand),
-            _ => self.ref_block_depth(self.scope_ids.len() - 1),
-        };
-        let returnable = returnable && (!is_readonly || depth == 0);
-        if let Some(local) = self.declared_here(name) {
-            local.reference = Some(RefLocal { returnable, is_readonly, depth });
-        }
+        self.remember_reference(name, returnable, is_readonly, initializer);
     }
 
     /// Records a `ref` local whose initializer drew an error. Nothing is known of what the local
@@ -12013,19 +12079,13 @@ impl Binder {
     /// 9.7.2.2, Local variable ref safe context). Record it at the declaration so
     /// a later return can be checked at the use of the local.
     pub(crate) fn storage_outlives_frame(&self, operand: &BoundExpr) -> bool {
-        self.restricted_ref_storage(operand).is_none() && self.limited_ref_call(operand, false).is_none()
+        self.reference_can_return(operand)
     }
 
     /// Zero denotes the caller, one the function member, and larger
     /// depths denote nested blocks (ECMA-334 7th ed 9.7.2.1, General).
     fn ref_block_depth(&self, depth: usize) -> usize {
-        let scope = self.canonical_scope(self.scope_ids[depth]);
-        if self.language_version >= LanguageVersion::CSharp8
-            && (self.is_method_body_scope(scope) || self.scope_is_function(scope))
-        {
-            return 1;
-        }
-        2 + self.scope_ids[..depth].iter().position(|id| *id == scope).unwrap_or(depth)
+        self.block_context(depth).depth()
     }
 
     /// A local inherits the context of its initializer. A call takes the
@@ -12033,61 +12093,14 @@ impl Binder {
     /// temporary supplied for an input (ECMA-334 7th ed 9.7.2.2, Local
     /// variable ref safe context, and 9.7.2.6, Function invocation).
     fn ref_safe_depth(&self, source: &BoundExpr) -> usize {
-        let (root, _) = self.ref_storage_root(source);
-        if let BoundExprKind::Local(name) = &root.kind
-            && let Some(reference) = self.ref_local(name)
-        {
-            return reference.depth;
-        }
-        if let Some(storage) = self.restricted_ref_storage(root) {
-            if let RestrictedRefStorage::Local(name) = storage
-                && let Some((depth, _)) = self.local_declaration(name)
-            {
-                return self.ref_block_depth(depth);
-            }
-            return 1;
-        }
-        // Stack memory lives in the function member, so a reference into it goes no further out.
-        let stack = usize::from(self.refers_to_stack_memory(root));
-        if let Some((_, arguments, saved)) = Self::ref_call_parts(root) {
-            return self.ref_call_sources(arguments, saved)
-                .map(|(_, _, argument)| self.ref_safe_depth(argument))
-                .max().unwrap_or(0).max(stack);
-        }
-        if stack > 0 {
-            return stack;
-        }
-        if !self.readable_ref_source(root) || matches!(root.kind, BoundExprKind::This)
-            || matches!(&root.kind, BoundExprKind::FieldAccess { field: Some(f), .. }
-                if f.constant.is_some())
-        {
-            return self.ref_block_depth(self.scope_ids.len() - 1);
-        }
-        0
+        self.reference_context(source).depth()
     }
 
     /// Whether the reference that a call or a property returns can point into a `stackalloc`: the values
     /// of all arguments limit it, the receiver's included (ECMA-334 7th ed 9.7.2.6, Function
     /// invocation), and a span over stack memory is such a value.
     fn refers_to_stack_memory(&self, root: &BoundExpr) -> bool {
-        let BoundExprKind::Dereference { operand } = &root.kind else { return false };
-        let (call, saved) = match &operand.kind {
-            BoundExprKind::Sequence { spilled, value } => (&**value, spilled.as_slice()),
-            _ => (&**operand, &[][..]),
-        };
-        let limits = |value: &BoundExpr| self.stack_bound_culprit(Self::written_operand(value, saved)).is_some();
-        match &call.kind {
-            BoundExprKind::PropertyAccess { receiver, .. } => limits(receiver),
-            BoundExprKind::Call { callee, arguments, .. } => {
-                let output = |value: &BoundExpr| {
-                    self.language_version >= LanguageVersion::CSharp8
-                        && matches!(value.kind, BoundExprKind::Ref { out: true, .. })
-                };
-                matches!(&callee.kind, BoundExprKind::MethodGroup { receiver, .. } if limits(receiver))
-                    || arguments.iter().any(|value| !output(value) && limits(value))
-            }
-            _ => false,
-        }
+        self.call_stack_source(root)
     }
 
     /// The argument or receiver as it is written, also where the call saves it, or its address, before
@@ -12125,59 +12138,16 @@ impl Binder {
     fn ref_call_sources<'a>(
         &self, arguments: &'a [BoundExpr], saved: &'a [BoundExpr],
     ) -> impl Iterator<Item = (usize, usize, &'a BoundExpr)> + 'a {
-        let scoped_output = self.language_version >= LanguageVersion::CSharp8;
-        arguments.iter().enumerate().filter_map(move |(parameter, argument)| {
-            let BoundExprKind::Ref { out, operand } = &argument.kind else { return None };
-            if *out && scoped_output {
-                return None;
-            }
-            let (position, argument) = Self::ref_call_argument(operand, parameter, saved);
-            (!argument.ty.is_error()).then_some((position, parameter, argument))
-        })
+        Self::reference_arguments(arguments, saved)
     }
 
     /// A reference returned by a call can designate any of the variables
     /// passed by reference. A value supplied for an input lives only in
     /// the caller's frame (ECMA-334 7th ed 9.7.2.6, Function invocation).
-    /// Follow ordinary reference arguments on either side of an input call.
     fn limited_ref_call<'a>(
-        &self, source: &'a BoundExpr, through_input: bool,
+        &self, source: &'a BoundExpr, argument: bool,
     ) -> Option<RefCallLimit<'a>> {
-        let (root, member) = self.ref_storage_root(source);
-        if through_input {
-            if let Some(storage) = self.restricted_ref_storage(root) {
-                return Some(RefCallLimit::Variable(storage, member));
-            }
-            if matches!(root.kind, BoundExprKind::This) {
-                return Some(RefCallLimit::Receiver);
-            }
-            if !self.readable_ref_source(root)
-                || matches!(&root.kind, BoundExprKind::FieldAccess { field: Some(f), .. }
-                    if f.constant.is_some())
-            {
-                return Some(RefCallLimit::Temporary);
-            }
-        }
-        let (method, arguments, saved) = Self::ref_call_parts(root)?;
-        // as_input_reference gives an input the type of its address. A
-        // writable reference argument keeps the type of its referent.
-        let through_input = through_input || arguments.iter().any(|a| {
-            matches!(a.kind, BoundExprKind::Ref { .. }) && matches!(a.ty, TypeSymbol::ByRef(_))
-        });
-        let mut first = usize::MAX;
-        let mut limit = None;
-        for (position, parameter, argument) in self.ref_call_sources(arguments, saved) {
-            if position >= first {
-                continue;
-            }
-            if let Some(inner) = self.limited_ref_call(argument, through_input) {
-                first = position;
-                limit = Some(RefCallLimit::Call {
-                    method, parameter, member, inner: Box::new(inner),
-                });
-            }
-        }
-        limit
+        self.reference_call_limit(source, argument)
     }
 
     /// A field of a struct shares its receiver's storage. Stop at an
@@ -12306,35 +12276,7 @@ impl Binder {
         &self,
         storage: &'a BoundExpr,
     ) -> Option<RestrictedRefStorage<'a>> {
-        let (storage, _) = self.ref_storage_root(storage);
-        match &storage.kind {
-            BoundExprKind::This if self.is_value_type(&storage.ty) => {
-                Some(RestrictedRefStorage::StructReceiver)
-            }
-            BoundExprKind::Local(name) => {
-                if let Some((_, local)) = self.local_declaration(name) {
-                    if local.input {
-                        return None;
-                    }
-                    if let Some(reference) = local.reference {
-                        return (!reference.returnable).then_some(RestrictedRefStorage::RefLocal(name));
-                    }
-                }
-                if let Some(method) = &self.current_method {
-                    if method.parameter_has_caller_context(name, self.language_version) {
-                        return None;
-                    }
-                    if method.out_parameter_names.contains(name) {
-                        return Some(RestrictedRefStorage::ScopedParameter(name));
-                    }
-                    if method.parameter_names.contains(name) {
-                        return Some(RestrictedRefStorage::ValueParameter(name));
-                    }
-                }
-                Some(RestrictedRefStorage::Local(name))
-            }
-            _ => None,
-        }
+        self.variable_reference(storage).1
     }
 
     /// A ref assignment replaces the reference held by a local or by a
@@ -12347,6 +12289,7 @@ impl Binder {
         value_expr: &Expr,
         span: Span,
     ) -> BoundExpr {
+        if self.check_iteration_rebinding(&target, span) { return error_expr(); }
         let readonly_target = match &target.kind {
             BoundExprKind::Local(name)
                 if self.local_declaration(name).is_some_and(|(_, d)| d.input)
@@ -12391,9 +12334,10 @@ impl Binder {
                         DiagnosticKind::RefAssignTypeMismatch {
                             ty: target.ty.to_string().into(),
                         },
-                        value_expr.span,
+                        variable.span,
                     ));
                 }
+                self.check_writable_reference_store(&target, operand, variable, span, before);
             }
         }
         let ty = target.ty.clone();
@@ -12425,18 +12369,7 @@ impl Binder {
         let same = self.check_ref_identity(&operand.ty, ty, written, RefPosition::Reassignment);
         let converted = !same && self.language_version >= LanguageVersion::CSharp8
             && can_cast(&self.model, &operand.ty, ty);
-        let target_depth = self.ref_local(name).map_or(0, |local| local.depth);
-        let source_depth = if converted {
-            self.ref_block_depth(self.scope_ids.len() - 1)
-        } else {
-            self.ref_safe_depth(operand)
-        };
-        if source_depth > target_depth {
-            self.report(Diagnostic::new(DiagnosticKind::NarrowerRefAssignment {
-                source: Self::ref_source_name(written),
-                target: name.into(),
-            }, span));
-        }
+        self.check_reference_store(name, operand, written, span, converted);
     }
 
     fn ref_source_name(expr: &Expr) -> Box<str> {
@@ -12559,6 +12492,7 @@ impl Binder {
             RefPosition::Reassignment => self.readonly_reassignment,
             _ => false,
         };
+        if readonly && self.choice_has_array(operand) { return true; }
         let BoundExprKind::ElementAccess { receiver, .. } = &operand.kind else { return false };
         if !readonly || !matches!(receiver.ty, TypeSymbol::Array { .. }) {
             return false;
@@ -12594,7 +12528,7 @@ impl Binder {
         if let Some(read) = self.indexer_read_as_written(operand) {
             return self.check_ref_operand(&read, syntax, position);
         }
-        let span = syntax.span;
+        let span = self.lambda_reference_operand_span(syntax, position);
         let kind = match &operand.kind {
             BoundExprKind::FieldAccess {
                 field: Some(field), ..
@@ -12858,6 +12792,7 @@ impl Binder {
     /// operator of a compound assignment, are not judged for a target that is refused, as csc does not
     /// judge them.
     fn check_assignment_target(&mut self, target: &BoundExpr, syntax: &Expr) -> bool {
+        if self.readonly_iteration_alias(target) { return self.check_variable(target, syntax, WritePosition::Assignment); }
         if let Some(read) = self.indexer_read_as_written(target) {
             return self.check_assignment_target(&read, syntax);
         }
@@ -13466,6 +13401,7 @@ impl Binder {
     /// Closes the innermost scope.
     pub fn exit_scope(&mut self) {
         if let Some(scope) = self.innermost_scope_id() {
+            self.forget_query_conflicts(scope);
             self.forget_switch_scope(scope);
             self.finish_iterator_locals(scope);
             self.finish_fixed_addresses(scope);
@@ -13499,6 +13435,7 @@ impl Binder {
     ) -> Option<TypeSymbol> {
         self.switch_depth += 1;
         self.label_scopes.enter_switch(sections);
+        self.push_switch_references(sections);
         self.switch_governing_type.replace(governing)
     }
     pub(crate) fn exit_switch(
@@ -13509,6 +13446,7 @@ impl Binder {
         self.switch_depth = self.switch_depth.saturating_sub(1);
         self.switch_governing_type = outer;
         self.diagnostics.extend(self.label_scopes.exit_switch(sections));
+        self.pop_switch_references();
     }
     /// Whether a `continue` is valid here (inside a loop).
     pub(crate) fn in_loop(&self) -> bool {
@@ -13593,7 +13531,7 @@ impl Binder {
     }
     /// What owns `name`, if a statement does.
     pub(crate) fn readonly_local_kind(&self, name: &str) -> Option<&'static str> {
-        self.local_declaration(name)?.1.read_only
+        self.local_declaration(name)?.1.readonly_storage_kind()
     }
     /// Records the targets that were in scope before the handler opened. A jump from
     /// the handler to one of those targets leaves the handler (ECMA-334 2nd ed
@@ -13657,6 +13595,7 @@ impl Binder {
         if self.check_section_name(name, span) {
             return;
         }
+        if self.shadows_constructor_parameter(name, span) { return; }
         if self.local_in_current_scope(name) {
             self.report(Diagnostic::new(
                 DiagnosticKind::DuplicateLocal { name: name.into() },
@@ -13730,14 +13669,10 @@ impl Binder {
         self.mark_read_only(name, "foreach iteration variable");
     }
 
-    /// Marks the local just declared as `name` stack-bound when `initializer` refers to stack
-    /// memory: its escape scope is its initializer's, for the rest of its life.
+    /// Record the initializer's safe context on the declaration
+    /// (ECMA-334 7th ed 16.4.12.3, Local variable safe context).
     pub(crate) fn note_stack_bound_local(&mut self, name: &str, initializer: Option<&BoundExpr>) {
-        if initializer.is_some_and(|value| self.stack_bound_culprit(value).is_some())
-            && let Some(local) = self.declared_here(name)
-        {
-            local.stack_bound = true;
-        }
+        self.remember_value(name, initializer);
     }
 
     /// Whether `name` resolves to a local [`Self::note_stack_bound_local`] marked.
@@ -13745,119 +13680,20 @@ impl Binder {
         self.local_declaration(name).is_some_and(|(_, local)| local.stack_bound)
     }
 
-    /// What makes `value` refer to stack memory that dies with the method, when anything does: a
-    /// `stackalloc` into a span, or a local holding one. Only a value of a ref struct type can
-    /// carry either. A call, property or indexer returning one carries whatever its receiver and
-    /// ref struct arguments carry (csc's rule for a method invocation), and a conversion or a
-    /// conditional whatever its operands do.
+    /// Identify the local or stack allocation that limits a copy.
     fn stack_bound_culprit(&self, value: &BoundExpr) -> Option<StackBound> {
-        if !self.type_is_by_ref_like(&value.ty) {
-            return None;
-        }
-        match &value.kind {
-            BoundExprKind::StackAlloc {
-                span_constructor: Some(_),
-                ..
-            } => Some(StackBound::StackAlloc(value.ty.clone())),
-            BoundExprKind::Local(name) => self
-                .is_stack_bound_local(name)
-                .then(|| StackBound::Local(name.clone())),
-            BoundExprKind::Conversion { operand, .. } | BoundExprKind::Cast { operand, .. } => {
-                self.stack_bound_culprit(operand)
-            }
-            BoundExprKind::Conditional {
-                when_true,
-                when_false,
-                ..
-            } => self
-                .stack_bound_culprit(when_true)
-                .or_else(|| self.stack_bound_culprit(when_false)),
-            BoundExprKind::Call {
-                callee, arguments, ..
-            } => {
-                let receiver = match &callee.kind {
-                    BoundExprKind::MethodGroup { receiver, .. } => Some(&**receiver),
-                    _ => None,
-                };
-                receiver
-                    .and_then(|receiver| self.stack_bound_culprit(receiver))
-                    .or_else(|| arguments.iter().find_map(|a| self.stack_bound_culprit(a)))
-            }
-            // A field whose type is a ref struct has its receiver's safe context
-            // (ECMA-334 7th ed 16.4.12.4, Field safe context).
-            BoundExprKind::FieldAccess { receiver, .. }
-            | BoundExprKind::PropertyAccess { receiver, .. } => self.stack_bound_culprit(receiver),
-            BoundExprKind::IndexerAccess {
-                receiver, indices, ..
-            } => self
-                .stack_bound_culprit(receiver)
-                .or_else(|| indices.iter().find_map(|index| self.stack_bound_culprit(index))),
-            BoundExprKind::ObjectCreation { arguments, .. } => {
-                arguments.iter().find_map(|argument| self.stack_bound_culprit(argument))
-            }
-            _ => None,
-        }
+        self.stack_origin(value)
     }
 
-    /// Reports a return or assignment that would expose stack memory outside the method
-    /// (ECMA-334 7th ed 16.4.12.1, General). The diagnostic identifies the local or
-    /// stack allocation that supplies the value.
+    /// Check the value after its conversion to the return type
+    /// (ECMA-334 7th ed 16.4.12.1, General).
     pub(crate) fn check_stack_escape(&mut self, value: &BoundExpr, written: &Expr) {
-        let kind = match self.stack_bound_culprit(value) {
-            None => return,
-            Some(StackBound::StackAlloc(ty)) => DiagnosticKind::StackAllocEscapes {
-                type_name: ty.short_name().into(),
-            },
-            Some(StackBound::Local(name)) => DiagnosticKind::StackBoundLocalEscapes { name },
-        };
-        let span = self.escape_position(value, written);
-        self.report(Diagnostic::new(kind, span));
+        self.check_value_return(value, written);
     }
 
-    /// Where an escaping `value` written as `written` is reported: at the arm of a conditional
-    /// that holds the stack memory, as csc reports it, else at the expression.
+    /// Locate the expression that supplies the short-lived storage.
     fn escape_position(&self, value: &BoundExpr, written: &Expr) -> Span {
-        let value = match &value.kind {
-            BoundExprKind::Conversion { operand, .. } | BoundExprKind::Cast { operand, .. } => {
-                &**operand
-            }
-            _ => value,
-        };
-        match (&written.kind, &value.kind) {
-            (ExprKind::Parenthesized(inner), _) => self.escape_position(value, inner),
-            (
-                ExprKind::MemberAccess { receiver: source, .. },
-                BoundExprKind::FieldAccess { receiver, .. },
-            ) => {
-                // Highlight the whole field access unless a branch of its receiver
-                // supplies a more precise location.
-                let span = self.escape_position(receiver, source);
-                if span == without_parentheses(source).span {
-                    written.span
-                } else {
-                    span
-                }
-            }
-            (
-                ExprKind::Conditional {
-                    when_true,
-                    when_false,
-                    ..
-                },
-                BoundExprKind::Conditional {
-                    when_true: bound_true,
-                    when_false: bound_false,
-                    ..
-                },
-            ) => {
-                if self.stack_bound_culprit(bound_true).is_some() {
-                    self.escape_position(bound_true, when_true)
-                } else {
-                    self.escape_position(bound_false, when_false)
-                }
-            }
-            _ => written.span,
-        }
+        self.value_position(value, written)
     }
 
     /// Gives the local `name` of the innermost scope `names` as the element names of its tuple type. The names are part of
@@ -13884,6 +13720,7 @@ impl Binder {
     /// The names `receiver`'s tuple would infer at C# 7.1, when it is a local declared at C# 7.0 from a literal
     /// (or a copy of one); empty otherwise.
     pub(crate) fn unavailable_tuple_names_of(&self, receiver: &BoundExpr) -> Vec<Option<Box<str>>> {
+        if let Some(names) = receiver.ty.unavailable_projections() { return names.to_vec(); }
         match &receiver.kind {
             BoundExprKind::Local(name) => self
                 .local_declaration(name)
@@ -13975,6 +13812,7 @@ impl Binder {
     fn for_declarator(&self, name: &str) -> Option<(usize, u32)> {
         self.for_declarators.iter().rev()
             .find_map(|(depth, names)| names.get(name).map(|start| (*depth, *start)))
+            .max(self.pending_switch_reference(name))
     }
 
     /// A reference before the declarator is an error (ECMA-334 2nd ed
@@ -14065,6 +13903,7 @@ impl Binder {
             };
             if let Some(kind) = kind {
                 reported.push(capture.name.clone());
+                if is_reference && self.report_iteration_capture(capture) { continue; }
                 self.report(Diagnostic::new(kind, span));
             }
         }
@@ -14129,7 +13968,7 @@ impl Binder {
             if input {
                 continue;
             }
-            if let Some(seen) = frame.captures.iter_mut().find(|seen| &*seen.name == name) {
+            if let Some(seen) = frame.record_reference_use(name, span) {
                 if let Some(reads) = &mut seen.callback_reads {
                     reads.insert(span);
                 }
@@ -14441,7 +14280,7 @@ impl Binder {
             self.report(Diagnostic::new(DiagnosticKind::DiscardWithoutType, target.span));
             return error_expr();
         }
-        let bound = self.bind_expression(value);
+        let bound = self.discarded_value(value, target.span);
         if bound.ty.is_void() {
             self.report(Diagnostic::new(DiagnosticKind::VoidAssignedToDiscard, value.span));
             return error_expr();
@@ -14484,6 +14323,7 @@ impl Binder {
             || self.for_declarators.iter().any(|(depth, names)| {
                 (floor..innermost).contains(depth) && names.contains_key(name)
             })
+            || self.hides_deconstruction(name, floor..innermost)
             || (floor == 0 && self.hides_enclosing_output(name))
     }
 
@@ -14640,6 +14480,7 @@ impl Binder {
     /// Keep the written receiver or the simple name that supplies it. The
     /// selected overload tells flow analysis whether the call uses an instance.
     fn record_constructor_receiver(&mut self, expr: &Expr, bound: &BoundExpr) {
+        self.record_parameter_access(expr, bound);
         let Some(constructor) = &mut self.struct_constructor else { return };
         if self.in_nameof {
             return;
@@ -14776,6 +14617,7 @@ impl Binder {
                 );
                 return;
             }
+            if getter && self.generated_position_read(name, span) { return; }
         }
         let selected = match self.resolve_member(receiver, name) {
             MemberResolution::Property { declaring_type, .. } => declaring_type,
@@ -14804,6 +14646,7 @@ impl Binder {
                     | ExprKind::ElementAccess { .. }
             )
             && !self.in_unsafe_context(expr.span)
+            && !self.in_generated_record_body(expr.span)
         {
             self.report(Diagnostic::new(
                 DiagnosticKind::PointerInSafeContext,
@@ -14828,6 +14671,7 @@ impl Binder {
     /// The forms of [`Self::bind_expression`], before the check every bound expression takes.
     fn bind_expression_form(&mut self, expr: &Expr, invoked_arity: Option<usize>) -> BoundExpr {
         let bound = match &expr.kind {
+            ExprKind::Query(query) => self.bind_query(query),
             ExprKind::Literal(literal) => {
                 let ty = match literal_type(literal) {
                     TypeSymbol::Special(special) => self.resolve_special_type(special, expr.span),
@@ -15060,7 +14904,12 @@ impl Binder {
                 let ty = if self.is_implicitly_typed(ty) {
                     TypeSymbol::Error
                 } else {
-                    self.resolve_type_ref(ty)
+                    let written = self.resolve_type_ref(ty);
+                    // A name in angle brackets is a discard's or the compiler's own.
+                    if !name.starts_with('<') {
+                        self.gate_async_ref_struct(&written, ty.span);
+                    }
+                    written
                 };
                 self.declare_expression_variable(name, ty.clone(), *name_span);
                 BoundExpr {
@@ -15153,7 +15002,7 @@ impl Binder {
                             TypeSymbol::Special(SpecialType::Single | SpecialType::Double)
                         ));
                 let bound = self.with_delegate_conversion_span(target.span, Some(expr), |binder| {
-                    binder.bind_cast(operand, ty, site)
+                    binder.bind_function_cast(operand, ty, site, expr.span)
                 });
                 // Constant subexpressions evaluate at compile time even outside
                 // constant declarations (ECMA-334 2nd ed 14.15; 4th ed 14.16).
@@ -15374,6 +15223,7 @@ impl Binder {
                         // Keep the operand so flow analysis sees the locals it reads.
                         TypeSymbol::Error
                     }
+                    TypeTestOperation::As if self.invalid_variant_as(&operand.ty, &resolved, expr.span) => TypeSymbol::Error,
                     TypeTestOperation::As => resolved.clone(),
                 };
                 if declared.is_some() {
@@ -15390,6 +15240,7 @@ impl Binder {
                         ));
                     }
                     self.declare_expression_variable(&name, resolved.clone(), at);
+                    self.gate_async_ref_struct(&resolved, span);
                     name
                 });
                 BoundExpr {
@@ -15550,7 +15401,7 @@ impl Binder {
                 // checked and unchecked operators). Keep the group visible
                 // for overload resolution and delegate conversion.
                 let inner = self.parenthesized_result(inner, value, expr.span);
-                if matches!(inner.kind, BoundExprKind::MethodGroup { .. }) {
+                if reference_results::transparent_place_or_group(&inner) {
                     return inner;
                 }
                 let ty = inner.ty.clone();
@@ -16142,6 +15993,7 @@ impl Binder {
         {
             return self.bind_anonymous_operands(operator, [left_expr, right_expr], index, span);
         }
+        if let Some(bound) = self.bind_tuple_syntax(operator, left_expr, right_expr, span) { return bound; }
         let mark = self.diagnostics.len();
         let (left, right) = match (left_is_default, right_is_default) {
             (true, true) => {
@@ -16658,7 +16510,7 @@ impl Binder {
         }
         let walk = self.receiver_member_walk(&receiver.ty);
         let mut methods = self
-            .invocable_method_tiers(&receiver.ty, name, walk)
+            .group_declarations(group, &receiver.ty, name, walk)
             .into_iter()
             .flat_map(|(_, tier)| tier);
         matches!((methods.next(), methods.next()), (Some(method), None) if method.type_parameters.is_empty())
@@ -16691,7 +16543,17 @@ impl Binder {
         if let Some(bound) = self.prepare_native_binary(operator, &mut left, &mut right, span) {
             return bound;
         }
+        if let Some(bound) = self.try_tuple_equality(operator, &left, &right, span) { return bound; }
         if let Some(bound) = self.bind_lifted_binary(operator, left.clone(), right.clone(), span) {
+            let null = if self.native_null_operand(&right) {
+                Some((&right, &left))
+            } else {
+                self.native_null_operand(&left).then_some((&left, &right))
+            };
+            if let Some((null, other)) = null.filter(|_| !bound.ty.is_error()) {
+                let written = crate::conversion::nullable_underlying(&null.ty).map(|_| &null.ty);
+                self.warn_of_a_null_operand(operator, written, &other.ty, &bound.ty, span);
+            }
             return bound;
         }
         if let Some(bound) = self.bind_decimal_constant_binary(operator, &left, &right, span) {
@@ -16815,15 +16677,19 @@ impl Binder {
             if let Some(lifted) = self.bind_value_beside_null(operator, &left, &right, span) {
                 return lifted;
             }
-            self.diagnostics.push(Diagnostic::new(
-                DiagnosticKind::OperatorNotApplicable {
-                    operator: operator_symbol(operator).into(),
-                    left: left.ty.to_string().into(),
-                    right: right.ty.to_string().into(),
-                },
-                span,
-            ));
-            TypeSymbol::Error
+            if operator == BinaryOperator::Add && self.concatenates_beside_null(&left.ty, &right.ty) {
+                TypeSymbol::Special(SpecialType::String)
+            } else {
+                self.diagnostics.push(Diagnostic::new(
+                    DiagnosticKind::OperatorNotApplicable {
+                        operator: operator_symbol(operator).into(),
+                        left: left.ty.to_string().into(),
+                        right: right.ty.to_string().into(),
+                    },
+                    span,
+                ));
+                TypeSymbol::Error
+            }
         };
         // In C# 1-7.3, integral constant arithmetic that overflows is a compile-time
         // error unless explicitly unchecked (ECMA-334 2nd ed 14.15; 4th ed 14.16; C# 3.0 spec, 7.18;
@@ -17599,6 +17465,7 @@ impl Binder {
                 return Some(self.bind_delegate_equality(operator, left, right));
             }
         }
+        if let Some(result) = self.bind_natural_group_equality(operator, left, right, span) { return Some(result); }
         let operand_name = |operand: &BoundExpr| {
             if matches!(operand.kind, BoundExprKind::MethodGroup { .. }) {
                 "method group".into()
@@ -18409,6 +18276,10 @@ impl Binder {
         // Lifted unary operators follow ECMA-334 4th ed 14.2.7; C# 3.0 spec, 7.2.7;
         // C# 4.0 spec, 7.3.7; ECMA-334 5th ed 12.4.8; 6th ed 11.4.8; 7th ed 12.4.8.
         if let Some(bound) = self.bind_lifted_unary(operator, operand.clone(), span) {
+            if self.native_null_operand(&operand) {
+                let ty = bound.ty.to_string().into();
+                self.report(Diagnostic::new(DiagnosticKind::LiftedResultAlwaysNull(ty), span));
+            }
             return bound;
         }
         // A method group is not a value, so no unary operator applies to it (ECMA-334 2nd ed 14.1, Expression
@@ -19384,6 +19255,7 @@ impl Binder {
         when_true: &Expr,
         when_false: &Expr,
     ) -> BoundExpr {
+        if Self::reference_arms(when_true, when_false) { return self.bind_reference_choice(condition, when_true, when_false); }
         self.bind_conditional_with_destination(condition, when_true, when_false, None)
     }
 
@@ -20026,7 +19898,7 @@ impl Binder {
         if typeless_kind(&value.ty).is_some() {
             return self.finish_typeless(value, syntax, target);
         }
-        self.check_assignable(&value, target, without_parentheses(syntax).span);
+        self.check_element_assignment(&value, syntax, target);
         self.convert(value, target)
     }
 
@@ -20233,6 +20105,7 @@ impl Binder {
             values.push(self.bind_switch_arm(&arm.value));
             tests.push(self.finish_arm_test(test));
         }
+        let governing = self.positional_switch_input(governing, &subject, &mut tests, &guards, span);
         let natural = self.switch_natural_type(&values);
         let marker = typeless_marker(
             Typeless::Switch,
@@ -20592,6 +20465,35 @@ impl Binder {
         }
     }
 
+    /// The nullable type that the literal `null` takes beside a nullable operand of the type
+    /// `underlying`. It is the operand's own type, but the count of a shift is an `int`, and what
+    /// `+` adds to an enum is a number of its underlying type (ECMA-334 4th ed 14.8, Shift
+    /// operators, and 14.7.4, Addition operator).
+    fn null_operand_type(&self, operator: BinaryOperator, underlying: &TypeSymbol, on_right: bool) -> TypeSymbol {
+        let count = TypeSymbol::Special(SpecialType::Int32);
+        match operator {
+            BinaryOperator::LeftShift | BinaryOperator::RightShift if on_right => self.nullable_of(&count),
+            BinaryOperator::Add => self.nullable_of(&self.enum_underlying_type(underlying).unwrap_or_else(|| underlying.clone())),
+            _ => self.nullable_of(underlying),
+        }
+    }
+
+    /// Whether `+` concatenates strings although neither operand is one: beside the literal `null`,
+    /// which converts to `string`, an operand that converts to `object` fits `string +(object,
+    /// string)` (ECMA-334 2nd ed 14.7.4, Addition operator). An operator of the operand's own type
+    /// comes first.
+    fn concatenates_beside_null(&self, left: &TypeSymbol, right: &TypeSymbol) -> bool {
+        let null = TypeSymbol::Special(SpecialType::Null);
+        let other = match (*left == null, *right == null) {
+            (true, false) => right,
+            (false, true) => left,
+            _ => return false,
+        };
+        !other.is_void()
+            && !self.type_is_by_ref_like(other)
+            && self.builtin_implicit_conversion(other, &TypeSymbol::Special(SpecialType::Object))
+    }
+
     /// Binds a value beside the literal `null` with the lifted operator, whose parameters are the
     /// nullable types: the value and the literal convert to the nullable type of the value
     /// (ECMA-334 4th ed 14.2.7, Lifted operators). The result never varies, so it draws a warning.
@@ -20622,13 +20524,7 @@ impl Binder {
         }
         let nullable = self.nullable_of(&ty);
         let value = self.convert(value.clone(), &nullable);
-        // The count of a shift is an int, whatever the type of the shifted value.
-        let null = if matches!(operator, Op::LeftShift | Op::RightShift) && value_on_left {
-            let count = self.nullable_of(&TypeSymbol::Special(SpecialType::Int32));
-            self.convert(null.clone(), &count)
-        } else {
-            null.clone()
-        };
+        let null = null.clone();
         let (left, right) = if value_on_left { (value, null) } else { (null, value) };
         let equality = matches!(operator, Op::Equal | Op::NotEqual);
         let predefined = ty == TypeSymbol::Special(SpecialType::Decimal) || self.equality_comparable(&ty, &ty);
@@ -20646,28 +20542,66 @@ impl Binder {
         if bound.ty.is_error() {
             return Some(bound);
         }
-        let promoted = || match as_special(&ty) {
-            Some(special) => binary_numeric_promotion(special, special).map_or(ty.clone(), TypeSymbol::Special),
-            None => ty.clone(),
-        };
-        let warning = match operator {
-            Op::Equal | Op::NotEqual if predefined => Some(DiagnosticKind::ValueComparedWithNull {
-                result: operator == Op::NotEqual,
-                value_type: promoted().to_string().into(),
-                null_type: self.nullable_of(&promoted()).to_string().into(),
-            }),
-            Op::Equal | Op::NotEqual => None,
+        self.warn_of_a_null_operand(operator, None, &ty, &bound.ty, span);
+        Some(bound)
+    }
+
+    /// Warns of a lifted operator with an operand that is always null: a null of the type `null`, or the
+    /// literal without one. The result is null then, and an ordering is false (ECMA-334 4th ed 14.2.7, Lifted
+    /// operators). An operand of the type `other` that is never null does not equal it either; the warning
+    /// is about the predefined operators alone.
+    fn warn_of_a_null_operand(
+        &mut self,
+        operator: BinaryOperator,
+        null: Option<&TypeSymbol>,
+        other: &TypeSymbol,
+        result: &TypeSymbol,
+        span: Span,
+    ) {
+        use crate::conversion::nullable_underlying;
+        use BinaryOperator as Op;
+        let never_null = nullable_underlying(other).is_none();
+        let other = nullable_underlying(other).unwrap_or(other);
+        let partner = null.and_then(nullable_underlying).unwrap_or(other);
+        let promoted = match (as_special(other), as_special(partner)) {
+            (Some(other), Some(partner)) => binary_numeric_promotion(other, partner).map(TypeSymbol::Special),
+            _ => None,
+        }
+        .unwrap_or_else(|| other.clone());
+        let null_type = null.cloned().unwrap_or_else(|| self.nullable_of(&promoted)).to_string().into();
+        let kind = match operator {
+            Op::Equal | Op::NotEqual => {
+                let predefined = promoted == TypeSymbol::Special(SpecialType::Decimal)
+                    || self.equality_comparable(&promoted, &promoted);
+                if !never_null || !predefined {
+                    return;
+                }
+                DiagnosticKind::ValueComparedWithNull {
+                    result: operator == Op::NotEqual,
+                    value_type: promoted.to_string().into(),
+                    null_type,
+                }
+            }
             Op::LessThan | Op::LessThanOrEqual | Op::GreaterThan | Op::GreaterThanOrEqual => {
-                Some(DiagnosticKind::OrderingWithNull(self.nullable_of(&promoted()).to_string().into()))
+                DiagnosticKind::OrderingWithNull(null_type)
             }
             // `false & null` and `true | null` have a value.
-            Op::BitwiseAnd | Op::BitwiseOr if ty == TypeSymbol::Special(SpecialType::Boolean) => None,
-            _ => Some(DiagnosticKind::LiftedResultAlwaysNull(bound.ty.to_string().into())),
+            Op::BitwiseAnd | Op::BitwiseOr if *other == TypeSymbol::Special(SpecialType::Boolean) => return,
+            _ => DiagnosticKind::LiftedResultAlwaysNull(result.to_string().into()),
         };
-        if let Some(kind) = warning {
-            self.report(Diagnostic::new(kind, span));
+        self.report(Diagnostic::new(kind, span));
+    }
+
+    /// Warns of a compound assignment whose value is always null, once for the assignment and with the type of its
+    /// target, `&=` and `|=` of `bool?` included. A native integer has the warning of its operator.
+    fn warn_of_a_null_compound(&mut self, target: &TypeSymbol, value: &BoundExpr, span: Span) {
+        if crate::conversion::nullable_underlying(target).is_some()
+            && self.native_null_operand(value)
+            && !Self::native_compound_operands(target, &value.ty)
+        {
+            let ty = target.to_string().into();
+            self.report(Diagnostic::new(DiagnosticKind::LiftedResultAlwaysNull(ty), span));
         }
-        Some(bound)
     }
 
     fn bind_nullable_null_comparison(
@@ -20883,7 +20817,7 @@ impl Binder {
                 };
                 return (BoundStmtKind::Expression(call), true);
             }
-            return (BoundStmtKind::Expression(bound), false);
+            return (BoundStmtKind::Expression(reference_results::discard_reference_call(bound)), false);
         };
         let holder: Box<str> = alloc::format!("<cond>{}", expr.span.start).into();
         let Some(ConditionalAccessParts { receiver, test, access, spill }) =
@@ -21007,7 +20941,15 @@ impl Binder {
     }
 
     fn bind_conditional_access_tail(&mut self, access: &Expr, span: Span) -> BoundExpr {
+        let before = self.diagnostics.len();
+        let behind = member_behind_the_test(access);
         let access = self.bind_expression(access);
+        // An error of the member straight behind `?.` begins at the dot.
+        if let Some((name, from_the_dot)) = behind {
+            for error in self.diagnostics.iter_mut().skip(before).filter(|error| error.span == name) {
+                error.span = from_the_dot;
+            }
+        }
         // A method group carries the error type until it has a target. Report it before
         // either caller treats that type as an earlier binding failure.
         if matches!(access.kind, BoundExprKind::MethodGroup { .. }) {
@@ -21056,15 +20998,16 @@ impl Binder {
             return Some(call);
         }
         let null_literal = |e: &BoundExpr| matches!(e.kind, BoundExprKind::Literal(Literal::Null));
-        let (left, right) = if crate::conversion::nullable_underlying(&left.ty).is_some()
+        let (left, right) = if let Some(underlying) = crate::conversion::nullable_underlying(&left.ty)
             && null_literal(&right)
         {
-            let ty = left.ty.clone();
+            let ty = self.null_operand_type(operator, underlying, true);
             let right = self.convert(right, &ty);
             (left, right)
-        } else if crate::conversion::nullable_underlying(&right.ty).is_some() && null_literal(&left)
+        } else if let Some(underlying) = crate::conversion::nullable_underlying(&right.ty)
+            && null_literal(&left)
         {
-            let ty = right.ty.clone();
+            let ty = self.null_operand_type(operator, underlying, false);
             let left = self.convert(left, &ty);
             (left, right)
         } else {
@@ -22082,7 +22025,7 @@ impl Binder {
                     return self.bind_cast(as_underlying, ty, span);
                 }
             }
-            if !can_cast(&self.model, &operand.ty, &ty) {
+            if let Some(span) = self.failed_cast_site(&operand.ty, &ty, span) {
                 let to = ty.to_string().into();
                 let null = matches!(operand.kind, BoundExprKind::Literal(Literal::Null));
                 let kind = if null && self.is_value_type(&ty) {
@@ -22858,7 +22801,7 @@ impl Binder {
         let before = self.diagnostics.len();
         self.check_accessible(declaring, event.accessibility, &event.name, name_span);
         let receiver = if self.diagnostics.len() == before { receiver(self) } else { error_expr() };
-        let receiver = self.prepare_event_receiver(receiver, event, declaring, operator, target.span);
+        let prepared = self.prepare_event_receiver(receiver, event, declaring, operator, target.span);
         let value = match anonymous_function(value_expr) {
             Some(handler) => self
                 .bind_target_typed(handler, &event.ty)
@@ -22867,6 +22810,7 @@ impl Binder {
         };
         self.check_assignable(&value, &event.ty, value_expr.span);
         let handler = self.convert(value, &event.ty);
+        let receiver = self.finish_event_receiver(prepared, &handler, target);
         let prefix = if matches!(operator, AssignmentOperator::Add) {
             "add_"
         } else {
@@ -22928,6 +22872,7 @@ impl Binder {
         let before = self.diagnostic_count();
         let no_value = Expr::new(ExprKind::Error, written.span);
         let mut assignment = self.bind_assignment(AssignmentOperator::Assign, written, &no_value, written.span);
+        self.exclude_record_write(written);
         let mut operands = Vec::new();
         if let BoundExprKind::Sequence { spilled, value } = assignment.kind {
             operands = spilled;
@@ -23034,13 +22979,10 @@ impl Binder {
             {
                 uses.remove(&without_parentheses(target_expr).span);
             }
-            let stays_in_method =
-                matches!(target.kind, BoundExprKind::Local(_) | BoundExprKind::FieldAccess { .. })
-                    && self.stack_bound_culprit(target).is_some();
-            if !stays_in_method {
-                self.check_stack_escape(value, value_expr);
-            }
         }
+        self.check_value_store(&bound, operator, target_expr, value_expr, checkpoint);
+        let bound = self.finish_reassignment(bound, target_expr, value_expr, span, checkpoint);
+        let bound = self.finish_property_store(bound, operator, target_expr);
         // Receiver captures wrap an assignment in a sequence; they do not change
         // whether the property can be written.
         let mut assignment = &bound;
@@ -23065,18 +23007,6 @@ impl Binder {
         let Some(field) = self.auto_property_backing_write(receiver, setter_declaring_type, name) else {
             return bound;
         };
-        if let Some(binary_op) = compound_binary_operator(operator) {
-            self.diagnostics.truncate(checkpoint);
-            let applied = Expr::new(
-                ExprKind::Binary {
-                    operator: binary_op,
-                    left: Box::new(target_expr.clone()),
-                    right: Box::new(value_expr.clone()),
-                },
-                span,
-            );
-            return self.bind_assignment(AssignmentOperator::Assign, target_expr, &applied, span);
-        }
         let store = BoundExpr {
             ty: field.ty.clone(),
             kind: BoundExprKind::FieldAccess {
@@ -23085,7 +23015,7 @@ impl Binder {
                 field: Some(field),
             },
         };
-        let mut bound = bound;
+        let mut bound = self.compound_auto_value(bound, operator, span, checkpoint);
         let mut assignment = &mut bound;
         loop {
             match &mut assignment.kind {
@@ -23477,6 +23407,7 @@ impl Binder {
                 if let Some(bound) = self.bind_native_compound(binary_op, &target, &value, span) {
                     return bound;
                 }
+                self.warn_of_a_null_compound(&target.ty, &value, span);
                 let delegate_null = self.null_delegate_compound(binary_op, &target, &value);
                 let converted = lifted_numeric_compound(&target.ty, &value.ty)
                     || self.converted_enum_compound(binary_op, &target.ty, &value.ty)
@@ -23662,6 +23593,7 @@ impl Binder {
     ) {
         match compound_binary_operator(operator) {
             None => {
+                let span = self.boxing_conversion_span(&value.ty, target, span);
                 self.check_assignable(value, target, span);
             }
             Some(binary) => {
@@ -24002,6 +23934,12 @@ impl Binder {
         let before = self.diagnostics.len();
         let native = Self::native_compound_operands(&target, &operand.ty);
         let result = self.bind_binary_operands(operator, current, operand.clone(), span);
+        // The assignment has the warning of its operator already.
+        if !native {
+            self.diagnostics
+                .extract_if(before.., |d| matches!(d.kind, DiagnosticKind::LiftedResultAlwaysNull(_)))
+                .for_each(drop);
+        }
         // The message names the operator as it is written: `+=`, not `+`.
         for diagnostic in &mut self.diagnostics[before..] {
             match &mut diagnostic.kind {
@@ -24141,7 +24079,7 @@ impl Binder {
     /// is async and returns `System.Threading.Tasks.Task` (ECMA-334 7th ed 15.6.11, Method body).
     pub(crate) fn method_returns_effectively_void(&self) -> bool {
         self.current_method.as_ref().is_some_and(|method| {
-            method.return_type.is_void() || (method.is_async && is_system_task(&method.return_type))
+            method.return_type.is_void() || self.returns_resultless_task(method)
         })
     }
 
@@ -24158,7 +24096,7 @@ impl Binder {
             && self
                 .current_method
                 .as_ref()
-                .is_some_and(|method| method.is_async && is_system_task(&method.return_type))
+                .is_some_and(|method| self.returns_resultless_task(method))
     }
 
     fn report_compound_conversion_error(
@@ -24376,6 +24314,7 @@ impl Binder {
             is_vararg: false,
             instantiation: None,
         };
+        self.check_task_registration(&awaiter_ty, critical, span);
         let on_completed_name = if critical {
             "UnsafeOnCompleted"
         } else {
@@ -25012,6 +24951,7 @@ impl Binder {
     }
 
     fn readonly_method(&self, method: &MethodReference) -> crate::symbols::ReadOnlyMember {
+        if self.readonly_local_result(method).is_some() { return crate::symbols::ReadOnlyMember { receiver: false, result: true }; }
         if method.declaring_instantiation.is_some() {
             return method.readonly_declaration(&self.model);
         }
@@ -25147,6 +25087,7 @@ impl Binder {
                         || through_field && self.language_version >= LanguageVersion::CSharp8
                             && self.readonly_local_kind(name).is_some();
                 }
+                BoundExprKind::Dereference { .. } if self.readonly_reference_result(receiver).is_some() => return true,
                 BoundExprKind::Dereference { operand } => return self.readonly_result(operand).is_some(),
                 _ => return false,
             }
@@ -25300,7 +25241,7 @@ impl Binder {
 
     fn prepare_call_receiver(
         &mut self, callee: &mut BoundExpr, method: &MethodReference, span: Span,
-        reordered: bool, spilled: &mut Vec<BoundExpr>,
+        order: async_receivers::ReceiverOrder<'_>, spilled: &mut Vec<BoundExpr>,
     ) {
         if !method.is_static && let BoundExprKind::MethodGroup { receiver, .. } = &mut callee.kind {
             // A direct call to a delegate property binds the getter as
@@ -25312,7 +25253,7 @@ impl Binder {
             if method.declaring_type == receiver.ty {
                 self.warn_this_copy(receiver, &usage, span, |binder| binder.ref_call_display(method, 0, false).0);
             }
-            self.spill_call_receiver(receiver, usage, reordered, spilled);
+            self.spill_ordered_receiver(receiver, usage, order, spilled);
         }
     }
 
@@ -25382,13 +25323,13 @@ impl Binder {
             if by_value && !store && matches!(usage, ReceiverUse::Address) {
                 return;
             }
-            self.spill_property_receiver(receiver, usage);
+            self.stage_property_receiver(receiver, usage, store);
         }
     }
 
     fn spill_property_receiver(&self, receiver: &mut BoundExpr, usage: ReceiverUse) {
         let mut saved = Vec::new();
-        self.spill_call_receiver(receiver, usage, false, &mut saved);
+        self.spill_receiver(receiver, usage, false, &mut saved);
         if !saved.is_empty() {
             let value = match &mut receiver.kind {
                 BoundExprKind::Dereference { operand } => &mut **operand,
@@ -25517,6 +25458,8 @@ impl Binder {
     fn reject_writable_alias(
         &mut self, source: &BoundExpr, span: Span, position: RefPosition,
     ) -> bool {
+        if self.reject_result_write(source, span, WritePosition::Reference(position)) { return true; }
+        if self.reject_iteration_argument(source, span, position) { return true; }
         if self.readonly_this(source) || self.readonly_this_field(source) {
             let kind = match position {
                 RefPosition::Argument => DiagnosticKind::ReadOnlyThisByReference,
@@ -25588,11 +25531,11 @@ impl Binder {
     /// 12.21.5, Event assignment). In source the readonly modifier covers
     /// both accessors (C# 8.0 proposal, Readonly Instance Members, Design).
     fn prepare_event_receiver(
-        &mut self, mut receiver: BoundExpr, event: &EventSymbol, declaring: &TypeSymbol,
+        &mut self, receiver: BoundExpr, event: &EventSymbol, declaring: &TypeSymbol,
         operator: AssignmentOperator, span: Span,
-    ) -> BoundExpr {
+    ) -> (BoundExpr, Option<ReceiverUse>) {
         if event.is_static || self.language_version < LanguageVersion::CSharp7_2 {
-            return receiver;
+            return (receiver, None);
         }
         let accessor = if operator == AssignmentOperator::Add { "add" } else { "remove" };
         let usage = self.receiver_use(&receiver, || {
@@ -25611,10 +25554,9 @@ impl Binder {
             && let BoundExprKind::FieldAccess { field: Some(field), receiver: parent, .. } = &receiver.kind
             && field.is_readonly && !self.readonly_field_is_variable(field, parent)
         {
-            return receiver;
+            return (receiver, None);
         }
-        self.spill_property_receiver(&mut receiver, usage);
-        receiver
+        (receiver, Some(usage))
     }
 
     fn readonly_event_field(&self, receiver: &BoundExpr, field: &FieldReference) -> Option<EventSymbol> {
@@ -25654,6 +25596,7 @@ impl Binder {
     fn check_readonly_target(
         &mut self, target: &BoundExpr, syntax: &Expr, position: WritePosition,
     ) -> Option<bool> {
+        if self.check_result_write(target, syntax, position) { return Some(false); }
         let span = syntax.span;
         if matches!(position, WritePosition::Assignment | WritePosition::Step) {
             if self.readonly_this(target) {
@@ -25799,11 +25742,12 @@ impl Binder {
     }
 
     fn color_color_type_receiver(
-        &self,
+        &mut self,
         receiver_expr: &Expr,
         receiver: &BoundExpr,
         member: &str,
     ) -> Option<BoundExpr> {
+        self.check_imported_qualifier(receiver, receiver_expr.span);
         self.identically_named_type_receiver(receiver_expr, receiver)
             .filter(|_| self.member_is_static_or_nested(&receiver.ty, member))
     }
@@ -25871,6 +25815,8 @@ impl Binder {
     /// [`Self::bind_member_access`] so an invocation target can reuse it after peeking the
     /// receiver for a method group (see [`Self::bind_call_target`]).
     fn member_access_of(&mut self, receiver: BoundExpr, name: &str, span: Span) -> BoundExpr {
+        if self.query_method_source(&receiver, span) { return error_expr(); }
+        self.check_imported_qualifier(&receiver, span);
         self.member_access_at(receiver, name, span, member_name_span(span, name), None)
     }
 
@@ -25989,7 +25935,7 @@ impl Binder {
                 self.bind_event_value(&declaring_type, name, name_span)
             }
             MemberResolution::Field(field) => {
-                self.check_accessible(&field.declaring_type, field.accessibility, name, span);
+                self.check_accessible(&field.declaring_type, field.accessibility, name, name_span);
                 self.check_protected_qualifier(
                     &field.declaring_type,
                     field.accessibility,
@@ -25998,7 +25944,7 @@ impl Binder {
                     &receiver.ty,
                     name,
                     None,
-                    span,
+                    name_span,
                 );
                 self.check_static_instance(
                     receiver_kind,
@@ -26022,7 +25968,7 @@ impl Binder {
                 accessibility,
                 is_static,
             } => {
-                self.check_accessible(&declaring_type, accessibility, name, span);
+                self.check_accessible(&declaring_type, accessibility, name, name_span);
                 self.check_protected_qualifier(
                     &declaring_type,
                     accessibility,
@@ -26031,7 +25977,7 @@ impl Binder {
                     &receiver.ty,
                     name,
                     None,
-                    span,
+                    name_span,
                 );
                 self.check_static_instance(receiver_kind, is_static, &declaring_type, name, span);
                 let (getter_declaring, setter_declaring) = if self.type_info_of(&declaring_type)
@@ -26080,13 +26026,13 @@ impl Binder {
                     .is_some_and(|info| {
                         info.undecodable_members.iter().any(|m| &**m == name)
                     });
-                let on_a_type = matches!(receiver.kind, BoundExprKind::TypeReference(_));
-                // A scoped reference has a private prefix in the model.
-                // Show the source type and underline the member name.
-                let (type_name, span) = if !self.model.reference_roots.is_empty() && type_name.contains("<ref:") {
-                    (self.short_type_display(&receiver.ty).into_string(), name_span)
+                let on_a_type = matches!(receiver.kind,
+                    BoundExprKind::TypeReference(_) | BoundExprKind::Base | BoundExprKind::BaseOf(_));
+                // A scoped reference has a private prefix in the model. Show the source type.
+                let type_name = if !self.model.reference_roots.is_empty() && type_name.contains("<ref:") {
+                    self.short_type_display(&receiver.ty).into_string()
                 } else {
-                    (type_name, span)
+                    type_name
                 };
                 let kind = if unreadable {
                     DiagnosticKind::MemberSignatureNotSupported {
@@ -26104,7 +26050,7 @@ impl Binder {
                         member: name.into(),
                     }
                 };
-                self.diagnostics.push(Diagnostic::new(kind, span));
+                self.diagnostics.push(Diagnostic::new(kind, name_span));
                 error_expr()
             }
             MemberResolution::Unknown => error_expr(),
@@ -26788,6 +26734,29 @@ impl Binder {
         span: Span,
         deconstruction: Option<&TypeSymbol>,
     ) -> BoundExpr {
+        let mark = self.diagnostics.len();
+        let bound = self.bind_call(receiver_expr, type_argument_refs, argument_exprs, span, deconstruction);
+        // A method that is not accessible is reported at its name, as any other member is.
+        if let ExprKind::MemberAccess { name, .. } = &receiver_expr.kind {
+            for error in self.diagnostics.iter_mut().skip(mark) {
+                if error.span == span
+                    && matches!(error.kind, DiagnosticKind::Inaccessible { .. } | DiagnosticKind::ProtectedQualifier { .. })
+                {
+                    error.span = name.span;
+                }
+            }
+        }
+        bound
+    }
+
+    fn bind_call(
+        &mut self,
+        receiver_expr: &Expr,
+        type_argument_refs: &[TypeRef],
+        argument_exprs: &[Argument],
+        span: Span,
+        deconstruction: Option<&TypeSymbol>,
+    ) -> BoundExpr {
         let rewritten = self.rewrite_out_discards(argument_exprs);
         let argument_exprs = rewritten.as_deref().unwrap_or(argument_exprs);
         let mark = self.diagnostics.len();
@@ -26884,6 +26853,7 @@ impl Binder {
                         false
                     } else if deconstruction.is_some() {
                         binder.deconstructor_applies(method, arguments.len())
+                    } else if !input_calls::written_modes(method, names, &gather_constants) { false
                     } else if has_method_group || !inferred_out.is_empty() || !trials.is_empty()
                         || trials.is_extension() || Self::has_input_receiver(method)
                     {
@@ -27021,10 +26991,7 @@ impl Binder {
                 chosen.map(|method| {
                     params_method = method.is_params;
                     self.report_ignored_names_in_call(&method, argument_exprs);
-                    omitted = method.omitted_defaults(arguments.len());
-                    if names.iter().any(Option::is_some) {
-                        named_fill = named_slots(&method, &names);
-                    }
+                    (omitted, named_fill) = self.caller_fills(&method, &names, &arguments, deconstruction.is_none().then_some(span));
                     let name_span = match &receiver_expr.kind {
                         ExprKind::MemberAccess { name, .. } => name.span,
                         _ => receiver_expr.span,
@@ -27183,7 +27150,7 @@ impl Binder {
         let mut spilled = Vec::new();
         if let Some(method) = resolved.as_ref() {
             let reordered = named_fill.as_deref().is_some_and(Self::slots_move);
-            self.prepare_call_receiver(&mut callee, method, receiver_expr.span, reordered, &mut spilled);
+            self.prepare_call_receiver(&mut callee, method, receiver_expr.span, self.receiver_order(reordered, &arguments, receiver_expr), &mut spilled);
         }
         if let (Some(fill), Some(method)) = (named_fill.as_ref(), resolved.as_ref()) {
             omitted.clear();
@@ -27233,6 +27200,7 @@ impl Binder {
             ty: declared.clone(),
         };
         let call = Self::spilling(call, spilled);
+        self.check_value_call(&call, receiver_expr, argument_exprs, mark, span);
         Self::deref_ref_return(call, &declared)
     }
 
@@ -28952,6 +28920,7 @@ impl Binder {
         let (declaring_type, declared) = self.declared_indexer_accessor(
             receiver, lookup, accessor, &method.parameters, &declared_indices, Some(method.accessibility), span,
         )?;
+        let method = self.caller_index_defaults(method, names, &arguments, span, &pending);
         let fill = named_slots(&method, names).filter(|_| names.iter().any(Option::is_some));
         let mut prefix = Vec::new();
         let usage = if is_setter {
@@ -28973,7 +28942,7 @@ impl Binder {
                 format!("{declaring_type}.{}.get", indexer_display(&method.parameters)).into()
             });
         }
-        self.spill_call_receiver(receiver, usage, reordered, &mut prefix);
+        self.stage_index_receiver(receiver, usage, span, is_setter, &arguments, reordered, &mut prefix);
         let (arguments, spilled) = match fill {
             Some(fill) => {
                 self.apply_named_slots(&fill, arguments, &method.parameters, method.is_params, prefix)
@@ -29220,6 +29189,7 @@ impl Binder {
         let (method_ref, arguments, spilled) =
             self.resolve_indexer_accessor(&mut receiver, accessor, arguments, names, span)?;
         self.check_base_indexer(&receiver, &method_ref, span);
+        self.check_indexer_inputs(&method_ref, &receiver, &arguments, &spilled, names.syntax, span);
         let declared = method_ref.return_type.clone();
         let call = Self::indexer_get(receiver, method_ref, arguments);
         Some(Self::deref_ref_return(Self::spilling(call, spilled), &declared))
@@ -29331,6 +29301,7 @@ impl Binder {
         } else {
             self.bind_expression(value_expr)
         };
+        if let Some(result) = self.check_compound_suspension(&read_receiver, &indices, &named_spills, &operand, target, &getter, binary_op, span) { return Some(result); }
         let numeric = lifted_numeric_compound(&getter.return_type, &operand.ty)
             || self.numeric_compound_candidate(&getter.return_type, &operand.ty);
         let mut spilled = Vec::new();
@@ -29360,6 +29331,7 @@ impl Binder {
             })
             .collect();
         let current = Self::indexer_get(receiver.clone(), getter.clone(), indices.clone());
+        self.warn_of_a_null_compound(&current.ty, &operand, span);
 
         let combined = if deferred {
             self.bind_anonymous_compound_value(binary_op, &current, [target, value_expr], span)
@@ -29435,6 +29407,7 @@ impl Binder {
     /// `readonly` field outside a constructor is copied first, and a write through the copy is lost.
     pub(crate) fn names_writable_storage(&self, expr: &BoundExpr) -> bool {
         match &expr.kind {
+            BoundExprKind::Dereference { .. } if self.readonly_reference_result(expr).is_some() => false,
             BoundExprKind::Local(_) => !self.writes_through_readonly_ref(expr),
             BoundExprKind::This
             | BoundExprKind::ElementAccess { .. }
@@ -29526,8 +29499,7 @@ impl Binder {
                 self.convert(value, &element_ty)
             }
         };
-        let store = self.indexer_assignment(receiver, setter, indices, value);
-        Some(Self::spilling(store, spilled))
+        Some(self.finish_index_store(receiver, setter, indices, spilled, value, target_expr))
     }
 
     /// The result has the type of the left operand (ECMA-334 2nd ed 14.13.1, Simple assignment), so a
@@ -29572,11 +29544,13 @@ impl Binder {
         span: Span,
     ) -> BoundInitializer {
         if matches!(target_ty, TypeSymbol::Parameter(_)) {
-            return self.bind_parameter_initializer(target_ty, initializer);
+            return self.bind_parameter_initializer(target_ty, initializer, span);
         }
         match initializer {
             Initializer::Collection(elements) => {
+                self.check_element_assignments(elements);
                 let enumerable = self.implements_enumerable(target_ty);
+                if enumerable && let Some(bound) = self.reject_non_method_add(target_ty, elements) { return bound; }
                 let (missing, resolve_as_call) = if enumerable {
                     let methods = self.methods_in_chain(target_ty, "Add");
                     (methods.is_empty(), methods.iter().any(Self::add_resolves_as_a_call))
@@ -29584,12 +29558,10 @@ impl Binder {
                     (false, false)
                 };
                 let before = self.diagnostics.len();
-                let mut callbacks = false;
                 let collection = BoundExpr {
                     kind: BoundExprKind::DefaultValue(target_ty.clone()),
                     ty: target_ty.clone(),
                 };
-                let mut extension_adds = false;
                 let bound = BoundInitializer::Collection(
                     elements
                         .iter()
@@ -29608,7 +29580,6 @@ impl Binder {
                                 matches!(arg.kind, BoundExprKind::MethodGroup { .. })
                             });
                             let callback = group || trials.has_deferred();
-                            callbacks |= callback;
                             let extension_trials = trials.with_receiver();
                             let element_failed = self.errors_since(start);
                             let mark = self.diagnostics.len();
@@ -29623,22 +29594,19 @@ impl Binder {
                             } else {
                                 self.resolve_collection_add(target_ty, &arguments, element.span)
                             };
-                            // Where no accessible instance `Add` applies, an extension method can answer the
-                            // element's (ECMA-334 7th ed 12.8.16.4, Collection initializers). This build calls
-                            // an instance method only, so it refuses the initializer by name.
                             let inaccessible = self.diagnostics[mark..]
                                 .iter()
                                 .any(|d| matches!(d.kind, DiagnosticKind::Inaccessible { .. }));
                             if enumerable
                                 && (resolved_add.is_none() || inaccessible)
-                                && !self.static_add_ends_the_search(mark)
                                 && !element_failed
-                                && self.extension_answers_call(
-                                    &collection, "Add", &element.arguments, &arguments, &extension_trials, element.span,
+                                && let Some(call) = self.try_extension_add(
+                                    &collection, span, element, &arguments, &extension_trials, mark,
                                 )
                             {
-                                self.diagnostics.truncate(mark);
-                                extension_adds = true;
+                                return call;
+                            } else if missing {
+                                self.report_element_add_error(target_ty, &[], element, mark);
                             } else if enumerable
                                 && resolved_add.is_none()
                                 && !(resolve_as_call || callback)
@@ -29653,6 +29621,7 @@ impl Binder {
                                 None => (None, Vec::new(), false),
                             };
                             if let Some(method) = &add {
+                                self.check_obsolete_add(method, element.span);
                                 for (index, (written, value)) in element.arguments.iter().zip(&arguments).enumerate() {
                                     if typeless_kind(&value.ty).is_some() {
                                         self.report_target_typed_conditionals(value, written);
@@ -29697,26 +29666,11 @@ impl Binder {
                         },
                         at,
                     ));
-                } else if extension_adds && let Some(kind) = self.feature_error(Feature::ExtensionCollectionAdd) {
-                    self.diagnostics.insert(before, Diagnostic::new(kind, span));
-                } else if missing {
-                    let error = |at| Diagnostic::new(
-                        DiagnosticKind::MemberNotFoundOnExpression {
-                            type_name: target_ty.to_string().into(),
-                            member: "Add".into(),
-                        },
-                        at,
-                    );
-                    if callbacks {
-                        self.diagnostics.splice(before..before, elements.iter().map(|e| error(e.span)));
-                    } else {
-                        self.diagnostics.insert(before, error(span));
-                    }
                 }
                 bound
             }
             Initializer::Object(members) => {
-                self.check_repeated_callbacks(members);
+                self.check_initializer_names(members);
                 let mut bound = Vec::with_capacity(members.len());
                 for member in members {
                     let entry = self.bind_member_initializer(target_ty, member);
@@ -29775,6 +29729,7 @@ impl Binder {
     /// arguments from the element, and a static one is an error, or gives way to a method that applies through a value.
     fn add_resolves_as_a_call(method: &MethodSymbol) -> bool {
         method.is_static || !method.type_parameters.is_empty()
+            || method.parameter_info.iter().any(|p| p.caller.is_some())
     }
 
     /// Whether the search for an element's `Add` ended, with the errors reported since `mark`, at a static method. Before
@@ -29833,29 +29788,6 @@ impl Binder {
                 output.extend(elements.into_iter().map(|e| one(BoundInitializer::Collection(alloc::vec![e]))));
             }
             _ => output.push(member),
-        }
-    }
-
-    /// An anonymous function and another value cannot both initialize
-    /// the same member (C# 3.0 spec, 7.5.10.2, Object initializers).
-    fn check_repeated_callbacks(&mut self, members: &[MemberInitializer]) {
-        let callback = |member: &MemberInitializer| {
-            matches!(&member.value, MemberInitializerValue::Expression(e) if callback_value(e))
-        };
-        if members.len() < 2 || !members.iter().any(callback) {
-            return;
-        }
-        let mut seen = BTreeMap::new();
-        for member in members {
-            let is_callback = callback(member);
-            if let Some(previous) = seen.insert(&member.name, is_callback)
-                && (previous || is_callback)
-            {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::DuplicateMemberInitializer(member.name.clone()),
-                    member.span,
-                ));
-            }
         }
     }
 
@@ -29919,6 +29851,7 @@ impl Binder {
                 member.span,
             ));
         }
+        if let Some(entry) = self.special_initializer_member(target_ty, member, &resolution) { return entry; }
         let mut target = BoundInitializerTarget::Unresolved;
         let mut expected: Option<TypeSymbol> = None;
         match &resolution {
@@ -30153,7 +30086,7 @@ impl Binder {
         span: Span,
     ) {
         let required = self.required_members_in_chain(target_ty);
-        if required.is_empty() {
+        if required.is_empty() || self.is_record_clone_creation(target_ty, span) {
             return;
         }
         let named: Vec<&str> = match initializer {
@@ -30344,6 +30277,7 @@ impl Binder {
             constructor_span,
         );
         self.locate_scoped_argument(mark, span, argument_exprs);
+        self.check_value_creation(&creation, argument_exprs, mark, span);
         self.initialize_nested_parameters(creation, initializer)
     }
 
@@ -30369,9 +30303,10 @@ impl Binder {
         // types of direct output arguments (ECMA-334 7th ed 12.8.16.2, Object
         // creation expressions).
         let defer_initializer = !inferred_out.is_empty() || trials.has_deferred();
+        let mut indexed = None;
         let mut bound_initializer = initializer
             .filter(|_| !defer_initializer)
-            .map(|init| self.bind_initializer(&target_ty, init, span));
+            .and_then(|init| self.prepare_initializer(&target_ty, init, constructor_span, &mut indexed));
         // The type of an object creation is a class type or a value type (ECMA-334 2nd ed
         // 14.5.10.1, Object creation expressions), or from C# 2 a type parameter too (4th ed
         // 14.5.10.1, Object creation expressions), and a pointer type is none of them (2nd ed 25.2,
@@ -30416,7 +30351,7 @@ impl Binder {
                 ));
                 return error_expr();
             } else {
-                return self.bind_parameter_creation(target_ty, bound_initializer, span);
+                return Self::finish_initializer(self.bind_parameter_creation(target_ty, bound_initializer, span), indexed);
             }
         }
         let is_abstract = self
@@ -30495,7 +30430,7 @@ impl Binder {
                         let argument_types: Vec<TypeSymbol> =
                             arguments.iter().map(argument_type).collect();
                         let arg_constants = self.written_argument_facts(&arguments, argument_exprs);
-                        self.check_constructor(
+                        self.check_creation_constructor(constructor_span,
                             &target_ty,
                             &accessible,
                             &constructors,
@@ -30513,6 +30448,7 @@ impl Binder {
                         ctor_sets_required_members = chosen.sets_required_members;
                         self.report_target_typed_arguments(argument_exprs, &arguments);
                         self.report_ignored_names_in_call(&chosen, argument_exprs);
+                        let chosen = self.caller_written_defaults(&chosen, &names, &arguments, span, span.start);
                         let fill = if names.iter().any(Option::is_some) {
                             named_slots(&chosen, &names)
                         } else {
@@ -30561,7 +30497,7 @@ impl Binder {
             target_ty
         };
         if defer_initializer {
-            bound_initializer = initializer.map(|init| self.bind_initializer(&ty, init, span));
+            bound_initializer = initializer.and_then(|init| self.prepare_initializer(&ty, init, constructor_span, &mut indexed));
         }
         if !ctor_sets_required_members
             && !self
@@ -30570,7 +30506,7 @@ impl Binder {
         {
             self.check_required_members_are_set(&ty, initializer, span);
         }
-        Self::spilling(
+        let creation = Self::spilling(
             BoundExpr {
                 kind: BoundExprKind::ObjectCreation {
                     arguments,
@@ -30580,7 +30516,8 @@ impl Binder {
                 ty,
             },
             ctor_spill,
-        )
+        );
+        Self::finish_initializer(creation, indexed)
     }
 
     /// The arguments a call to the constructor `chosen` passes, made from the ones the source
@@ -30654,6 +30591,7 @@ impl Binder {
                 return bound;
             }
         }
+        if let Some(wrapper) = self.bind_reference_wrapper(&bound, &arguments, span, operand_span) { return wrapper; }
         let invoke_of = |binder: &Self, ty: &TypeSymbol| {
             binder
                 .type_info_of(ty)
@@ -31102,6 +31040,7 @@ impl Binder {
     ) -> bool {
         match accessibility {
             Accessibility::Protected => self.in_private_scope_of(&definition_of(target)),
+            Accessibility::PrivateProtected => self.in_private_scope_of(&definition_of(target)),
             Accessibility::ProtectedInternal => {
                 !self.type_is_external(&definition_of(target))
                     || self.internals_are_visible(&definition_of(target))
@@ -31124,6 +31063,7 @@ impl Binder {
                     !self.type_is_external(declaring) || self.internals_are_visible(declaring)
                 }
                 Accessibility::Private | Accessibility::Protected => false,
+                Accessibility::PrivateProtected => false,
             };
         };
         self.accessible_from(&current, declaring, accessibility)
@@ -31152,6 +31092,7 @@ impl Binder {
                 self.within_private_scope(from, declaring)
                     || self.protected_vantage(from, declaring, None).is_some()
             }
+            Accessibility::PrivateProtected => self.family_and_assembly(from, declaring),
         }
     }
 
@@ -31293,6 +31234,7 @@ impl Binder {
         span: Span,
     ) {
         if !self.is_accessible(declaring, accessibility) {
+            if let Some(d) = self.friend_denial(declaring, accessibility, Some(member), span) { return self.report(d); }
             let mut qualified = declaring.to_string();
             qualified.push('.');
             qualified.push_str(member);
@@ -31348,6 +31290,7 @@ impl Binder {
         match accessibility {
             Accessibility::Protected => {}
             Accessibility::ProtectedInternal if self.type_is_external(declaring) => {}
+            Accessibility::PrivateProtected if self.assembly_allows_family(declaring) => {}
             _ => return None,
         }
         let current = self.current_type.as_ref()?;
@@ -31499,6 +31442,7 @@ impl Binder {
         if self.in_nameof {
             return;
         }
+        if self.report_unavailable_record_parameter(member, span) { return; }
         let mut qualified = declaring.to_string();
         qualified.push('.');
         qualified.push_str(member);
@@ -32001,13 +31945,11 @@ impl Binder {
         if self.imported_static_types.is_empty() {
             return None;
         }
-        let type_is_imported = match type_hits.first() {
-            Some((_, imported)) => *imported,
-            None => false,
+        // A type that is not accessible hides nothing (ECMA-334 6th ed 7.8, Namespace and type names).
+        let type_hits = match type_hits.first() {
+            Some((scope, _)) if !self.type_is_accessible_here(&type_symbol_in(scope, name)) => &[],
+            _ => type_hits,
         };
-        if type_hits.first().is_some() && !type_is_imported {
-            return None;
-        }
         let imported: Vec<TypeSymbol> = self.imported_static_types.clone();
         let mut accessible: Vec<(TypeSymbol, MemberResolution)> = Vec::new();
         let mut inaccessible: Option<TypeSymbol> = None;
@@ -32036,6 +31978,7 @@ impl Binder {
                 inaccessible = Some(ty);
             }
         }
+        let type_is_imported = self.nearest_static_imports(name, type_hits, &mut accessible)?;
         if accessible.len() > 1 {
             let all_methods = accessible
                 .iter()
@@ -32158,7 +32101,7 @@ impl Binder {
     /// The model entry for a named type, if any. Owned for an instantiation, borrowed otherwise --
     /// see [`crate::symbols::Model::get_by_symbol`].
     pub(crate) fn type_info_of(&self, ty: &TypeSymbol) -> Option<alloc::borrow::Cow<'_, TypeInfo>> {
-        self.model.get_by_symbol(ty)
+        self.model.get_by_symbol(ty).or_else(|| self.delegate_trials.info(ty))
     }
 
     /// Whether `ty` names a type this compilation can see -- a predefined type, a type in scope as
@@ -32260,7 +32203,7 @@ impl Binder {
                 }
                 match initializer {
                     Some(_) => {}
-                    None => sites.push(*span),
+                    None => sites.push(crate::records::inheritance::base_call_span(declaration, member, *span)),
                 }
             }
         }
@@ -32305,7 +32248,7 @@ impl Binder {
             let wanted = |is_static: bool, is_abstract: bool| !is_static || is_abstract;
             let (members, properties, events) = match self.model.get_by_symbol(&interface) {
                 Some(info) => (
-                    info.methods.iter().filter(|m| wanted(m.is_static, m.is_abstract)).cloned().collect::<Vec<_>>(),
+                    reference_contracts::methods_with_reference_contract(&info, self.model.partial_methods.required_methods(&info), wanted),
                     info.properties.iter().filter(|p| wanted(p.is_static, p.is_abstract)).cloned().collect::<Vec<_>>(),
                     info.events.iter().filter(|e| wanted(e.is_static, e.is_abstract)).cloned().collect::<Vec<_>>(),
                 ),
@@ -32329,6 +32272,7 @@ impl Binder {
                 {
                     continue;
                 }
+                if provider.is_none() && self.property_reference_status(class_ty, declaration, &interface, property, &mut restricted_property_slots) { continue; }
                 if let Some((owner, provider)) = provider {
                     for (accessor, wanted_by_interface, supplied) in [
                         ("get", property.has_getter, provider.has_getter),
@@ -32434,9 +32378,10 @@ impl Binder {
                 }
                 let interface_member =
                     abstract_member_signature(&interface_name, &member.name, &member.parameters);
-                let mut span = declaration.span;
+                let Some(mut span) = record_inputs::record_interface_span(declaration, class_ty, &interface, &status) else { continue };
                 let kind = match status {
                     InterfaceMemberStatus::Implemented => continue,
+                    InterfaceMemberStatus::WrongReferenceKind { owner, index } => { span = missing_span(self); self.interface_reference_error(class_ty, &interface, member, &owner, index) }
                     InterfaceMemberStatus::Conditional { owner, index } => {
                         self.report_conditional_implementation(
                             class_ty, declaration, &interface, member, &owner, index,
@@ -32635,6 +32580,7 @@ impl Binder {
             if found.is_none() && (unreadable("get") || unreadable("set")) {
                 continue;
             }
+            if let Some(error) = self.explicit_property_reference_error(&info, &interface, &spelled, ty, found.map(|(ty, ..)| ty), name_span) { self.diagnostics.push(error); continue; }
             if let Some(error) = check(&spelled, found.map(|(ty, ..)| ty)) {
                 self.diagnostics.push(error);
                 continue;
@@ -32788,7 +32734,7 @@ impl Binder {
                                 method: method_sig(),
                                 base: base_sig,
                             },
-                            *span,
+                            crate::records::sealed_printing::override_span(declaration, member, *span),
                         ));
                     } else {
                         let overridden = fold_builtins_deep(base.return_type.clone());
@@ -32986,12 +32932,13 @@ impl Binder {
                                 is_sealed: property.is_sealed,
                                 accessibility: property.accessibility,
                                 ty: property.ty,
-                                accessibility_is_known: !base_is_external,
+                                accessibility_is_known: !base_is_external || accessibility::family_property_slot(property.getter_accessibility, property.setter_accessibility),
                                 base_is_external,
                             },
                             format!("{declaring}.{name}").into(),
                         )
                     });
+                    let span = &accessibility::family_override_site(member, slot.as_ref(), *span);
                     self.report_override_slot(
                         format!("{}.{}", declaration.name, name).into(),
                         crate::declaration::accessibility_of(modifiers),
@@ -33040,7 +32987,7 @@ impl Binder {
                                 }
                                 continue;
                             };
-                            if overridable && base_access == Accessibility::Private {
+                            if overridable && self.family_accessor_hidden(class_ty, &owner, base_access) {
                                 let accessor_name = format!("{name}.{which}");
                                 let method = self.member_display(Some(class_ty), &accessor_name);
                                 let kind = if self.accessible_from(class_ty, &owner, base_access) {
@@ -33067,7 +33014,7 @@ impl Binder {
                                         access: base_access.keyword().into(),
                                         base: format!("{declaring}.{name}.{which}").into(),
                                     },
-                                    accessor.span,
+                                    crate::accessibility::accessor_site(accessor, declared, base_access),
                                 ));
                             }
                         }
@@ -33500,7 +33447,7 @@ impl Binder {
                             && written == interface,
                         None => !explicit && candidate.accessibility == Accessibility::Public,
                     };
-                    if !participates || !matches(candidate) {
+                    if !participates || !matches(candidate) || !self.same_property_reference_kind(interface, property, &info, candidate) {
                         continue;
                     }
                     return (Some((link.ty, candidate.clone())), true);
@@ -33634,17 +33581,10 @@ impl Binder {
                 break;
             }
             let declaring = info.name.clone();
-            // C# has no private virtual member, so one that a library has under this access is
-            // `private protected`, which a derived class reaches as it does an `internal` one.
-            let to_a_derived_class = |access| match access {
-                Accessibility::Private if info.is_external => Accessibility::Internal,
-                access => access,
-            };
             for method in &info.methods {
                 if method.is_static || is_special_member_name(&method.name) {
                     continue;
                 }
-                let access = to_a_derived_class(method.accessibility);
                 // An override targets the nearest accessible method with its signature
                 // (ECMA-334 2nd ed 17.5.4, Override methods).
                 if let Some(index) = overrides.iter().position(|(from, derived)| {
@@ -33653,7 +33593,7 @@ impl Binder {
                         && derived.signature_parameter_modes().eq(method.signature_parameter_modes())
                         && (derived.is_override
                             || !derived.same_signature_type(&derived.return_type, method, &method.return_type))
-                        && self.accessible_from(from, &link.ty, access)
+                        && self.accessible_from(from, &link.ty, method.accessibility)
                 }) {
                     overrides.swap_remove(index);
                 } else if method.is_abstract && !declared_here {
@@ -33673,12 +33613,11 @@ impl Binder {
             // An accessor is overridden as a method is, by the nearest override below it. A member that
             // only has its name, or that implements an interface explicitly, leaves it abstract.
             for slot in accessor_slots(&declaring, &info) {
-                let access = to_a_derived_class(slot.accessibility);
                 if let Some(index) = accessor_overrides.iter().position(|(from, derived)| {
                     derived.name == slot.name
                         && derived.indices == slot.indices
                         && (derived.is_override || derived.result != slot.result)
-                        && self.accessible_from(from, &link.ty, access)
+                        && self.accessible_from(from, &link.ty, slot.accessibility)
                 }) {
                     accessor_overrides.swap_remove(index);
                 } else if slot.is_abstract && !declared_here {
@@ -34188,6 +34127,7 @@ impl Binder {
                 && info.properties.iter().any(|candidate| {
                     &*candidate.name == name && !candidate.is_static
                         && if getter { candidate.has_getter } else { candidate.has_setter }
+                        && (!getter || reference_contracts::imported_property_status(&info, candidate, member))
                         && fold_builtins_deep(candidate.ty.clone()) == fold_builtins_deep(ty.clone())
                         && match candidate.explicit_interface.as_ref() {
                             Some(written) => written == interface,
@@ -34225,6 +34165,7 @@ impl Binder {
                     continue;
                 }
                 let candidate_return = fold_builtins_deep(candidate.return_type.clone());
+                if let Some(reason) = reference_contracts::reference_method_status(&owner, &info, index, &candidate_return, member, &return_type) { failure.get_or_insert(reason); continue; }
                 if !candidate.same_signature_type(&candidate_return, member, &return_type) {
                     failure.get_or_insert(InterfaceMemberStatus::WrongReturnType);
                     continue;
@@ -34267,6 +34208,7 @@ impl Binder {
                 || declared.is_accessor != member.is_accessor
                 || !declared.same_signature_parameters(member)
                 || declared.signature_parameter_modes().ne(member.signature_parameter_modes())
+                || !reference_contracts::same_method_reference_kind(&info, declared, member)
                 || !declared.same_signature_type(&declared.return_type, member, &member.return_type)
             {
                 return false;
@@ -34478,6 +34420,7 @@ impl Binder {
     /// using the same default-value conversions and params expansion as an ordinary call.
     pub(crate) fn bind_dispose_pattern(&mut self, resource: BoundExpr) -> Option<BoundExpr> {
         let method = self.resolve_dispose_pattern(&resource.ty)?;
+        let method = self.caller_dispose_defaults(method);
         let mut arguments = method
             .omitted_defaults(0)
             .iter()
@@ -34922,11 +34865,7 @@ impl Binder {
         else {
             return false;
         };
-        let conditional = self.introducing_conditional(method);
-        !conditional.is_empty()
-            && !conditional
-                .iter()
-                .any(|symbol| self.defined_symbols.contains(symbol))
+        self.omits_selected_call(method)
     }
 
     /// Keeps an omitted call's operands for definite assignment through C# 4. From C# 5
@@ -34934,13 +34873,9 @@ impl Binder {
     /// 10.4.4.24, Invocation expressions and object creation expressions).
     pub(crate) fn statement_expression(&self, expr: BoundExpr) -> BoundExpr {
         if !self.conditional_call_omitted(&expr) {
-            return expr;
+            return reference_results::discard_reference_call(expr);
         }
-        let flow = (self.language_version < LanguageVersion::CSharp5).then(|| Box::new(expr));
-        BoundExpr {
-            kind: BoundExprKind::OmittedCall(OmittedCall::Direct(flow)),
-            ty: TypeSymbol::Special(SpecialType::Void),
-        }
+        self.omitted_invocation(expr)
     }
 
     /// Finds the accessor name used to look up indexers with this many arguments. Either
@@ -34997,6 +34932,7 @@ impl Binder {
         span: Span,
         applicable: impl Fn(&Self, &MethodSymbol) -> bool,
     ) -> Result<CandidateSet, DiagnosticKind> {
+        if let Some(set) = self.imported_call_candidates(callee, type_arguments, inference, span, &applicable) { return Ok(set); }
         let gather = |binder: &mut Self, require_static: bool| {
             binder.invocation_candidates(
                 receiver, name, type_arguments, inference, span,
@@ -35266,7 +35202,7 @@ impl Binder {
                 let methods = core::mem::take(&mut tiers[index].1);
                 for (base, candidates) in &mut tiers {
                     if bases.contains(base) || is_system_object(base) {
-                        candidates.retain(|candidate| !methods.iter().any(|m| m.same_signature_parameters(candidate)));
+                        candidates.retain(|c| !methods.iter().any(|m| m.same_signature_parameters(c) && input_calls::same_passing_modes(m, c)));
                     }
                 }
                 tiers[index].1 = methods;
@@ -35337,7 +35273,7 @@ impl Binder {
                 }
                 let conversion_operator = matches!(name, "op_Implicit" | "op_Explicit");
                 let same = |kept: &MethodSymbol| {
-                    same_parameters(kept, method)
+                    same_parameters(kept, method) && input_calls::same_passing_modes(kept, method)
                         && (!conversion_operator || kept.return_type == method.return_type)
                 };
                 let accessible = self.is_accessible(&declaring, method.accessibility);
@@ -35539,7 +35475,7 @@ impl Binder {
             } else {
                 candidate.type_parameters == method.type_parameters && candidate.parameters == method.parameters
             };
-            same_types && candidate.input_parameter_indices().eq(method.input_parameter_indices())
+            same_types && input_calls::same_passing_modes(candidate, method)
         })
     }
 
@@ -35759,6 +35695,7 @@ impl Binder {
             self.note_capture(name, &ty, depth, span);
             self.record_anonymous_reference(name, depth, span);
             self.record_fixed_initializer_uses(name, depth, span);
+            self.record_switch_reference(name, depth, span);
             return BoundExpr {
                 kind: BoundExprKind::Local(name.into()),
                 ty,
@@ -35912,7 +35849,7 @@ impl Binder {
                 ty: target,
             };
         }
-        let hits = self.type_namespaces_containing(name);
+        let hits = self.expression_type_hits(name, invoked_arity);
         if let Some(bound) = self.resolve_imported_static(name, span, &hits) {
             return bound;
         }
@@ -37195,7 +37132,7 @@ pub(crate) fn initializer_conversion_span(
             if &**ns == "System" && matches!(&**name, "Index" | "Range")),
         _ => false,
     };
-    if use_value(from) || use_value(to) || binder.anonymous_conversion(from, to) {
+    if use_value(from) || use_value(to) || binder.anonymous_conversion(from, to) || binder.boxes_ref_struct(from, to) {
         address_place_syntax(written).span
     } else {
         declarator
@@ -37213,6 +37150,7 @@ fn variable_in_overflow_context(expr: &Expr) -> Option<Expr> {
         return None;
     };
     let enclosed = without_parentheses(inner);
+    if reference_results::bind_whole_place(enclosed) { return None; }
     if let Some(place) = variable_in_overflow_context(enclosed) {
         return Some(place);
     }
@@ -39175,7 +39113,7 @@ fn better_task_result(
     if version < LanguageVersion::CSharp6 {
         return Better::Neither;
     }
-    match (task_result(p1), task_result(p2)) {
+    match (binder.projected_task_result(p1), binder.projected_task_result(p2)) {
         (Some(s1), Some(s2)) if s1 == s2 => Better::Neither,
         (Some(s1), Some(s2)) => better_projected_target(binder, s1, s2, version, depth),
         _ => Better::Neither,
@@ -39261,7 +39199,7 @@ fn implicit_conversion_exists(
     let model = &binder.model;
     let modeled = |ty| type_is_modeled(model, ty) || binder.is_bare_type_parameter(ty);
     if !modeled(from) || !modeled(to) {
-        return None;
+        return binder.variant_target_conversion(from, to, version);
     }
     if crate::conversion::converts_at_version(model, from, to, version)
         || binder.parameter_conversion(from, to, false)
@@ -40481,6 +40419,22 @@ fn lifted_numeric_compound(target: &TypeSymbol, right: &TypeSymbol) -> bool {
             || *right == TypeSymbol::Special(SpecialType::Null))
 }
 
+/// The name of the member that a null-conditional access reads first, and the same place with the dot before it.
+fn member_behind_the_test(mut access: &Expr) -> Option<(Span, Span)> {
+    loop {
+        access = match &access.kind {
+            ExprKind::MemberAccess { receiver, name } if matches!(receiver.kind, ExprKind::ConditionalReceiver) => {
+                return Some((name.span, Span::new(access.span.start, name.span.end)));
+            }
+            ExprKind::MemberAccess { receiver, .. }
+            | ExprKind::Invocation { receiver, .. }
+            | ExprKind::ElementAccess { receiver, .. }
+            | ExprKind::ConditionalAccess { receiver, .. } => receiver,
+            _ => return None,
+        };
+    }
+}
+
 /// The Boolean compounds whose nullable target needs the nullable binary lowering.
 fn nullable_boolean_compound(operator: BinaryOperator, target: &TypeSymbol, value: &BoundExpr) -> bool {
     let boolean = TypeSymbol::Special(SpecialType::Boolean);
@@ -40677,7 +40631,7 @@ fn implicit_array_new_arm(expr: &Expr) -> bool {
 
 /// The `T` of `System.Span<T>` or `System.ReadOnlySpan<T>`, the two types `stackalloc` converts to
 /// in safe code (C# 7.2); `None` for any other type.
-fn span_element_type(ty: &TypeSymbol) -> Option<TypeSymbol> {
+pub(crate) fn span_element_type(ty: &TypeSymbol) -> Option<TypeSymbol> {
     let TypeSymbol::Instantiation {
         definition,
         arguments,

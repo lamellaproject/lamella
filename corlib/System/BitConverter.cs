@@ -105,8 +105,26 @@ namespace System
         }
 #endif
 
+        // Check the starting element first. A valid start with too few
+        // remaining bytes is an error in value, even for a multi-byte read.
+        private static void CheckRead(byte[] value, int startIndex, int width)
+        {
+            if (value == null) throw new ArgumentNullException("value");
+            if (startIndex < 0 || startIndex >= value.Length)
+            {
+                throw new ArgumentOutOfRangeException("startIndex",
+                    "Index was out of range. Must be non-negative and less than the size of the collection.");
+            }
+            if (value.Length - startIndex < width)
+            {
+                throw new ArgumentException(
+                    "The array starting from the specified index is not long enough to read a value of the specified type.", "value");
+            }
+        }
+
         public static short ToInt16(byte[] value, int startIndex)
         {
+            CheckRead(value, startIndex, 2);
             return (short)(value[startIndex] | (value[startIndex + 1] << 8));
         }
 
@@ -117,6 +135,7 @@ namespace System
 
         public static int ToInt32(byte[] value, int startIndex)
         {
+            CheckRead(value, startIndex, 4);
             return value[startIndex]
                 | (value[startIndex + 1] << 8)
                 | (value[startIndex + 2] << 16)
@@ -130,6 +149,7 @@ namespace System
 
         public static long ToInt64(byte[] value, int startIndex)
         {
+            CheckRead(value, startIndex, 8);
             return (long)value[startIndex]
                 | ((long)value[startIndex + 1] << 8)
                 | ((long)value[startIndex + 2] << 16)
@@ -147,6 +167,7 @@ namespace System
 
         public static bool ToBoolean(byte[] value, int startIndex)
         {
+            CheckRead(value, startIndex, 1);
             return value[startIndex] != 0;
         }
 

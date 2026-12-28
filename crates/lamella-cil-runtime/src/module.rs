@@ -1476,6 +1476,9 @@ pub struct Module {
     /// named after the interface, so it is reachable only through this map -- a plain
     /// signature match never finds it and cannot tell `IA.Value` from `IB.Value`.
     explicit_overrides: BTreeMap<(TypeId, u64), MethodId>,
+    /// Each constructed interface or delegate that stands for another one by variance, with that one (ECMA-335 6th ed II.9.5,
+    /// Generics variance). The freeze writes them behind the interfaces of the first.
+    variants: BTreeSet<(TypeId, TypeId)>,
     /// `newobj` tokens that construct a delegate (a delegate type's `.ctor`): instead
     /// of running a constructor, the (target, method) on the stack become a delegate.
     delegate_ctors: BTreeSet<u64>,
@@ -1491,9 +1494,9 @@ pub struct Module {
     /// unconditionally (it is tiny); the finalization machinery that consumes it is
     /// behind the `finalizers` feature.
     finalizers: BTreeMap<TypeId, MethodId>,
-    /// Each enum type's constants (keyed by its `TypeDef` token): the underlying integer
-    /// value mapped to the constant name, so `Enum.ToString` can render the name.
-    enum_constants: BTreeMap<u64, BTreeMap<i64, String>>,
+    /// Each enum type's constants (keyed by its `TypeDef` token): the underlying integer value and the
+    /// name, by the value. Several names can have one value, and stand in the order of their declaration.
+    enum_constants: BTreeMap<u64, Vec<(i64, String)>>,
     /// Tokens of enum types whose underlying type is 64-bit (long / ulong), so `Enum.Parse`
     /// boxes their values as int64 to match the declared type.
     enum_wide: BTreeSet<u64>,
@@ -3799,11 +3802,7 @@ impl Module {
                 (key, members)
             })
             .collect();
-        enum_rows.extend(
-            core::mem::take(&mut self.enum_constants)
-                .into_iter()
-                .map(|(key, members)| (key, members.into_iter().collect::<Vec<_>>())),
-        );
+        enum_rows.extend(core::mem::take(&mut self.enum_constants));
 
         let mut assembly_name_rows: Vec<(u8, String)> = self
             .frozen
@@ -4105,6 +4104,14 @@ impl Module {
     /// `newarr` defaults into their value table. `field_defaults` stays a resident builder: an
     /// incremental REPL delta GROWS it (`add_type_field`), so it is mutable by design and tiny.
     fn freeze_type_shape(&mut self) {
+        let mut listed: (Option<TypeId>, Vec<TypeId>) = (None, Vec::new());
+        for (type_id, other) in core::mem::take(&mut self.variants) {
+            if listed.0 != Some(type_id) {
+                listed = (Some(type_id), (0..).map_while(|index| self.type_interface_at(type_id, index)).collect());
+            }
+            listed.1.push(other);
+            self.set_type_interfaces(type_id, listed.1.clone());
+        }
         let entries = self.types.len();
         let mut vtables: Vec<(TypeId, Vec<u32>)> = Vec::new();
         let mut interfaces: Vec<(TypeId, Vec<u32>)> = Vec::new();
@@ -6266,6 +6273,7 @@ impl Module {
         self.call_targets.retain(|handle, _| bound(*handle));
         self.explicit_overrides
             .retain(|(type_id, site), body| type_kept(type_id) && method_keep(body) && bound(*site));
+        self.variants.retain(|(type_id, other)| type_kept(type_id) && type_kept(other));
         self.custom_attributes.retain(|handle, _| {
             handle_of_kept_type.contains(handle) || kept_method(&by_token, *handle)
                 || kept_events.contains(handle)
@@ -6367,6 +6375,7 @@ impl Module {
             + self.nullable_underlying.len()
             + self.vararg_sites.len()
             + self.explicit_overrides.len()
+            + self.variants.len()
             + self.delegate_invokes.len()
             + self.finalizers.len()
             + self.cctor_types.len()
@@ -6394,7 +6403,7 @@ impl Module {
         let data = self.method_asm.len()
             + self.static_defaults.len() * core::mem::size_of::<Value>()
             + self.field_rva_data.values().map(|bytes| bytes.len() + 24).sum::<usize>()
-            + self.enum_constants.values().flat_map(|map| map.values()).map(|name| name.len() + 40).sum::<usize>();
+            + self.enum_constants.values().flatten().map(|(_, name)| name.len() + 40).sum::<usize>();
         Vec::from([
             ("methods (raw IL)", methods),
             ("decoded bodies (OnceCell, once run)", decoded_bodies),
@@ -6453,6 +6462,7 @@ impl Module {
             ("nullable_underlying", self.nullable_underlying.len()),
             ("vararg_sites", self.vararg_sites.len()),
             ("explicit_overrides", self.explicit_overrides.len()),
+            ("variants", self.variants.len()),
             ("delegate_invokes", self.delegate_invokes.len()),
             ("finalizers", self.finalizers.len()),
             ("cctor_types", self.cctor_types.len()),
@@ -6530,7 +6540,7 @@ impl Module {
             ("field_rva_data", self.field_rva_data.len()),
             (
                 "enum_constants (all enums)",
-                self.enum_constants.values().map(BTreeMap::len).sum(),
+                self.enum_constants.values().map(Vec::len).sum(),
             ),
         ])
     }
@@ -7221,10 +7231,9 @@ impl Module {
     /// Records that the enum type `token` in assembly `asm` has a constant `name` with
     /// underlying `value`.
     pub fn set_enum_constant(&mut self, asm: u8, token: u32, value: i64, name: String) {
-        self.enum_constants
-            .entry(asm_key(asm, token))
-            .or_default()
-            .insert(value, name);
+        let constants = self.enum_constants.entry(asm_key(asm, token)).or_default();
+        let place = constants.partition_point(|(other, _)| *other <= value);
+        constants.insert(place, (value, name));
     }
 
     /// The name of the constant with underlying `value` in the enum type `token` of
@@ -7234,7 +7243,7 @@ impl Module {
         self.enum_value_name_by_handle(asm_key(asm, token), value)
     }
 
-    /// The name of the constant with underlying `value` in the enum type identified by an
+    /// The name of the constant with underlying `value`, the first of several, in the enum type identified by an
     /// already-asm-folded `handle` (the box tag / `RuntimeTypeHandle` an intrinsic holds, so it
     /// keys the map directly rather than re-folding a raw token).
     #[must_use]
@@ -7251,8 +7260,8 @@ impl Module {
         }
         self.enum_constants
             .get(&handle)
-            .and_then(|constants| constants.get(&value))
-            .map(String::as_str)
+            .and_then(|constants| constants.iter().find(|(of, _)| *of == value))
+            .map(|(_, name)| name.as_str())
     }
 
     /// The name of the constant with underlying `value` in the enum named by `handle`, resolving
@@ -7327,12 +7336,7 @@ impl Module {
                     .collect(),
             );
         }
-        self.enum_constants.get(&handle).map(|constants| {
-            constants
-                .iter()
-                .map(|(value, name)| (*value, name.clone()))
-                .collect()
-        })
+        self.enum_constants.get(&handle).cloned()
     }
 
     /// Whether the type named by `handle` is an enum -- it has at least one recorded constant --
@@ -7363,6 +7367,30 @@ impl Module {
             return Some(members);
         }
         self.enum_members_resolved_direct(self.canonical_type_handle(handle)?)
+    }
+
+    /// Records for the enum that `handle` names what is recorded for the one that `definition` names: its constants, its width, its
+    /// sign and its `[Flags]`.
+    ///
+    /// An enum that stands in a generic type is a type of its own in each construction of that type (ECMA-335 6th ed I.10.7.1, Nested
+    /// types and type parameter re-declaration), and metadata has its constants once, for the definition.
+    pub fn copy_enum(&mut self, definition: u64, handle: u64) {
+        let Some(members) = self.enum_members_resolved_direct(definition) else {
+            return;
+        };
+        self.enum_constants.insert(handle, members);
+        if let Some(width) = self.enum_width_of(definition) {
+            self.enum_widths.insert(handle, width);
+        }
+        if self.enum_flags_contains(definition) {
+            self.enum_flags.insert(handle);
+        }
+        if self.enum_unsigned_contains(definition) {
+            self.enum_unsigned.insert(handle);
+        }
+        if self.enum_wide_contains(definition) {
+            self.enum_wide.insert(handle);
+        }
     }
 
     /// Records that the enum type `token` in assembly `asm` carries `[FlagsAttribute]`.
@@ -7892,9 +7920,17 @@ impl Module {
         false
     }
 
+    /// Records that the constructed interface or delegate `type_id` stands for `other` by variance: an `IEnumerable<string>` for an
+    /// `IEnumerable<object>`. Every type test then finds it as it finds an interface that another one extends.
+    pub fn add_variant(&mut self, type_id: TypeId, other: TypeId) {
+        if (0..).map_while(|index| self.type_interface_at(type_id, index)).all(|listed| listed != other) {
+            self.variants.insert((type_id, other));
+        }
+    }
+
     /// Whether `type_id` implements `interface_id` -- directly, by inheriting an
     /// implementation from a base type, or because an implemented interface itself extends
-    /// `interface_id`. Walks `type_id`'s base chain (a type matches when it lists
+    /// `interface_id` or stands for it by variance. Walks `type_id`'s base chain (a type matches when it lists
     /// `interface_id` among the interfaces it implements, recorded by
     /// [`Self::set_type_interfaces`]) AND the interface-extends-interface graph reachable
     /// from each implemented interface.
@@ -7902,7 +7938,8 @@ impl Module {
     #[must_use]
     pub fn implements_interface(&self, type_id: TypeId, interface_id: TypeId) -> bool {
         let mut visited = Vec::new();
-        let mut pending = Vec::new();
+        let variants = |of: TypeId| self.variants.range((of, 0)..=(of, TypeId::MAX)).map(|&(_, other)| other);
+        let mut pending: Vec<TypeId> = variants(type_id).collect();
 
         let mut current = Some(type_id);
         for _ in 0..=self.type_count() {
@@ -7938,6 +7975,7 @@ impl Module {
                     pending.push(base_iface);
                 }
             }
+            pending.extend(variants(iface).filter(|other| !visited.contains(other)));
         }
         false
     }
@@ -9257,14 +9295,13 @@ impl Module {
             .or_else(|| self.method_attrs.get(&handle).copied())
     }
 
-    /// Records `type_id`'s FULL name (`namespace.name`, or the bare `name` in the global
-    /// namespace), the form the exception TAG model hashes. The loader supplies this from
-    /// metadata so the interpreter's per-type tag equals the compiler's and the AOT image's.
+    /// Records the full name used for exception matching. The enclosing
+    /// classes of a nested type precede its name (ECMA-335 II.22.32).
     pub fn bind_type_full_name(&mut self, type_id: TypeId, full_name: String) {
         self.type_full_names.insert(type_id, full_name);
     }
 
-    /// The full name (`namespace.name`) recorded for `type_id`, if any.
+    /// The full name recorded for `type_id`, including any enclosing classes.
     #[must_use]
     pub fn type_full_name(&self, type_id: TypeId) -> Option<&str> {
         self.frozen
@@ -9272,6 +9309,15 @@ impl Module {
             .get(&self.arena, type_id)
             .and_then(|id| self.frozen.name_pool.str_at(&self.arena, id))
             .or_else(|| self.type_full_names.get(&type_id).map(String::as_str))
+    }
+
+    /// For a failed initializer .NET reports the name and namespace on the
+    /// TypeDef row (ECMA-335 II.22.37). A nested row has an empty namespace.
+    /// Remove the arguments first because they can contain nested types too.
+    #[cfg(feature = "exceptions")]
+    pub(crate) fn initializer_type_name(&self, type_id: TypeId) -> Option<&str> {
+        let definition = self.type_full_name(type_id)?.split('[').next()?;
+        definition.rsplit('+').next()
     }
 
     /// The exception TAG of `type_id`: [`crate::exception::exception_tag`] of its full name. `None`

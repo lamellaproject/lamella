@@ -1595,6 +1595,14 @@ pub mod product_model {
     /// chip, with 16 MB of flash beside it). The chip's own USB Serial/JTAG controller presents its
     /// JTAG and a serial port over one of the board's USB connectors.
     pub const ESP32_S31_FUNCTION_COREBOARD_1: u16 = 71;
+    /// Espressif ESP32-P4X-Function-EV-Board (the ESP32-P4NRW32X, a RISC-V chip with two HP harts and
+    /// 32 MB of PSRAM in its package, with 16 MB of flash beside it). The chip's own USB Serial/JTAG
+    /// controller presents its JTAG and a serial port over one of the board's USB connectors.
+    pub const ESP32_P4X_FUNCTION_EV_BOARD: u16 = 72;
+    /// M5Stack CoreP4X (a Stamp-P4X module: the ESP32-P4NRW32X with 16 MB of flash), a controller with a
+    /// touch display. The chip's own USB Serial/JTAG controller presents its JTAG and a serial port over
+    /// one of the board's USB connectors.
+    pub const M5STACK_COREP4X: u16 = 73;
 
     /// The display name for a `product_model` wire value, or `None` for an unrecognized code. This is the one
     /// canonical value -> name map: every surface that displays a board name derives from it rather than
@@ -1676,6 +1684,8 @@ pub mod product_model {
             METRO_RP2350_PSRAM => "Adafruit Metro RP2350 with PSRAM",
             IOT_REDBOARD_RP2350 => "SparkFun IoT RedBoard - RP2350",
             ESP32_S31_FUNCTION_COREBOARD_1 => "Espressif ESP32-S31-Function-CoreBoard-1",
+            ESP32_P4X_FUNCTION_EV_BOARD => "Espressif ESP32-P4X-Function-EV-Board",
+            M5STACK_COREP4X => "M5Stack CoreP4X",
             _ => return None,
         })
     }

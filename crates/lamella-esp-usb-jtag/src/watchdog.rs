@@ -22,7 +22,11 @@
 //! - a group whose registers answer has its watchdog stopped as above;
 //! - a group whose watchdog can count while its registers do not answer has its registers' clock
 //!   turned on, then its watchdog stopped. [`restore`] puts the watchdog's registers back while the
-//!   group is still clocked, then the word holding that clock, as found.
+//!   group is still clocked, then turns that clock off again.
+//!
+//! Turning a clock off again clears that one bit in its word as the word then stands. On the ESP32-P4
+//! the word also holds the other timer group's bit and those of other peripherals, and the chip's
+//! other hart may have changed them since.
 
 use lamella_probe_core::{ProbeError, TargetAccess};
 
@@ -178,11 +182,11 @@ pub fn stop<T: TargetAccess>(target: &mut T, watchdogs: &Watchdogs) -> Result<Wa
 }
 
 /// Writes back the watchdog registers [`stop`] saved, so each watchdog counts again as it did,
-/// and returns the first register that does not read back as saved, as (address, saved, read).
-/// A timer group's watchdog registers are read back while the group is clocked, and the word
-/// holding a registers' clock that [`stop`] turned on goes back last. The main system watchdogs
-/// restart from a fed counter, so a chip whose firmware had them running should be reset soon
-/// after.
+/// and returns the first register that does not read back as written, as (address, written, read).
+/// A timer group's watchdog registers are read back while the group is clocked, and a registers'
+/// clock that [`stop`] turned on is turned off again last, by its bit alone. The main system
+/// watchdogs restart from a fed counter, so a chip whose firmware had them running should be reset
+/// soon after.
 ///
 /// # Errors
 /// The probe's.
@@ -214,9 +218,10 @@ pub fn restore<T: TargetAccess>(
         checks.push((base + TIMG_WDTCONFIG0, config & mask, now_config & mask));
         checks.push((base + TIMG_WDTWPROTECT, lock, now_lock));
         if found.clocked_by_the_hold(group) {
-            let register = group.registers_clock.register;
-            target.write_word(register, found.registers_clock_word)?;
-            checks.push((register, found.registers_clock_word, target.read_word(register)?));
+            let clock = group.registers_clock;
+            let gated = target.read_word(clock.register)? & !clock.mask();
+            target.write_word(clock.register, gated)?;
+            checks.push((clock.register, gated, target.read_word(clock.register)?));
         }
     }
     let now_rtc = (target.read_word(rtc + RTC_WDT_CONFIG0)?, target.read_word(rtc + RTC_WDT_WPROTECT)?);

@@ -255,6 +255,66 @@ impl<'a> Program<'a> {
         variants
     }
 
+    /// The other instantiation of the interface `of` by which an object of `receiver` answers when `declaration`, a method that the interface
+    /// declares, is called on it as an `of`. `stands_for` says of an instantiation, by its arguments, whether it stands for `of` by variance.
+    ///
+    /// The classes are asked from `receiver` up. In one class the very interface counts first, and then the first one that stands for it, in the
+    /// order in which the class lists them. So an `IOut<Cat>` that a class adds answers for the `IOut<Animal>` of the class above it (ECMA-335
+    /// 6th ed II.12.2, Implementing virtual methods on interfaces). A class that lists an interface again, and has the method for it from above,
+    /// adds nothing.
+    ///
+    /// `None` where the object answers as the `of` that it is, and where it is none.
+    #[must_use]
+    pub fn meant_by_variance(
+        &self,
+        receiver: &TypeAt,
+        of: &TypeAt,
+        declaration: RowAt,
+        stands_for: &dyn Fn(&[TypeArg]) -> bool,
+    ) -> Option<TypeAt> {
+        let line = self.line_from(receiver.clone());
+        for (place, class) in line.iter().enumerate() {
+            let answer = |from: usize, arguments: &[TypeArg]| {
+                let ((above, method), _) = self.implementation(&line[from..], of.at, Some(arguments), declaration)?;
+                Some((from + above, method))
+            };
+            let mut added = self.instantiations_listed(class, of.at);
+            added.retain(|arguments| {
+                (*arguments == of.arguments || stands_for(arguments))
+                    && answer(place, arguments).is_some_and(|own| answer(place + 1, arguments) != Some(own))
+            });
+            if added.contains(&of.arguments) {
+                return None;
+            }
+            if let Some(arguments) = added.into_iter().next() {
+                return Some(TypeAt { at: of.at, arguments });
+            }
+        }
+        None
+    }
+
+    /// The arguments of each instantiation of `interface` that `class` lists itself, or that an interface which it lists extends, in that order.
+    fn instantiations_listed(&self, class: &TypeAt, interface: RowAt) -> Vec<Vec<TypeArg>> {
+        let mut found = Vec::new();
+        if !self.names_interface(class.at, interface) {
+            return found;
+        }
+        let mut seen: Vec<TypeAt> = Vec::new();
+        let mut waiting = self.interfaces_of(class);
+        waiting.reverse();
+        while let Some(listed) = waiting.pop() {
+            if seen.contains(&listed) {
+                continue;
+            }
+            if listed.at == interface {
+                found.push(listed.arguments.clone());
+            }
+            waiting.extend(self.interfaces_of(&listed).into_iter().rev());
+            seen.push(listed);
+        }
+        found
+    }
+
     /// What this program calls the type `ty`, as the assembly at the position `assembly` writes it. `None` where a name in
     /// it does not decode.
     #[must_use]

@@ -15,6 +15,9 @@ use lamella_cil::{Instruction, Opcode, Operand};
 use lamella_syntax::ast::{BinaryOperator, Literal, PostfixOperator, UnaryOperator};
 use lamella_token::Token;
 
+mod deconstruction;
+pub(crate) mod conditional_reference;
+
 /// Why an expression could not be lowered to CIL yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitError {
@@ -222,8 +225,10 @@ pub fn emit_expression(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    if let Some(result) = crate::method::reference_assignment::reassignment(expr) { return crate::method::reference_assignment::emit_reassignment_result(result, frame, tokens, out); }
     match &expr.kind {
         BoundExprKind::PatternTest(test) => emit_pattern_test(test, frame, tokens, out),
+        BoundExprKind::OmittedCall(_) => crate::method::emit_statement_expression(expr, frame, tokens, out),
         BoundExprKind::Literal(literal) => emit_literal(literal, &expr.ty, tokens, out),
         BoundExprKind::Local(name) => emit_local(name, frame, tokens, out),
         BoundExprKind::Sequence { spilled, value } => {
@@ -500,6 +505,7 @@ pub fn emit_expression(
             span_constructor: Some(constructor),
             initializer,
         } => emit_stackalloc_span(element, count, initializer, constructor, frame, tokens, out),
+        BoundExprKind::Dereference { operand } if let Some(choice) = conditional_reference::choice(operand) => conditional_reference::emit_choice_read(choice, frame, tokens, out),
         BoundExprKind::Dereference { operand } => {
             emit_expression(operand, frame, tokens, out)?;
             let (TypeSymbol::Pointer(element) | TypeSymbol::ByRef(element)) = &operand.ty else {
@@ -509,6 +515,7 @@ pub fn emit_expression(
             Ok(())
         }
         BoundExprKind::AddressOf { operand } => match &operand.kind {
+            BoundExprKind::This if is_value_type(&operand.ty, tokens) => emit_variable_storage(operand, frame, tokens, out).map(|_| ()),
             BoundExprKind::Dereference { operand: pointer } => {
                 emit_expression(pointer, frame, tokens, out)
             }
@@ -683,7 +690,7 @@ fn emit_pattern_test(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     reserve_pattern_slots(test, frame);
-    for effect in &test.effects {
+    for effect in deconstruction::positional_effects(&test.effects, frame).iter() {
         crate::method::emit_statement_expression(effect, frame, tokens, out)?;
     }
     emit_expression(&test.predicate, frame, tokens, out)
@@ -884,6 +891,7 @@ fn emit_conditional(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    if let Some(choice) = conditional_reference::arms(condition, when_true, when_false) { return conditional_reference::emit_choice_address(choice, false, frame, tokens, out); }
     emit_expression(condition, frame, tokens, out)?;
     let to_else = out.len();
     out.push(Instruction::new(Opcode::Brfalse, Operand::Target(0)));
@@ -1255,14 +1263,16 @@ pub(crate) fn emit_pointer_element_address(
     Ok(())
 }
 
-// The binder widens native array indices to long or ulong. Convert back
-// to a signed native index before evaluating the next operand. For nuint
-// this checks the upper half of the range (ECMA-335 1st ed III.3.29,
-// conv.ovf.<to type>.un - unsigned data conversion with overflow detection).
+// The array instructions take a native integer or an int32 (ECMA-335 1st ed
+// III.4.7, ldelem.<type>, and III.4.21, newarr). Convert an index or a length
+// of 64 bits before evaluating the next operand. The binder widens a native
+// index to long or ulong, so it takes this path as well. For ulong this checks
+// the upper half of the range (III.3.29, conv.ovf.<to type>.un - unsigned data
+// conversion with overflow detection).
 pub(crate) fn native_index_conversion(index: &BoundExpr) -> Option<Opcode> {
-    match index.native_offset()?.0 {
-        SpecialType::NInt => Some(Opcode::ConvOvfI),
-        SpecialType::NUInt => Some(Opcode::ConvOvfIUn),
+    match index.ty {
+        TypeSymbol::Special(SpecialType::Int64) => Some(Opcode::ConvOvfI),
+        TypeSymbol::Special(SpecialType::UInt64) => Some(Opcode::ConvOvfIUn),
         _ => None,
     }
 }
@@ -1574,6 +1584,7 @@ fn emit_input_address(
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
     match &operand.kind {
+        BoundExprKind::Dereference { operand } if let Some(choice) = conditional_reference::choice(operand) => conditional_reference::emit_choice_address(choice, true, frame, tokens, out),
         BoundExprKind::Checked(inner) | BoundExprKind::Unchecked(inner) => {
             emit_input_address(inner, frame, tokens, out)
         }
@@ -1601,7 +1612,7 @@ fn emit_input_address(
         {
             emit_expression(receiver, frame, tokens, out)?;
             for index in indices {
-                emit_expression(index, frame, tokens, out)?;
+                emit_native_index(index, frame, tokens, out)?;
             }
             // A read through a covariant array needs no element type check
             // (ECMA-335 3rd ed III.2.3, readonly. (prefix) - following
@@ -2642,6 +2653,7 @@ pub(crate) fn open_sequence(
 ) -> Result<(), EmitError> {
     let mut slots = Vec::with_capacity(spilled.len());
     for operand in spilled {
+        if deconstruction::emit_holder(operand, frame, tokens, out)? { continue; }
         emit_argument(operand, frame, tokens, out)?;
         // A setter runs in order with the other operands but supplies no temporary.
         if operand.ty.is_void() {

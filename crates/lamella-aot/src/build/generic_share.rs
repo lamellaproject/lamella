@@ -17,7 +17,7 @@ use lamella_metadata::tables::table;
 use lamella_metadata::{Assembly, ToldApart};
 
 use super::{
-    BuildError, assembly_statics, library_prefix, library_symbol_names, naming_hidden, read_assembly, read_library, rows_of_hidden_types,
+    BuildError, assembly_statics, library_prefix, library_symbol_names, TypeNames, read_assembly, read_library,
     rows_of_known_names,
 };
 use crate::generics::{INSTANTIATION_HANDLE_TABLE, MonoPlan, Program, Refusal, Roots, csharp_spelling, instantiation_handle};
@@ -297,8 +297,8 @@ impl LinkInputs<'_> {
         else {
             return;
         };
-        let hidden = rows_of_hidden_types(&program, &libraries);
-        let (program, libraries) = (program.naming_hidden(&hidden[0]), naming_hidden(&libraries, &hidden[1..]));
+        let names = TypeNames::for_program(&program, Some(&corlib), &libraries);
+        let (program, libraries) = names.apply(program, &libraries);
         let mut planned = Vec::with_capacity(2 + libraries.len());
         let references: Vec<&Assembly<'_>> = core::iter::once(&corlib).chain(&libraries).collect();
         let known_names = rows_of_known_names(&program, &references);

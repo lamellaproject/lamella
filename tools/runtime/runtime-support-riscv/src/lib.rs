@@ -322,7 +322,7 @@ pub extern "C" fn lamella_thread_pingpong_demo_riscv() -> u32 {
 // Both layouts use the same queue, locks and root walk. Each entry point
 // must save its caller's anchor in the layout that the collector walks.
 const MAX_THREADS: usize = 4;
-/// The largest id a thread gets: `Thread.ManagedThreadId` is one more than it, and both are C# ints.
+/// Leave room for older class libraries that add one to the scheduler id to get `ManagedThreadId`.
 const MAX_THREAD_ID: u32 = i32::MAX as u32 - 1;
 
 /// Thread `id`'s stack top (4 KiB apart). Thread 0 (main) keeps the boot stack; only ids 1.. use these.
@@ -366,7 +366,7 @@ struct Scheduler {
     parks: [ParkReason; PLACES],
     /// A C#-spawned thread's compiled managed entry helper (`Thread.ThreadEntry`'s code address) ...
     entries: [u32; PLACES],
-    /// ... and the ThreadStart delegate it invokes (an object pointer, opaque to this side).
+    /// ... and its managed argument, a root for the lifetime of the thread.
     entry_args: [u32; PLACES],
     /// A set bit marks a place with no live thread. A worker can reuse
     /// it when its previous occupant holds no lock.
@@ -1078,11 +1078,13 @@ pub extern "C" fn lamella_reactor_demo_riscv() -> u32 {
     }
 }
 
+// Thread.Start passes the address of the managed entry point and the object
+// it runs on. The trampoline calls that entry point on the worker stack.
 
 macro_rules! scheduler_threads {
     ($prefix:literal) => {
 /// The generic native entry of every C#-spawned thread: call the slot's managed entry helper with its
-/// delegate on this thread's fresh stack, then exit through the scheduler. Runs as `SCHED.current`
+/// argument on this thread's fresh stack, then exit through the scheduler. Runs as `SCHED.current`
 /// (the switch that first ran this thread set `current` to its slot).
 extern "C" fn thread_entry_trampoline() -> ! {
     unsafe {
@@ -1145,13 +1147,13 @@ unsafe fn visit_in_flight_roots(s: &mut Scheduler, visit: RootVisitor, live: &mu
     }
 }
 
-/// This helper for `Thread.Start` runs the managed `entry(delegate)` on
+/// This helper for `Thread.Start` runs the managed `entry(argument)` on
 /// a new worker. It returns a positive id from [`next_thread_id`] or -1 if
 /// [`sched_free_place`] finds no free worker. Main and the finalizer
 /// each have their own place outside the three worker places.
 /// `is_background` is accepted but unused: Tier 1 has no daemon-abandon semantics.
 #[export_name = concat!($prefix, "lamella_thread_start")]
-pub extern "C" fn lamella_thread_start(entry: u32, delegate: u32, _is_background: i32) -> i32 {
+pub extern "C" fn lamella_thread_start(entry: u32, argument: u32, _is_background: i32) -> i32 {
     unsafe {
         sched_ensure_init();
         let s = &mut *SCHED;
@@ -1159,8 +1161,18 @@ pub extern "C" fn lamella_thread_start(entry: u32, delegate: u32, _is_background
             return -1;
         };
         s.entries[place] = entry;
-        s.entry_args[place] = delegate;
+        s.entry_args[place] = argument;
         sched_spawn(place, thread_entry_trampoline) as i32
+    }
+}
+
+/// The managed Thread object for the running worker (ECMA-335 IV.5.3,
+/// Thread.CurrentThread). Main has no entry argument, so its slot holds zero.
+#[export_name = concat!($prefix, "lamella_thread_current")]
+pub extern "C" fn lamella_thread_current() -> u32 {
+    unsafe {
+        let s = &*SCHED;
+        s.entry_args[s.current as usize]
     }
 }
 
@@ -1719,7 +1731,7 @@ unsafe fn walk_thread_stack(mut sp: u32, mut pc: u32, visit: RootVisitor, live: 
 }
 
 /// Walk every live thread's managed stack from its anchor, including the caller's.
-/// Then visit the thread entry delegates, suspended exceptions, lock keys and static
+/// Then visit the thread entry arguments, suspended exceptions, lock keys and static
 /// roots. A moving collector updates the locks because each key is an object address.
 /// Return the number of nonzero root slots.
 #[export_name = concat!($prefix, "lamella_gc_walk_roots_impl")]

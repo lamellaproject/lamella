@@ -331,6 +331,10 @@ pub struct Tokens {
     pub(crate) generic_parameters: BTreeMap<Token, Vec<Token>>,
     /// The serialized attributes that nested types copy from an enclosing parameter.
     pub(crate) parameter_attributes: BTreeMap<Token, Vec<(Token, Vec<u8>)>>,
+    /// The defining declaration supplies the names for the current method's metadata.
+    pub(crate) partial_method: Option<crate::compile::partial_methods::Names>,
+    /// The interface or delegate whose generic parameter rows are being written.
+    pub(crate) variance: Option<(Token, Vec<lamella_binder::symbols::Variance>)>,
 }
 
 impl Tokens {

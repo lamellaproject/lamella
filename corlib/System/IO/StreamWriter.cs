@@ -203,7 +203,7 @@ namespace System.IO
                 int n = _charBuffer.Length - _charPos;
                 if (n > count) n = count;
                 if ((object)text != null) text.CopyTo(index, _charBuffer, _charPos, n);
-                else Array.Copy(chars, index, _charBuffer, _charPos, n);
+                else Array.CopyAsStored(chars, index, _charBuffer, _charPos, n);
                 _charPos = _charPos + n;
                 index = index + n;
                 count = count - n;
@@ -234,7 +234,7 @@ namespace System.IO
             {
                 char[] joined = new char[count + 1];
                 joined[0] = _heldHigh;
-                Array.Copy(_charBuffer, 0, joined, 1, count);
+                Array.CopyAsStored(_charBuffer, 0, joined, 1, count);
                 text = joined;
                 count = count + 1;
                 _holdingHigh = false;

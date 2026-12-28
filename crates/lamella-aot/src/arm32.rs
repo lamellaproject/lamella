@@ -6832,7 +6832,7 @@ pub(crate) fn lower_object_with_records(
     let mut owned_names: Vec<alloc::string::String> = names
         .iter()
         .map(|s| alloc::string::String::from(*s))
-        .chain((names.len()..program.len()).map(|i| alloc::format!("__lamella_strgen_{i}")))
+        .chain(crate::stringgen::helper_symbols(names.len()..program.len(), mode.qualifiers.own.as_deref()))
         .collect();
     if crate::build::lower_array_store_type_tests(&mut program) {
         let owner = mode.qualifiers.own.as_deref().unwrap_or("program");

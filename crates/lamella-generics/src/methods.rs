@@ -53,7 +53,7 @@ pub struct MethodInstantiation {
 impl MethodInstantiation {
     /// The method `method` that `declaring` declares at `MethodDef` row `rid` of assembly `owner`, at these
     /// arguments.
-    fn new(
+    pub(crate) fn new(
         owner: usize,
         rid: u32,
         declaring: &str,
@@ -233,6 +233,9 @@ pub struct Closed {
     /// dispatch with one body missing is a wrong answer and not a missing one: a compiled program's table
     /// would hold another function for that receiver.
     pub unanswered: Vec<(MethodInstantiation, Unanswered)>,
+    /// What answers the calls that [`Program::closed_beside`] was given, once for each method: the place of the called method in that list, and
+    /// the method that some object runs for it. It is in [`methods`](Self::methods) too, unless it instantiates itself without end.
+    pub answers_beside: Vec<(usize, MethodInstantiation)>,
 }
 
 impl Closed {
@@ -310,6 +313,19 @@ impl<'a> Program<'a> {
         self.closed_deriving(roots, &|_| Vec::new())
     }
 
+    /// [`closed`](Self::closed) for the first assembly, whose types answer calls that other assemblies make. `called` has those: virtual generic
+    /// methods, each at closed arguments, that the assembly which declares the method calls in its own code.
+    ///
+    /// Each assembly is compiled by itself, so a library has the bodies of its own ordinary types, and for every call that it makes. What is left
+    /// to the first assembly is the answer of each class of its own, and that of each constructed type in the set, whoever declares it.
+    ///
+    /// # Errors
+    ///
+    /// As [`closed`](Self::closed)'s.
+    pub fn closed_beside(&self, called: &[MethodInstantiation]) -> Result<Closed, Refusal> {
+        self.closed_with(Roots::Program, called, &|_| Vec::new())
+    }
+
     /// [`closed`](Self::closed), widened by what a consumer DERIVES from it, as
     /// [`instantiations_deriving`](Self::instantiations_deriving) widens the set of the types: each type found
     /// is offered to `derive`, and each closed type that `derive` answers is walked as a root of its own.
@@ -320,6 +336,15 @@ impl<'a> Program<'a> {
     pub fn closed_deriving(
         &self,
         roots: Roots<'_>,
+        derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
+    ) -> Result<Closed, Refusal> {
+        self.closed_with(roots, &[], derive)
+    }
+
+    fn closed_with(
+        &self,
+        roots: Roots<'_>,
+        called: &[MethodInstantiation],
         derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
     ) -> Result<Closed, Refusal> {
         let (edges, calls) = self.rooted(roots);
@@ -335,12 +360,14 @@ impl<'a> Program<'a> {
             seams: Vec::new(),
             served: BTreeSet::new(),
             cut: Vec::new(),
+            answers_beside: Vec::new(),
         };
         for root in edges.closed() {
             set.types.visit(&root, None)?;
         }
         set.types.calls.extend(calls);
         let (mut next_type, mut next_dispatched, mut next_method) = (0, 0, 0);
+        let mut beside = called.iter().enumerate();
         loop {
             if next_type < set.types.found.len() {
                 for root in derive(&set.types.found[next_type]) {
@@ -356,6 +383,8 @@ impl<'a> Program<'a> {
                 next_type += 1;
             } else if let Some(call) = set.types.calls.pop_front() {
                 set.follow(&call);
+            } else if let Some((place, declaration)) = beside.next() {
+                set.dispatch(declaration, None, Some(place));
             } else if next_dispatched < set.dispatched.len() {
                 set.hold_overrides_of(next_dispatched);
                 next_dispatched += 1;
@@ -376,6 +405,7 @@ impl<'a> Program<'a> {
             types,
             methods,
             seams,
+            answers_beside,
             ..
         } = set;
         let Walk {
@@ -390,6 +420,7 @@ impl<'a> Program<'a> {
                 .collect(),
             seams,
             unanswered,
+            answers_beside,
         })
     }
 
@@ -558,6 +589,8 @@ struct Dispatched {
     answered_by: AnsweredBy,
     /// Whether a type implements the method explicitly, as far as the types are found.
     explicit: bool,
+    /// The place of the method among those that other assemblies call ([`Program::closed_beside`]), when it is one of them.
+    beside: Option<usize>,
 }
 
 /// What can answer a call of a virtual method.
@@ -592,6 +625,8 @@ struct Closing<'p, 'a> {
     served: BTreeSet<(Seam, Vec<TypeArg>)>,
     /// The methods left out for having no end.
     cut: Vec<MethodInstantiation>,
+    /// What [`Closed::answers_beside`] says.
+    answers_beside: Vec<(usize, MethodInstantiation)>,
 }
 
 impl Closing<'_, '_> {
@@ -606,37 +641,7 @@ impl Closing<'_, '_> {
         );
         match callee {
             Ok(Callee::Method(method)) => self.hold(method, call.above, None),
-            Ok(Callee::Dispatched(declaration)) => {
-                if self.declared.contains(&declaration) {
-                    return;
-                }
-                let Some(way) = self.step_to(&declaration, call.above, None) else {
-                    return;
-                };
-                self.declared.insert(declaration.clone());
-                self.hold(declaration.clone(), call.above, None);
-                let row = (declaration.owner, declaration.rid);
-                let of = if declaration.type_arguments.is_empty() { None } else { program.declaring_type(row) };
-                let (answered_by, explicit) = match of {
-                    Some(at) => {
-                        let ordinary = self.ordinary.entry(at).or_insert_with(|| Rc::new(program.ordinary_classes_of(at)));
-                        let of = TypeAt { at, arguments: declaration.type_arguments.clone() };
-                        (AnsweredBy::Receivers(of, Rc::clone(ordinary)), false)
-                    }
-                    None => {
-                        let known = self.overriders.entry(row);
-                        let overriders = Rc::clone(known.or_insert_with(|| Rc::new(program.overriders(row))));
-                        let explicit = overriders.explicit;
-                        (AnsweredBy::Overriders(overriders), explicit)
-                    }
-                };
-                self.dispatched.push(Dispatched {
-                    declaration,
-                    way,
-                    answered_by,
-                    explicit,
-                });
-            }
+            Ok(Callee::Dispatched(declaration)) => self.dispatch(&declaration, call.above, None),
             Ok(Callee::Seam(seam, arguments)) => {
                 let served = (seam, arguments);
                 if self.served.insert(served.clone()) {
@@ -645,6 +650,39 @@ impl Closing<'_, '_> {
             }
             Err(_) => {}
         }
+    }
+
+    /// Takes `declaration`, a virtual method that some code calls, once. What answers the call goes into the set as the types are found.
+    /// `above` is the way to the body with the call. `beside` is the method's place among those that other assemblies call, whose own objects
+    /// have its body.
+    fn dispatch(&mut self, declaration: &MethodInstantiation, above: Option<usize>, beside: Option<usize>) {
+        let program = self.types.program;
+        if self.declared.contains(declaration) {
+            return;
+        }
+        let Some(way) = self.step_to(declaration, above, None) else {
+            return;
+        };
+        self.declared.insert(declaration.clone());
+        if beside.is_none() {
+            self.hold(declaration.clone(), above, None);
+        }
+        let row = (declaration.owner, declaration.rid);
+        let of = if declaration.type_arguments.is_empty() { None } else { program.declaring_type(row) };
+        let (answered_by, explicit) = match of {
+            Some(at) => {
+                let ordinary = self.ordinary.entry(at).or_insert_with(|| Rc::new(program.ordinary_classes_of(at)));
+                let of = TypeAt { at, arguments: declaration.type_arguments.clone() };
+                (AnsweredBy::Receivers(of, Rc::clone(ordinary)), false)
+            }
+            None => {
+                let known = self.overriders.entry(row);
+                let overriders = Rc::clone(known.or_insert_with(|| Rc::new(program.overriders(row))));
+                let explicit = overriders.explicit;
+                (AnsweredBy::Overriders(overriders), explicit)
+            }
+        };
+        self.dispatched.push(Dispatched { declaration: declaration.clone(), way, answered_by, explicit, beside });
     }
 
     /// Puts `method` into the set, when it has a body and is not there yet. `above` is the way to the body
@@ -775,9 +813,19 @@ impl Closing<'_, '_> {
 
     /// Puts `found` into the set, which answers the virtual method dispatched at `index`.
     fn hold_overrides(&mut self, index: usize, found: Vec<Override>) {
-        let way = self.dispatched[index].way;
+        let (way, beside) = (self.dispatched[index].way, self.dispatched[index].beside);
         for Override { method, receiver, explicit } in found {
             self.dispatched[index].explicit |= explicit;
+            if let Some(place) = beside {
+                if method.owner != 0 && method.type_arguments.is_empty() {
+                    continue;
+                }
+                let has_body = |method: Method<'_>| method.body().is_some();
+                let answer = (place, method.clone());
+                if self.types.program.definition(&method).is_some_and(has_body) && !self.answers_beside.contains(&answer) {
+                    self.answers_beside.push(answer);
+                }
+            }
             self.hold(method, Some(way), receiver);
         }
     }
@@ -1030,7 +1078,8 @@ impl<'a> Program<'a> {
     /// `assembly`: the position of the assembly that declares it, and its `TypeDef` row there.
     ///
     /// **A NAME THAT SEVERAL ASSEMBLIES DECLARE IS SEVERAL TYPES**, and the reference means the one of the
-    /// assembly it names. Where none of them has that name, the reference was written against a reference
+    /// assembly it names, or of the one that this has forwarded the type to
+    /// ([`Assembly::assembly_that_declares`]). Where none of them has that name, the reference was written against a reference
     /// assembly (`System.Runtime`), whose types are found in the class library and the libraries: the first
     /// of those that declares the type is meant.
     pub(crate) fn type_declared(&self, assembly: usize, token: Token) -> Option<RowAt> {
@@ -1043,7 +1092,8 @@ impl<'a> Program<'a> {
         let Some(later) = self.later_declarations.get(name.as_str()) else {
             return Some(first);
         };
-        let meant = caller.assembly_of_type_ref(token);
+        let given = |name: &str| self.assemblies.iter().find(|assembly| assembly.assembly_name() == Some(name)).copied();
+        let meant = caller.assembly_that_declares(token, &given);
         let declared = || core::iter::once(first).chain(later.iter().copied());
         declared()
             .find(|(owner, _)| meant.is_some() && self.assemblies[*owner].assembly_name() == meant)

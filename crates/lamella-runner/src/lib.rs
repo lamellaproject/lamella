@@ -28,13 +28,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use lamella_cil_runtime::memory::SafeMemory;
-use lamella_cil_runtime::{Value, Vm, run};
+use lamella_cil_runtime::{Ran, Value, Vm, run_interruptible};
 use lamella_load::load_with_corlib;
 use lamella_metadata::Assembly;
 use lamella_wire::{Transport, TransportError};
 
 #[cfg(feature = "repl-session")]
-use lamella_cil_runtime::{MethodId, Module, ObjectRef, intrinsics::object_to_string};
+use lamella_cil_runtime::{MethodId, Module, ObjectRef, intrinsics::object_to_string, run};
 #[cfg(feature = "repl-session")]
 use lamella_load::{
     DeltaContext, load_bootstrap, load_bootstrap_lazy_corlib, load_delta, load_delta_with_corlib,
@@ -675,7 +675,7 @@ pub fn run_program_with(
     program_bytes: &[u8],
     configure: &mut dyn FnMut(&mut Vm),
 ) -> RunResult {
-    let (mut result, fault) = run_program_reporting(corlib_bytes, program_bytes, configure);
+    let (mut result, fault) = run_program_reporting(corlib_bytes, program_bytes, configure, &mut |_vm| true);
     match fault {
         Some(Fault::NotStarted(reason)) => result.stdout = reason,
         Some(Fault::Trapped(report)) => push_line(&mut result.stdout, &report),
@@ -730,10 +730,14 @@ impl Fault {
 ///
 /// **THE FAULT SAYS A RUN TRAPPED, AND THE EXIT CODE CANNOT**: a trapped run ends with 134 or 1,
 /// and so does a `Main` that returns either.
+///
+/// `service` is called while the program runs and while it waits ([`run_interruptible`]), and stops the run
+/// with `false`. The console handed back is what it left on the machine.
 fn run_program_reporting(
     corlib_bytes: &[u8],
     program_bytes: &[u8],
     configure: &mut dyn FnMut(&mut Vm),
+    service: &mut dyn FnMut(&mut Vm) -> bool,
 ) -> (RunResult, Option<Fault>) {
     let not_started =
         |reason: String| (RunResult { exit: -1, stdout: String::new() }, Some(Fault::NotStarted(reason)));
@@ -755,10 +759,13 @@ fn run_program_reporting(
     configure_machine(&mut vm, configure);
     publish_wall_clock(&loaded.module, &mut vm);
     let args = lamella_cil_runtime::entry_args(&loaded.module, &mut vm, loaded.entry);
-    let outcome = run(&loaded.module, &mut vm, loaded.entry, args);
+    let outcome = run_interruptible(&loaded.module, &mut vm, loaded.entry, args, service);
     let stdout = String::from_utf16_lossy(vm.output());
     match outcome {
-        Ok(value) => (RunResult { exit: process_exit_code(&loaded.module, &vm, value.as_ref()), stdout }, None),
+        Ok(Ran::Finished(value)) => {
+            (RunResult { exit: process_exit_code(&loaded.module, &vm, value.as_ref()), stdout }, None)
+        }
+        Ok(Ran::Interrupted) => (RunResult { exit: INTERRUPTED_EXIT, stdout }, None),
         Err(trap) => (
             RunResult { exit: trap.exit_code(), stdout },
             Some(Fault::Trapped(format!("TRAP: {trap}"))),
@@ -1680,7 +1687,6 @@ const RUN_SERVICE_STEPS: u32 = 256;
 ///
 /// Nothing is sent when there is nothing new, so an idle or silent program adds no wire traffic. A
 /// carrier failure leaves the unsent output where it was.
-#[cfg(feature = "baked-image")]
 fn stream_output(transport: &mut impl Transport, vm: &mut Vm) -> Result<(), TransportError> {
     let sent = stream_units(transport, debug::output::STDOUT, vm.output())?;
     vm.discard_output(sent);
@@ -1689,13 +1695,12 @@ fn stream_output(transport: &mut impl Transport, vm: &mut Vm) -> Result<(), Tran
     Ok(())
 }
 
-/// One stream's unsent units as an [`debug::EVT_OUTPUT`] frame (`stream(u8)`, `flags(u8)`, bytes),
-/// answering how many of them went out.
+/// One stream's unsent units as [`debug::EVT_OUTPUT`] frames ([`send_output`]), answering how many of them
+/// went out.
 ///
 /// A TRAILING HIGH SURROGATE IS HELD BACK, so a frame never carries half of a pair: the host can
 /// then decode each frame on its own. It costs one comparison here and saves every host a
 /// cross-frame joining rule.
-#[cfg(feature = "baked-image")]
 fn stream_units(
     transport: &mut impl Transport,
     stream: u8,
@@ -1712,7 +1717,11 @@ fn stream_units(
     Ok(end)
 }
 
-/// One [`debug::EVT_OUTPUT`] frame of `text` on `stream`.
+/// The most bytes of text that one [`debug::EVT_OUTPUT`] frame carries, behind the two of its header.
+const OUTPUT_TEXT_MAX: usize = lamella_wire::MAX_PAYLOAD - 2;
+
+/// `text` on `stream`, as one [`debug::EVT_OUTPUT`] frame, or as several where it is longer than one carries.
+/// Each frame holds whole characters.
 ///
 /// The line-boundary flag is computed HERE because only the target knows where its lines end, and a
 /// host interleaving two streams into one terminal has to know whether it is mid-line -- a question
@@ -1722,17 +1731,29 @@ fn send_output(
     stream: u8,
     text: &str,
 ) -> Result<(), TransportError> {
-    let mut payload = Vec::with_capacity(2 + text.len());
-    payload.extend_from_slice(&output_header(stream, text));
-    payload.extend_from_slice(text.as_bytes());
-    transport.send(debug::EVT_OUTPUT, 0, &payload)
+    let mut rest = text.as_bytes();
+    loop {
+        let mut end = rest.len().min(OUTPUT_TEXT_MAX);
+        while rest.get(end).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            end -= 1;
+        }
+        let (now, later) = rest.split_at(end);
+        let mut payload = Vec::with_capacity(2 + now.len());
+        payload.extend_from_slice(&output_header(stream, now));
+        payload.extend_from_slice(now);
+        transport.send(debug::EVT_OUTPUT, 0, &payload)?;
+        if later.is_empty() {
+            return Ok(());
+        }
+        rest = later;
+    }
 }
 
 /// The two bytes an [`debug::EVT_OUTPUT`] payload starts with: `stream(u8)`, and `flags(u8)` saying
 /// whether `text` ends on a line boundary. Shared by [`send_output`] and [`report_abort`], which
 /// cannot allocate a payload to put them in.
-fn output_header(stream: u8, text: &str) -> [u8; 2] {
-    [stream, if text.ends_with('\n') { debug::output::ENDS_ON_LINE_BOUNDARY } else { 0 }]
+fn output_header(stream: u8, text: &[u8]) -> [u8; 2] {
+    [stream, if text.ends_with(b"\n") { debug::output::ENDS_ON_LINE_BOUNDARY } else { 0 }]
 }
 
 /// What ends a report of the runner's own on the error stream: nothing when `text` already ends its
@@ -1807,7 +1828,7 @@ fn fault_stop(
 pub fn report_abort(text: &str, exit: i32, sink: &mut dyn FnMut(u8)) {
     let tail = report_tail(text);
     // The flags describe the frame's whole text, which ends with the tail whenever there is one.
-    let header = output_header(debug::output::STDERR, if tail.is_empty() { text } else { tail });
+    let header = output_header(debug::output::STDERR, if tail.is_empty() { text.as_bytes() } else { tail.as_bytes() });
     lamella_wire::write_frame(debug::EVT_OUTPUT, 0, &[&header, text.as_bytes(), tail.as_bytes()], sink);
     let (stop, len) = stop_payload(debug::reason::TRAP, (0, 0), Some(exit));
     lamella_wire::write_frame(debug::EVT_STOPPED, 0, &[&stop[..len]], sink);
@@ -2326,7 +2347,6 @@ fn run_image_reporting(
 
 /// The exit code a run that was INTERRUPTED reports: the program produced no value, and the caller
 /// that asked for the stop is the one that knows why.
-#[cfg(feature = "baked-image")]
 const INTERRUPTED_EXIT: i32 = -2;
 
 /// Serve one pending request on a PE-less BAKED-IMAGE target: a `HELLO` gets a `HELLO_ACK`
@@ -4084,20 +4104,28 @@ pub fn serve_one_with(
                 return Ok(true);
             }
             transport.send(exec::EXEC_ACK, frame.seq, &[exec::ack::STARTED])?;
+            let mut carrier = Ok(());
+            let mut stream = |vm: &mut Vm| {
+                carrier = stream_output(transport, vm);
+                carrier.is_ok()
+            };
             #[cfg(feature = "baked-image")]
             let (result, fault) = if kind == load::LOAD_IMAGE {
                 let image: &'static [u8] = Box::leak(artifact.to_vec().into_boxed_slice());
-                run_image_reporting(image, None, configure, &mut |_vm| true)
+                run_image_reporting(image, None, configure, &mut stream)
             } else {
-                let (result, fault) = run_program_reporting(corlib_bytes, artifact, configure);
+                let (result, fault) = run_program_reporting(corlib_bytes, artifact, configure, &mut stream);
                 (result, fault.map(Fault::into_text))
             };
             #[cfg(not(feature = "baked-image"))]
             let (result, fault) = {
-                let (result, fault) = run_program_reporting(corlib_bytes, artifact, configure);
+                let (result, fault) = run_program_reporting(corlib_bytes, artifact, configure, &mut stream);
                 (result, fault.map(Fault::into_text))
             };
-            send_output(transport, debug::output::STDOUT, &result.stdout)?;
+            carrier?;
+            if !result.stdout.is_empty() {
+                send_output(transport, debug::output::STDOUT, &result.stdout)?;
+            }
             if let Some(text) = &fault {
                 send_output(transport, debug::output::STDERR, text)?;
             }
@@ -4237,6 +4265,12 @@ pub struct RunCollector {
     location: Option<(u32, u32)>,
     /// Whether the execution ended -- with or without an exit code, since an ABORT carries none.
     ended: bool,
+    /// The most bytes of each stream that are kept ([`RunCollector::keeping_at_most`]), or `None` for all of them.
+    keeps: Option<usize>,
+    /// The streams that went past that, a bit for each: standard output, standard error, the debug channel.
+    past: u8,
+    /// How many bytes were shown and not kept.
+    left_out: usize,
 }
 
 /// One chunk of a run's streamed output, as [`RunCollector::poll_streaming`] folds it.
@@ -4289,6 +4323,22 @@ impl RunCollector {
         Self { unprompted: true, ..Self::default() }
     }
 
+    /// This collector, which keeps the first `bytes` of each of the three streams and nothing of a stream behind
+    /// them. [`RunCollector::poll_streaming`]'s `show` still gets all of it, and [`RunCollector::finish`] says how
+    /// much was left out. It is for a caller that follows a program for as long as it runs, whose memory would
+    /// otherwise grow with everything the program ever printed; 0 keeps no output at all.
+    #[must_use]
+    pub fn keeping_at_most(mut self, bytes: usize) -> Self {
+        self.keeps = Some(bytes);
+        self
+    }
+
+    /// Whether the execution has ended, as the last poll reported.
+    #[must_use]
+    pub fn has_ended(&self) -> bool {
+        self.ended
+    }
+
     /// The most frames one call to [`RunCollector::poll`] or [`RunCollector::poll_streaming`] folds
     /// before it returns, so a caller that polls in a loop looks at its own deadline at least once
     /// every this many frames.
@@ -4323,7 +4373,8 @@ impl RunCollector {
     /// waits look hung, and shows nothing at all for a run that never ends. `show` sees every chunk
     /// in arrival order, before the next frame is read, so whatever a caller renders from it is
     /// visible while the target is still running. Each chunk is folded as well, so
-    /// [`RunCollector::finish`] still has the whole transcript.
+    /// [`RunCollector::finish`] still has the whole transcript, unless the collector was given a limit
+    /// ([`RunCollector::keeping_at_most`]).
     ///
     /// # Errors
     /// As [`RunCollector::poll`].
@@ -4419,24 +4470,42 @@ impl RunCollector {
         let Some((&flags, bytes)) = rest.split_first() else { return };
         let text = String::from_utf8_lossy(bytes);
         show(OutputChunk { stream, flags, text: &text });
-        match stream {
-            debug::output::STDERR => self.stderr.push_str(&text),
-            debug::output::DEBUG => self.debug.push_str(&text),
-            _ => self.stdout.push_str(&text),
+        let (kept, bit) = match stream {
+            debug::output::STDERR => (&mut self.stderr, 2),
+            debug::output::DEBUG => (&mut self.debug, 4),
+            _ => (&mut self.stdout, 1),
+        };
+        let mut end = match self.keeps {
+            None => text.len(),
+            Some(_) if self.past & bit != 0 => 0,
+            Some(limit) => limit.saturating_sub(kept.len()).min(text.len()),
+        };
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        kept.push_str(&text[..end]);
+        if end < text.len() {
+            self.past |= bit;
+            self.left_out += text.len() - end;
         }
     }
 
     /// The assembled result, or `None` when the execution has not ended.
     ///
-    /// `stdout` and `stderr` are merged in that order for the one field [`RunResult`] carries; a
-    /// caller that wants them apart reads the fields above.
+    /// `stdout` and `stderr` are merged in that order for the one field [`RunResult`] carries, with a
+    /// line between them that says how many bytes a limited collector left out, if it left any; a
+    /// caller that wants the streams apart reads the fields above.
     #[must_use]
     pub fn finish(self) -> Option<RunResult> {
         if !self.ended {
             return None;
         }
         let exit = self.exit.unwrap_or(-2);
-        Some(RunResult { exit, stdout: self.stdout + &self.stderr })
+        let mut stdout = self.stdout;
+        if self.left_out > 0 {
+            push_line(&mut stdout, &format!("[{} more bytes of output are left out here]", self.left_out));
+        }
+        Some(RunResult { exit, stdout: stdout + &self.stderr })
     }
 }
 
@@ -4624,6 +4693,7 @@ mod tests {
         assert_eq!(run.stdout, "hi\n");
         assert_eq!(run.debug, "trace\n", "the debug channel is NOT standard output");
         assert_eq!(run.stderr, "TRAP: x");
+        assert_eq!(run.left_out, 0);
         assert!(run.clone().finish().is_none(), "an unfinished run has no result");
 
         send_stopped_result(&mut target, 9, debug::reason::TRAP, lamella_cil_runtime::exit_code::FATAL_STOP).unwrap();
@@ -4632,6 +4702,44 @@ mod tests {
         let result = run.finish().expect("a finished run has one");
         assert_eq!(result.exit, 1);
         assert_eq!(result.stdout, "hi\nTRAP: x");
+    }
+
+    /// A collector with a limit keeps the beginning of each stream, in whole characters and without a gap. It shows
+    /// all of the output, and its result says how much is missing; the report of how a run failed has room of its own.
+    #[test]
+    fn a_limited_collector_keeps_the_beginning_of_each_stream_and_says_what_is_missing() {
+        use lamella_wire::MemTransport;
+
+        let (mut target, mut driver) = (MemTransport::new(), MemTransport::new());
+        for text in ["12", "\u{20AC}\u{20AC}", "3"] {
+            send_output(&mut target, debug::output::STDOUT, text).unwrap();
+        }
+        send_output(&mut target, debug::output::STDERR, "TRAP: x").unwrap();
+        send_stopped_result(&mut target, 9, debug::reason::TRAP, 134).unwrap();
+        driver.feed(&target.take_sent());
+
+        let mut run = RunCollector::new(9).keeping_at_most(7);
+        let mut shown = String::new();
+        assert!(run.poll_streaming(&mut driver, &mut |chunk| shown.push_str(chunk.text)).unwrap());
+        assert_eq!(shown, "12\u{20AC}\u{20AC}3TRAP: x");
+        let result = run.finish().expect("a finished run has one");
+        assert_eq!(result.stdout, "12\u{20AC}\n[4 more bytes of output are left out here]\nTRAP: x");
+    }
+
+    /// A text longer than one message carries goes out as several, each of whole characters, and arrives as it was.
+    #[test]
+    fn a_text_longer_than_a_message_goes_out_in_several() {
+        use lamella_wire::MemTransport;
+
+        let text = "-".to_owned() + &"\u{20AC}".repeat(50_000);
+        let (mut target, mut driver) = (MemTransport::new(), MemTransport::new());
+        send_output(&mut target, debug::output::STDOUT, &text).unwrap();
+        driver.feed(&target.take_sent());
+        let mut sizes = Vec::new();
+        let mut run = RunCollector::new(9);
+        assert!(!run.poll_streaming(&mut driver, &mut |chunk| sizes.push(chunk.text.len())).unwrap());
+        assert_eq!(run.stdout, text);
+        assert_eq!(sizes, [65_533, 65_532, 18_936]);
     }
 
     /// THREE states a driver must NOT collapse into "keep waiting", each fed as the frame a target

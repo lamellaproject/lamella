@@ -18,6 +18,8 @@ use lamella_syntax::span::Span;
 use lamella_syntax::version::LanguageVersion;
 
 mod pattern_reachability;
+mod reference_assignment;
+mod switch_references;
 pub(crate) use pattern_reachability::constant_pattern_result;
 
 /// Whether executing `stmt` always transfers control away rather than reaching its endpoint
@@ -1972,7 +1974,7 @@ pub fn check_definite_assignment(
     model: &Model,
     functions: &[crate::local_function::BoundLocalFunction],
 ) -> Vec<Diagnostic> {
-    check_body_assignment(body, parameters, out_parameters, model, functions, None, None)
+    check_body_assignment(body, parameters, out_parameters, model, functions, None, None, Default::default())
 }
 
 #[derive(Debug)]
@@ -2039,9 +2041,11 @@ pub(crate) fn check_body_assignment(
     functions: &[crate::local_function::BoundLocalFunction],
     constructor: Option<(TypeSymbol, Box<StructConstructor>)>,
     initializer: Option<&InitializerCall>,
+    sites: crate::bound::reference_assignment::RefSites,
 ) -> Vec<Diagnostic> {
     let summaries = local_function_summaries(functions, model);
     let mut analyzer = Analyzer::new(model, &summaries, out_parameters);
+    analyzer.reassignments = reference_assignment::RefSiteCursor::for_body(&sites);
     let mut assigned: Assigned = parameters.iter().cloned().collect();
     for (out, _) in out_parameters {
         assigned.remove(out);
@@ -2336,6 +2340,7 @@ struct Analyzer<'a> {
     anonymous_outputs: bool,
     /// The binder already checked anonymous methods in the original argument order.
     revisiting_initializer: bool,
+    reassignments: Option<Box<reference_assignment::RefSiteCursor<'a>>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -2357,6 +2362,7 @@ impl<'a> Analyzer<'a> {
             constructor: None,
             anonymous_outputs: false,
             revisiting_initializer: false,
+            reassignments: None,
         }
     }
 
@@ -2609,6 +2615,7 @@ impl<'a> Analyzer<'a> {
             if let BoundExprKind::Ref { out: true, operand } = &argument.kind
                 && let Some(path) = self.variable_path(operand)
             {
+                if self.check_switch_address(operand, assigned, span) { continue; }
                 self.constructor_place(operand, span);
                 outputs.push(Box::<str>::from(path));
                 continue;
@@ -2730,6 +2737,7 @@ impl<'a> Analyzer<'a> {
             self.record_unassigned_out(&state);
             self.record_summary_exit(&state);
         }
+        self.finish_switch_references();
     }
 
     /// An output parameter is itself an error in an iterator block
@@ -2782,12 +2790,12 @@ impl<'a> Analyzer<'a> {
                     );
                     start.extend(function.captures.iter().map(|capture| capture.name.clone()));
                     start.extend(entry_assigned(function));
-                    inner.function_body(&function.body, start);
+                    inner.analyze_local_outputs(self, &function.body, start);
                     let unassigned: Vec<Box<str>> = inner.unassigned_out.iter().cloned().collect();
                     for parameter in unassigned {
                         inner.diagnostics.push(Diagnostic::new(
                             DiagnosticKind::OutParameterNotAssigned { parameter },
-                            function.body.span,
+                            function.name_span,
                         ));
                     }
                     self.diagnostics.extend(inner.diagnostics);
@@ -3540,6 +3548,7 @@ impl<'a> Analyzer<'a> {
     /// An operand that is itself a `&&`, `||`, `!`, `?:` or declaration pattern is a condition,
     /// and its own operands follow the general rule.
     fn operand(&mut self, expr: &BoundExpr, assigned: Assigned, span: Span) -> BoolState {
+        let span = self.choice_site(expr, span);
         let composite = matches!(
             &expr.kind,
             BoundExprKind::Binary {
@@ -3785,6 +3794,7 @@ impl<'a> Analyzer<'a> {
                 self.expression(call, assigned, span);
             }
             BoundExprKind::OmittedCall(_) => {}
+            BoundExprKind::Local(_) | BoundExprKind::FieldAccess { .. } if self.read_switch_reference(expr, assigned, span) => {}
             BoundExprKind::Local(name) => self.read(name, &expr.ty, assigned, span),
             BoundExprKind::Lambda {
                 captures,
@@ -3829,7 +3839,7 @@ impl<'a> Analyzer<'a> {
                 );
                 match &**body {
                     crate::statement::BoundLambdaBody::Expression(expression) => {
-                        self.expression(expression, &mut inner, span);
+                        self.flow_lambda_expression(expression, &outputs, &mut inner, span);
                         let unassigned: Vec<_> = outputs
                             .into_iter()
                             .filter(|(output, ty)| !self.is_assigned(output, ty, &inner))
@@ -4018,6 +4028,7 @@ impl<'a> Analyzer<'a> {
             BoundExprKind::Ref { out, operand } => {
                 if *out {
                     if let Some(path) = self.variable_path(operand) {
+                        if self.check_switch_address(operand, assigned, span) { return; }
                         self.constructor_place(operand, span);
                         assigned.insert(path.into());
                     } else {
@@ -4164,6 +4175,8 @@ impl<'a> Analyzer<'a> {
         assigned: &mut Assigned,
         span: Span,
     ) {
+        if operator == AssignmentOperator::Assign && self.flow_reassignment(target, value, assigned, span) { return; }
+        if self.switch_store(operator, target, value, assigned, span) { return; }
         if matches!(operator, AssignmentOperator::Assign) {
             if self.constructor.is_some()
                 && let BoundExprKind::PropertyAccess { receiver, name, declaring_type, .. } = &target.kind

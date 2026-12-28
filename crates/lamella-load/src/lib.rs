@@ -24,8 +24,6 @@ use lamella_metadata::{
     Assembly, AttrArg, AttrElement, ConstantValue, Method, MethodSig, SigType, TargetLayout, TypeDef,
     TypeLayout, TypeName, decode_custom_attribute, layout_declared_value_type, layout_value_type,
 };
-#[cfg(feature = "exceptions")]
-use lamella_metadata::exception_tag_for_name;
 use lamella_token::Token;
 
 /// Pair an intrinsic fn with its stable registry id (FNV-1a-32 of the fn's own name, computed at
@@ -75,7 +73,7 @@ use lamella_cil_runtime::intrinsics::{
     string_intern, string_is_interned,
     string_create_from_chars, string_not_equals, string_substring, string_substring_len,
     type_from_handle, type_get_name,
-    thread_start, thread_finished, thread_join, thread_join_timeout, thread_yield, thread_sleep,
+    thread_start, thread_current, thread_finished, thread_join, thread_join_timeout, thread_yield, thread_sleep,
     monitor_enter, monitor_exit, monitor_is_entered,
     monitor_try_enter, monitor_try_enter_timeout, monitor_wait, monitor_wait_timeout,
     monitor_wait_timed_out, monitor_pulse,
@@ -204,6 +202,7 @@ use lamella_cil_runtime::{
 
 pub mod monomorphize;
 mod settle;
+mod variance;
 #[cfg(feature = "generics")]
 mod zeros;
 #[cfg(feature = "reflection")]
@@ -2120,8 +2119,7 @@ impl<'k> GenericCall<'k> {
         let Some(declared_by) = self.declared_by else {
             return own.first().map(|&class| (class, false));
         };
-        let own_name = declared_by.rsplit('+').next();
-        let named = |type_id| module.type_full_name(type_id) == own_name;
+        let named = |type_id| module.type_full_name(type_id) == Some(declared_by);
         if let Some(class) = line.iter().position(|&(class, _)| named(class)) {
             return in_last_slot_of(class);
         }
@@ -4050,9 +4048,8 @@ fn materialize_corlib_method_row<'c>(
             if let Some(body) = method.body() {
                 for clause in body.handlers.iter() {
                     if let EhKind::Catch(catch_token) = clause.kind {
-                        if let Some(catch_name) = corlib.type_token_name(catch_token) {
-                            let tag =
-                                exception_tag_for_name(catch_name.namespace, catch_name.name);
+                        let tag = corlib.exception_tag(catch_token);
+                        if tag != 0 {
                             module.bind_catch_type_tag(LAZY_CORLIB_ASM, catch_token, tag);
                         }
                         materialize_corlib_type_token(module, resolution, corlib, catch_token, walk);
@@ -4264,7 +4261,6 @@ fn materialize_corlib_type<'c>(
                 LAZY_CORLIB_ASM,
                 asm_key(LAZY_CORLIB_ASM, Token::new(TYPE_DEF, type_row).0),
                 &type_def,
-                name,
             );
             found = Some(CorlibTypeDef {
                 extends: type_def.extends(),
@@ -4339,8 +4335,10 @@ fn materialize_corlib_type<'c>(
 
     let type_id = module.add_type(full);
     record_intrinsic_type(module, name.namespace, name.name, type_id);
-    module.bind_type_full_name(type_id, full_type_name(name));
     let own_token = Token::new(TYPE_DEF, type_row);
+    if let Some(full_name) = corlib.type_full_name(own_token) {
+        module.bind_type_full_name(type_id, full_name);
+    }
     module.bind_type_token(LAZY_CORLIB_ASM, own_token, type_id);
     module.bind_type_name(LAZY_CORLIB_ASM, own_token, name.name.into());
     // A reflected Type exposes its defining handle even when only a TypeRef occurs in IL.
@@ -5287,7 +5285,9 @@ fn load_assembly_collecting<'pe>(
                 type_index.insert(type_key(&ns, &tn), type_id);
             }
             module.bind_type_name(asm, Token::new(TYPE_DEF, type_row), name.name.into());
-            module.bind_type_full_name(type_id, full_type_name(name));
+            if let Some(full_name) = assembly.type_full_name(own_token) {
+                module.bind_type_full_name(type_id, full_name);
+            }
             if module.assembly_name(asm).is_none() {
                 module.bind_assembly_name(asm, assembly_display_name(assembly));
             }
@@ -5490,9 +5490,8 @@ fn load_assembly_collecting<'pe>(
             #[cfg(feature = "exceptions")]
             for clause in body.handlers.iter() {
                 if let EhKind::Catch(catch_token) = clause.kind {
-                    if let Some(catch_name) = assembly.type_token_name(catch_token) {
-                        let tag =
-                            exception_tag_for_name(catch_name.namespace, catch_name.name);
+                    let tag = assembly.exception_tag(catch_token);
+                    if tag != 0 {
                         module.bind_catch_type_tag(asm, catch_token, tag);
                     } else if let Some(signature @ lamella_metadata::SigType::GenericInst { .. }) =
                         assembly.type_spec_signature(catch_token)
@@ -5534,11 +5533,8 @@ fn load_assembly_collecting<'pe>(
             }
             #[cfg(feature = "debug-names")]
             {
-                let qualified = match type_def.name() {
-                    Some(declaring) if !declaring.namespace.is_empty() => {
-                        alloc::format!("{}.{}.{}", declaring.namespace, declaring.name, name)
-                    }
-                    Some(declaring) => alloc::format!("{}.{}", declaring.name, name),
+                let qualified = match module.type_full_name(type_id) {
+                    Some(declaring) => alloc::format!("{declaring}.{name}"),
                     None => name.clone(),
                 };
                 let mut arg_names = Vec::new();
@@ -6777,6 +6773,7 @@ fn bcl_intrinsic(
     if namespace == "System.Threading" && type_name == "Thread" {
         match method {
             "StartThread" => return Some(intrinsic!(thread_start)),
+            "GetCurrentThread" => return Some(intrinsic!(thread_current)),
             "ThreadFinished" => return Some(intrinsic!(thread_finished)),
             "JoinThread" => return Some(intrinsic!(thread_join)),
             "JoinThreadTimeout" => return Some(intrinsic!(thread_join_timeout)),
@@ -7803,6 +7800,20 @@ fn bind_type_names(
     }
 }
 
+/// A TypeRef may already be bound to its definition. Otherwise its enclosing
+/// types are part of the name to look up (ECMA-335 II.22.38).
+fn referenced_type_handle(
+    assembly: &Assembly,
+    module: &Module,
+    asm: u8,
+    token: Token,
+) -> Option<u64> {
+    module
+        .type_id_of(asm, token)
+        .and_then(|id| module.type_handle_of(id))
+        .or_else(|| module.type_handle_by_name(&assembly.type_full_name(token)?))
+}
+
 /// Resolves a field's or method-return `SigType` to the asm-folded handle of its `Type`, for
 /// `FieldInfo.FieldType` / `MethodInfo.ReturnType`. Primitives / string / object / void resolve by
 /// name through the type index (to the corlib type); a same-assembly class/struct uses its folded
@@ -7847,9 +7858,10 @@ fn sigtype_to_type_handle(
             if token.0 >> 24 == u32::from(TYPE_DEF) {
                 Some(asm_key(asm, token.0))
             } else {
-                assembly
-                    .type_token_name(*token)
-                    .and_then(|name| by_name(name.namespace, name.name))
+                referenced_type_handle(assembly, module, asm, *token).or_else(|| {
+                    let key = type_index_key(assembly, *token)?;
+                    module.type_handle_of(*type_index.get(&key)?)
+                })
             }
         }
         _ => None,
@@ -7870,13 +7882,13 @@ fn record_reflect_type(
     asm: u8,
     type_handle: u64,
     type_def: &TypeDef<'_>,
-    type_name: TypeName<'_>,
 ) {
-    let full_name = if type_name.namespace.is_empty() {
-        String::from(type_name.name)
-    } else {
-        alloc::format!("{}.{}", type_name.namespace, type_name.name)
+    let Some(full_name) = assembly.type_full_name(type_def.token()) else {
+        return;
     };
+    // The outermost class supplies the namespace (ECMA-335 II.22.32).
+    let outer = full_name.split_once('+').map_or(full_name.as_str(), |(outer, _)| outer);
+    let namespace = outer.rsplit_once('.').map_or("", |(namespace, _)| namespace);
     let extends = type_def.extends();
     let has_base = extends.row() != 0;
     let is_enum = has_base
@@ -7889,17 +7901,7 @@ fn record_reflect_type(
         } else if extends.0 >> 24 == u32::from(TYPE_DEF) {
             asm_key(asm, extends.0)
         } else {
-            assembly
-                .type_token_name(extends)
-                .and_then(|base| {
-                    let key = if base.namespace.is_empty() {
-                        String::from(base.name)
-                    } else {
-                        alloc::format!("{}.{}", base.namespace, base.name)
-                    };
-                    module.type_handle_by_name(&key)
-                })
-                .unwrap_or(0)
+            referenced_type_handle(assembly, module, asm, extends).unwrap_or(0)
         }
     };
     let own_row = type_def.token().0 & 0x00ff_ffff;
@@ -7907,7 +7909,7 @@ fn record_reflect_type(
     module.bind_reflect_type(
         type_handle,
         ReflectType {
-            namespace: String::from(type_name.namespace),
+            namespace: String::from(namespace),
             full_name,
             is_enum,
             is_value_type: type_def.is_value_type() && !is_special_reference_base(type_def.name()),
@@ -8095,7 +8097,7 @@ fn record_custom_attributes(
         #[cfg(feature = "reflection")]
         if let Some(type_name) = type_def.name() {
             module.bind_type_name(asm, type_token, String::from(type_name.name));
-            record_reflect_type(assembly, module, asm, type_handle, &type_def, type_name);
+            record_reflect_type(assembly, module, asm, type_handle, &type_def);
         }
         let every = (MemberLookups::NONE, MemberLookups::ALL);
         record_type_members(assembly, module, asm, type_handle, &type_def, type_index, every);
@@ -8227,7 +8229,8 @@ fn record_target_attributes(
             .map(|parameter| enum_parameter_at_width(module, asm, parameter))
             .collect();
         let Some(decoded) = decode_custom_attribute(attribute.value, &ctor_params, &|enum_name| {
-            enum_underlying_element_type(assembly, enum_name)
+            let handle = attr_type_handle(enum_name, assembly, module, asm);
+            enum_underlying_element_type(handle.and_then(|h| module.enum_underlying_prim_by_handle(h)))
         }) else {
             continue;
         };
@@ -8367,49 +8370,18 @@ fn enum_parameter_at_width(module: &Module, asm: u8, parameter: SigType) -> SigT
     }
 }
 
-/// The underlying integer element-type byte of the enum named (by its reflection name) in this
-/// assembly -- what a custom-attribute blob's enum argument is serialized at. Resolves the enum's
-/// `TypeDef` and reads the underlying type of its first constant (II.22.9). Defaults to
-/// [`SigType`]-`I4` (the C# default `int`) for an unknown enum or one with no constants.
-fn enum_underlying_element_type(assembly: &Assembly, reflection_name: &str) -> u8 {
-    const I1: u8 = 0x04;
-    const U1: u8 = 0x05;
-    const I2: u8 = 0x06;
-    const U2: u8 = 0x07;
-    const I4: u8 = 0x08;
-    const U4: u8 = 0x09;
-    const I8: u8 = 0x0A;
-    const U8: u8 = 0x0B;
-    let (namespace, name) = split_reflection_name(reflection_name);
-    let Some(type_def) = assembly.find_type(namespace, name) else {
-        return I4;
-    };
-    for field in type_def.fields() {
-        if let Some(constant) = field.constant() {
-            return match constant {
-                ConstantValue::I1(_) => I1,
-                ConstantValue::U1(_) => U1,
-                ConstantValue::I2(_) => I2,
-                ConstantValue::U2(_) => U2,
-                ConstantValue::U4(_) => U4,
-                ConstantValue::I8(_) => I8,
-                ConstantValue::U8(_) => U8,
-                _ => I4,
-            };
-        }
-    }
-    I4
-}
-
-/// Splits an attribute blob's reflection type name into `(namespace, name)` for resolution: a
-/// `typeof(X)` / enum argument serializes the type's reflection name (e.g. `"Color"`,
-/// `"Foo.Bar"`). The namespace is everything before the LAST `.`; a name with no `.` is in the
-/// global namespace. (Assembly-qualified names and nested-type `+` separators are not
-/// recognized.)
-fn split_reflection_name(reflection_name: &str) -> (&str, &str) {
-    match reflection_name.rfind('.') {
-        Some(dot) => (&reflection_name[..dot], &reflection_name[dot + 1..]),
-        None => ("", reflection_name),
+/// A named enum argument is encoded at the width of the enum's field.
+/// The element type bytes are defined by ECMA-335 II.23.1.16 and II.23.3.
+fn enum_underlying_element_type(primitive: Option<CastPrim>) -> u8 {
+    match primitive {
+        Some(CastPrim::I1) => 0x04,
+        Some(CastPrim::U1) => 0x05,
+        Some(CastPrim::I2) => 0x06,
+        Some(CastPrim::U2) => 0x07,
+        Some(CastPrim::U4) => 0x09,
+        Some(CastPrim::I8) => 0x0A,
+        Some(CastPrim::U8) => 0x0B,
+        _ => 0x08, // Int32
     }
 }
 
@@ -8511,12 +8483,31 @@ fn positional_attr_value(
 /// (ECMA-335 6th ed II.23.3: a System.Type argument is stored as its canonical name, and one that
 /// omits the assembly is looked for first in the current assembly, then in the system library).
 fn attr_type_handle(name: &str, assembly: &Assembly, module: &Module, asm: u8) -> Option<u64> {
-    let full = type_name_of(name);
-    let (namespace, simple) = split_reflection_name(full);
-    assembly
-        .find_type(namespace, simple)
-        .map(|type_def| asm_key(asm, type_def.token().0))
-        .or_else(|| module.type_handle_by_name(full))
+    let (full, scope) = serialized_type_parts(name);
+    let owner = scope.and_then(|scope| {
+        module.assembly_ids().into_iter().find(|&id| {
+            module.assembly_name(id).and_then(|display| display.split(',').next()) == Some(scope)
+        })
+    });
+    // A local definition can follow the attribute in the TypeDef table
+    // (ECMA-335 II.22.37). It need not have a reflection record yet.
+    if owner.is_none_or(|id| id == asm) {
+        let simple = full.rsplit(['.', '+']).next()?;
+        if let Some(definition) = assembly.type_defs().find(|def| {
+            def.name().is_some_and(|name| name.name == simple)
+                && assembly.type_full_name(def.token()).as_deref() == Some(full)
+        }) {
+            return Some(asm_key(asm, definition.token().0));
+        }
+    }
+    module
+        .type_handle_by_name(full)
+        .filter(|&handle| owner.is_none_or(|id| id == (handle >> 32) as u8))
+        .or_else(|| {
+            module.assembly_types(owner?).into_iter().find(|&handle| {
+                module.reflect_type(handle).is_some_and(|info| info.full_name == full)
+            })
+        })
 }
 
 /// The element type an array argument is created at, as a cast shape: a primitive, `string` or
@@ -8535,20 +8526,22 @@ fn attr_array_element(element: &AttrElement, assembly: &Assembly, module: &Modul
     }
 }
 
-/// A serialized type name without the assembly that may follow it (`"N.T, Lib, Version=1.0.0.0,
-/// ..."` -> `"N.T"`): everything before the first comma outside the brackets a generic type's
-/// arguments are written in (ECMA-335 6th ed II.23.3).
-fn type_name_of(serialized: &str) -> &str {
+/// Split the type from its optional assembly at the first comma outside
+/// generic arguments (ECMA-335 II.23.3). The loader uses simple assembly names.
+fn serialized_type_parts(serialized: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     for (at, character) in serialized.char_indices() {
         match character {
             '[' => depth += 1,
             ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return serialized[..at].trim(),
+            ',' if depth == 0 => {
+                let scope = serialized[at + 1..].split(',').next().map(str::trim);
+                return (serialized[..at].trim(), scope);
+            }
             _ => {}
         }
     }
-    serialized.trim()
+    (serialized.trim(), None)
 }
 fn classify_type_test_tokens(
     assembly: &Assembly,

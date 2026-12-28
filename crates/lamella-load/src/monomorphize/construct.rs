@@ -485,6 +485,7 @@ impl<'pe> Constructions<'_, 'pe> {
         *next_row += 1;
         bind_type_operand(
             module,
+            next_row,
             &self.sources[made.written_in],
             asm,
             self.sources,

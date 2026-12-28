@@ -124,12 +124,11 @@ pub fn source_map(module: &lamella_cil_runtime::Module, app: u8, program: &[u8],
     let mut arguments = std::collections::HashMap::new();
     let mut local_types = std::collections::HashMap::new();
     for type_def in assembly.type_defs() {
-        let type_name = type_def.name();
+        let type_name = assembly.type_full_name(type_def.token());
         for method in type_def.methods() {
             let leaf = method.name().unwrap_or_default();
             let qualified = match &type_name {
-                Some(name) if !name.namespace.is_empty() => format!("{}.{}.{leaf}", name.namespace, name.name),
-                Some(name) => format!("{}.{leaf}", name.name),
+                Some(name) => format!("{name}.{leaf}"),
                 None => leaf.to_string(),
             };
             names.insert(method.rid(), qualified);

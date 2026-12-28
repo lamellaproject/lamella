@@ -19,6 +19,8 @@ use lamella_syntax::ast::{Argument, Expr, ExprKind, Literal, TupleElementExpr};
 use lamella_syntax::diagnostic::Severity;
 use lamella_syntax::tuple::{TupleNameError, tuple_name_errors};
 
+mod target_names;
+
 /// A target that takes a tuple element by element: a tuple type, or the one that a nullable type wraps.
 struct TupleTarget<'a> {
     tuple: &'a TypeSymbol,
@@ -178,7 +180,7 @@ impl Binder {
 
     /// Warns about each element name that the tuple type `target` has no equal of at its place (ECMA-334 7th ed 10.2.13, Implicit
     /// tuple conversions). The value takes the names of its target. An expression whose names are refused draws no warning beside that.
-    fn report_ignored_tuple_names(&mut self, written: &[TupleElementExpr], typed: bool, target: &TypeSymbol) {
+    pub(crate) fn report_ignored_tuple_names(&mut self, written: &[TupleElementExpr], typed: bool, target: &TypeSymbol) {
         if !self.invalid_tuple_names(written, typed).is_empty() {
             return;
         }
@@ -187,7 +189,7 @@ impl Binder {
             let expected = target.tuple_element_names().and_then(|names| names.get(index)?.as_deref());
             if expected != Some(&*name.text) {
                 self.report(Diagnostic::new(
-                    DiagnosticKind::TupleElementNameIgnored { name: name.text.clone(), target: target.to_string().into() },
+                    self.ignored_tuple_name(name.text.clone(), target),
                     Span::new(name.span.start, element.value.span.end),
                 ));
             }
@@ -196,7 +198,7 @@ impl Binder {
 
     /// [`Binder::report_ignored_tuple_names`] for `syntax`, when it is a tuple expression that converts to `target`, and for the tuple
     /// expressions inside it.
-    pub(super) fn report_ignored_names(&mut self, syntax: &Expr, target: &TypeSymbol) {
+    pub(crate) fn report_ignored_names(&mut self, syntax: &Expr, target: &TypeSymbol) {
         let ExprKind::Tuple { elements: written } = &without_parentheses(syntax).kind else { return };
         let Some(to) = tuple_target(target, written.len(), self.language_version) else { return };
         self.report_ignored_tuple_names(written, has_a_type_of_its_own(syntax), to.tuple);
@@ -345,7 +347,7 @@ impl Binder {
 
     /// Creates a value of the tuple type `ty` from its elements. A tuple of more than seven has the others in an eighth field,
     /// `Rest`, which is a tuple again (ECMA-334 7th ed 8.3.11, Tuple types).
-    fn tuple_creation(&self, ty: &TypeSymbol, mut elements: Vec<BoundExpr>) -> BoundExpr {
+    pub(crate) fn tuple_creation(&self, ty: &TypeSymbol, mut elements: Vec<BoundExpr>) -> BoundExpr {
         let parameters = match ty {
             TypeSymbol::Instantiation { arguments, .. } => arguments.to_vec(),
             _ => Vec::new(),
@@ -709,7 +711,7 @@ impl Binder {
         if !self.check_constant_cast_range(&value, target, element.span) {
             return error_expr();
         }
-        self.bind_cast(value, target.clone(), element.span)
+        self.bind_function_cast(value, target.clone(), element.span, element.span)
     }
 
     /// How a message names `ty` as the target of a tuple: a tuple type by its element types in parentheses, and a nullable one

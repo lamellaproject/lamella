@@ -1,0 +1,22 @@
+# PARTS table for the esp32p4 family. PARTIAL.
+#
+# It lists the part of chip revision v3.x with 32 MB of PSRAM, which the boards here carry. The parts of
+# revision v1.x are named without the X at the end, need firmware of their own, and are not listed.
+#
+# flash = 0: the chip has no flash of its own. Code runs in place from the board's flash through the cache
+# window, so the flash is a board fact, not chip truth (the same class as esp32c6). ram: the 768 KB of HP
+# L2MEM, mapped 0x4FF00000..0x4FFC0000. The L2 cache is a part of it: none, 128, 256 or 512 KB from its
+# start, as the firmware that sets the cache up chooses, and what is left is RAM. The PSRAM in the chip's
+# package is not counted here.
+
+[table]
+kind = "parts"
+family = "esp32p4"
+
+[[parts]]
+part = "esp32p4nrw32x"
+package = "QFN104"
+flash = 0
+ram = 0xC0000
+pins = []
+source = "ESP32-P4 Series Datasheet, pre-release v0.7: Table 1-1 (ESP32-P4NRW32X has 32 MB of PSRAM in its package and is of chip revision v3.x), Figure 6-1 (the QFN104 package), and section 4.1.3.1, External Memory (the flash is connected outside the package, over SPI, Dual SPI, Quad SPI or QPI). ESP32-P4 Technical Reference Manual, version 1.0, Table 9.3-1 (768 KB of HP L2MEM from 0x4FF0_0000 to 0x4FFB_FFFF) and section 9.3.2 (the four ways to split it between RAM and L2 cache). ESP32-P4 Chip Revision v3.x User Guide, version 1.1, section 1.5 (the cache's part starts at the bottom) and section 2.1.2 (firmware for each revision). The pin list names only the pins a binding uses, and no binding uses one: the chip has GPIO0 to GPIO54 (the datasheet, section 4.1.4.1)."

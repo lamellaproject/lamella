@@ -39,6 +39,7 @@ namespace System
             return ticks;
         }
 
+        // The caller checks the tick range before combining it with the kind bits.
         private static DateTime FromDateData(long dateData)
         {
             DateTime result = new DateTime(0L);
@@ -46,6 +47,7 @@ namespace System
             return result;
         }
 
+        // Preserve the kind when changing the date or time.
         private DateTime WithTicks(long ticks)
         {
             return FromDateData(CheckedTicks(ticks) | InternalKindBits);
@@ -203,16 +205,42 @@ namespace System
         public TimeSpan TimeOfDay { get { return new TimeSpan(InternalTicks % TicksPerDay); } }
 
         public DateTime Add(TimeSpan value) { return WithTicks(InternalTicks + value.Ticks); }
-        public DateTime AddTicks(long value) { return WithTicks(InternalTicks + value); }
+        public DateTime AddTicks(long value)
+        {
+            // Check the delta before adding so even a long.MaxValue delta
+            // reports the argument of AddTicks without overflowing the sum.
+            long ticks = InternalTicks;
+            if (value < -ticks || value > MaxTicks - ticks)
+            {
+                throw new ArgumentOutOfRangeException("value",
+                    "The added or subtracted value results in an un-representable DateTime.");
+            }
+            return FromDateData((ticks + value) | InternalKindBits);
+        }
         public TimeSpan Subtract(DateTime value) { return new TimeSpan(InternalTicks - value.InternalTicks); }
         public DateTime Subtract(TimeSpan value) { return WithTicks(InternalTicks - value.Ticks); }
 
 #if LAMELLA_SURFACE_FLOAT
-        public DateTime AddDays(double value) { return AddTicks((long)(value * (double)TicksPerDay)); }
-        public DateTime AddHours(double value) { return AddTicks((long)(value * (double)TicksPerHour)); }
-        public DateTime AddMinutes(double value) { return AddTicks((long)(value * (double)TicksPerMinute)); }
-        public DateTime AddSeconds(double value) { return AddTicks((long)(value * (double)TicksPerSecond)); }
-        public DateTime AddMilliseconds(double value) { return AddTicks((long)(value * (double)TicksPerMillisecond)); }
+        // Keep whole units in integer ticks. Scaling the whole double first
+        // can round a fractional tick across a day boundary. Both casts
+        // truncate toward zero (ECMA-334 7th ed. §10.3.2).
+        private DateTime AddUnits(double value, long ticksPerUnit, double maxUnits)
+        {
+            if (value < -maxUnits || value > maxUnits)
+            {
+                throw new ArgumentOutOfRangeException("value", "Value to add was out of range.");
+            }
+            if (Double.IsNaN(value)) return this;
+            long whole = (long)value;
+            double fraction = value - whole;
+            return AddTicks(whole * ticksPerUnit + (long)(fraction * ticksPerUnit));
+        }
+
+        public DateTime AddDays(double value) { return AddUnits(value, TicksPerDay, MaxTicks / TicksPerDay); }
+        public DateTime AddHours(double value) { return AddUnits(value, TicksPerHour, MaxTicks / TicksPerHour); }
+        public DateTime AddMinutes(double value) { return AddUnits(value, TicksPerMinute, MaxTicks / TicksPerMinute); }
+        public DateTime AddSeconds(double value) { return AddUnits(value, TicksPerSecond, MaxTicks / TicksPerSecond); }
+        public DateTime AddMilliseconds(double value) { return AddUnits(value, TicksPerMillisecond, MaxTicks / TicksPerMillisecond); }
 #endif
 
         public DateTime AddMonths(int months)
@@ -328,6 +356,11 @@ namespace System
         public static DateTime operator -(DateTime d, TimeSpan t) { return d.WithTicks(d.InternalTicks - t.Ticks); }
         public static TimeSpan operator -(DateTime left, DateTime right) { return new TimeSpan(left.InternalTicks - right.InternalTicks); }
 
+        // Numeric dates follow the invariant Gregorian calendar. The year may
+        // come first, or follow the month and day. A space can separate a date
+        // and time. The ISO 8601 'T' separator requires the year first, and a time on
+        // the 24-hour clock with an hour of two digits.
+        // A time alone uses today's date. There is no time zone conversion.
         public static DateTime Parse(string s)
         {
             if ((object)s == null) throw new ArgumentNullException("s");
@@ -367,38 +400,38 @@ namespace System
             int month = 0;
             int day = 0;
             bool haveDate = false;
+            bool behindT = false;
 
-            if (stop < end && s[stop] == '-')
+            if (stop < end && (s[stop] == '-' || s[stop] == '/'))
             {
-                if (firstLength != 4) return false;
-                year = first;
+                if (firstLength > 4) return false;
                 i = stop + 1;
                 stop = DigitRunEnd(s, i, end);
                 if (stop == i || stop - i > 2) return false;
-                month = DigitValue(s, i, stop);
-                i = stop;
-                if (i >= end || s[i] != '-') return false;
-                i = i + 1;
-                stop = DigitRunEnd(s, i, end);
-                if (stop == i || stop - i > 2) return false;
-                day = DigitValue(s, i, stop);
-                i = stop;
-                haveDate = true;
-            }
-            else if (stop < end && s[stop] == '/')
-            {
-                if (firstLength > 2) return false;
-                month = first;
+                int second = DigitValue(s, i, stop);
+                if (stop >= end || (s[stop] != '-' && s[stop] != '/')) return false;
                 i = stop + 1;
                 stop = DigitRunEnd(s, i, end);
-                if (stop == i || stop - i > 2) return false;
-                day = DigitValue(s, i, stop);
-                i = stop;
-                if (i >= end || s[i] != '/') return false;
-                i = i + 1;
-                stop = DigitRunEnd(s, i, end);
-                if (stop - i != 4) return false;
-                year = DigitValue(s, i, stop);
+                int lastLength = stop - i;
+                if (lastLength == 0 || lastLength > 4) return false;
+                int last = DigitValue(s, i, stop);
+
+                if (firstLength >= 3)
+                {
+                    if (lastLength > 2) return false;
+                    year = first;
+                    month = second;
+                    day = last;
+                }
+                else
+                {
+                    month = first;
+                    day = second;
+                    year = last;
+                    // The invariant Gregorian calendar's TwoDigitYearMax is
+                    // 2049. Expand before checking the number of days in February.
+                    if (lastLength <= 2) year += year <= 49 ? 2000 : 1900;
+                }
                 i = stop;
                 haveDate = true;
             }
@@ -412,9 +445,15 @@ namespace System
                 dayTicks = DateToTicks(year, month, day);
                 if (i < end)
                 {
-                    if (s[i] == 'T') i = i + 1;
-                    else if (Char.IsWhiteSpace(s[i])) { while (i < end && Char.IsWhiteSpace(s[i])) i = i + 1; }
-                    else return false;
+                    int join = i;
+                    while (i < end && Char.IsWhiteSpace(s[i])) i = i + 1;
+                    if (s[i] == 'T' && firstLength >= 3)
+                    {
+                        behindT = true;
+                        i = i + 1;
+                        while (i < end && Char.IsWhiteSpace(s[i])) i = i + 1;
+                    }
+                    else if (i == join) return false;
                     if (i >= end) return false;
                 }
             }
@@ -428,7 +467,7 @@ namespace System
             long timeTicks = 0;
             if (i < end)
             {
-                if (!TryReadTime(s, end, i, out timeTicks)) return false;
+                if (!TryReadTime(s, end, i, behindT, out timeTicks)) return false;
             }
             else if (!haveDate)
             {
@@ -439,11 +478,11 @@ namespace System
             return true;
         }
 
-        private static bool TryReadTime(string s, int end, int i, out long ticks)
+        private static bool TryReadTime(string s, int end, int i, bool behindT, out long ticks)
         {
             ticks = 0;
             int stop = DigitRunEnd(s, i, end);
-            if (stop == i || stop - i > 2) return false;
+            if (stop == i || stop - i > 2 || (behindT && stop - i < 2)) return false;
             int hour = DigitValue(s, i, stop);
             i = stop;
             if (i >= end || s[i] != ':') return false;
@@ -483,7 +522,7 @@ namespace System
             while (i < end && Char.IsWhiteSpace(s[i])) i = i + 1;
             if (i < end)
             {
-                if (i + 2 > end) return false;
+                if (behindT || i + 2 > end) return false;
                 char lead = s[i];
                 char mark = s[i + 1];
                 if (mark != 'M' && mark != 'm') return false;

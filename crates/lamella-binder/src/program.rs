@@ -28,6 +28,11 @@ use lamella_syntax::ast::{
 use crate::resolve::quote_candidate;
 use lamella_syntax::span::Span;
 
+pub mod partial_methods;
+pub(crate) mod variance;
+pub mod async_entry;
+mod family_domains;
+
 /// The command-line policy a compilation binds under: everything the DRIVER decided that the
 /// binder must honour, in one value.
 ///
@@ -188,6 +193,7 @@ pub fn bind_unit_and_generated_types(
     mut model: Model,
     options: BindOptions<'_>,
 ) -> (Vec<Diagnostic>, crate::symbols::GeneratedTypes) {
+    let unit = &*crate::records::prepare_unit(unit, &model, options.language_version);
     collect_into(&mut model, unit);
     let mut binder = Binder::with_model(model);
     binder.set_language_version(options.language_version);
@@ -219,6 +225,7 @@ pub fn bind_compilation_unit_with_model(
     unit: &CompilationUnit,
     mut model: Model,
 ) -> Vec<Diagnostic> {
+    let unit = &*crate::records::prepare_unit(unit, &model, LanguageVersion::DEFAULT);
     collect_into(&mut model, unit);
     let mut binder = Binder::with_model(model);
     qualify_declared_signatures(&mut binder, &unit.usings, &unit.members, "");
@@ -1706,6 +1713,7 @@ fn validate_explicit_method_signature(
         {
             continue;
         }
+        if let Some(ty) = info.explicit_reference_mismatch(return_type, &method.return_type) { required.get_or_insert_with(|| binder.short_type_display_with(ty, style)); continue; }
         if method.return_type.same_signature_type(&result, &method.type_parameters, &slots) {
             matching = Some(method);
             break;
@@ -1834,6 +1842,7 @@ enum PartMember {
     Signature(DeclaredSignature, Span),
 }
 
+#[derive(Debug, Clone)]
 struct DeclaredSignature {
     name: Box<str>,
     slots: Vec<TypeParameterSymbol>,
@@ -1874,6 +1883,7 @@ fn part_members(binder: &mut Binder, declaration: &TypeDecl) -> Vec<PartMember> 
     let mut has_finalizer = false;
     for member in &declaration.members {
         match member {
+            _ if partial_methods::is_implementation(member) => continue,
             Member::Field { declarators, .. } => {
                 for declarator in declarators {
                     members.push(PartMember::Name(declarator.name.clone(), declarator.span));
@@ -1943,6 +1953,7 @@ fn quoted_type_name(name: &str, type_parameters: &[Box<str>]) -> Box<str> {
 /// from `accessibility_of`, which answers what the accessibility IS and so cannot tell an omitted
 /// modifier from a written `private` -- the difference 17.1.4 turns on.
 pub(crate) fn written_accessibility(modifiers: &[Modifier]) -> Option<Accessibility> {
+    if let Some(access) = crate::accessibility::paired_access(modifiers) { return Some(access); }
     let mut stated: Option<Accessibility> = None;
     for modifier in modifiers {
         let one = match modifier {
@@ -2197,6 +2208,7 @@ pub fn bind_units_and_generated_types(
         Some((kept, reports)) => (kept.as_slice(), reports.clone()),
         None => (units, Vec::new()),
     };
+    let units = &*crate::records::prepare_records(units, &model, options.language_version);
     for unit in units {
         collect_into(&mut model, unit);
     }
@@ -2249,6 +2261,7 @@ fn program_entry_point_reports(
     units: &[CompilationUnit],
     target: OutputKind,
 ) -> (Vec<Diagnostic>, Vec<(usize, Diagnostic)>) {
+    if let Some(reports) = validate_async_entry_points(model, units, target) { return (Vec::new(), reports); }
     if let Some(name) = model.entry_request() {
         return (Vec::new(), selected_entry_reports(model, units, name));
     }
@@ -2360,15 +2373,17 @@ impl EntryCandidates {
                 name, name_span, modifiers, type_parameters, parameters, explicit_interface: None,
                 body, ..
             } = member else { continue };
-            if &**name != "Main" {
+            if &**name != "Main" || partial_methods::is_implementation(member) {
                 continue;
             }
-            let Some(method) = methods.next() else { continue };
-            if !method.is_static || body.is_none() {
+            let Some((method, partial)) = methods.next() else { continue };
+            let has_body = partial.map_or(body.is_some(), |body| body.present);
+            let is_async = partial.map_or_else(|| modifiers.contains(&Modifier::Async), |body| body.asynchronous);
+            if !method.is_static || !has_body {
                 continue;
             }
             if crate::symbols::is_entry_point_method(method) {
-                if !modifiers.contains(&Modifier::Async) {
+                if !is_async {
                     self.methods.push((unit, *name_span));
                 }
             } else if method.type_parameters.is_empty() && !method.is_vararg
@@ -2488,6 +2503,7 @@ fn qualify_signatures(
         }
     }
     walk(binder, None);
+    partial_methods::pair(binder);
     binder.link_inherited_method_constraints();
 }
 
@@ -2699,6 +2715,7 @@ fn qualify_type_declaration(
             info.record_readonly_returns(declaration, &part.members);
         }
         qualify_model_info(binder, namespace, &name, Some(part.members));
+        partial_methods::collect(binder, namespace, &name, declaration, methods.clone());
         binder.record_conditional_methods(namespace, &name, declaration, methods);
         binder.exit_type();
     }
@@ -2871,6 +2888,7 @@ fn bind_unit_body(binder: &mut Binder, unit: &CompilationUnit) {
         }
     }
     bind_namespace_body(binder, Some(unit), &unit.usings, &unit.members, "");
+    binder.finish_task_diagnostics();
 }
 
 /// The byte ranges of one unit that are unsafe contexts (18.1): each type and member declared
@@ -3658,6 +3676,7 @@ fn check_delegate_accessibility(binder: &mut Binder, namespace: &str, declaratio
             .collect::<Vec<_>>(),
     );
     binder.in_type_header(&delegate_symbol, |binder| {
+        variance::check_delegate_variance(binder, &delegate_symbol, declaration, &quoted);
         validate_constraint_clauses(
             binder,
             &quoted,
@@ -3734,6 +3753,7 @@ fn check_delegate_accessibility(binder: &mut Binder, namespace: &str, declaratio
     let signature_type = |binder: &mut Binder, ty: &TypeRef| {
         binder.in_type_header(&delegate_symbol, |binder| binder.canonicalize(&bind_type(ty)))
     };
+    let delegate_mask = family_domains::family_delegate_mask(binder, &delegate_symbol, declaration, signature_type, delegate_mask);
     let return_ty = signature_type(binder, &declaration.return_type);
     if exposes_less_accessible(effective_type_mask(binder.model(), &return_ty), delegate_mask) {
         binder.report(Diagnostic::new(
@@ -4213,125 +4233,16 @@ fn validate_constraint_type(
 ///
 ///
 ///
-/// What the language asks of a member a record declares in the place of one it would generate:
-/// `GetHashCode()` and `ToString()` must override `object`'s, and `Equals(R)` must be an instance member,
-/// public, return `bool` and, in a record that is not sealed, allow overriding. The parser has already
-/// left out the generated member of that signature, so a member that fails here would otherwise go
-/// unreached by a call through `object`. Called in the type's scope.
+/// Check the written members that replace generated ones and reserve the
+/// clone name (C# 9 proposal, Records, Members of a record type).
 fn validate_record_members(binder: &mut Binder, namespace: &str, declaration: &TypeDecl) {
+    crate::records::inheritance::check_record_base(binder, declaration);
     let Some(record) = &declaration.record else {
         return;
     };
-    let has = |modifiers: &[Modifier], wanted: fn(&Modifier) -> bool| modifiers.iter().any(wanted);
-    let sealed = has(&declaration.modifiers, |m| matches!(m, Modifier::Sealed));
-    let own = declared_symbol(namespace, declaration);
-    let mut written_equals = None;
-    let mut written_hash = false;
+    crate::records::check_record_header(binder, namespace, declaration, record);
     for member in &declaration.members {
         validate_record_member_name(binder, record, member);
-        if let Member::Constructor { modifiers, parameters, initializer, name_span, .. } = member {
-            if declaration.kind != TypeKind::Class || record.parameters.is_none()
-                || *name_span == record.keyword_span || modifiers.contains(&Modifier::Static)
-            {
-                continue;
-            }
-            // A secondary constructor in a positional record class must chain through this
-            // unless it is a copy constructor (C# 9.0 proposal, Records, Primary Constructor).
-            let span = match initializer {
-                Some(init) if init.kind == lamella_syntax::ast::ConstructorInitializerKind::This => continue,
-                Some(init) => init.span,
-                None => *name_span,
-            };
-            let copy = matches!(parameters.as_slice(), [other] if other.modifier.is_none()
-                && binder.canonicalize(&parameter_symbol(other)) == binder.current_type_as_value());
-            if !copy {
-                binder.report(Diagnostic::new(DiagnosticKind::RecordConstructorMustChainToThis, span));
-            }
-            continue;
-        }
-        let Member::Method {
-            modifiers,
-            return_type,
-            name,
-            type_parameters,
-            parameters,
-            is_vararg: false,
-            explicit_interface: None,
-            name_span,
-            ..
-        } = member
-        else {
-            continue;
-        };
-        if !type_parameters.is_empty() {
-            continue;
-        }
-        let signature = || method_signature(&declaration.name, name, parameters);
-        let is_static = has(modifiers, |m| matches!(m, Modifier::Static));
-        if parameters.is_empty() && (&**name == "GetHashCode" || &**name == "ToString") {
-            if &**name == "GetHashCode" && *name_span != record.keyword_span {
-                written_hash = true;
-            }
-            if is_static || !has(modifiers, |m| matches!(m, Modifier::Override)) {
-                binder.report(Diagnostic::new(
-                    DiagnosticKind::RecordMemberNotOverriding { member: signature() },
-                    *name_span,
-                ));
-            }
-            continue;
-        }
-        if &**name == "Deconstruct" && is_static {
-            let positional = declaration.record.as_ref().and_then(|record| record.parameters.as_ref());
-            let same = positional.is_some_and(|positional| {
-                positional.len() == parameters.len()
-                    && positional.iter().zip(parameters).all(|(positional, declared)| {
-                        matches!(declared.modifier, Some(ParameterModifier::Out))
-                            && binder.canonicalize(&bind_type(&positional.ty)) == binder.canonicalize(&bind_type(&declared.ty))
-                    })
-            });
-            if same {
-                binder.report(Diagnostic::new(DiagnosticKind::RecordMemberStatic { member: signature() }, *name_span));
-            }
-            continue;
-        }
-        let [only] = &parameters[..] else {
-            continue;
-        };
-        if &**name != "Equals" || only.modifier.is_some() {
-            continue;
-        }
-        let parameter_type = binder.canonicalize(&parameter_symbol(only));
-        if *name_span != record.keyword_span && parameter_type == binder.current_type_as_value() {
-            written_equals = Some(*name_span);
-        }
-        if parameter_type != own {
-            continue;
-        }
-        let overridable = has(modifiers, |m| matches!(m, Modifier::Virtual | Modifier::Abstract | Modifier::Override))
-            && !has(modifiers, |m| matches!(m, Modifier::Sealed));
-        if !sealed && !overridable {
-            binder.report(Diagnostic::new(
-                DiagnosticKind::RecordMemberNotOverridable { member: signature() },
-                *name_span,
-            ));
-        } else if is_static {
-            binder.report(Diagnostic::new(DiagnosticKind::RecordMemberStatic { member: signature() }, *name_span));
-        }
-        if !has(modifiers, |m| matches!(m, Modifier::Public)) {
-            binder.report(Diagnostic::new(DiagnosticKind::RecordMemberNotPublic { member: signature() }, *name_span));
-        }
-        if binder.canonicalize(&bind_type(return_type)) != TypeSymbol::Special(SpecialType::Boolean) {
-            binder.report(Diagnostic::new(
-                DiagnosticKind::RecordMemberReturn { member: signature(), expected: "bool" },
-                *name_span,
-            ));
-        }
-    }
-    if let Some(span) = written_equals.filter(|_| !written_hash) {
-        binder.report(Diagnostic::new(
-            DiagnosticKind::RecordEqualsWithoutGetHashCode { name: declaration.name.clone() },
-            span,
-        ));
     }
 }
 
@@ -4681,6 +4592,7 @@ fn validate_required_members(binder: &mut Binder, namespace: &str, declaration: 
             continue;
         };
         let accessibility = crate::declaration::accessibility_of(modifiers);
+        if family_domains::required_family_member(binder, member, accessibility, &type_full) { continue; }
         for (name, is_settable) in members {
             let qualified = alloc::format!("{type_full}.{name}");
             if !is_settable {
@@ -4714,6 +4626,7 @@ fn required_member_is_visible_enough(accessibility: Accessibility, type_mask: u8
         Accessibility::Protected | Accessibility::ProtectedInternal | Accessibility::Private => {
             false
         }
+        Accessibility::PrivateProtected => false,
     }
 }
 
@@ -5621,6 +5534,7 @@ pub fn withhold_body_diagnostics_after_declaration_error(units: &mut [Vec<Diagno
             && diagnostic.severity() == lamella_syntax::diagnostic::Severity::Error
     });
     if !declaration_error {
+        crate::bound::record_reads::route_record_warnings(units);
         return;
     }
     for unit in units {
@@ -5707,6 +5621,7 @@ fn gate_attribute_features(binder: &mut Binder, enclosing: &TypeSymbol, declarat
             | Member::Constructor { attributes, .. }
             | Member::Destructor { attributes, .. } => {
                 gate_attribute_sections(binder, enclosing, member, attributes, on_method, false);
+                binder.check_scoped_task(member);
             }
             Member::Property { attributes, getter, setter, .. }
             | Member::Indexer { attributes, getter, setter, .. } => {
@@ -5744,6 +5659,8 @@ fn gate_attribute_sections(
             let Some(bound) = binder.bind_attribute(Some(enclosing), attribute) else {
                 continue;
             };
+            binder.check_method_builder(member, &bound);
+            binder.check_unmanaged_references(member, &bound);
             if on_accessor && binder.language_version() >= LanguageVersion::CSharp8
                 && matches!(member, Member::Event { .. } | Member::EventField { .. })
                 && bound.class == named_symbol("System", "ObsoleteAttribute")
@@ -6509,7 +6426,7 @@ fn bind_constructor_initializer(
     parameters: &[Parameter],
     initializer: &lamella_syntax::ast::ConstructorInitializer,
 ) -> Option<(crate::bound::MethodReference, Vec<crate::bound::BoundExpr>, Vec<crate::bound::BoundExpr>)> {
-    let call = binder.bind_chain_with_parameters(enclosing, &bound_parameters(parameters), parameters, initializer)?;
+    let call = binder.bind_checked_chain(enclosing, declaration, &bound_parameters(parameters), parameters, initializer)?;
     if initializer.kind == lamella_syntax::ast::ConstructorInitializerKind::This {
         let caller: Vec<TypeSymbol> = parameters.iter().map(parameter_symbol).collect();
         let constructor = method_signature(&declaration.name, &declaration.name, parameters);
@@ -7422,6 +7339,7 @@ fn check_interface_member_modifiers(binder: &mut Binder, member: &Member, modifi
             written.push(name);
         }
     }
+    if has(Modifier::Partial) { written.push("partial"); }
     for span in names {
         for name in &written {
             binder.report(Diagnostic::new(
@@ -7462,6 +7380,7 @@ fn is_static_auto_property(member: &Member) -> bool {
 
 /// Whether an interface method or property lacks a body that it needs (see [`interface_member_needs_body`]).
 fn lacks_needed_body(member: &Member, modifiers: &[Modifier]) -> bool {
+    if partial_methods::is_definition(member) { return false; }
     if !interface_member_needs_body(modifiers) || is_static_auto_property(member) {
         return false;
     }
@@ -7736,7 +7655,7 @@ fn validate_async_method_signatures(binder: &mut Binder, declaration: &TypeDecl)
                     binder.gate_feature(Feature::AsyncTaskOfT, *span);
                 }
             } else if !crate::bound::is_system_task(&return_symbol) {
-                binder.report(Diagnostic::new(DiagnosticKind::AsyncReturnType, *span));
+                binder.check_async_method_return(member, &return_symbol);
             }
         }
         check_async_parameter_modes(binder, parameters, *span);
@@ -7942,74 +7861,12 @@ fn written_as_task_of_t(ty: &lamella_syntax::ast::TypeRef) -> bool {
         && qualifiers.iter().all(|part| part.arguments.is_empty())
 }
 
-/// Check async entry points in the selected type. A method that returns Task
-/// can qualify even without an async modifier (ECMA-334 7th ed 7.1, Application startup).
-/// Without a selection, keep the ordinary checks for async methods and the
-/// implicit entry point for top-level statements.
-fn validate_async_entry_points(binder: &mut Binder, declaration: &TypeDecl, enclosing: &TypeSymbol) {
-    let selected = binder.model().entry_request().is_some();
-    if selected {
-        if !binder.model().entry_type_matches(enclosing) {
-            return;
-        }
-    } else if !binder.language_version().supports(Feature::AsyncFunction)
-        || binder.has_top_level_statements()
-    {
-        return;
-    }
-    for member in &declaration.members {
-        let Member::Method {
-            modifiers,
-            return_type,
-            name,
-            name_span,
-            type_parameters,
-            is_vararg,
-            parameters,
-            span,
-            ..
-        } = member
-        else {
-            continue;
-        };
-        if &**name != "Main"
-            || !modifiers.iter().any(|m| matches!(m, Modifier::Static))
-            || (!selected && !modifiers.contains(&Modifier::Async))
-            || (selected && (!type_parameters.is_empty() || *is_vararg))
-        {
-            continue;
-        }
-        let entry_shaped = if selected {
-            let parameter = parameters.first().map(|p| binder.canonicalize(&parameter_symbol(p)));
-            parameters.len() <= 1 && crate::symbols::entry_point_parameters(parameter.as_slice())
-        } else {
-            parameters.is_empty()
-                || (parameters.len() == 1
-                    && matches!(&bind_type(&parameters[0].ty),
-                        TypeSymbol::Array { element, rank: 1 }
-                            if matches!(&**element, TypeSymbol::Special(SpecialType::String))))
-        };
-        if !entry_shaped {
-            continue;
-        }
-        let return_symbol = binder.canonicalize(&bind_type(return_type));
-        if return_symbol.is_void() || matches!(return_symbol, TypeSymbol::Special(SpecialType::Int32))
-        {
-            if modifiers.contains(&Modifier::Async) {
-                let at = if selected { *name_span } else { *span };
-                binder.report(Diagnostic::new(DiagnosticKind::AsyncVoidEntryPoint, at));
-            }
-        } else if entry_point_task(&return_symbol) {
-            // A synchronous Main has priority over a task-returning method
-            // (ECMA-334 7th ed 7.1, Application startup).
-            if selected && binder.model().get_by_symbol(enclosing)
-                .is_some_and(|ty| ty.methods.iter().any(crate::symbols::is_entry_point_method))
-            {
-                continue;
-            }
-            binder.gate_feature(Feature::AsyncMain, if selected { return_type.span } else { *span });
-        }
-    }
+fn validate_async_entry_points(
+    model: &Model,
+    units: &[CompilationUnit],
+    target: OutputKind,
+) -> Option<Vec<(usize, Diagnostic)>> {
+    async_entry::entry_reports(model, units, target)
 }
 
 fn validate_async_modifiers(binder: &mut Binder, declaration: &TypeDecl) {
@@ -8166,7 +8023,7 @@ fn check_extern_members(binder: &mut Binder, declaration: &TypeDecl) {
                         },
                         *name_span,
                     ));
-                } else if attributes.is_empty() {
+                } else if attributes.is_empty() && !partial_methods::has_implicit_access(member) {
                     binder.report(Diagnostic::new(
                         DiagnosticKind::ExternMemberHasNoAttributes { member: rendered },
                         *name_span,
@@ -8387,7 +8244,8 @@ fn bind_type_bodies(binder: &mut Binder, namespace: &str, declaration: &TypeDecl
     );
     let outer = binder.replace_current_type(Some(enclosing.clone()));
     binder.check_member_hiding(namespace, &enclosing, declaration);
-    validate_inheritance_modifier_pairs(binder, declaration);
+    variance::check_interface_variance(binder, &enclosing, declaration);
+    partial_methods::check_inheritance_modifiers(binder, declaration);
     validate_constructor_initializers(binder, declaration);
     let getter_targets: &[_] = &[AttributeTarget::Method, AttributeTarget::ReturnValue];
     let value_targets: &[_] = &[AttributeTarget::Method, AttributeTarget::Parameter, AttributeTarget::ReturnValue];
@@ -8532,6 +8390,7 @@ fn check_extension_declarations(
 
 fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &TypeDecl) {
     let enclosing = declared_symbol(namespace, declaration);
+    partial_methods::report(binder, declaration);
     gate_private_protected_members(binder, declaration);
     for member in &declaration.members {
         let parameters = match member {
@@ -8637,7 +8496,6 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
     validate_async_modifiers(binder, declaration);
     validate_async_method_signatures(binder, declaration);
     validate_iterator_signatures(binder, &enclosing, declaration);
-    validate_async_entry_points(binder, declaration, &enclosing);
     gate_struct_field_initializers(binder, declaration);
     validate_constructors(binder, declaration);
     validate_interface_members(binder, declaration);
@@ -8725,6 +8583,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
     let mut seen_methods: Vec<(DeclaredSignature, Vec<crate::symbols::ParameterMode>)> = Vec::new();
     for member in &declaration.members {
         let named = match member {
+            _ if partial_methods::is_implementation(member) => None,
             Member::Method {
                 name,
                 type_parameters,
@@ -8885,7 +8744,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                 let bodyless_allowed = modifiers
                     .iter()
                     .any(|modifier| matches!(modifier, Modifier::Abstract | Modifier::Extern));
-                if !bodyless_allowed {
+                if !bodyless_allowed && !partial_methods::is_definition(member) {
                     binder.report(Diagnostic::new(
                         DiagnosticKind::MethodMustHaveBody {
                             method: method_signature(&declaration.name, name, parameters),
@@ -8897,6 +8756,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
         }
     }
     for member in &declaration.members {
+        binder.check_reference_accessors(declaration, member);
         let Member::Property {
             modifiers,
             getter,
@@ -8927,6 +8787,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
     }
     if declaration.kind != TypeKind::Interface {
         for member in &declaration.members {
+            if crate::bound::reference_results::reference_accessor(member) { continue; }
             let (modifiers, getter, setter, span, name) = match member {
                 Member::Property {
                     modifiers,
@@ -9127,7 +8988,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                 continue;
             }
             if !is_more_restrictive_than(declared, accessibility_of(modifiers)) {
-                binder.report(restriction_error(which, accessor.span));
+                binder.report(restriction_error(which, crate::accessibility::accessor_site(accessor, declared, accessibility_of(modifiers))));
             }
         }
     }
@@ -9414,7 +9275,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
             } => binder.enter_type_parameters(type_parameters, constraints),
             _ => Vec::new(),
         };
-        check_optional_parameters(binder, &enclosing, parameters);
+        partial_methods::check_parameters(binder, &enclosing, member, parameters);
         let positional = matches!(member, Member::Constructor { name_span, .. }
             if declaration.record.as_ref().is_some_and(|record| record.keyword_span == *name_span));
         let targets: &[_] = if positional {
@@ -9495,6 +9356,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
         if member_mask == 0 {
             continue;
         }
+        if family_domains::check_family_signature(binder, &enclosing, declaration, member, member_access) { continue; }
         match member {
             Member::Method {
                 return_type,
@@ -10079,7 +9941,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                         body,
                     );
                 }
-                if let Some(body) = setter.as_ref().and_then(|accessor| accessor.body.as_ref()) {
+                if let Some(body) = crate::bound::reference_results::writable_accessor_body(ty, setter.as_ref()) {
                     binder.bind_resolved_method(
                         Some(enclosing.clone()),
                         &accessor_name("set_", name),
@@ -10092,7 +9954,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                     );
                 }
                 if let Some(initializer) = initializer {
-                    binder.bind_field_initializer(
+                    binder.with_record_inputs(modifiers).bind_field_initializer(
                         enclosing.clone(),
                         &auto_property_backing_field_name(explicit_interface.as_ref(), name),
                         &property_ty,
@@ -10153,7 +10015,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                         body,
                     );
                 }
-                if let Some(body) = setter.as_ref().and_then(|accessor| accessor.body.as_ref()) {
+                if let Some(body) = crate::bound::reference_results::writable_accessor_body(ty, setter.as_ref()) {
                     let mut indices = indices.clone();
                     indices.push((Box::from("value"), element.clone()));
                     queue_source_inputs(binder, parameters, None);
@@ -10217,7 +10079,7 @@ fn bind_type_bodies_inner(binder: &mut Binder, namespace: &str, declaration: &Ty
                         );
                     }
                     if let Some(initializer) = &declarator.initializer {
-                        binder.bind_field_initializer(
+                        binder.with_record_inputs(modifiers).bind_field_initializer(
                             enclosing.clone(),
                             &declarator.name,
                             &field_ty,
@@ -10449,7 +10311,7 @@ fn bind_event_initializers(
     binder.exit_type();
     for declarator in declarators {
         if let Some(initializer) = &declarator.initializer {
-            binder.bind_field_initializer(enclosing.clone(), &declarator.name, &event_ty, initializer, false, false);
+            binder.with_record_inputs(modifiers).bind_field_initializer(enclosing.clone(), &declarator.name, &event_ty, initializer, false, false);
         }
     }
 }
@@ -10572,7 +10434,7 @@ fn check_protected_struct_declarations(binder: &mut Binder, declaration: &TypeDe
         return;
     }
     let protected = |modifiers: &[Modifier]| {
-        matches!(accessibility_of(modifiers), Accessibility::Protected | Accessibility::ProtectedInternal)
+        matches!(accessibility_of(modifiers), Accessibility::Protected | Accessibility::ProtectedInternal | Accessibility::PrivateProtected)
     };
     // Check a nested type's accessibility independently of any version
     // error on its name (ECMA-334 2nd ed 17.2.6.2, Declared accessibility).
@@ -10724,6 +10586,7 @@ fn check_member_modifier_validity(
         && !has(|m| matches!(m, Modifier::Override))
         && !is_virtual
         && !is_abstract
+        && !partial_methods::has_implicit_access(member)
     {
         binder.report(Diagnostic::new(
             DiagnosticKind::SealedMemberIsNotOverride {
@@ -10789,6 +10652,7 @@ fn check_optional_parameters(
     enclosing: &TypeSymbol,
     parameters: &[Parameter],
 ) {
+    binder.check_caller_parameters(enclosing, parameters);
     let mut seen_optional = false;
     for (index, parameter) in parameters.iter().enumerate() {
         let Some(expr) = check_default_shape(binder, parameter, &mut seen_optional) else {
@@ -11091,6 +10955,7 @@ fn access_mask(accessibility: Accessibility) -> u8 {
         Accessibility::Protected => 0b0011,
         Accessibility::Internal => 0b0101,
         Accessibility::Private => 0b0000,
+        Accessibility::PrivateProtected => 0b0001,
     }
 }
 
@@ -11276,6 +11141,7 @@ pub(crate) fn is_more_restrictive_than(accessor: Accessibility, property: Access
             Accessibility::ProtectedInternal => 3,
             Accessibility::Protected | Accessibility::Internal => 2,
             Accessibility::Private => 0,
+            Accessibility::PrivateProtected => 1,
         }
     }
     rank(accessor) < rank(property)

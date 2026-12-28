@@ -52,20 +52,29 @@ namespace Lamella.Hardware
         public static AdcDriver Resolve()
         {
             if ((object)_driver != null) return _driver;
-            if ((object)_factory == null)
+            AdcDriverFactory factory = _factory;
+            if ((object)factory == null)
             {
                 throw new System.InvalidOperationException(
                     "no ADC driver is bound: construct the board the program was built for before"
                     + " opening a converter, new Lamella.Hardware.TargetBoard(), which binds its converter"
                     + " where it has one");
             }
-            AdcDriver created = _factory();
-            if ((object)created == null)
+#if LAMELLA_SURFACE_THREADS
+            lock (factory)
+#endif
             {
-                throw new System.InvalidOperationException("the bound ADC driver factory returned null");
+                if ((object)_driver == null)
+                {
+                    AdcDriver created = factory();
+                    if ((object)created == null)
+                    {
+                        throw new System.InvalidOperationException("the bound ADC driver factory returned null");
+                    }
+                    _driver = created;
+                }
             }
-            _driver = created;
-            return created;
+            return _driver;
         }
     }
 }

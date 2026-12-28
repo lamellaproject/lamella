@@ -1,0 +1,38 @@
+# BOARD binding: the Espressif ESP32-P4X-Function-EV-Board. Board truth ONLY: its flash and how a host
+# reaches its chip. Chip truth lives in csp/esp32p4/.
+#
+# Three of the board's four USB ports are USB-C. The "USB Serial/JTAG" port, the middle one of the three,
+# goes to the chip's own USB Serial/JTAG controller, on GPIO24 and GPIO25, which presents the chip's JTAG
+# and a serial port at once, so a host debugs and writes the chip with no probe. The "USB Full-speed" port
+# goes to GPIO26 and GPIO27, and the "USB 2.0 Type-C" port shares the chip's high-speed USB with the USB-A
+# port. The chip's UART0, U0TXD (GPIO37) and U0RXD (GPIO38), reaches header J1, and no USB-to-UART bridge is
+# fitted. No UART is bound here: a binding joins with the chip's UART block in csp/esp32p4/, named for that
+# block, as uart0.
+#
+# The ESP32-P4-Function-EV-Board, without the X, is the same board with a chip of revision v1.x, which
+# needs firmware of its own. This record is not that board's.
+
+[table]
+kind = "board"
+board = "espressif-esp32-p4x-function-ev-board"
+vendor = "espressif"
+maker = "Espressif"
+product = "ESP32-P4X-Function-EV-Board"
+family = "esp32p4"
+part = "esp32p4nrw32x"
+product_model = 72          # lamella_wire::product_model::ESP32_P4X_FUNCTION_EV_BOARD
+sources = ["ESP32-P4 esp-dev-kits documentation (release master), chapter 1, ESP32-P4X-Function-EV-Board: its Key Components table names a USB Serial/JTAG Port that can flash firmware to the chip and perform JTAG debugging, a USB Full-speed Port, a USB 2.0 Type-C Port and a USB 2.0 Type-A Port, a BOOT button and a Reset button; its Table 3 puts U0TXD on GPIO37 and U0RXD on GPIO38 at header J1; its section 1.1.3 says that its chip is of revision v3.1 or later. ESP32-P4X-Function-EV-Board schematic V1.8, sheets 2 and 6 (which pins each USB connector reaches)."]
+
+[[memory]]                  # the ESP32-P4 has NO flash of its own (chip flash = 0); the flash it
+name = "flash"              # boots and runs from is a part of the board.
+kind = "flash"
+size = 0x1000000
+source = "ESP32-P4 esp-dev-kits documentation (release master), chapter 1, ESP32-P4X-Function-EV-Board: its Key Components table names a 16 MB SPI flash connected to the chip, and its Ordering Information gives the board 16 MB of flash and 32 MB of PSRAM. 16 MB = 0x1000000."
+
+[debug]
+signals = ["jtag"]
+exposure = "header"
+fitted = "yes"
+onboard = "chip-usb-jtag"
+recovery = "mask-rom"
+source = "ESP32-P4X-Function-EV-Board user guide, Key Components: the USB Serial/JTAG Port can flash firmware to the ESP32-P4 chip and perform JTAG debugging, so a host reaches the chip's debug interface over the board's own USB connector with no probe. The chip's separate JTAG signals, MTCK on GPIO2, MTDI on GPIO3, MTMS on GPIO4 and MTDO on GPIO5 (ESP32-P4 Series Datasheet, pre-release v0.7, Table 2-3), reach pins 21, 19, 18 and 16 of the pin header J1 (the guide's Table 3, and its Figure 2 for the fitted header), and carry JTAG only where an eFuse moves it off the USB controller (the datasheet's Table 3-7). The same datasheet's Table 3-3, Chip Boot Mode Control: GPIO35 low and GPIO36 high at reset select Joint Download Boot mode, which supports USB-Serial-JTAG Download Boot; the board's BOOT button, held while Reset is pressed, starts it. That mode is selected before any flash contents execute, so writing the flash cannot remove it."

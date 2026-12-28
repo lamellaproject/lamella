@@ -872,7 +872,7 @@ fn run_here(path: &Path, program_args: &[String], folders: &Folders) -> Ended {
         fail(&mut err, &runs_against_the_corlib_alone(path, &beyond));
         return Ended::Failed;
     }
-    crate::program::report(crate::program::run_here(corlib, &assembly, program_args))
+    crate::program::report(corlib, &assembly, program_args)
 }
 
 /// The names of the assemblies `assembly` references besides `corlib`, by either of the corlib's

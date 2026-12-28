@@ -56,19 +56,26 @@ namespace System.Threading.Tasks
 #endif
 
 #if LAMELLA_SURFACE_THREADS
+        // Wait and Result wrap a task's fault in AggregateException.
+        // Awaiters propagate the original exception (ECMA-334 7th ed. §12.9.8).
         public void Wait()
         {
-            Wait(Timeout.Infinite);
+            ParkUntilSettled();
+            ThrowIfFaultedAggregate();
         }
 
+        // A timeout returns false. A completed task reports the same fault
+        // as the unbounded overload, including when the timeout is zero.
         public bool Wait(int millisecondsTimeout)
         {
             if (millisecondsTimeout < -1) throw new ArgumentOutOfRangeException("millisecondsTimeout");
             if (!ParkFor(millisecondsTimeout)) return false;
-            ThrowIfFaulted();
+            ThrowIfFaultedAggregate();
             return true;
         }
 
+        // Unbounded waits need no clock. Keeping the timed path separate
+        // lets a program that only waits for completion link without one.
         internal void ParkUntilSettled()
         {
             if (_completed) return;
@@ -210,6 +217,7 @@ namespace System.Threading.Tasks
             if (_exception != null) throw _exception;
         }
 
+        // Preserve the task's exception as the inner exception of Wait and Result.
         internal void ThrowIfFaultedAggregate()
         {
             if (_exception != null) throw new AggregateException(_exception);

@@ -17,6 +17,7 @@ struct SwitchLocal {
     ty: TypeSymbol,
     names: Vec<Option<Box<str>>>,
     unavailable: Vec<Option<Box<str>>>,
+    reference: Option<crate::bound::LocalDeclaration>,
 }
 
 impl Binder {
@@ -25,6 +26,7 @@ impl Binder {
     /// the label comes first (ECMA-334 7th ed 7.3, Declarations).
     pub(in crate::bound) fn check_section_name(&mut self, name: &str, span: Span) -> bool {
         if self.switch_depth == 0 && self.switch_scopes.sections.is_empty() {
+            self.remember_child_declaration(name, span);
             return false;
         }
         let Some(scope) = self.innermost_scope_id() else { return false };
@@ -69,6 +71,7 @@ impl Binder {
             names: self.tuple_names_of(&local),
             unavailable: self.unavailable_tuple_names_of(&local),
             ty: local.ty,
+            reference: self.switch_reference_declaration(name),
         }
     }
 
@@ -91,7 +94,7 @@ impl Binder {
         let mut locals = Vec::new();
         for (name, span) in direct {
             if self.local_in_current_scope(&name) {
-                let local = self.ref_local(&name).is_none().then(|| self.section_local(&name));
+                let local = self.can_lift_switch_local(&name).then(|| self.section_local(&name));
                 locals.push((name, span, local));
             }
         }
@@ -104,6 +107,7 @@ impl Binder {
             self.switch_scopes.declarations.entry(block).or_default().insert(name.clone(), span);
             // A reference local also reserves its name in the switch block
             // (ECMA-334 7th ed 7.3, Declarations).
+            // Preserve the name even if we could not bind its declaration.
             let Some(local) = local else {
                 self.switch_scopes.ref_names.entry(block).or_default().insert(name);
                 continue;
@@ -112,6 +116,7 @@ impl Binder {
                 self.declare_const_local(&name, value, local.ty);
             } else {
                 self.declare_local(&name, local.ty);
+                self.restore_switch_reference(&name, local.reference);
             }
             self.record_local_tuple_names(&name, local.names);
             self.record_local_unavailable_tuple_names(&name, local.unavailable);

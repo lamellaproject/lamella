@@ -17,5 +17,10 @@ namespace Lamella.Runtime
 
         [RuntimeProvided]
         internal static void SetFlatValue(System.Array array, object value, int index) { }
+
+        // Array.SetValue for a number that has to be widened to the element type of a one-dimensional array. It answers false
+        // for every other value, which SetFlatValue stores or refuses. This body is the interpreter's, whose SetFlatValue
+        // widens too. A compiled class library has the body that widens in its place, as for Array.CopyConverted.
+        internal static bool StoreConverted(System.Array array, object value, int index) { return false; }
     }
 }

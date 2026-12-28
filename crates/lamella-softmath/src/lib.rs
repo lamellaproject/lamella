@@ -98,36 +98,27 @@ pub fn round_half_to_even(value: f64) -> f64 {
     copy_sign((value + magic) - magic, value)
 }
 
-/// The larger of two doubles, or NaN when either is NaN -- `System.Math.Max(double, double)`.
-///
-/// **NaN PROPAGATES, and that is what makes this a different function from IEEE `fmax` or Rust's
-/// `f64::max`, both of which return the non-NaN operand.** .NET propagates, so a maximum taken over
-/// data containing a NaN is NaN rather than the largest real value in it. That answer is the visible
-/// one; the other silently reports a maximum over a subset.
-///
-/// KNOWN DEVIATION from .NET, and it is deliberate rather than undiscovered: the signed-zero
-/// tie-break is not modeled. `.NET`'s `Max(-0.0, 0.0)` is `+0.0` and this answers `-0.0`, because
-/// `-0.0 >= 0.0` holds in IEEE. `System.Math`'s own source records the same boundary.
+/// The larger operand, propagating NaN. IEEE 754 comparisons (§5.11)
+/// treat the two zeros as equal. Only their sign bits can differ on a tie,
+/// so AND selects positive zero if either zero is positive.
 #[must_use]
 pub fn max(a: f64, b: f64) -> f64 {
-    if a != a || b != b {
-        return f64::NAN;
-    }
-    if a >= b {
+    if a == b {
+        f64::from_bits(a.to_bits() & b.to_bits())
+    } else if a > b || a.is_nan() {
         a
     } else {
         b
     }
 }
 
-/// The smaller of two doubles, or NaN when either is NaN -- `System.Math.Min(double, double)`.
-/// The mirror of [`max`], with its NaN propagation and its signed-zero deviation.
+/// The smaller operand, propagating NaN. On a tie OR selects negative
+/// zero if either zero is negative. See [`max`].
 #[must_use]
 pub fn min(a: f64, b: f64) -> f64 {
-    if a != a || b != b {
-        return f64::NAN;
-    }
-    if a <= b {
+    if a == b {
+        f64::from_bits(a.to_bits() | b.to_bits())
+    } else if a < b || a.is_nan() {
         a
     } else {
         b
@@ -235,6 +226,16 @@ mod tests {
         assert!(truncate(f64::NAN).is_nan(), "NaN must not reach the i64 cast");
         assert!(round_half_to_even(f64::NAN).is_nan());
         assert_eq!(ceiling(f64::INFINITY), f64::INFINITY);
+    }
+
+    #[test]
+    fn maximum_and_minimum_order_negative_zero_first() {
+        for (a, b) in [(-0.0, 0.0), (0.0, -0.0)] {
+            assert_eq!(max(a, b).to_bits(), 0.0_f64.to_bits());
+            assert_eq!(min(a, b).to_bits(), (-0.0_f64).to_bits());
+        }
+        assert_eq!(max(-0.0, -0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(min(0.0, 0.0).to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]

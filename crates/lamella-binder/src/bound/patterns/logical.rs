@@ -232,6 +232,7 @@ impl Binder {
             }
         }
         let test = if let Some(name) = saved {
+            let test = self.use_pattern_local(&name, &input, test, pattern.span);
             let (slot, store) = pattern_assignment(name, input);
             lower_pattern_test(alloc::vec![slot], alloc::vec![store], test, known)
         } else {
@@ -326,6 +327,7 @@ impl Binder {
             let name: Box<str> = alloc::format!("<pattern-right>{}", at.start).into();
             self.declare_local(&name, left.narrowed.clone());
             let value = self.conjunction_input(subject, &left.narrowed, *at);
+            let value = self.positional_conjunction_input(&left.test, value);
             let (slot, store) = pattern_assignment(name.clone(), value);
             let local = Expr::new(
                 ExprKind::Name {
@@ -568,6 +570,7 @@ impl Binder {
                     }
                     let value = self.bind_expression(subject);
                     self.declare_expression_variable(&id.text, ty.clone(), id.span);
+                    self.gate_async_ref_struct(ty, id.span);
                     if crate::bound::is_value_tuple(ty) {
                         let names = self.tuple_names_of(&value);
                         self.record_local_tuple_names(&id.text, names);

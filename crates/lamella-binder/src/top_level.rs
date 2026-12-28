@@ -336,6 +336,7 @@ fn statement_names(statement: &Stmt, names: &mut impl VariableNames) {
 /// of its own, or inside a switch expression's arm, which is the arm's.
 pub(crate) fn expression_variables(expression: &Expr, names: &mut impl VariableNames) {
     match &expression.kind {
+        ExprKind::Query(query) => expression_variables(&query.expression, names),
         ExprKind::DeclarationExpression { name, name_span, .. } => {
             names.output_declaration(name, *name_span);
         }
@@ -498,6 +499,7 @@ fn initializer_variables(initializer: &Initializer, names: &mut impl VariableNam
     match initializer {
         Initializer::Object(members) => {
             for member in members {
+                if let Some(index) = &member.index { argument_variables(&index.arguments, names); }
                 match &member.value {
                     MemberInitializerValue::Expression(value) => {
                         expression_variables(value, names);

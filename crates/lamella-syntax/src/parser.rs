@@ -33,7 +33,20 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+mod output_declarations;
 mod patterns;
+mod initializer;
+mod query;
+mod partial_methods;
+mod variance;
+mod expression_lookahead;
+mod lambda_results;
+pub mod records;
+mod foreach_reference;
+mod conditional_reference;
+mod reference_resources;
+mod reference_delegates;
+pub mod object_members;
 
 /// What a namespace member is being declared inside.
 ///
@@ -149,7 +162,7 @@ pub fn parse_compilation_unit_with(
 ) -> ParsedCompilationUnit {
     let version = options.version;
     let nullable_option = options.nullable;
-    let tokenized = tokenize_with(source, options);
+    let (tokenized, caller_source) = crate::caller_source::tokenize(source, options);
     let pragma_warnings = tokenized.pragma_warnings.clone();
     let nullable = crate::lexer::NullableContext {
         option: nullable_option,
@@ -159,6 +172,7 @@ pub fn parse_compilation_unit_with(
     parser.version = version;
     let mut unit = parser.parse_compilation_unit();
     unit.nullable = nullable;
+    unit.caller_source = caller_source;
     ParsedCompilationUnit {
         unit,
         diagnostics: parser.finish_diagnostics(),
@@ -303,6 +317,7 @@ struct Parser {
     misplaced_with_block: Option<u32>,
     /// In an expression body a misplaced brace cannot start a statement block.
     in_expression_body: bool,
+    query: query::Context,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -407,6 +422,7 @@ impl Parser {
             in_member_initializer: false,
             misplaced_with_block: None,
             in_expression_body: false,
+            query: query::Context::Outside,
         }
     }
 
@@ -564,7 +580,7 @@ impl Parser {
     /// declaration at its type and a declaration pattern at its variable's name. A discard declares no variable.
     fn gate_initializer_expression_variable(&mut self, name: &str, at: Span) {
         if self.in_member_initializer && name != "_" {
-            self.gate_feature(Feature::ExpressionVariablesInInitializers, at);
+            self.gate_feature(Feature::ExpressionVariablesInInitializers, self.query_variable_span(at));
         }
     }
 
@@ -740,7 +756,7 @@ impl Parser {
         let saved_diagnostics = self.diagnostics.len();
         let _ = self.parse_attribute_sections();
         let _ = self.parse_modifiers();
-        let is_type = matches!(
+        let is_type = self.record_after_modifiers(saved_position) || matches!(
             self.current_keyword(),
             Some(
                 Keyword::Class
@@ -952,7 +968,7 @@ impl Parser {
             let ty = self.parse_ref_local_type();
             return self.parse_local_declaration(start, ty, false);
         }
-        if self.await_blocks_declaration_here() {
+        if self.await_blocks_declaration_here() || self.starts_query() {
             return self.parse_expression_statement(start);
         }
         if let Some(statement) = self.try_parse_local_function(start) {
@@ -1079,6 +1095,7 @@ impl Parser {
         let was_async = self.in_async_method;
         self.in_async_method = modifiers.contains(&Modifier::Async);
         let type_parameters = self.parse_type_parameter_list(Feature::LocalFunctionAttributes);
+        self.warn_record_type_parameters(&type_parameters);
         let (parameters, _) = self.parse_parameter_list();
         self.check_receiver_positions(&parameters, ParameterOwner::LocalFunction(&name, name_span));
         for section in parameters.iter().flat_map(|parameter| &parameter.attributes) {
@@ -1146,7 +1163,7 @@ impl Parser {
                 let name_span = self.current().span;
                 self.bump();
                 let span = Span::new(start, name_span.end);
-                self.gate_feature(Feature::OutVariableDeclaration, span);
+                self.gate_output(saved_position);
                 self.gate_initializer_expression_variable(&name, span);
                 return Some(Expr::new(ExprKind::DeclarationExpression { ty, name, name_span }, span));
             }
@@ -1547,6 +1564,7 @@ impl Parser {
             (_, false) => InitializerRefs::ByValueLocal,
         };
         let declarators = self.parse_variable_declarators(refs);
+        self.check_record_constants(is_const, &ty, &declarators);
         let end = self.expect(Punctuator::Semicolon, DiagnosticKind::SemicolonExpected);
         Stmt::new(
             StmtKind::LocalDeclaration {
@@ -1629,6 +1647,7 @@ impl Parser {
     /// identifier) or a list of statement expressions, disambiguated as in a
     /// statement. Returns `None` when the clause is empty.
     fn parse_for_initializer(&mut self) -> Option<ForInitializer> {
+        if self.current_keyword() == Some(Keyword::Ref) { return Some(self.parse_reference_for()); }
         if self.current_punctuator() == Some(Punctuator::Semicolon) {
             return None;
         }
@@ -1686,7 +1705,7 @@ impl Parser {
         if let Some(deconstruction) = self.try_parse_foreach_deconstruction(start) {
             return deconstruction;
         }
-        let ty = self.parse_type();
+        let ty = self.parse_iteration_type();
         let name_start = self.current().span.start;
         let (name, name_end) = self.expect_declared_name();
         if !self.eat_keyword(Keyword::In) {
@@ -1990,6 +2009,7 @@ impl Parser {
     /// Parses a `using` resource (15.13): a local declaration or an expression,
     /// disambiguated as in a statement.
     fn parse_using_resource(&mut self) -> UsingResource {
+        if self.current_keyword() == Some(Keyword::Ref) { return self.parse_reference_resource(); }
         let saved_position = self.position;
         let saved_diagnostics = self.diagnostics.len();
         let ty = self.parse_type();
@@ -2407,6 +2427,7 @@ impl Parser {
             unsafe_blocks: core::mem::take(&mut self.unsafe_blocks),
             identifier_spans,
             callback_operators,
+            caller_source: None,
         }
     }
 
@@ -2743,6 +2764,7 @@ impl Parser {
         {
             let name_start = self.current().span.start;
             let (name, name_end) = self.expect_identifier();
+            self.warn_record_name(&name, Span::new(name_start, name_end));
             self.bump();
             UsingKind::Alias {
                 name,
@@ -2971,7 +2993,7 @@ impl Parser {
             }
             return NamespaceMember::Namespace(self.parse_namespace_declaration(container));
         }
-        self.parse_type_kind_declaration(attributes, modifiers, start)
+        self.parse_namespace_type(attributes, modifiers, start)
     }
 
     /// Parses a type declaration given its already-parsed attributes and modifiers
@@ -2982,10 +3004,8 @@ impl Parser {
         modifiers: Vec<Modifier>,
         start: u32,
     ) -> NamespaceMember {
-        if self.record_declaration_here() {
-            return NamespaceMember::Type(self.parse_record(attributes, modifiers, start));
-        }
-        match self.current_keyword() {
+        let declaration = match self.current_keyword() {
+            _ if self.record_declaration_here() => NamespaceMember::Type(self.parse_record(attributes, modifiers, start)),
             Some(Keyword::Enum) => {
                 NamespaceMember::Enum(self.parse_enum(attributes, modifiers, start))
             }
@@ -2995,7 +3015,9 @@ impl Parser {
             _ => NamespaceMember::Type(
                 self.parse_class_struct_interface(attributes, modifiers, start),
             ),
-        }
+        };
+        self.check_record_names_and_modifiers(&declaration);
+        declaration
     }
 
     /// Parses a `record` declaration (C# 9) -- the same shape as a class, plus an optional
@@ -3019,13 +3041,7 @@ impl Parser {
             Some(Keyword::Struct) => self.gate_feature_here(Feature::RecordStructs),
             _ => {}
         }
-        let mut declaration =
-            self.parse_class_struct_interface_inner(attributes, modifiers, start, Some(keyword_span));
-        if !declaration.bases.is_empty() {
-            self.gate_feature(Feature::RecordInheritance, keyword_span);
-        }
-        synthesize_record_members(&mut declaration, &self.enclosing);
-        declaration
+        self.parse_class_struct_interface_inner(attributes, modifiers, start, Some(keyword_span))
     }
 
     /// Consumes the OPTIONAL semicolon that may follow a type or namespace declaration's closing
@@ -3132,7 +3148,7 @@ impl Parser {
         start: u32,
     ) -> DelegateDecl {
         self.bump();
-        let return_type = self.parse_type();
+        let return_type = self.with_delegate_result_diagnostics(Self::parse_member_type);
         let name_span = self.current().span;
         let (name, _) = self.expect_identifier();
         let type_parameters = self.parse_type_parameters_for(Feature::TypeParameterAttributes, true);
@@ -3383,25 +3399,15 @@ impl Parser {
         let (name, name_end) = self.expect_identifier();
         let name_span = Span::new(name_start, name_end.max(name_start));
         let type_parameters = self.parse_type_parameters_for(Feature::TypeParameterAttributes, kind == TypeKind::Interface);
-        let parameters = if record_keyword.is_some()
-            && self.current_punctuator() == Some(Punctuator::OpenParen)
-        {
-            let (parameters, _) = self.parse_parameter_list();
-            self.check_receiver_positions(&parameters, ParameterOwner::Other(".ctor", None));
-            Some(parameters)
-        } else {
-            None
-        };
-        let mut base_arguments = None;
+        let parameter_list_start = self.current().span;
+        let (parameters, parameter_spans) = self.parse_record_parameters(record_keyword.is_some());
+        let (mut base_arguments, mut base_argument_span) = (None, None);
         let bases = if self.eat(Punctuator::Colon) {
             let mut bases = Vec::new();
             bases.push(self.parse_type());
             if record_keyword.is_some() && self.current_punctuator() == Some(Punctuator::OpenParen)
             {
-                self.bump();
-                let (arguments, _) = self
-                    .parse_arguments(Punctuator::CloseParen, DiagnosticKind::CloseParenExpected);
-                base_arguments = Some(arguments);
+                (base_arguments, base_argument_span) = self.parse_record_base_arguments();
             }
             while self.eat(Punctuator::Comma) {
                 bases.push(self.parse_type());
@@ -3425,6 +3431,7 @@ impl Parser {
                 && !matches!(self.current().kind, TokenKind::EndOfFile)
             {
                 let before = self.position;
+                if self.recover_record_statement(record_keyword) { continue; }
                 members.push(self.parse_member());
                 if self.position == before {
                     self.bump();
@@ -3446,10 +3453,14 @@ impl Parser {
             constraints,
             members,
             record: record_keyword.map(|keyword_span| RecordParts {
+                parameter_list_start: parameters.as_ref().map(|_| parameter_list_start),
                 parameters,
                 base_arguments,
                 keyword_form,
                 keyword_span,
+                layout: None,
+                parameter_spans: Box::new(parameter_spans),
+                base_argument_span,
             }),
             from_top_level_statements: false,
             span: Span::new(start, end),
@@ -3518,40 +3529,22 @@ impl Parser {
     ///
     ///
     fn record_declaration_here(&self) -> bool {
-        matches!(self.current_contextual_keyword(), Some("record"))
-            && matches!(
-                self.tokens.get(self.position + 1).map(|token| &token.kind),
-                Some(TokenKind::Identifier(_))
-                    | Some(TokenKind::Keyword(Keyword::Class | Keyword::Struct))
-            )
+        self.record_header_at(self.position)
     }
 
-    /// Whether the `ref` at the current position is a STRUCT MODIFIER (C# 7.2) rather than the
-    /// `ref` of a ref-returning member, a ref local, or a `ref` parameter.
+    /// Parse the type of a member or the result type of a delegate. The modifier
+    /// parser consumes the `ref` of `ref struct` before this method runs.
     ///
     ///
-    /// The lookahead may not be widened to "a modifier run ending in `struct`" the way
-    /// [`Parser::partial_is_misplaced_here`] scans: `ref readonly int M()` starts with exactly
-    /// that shape and is an ordinary ref-returning method.
-    /// The type of a member declaration, which is the ONE position in the grammar where a `ref`
-    /// return type may be written: `ref T M()`, `ref T this[int i]`, `ref T P { get; }` (C# 7.0)
-    /// and `ref readonly T` at each (C# 7.2).
+    /// The modifier check leaves the `ref` in `ref readonly int M()` for
+    /// [`Parser::parse_by_ref_type`]. The parsers for local function results
+    /// and local variable declarations call the same helper.
     ///
-    /// **THERE ARE EXACTLY TWO PRODUCERS OF [`TypeRefKind::ByRef`] -- THIS AND
-    /// [`Parser::parse_ref_local_type`] -- AND THAT IS WHAT KEEPS `ref` OUT OF THE POSITIONS THAT
-    /// MAY NOT HAVE IT.** A field, a parameter's type, a type argument and an array element are all
-    /// read by `parse_type`, which has no `ref` arm at all -- so none of them can produce one
-    /// however the source is spelled, and no later phase needs to refuse what it cannot be handed.
-    /// The alternative, admitting `ref` inside `parse_type` and refusing it afterwards at every
-    /// site that must not have it, is the shape [`a rule with several implementations`] takes: a
-    /// list of sites, one of which is forgotten.
-    ///
-    ///
-    /// A `ref` here is not the `ref struct` MODIFIER, which [`Parser::parse_modifiers`] has
-    /// already consumed when it applies: `ref_is_a_modifier_here` looks for `struct` or
-    /// `partial struct` after it, and everything else is this.
-    ///
-    /// [`a rule with several implementations`]: Parser::parse_member_type
+    /// Loop headers have their own version checks. A `foreach` header uses
+    /// [`Parser::parse_iteration_type`]. A `for` initializer and recovery from an
+    /// unexpected `ref` in a `using` resource use `reference_declarators`. These
+    /// helpers build [`TypeRefKind::ByRef`] directly so that `parse_type` can
+    /// keep reading ordinary type arguments and array elements without a `ref` arm.
     fn parse_member_type(&mut self) -> TypeRef {
         if self.current_keyword() != Some(Keyword::Ref) {
             return self.parse_type();
@@ -3559,17 +3552,12 @@ impl Parser {
         self.parse_by_ref_type()
     }
 
-    /// Parses `ref T` / `ref readonly T` (C# 7.0 / 7.2) at a position that admits one, with the
-    /// current token already known to be `ref`.
+    /// Parse a type starting at its `ref` token.
     ///
-    /// **THE TWO PRODUCERS SHARE THIS BODY SO THEY CANNOT GATE DIFFERENTLY.** Both gates, the
-    /// `ref void` refusal and the span arithmetic were written once for the member position; a
-    /// ref LOCAL needs every one of them at the same rungs, and a second copy is the shape
-    /// [`a rule with several implementations`] takes -- three qualifiers, none of which gained the
-    /// new case.
+    /// Check the version at `ref` and again at `readonly` if present. Reject
+    /// `ref void` and include the modifiers in the type's span. See
+    /// [`Parser::parse_member_type`] for the separate checks in loop headers.
     ///
-    ///
-    /// [`a rule with several implementations`]: Parser::parse_member_type
     fn parse_by_ref_type(&mut self) -> TypeRef {
         let start = self.current().span;
         self.bump();
@@ -3596,16 +3584,12 @@ impl Parser {
         )
     }
 
-    /// The type of a BY-REFERENCE LOCAL DECLARATION: `ref T r = ref e;` and `ref readonly T r`
-    /// (C# 7.0 / 7.2). The second producer of [`TypeRefKind::ByRef`]; see
-    /// [`Parser::parse_member_type`] for why the count is small and written down.
+    /// A reference local uses [`Parser::parse_by_ref_type`] for its declared type.
     ///
-    /// The `ref` is recorded on the declaration so the whole statement carries it, which is what
-    /// makes the rule *every declarator of a `ref` declaration is itself by reference* true by
-    /// construction. Measured, and it is not the obvious reading: `ref int r = ref a[0], s = a[1];`
-    /// is CS8172 at the SECOND declarator -- the `ref` distributes to all of them, and the one
-    /// without a `ref` initializer is the error, rather than the declaration being half by value.
-    ///
+    /// The type belongs to the whole declaration. Each declarator needs its
+    /// own `ref` initializer (ECMA-334 7th ed 13.6.2.4, Ref local variable
+    /// declarations). In `ref int r = ref a[0], s = a[1];` the second
+    /// declarator therefore gets CS8172.
     fn parse_ref_local_type(&mut self) -> TypeRef {
         self.parse_by_ref_type()
     }
@@ -3630,12 +3614,12 @@ impl Parser {
 
     fn partial_is_a_modifier_here(&self) -> bool {
         matches!(self.current_contextual_keyword(), Some("partial"))
-            && matches!(
+            && (self.record_header_at(self.position + 1) || matches!(
                 self.tokens.get(self.position + 1).map(|token| &token.kind),
                 Some(TokenKind::Keyword(
                     Keyword::Class | Keyword::Struct | Keyword::Interface
                 ))
-            )
+            ))
     }
 
     /// Whether the identifier `partial` at the current position is a MISPLACED modifier -- one
@@ -3655,7 +3639,7 @@ impl Parser {
                 _ => return false,
             }
         }
-        false
+        self.record_header_at(ahead)
     }
 
     fn async_is_a_modifier_here(&mut self) -> bool {
@@ -3685,7 +3669,7 @@ impl Parser {
                 self.bump();
                 // In `async async void M()` the word is repeated: a modifier follows it, so it is one
                 // too, and the repeat is the error (CS1004). In `async async M()` the second is a type.
-                let is_modifier = self.async_is_a_modifier_here() || {
+                let is_modifier = self.modifier_after_async() || {
                     let ty = self.parse_type();
                     !matches!(ty.kind, TypeRefKind::Error)
                         && matches!(self.current().kind, TokenKind::Identifier(_))
@@ -3712,6 +3696,7 @@ impl Parser {
                     Modifier::Required
                 }
                 None if self.ref_is_a_modifier_here() => Modifier::Ref,
+                None if self.partial_method_modifier(&modifiers) => Modifier::Partial,
                 None if self.partial_is_a_modifier_here() => {
                     let at = self.current().span;
                     self.gate_feature(Feature::PartialTypes, at);
@@ -3753,7 +3738,7 @@ impl Parser {
         let attributes = self.parse_attribute_sections();
         let first_diagnostic = self.diagnostics.len();
         let modifiers = self.parse_modifiers();
-        if self.record_declaration_here()
+        if self.nested_record_here(&modifiers)
             || matches!(
                 self.current_keyword(),
                 Some(Keyword::Class)
@@ -3971,6 +3956,7 @@ impl Parser {
             let type_parameters = self.parse_type_parameter_list(Feature::TypeParameterAttributes);
             let (parameters, arglist) = self.parse_parameter_list();
             let constraints = self.parse_type_parameter_constraint_clauses();
+            self.check_partial_header(&modifiers, name_span);
             let (body, end) = if self.current_punctuator() == Some(Punctuator::OpenBrace) {
                 let block = self.parse_block();
                 let end = block.span.end;
@@ -5058,14 +5044,6 @@ impl Parser {
         loop {
             let start = self.current().span.start;
             let attributes = self.parse_attribute_sections();
-            // Parameters can carry attributes from C# 1 (ECMA-334 2nd ed 17.5.1, Method
-            // parameters). C# 5 gives these three attributes their meaning at the call site
-            // (ECMA-334 5th ed 22.5.5.1, General).
-            if self.version.supports(Feature::CallerInfoAttribute)
-                && let Some(span) = Self::caller_info_attribute_span(&attributes)
-            {
-                self.gate_feature(Feature::CallerInfoAttribute, span);
-            }
             if self.current().kind == TokenKind::TypedRefKeyword(TypedRefKeyword::ArgList) {
                 let span = self.current().span;
                 self.bump();
@@ -5247,39 +5225,6 @@ impl Parser {
             has_conflict,
         });
         (receiver, modifier)
-    }
-
-    /// The span of a CALLER-INFO ATTRIBUTE among `sections`, if one is present.
-    ///
-    /// `[CallerMemberName]` and its two siblings substitute a constant for an OMITTED argument at
-    /// the call site, and that substitution is the whole feature. Accepting the attribute and
-    /// ignoring it compiles, and then passes the DECLARED default everywhere -- so a logging
-    /// helper built on it records `null` instead of its caller. A wrong answer, not a missing one.
-    ///
-    ///
-    /// Matched on the WRITTEN name, with and without the `Attribute` suffix and ignoring any
-    /// qualification, because the parser has no types -- and every spelling of these three reduces
-    /// to one of six final identifiers.
-    fn caller_info_attribute_span(sections: &[AttributeSection]) -> Option<Span> {
-        const NAMES: [&str; 6] = [
-            "CallerMemberName",
-            "CallerMemberNameAttribute",
-            "CallerFilePath",
-            "CallerFilePathAttribute",
-            "CallerLineNumber",
-            "CallerLineNumberAttribute",
-        ];
-        sections
-            .iter()
-            .flat_map(|section| section.attributes.iter())
-            .find(|attribute| {
-                attribute
-                    .name
-                    .parts
-                    .last()
-                    .is_some_and(|part| NAMES.contains(&&**part))
-            })
-            .map(|attribute| attribute.span)
     }
 
     /// Parses a full expression (14): an assignment, which sits at the bottom of
@@ -5495,7 +5440,7 @@ impl Parser {
             if parser.current_punctuator() == Some(Punctuator::OpenBrace) {
                 LambdaBody::Block(parser.parse_block())
             } else {
-                LambdaBody::Expression(parser.parse_expression())
+                LambdaBody::Expression(parser.parse_lambda_expression_body())
             }
         });
         self.top_level = enclosing_top_level;
@@ -5511,13 +5456,15 @@ impl Parser {
                 is_async,
                 arrow,
                 discard_parameters,
+                header: Default::default(),
             },
             Span::new(start, end),
         )
     }
 
     fn parse_assignment(&mut self) -> Expr {
-        if let Some(lambda) = self.try_parse_lambda() {
+        if self.starts_query() { return self.parse_query(); }
+        if let Some(lambda) = self.try_parse_result_lambda().or_else(|| self.try_parse_lambda()) {
             return lambda;
         }
         if let Some(deconstruction) = self.try_parse_deconstruction() {
@@ -5568,12 +5515,12 @@ impl Parser {
         if !self.eat(Punctuator::Question) {
             return condition;
         }
-        let when_true = self.parse_expression();
+        let when_true = self.parse_choice_arm(None);
         self.expect(
             Punctuator::Colon,
             DiagnosticKind::TokenExpected { expected: ":" },
         );
-        let when_false = self.parse_expression();
+        let when_false = self.parse_choice_arm(Some((&when_true, condition.span)));
         let span = Span::new(condition.span.start, when_false.span.end);
         Expr::new(
             ExprKind::Conditional {
@@ -5927,6 +5874,7 @@ impl Parser {
     /// `o switch { string when => .. }` declares `when`, because a guard cannot be followed by
     /// `=>` with nothing between.
     fn at_pattern_designator_at(&self, index: usize, position: PatternPosition) -> bool {
+        if self.query_word_at(index) { return false; }
         let Some(token) = self.tokens.get(index) else {
             return false;
         };
@@ -6193,6 +6141,7 @@ impl Parser {
     /// `!`, `(`, an identifier, a literal, or any keyword other than `as`/`is`.
     fn current_begins_cast_operand(&self) -> bool {
         match &self.current().kind {
+            TokenKind::Identifier(_) if self.query_word_at(self.position) => false,
             TokenKind::Identifier(_)
             | TokenKind::IntegerLiteral { .. }
             | TokenKind::RealLiteral { .. }
@@ -6211,7 +6160,7 @@ impl Parser {
     /// A primary expression followed by any run of postfix suffixes: member
     /// access, invocation, element access, and postfix `++`/`--` (14.5).
     fn parse_postfix(&mut self) -> Expr {
-        let primary = self.parse_primary();
+        let primary = self.parse_postfix_operand();
         self.parse_postfix_from(primary, false)
     }
 
@@ -6450,6 +6399,7 @@ impl Parser {
             in_member_initializer: self.in_member_initializer,
             misplaced_with_block: None,
             in_expression_body: false,
+            query: self.query,
         };
         let expression = inner.parse_expression();
         self.top_level = inner.top_level;
@@ -6666,6 +6616,7 @@ impl Parser {
                     Expr::new(ExprKind::ArgListHandle, span)
                 }
             }
+            TokenKind::Identifier(_) if self.query_operand() => self.parse_query_operand(),
             TokenKind::Identifier(name) => {
                 let verbatim = self.current().verbatim
                     || (&*name == "nameof" && self.current().formatting_precludes_keyword(self.version));
@@ -6917,6 +6868,7 @@ impl Parser {
     /// Requires an identifier, returning its text and the offset just past it.
     /// A missing identifier is `CS1001`, recovered with an empty name.
     fn expect_identifier(&mut self) -> (Box<str>, u32) {
+        if self.query_word_at(self.position) { return self.bad_query_identifier(); }
         if let TokenKind::Identifier(name) = &self.current().kind {
             let name = name.clone();
             let end = self.current().span.end;
@@ -7276,7 +7228,7 @@ impl Parser {
             let tuple = self.parse_tuple_type();
             let speculative = self.parse_nullable_suffix(tuple, true);
             let nullable = matches!(speculative.kind, TypeRefKind::Nullable(_));
-            if !matches!(speculative.kind, TypeRefKind::Error)
+            if self.complete_tuple_type(&speculative, saved_diagnostics)
                 && (self.current_punctuator() == Some(Punctuator::OpenBracket)
                     || (nullable && self.current_punctuator() == Some(Punctuator::OpenParen)))
             {
@@ -7391,7 +7343,7 @@ impl Parser {
             && !matches!(self.current().kind, TokenKind::EndOfFile)
         {
             let before = self.position;
-            if assigns_member {
+            if self.initializer_member_here() {
                 members.push(self.parse_member_initializer());
             } else {
                 elements.push(self.parse_collection_element(initializer_brace));
@@ -7404,8 +7356,8 @@ impl Parser {
             }
         }
         let end = self.expect(Punctuator::CloseBrace, DiagnosticKind::CloseBraceExpected);
-        let initializer = if assigns_member {
-            Initializer::Object(members)
+        let initializer = if Self::object_initializer_list(assigns_member, &mut members, &elements) {
+            object_members::initializer(initializer_brace, end, members)
         } else {
             Initializer::Collection(elements)
         };
@@ -7463,7 +7415,7 @@ impl Parser {
     }
 
     fn parse_member_initializer(&mut self) -> MemberInitializer {
-        let name = self.parse_initializer_name();
+        let (name, index) = self.parse_initializer_target();
         let (value, end) = if self.current_punctuator() == Some(Punctuator::OpenBrace) {
             let (nested, nested_end) = self.parse_initializer();
             (MemberInitializerValue::Nested(nested), nested_end)
@@ -7476,17 +7428,17 @@ impl Parser {
             name: name.text,
             value,
             span: Span::new(name.span.start, end),
+            index,
         }
     }
 
-    /// Whether the initializer starting at the current `{` assigns a member -- `{ F = ... }` -- as
-    /// opposed to listing elements. csc's own discriminator, and it needs only the two tokens after
-    /// the brace: an object initializer's first element is always `identifier =`.
+    /// Whether the list starts with a named or indexed member, or is empty
+    /// (ECMA-334 6th ed 11.7.15.3, Object initializers).
     ///
     fn initializer_assigns_a_member(&self) -> bool {
         if matches!(
             self.tokens.get(self.position + 1).map(|token| &token.kind),
-            Some(TokenKind::Punctuator(Punctuator::CloseBrace))
+            Some(TokenKind::Punctuator(Punctuator::CloseBrace | Punctuator::OpenBracket))
         ) {
             return true;
         }
@@ -7850,7 +7802,7 @@ impl Parser {
         let parsed = self.complete_type_arguments();
         self.version = version;
         if let Some((arguments, end)) = parsed
-            && self.retains_type_arguments(name, &arguments, position)
+            && (self.retains_type_arguments(name, &arguments, position) || self.query_type_argument_follower())
         {
             if !version.supports(Feature::Generics) {
                 self.gate_type_arguments(position, true);
@@ -7984,6 +7936,7 @@ impl Parser {
         let mut arguments = Vec::new();
         let mut credit = AngleCredit::default();
         loop {
+            self.reject_argument_variance();
             let (argument, argument_credit) = self.parse_type_argument();
             arguments.push(argument);
             // The `>>` that closed the last argument's list closed this one too (ECMA-334 4th ed
@@ -8050,47 +8003,26 @@ impl Parser {
             self.gate_feature(Feature::Generics, Span::empty_at(at));
             let start = self.position;
             self.skip_type_argument_list();
-            if variant_list {
-                // A skipped list can still contain a variance annotation after an
-                // attribute section. Ignore brackets inside the attribute arguments.
-                let mut depth = 0usize;
-                for index in start..self.position {
-                    match self.tokens[index].kind {
-                        TokenKind::Punctuator(Punctuator::OpenBracket) => depth += 1,
-                        TokenKind::Punctuator(Punctuator::CloseBracket) if depth > 0 => {
-                            depth -= 1;
-                            if depth == 0 && index + 1 < self.position {
-                                self.report_unavailable_variance(index + 1);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            self.gate_skipped_annotations(start, variant_list);
             return Vec::new();
         }
         self.bump();
         let mut parameters = Vec::new();
         loop {
-            let start = self.position;
             let sections = self.parse_type_parameter_attributes(attributes);
-            if variant_list && self.position != start && self.version < LanguageVersion::CSharp4
-                && self.report_unavailable_variance(self.position)
-            {
-                self.bump();
-            } else {
-                for section in &sections {
-                    self.gate_feature(attributes, Span::empty_at(section.span.start));
-                }
+            for section in &sections {
+                self.gate_feature(attributes, Span::empty_at(section.span.start));
             }
+            let variance = self.parse_variance_annotation(variant_list);
             let span = self.current().span;
             let (name, end) = self.expect_identifier();
             parameters.push(TypeParameter {
                 name,
                 span: Span::new(span.start, end),
                 attributes: sections,
+                variance,
             });
-            if !self.eat(Punctuator::Comma) {
+            if !self.eat(Punctuator::Comma) && !self.missing_variance_comma() {
                 break;
             }
         }
@@ -8425,6 +8357,7 @@ fn without_binding_errors_beside_a_syntax_error(diagnostics: Vec<Diagnostic>) ->
     }
     diagnostics
         .into_iter()
+        .filter(|diagnostic| !matches!(diagnostic.kind, DiagnosticKind::RecordAsTypeName))
         .filter(|diagnostic| !diagnostic.kind.is_reported_when_binding())
         .collect()
 }
@@ -8635,8 +8568,7 @@ fn synth_generic(namespace: &[&str], name: &str, argument: TypeRef, span: Span) 
 ///
 /// A constructed type NAMED as the receiver of a static member is an expression, not a `TypeRef`:
 /// the two spellings are different nodes and only this one can carry `.Default` after it.
-fn synth_comparer(argument: TypeRef, span: Span) -> Expr {
-    let mut receiver = Expr::name(Box::from("System"), span);
+fn synth_comparer(mut receiver: Expr, argument: TypeRef, span: Span) -> Expr {
     for part in ["Collections", "Generic"] {
         receiver = synth_member(receiver, part, span);
     }
@@ -8711,95 +8643,6 @@ fn synth_return(value: Expr, span: Span) -> Stmt {
 /// `{ return value; }` -- the body every generated member that computes one thing has.
 fn synth_return_body(value: Expr, span: Span) -> Stmt {
     synth_block(alloc::vec![synth_return(value, span)], span)
-}
-
-/// One member of a record's state, as [`record_state_members`] classifies it.
-struct RecordStateMember {
-    /// The member's name, which the generated code reads and writes it through.
-    name: Box<str>,
-    /// Its declared type, which picks the `EqualityComparer<T>` instantiation.
-    ty: TypeRef,
-    /// Whether it is an instance FIELD -- written as one, or an auto-property's backing field.
-    /// Value equality, the hash and the copy constructor range over exactly these.
-    field: bool,
-    /// Whether `PrintMembers` prints it: a public instance field or readable property.
-    printed: bool,
-}
-
-/// The MEMBERS a record's generated methods range over, in declaration order: its positional
-/// parameters, then the instance fields and properties its body declares.
-///
-///
-///
-fn record_state_members(parameters: &[Parameter], members: &[Member]) -> Vec<RecordStateMember> {
-    let mut state: Vec<RecordStateMember> = parameters
-        .iter()
-        .map(|parameter| RecordStateMember {
-            name: parameter.name.clone(),
-            ty: parameter.ty.clone(),
-            field: true,
-            printed: true,
-        })
-        .collect();
-    let is_public = |modifiers: &[Modifier]| modifiers.iter().any(|m| matches!(m, Modifier::Public));
-    let is_instance = |modifiers: &[Modifier]| {
-        !modifiers
-            .iter()
-            .any(|m| matches!(m, Modifier::Static | Modifier::Const))
-    };
-    let add = |state: &mut Vec<RecordStateMember>, member: RecordStateMember| {
-        if !state.iter().any(|had| had.name == member.name) {
-            state.push(member);
-        }
-    };
-    for member in members {
-        match member {
-            Member::Field {
-                modifiers,
-                ty,
-                declarators,
-                ..
-            } if is_instance(modifiers) => {
-                for declarator in declarators {
-                    add(
-                        &mut state,
-                        RecordStateMember {
-                            name: declarator.name.clone(),
-                            ty: ty.clone(),
-                            field: true,
-                            printed: is_public(modifiers),
-                        },
-                    );
-                }
-            }
-            Member::Property {
-                modifiers,
-                ty,
-                name,
-                getter: Some(getter),
-                setter,
-                explicit_interface: None,
-                ..
-            } if is_instance(modifiers) => {
-                let auto = getter.body.is_none()
-                    && setter.as_ref().is_none_or(|setter| setter.body.is_none())
-                    && !modifiers
-                        .iter()
-                        .any(|m| matches!(m, Modifier::Abstract | Modifier::Extern));
-                add(
-                    &mut state,
-                    RecordStateMember {
-                        name: name.clone(),
-                        ty: ty.clone(),
-                        field: auto,
-                        printed: is_public(modifiers),
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-    state
 }
 
 /// The class a compilation unit's TOP-LEVEL STATEMENTS declare (C# 9), as ORDINARY SYNTAX:
@@ -8912,162 +8755,17 @@ fn top_level_program(statements: Vec<Stmt>, facts: TopLevelFacts) -> TypeDecl {
     }
 }
 
-/// Whether `qualifier`, written before a name, reaches a declaration whose surroundings are
-/// `enclosing`: nothing, the namespaces and types around it from any depth, or all of them from
-/// `global::`.
-fn qualifier_reaches(qualifier: &[&str], enclosing: &[Box<str>]) -> bool {
-    let same = |written: &[&str], around: &[Box<str>]| written.iter().zip(around).all(|(a, b)| *a == &**b);
-    match qualifier.split_first() {
-        Some((first, rest)) if crate::ast::alias_qualifier(first) == Some("global") => {
-            rest.len() == enclosing.len() && same(rest, enclosing)
-        }
-        _ => qualifier.len() <= enclosing.len() && same(qualifier, &enclosing[enclosing.len() - qualifier.len()..]),
-    }
-}
-
-/// Whether `ty`, as written, is the record `declaration` itself: its name, qualified as
-/// [`qualifier_reaches`] allows, with or without a `?`, which is only an annotation since a record
-/// here is a class.
-fn spells_the_record(ty: &TypeRef, declaration: &TypeDecl, enclosing: &[Box<str>]) -> bool {
-    match &ty.kind {
-        TypeRefKind::Nullable(underlying) => spells_the_record(underlying, declaration, enclosing),
-        TypeRefKind::Name(parts) => match parts.split_last() {
-            Some((last, qualifier)) if *last == declaration.name => {
-                let qualifier: Vec<&str> = qualifier.iter().map(|part| &**part).collect();
-                qualifier_reaches(&qualifier, enclosing)
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Whether `ty`, as written, is `System.Text.StringBuilder`: that whole name, or the simple one, which
-/// a file reaches by its `using`, with or without a `?`, which is only an annotation on a class.
-fn spells_string_builder(ty: &TypeRef) -> bool {
-    let parts = match &ty.kind {
-        TypeRefKind::Nullable(underlying) => return spells_string_builder(underlying),
-        TypeRefKind::Name(parts) => parts,
-        _ => return false,
-    };
-    let names: Vec<&str> = parts.iter().map(|part| &**part).collect();
-    let unqualified = match names.split_first() {
-        Some((first, rest)) if crate::ast::alias_qualifier(first) == Some("global") => rest,
-        _ => &names[..],
-    };
-    matches!(unqualified, ["StringBuilder"] | ["System", "Text", "StringBuilder"])
-}
-
-/// The name a predefined type keyword abbreviates, in `System`.
-fn predefined_system_name(predefined: PredefinedType) -> &'static str {
-    match predefined {
-        PredefinedType::Bool => "Boolean",
-        PredefinedType::Byte => "Byte",
-        PredefinedType::Sbyte => "SByte",
-        PredefinedType::Short => "Int16",
-        PredefinedType::Ushort => "UInt16",
-        PredefinedType::Int => "Int32",
-        PredefinedType::Uint => "UInt32",
-        PredefinedType::Long => "Int64",
-        PredefinedType::Ulong => "UInt64",
-        PredefinedType::Char => "Char",
-        PredefinedType::Float => "Single",
-        PredefinedType::Double => "Double",
-        PredefinedType::Decimal => "Decimal",
-        PredefinedType::String => "String",
-        PredefinedType::Object => "Object",
-        PredefinedType::Void => "Void",
-    }
-}
-
-/// Whether two types as written are one type by their spelling alone: the same name, or a keyword and
-/// the `System` name it abbreviates, a `?` at any depth over a keyword's reference type or an array being
-/// only an annotation. A `?` over a name is not read: this cannot tell a class from a struct. Two spellings
-/// of one type this cannot see leave both members in the type, for the binder's CS0111.
-fn same_spelled_type(left: &TypeRef, right: &TypeRef) -> bool {
-    fn system_name(ty: &TypeRef) -> Option<&str> {
-        match &ty.kind {
-            TypeRefKind::Predefined(predefined) => Some(predefined_system_name(*predefined)),
-            TypeRefKind::Name(parts) => match parts.iter().map(|part| &**part).collect::<Vec<&str>>()[..] {
-                [only] | ["System", only] => Some(only),
-                [first, "System", only] if crate::ast::alias_qualifier(first) == Some("global") => Some(only),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-    fn annotated(ty: &TypeRef) -> &TypeRef {
-        match &ty.kind {
-            TypeRefKind::Nullable(underlying)
-                if matches!(
-                    underlying.kind,
-                    TypeRefKind::Predefined(PredefinedType::String | PredefinedType::Object) | TypeRefKind::Array { .. }
-                ) =>
-            {
-                underlying
-            }
-            _ => ty,
-        }
-    }
-    fn same(left: &TypeRef, right: &TypeRef) -> bool {
-        let (left, right) = (annotated(left), annotated(right));
-        match (&left.kind, &right.kind) {
-            (TypeRefKind::Nullable(a), TypeRefKind::Nullable(b)) => same(a, b),
-            (TypeRefKind::Array { element: a, rank: left_rank }, TypeRefKind::Array { element: b, rank: right_rank }) => {
-                left_rank == right_rank && same(a, b)
-            }
-            (TypeRefKind::Generic { parts: a }, TypeRefKind::Generic { parts: b }) => {
-                a.len() == b.len()
-                    && a.iter().zip(b).all(|(a, b)| {
-                        a.name == b.name
-                            && a.arguments.len() == b.arguments.len()
-                            && a.arguments.iter().zip(&b.arguments).all(|(a, b)| same(a, b))
-                    })
-            }
-            (TypeRefKind::Name(a), TypeRefKind::Name(b)) if a == b => true,
-            _ => matches!((system_name(left), system_name(right)), (Some(a), Some(b)) if a == b),
-        }
-    }
-    same(left, right)
-}
-
-/// Adds the members a `record` declaration generates, as ORDINARY SYNTAX.
-///
-///
-///
-/// **A RECORD THAT INHERITS IS REFUSED RATHER THAN GENERATED**, because the shape differs in ways
-/// only the binder can see: a derived record OVERRIDES `EqualityContract`, `ToString`,
-/// `PrintMembers` and `GetHashCode` where a base one introduces them, seals `Equals(Base)` beside a
-/// new `Equals(Derived)`, and returns the BASE type from `<Clone>$`. Whether a base name IS a
-/// record is not answerable here -- this runs in the parser, where a base list is a list of names
-/// -- and guessing it wrong emits a second `virtual` slot for a member the base already has, which
-/// is a silent dispatch failure rather than a diagnostic.
-///
-/// A member the SOURCE already declares is left alone: C# lets a record write its own `X` beside
-/// `record R(int X)`, and the generated one then does not exist. The same rule covers a
-/// hand-written `Equals(R)`, `GetHashCode()`, `ToString` or `PrintMembers`, and `Equals(object)` is
-/// generated beside a hand-written `Equals(R)`, which it calls.
-fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>]) {
-    let Some(parts) = declaration.record.clone() else {
+/// Build the properties, constructor and methods selected for this declaration
+/// (C# 9 proposal, Records, Members of a record type).
+fn synthesize_record_members(declaration: &mut TypeDecl, choices: &records::RecordMemberChoices<'_>) {
+    let Some(parts) = &declaration.record else {
         return;
     };
     let parameters = parts.parameters.clone().unwrap_or_default();
     let positional = parts.parameters.is_some();
     let span = parts.keyword_span;
-    let declares = |name: &str, members: &[Member]| {
-        members.iter().any(|member| match member {
-            Member::Property { name: existing, .. } => &**existing == name,
-            Member::Field { declarators, .. } => {
-                declarators.iter().any(|declarator| &*declarator.name == name)
-            }
-            _ => false,
-        })
-    };
     let mut generated = Vec::new();
-    for parameter in &parameters {
-        if declares(&parameter.name, &declaration.members) {
-            continue;
-        }
+    for parameter in choices.generated_positions(&parameters) {
         let accessor = |is_init: bool| Accessor {
             attributes: Vec::new(),
             modifiers: Vec::new(),
@@ -9077,7 +8775,7 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
             span,
         };
         generated.push(Member::Property {
-            modifiers: alloc::vec![Modifier::Public],
+            modifiers: choices.position_modifiers(&parameter.name),
             ty: parameter.ty.clone(),
             name: parameter.name.clone(),
             name_span: span,
@@ -9091,8 +8789,7 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
     }
     let body = Stmt::new(
         StmtKind::Block(
-            parameters
-                .iter()
+            choices.generated_positions(&parameters)
                 .map(|parameter| {
                     let target = Expr::new(
                         ExprKind::MemberAccess {
@@ -9117,87 +8814,38 @@ fn synthesize_record_members(declaration: &mut TypeDecl, enclosing: &[Box<str>])
         ),
         span,
     );
-    if positional {
-        generated.push(Member::Constructor {
-            modifiers: alloc::vec![Modifier::Public],
-            name: declaration.name.clone(),
-            name_span: span,
-            parameters: parameters.clone(),
-            is_vararg: false,
-            initializer: None,
-            body: Some(body),
-            header_span: span,
-            attributes: Vec::new(),
-            span,
-        });
+    if positional && choices.generate(records::RecordRole::Primary) {
+        generated.push(records::primary_constructor(declaration, parameters.clone(), span, Some(body)));
     }
-    if declaration.bases.is_empty() {
+    if !choices.has_class_base || choices.derived.is_some() {
         let equatable =
-            synthesize_record_equality(declaration, enclosing, &parameters, positional, span, &mut generated);
-        declaration.members.extend(generated);
-        if let Some(equatable) = equatable {
-            declaration.bases.push(equatable);
-        }
-    } else {
-        declaration.members.extend(generated);
+            synthesize_record_equality(declaration, choices, &parameters, positional, span, &mut generated);
+        choices.add_equatable(declaration, equatable);
     }
+    declaration.members.extend(generated);
 }
 
-/// The value-equality group, `ToString`/`PrintMembers`, `<Clone>$`, the copy constructor and
-/// `Deconstruct` -- every member csc generates for a record beyond its positional properties.
-///
+/// Generate the remaining members using the signatures chosen across all
+/// parts of the type (C# 9 proposal, Records, Members of a record type).
 fn synthesize_record_equality(
     declaration: &TypeDecl,
-    enclosing: &[Box<str>],
+    choices: &records::RecordMemberChoices<'_>,
     parameters: &[Parameter],
     positional: bool,
     span: Span,
     generated: &mut Vec<Member>,
-) -> Option<TypeRef> {
-    let state = record_state_members(parameters, &declaration.members);
-    let record_ty = TypeRef {
-        kind: TypeRefKind::Name(alloc::vec![declaration.name.clone()]),
-        span,
-        verbatim_name: false,
-    };
+) -> TypeRef {
+    use records::RecordRole;
+    let state = records::state::record_state_members(choices, parameters);
+    let record_ty = choices.record_type_syntax(declaration, span);
     let bool_ty = || synth_predefined(PredefinedType::Bool, span);
     let int_ty = || synth_predefined(PredefinedType::Int, span);
     let string_ty = || synth_predefined(PredefinedType::String, span);
     let object_ty = || synth_predefined(PredefinedType::Object, span);
     let this = || Expr::new(ExprKind::This, span);
     let name_expr = |name: &str| Expr::name(Box::from(name), span);
-    let declares = |wanted: &str, accepts: &dyn Fn(&[Parameter]) -> bool| {
-        declaration.members.iter().any(|member| {
-            matches!(member, Member::Method {
-                    name, parameters, type_parameters, is_vararg: false, explicit_interface: None, ..
-                } if &**name == wanted && type_parameters.is_empty() && accepts(parameters))
-        })
-    };
-    let takes_the_record = |parameters: &[Parameter]| {
-        matches!(parameters, [only] if only.modifier.is_none() && spells_the_record(&only.ty, declaration, enclosing))
-    };
-    let declares_typed_equals = declares("Equals", &takes_the_record);
-    let declares_hash = declares("GetHashCode", &|parameters| parameters.is_empty());
-    let declares_to_string = declares("ToString", &|parameters| parameters.is_empty());
-    let declares_print_members = declares("PrintMembers", &|parameters| {
-        matches!(parameters, [only] if only.modifier.is_none() && spells_string_builder(&only.ty))
-    });
-    let declares_deconstruct = declares("Deconstruct", &|declared| {
-        declared.len() == parameters.len()
-            && declared.iter().zip(parameters).all(|(declared, positional)| {
-                matches!(declared.modifier, Some(ParameterModifier::Out)) && same_spelled_type(&declared.ty, &positional.ty)
-            })
-    });
-    let declares_operator = |wanted: OverloadableOperator| {
-        declaration.members.iter().any(|member| {
-            matches!(member, Member::Operator { operator, .. } if *operator == wanted)
-        })
-    };
 
-    let declares_contract = declaration.members.iter().any(
-        |member| matches!(member, Member::Property { name, .. } if &**name == "EqualityContract"),
-    );
-    if !declares_contract {
+    if choices.generate(RecordRole::EqualityContract) {
         generated.push(Member::Property {
             modifiers: alloc::vec![Modifier::Protected, Modifier::Virtual],
             ty: synth_type(&["System", "Type"], span),
@@ -9222,14 +8870,10 @@ fn synthesize_record_equality(
         });
     }
 
-    let already_copies = declaration.members.iter().any(|member| {
-        matches!(member, Member::Constructor { parameters, .. } if takes_the_record(parameters))
-    });
-    if !already_copies {
-        let copies = state
+    if choices.generate(RecordRole::Copy) {
+        let copies = state.fields
             .iter()
-            .filter(|member| member.field)
-            .map(|RecordStateMember { name, .. }| {
+            .map(|(name, _)| {
                 Stmt::new(
                     StmtKind::Expression(Expr::new(
                         ExprKind::Assignment {
@@ -9282,33 +8926,11 @@ fn synthesize_record_equality(
         span,
     });
 
-    if !declares_typed_equals {
+    if choices.generate(RecordRole::TypedEquals) {
         let other = || name_expr("other");
-        let mut test = synth_binary(
-            Expr::new(
-                ExprKind::Cast {
-                    target: object_ty(),
-                    operand: Box::new(other()),
-                },
-                span,
-            ),
-            BinaryOperator::NotEqual,
-            Expr::new(ExprKind::Literal(Literal::Null), span),
-            span,
-        );
-        test = synth_binary(
-            test,
-            BinaryOperator::LogicalAnd,
-            synth_binary(
-                synth_member(this(), "EqualityContract", span),
-                BinaryOperator::Equal,
-                synth_member(other(), "EqualityContract", span),
-                span,
-            ),
-            span,
-        );
-        for RecordStateMember { name, ty, .. } in state.iter().filter(|member| member.field) {
-            let comparer = synth_member(synth_comparer(ty.clone(), span), "Default", span);
+        let mut test = choices.base_comparison(other(), span);
+        for (name, ty) in &state.fields {
+            let comparer = choices.default_comparer(ty.clone(), span);
             test = synth_binary(
                 test,
                 BinaryOperator::LogicalAnd,
@@ -9332,14 +8954,17 @@ fn synthesize_record_equality(
             constraints: Vec::new(),
             parameters: alloc::vec![synth_parameter(record_ty.clone(), "other", span)],
             is_vararg: false,
-            body: Some(synth_return_body(test, span)),
+            body: Some(synth_return_body(records::equality::record_equals(test, span), span)),
             explicit_interface: None,
             attributes: Vec::new(),
             span,
         });
     }
 
-    generated.push(Member::Method {
+    // The binder reports a written Equals(object) at its name. Skip the
+    // generated override in that case to avoid a second error at the record
+    // declaration (C# 9 proposal, Records, Equality members).
+    generated.extend(choices.generate(RecordRole::ObjectEquals).then(|| Member::Method {
         modifiers: alloc::vec![Modifier::Public, Modifier::Override],
         return_type: bool_ty(),
         name: Box::from("Equals"),
@@ -9366,13 +8991,13 @@ fn synthesize_record_equality(
         explicit_interface: None,
         attributes: Vec::new(),
         span,
-    });
+    }));
 
-    if !declares_hash {
+    if choices.generate(RecordRole::Hash) {
         let hash_of = |receiver: Expr, ty: TypeRef| {
             synth_call(
                 synth_member(
-                    synth_member(synth_comparer(ty, span), "Default", span),
+                    choices.default_comparer(ty, span),
                     "GetHashCode",
                     span,
                 ),
@@ -9380,11 +9005,8 @@ fn synthesize_record_equality(
                 span,
             )
         };
-        let mut hash = hash_of(
-            synth_member(this(), "EqualityContract", span),
-            synth_type(&["System", "Type"], span),
-        );
-        for RecordStateMember { name, ty, .. } in state.iter().filter(|member| member.field) {
+        let mut hash = choices.hash_seed(span, hash_of);
+        for (name, ty) in &state.fields {
             hash = synth_binary(
                 synth_binary(
                     hash,
@@ -9426,79 +9048,10 @@ fn synthesize_record_equality(
         });
     }
 
-    let eq_parameters = || {
-        alloc::vec![
-            synth_parameter(record_ty.clone(), "left", span),
-            synth_parameter(record_ty.clone(), "right", span),
-        ]
-    };
-    let null_of = |which: &str| {
-        synth_binary(
-            Expr::new(
-                ExprKind::Cast {
-                    target: object_ty(),
-                    operand: Box::new(name_expr(which)),
-                },
-                span,
-            ),
-            BinaryOperator::Equal,
-            Expr::new(ExprKind::Literal(Literal::Null), span),
-            span,
-        )
-    };
-    let equality_test = || {
-        Expr::new(
-            ExprKind::Conditional {
-                condition: Box::new(null_of("left")),
-                when_true: Box::new(null_of("right")),
-                when_false: Box::new(synth_call(
-                    synth_member(name_expr("left"), "Equals", span),
-                    alloc::vec![name_expr("right")],
-                    span,
-                )),
-            },
-            span,
-        )
-    };
-    if !declares_operator(OverloadableOperator::Equality) {
-        generated.push(Member::Operator {
-            modifiers: alloc::vec![Modifier::Public, Modifier::Static],
-            return_type: bool_ty(),
-            operator: OverloadableOperator::Equality,
-            operator_span: span,
-            parameters: eq_parameters(),
-            body: Some(synth_return_body(equality_test(), span)),
-            attributes: Vec::new(),
-            span,
-        });
-    }
-    if !declares_operator(OverloadableOperator::Inequality) {
-        generated.push(Member::Operator {
-            modifiers: alloc::vec![Modifier::Public, Modifier::Static],
-            return_type: bool_ty(),
-            operator: OverloadableOperator::Inequality,
-            operator_span: span,
-            parameters: eq_parameters(),
-            body: Some(synth_return_body(
-                Expr::new(
-                    ExprKind::Unary {
-                        operator: UnaryOperator::Not,
-                        operand: Box::new(Expr::new(
-                            ExprKind::Parenthesized(Box::new(equality_test())),
-                            span,
-                        )),
-                    },
-                    span,
-                ),
-                span,
-            )),
-            attributes: Vec::new(),
-            span,
-        });
-    }
+    records::equality::record_operator_syntax(choices, &record_ty, span, generated);
 
     let sb_ty = synth_type(&["System", "Text", "StringBuilder"], span);
-    if !declares_print_members {
+    if choices.generate(RecordRole::PrintMembers) {
         let builder = || name_expr("builder");
         let append = |value: Expr| {
             Stmt::new(
@@ -9516,49 +9069,16 @@ fn synthesize_record_equality(
                 span,
             )
         };
-        let mut statements = alloc::vec![Stmt::new(
-            StmtKind::Expression(synth_call(
-                synth_member(
-                    synth_member(
-                        synth_member(
-                            synth_member(name_expr("System"), "Runtime", span),
-                            "CompilerServices",
-                            span,
-                        ),
-                        "RuntimeHelpers",
-                        span,
-                    ),
-                    "EnsureSufficientExecutionStack",
-                    span,
-                ),
-                Vec::new(),
-                span,
-            )),
-            span,
-        )];
-        for (index, RecordStateMember { name, .. }) in
-            state.iter().filter(|member| member.printed).enumerate()
-        {
+        let (mut statements, result) = choices.print_base(&state.printed, span, || append(literal(", ")));
+        for (index, &name) in state.printed.iter().enumerate() {
             if index > 0 {
                 statements.push(append(literal(", ")));
             }
             statements.push(append(literal(name)));
             statements.push(append(literal(" = ")));
-            statements.push(append(Expr::new(
-                ExprKind::Cast {
-                    target: object_ty(),
-                    operand: Box::new(synth_member(this(), name, span)),
-                },
-                span,
-            )));
+            statements.push(append(state.print_value(this(), name, span)));
         }
-        statements.push(synth_return(
-            Expr::new(
-                ExprKind::Literal(Literal::Boolean(state.iter().any(|member| member.printed))),
-                span,
-            ),
-            span,
-        ));
+        statements.push(synth_return(result, span));
         generated.push(Member::Method {
             modifiers: alloc::vec![Modifier::Protected, Modifier::Virtual],
             return_type: bool_ty(),
@@ -9574,7 +9094,7 @@ fn synthesize_record_equality(
             span,
         });
     }
-    if !declares_to_string {
+    if choices.generate(RecordRole::ToString) {
         let builder = || name_expr("builder");
         let literal = |text: &str| {
             Expr::new(
@@ -9656,7 +9176,7 @@ fn synthesize_record_equality(
         });
     }
 
-    if positional && !parameters.is_empty() && !declares_deconstruct {
+    if positional && !parameters.is_empty() && choices.generate(RecordRole::Deconstruct) {
         let out_parameters = parameters
             .iter()
             .map(|parameter| Parameter {
@@ -9702,11 +9222,7 @@ fn synthesize_record_equality(
         });
     }
 
-    let declares_constructor = declaration
-        .members
-        .iter()
-        .any(|member| matches!(member, Member::Constructor { .. }));
-    if !positional && !declares_constructor {
+    if !positional && !choices.constructor {
         generated.push(Member::Constructor {
             modifiers: alloc::vec![Modifier::Public],
             name: declaration.name.clone(),
@@ -9721,15 +9237,7 @@ fn synthesize_record_equality(
         });
     }
 
-    let already_equatable = declaration.bases.iter().any(|base| {
-        matches!(&base.kind, TypeRefKind::Generic { parts }
-            if parts.len() == 1 && &*parts[0].name == "IEquatable")
-    });
-    if already_equatable {
-        None
-    } else {
-        Some(synth_generic(&["System"], "IEquatable", record_ty, span))
-    }
+    synth_generic(&["System"], "IEquatable", record_ty, span)
 }
 
 #[cfg(test)]
@@ -9774,6 +9282,7 @@ mod tests {
     /// on structure (and thus precedence and associativity) in one readable line.
     fn dump(expr: &Expr) -> String {
         match &expr.kind {
+            ExprKind::Query(query) => dump(&query.expression),
             ExprKind::Tuple { elements } => {
                 let mut text = String::from("(tuple");
                 for element in elements {
@@ -12683,24 +12192,6 @@ mod tests {
         dump_unit(&parsed.unit)
     }
 
-    /// The dump with a record's VALUE-EQUALITY GROUP elided, so a test about the DECLARATION reads
-    /// as one.
-    ///
-    ///
-    /// The elision is ANCHORED on the group's first member, so a synthesis that stopped emitting it
-    /// fails these tests rather than quietly leaving them green.
-    fn unit_tree_declaration(source: &str, version: LanguageVersion) -> String {
-        let dumped = unit_tree_ignoring_gates(source, version);
-        const ANCHOR: &str = " (property protected virtual System.Type EqualityContract";
-        match dumped.find(ANCHOR) {
-            Some(at) => {
-                let closers = dumped[at..].matches(')').count() - dumped[at..].matches('(').count();
-                alloc::format!("{}{}", &dumped[..at], ")".repeat(closers))
-            }
-            None => dumped,
-        }
-    }
-
     fn unit_codes_at(source: &str, version: LanguageVersion) -> Vec<u16> {
         parse_compilation_unit_with(
             source,
@@ -13711,74 +13202,51 @@ mod tests {
         assert!(unit_codes("class C { void M() { object o = typeof(); } }").contains(&1031));
     }
 
-    /// `record` is a CONTEXTUAL keyword, and the disambiguation rule is measured rather than read
-    /// off the grammar -- see [`Parser::record_declaration_here`] for the three csc rows.
-    ///
-    /// **THE FORMS ARE DISTINGUISHED IN THE DUMP BECAUSE THEY ARE DIFFERENT DECLARATIONS.**
-    /// `record R` has no parameter list and `record R()` has an empty one; only the second gets a
-    /// `Deconstruct`, so a tree that rendered them alike would make the difference untestable.
+    /// A missing parameter list and an empty list give different syntax trees
+    /// (C# 9 proposal, Records, Primary Constructor).
     #[test]
     fn record_declarations() {
-        let at9 = |source| unit_tree_declaration(source, LanguageVersion::CSharp9);
-        assert_eq!(at9("record R;"), "(record R : System.IEquatable<R>)");
-        assert_eq!(at9("record R { }"), "(record R : System.IEquatable<R>)");
-        assert_eq!(at9("record R();"), "(record R() : System.IEquatable<R> (ctor public R () (block)))");
-        assert_eq!(
-            at9("record R(int X);"),
-            "(record R(int X) : System.IEquatable<R> (property public int X (get ;) (init ;)) (ctor public R (int X) (block (expr (= (. this X) X)))))"
-        );
+        let at9 = |source| unit_tree_ignoring_gates(source, LanguageVersion::CSharp9);
+        assert_eq!(at9("record R;"), "(record R)");
+        assert_eq!(at9("record R { }"), "(record R)");
+        assert_eq!(at9("record R();"), "(record R())");
+        assert_eq!(at9("record R(int X);"), "(record R(int X))");
         assert_eq!(
             at9("public sealed record R(int X, string S);"),
-            "(record public sealed R(int X, string S) : System.IEquatable<R> (property public int X (get ;) (init ;)) (property public string S (get ;) (init ;)) (ctor public R (int X, string S) (block (expr (= (. this X) X)) (expr (= (. this S) S)))))"
+            "(record public sealed R(int X, string S))"
         );
-        assert_eq!(
-            at9("record R(int X) { }"),
-            "(record R(int X) : System.IEquatable<R> (property public int X (get ;) (init ;)) (ctor public R (int X) (block (expr (= (. this X) X)))))"
-        );
+        assert_eq!(at9("record R(int X) { }"), "(record R(int X))");
         assert_eq!(
             at9("record R(int X) { public int X; }"),
-            "(record R(int X) : System.IEquatable<R> (field public int X) (ctor public R (int X) (block (expr (= (. this X) X)))))"
+            "(record R(int X) (field public int X))"
         );
-        assert_eq!(
-            at9("record D(int X, int Y) : B(X);"),
-            "(record D(int X, int Y) : B(X) (property public int X (get ;) (init ;)) (property public int Y (get ;) (init ;)) (ctor public D (int X, int Y) (block (expr (= (. this X) X)) (expr (= (. this Y) Y)))))"
-        );
-        assert_eq!(
-            at9("record D(int X) : B, I;"),
-            "(record D(int X) : B I (property public int X (get ;) (init ;)) (ctor public D (int X) (block (expr (= (. this X) X)))))"
-        );
-        assert_eq!(
-            at9("record record(int X);"),
-            "(record record(int X) : System.IEquatable<record> (property public int X (get ;) (init ;)) (ctor public record (int X) (block (expr (= (. this X) X)))))"
-        );
+        assert_eq!(at9("record D(int X, int Y) : B(X);"), "(record D(int X, int Y) : B(X))");
+        assert_eq!(at9("record D(int X) : B, I;"), "(record D(int X) : B I)");
+        assert_eq!(at9("record record(int X);"), "(record record(int X))");
     }
 
     /// The four rows that say `record` is not read like `partial`, `async` or `required`: it takes
     /// the declaration whatever else is in scope, and only `@` gives the word back.
     #[test]
     fn record_is_contextual_but_not_speculative() {
-        let at9 = |source| unit_tree_declaration(source, LanguageVersion::CSharp9);
-        assert_eq!(at9("class C { record x; }"), "(class C (record x : System.IEquatable<x>))");
-        assert_eq!(
-            at9("class C { record R(int X); }"),
-            "(class C (record R(int X) : System.IEquatable<R> (property public int X (get ;) (init ;)) (ctor public R (int X) (block (expr (= (. this X) X))))))"
-        );
+        let at9 = |source| unit_tree_ignoring_gates(source, LanguageVersion::CSharp9);
+        assert_eq!(at9("class C { record x; }"), "(class C (record x))");
+        assert_eq!(at9("class C { record R(int X); }"), "(class C (record R(int X)))");
         assert_eq!(at9("class C { @record x; }"), "(class C (field record x))");
         assert_eq!(at9("class record { }"), "(class record)");
     }
 
-    /// `record class` and `record struct` are a SEPARATE csc feature one rung higher, and csc
-    /// calls both `'record structs'` -- plural, for the class form too. Deliberately unbuilt:
-    /// over the pinned corpus the pair unlocks ONE file.
+    /// Both keyword forms have the same version boundary (C# 10 proposal,
+    /// Record structs, Allow `record class`).
     #[test]
     fn the_record_keyword_forms_are_a_second_gate() {
         assert_eq!(
-            unit_tree_declaration("record class R(int X);", LanguageVersion::CSharp10),
-            "(record class R(int X) : System.IEquatable<R> (property public int X (get ;) (init ;)) (ctor public R (int X) (block (expr (= (. this X) X)))))"
+            unit_tree_ignoring_gates("record class R(int X);", LanguageVersion::CSharp10),
+            "(record class R(int X))"
         );
         assert_eq!(
-            unit_tree_declaration("record struct R(int X);", LanguageVersion::CSharp10),
-            "(record struct R(int X) : System.IEquatable<R> (property public int X (get ;) (init ;)) (ctor public R (int X) (block (expr (= (. this X) X)))))"
+            unit_tree_ignoring_gates("record struct R(int X);", LanguageVersion::CSharp10),
+            "(record struct R(int X))"
         );
         assert!(!unit_codes_at("record class R(int X);", LanguageVersion::CSharp9).is_empty());
         assert!(!unit_codes_at("record R(int X);", LanguageVersion::CSharp8).is_empty());
@@ -14673,16 +14141,14 @@ mod tests {
         }
     }
 
-    /// A record's value equality, hash and copy range over its FIELDS, whatever their
-    /// accessibility, and `PrintMembers` over its PUBLIC members, computed ones included -- the two
-    /// sets csc uses, measured on .NET: a private field makes two records unequal, and a computed
-    /// property is printed and never assigned.
+    /// A private field contributes to equality and a public computed property
+    /// contributes to printing (C# 9 proposal, Records, Equality members and
+    /// Printing members).
     #[test]
     fn a_record_compares_its_fields_and_prints_its_public_members() {
-        let tree = unit_tree_at(
+        let tree = dump_unit(&records::expanded_sample(
             "record R(int X) { private int _s; public int Twice => X * 2; }",
-            LanguageVersion::CSharp11,
-        );
+        ));
         let member = |name: &str| {
             let at = tree
                 .find(name)
@@ -14701,7 +14167,7 @@ mod tests {
         let print = member("(method protected virtual bool PrintMembers");
         assert!(print.contains("(cast object (. this Twice))"), "{print}");
         assert!(!print.contains("_s"), "a private field is not printed: {print}");
-        let private_only = unit_tree_at("record R { private int _s; }", LanguageVersion::CSharp11);
+        let private_only = dump_unit(&records::expanded_sample("record R { private int _s; }"));
         let at = private_only.find("PrintMembers").expect("generated");
         assert!(private_only[at..].contains("(return false)"), "{private_only}");
     }

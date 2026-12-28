@@ -24,6 +24,7 @@ struct PropertyConstraints<'a> {
     values: Option<PatternValues>,
     members: BTreeMap<&'a str, Self>,
     positions: BTreeMap<usize, Self>,
+    converted: Option<(Expr, TypeSymbol)>,
 }
 
 impl PropertyConstraints<'_> {
@@ -142,6 +143,8 @@ impl Binder {
                 receiver, clause, result, site.nested(), constraints, allow_interface,
             );
         }
+        let converted = constraints.converted.take();
+        let (subject, input) = converted.as_ref().map_or((subject, input), |(e, ty)| (e, ty));
         if let Some(properties) = properties
             && !properties.elements.is_empty()
             && !result.narrowed.is_error()
@@ -266,21 +269,11 @@ impl Binder {
             return result;
         };
         self.check_position_names(&call, &clause.elements);
-        if self.deconstructs_by_reference(&call) {
-            // The method can change the variable that the pattern tests, and the call below takes
-            // the saved copy, so the pattern is refused by name.
-            self.gate_feature(super::Feature::RefExtensionDeconstruct, clause.span);
-        }
         let method = match &call.kind {
             BoundExprKind::Call { method: Some(method), .. } => Some(Rc::new(method.clone())),
             _ => None,
         };
-        let (slot, store) = pattern_assignment(holder, receiver);
-        let mut slots = alloc::vec![slot];
-        let mut effects = alloc::vec![store];
-        if !self.conditional_call_omitted(&call) {
-            effects.push(call);
-        }
+        let (mut slots, effects) = self.positional_effects(holder, receiver, call, clause, &mut constraints.converted);
         let mut outputs = TypedPattern {
             test: pattern_boolean(true),
             narrowed: result.narrowed.clone(),
@@ -777,6 +770,7 @@ impl Binder {
             self.report(Diagnostic::new(DiagnosticKind::InvalidPatternVariable, id.span));
         }
         self.declare_expression_variable(&id.text, result.narrowed.clone(), id.span);
+        self.gate_async_ref_struct(&result.narrowed, id.span);
         if result.narrowed.is_error() {
             return result;
         }

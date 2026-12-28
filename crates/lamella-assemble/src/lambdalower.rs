@@ -126,6 +126,8 @@ pub(crate) struct LocalFunctionShape {
     /// The struct environments it takes by reference after its declared parameters, in order:
     /// the parameter's name and the struct's type. csc writes no `Param` row for these.
     pub(crate) environments: Vec<(Box<str>, TypeSymbol)>,
+    /// The return signature and its parameter row both need this flag.
+    pub(crate) returns_readonly_ref: bool,
 }
 
 /// One lowered lambda or local function: the method to synthesize and, for a cached lambda, the
@@ -844,7 +846,7 @@ fn assignment(target: BoundExpr, value: BoundExpr) -> BoundExpr {
 /// getting it backwards is CS0127 or CS0161.
 fn lambda_block(invoke: &MethodReference, body: &BoundLambdaBody, is_async: bool, span: Span) -> BoundStmt {
     use crate::awaitlower::AsyncReturn;
-    let returns_no_value = match AsyncReturn::of(&invoke.return_type) {
+    let returns_no_value = match crate::awaitlower::builders::return_kind(&invoke.return_type) {
         AsyncReturn::Void => true,
         AsyncReturn::Task => is_async,
         AsyncReturn::TaskOf(_) => false,
@@ -1525,6 +1527,7 @@ impl Lowering<'_> {
                 defaults: function.defaults.clone(),
                 is_params: function.is_params,
                 environments,
+                returns_readonly_ref: function.returns_readonly_ref,
             }),
             is_async: function.is_async,
         });

@@ -8,6 +8,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use lamella_syntax::version::LanguageVersion;
 
+mod variance;
+
 /// Whether `ty` is BY-REF-LIKE -- a `ref struct` (C# 7.2), declared here or imported.
 ///
 /// An INSTANTIATION answers by its DEFINITION, under the arity-mangled name the model keys it
@@ -181,6 +183,7 @@ fn can_cast_in(scope: ReferenceConversions<'_>, from: &TypeSymbol, to: &TypeSymb
         || (is_object(to) && !is_pointer(from))
         || enum_cast(model, from, to)
         || interface_cast(model, from, to)
+        || scope.explicit_variant_conversion(from, to)
         || pointer_cast(from, to)
         || match (from, to) {
             // For C# 1-7.3, matching ranks and explicit reference element conversions are required
@@ -266,7 +269,6 @@ impl<'a> ReferenceConversions<'a> {
             }
         }
         can_cast_in(self, from, to)
-            || (self.version >= LanguageVersion::CSharp8 && explicit_delegate_variance(self, from, to))
     }
 }
 

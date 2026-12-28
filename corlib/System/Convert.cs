@@ -46,6 +46,12 @@ namespace System
             return (byte)value;
         }
 
+        private const string InvalidBase64 =
+            "The input is not a valid Base-64 string as it contains a non-base 64 character, " +
+            "more than two padding characters, or an illegal character among the padding characters.";
+
+        // RFC 4648 §§3.5 and 4. Ignore space, tab, CR and LF even between
+        // the two padding characters. Only padding can follow the first '='.
         public static byte[] FromBase64String(string s)
         {
             if ((object)s == null) throw new ArgumentNullException("s");
@@ -53,13 +59,18 @@ namespace System
             int count = 0;
             int accumulator = 0;
             int bits = 0;
+            int padding = 0;
             for (int i = 0; i < s.Length; i++)
             {
                 char c = s[i];
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-                if (c == '=') break;
+                if (c == '=' && padding < 2)
+                {
+                    padding++;
+                    continue;
+                }
                 int value = Base64Value(c);
-                if (value < 0) throw new FormatException("The input is not a valid base-64 string.");
+                if (padding != 0 || value < 0) throw new FormatException(InvalidBase64);
                 accumulator = (accumulator << 6) | value;
                 bits += 6;
                 if (bits >= 8)
@@ -68,9 +79,16 @@ namespace System
                     buffer[count++] = (byte)((accumulator >> bits) & 0xFF);
                 }
             }
+            // A final pair of digits leaves four unused bits and needs two
+            // '=' characters. Three digits leave two bits and need one '='.
+            // All unused bits must be zero.
+            if (bits != 2 * padding || (accumulator & ((1 << bits) - 1)) != 0)
+            {
+                throw new FormatException(InvalidBase64);
+            }
             if (count == buffer.Length) return buffer;
             byte[] result = new byte[count];
-            Array.Copy(buffer, result, count);
+            Array.CopyAsStored(buffer, result, count);
             return result;
         }
 

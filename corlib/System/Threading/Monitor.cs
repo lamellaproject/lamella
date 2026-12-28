@@ -19,8 +19,11 @@ namespace System.Threading
 
         public static void Enter(object obj) { RequireObject(obj); EnterLock(obj); }
 
+        // The lock statement starts with a clear flag (ECMA-334 §13.13).
+        // Check it before the object and leave it unchanged if entry fails.
         public static void Enter(object obj, ref bool lockTaken)
         {
+            if (lockTaken) throw new ArgumentException("Argument must be initialized to false", "lockTaken");
             RequireObject(obj);
             EnterLock(obj);
             lockTaken = true;

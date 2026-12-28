@@ -9,6 +9,7 @@ use crate::{
 };
 use core::fmt;
 use core::time::Duration;
+use lamella_esp_chip::RevisionNotDescribed;
 use lamella_jtag::chain::{ChainEntry, check_ir_lengths, read_idcodes};
 use lamella_jtag::{ChainPosition, JtagAdapter, JtagError, Tap};
 use lamella_probe_core::selection::{Candidate, Selection, Selector, choose};
@@ -174,6 +175,8 @@ pub enum ReachError {
     Connect(ProbeError),
     /// The chip's identity eFuses could not be read.
     Identity(DmError),
+    /// The chip is of a revision that its row of the chip table does not describe.
+    Revision(RevisionNotDescribed),
     /// The MAC address the chip's eFuses hold is not the controller's USB serial number.
     NotTheController {
         /// The controller's USB serial number.
@@ -210,6 +213,7 @@ impl fmt::Display for ReachError {
             ),
             ReachError::Connect(error) => write!(f, "the chip's Debug Module could not be brought up: {error}"),
             ReachError::Identity(error) => write!(f, "the chip's identity eFuses could not be read: {error}"),
+            ReachError::Revision(error) => write!(f, "{error}"),
             ReachError::NotTheController { serial, mac } => write!(
                 f,
                 "the chip's eFuses hold the MAC address {mac}, and the controller's USB serial number is {serial}"
@@ -254,11 +258,23 @@ pub fn place_chip<'a, A: JtagAdapter>(
     Ok((chip, position))
 }
 
+/// Checks `identity`, read from the chip behind the controller whose USB serial number is `serial`,
+/// before the chip is used: the MAC address its eFuses hold is that serial number, so it is the chip
+/// behind that controller, and its row of the chip table describes the revision it has.
+///
+/// # Errors
+/// [`ReachError::NotTheController`] and [`ReachError::Revision`].
+pub fn check_identity(identity: &ChipIdentity, serial: &str) -> Result<(), ReachError> {
+    if !identity.matches_serial(serial) {
+        return Err(ReachError::NotTheController { serial: serial.to_owned(), mac: identity.mac_string() });
+    }
+    identity.chip.describes(identity.revision).map_err(ReachError::Revision)
+}
+
 /// Opens the controller [`UsbLink::open`] chooses for `requested` and reaches the chip behind it: the
 /// chain read and placed ([`place_chip`]), the Debug Module brought up through the row's debugged
 /// TAP with the chain's other TAPs in BYPASS, and the identity eFuses read, with the hart left
-/// running. The MAC address the eFuses hold is checked against the controller's USB serial number, so
-/// the chip named is the one behind the controller that was opened.
+/// running, and checked ([`check_identity`]).
 ///
 /// # Errors
 /// [`ReachError`], for the first step that failed.
@@ -272,8 +288,6 @@ pub fn open_chip(requested: Option<&str>) -> Result<(UsbTarget, ChipIdentity), R
     let mut target = RiscvTarget::new(JtagDtm::new(tap, ir_len));
     target.connect().map_err(ReachError::Connect)?;
     let identity = read_identity(target.dm(), chip).map_err(ReachError::Identity)?;
-    if !identity.matches_serial(&serial) {
-        return Err(ReachError::NotTheController { serial, mac: identity.mac_string() });
-    }
+    check_identity(&identity, &serial)?;
     Ok((target, identity))
 }

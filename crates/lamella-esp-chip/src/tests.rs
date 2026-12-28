@@ -26,14 +26,17 @@ fn every_rows_debugged_tap_is_a_tap_of_its_chain() {
     }
 }
 
-/// **A CHIP IS FOUND BY ITS WHOLE CHAIN, IN ORDER, AND NOTHING ELSE**: the ESP32-C6 by its one TAP and
-/// the ESP32-S31 by its two, each TAP's IDCODE in its place, with no TAP more or fewer, so neither a
-/// chain's prefix nor its TAPs reordered or repeated names a row.
+/// **A CHIP IS FOUND BY ITS WHOLE CHAIN, IN ORDER, AND NOTHING ELSE**: the ESP32-C6 by its one TAP, the
+/// ESP32-S31 by its two and the ESP32-P4 by its two of one IDCODE, each TAP's IDCODE in its place, with
+/// no TAP more or fewer, so neither a chain's prefix nor its TAPs reordered or repeated names a row.
 #[test]
 fn a_chip_is_found_by_its_whole_chain_in_order_and_by_nothing_else() {
     let found = |chain: &[u32]| chip_by_chain(chain).map(|chip| chip.name);
     assert_eq!(found(&[0x0000_DC25]), Some("ESP32-C6"));
     assert_eq!(found(&[0x0000_3C25, 0x0002_0C25]), Some("ESP32-S31"));
+    assert_eq!(found(&[0x0001_2C25, 0x0001_2C25]), Some("ESP32-P4"));
+    assert_eq!(found(&[0x0001_2C25]), None, "one of the P4's TAPs alone");
+    assert_eq!(found(&[0x0001_2C25; 3]), None, "the P4's TAP a third time");
     assert_eq!(found(&[0x0002_0C25, 0x0000_3C25]), None, "the S31's TAPs reversed");
     assert_eq!(found(&[0x0000_DC25, 0x0000_DC25]), None, "the C6's TAP twice");
     assert_eq!(found(&[0x0000_3C25]), None, "the S31's first TAP alone");
@@ -221,7 +224,8 @@ fn a_direct_boot_entry_is_in_the_flash_window_past_the_two_words() {
 #[test]
 fn the_c6_boots_as_its_documents_and_its_rom_say() {
     let boot = ESP32_C6.boot.unwrap();
-    assert_eq!((boot.chip_id, boot.flash_offset, boot.max_revision_full, boot.elf_machine), (13, 0, 99, 243));
+    assert_eq!((boot.chip_id, boot.flash_offset, boot.elf_machine), (13, 0, 243));
+    assert_eq!(ESP32_C6.revisions, Revisions { first: 0, last: 99 });
     assert_eq!(boot.flash_window, Span { base: 0x4200_0000, len: 16 << 20 });
     assert_eq!(boot.sram, Span { base: 0x4080_0000, len: 512 << 10 });
     assert_eq!(boot.direct_boot, Some(DirectBoot { magic: 0xAEDB_041D, entry: 0x4200_0008 }));
@@ -233,13 +237,14 @@ fn the_c6_boots_as_its_documents_and_its_rom_say() {
 
 /// **THE ESP32-S31 BOOTS AS ITS DOCUMENTS AND ITS ROM SAY**: the image at offset `0x2000`, its chip ID
 /// 32, revisions to v0.99, the window at `0x4000_0000` for 256 MB, the HP SRAM's 512 KB from
-/// `0x2F00_0000`, no direct boot, and the codes an image's header gives the flash clock: `0xF` for
-/// 80 MHz, 0 for 40 MHz and 2 for 20 MHz.
+/// `0x2F00_0000`, a program in place not by the ROM's direct boot, and the codes an image's header
+/// gives the flash clock: `0xF` for 80 MHz, 0 for 40 MHz and 2 for 20 MHz.
 #[test]
 fn the_s31_boots_as_its_documents_and_its_rom_say() {
     let boot = ESP32_S31.boot.unwrap();
     assert_eq!(boot, ESP32_S31_BOOT);
-    assert_eq!((boot.chip_id, boot.flash_offset, boot.max_revision_full, boot.elf_machine), (32, 0x2000, 99, 243));
+    assert_eq!((boot.chip_id, boot.flash_offset, boot.elf_machine), (32, 0x2000, 243));
+    assert_eq!(ESP32_S31.revisions, Revisions { first: 0, last: 99 });
     assert_eq!(boot.flash_window, Span { base: 0x4000_0000, len: 256 << 20 });
     assert_eq!(boot.sram, Span { base: 0x2F00_0000, len: 512 << 10 });
     assert_eq!(boot.direct_boot, None);
@@ -304,14 +309,159 @@ fn the_c6_row_holds_every_group_with_the_values_it_had() {
     assert_eq!(ESP32_C6.rom_serial, Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }));
 }
 
-/// **A REVISION FIELD LIES INSIDE ITS REGISTER**, each number at least one bit wide.
+/// **A REVISION's FIELDS LIE INSIDE THEIR REGISTER, APART FROM EACH OTHER**: each at least one bit wide, no
+/// bit in two of them, and the major number's no wider together than the byte it is given in.
 #[test]
-fn a_revision_field_lies_inside_its_register() {
+fn a_revisions_fields_lie_inside_their_register_apart_from_each_other() {
     for chip in CHIPS {
-        for (shift, width) in [chip.revision.major, chip.revision.minor] {
-            assert!(width >= 1 && u32::from(shift) + u32::from(width) <= 32, "{}: bits {shift}+{width}", chip.name);
+        assert!(!chip.revision.major.is_empty(), "{}", chip.name);
+        assert!(chip.revision.major.iter().map(|(_, width)| width).sum::<u8>() <= 8, "{}", chip.name);
+        let mut taken = 0u32;
+        for (shift, width) in chip.revision.major.iter().chain([&chip.revision.minor]) {
+            assert!(*width >= 1 && u32::from(*shift) + u32::from(*width) <= 32, "{}: bits {shift}+{width}", chip.name);
+            let bits = ((1u32 << width) - 1) << shift;
+            assert_eq!(taken & bits, 0, "{}: bits {shift}+{width} are in two fields", chip.name);
+            taken |= bits;
         }
     }
+}
+
+/// **A ROW's REVISIONS HAVE ONE MAJOR NUMBER**, since a new one means that software made for the one
+/// before does not run on the chip, and they run from a first to a last.
+#[test]
+fn a_rows_revisions_have_one_major_number() {
+    for chip in CHIPS {
+        let Revisions { first, last } = chip.revisions;
+        assert!(first <= last, "{}: {}", chip.name, chip.revisions);
+        assert_eq!(first / 100, last / 100, "{}: {}", chip.name, chip.revisions);
+    }
+}
+
+/// **REVISIONS HOLD THEIR FIRST AND THEIR LAST, AND NONE ON EITHER SIDE**, and read as a person writes
+/// them.
+#[test]
+fn revisions_hold_their_first_and_their_last_and_none_on_either_side() {
+    let revisions = Revisions { first: 301, last: 399 };
+    for (revision, held) in [((3, 0), false), ((3, 1), true), ((3, 15), true), ((3, 99), true), ((4, 0), false), ((1, 3), false), ((0, 0), false)] {
+        assert_eq!(revisions.hold(revision), held, "v{}.{}", revision.0, revision.1);
+    }
+    assert!(!revisions.hold((255, 255)), "the highest a revision can read, without wrapping");
+    assert_eq!(format!("{revisions}"), "v3.1 to v3.99");
+    assert_eq!(format!("{}", ESP32_C6.revisions), "v0.0 to v0.99");
+}
+
+/// **THE ESP32-P4's REVISION IS WHERE ITS ERRATA PUTS IT**, the major number in two fields: bit 23 of the
+/// word above bits 5:4, and the minor number in bits 3:0. Each word here is a column of the ESP32-P4 Series
+/// SoC Errata, version 1.7, Table 1.1. The row describes the v3.x columns and none before them.
+#[test]
+fn the_p4_revision_is_where_its_errata_puts_it() {
+    let field = ESP32_P4.revision;
+    assert_eq!(field.register, 0x5012_D000 + 0x4C);
+    for (word, revision, described) in [
+        (0x00, (0, 0), false),
+        (0x10, (1, 0), false),
+        (0x13, (1, 3), false),
+        (0x30, (3, 0), true),
+        (0x31, (3, 1), true),
+        (0x32, (3, 2), true),
+    ] {
+        assert_eq!(field.decode(word), revision, "{word:#x}");
+        assert_eq!(field.decode(word | 0xFF7F_FFC0), revision, "{word:#x} with every bit around the fields set");
+        assert_eq!(ESP32_P4.revisions.hold(revision), described, "{word:#x}");
+    }
+    assert_eq!(field.decode(1 << 23), (4, 0), "bit 23 is the major number's highest");
+    assert_eq!(field.decode((1 << 23) | 0x3F), (7, 15), "every bit of both numbers");
+}
+
+/// **THE ESP32-P4 IS NAMED WHERE ITS DOCUMENTS PUT ITS FACTS**: its chain of two TAPs of one IDCODE, each
+/// with a 5-bit instruction register, its HP harts' Debug Module behind the one nearer TDI (its manual's
+/// Figure 2.11-1); its MAC address in the words at `0x0044` and `0x0048` of the eFuse controller at
+/// `0x5012_D000` (Table 9.3-2, Registers 10.9 and 10.10); and its hart halted after a reset at
+/// `0x4FC0_0000`, the first word of its HP ROM (Table 9.3-1, Register 12.64).
+#[test]
+fn the_p4_is_named_where_its_documents_put_its_facts() {
+    const EFUSE: u32 = 0x5012_D000;
+    assert_eq!(ESP32_P4.name, "ESP32-P4");
+    assert_eq!(ESP32_P4.chain, [ChainTap { idcode: 0x0001_2C25, ir_len: 5 }; 2]);
+    assert_eq!(ESP32_P4.debug_tap, 1);
+    assert_eq!((ESP32_P4.mac_low, ESP32_P4.mac_high), (EFUSE + 0x44, EFUSE + 0x48));
+    assert_eq!(ESP32_P4.mac(0x5E00_5304, 0xFFFF_0000), [0x00, 0x00, 0x5E, 0x00, 0x53, 0x04]);
+    assert_eq!(ESP32_P4.revisions, Revisions { first: 300, last: 399 });
+    assert_eq!(ESP32_P4.reset_vector, 0x4FC0_0000);
+    assert_eq!(ESP32_P4.watchdogs, ESP32_P4_WATCHDOGS);
+}
+
+/// **THE ESP32-P4's ROW HOLDS HOW ITS ROM BOOTS AND SPEAKS, AND GIVES THE FLASH ROUTE OVER JTAG NOTHING**:
+/// four status bytes and the fifth argument word (Espressif's serial protocol document, ESP32-P4 edition),
+/// and no flash pins, because the chip's flash hangs from pins that are not GPIOs (its datasheet, Table
+/// 2-10).
+#[test]
+fn the_p4_row_holds_the_boot_and_serial_groups_and_no_flash_pins() {
+    assert_eq!(
+        (ESP32_P4.flash, ESP32_P4.boot, ESP32_P4.rom_serial),
+        (None, Some(ESP32_P4_BOOT), Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }))
+    );
+}
+
+/// **THE ESP32-P4 BOOTS AS ITS DOCUMENTS SAY**: the image at offset `0x2000`, its chip ID 18, the window at
+/// `0x4000_0000` for 64 MB, the HP L2MEM's 768 KB from `0x4FF0_0000`, and the codes an image's header gives
+/// the flash clock: `0xF` for 80 MHz, 0 for 40 MHz, 1 for 26 MHz and 2 for 20 MHz.
+#[test]
+fn the_p4_boots_as_its_documents_say() {
+    let boot = ESP32_P4_BOOT;
+    assert_eq!((boot.chip_id, boot.flash_offset, boot.elf_machine), (18, 0x2000, 243));
+    assert_eq!(boot.flash_window, Span { base: 0x4000_0000, len: 64 << 20 });
+    assert_eq!(boot.sram, Span { base: 0x4FF0_0000, len: 768 << 10 });
+    assert_eq!((boot.direct_boot, boot.first_stage), (None, None));
+    assert_eq!(
+        boot.flash_frequencies,
+        [
+            FlashFrequency { mhz: 80, code: 0xF },
+            FlashFrequency { mhz: 40, code: 0 },
+            FlashFrequency { mhz: 26, code: 1 },
+            FlashFrequency { mhz: 20, code: 2 }
+        ]
+    );
+}
+
+/// **THE ESP32-P4's IMAGE RAM IS RAM WHATEVER THE SIZE OF ITS L2 CACHE**: the cache takes at most 512 KB of
+/// the HP L2MEM (its manual, section 9.3.2), from the bottom on the revisions the row describes, and the
+/// image RAM starts past that. It ends where the ROM's stack begins, at `0x4FFB_AFC0`.
+#[test]
+fn the_p4s_image_ram_is_ram_whatever_the_size_of_its_l2_cache() {
+    const LARGEST_CACHE: u32 = 512 << 10;
+    let (sram, image_ram) = (ESP32_P4_BOOT.sram, ESP32_P4_BOOT.image_ram);
+    assert!(image_ram.base >= sram.base + LARGEST_CACHE);
+    assert_eq!(image_ram.base + image_ram.len, 0x4FFB_AFC0);
+}
+
+/// **THE ESP32-P4's TIMER GROUPS ARE CLOCKED AND RESET WHERE ITS MANUAL PUTS THE BITS**, in the HP clock and
+/// reset block from `0x500E_6000`: the registers' clocks in bits 21 and 22 of the word at `0x001C`, which
+/// the two groups share, the resets in bits 6 and 7 of the word at `0x00C4`, which they share too, and the
+/// watchdogs' clocks in bit 30 of the word at `0x0094` and bit 28 of the word at `0x0098` (Registers 12.8,
+/// 12.49, 12.38 and 12.39). The groups are at `0x500C_2000` and `0x500C_3000` and the RTC watchdog at
+/// `0x5011_6000` (Table 9.3-2).
+#[test]
+fn the_p4_timer_groups_are_clocked_and_reset_where_its_manual_puts_the_bits() {
+    const HP_CLKRST: u32 = 0x500E_6000;
+    let bits = |group: TimerGroup| [group.registers_clock, group.reset, group.watchdog_clock];
+    let at = |offset: u32, bit: u8| RegisterBit { register: HP_CLKRST + offset, bit };
+    let [first, second] = ESP32_P4_WATCHDOGS.timer_groups;
+    assert_eq!((first.base, bits(first)), (0x500C_2000, [at(0x1C, 21), at(0xC4, 6), at(0x94, 30)]));
+    assert_eq!((second.base, bits(second)), (0x500C_3000, [at(0x1C, 22), at(0xC4, 7), at(0x98, 28)]));
+    assert_eq!(ESP32_P4_WATCHDOGS.rtc, 0x5011_6000);
+}
+
+/// **THE ESP32-P4's HP HARTS IMPLEMENT F, Zcb, Zcmp AND Zcmt, AND Zba, Zbb, Zbc AND Zbs**: its datasheet's
+/// section 4.1.1.1 names the first four, and its manual's section 2.6.5 the whole of the bit-manipulation
+/// specification, version 1.0.0. The manual's `misa` (Register 2.6) does not set B, so the row cannot be
+/// checked against that bit, as another row is.
+#[test]
+fn the_p4s_harts_implement_f_the_zc_extensions_and_every_zb_extension() {
+    assert_eq!(
+        ESP32_P4.extensions,
+        Extensions { f: true, zcb: true, zcmp: true, zcmt: true, zba: true, zbb: true, zbc: true, zbs: true }
+    );
 }
 
 /// **THE ESP32-C6's TIMER GROUPS ARE CLOCKED AND RESET WHERE ITS MANUAL PUTS THE BITS**: in the PCR
@@ -357,7 +507,7 @@ fn the_s31_is_named_where_its_documents_and_its_part_put_its_facts() {
     assert_eq!(ESP32_S31.chain, [ChainTap { idcode: 0x0000_3C25, ir_len: 5 }, ChainTap { idcode: 0x0002_0C25, ir_len: 5 }]);
     assert_eq!(ESP32_S31.debug_tap, 1);
     assert_eq!((ESP32_S31.mac_low, ESP32_S31.mac_high), (EFUSE + 0x50, EFUSE + 0x54));
-    assert_eq!(ESP32_S31.revision, RevisionField { register: EFUSE + 0x5C, major: (22, 2), minor: (18, 4) });
+    assert_eq!(ESP32_S31.revision, RevisionField { register: EFUSE + 0x5C, major: &[(22, 2)], minor: (18, 4) });
     assert_eq!(ESP32_S31.revision.decode((1 << 22) | (3 << 18) | (1 << 17) | (1 << 24)), (1, 3));
     assert_eq!(ESP32_S31.reset_vector, 0x2F80_0000);
     assert_eq!(ESP32_S31.watchdogs, ESP32_S31_WATCHDOGS);
@@ -453,19 +603,17 @@ fn a_register_bit_is_one_bit_of_its_word() {
     assert!(RegisterBit { register: 0, bit: 31 }.is_set(0x8000_0000));
 }
 
-/// **A TIMER GROUP's THREE CONTROL BITS ARE THREE BITS OF THEIR WORDS**: each inside a word, and none
-/// two where they share a register, so that setting one never sets another.
+/// **TWO TIMER GROUPS' SIX CONTROL BITS ARE SIX BITS OF THEIR WORDS**: each inside a word, and no two the
+/// same one, in one group or across the two, so that setting one never sets another. Two groups can share
+/// a word, as the ESP32-P4's do.
 #[test]
-fn a_timer_groups_three_control_bits_are_three_bits_of_their_words() {
+fn two_timer_groups_six_control_bits_are_six_bits_of_their_words() {
     for chip in CHIPS {
-        for group in chip.watchdogs.timer_groups {
-            let bits = [group.registers_clock, group.reset, group.watchdog_clock];
-            for (index, bit) in bits.iter().enumerate() {
-                assert!(bit.bit < 32, "{}: bit {} of {:#010x}", chip.name, bit.bit, bit.register);
-                for other in &bits[index + 1..] {
-                    assert_ne!(bit, other, "{}: one bit named twice in the group at {:#010x}", chip.name, group.base);
-                }
-            }
+        let bits: Vec<RegisterBit> =
+            chip.watchdogs.timer_groups.iter().flat_map(|group| [group.registers_clock, group.reset, group.watchdog_clock]).collect();
+        for (index, bit) in bits.iter().enumerate() {
+            assert!(bit.bit < 32, "{}: bit {} of {:#010x}", chip.name, bit.bit, bit.register);
+            assert!(!bits[index + 1..].contains(bit), "{}: bit {} of {:#010x} is named twice", chip.name, bit.bit, bit.register);
         }
     }
 }

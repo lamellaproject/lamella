@@ -3,14 +3,14 @@
 //!
 //! [`build`] takes the program's linked ELF and one of two forms:
 //! - [`Form::InPlace`]: the program runs in place from a board's flash.
-//!   - On a chip whose ROM has a direct boot, the flash from the boot offset holds the direct-boot
-//!     word twice, then the program at its own place in the flash. The ROM maps the flash through the
+//!   - On a chip whose row gives the ROM's direct boot, the flash from the boot offset holds the
+//!     direct-boot word twice, then the program at its own place in it. The ROM maps the flash through the
 //!     cache and enters the program in place. It loads nothing into RAM, so the program's startup
 //!     copies its initialized data out of the flash itself. Each segment goes at its load address
 //!     (`p_paddr`) less the window's base.
-//!   - On a chip whose ROM has no direct boot, the image starts with a first stage, an image the ROM
-//!     loads, which maps the flash through the MMU as a direct boot does and enters the program. The
-//!     program follows at the place the chip's row gives it, in direct boot's shape.
+//!   - On a chip whose row gives a first stage, the image starts with it: an image the ROM loads, which
+//!     maps the flash through the MMU as a direct boot does and enters the program. The program follows
+//!     at the place the chip's row gives it, in direct boot's shape.
 //! - [`Form::RomLoaded`]: the image format the ROM loads into RAM: a header, an extended header,
 //!   each segment with its load address and length, the checksum, and an appended SHA-256. Every
 //!   segment must run where it is loaded, in the chip's RAM.
@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use lamella_elf::{ElfError, LoadSegment};
-use lamella_esp_chip::{Boot, EspChip, FirstStage, FlashFrequency};
+use lamella_esp_chip::{Boot, EspChip, FirstStage, FlashFrequency, Revisions};
 
 mod first_stage;
 
@@ -199,8 +199,8 @@ pub enum BuildError {
         /// The second's.
         second: u32,
     },
-    /// Nothing would start a program in place: the chip's ROM has no direct boot, and its row holds
-    /// no first stage.
+    /// The chip's row does not say what starts a program in place: it holds neither a direct boot nor a
+    /// first stage.
     NoInPlaceStart {
         /// The chip.
         chip: &'static str,
@@ -295,7 +295,7 @@ impl fmt::Display for BuildError {
             }
             BuildError::NoInPlaceStart { chip } => write!(
                 f,
-                "the chip table does not say how the {chip} starts a program in place: its ROM has no direct boot, and its row holds no first stage"
+                "the chip table does not say how the {chip} starts a program in place: its row holds neither a direct boot nor a first stage"
             ),
             BuildError::EntryNotWhereTheFirstStageEnters { entry, expected } => write!(
                 f,
@@ -360,8 +360,12 @@ pub fn build(chip: &EspChip, elf: &[u8], form: Form) -> Result<BootImage, BuildE
             }
             Ok(image)
         }
-        Checked::BehindTheFirstStage(stage, flash, code) => behind_the_first_stage(&boot, stage, elf, header.entry, flash, code),
-        Checked::RomLoaded(flash, frequency_code) => rom_loaded(&boot, elf, header.entry, flash, frequency_code),
+        Checked::BehindTheFirstStage(stage, flash, code) => {
+            behind_the_first_stage(&boot, stage, elf, header.entry, Header { revisions: chip.revisions, flash, frequency_code: code })
+        }
+        Checked::RomLoaded(flash, frequency_code) => {
+            rom_loaded(&boot, elf, header.entry, Header { revisions: chip.revisions, flash, frequency_code })
+        }
     }
 }
 
@@ -374,6 +378,17 @@ enum Checked {
     BehindTheFirstStage(FirstStage, FlashSettings, u8),
     /// An image the ROM loads, with the header's code for the flash clock asked for.
     RomLoaded(FlashSettings, u8),
+}
+
+/// What the header of an image the ROM loads says, beside where its segments go.
+#[derive(Clone, Copy)]
+struct Header {
+    /// The chip revisions the image runs on: the ones the chip's row describes.
+    revisions: Revisions,
+    /// How the ROM is to read the flash.
+    flash: FlashSettings,
+    /// The chip's code for the flash clock that `flash` asks for.
+    frequency_code: u8,
 }
 
 /// The code an image's header gives the flash clock `flash` asks for, from the chip's row.
@@ -459,8 +474,7 @@ fn behind_the_first_stage(
     stage: FirstStage,
     elf: &[u8],
     entry: u32,
-    flash: FlashSettings,
-    frequency_code: u8,
+    header: Header,
 ) -> Result<BootImage, BuildError> {
     let window = boot.flash_window;
     let start = window.base + stage.program_offset + 8;
@@ -487,12 +501,12 @@ fn behind_the_first_stage(
         return Err(BuildError::EntryOutsideTheImage { entry });
     }
     let end = spans.iter().map(|(address, len)| address - window.base + len).max().unwrap_or(0);
-    let flash_bytes = flash.size.bytes();
+    let flash_bytes = header.flash.size.bytes();
     if end > flash_bytes {
         return Err(BuildError::PastTheFlash { end, flash: flash_bytes });
     }
     let code = first_stage::code(boot, &stage, flash_bytes);
-    let first = rom_loaded_segments(boot, &[(stage.load_address, &code)], stage.load_address, flash, frequency_code)?;
+    let first = rom_loaded_segments(boot, &[(stage.load_address, &code)], stage.load_address, header)?;
     let room = stage.program_offset.saturating_sub(boot.flash_offset);
     let len = u32::try_from(first.len()).unwrap_or(u32::MAX);
     if len > room {
@@ -510,7 +524,7 @@ fn behind_the_first_stage(
     Ok(BootImage { flash_offset: boot.flash_offset, bytes, entry })
 }
 
-fn rom_loaded(boot: &Boot, elf: &[u8], entry: u32, flash: FlashSettings, frequency_code: u8) -> Result<BootImage, BuildError> {
+fn rom_loaded(boot: &Boot, elf: &[u8], entry: u32, header: Header) -> Result<BootImage, BuildError> {
     let segments = loads(elf)?;
     let mut parts = Vec::with_capacity(segments.len());
     for segment in &segments {
@@ -519,7 +533,7 @@ fn rom_loaded(boot: &Boot, elf: &[u8], entry: u32, flash: FlashSettings, frequen
         }
         parts.push((segment.address, segment.bytes));
     }
-    let bytes = rom_loaded_segments(boot, &parts, entry, flash, frequency_code)?;
+    let bytes = rom_loaded_segments(boot, &parts, entry, header)?;
     Ok(BootImage { flash_offset: boot.flash_offset, bytes, entry })
 }
 
@@ -529,8 +543,7 @@ fn rom_loaded_segments(
     boot: &Boot,
     segments: &[(u32, &[u8])],
     entry: u32,
-    flash: FlashSettings,
-    frequency_code: u8,
+    header: Header,
 ) -> Result<Vec<u8>, BuildError> {
     let mut spans = Vec::with_capacity(segments.len());
     for (address, data) in segments {
@@ -549,13 +562,15 @@ fn rom_loaded_segments(
         return Err(BuildError::EntryOutsideTheImage { entry });
     }
 
+    let Header { revisions, flash, frequency_code } = header;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&[MAGIC, count, flash.mode as u8, ((flash.size as u8) << 4) | frequency_code]);
     bytes.extend_from_slice(&entry.to_le_bytes());
     bytes.extend_from_slice(&[WP_PIN_DISABLED, 0, 0, 0]);
     bytes.extend_from_slice(&boot.chip_id.to_le_bytes());
-    bytes.extend_from_slice(&[0, 0, 0]);
-    bytes.extend_from_slice(&boot.max_revision_full.to_le_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&revisions.first.to_le_bytes());
+    bytes.extend_from_slice(&revisions.last.to_le_bytes());
     bytes.extend_from_slice(&[0, 0, 0, 0, 1]);
     let mut checksum = CHECKSUM_SEED;
     for ((address, data), (_, len)) in segments.iter().zip(&spans) {

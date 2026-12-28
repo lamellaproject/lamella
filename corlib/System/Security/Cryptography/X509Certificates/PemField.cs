@@ -187,7 +187,7 @@ namespace System.Security.Cryptography.X509Certificates
             if (!Read(der, at, end, 0x30, tlv)) return null;
             if (!Read(der, tlv[0], tlv[0] + tlv[1], 0x06, tlv) || tlv[1] == 0) return null;
             byte[] oid = new byte[tlv[1]];
-            Array.Copy(der, tlv[0], oid, 0, tlv[1]);
+            Array.CopyAsStored(der, tlv[0], oid, 0, tlv[1]);
             return oid;
         }
 

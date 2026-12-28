@@ -31,6 +31,8 @@ use crate::riscv32;
 #[cfg(feature = "wasm")]
 use crate::wasm;
 
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+mod array_conversions;
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
 mod caught_exception;
 mod delegates;
@@ -41,6 +43,10 @@ mod gc;
 mod generic_share;
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
 pub(crate) mod reflection;
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+mod type_names;
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+use type_names::{LibraryReferences, TypeNames};
 mod value_equals;
 
 #[cfg(feature = "linked")]
@@ -498,8 +504,7 @@ impl core::fmt::Display for BuildError {
             #[cfg(feature = "linked")]
             BuildError::UnlowerableMethodReached { method, reason, total } => write!(
                 f,
-                "the program can reach the library method `{method}`, whose body this build could \
-                 not produce ({reason}){}",
+                "the program can reach the method `{method}`, whose body this build could not produce ({reason}){}",
                 AndOthers(*total),
             ),
             #[cfg(feature = "linked")]
@@ -773,12 +778,6 @@ fn rows_of_hidden_types(own: &Assembly<'_>, libraries: &[Assembly<'_>]) -> Vec<V
     }
     hidden.iter_mut().for_each(|rows| rows.sort_unstable());
     hidden
-}
-
-/// Each of `assemblies` with its rows of `hidden` ([`rows_of_hidden_types`]).
-#[cfg(any(feature = "arm32", feature = "riscv32"))]
-fn naming_hidden<'a>(assemblies: &[Assembly<'a>], hidden: &'a [Vec<u32>]) -> Vec<Assembly<'a>> {
-    assemblies.iter().zip(hidden).map(|(assembly, rows)| assembly.naming_hidden(rows)).collect()
 }
 
 /// The rows of the types of `program` that it has to tell from a type of `references` with the same full name, in order: for
@@ -2334,17 +2333,10 @@ fn reachable_objects(
         build_library_object_deferring(corlib, &[], wide)?;
     deferred.extend(corlib_deferred);
     let mut objects = alloc::vec![read(program_object)?, read(&corlib_object)?];
-    let assemblies: Vec<Assembly> = libraries
-        .iter()
-        .map(|bytes| read_library(bytes))
-        .collect::<Result<_, _>>()?;
-    for (library, assembly) in libraries.iter().zip(&assemblies) {
-        let mut references: Vec<&[u8]> = alloc::vec![corlib];
-        references.extend(
-            Assembly::referenced_assemblies(assembly, &assemblies)
-                .into_iter()
-                .map(|position| libraries[position]),
-        );
+    for (index, library) in libraries.iter().enumerate() {
+        let mut references = alloc::vec![corlib];
+        references.extend_from_slice(&libraries[..index]);
+        references.extend_from_slice(&libraries[index + 1..]);
         let (object, library_deferred, library_edges) =
             build_library_object_deferring(library, &references, wide)?;
         objects.push(read(&object)?);
@@ -3869,7 +3861,7 @@ impl MethodSources {
         let mut locals: Vec<Vec<crate::debugmap::LocalSlot>> = alloc::vec![Vec::new(); count];
         let mut params: Vec<Vec<crate::debugmap::LocalSlot>> = alloc::vec![Vec::new(); count];
         for type_def in assembly.type_defs() {
-            let type_name = type_def.name().map_or("", |n| n.name);
+            let type_name = assembly.type_full_name(type_def.token()).unwrap_or_default();
             for method in type_def.methods() {
                 if let Some(slot) = display.get_mut(method.rid() as usize) {
                     *slot = alloc::format!("{type_name}.{}", method.name().unwrap_or("?"));
@@ -4325,9 +4317,10 @@ fn build_program_object(
         .iter()
         .map(|lib| read_library(lib))
         .collect::<Result<_, _>>()?;
-    let hidden = rows_of_hidden_types(&assembly, &library_assemblies);
-    let (assembly, library_assemblies) = (assembly.naming_hidden(&hidden[0]), naming_hidden(&library_assemblies, &hidden[1..]));
+    let names = TypeNames::for_program(&assembly, reference.as_ref(), &library_assemblies);
+    let (assembly, library_assemblies) = names.apply(assembly, &library_assemblies);
     let references: Vec<&Assembly> = reference.iter().chain(library_assemblies.iter()).collect();
+    names.check_tables(&assembly, &references)?;
     let known_names = rows_of_known_names(&assembly, &references);
     let assembly = assembly.telling_apart(ToldApart::Rows(&known_names));
     let qualifiers = arm32::DescQualifiers {
@@ -4600,7 +4593,7 @@ fn point_referenced_enums_at_their_owner(
         if crate::resolver::enum_underlying(owner, own_token, &[], &target).is_none() {
             continue;
         }
-        if enum_members(&type_def).is_empty() {
+        if enum_members(&type_def).is_empty() && !enum_numeric_fallback(&type_def) {
             continue;
         }
         let Some(slot) = resolver.reference_nullary_vtable_slot(meta.handle, "ToString") else {
@@ -4746,10 +4739,8 @@ fn append_reference_descriptors(
 /// their own -- but a body placed at a guessed index would be a wrong method under a right name, and a
 /// test that only reads the printed string would pass on it.
 ///
-/// SCOPE, stated because each limit shows up as a printed answer rather than an error:
-/// - ENUMS THIS ASSEMBLY DECLARES. A referenced assembly's enum (`DayOfWeek`) reaches its consumer as
-///   a descriptor whose slots are EXTERNS into the owner -- naming a per-enum export there is its own
-///   change, and this one does not pretend to it.
+/// - A referenced enum uses its owner's implementation through
+///   [`point_referenced_enums_at_their_owner`].
 /// - THE NUMERIC FALLBACK is emitted only where an unmatched value renders EXACTLY as a signed 32-bit
 ///   decimal, which is every underlying type but `uint`, `long` and `ulong` ([`enum_numeric_fallback`]).
 ///   Those three keep the type name for an unmatched value -- what a non-overriding type answers with
@@ -4771,9 +4762,6 @@ fn append_enum_to_string(
             continue;
         };
         let members = enum_members(&type_def);
-        if members.is_empty() {
-            continue;
-        }
         let Some(meta) = descriptors
             .iter_mut()
             .find(|d| d.handle == TypeHandle(token.0))
@@ -4786,14 +4774,21 @@ fn append_enum_to_string(
         let Some(entry) = meta.vtable.get_mut(slot) else {
             continue;
         };
-        let fallback = enum_numeric_fallback(&type_def, underlying);
+        let storage = enum_storage(&type_def);
+        let fallback = enum_numeric_fallback(&type_def);
         let flags = underlying == MirType::I32
             && assembly.has_attribute(token, "System", "FlagsAttribute");
         let index = funcs.len() as u32;
-        funcs.push(if flags {
-            enum_flags_to_string_body(&members, fallback)
+        funcs.push(if members.is_empty() {
+            // With no constants every value takes the numeric fallback, even for [Flags].
+            if !fallback {
+                continue;
+            }
+            enum_number_body(storage)
+        } else if flags {
+            enum_flags_to_string_body(&members, storage, fallback)
         } else {
-            enum_to_string_body(&members, underlying, fallback)
+            enum_to_string_body(&members, underlying, storage, fallback)
         });
         *entry = crate::resolver::VtableEntry::Func(index);
         names.push(enum_tostring_symbol(prefix, token.0));
@@ -4893,6 +4888,21 @@ fn enum_members(type_def: &lamella_metadata::TypeDef) -> Vec<(alloc::string::Str
     members
 }
 
+/// The width of an enum in memory and whether it has a sign, for every type under an enum that fits a register. The instance
+/// field gives that type, even when the enum has no named constants (ECMA-335 II.14.3).
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn enum_storage(type_def: &lamella_metadata::TypeDef) -> Option<(u32, bool)> {
+    Some(match type_def.fields().find(|field| !field.is_static())?.signature()? {
+        SigType::I1 => (1, true),
+        SigType::U1 | SigType::Boolean => (1, false),
+        SigType::I2 => (2, true),
+        SigType::U2 | SigType::Char => (2, false),
+        SigType::I4 => (4, true),
+        SigType::U4 => (4, false),
+        _ => return None,
+    })
+}
+
 /// Whether an UNMATCHED value of this enum renders exactly as a signed 32-bit decimal -- the only
 /// integer formatting the backend can emit inline ([`Inst::IntToString`]).
 ///
@@ -4903,17 +4913,32 @@ fn enum_members(type_def: &lamella_metadata::TypeDef) -> Vec<(alloc::string::Str
 /// already answers with, rather than a number that is right for most values and silently wrong for
 /// the rest.
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
-fn enum_numeric_fallback(type_def: &lamella_metadata::TypeDef, underlying: MirType) -> bool {
-    if underlying != MirType::I32 {
-        return false;
+fn enum_numeric_fallback(type_def: &lamella_metadata::TypeDef) -> bool {
+    !matches!(enum_storage(type_def), None | Some((4, false)))
+}
+
+/// Reads the value of the enum in the box `object`. `Array.GetValue` fills no more of a box than the element has, so the
+/// bytes past a short value say nothing: it is read at its own width, and extended as its type says (ECMA-335 I.12.1.2).
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn boxed_enum_value(mb: &mut MirBuilder, object: ValueId, underlying: MirType, storage: Option<(u32, bool)>) -> ValueId {
+    match storage {
+        Some((width, signed)) if width < 4 => {
+            let address = mb.emit(MirType::I32, Inst::Convert { value: object, kind: ConvKind::RefToInt });
+            mb.emit(MirType::I32, Inst::Load { address, width, signed })
+        }
+        _ => mb.emit(underlying, Inst::FieldLoad { base: object, offset: 0 }),
     }
-    !matches!(
-        type_def
-            .fields()
-            .find(|field| !field.is_static())
-            .and_then(|field| field.signature()),
-        Some(SigType::U4)
-    )
+}
+
+/// `ToString()` of an enum with no named constants: the number.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+fn enum_number_body(storage: Option<(u32, bool)>) -> Function {
+    let (mut mb, params) = MirBuilder::new(&[MirType::ObjectRef]);
+    mb.at(0);
+    let value = boxed_enum_value(&mut mb, params[0], MirType::I32, storage);
+    let text = mb.emit(MirType::ObjectRef, Inst::IntToString { value });
+    mb.ret(text);
+    mb.finish(Some(MirType::ObjectRef))
 }
 
 /// The MIR for one enum's `ToString()`: read the boxed payload, compare it against each member's
@@ -4931,6 +4956,7 @@ fn enum_numeric_fallback(type_def: &lamella_metadata::TypeDef, underlying: MirTy
 fn enum_to_string_body(
     members: &[(alloc::string::String, i64)],
     underlying: MirType,
+    storage: Option<(u32, bool)>,
     numeric: bool,
 ) -> Function {
     let objt = MirType::ObjectRef;
@@ -4941,13 +4967,7 @@ fn enum_to_string_body(
     let none = mb.block();
 
     mb.at(0);
-    let value = mb.emit(
-        underlying,
-        Inst::FieldLoad {
-            base: object,
-            offset: 0,
-        },
-    );
+    let value = boxed_enum_value(&mut mb, object, underlying, storage);
     for (index, (_, constant)) in members.iter().enumerate() {
         if index > 0 {
             mb.at(tests[index - 1]);
@@ -5013,7 +5033,11 @@ fn enum_to_string_body(
 /// decomposition needs `And`/`Sub` on the payload, and this build has no proof those lower on both
 /// backends at 64 bits -- an untested arm here would trade a wrong string for a refused BUILD.
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
-fn enum_flags_to_string_body(members: &[(alloc::string::String, i64)], numeric: bool) -> Function {
+fn enum_flags_to_string_body(
+    members: &[(alloc::string::String, i64)],
+    storage: Option<(u32, bool)>,
+    numeric: bool,
+) -> Function {
     let i32t = MirType::I32;
     let objt = MirType::ObjectRef;
     let mut ordered: Vec<&(alloc::string::String, i64)> = members.iter().collect();
@@ -5044,13 +5068,7 @@ fn enum_flags_to_string_body(members: &[(alloc::string::String, i64)], numeric: 
     let first_step = steps.first().copied().unwrap_or(done);
 
     mb.at(0);
-    let value = mb.emit(
-        i32t,
-        Inst::FieldLoad {
-            base: object,
-            offset: 0,
-        },
-    );
+    let value = boxed_enum_value(&mut mb, object, i32t, storage);
     let zero = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: 0 });
     let empty = mb.emit(
         objt,
@@ -5393,9 +5411,10 @@ fn build_object_riscv_inner(
         .iter()
         .map(|bytes| read_library(bytes))
         .collect::<Result<_, _>>()?;
-    let hidden = rows_of_hidden_types(&assembly, &reference_assemblies);
-    let (assembly, reference_assemblies) = (assembly.naming_hidden(&hidden[0]), naming_hidden(&reference_assemblies, &hidden[1..]));
+    let names = TypeNames::for_program(&assembly, None, &reference_assemblies);
+    let (assembly, reference_assemblies) = names.apply(assembly, &reference_assemblies);
     let references: Vec<&Assembly> = reference_assemblies.iter().collect();
+    names.check_tables(&assembly, &references)?;
     let known_names = rows_of_known_names(&assembly, &references);
     let assembly = assembly.telling_apart(ToldApart::Rows(&known_names));
     let entry = find_main(&assembly).ok_or(BuildError::NoEntryPoint)?;
@@ -5590,7 +5609,7 @@ pub fn lower_monomorphized_body<'a>(
     let returns = cil::Returns::declared_in(signature.as_ref(), &layout_arguments, &[], |sig| {
         substituted(sig).ok_or_else(|| gap(MonoGap::UnsubstitutedSlot))
     })?;
-    let Some(cil_body) = method.body() else {
+    let Some(mut cil_body) = method.body() else {
         if method.is_runtime_impl()
             && method.name() == Some("Invoke")
             && owner_assembly.method_def_owner(method.token()).is_some_and(|ty| ty.is_delegate())
@@ -5605,6 +5624,7 @@ pub fn lower_monomorphized_body<'a>(
         }
         return Err(gap(MonoGap::NoDefinitionBody));
     };
+    definitions.mark_calls_as_stored(&method, &mut cil_body);
     let mut local_types = Vec::new();
     for local in &method.local_variables() {
         local_types.push(
@@ -5992,7 +6012,8 @@ pub fn lower_monomorphized_method_body<'a>(
     let method = owner_assembly
         .method(body.rid)
         .ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
-    let cil_body = method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
+    let mut cil_body = method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
+    definitions.mark_calls_as_stored(&method, &mut cil_body);
     if rebased.is_some() {
         if let Some(argument) = body
             .type_arguments
@@ -6220,9 +6241,9 @@ fn lower_reachable<'a>(
         *seen = true;
         let func = match plan.bodies().iter().find(|body| body.index == rid) {
             Some(body) if body.declaration_only => deferred_trap_body(),
-            Some(body) => lower_monomorphized_body(assembly, &resolver, body)?,
+            Some(body) => trap_if_only_for_a_library(&plan, rid, lower_monomorphized_body(assembly, &resolver, body))?,
             None => match plan.method_bodies().iter().find(|body| body.index == rid) {
-                Some(body) => lower_monomorphized_method_body(assembly, &resolver, body)?,
+                Some(body) => trap_if_only_for_a_library(&plan, rid, lower_monomorphized_method_body(assembly, &resolver, body))?,
                 None => match thunk_indices.iter().position(|(_, index)| *index == rid) {
                     Some(i) => {
                         let (_, cctor, flag_slot) = type_inits[i];
@@ -6349,7 +6370,7 @@ fn lower_one_reachable(
                 return gc::required_body(assembly, resolver.references(), &owner, &method, &signature)
                     .map(Some);
             }
-            let Some(body) = method.body() else {
+            let Some(mut body) = method.body() else {
                 return delegate_invoke_synthesis(
                     assembly,
                     resolver.references(),
@@ -6368,6 +6389,7 @@ fn lower_one_reachable(
             }) {
                 return Ok(Some(deferred_trap_body()));
             }
+            resolver.mark_calls_as_stored(&method, &mut body);
             let mut arg_types = Vec::new();
             if let Some(sig) = &signature {
                 if sig.has_this {
@@ -6419,7 +6441,7 @@ fn lower_one_reachable(
 /// reports both kinds of failure and traps on entry to any method whose CIL did not lower.
 #[cfg(feature = "riscv32")]
 pub fn build_library_object_riscv(cil: &[u8]) -> Result<Vec<u8>, BuildError> {
-    build_library_object_riscv_inner(cil, &[]).map(|(bytes, _, _)| bytes)
+    build_library_object_riscv_inner(cil, LibraryReferences::Own(&[])).map(|(bytes, _, _)| bytes)
 }
 
 /// As [`build_library_object_riscv`], but with the library's OWN references (its corlib, a
@@ -6432,34 +6454,35 @@ pub fn build_library_object_riscv_with_references(
     cil: &[u8],
     references: &[&[u8]],
 ) -> Result<Vec<u8>, BuildError> {
-    build_library_object_riscv_inner(cil, references).map(|(bytes, _, _)| bytes)
+    build_library_object_riscv_inner(cil, LibraryReferences::Own(references)).map(|(bytes, _, _)| bytes)
 }
 
 /// As [`build_library_object_riscv_with_references`], and also the library's own calls into its
 /// silent seams, each keyed by the symbol the object defines its caller under: what a program's
 /// build asks of them once it knows what the program reaches
-/// ([`refuse_reached_silent_seam_edges`]). The object is the same, byte for byte.
+/// ([`refuse_reached_silent_seam_edges`]). For a link, supply the core library first,
+/// then all other libraries in link order. Only dependencies receive ordinals.
 #[cfg(feature = "riscv32")]
 pub fn build_library_object_riscv_with_seam_edges(
     cil: &[u8],
     references: &[&[u8]],
 ) -> Result<(Vec<u8>, Vec<LibrarySeamEdge>), BuildError> {
-    build_library_object_riscv_inner(cil, references).map(|(bytes, _, edges)| (bytes, edges))
+    build_library_object_riscv_inner(cil, LibraryReferences::Link(references)).map(|(bytes, _, edges)| (bytes, edges))
 }
 
 #[cfg(feature = "riscv32")]
 fn build_library_object_riscv_inner(
     cil: &[u8],
-    reference_cils: &[&[u8]],
+    inputs: LibraryReferences<'_>,
 ) -> Result<(Vec<u8>, LibraryBuildReport, Vec<LibrarySeamEdge>), BuildError> {
     let assembly = read_library(cil)?;
-    let reference_assemblies: Vec<Assembly> = reference_cils
-        .iter()
-        .map(|bytes| read_library(bytes))
-        .collect::<Result<_, _>>()?;
-    let hidden = rows_of_hidden_types(&assembly, &reference_assemblies);
-    let (assembly, reference_assemblies) = (assembly.naming_hidden(&hidden[0]), naming_hidden(&reference_assemblies, &hidden[1..]));
+    let available = inputs.read()?;
+    let names = TypeNames::for_library(&assembly, &available);
+    let (assembly, available) = names.apply(assembly, &available);
+    let (reference_assemblies, images) = inputs.select(assembly, available);
+    let reference_cils = images.as_slice();
     let references: Vec<&Assembly> = reference_assemblies.iter().collect();
+    names.check_tables(&assembly, &references)?;
     // The library has no entry point. Keep every failure for the report.
     let (mut funcs, _maps, fails, seams, duplicates, thunks, plan) =
         lower_assembly_seams(&assembly, None, &references, MonomorphizedFailure::Refuse, BuildKind::Release, false, true, false)?;
@@ -6566,7 +6589,7 @@ fn build_library_object_riscv_inner(
 pub fn build_library_object_riscv_report(
     cil: &[u8],
 ) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
-    build_library_object_riscv_inner(cil, &[]).map(|(bytes, report, _)| (bytes, report))
+    build_library_object_riscv_inner(cil, LibraryReferences::Own(&[])).map(|(bytes, report, _)| (bytes, report))
 }
 
 /// As [`build_library_object_riscv_report`], with the library's OWN references attached.
@@ -6575,7 +6598,7 @@ pub fn build_library_object_riscv_report_with_references(
     cil: &[u8],
     references: &[&[u8]],
 ) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
-    build_library_object_riscv_inner(cil, references).map(|(bytes, report, _)| (bytes, report))
+    build_library_object_riscv_inner(cil, LibraryReferences::Own(references)).map(|(bytes, report, _)| (bytes, report))
 }
 
 /// AOT-lowers a whole assembly as a LINKABLE LIBRARY object (a corlib, a helper library): every public
@@ -6629,15 +6652,16 @@ pub fn build_library_object_with_references(
 
 /// As [`build_library_object_with_references`], and also the library's own calls into its silent
 /// seams, each keyed by the symbol the object defines its caller under: what a program's build asks
-/// of them once it knows what the program reaches ([`refuse_reached_silent_seam_edges`]). The object
-/// is the same, byte for byte.
+/// of them once it knows what the program reaches ([`refuse_reached_silent_seam_edges`]).
+/// For a link, supply the core library first, then all other libraries in link
+/// order. Only dependencies receive ordinals.
 #[cfg(feature = "arm32")]
 pub fn build_library_object_with_seam_edges(
     cil: &[u8],
     references: &[&[u8]],
     wide: bool,
 ) -> Result<(Vec<u8>, Vec<LibrarySeamEdge>), BuildError> {
-    build_library_object_core(cil, references, wide, false).map(|(bytes, _, _, edges)| (bytes, edges))
+    build_library_object_core(cil, LibraryReferences::Link(references), wide, false).map(|(bytes, _, _, edges)| (bytes, edges))
 }
 
 /// One entry of a [`LibraryBuildReport`]: the METHOD_DEF rid, the method's readable name
@@ -6784,7 +6808,7 @@ fn build_library_object_inner(
     references: &[&[u8]],
     wide: bool,
 ) -> Result<(Vec<u8>, LibraryBuildReport), BuildError> {
-    build_library_object_core(cil, references, wide, false)
+    build_library_object_core(cil, LibraryReferences::Own(references), wide, false)
         .map(|(bytes, report, _, _)| (bytes, report))
 }
 
@@ -6804,7 +6828,7 @@ fn build_library_object_deferring(
     references: &[&[u8]],
     wide: bool,
 ) -> Result<(Vec<u8>, Vec<DeferredBody>, Vec<LibrarySeamEdge>), BuildError> {
-    build_library_object_core(cil, references, wide, true)
+    build_library_object_core(cil, LibraryReferences::Link(references), wide, true)
         .map(|(bytes, _, deferred, seam_edges)| (bytes, deferred, seam_edges))
 }
 
@@ -6832,19 +6856,19 @@ struct DeferredBody {
 #[cfg(feature = "arm32")]
 fn build_library_object_core(
     cil: &[u8],
-    references: &[&[u8]],
+    inputs: LibraryReferences<'_>,
     wide: bool,
     defer: bool,
 ) -> Result<(Vec<u8>, LibraryBuildReport, Vec<DeferredBody>, Vec<LibrarySeamEdge>), BuildError> {
     let assembly = read_library(cil)?;
-    let reference_assemblies: Vec<Assembly> = references
-        .iter()
-        .map(|bytes| read_library(bytes))
-        .collect::<Result<_, _>>()?;
-    let hidden = rows_of_hidden_types(&assembly, &reference_assemblies);
-    let (assembly, reference_assemblies) = (assembly.naming_hidden(&hidden[0]), naming_hidden(&reference_assemblies, &hidden[1..]));
+    let available = inputs.read()?;
+    let names = TypeNames::for_library(&assembly, &available);
+    let (assembly, available) = names.apply(assembly, &available);
+    let (reference_assemblies, images) = inputs.select(assembly, available);
+    let references = images.as_slice();
     // The library has no entry point. Keep every failure for the report.
     let reference_list: Vec<&Assembly> = reference_assemblies.iter().collect();
+    names.check_tables(&assembly, &reference_list)?;
     let mut monomorphized = Vec::new();
     let monomorphized_failure = if defer {
         MonomorphizedFailure::Defer(&mut monomorphized)
@@ -7386,21 +7410,14 @@ fn method_display_names(
 ) -> Vec<Option<alloc::string::String>> {
     let mut names: Vec<Option<alloc::string::String>> = vec![None; count];
     for type_def in assembly.type_defs() {
-        let Some(type_name) = type_def.name() else {
+        let Some(type_name) = assembly.type_full_name(type_def.token()) else {
             continue;
         };
         for method in type_def.methods() {
             let rid = method.rid() as usize;
             let method_name = method.name().unwrap_or("?");
             if let Some(slot) = names.get_mut(rid) {
-                *slot = Some(if type_name.namespace.is_empty() {
-                    alloc::format!("{}::{}", type_name.name, method_name)
-                } else {
-                    alloc::format!(
-                        "{}.{}::{}",
-                        type_name.namespace, type_name.name, method_name
-                    )
-                });
+                *slot = Some(alloc::format!("{type_name}::{method_name}"));
             }
         }
     }
@@ -10866,6 +10883,13 @@ fn synthesized_seam_body<'a>(
             ));
         }
     }
+    // StartThread supplies the code address of ThreadEntry and its managed
+    // argument. GetCurrentThread reads that same argument from the running slot.
+    if (type_name.namespace, type_name.name) == ("System.Threading", "Thread")
+        && method.name() == Some("GetCurrentThread")
+    {
+        return SeamEmission::Synthesized(thread_current_body());
+    }
     if (type_name.namespace, type_name.name) == ("System.Threading", "Thread")
         && method.name() == Some("StartThread")
     {
@@ -11263,6 +11287,27 @@ impl MonomorphizedFailure<'_> {
         deferred.push((index, alloc::format!("{instantiation}::{name}"), reason));
         Ok(deferred_trap_body())
     }
+
+    /// Records that `method`, the row at `index`, is a trap, and `reason` why, for a build that asks the link afterwards whether the image keeps it.
+    fn defer(&mut self, index: u32, method: &str, reason: &str) {
+        if let Self::Defer(deferred) = self {
+            deferred.push((index, method.into(), reason.into()));
+        }
+    }
+}
+
+/// `lowered`, the body at `index` of `plan`, or a trap where it did not lower and only a library's call can reach it
+/// ([`MonoPlan::only_for_a_library`](crate::generics::MonoPlan::only_for_a_library)). A program whose classes override a library's generic method is
+/// built for all that the library calls the method with, also where the program never does what would lead to such a call.
+fn trap_if_only_for_a_library(
+    plan: &crate::generics::MonoPlan,
+    index: u32,
+    lowered: Result<Function, BuildError>,
+) -> Result<Function, BuildError> {
+    match lowered {
+        Err(_) if plan.only_for_a_library(index) => Ok(deferred_trap_body()),
+        lowered => lowered,
+    }
 }
 
 /// Like [`lower_assembly_debug`], this reports methods whose CIL did not lower. It also reports
@@ -11286,6 +11331,7 @@ fn lower_assembly_seams<'a>(
     let mut max_rid = entry.unwrap_or(0);
     let generic_types = assembly.type_parameter_names();
     let generic_methods = assembly.method_type_parameter_names();
+    let mut open_virtuals = Vec::new();
     for type_def in assembly.type_defs() {
         let type_name = type_def.name();
         let delegate = type_def.is_delegate();
@@ -11294,6 +11340,9 @@ fn lower_assembly_seams<'a>(
             let rid = method.rid();
             max_rid = max_rid.max(rid);
             if open_generic || generic_methods.contains_key(&rid) {
+                if method.is_virtual() && generic_methods.contains_key(&rid) {
+                    open_virtuals.push(rid);
+                }
                 continue;
             }
             methods.push((rid, method, type_name, delegate, type_def.is_value_type()));
@@ -11322,6 +11371,11 @@ fn lower_assembly_seams<'a>(
             void_exit_status(assembly, references, entry_rid),
         );
     }
+    // The row of a virtual generic method has a place in its type's table, and no code, because it has no type for its parameters. A call names the
+    // type arguments and finds the body for them. Where a table has no such body, the row stands in its place, and must not return as if it had run.
+    for rid in open_virtuals {
+        bodies.write(rid, deferred_trap_body());
+    }
     let thunk_indices: Vec<(u32, u32)> = type_inits
         .iter()
         .enumerate()
@@ -11347,7 +11401,7 @@ fn lower_assembly_seams<'a>(
             bodies.write(*rid, gc::required_body(assembly, references, owner, method, &signature)?);
             continue;
         }
-        let Some(body) = method.body() else {
+        let Some(mut body) = method.body() else {
             if let Some(func) = delegate_invoke_synthesis(
                 assembly,
                 resolver.references(),
@@ -11368,6 +11422,16 @@ fn lower_assembly_seams<'a>(
             )
         }) {
             bodies.write(*rid, deferred_trap_body());
+            continue;
+        }
+        if assembly.is_core_library()
+            && cil::CallResolver::carries_exception_objects(&resolver)
+            && let Some(mut func) =
+                type_name.as_ref().and_then(|owner| array_conversions::body_in_place_of_its_own(owner, method.name()))
+        {
+            materialize_seam_exceptions(&resolver, &mut func, false)
+                .map_err(|error| lower_cil_error(assembly, *rid, error))?;
+            bodies.write(*rid, func);
             continue;
         }
         let folded = type_name.as_ref().is_some_and(|name| {
@@ -11414,6 +11478,7 @@ fn lower_assembly_seams<'a>(
                 }
             }
         }
+        resolver.mark_calls_as_stored(method, &mut body);
         let mut arg_types = Vec::new();
         if let Some(sig) = &signature {
             if sig.has_this {
@@ -11468,9 +11533,11 @@ fn lower_assembly_seams<'a>(
         } else {
             match lower_monomorphized_body(assembly, &resolver, body) {
                 Ok(func) => func,
-                Err(error) => {
-                    monomorphized.absorb(body.index, &body.instantiation, &body.name, error)?
-                }
+                Err(error) => trap_if_only_for_a_library(
+                    &plan,
+                    body.index,
+                    monomorphized.absorb(body.index, &body.instantiation, &body.name, error),
+                )?,
             }
         };
         bodies.write(body.index, func);
@@ -11478,9 +11545,21 @@ fn lower_assembly_seams<'a>(
     for body in plan.method_bodies() {
         let func = match lower_monomorphized_method_body(assembly, &resolver, body) {
             Ok(func) => func,
-            Err(error) => monomorphized.absorb(body.index, &body.instantiation, &body.name, error)?,
+            Err(error) => trap_if_only_for_a_library(
+                &plan,
+                body.index,
+                monomorphized.absorb(body.index, &body.instantiation, &body.name, error),
+            )?,
         };
         bodies.write(body.index, func);
+    }
+    for answer in plan.unwritten_answers() {
+        monomorphized.defer(answer.rid, &answer.method, &alloc::format!(
+            "the library `{}` calls `{}`, and this program does not name a type in that call, or has another type of that name. Name the library's type \
+             in the program, as the type of a field for example, or rename the program's",
+            answer.library,
+            crate::generics::csharp_spelling(&answer.called),
+        ));
     }
     for (i, (_, cctor, flag_slot)) in type_inits.iter().enumerate() {
         bodies.write(
@@ -12861,12 +12940,11 @@ fn array_element_address_by_width(
 /// length)` -- the bulk element move behind `Array.Copy`, and the reason a copy is one operation instead
 /// of one boxed read and one unboxed write per element.
 ///
-/// Arrays with the same descriptor can copy the bytes directly. Pointer arrays
-/// can also do so when their referents share a copy class. An incompatible
-/// pointer pair raises ArrayTypeMismatchException even for an empty range.
-/// Returning false sends the caller through the checked element loop for
-/// covariant stores and widening conversions. That loop requires boxing, so
-/// it cannot copy pointers.
+/// Arrays with the same descriptor can copy the bytes directly, and so can two arrays
+/// of integers, enums or pointers whose elements share a copy class.
+/// Returning false sends the caller through the checked element loop for boxing and
+/// covariant stores. A pair that has to be converted, or that .NET refuses, has met
+/// [`array_conversions::copy`] before.
 ///
 /// OVERLAP is handled rather than declined, because the contract says the range moves "as if through a
 /// temporary" and the only source of overlap is one array copied onto itself. `CopyBlock` is a FORWARD
@@ -12912,49 +12990,30 @@ pub fn array_copy_core_body() -> Function {
     );
     mb.branch(same_type, accept, paired);
 
+    // Elements of two types that differ only in the sign of an integer, or in the enum that names it, are copied as
+    // they are. Such arrays can also be cast to one another (ECMA-335 III.4.3), so a call can reach this with
+    // arrays of two types where its arguments have one. The class word tells such types. In an array of an
+    // interface the same word is the interface's tag, so both arrays have to hold values.
     mb.at(paired);
-    let kind_at = |mb: &mut MirBuilder, desc: ValueId| {
-        let four = mb.emit(i32t, c(4));
-        let slot = mb.emit(i32t, Inst::Binary { op: BinOp::Add, lhs: desc, rhs: four });
-        mb.emit(i32t, Inst::Load { address: slot, width: 4, signed: false })
+    let word = |descriptor, offset| Inst::DescriptorWord { descriptor, offset };
+    let zero = mb.emit(i32t, c(i64::from(ELEMENT_KIND_REFERENCE)));
+    let holds_values = |mb: &mut MirBuilder, desc| {
+        let kind = mb.emit(i32t, word(desc, 4));
+        mb.emit(i32t, Inst::Compare { op: CmpOp::Ne, lhs: kind, rhs: zero })
     };
-    let src_kind = kind_at(&mut mb, src_desc);
-    let dst_kind = kind_at(&mut mb, dst_desc);
-    let pointers = either_pointer_element(&mut mb, src_kind, dst_kind);
-    let compare_pointers = mb.block();
-    let ordinary = mb.block();
-    let refuse = mb.block();
-    mb.branch(pointers, compare_pointers, ordinary);
+    let src_values = holds_values(&mut mb, src_desc);
+    let dst_values = holds_values(&mut mb, dst_desc);
+    let values = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: src_values, rhs: dst_values });
+    let classes = mb.block();
+    mb.branch(values, classes, decline);
 
-    mb.at(compare_pointers);
-    let class = |descriptor| Inst::DescriptorWord {
-        descriptor, offset: crate::resolver::ARRAY_CAST_CLASS_OFFSET,
-    };
-    let src_class = mb.emit(i32t, class(src_desc));
-    let dst_class = mb.emit(i32t, class(dst_desc));
-    let zero = mb.emit(i32t, c(0));
+    mb.at(classes);
+    let src_class = mb.emit(i32t, word(src_desc, crate::resolver::ARRAY_CAST_CLASS_OFFSET));
+    let dst_class = mb.emit(i32t, word(dst_desc, crate::resolver::ARRAY_CAST_CLASS_OFFSET));
     let known = mb.emit(i32t, Inst::Compare { op: CmpOp::Ne, lhs: src_class, rhs: zero });
     let equal = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: src_class, rhs: dst_class });
-    let compatible = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: known, rhs: equal });
-    mb.branch(compatible, accept, refuse);
-
-    mb.at(ordinary);
-    let nullable = mb.emit(i32t, c(i64::from(crate::resolver::ELEMENT_KIND_NULLABLE)));
-    let reference = mb.emit(i32t, c(i64::from(crate::resolver::ELEMENT_KIND_REFERENCE)));
-    let compare = |mb: &mut MirBuilder, op: CmpOp, lhs: ValueId, rhs: ValueId| {
-        mb.emit(i32t, Inst::Compare { op, lhs, rhs })
-    };
-    let src_nullable = compare(&mut mb, CmpOp::Eq, src_kind, nullable);
-    let dst_nullable = compare(&mut mb, CmpOp::Eq, dst_kind, nullable);
-    let src_values = compare(&mut mb, CmpOp::Ne, src_kind, reference);
-    let dst_values = compare(&mut mb, CmpOp::Ne, dst_kind, reference);
-    let from_nullable = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: src_nullable, rhs: dst_values });
-    let into_nullable = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: dst_nullable, rhs: src_values });
-    let refused = mb.emit(i32t, Inst::Binary { op: BinOp::Or, lhs: from_nullable, rhs: into_nullable });
-    mb.branch(refused, refuse, decline);
-
-    mb.at(refuse);
-    raise_from_array_accessor(&mut mb, "ArrayTypeMismatchException", ARRAY_PAIR_REFUSAL, Some(i32t));
+    let one_class = mb.emit(i32t, Inst::Binary { op: BinOp::And, lhs: known, rhs: equal });
+    mb.branch(one_class, accept, decline);
 
     mb.at(decline);
     let zero = mb.emit(i32t, c(0));
@@ -13654,6 +13713,7 @@ fn materialize_seam_exceptions(
                 ("System", "OverflowException")
             } else {
                 [
+                    ("System", "ArgumentException"),
                     ("System", "IndexOutOfRangeException"),
                     ("System", "InvalidCastException"),
                     ("System", "NotSupportedException"),
@@ -13963,7 +14023,9 @@ pub fn array_set_value_body() -> Function {
     array_value_write(ArrayShape::Vector)
 }
 
-/// Stores an assignable reference or the payload of an exact value-type box.
+/// Stores an assignable reference or the payload of an exact value-type box, and the default of a value type for a null.
+/// Anything else is refused with InvalidCastException, as `Array.SetValue` refuses it. A number that `SetValue` widens has
+/// met [`array_conversions::store`] before.
 #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
 fn array_value_write(shape: ArrayShape) -> Function {
     let i32t = MirType::I32;
@@ -14008,6 +14070,7 @@ fn array_value_write(shape: ArrayShape) -> Function {
     );
     let reference_block = mb.block();
     let value_block = mb.block();
+    let refuse = mb.block();
     mb.branch(is_reference, reference_block, value_block);
 
     mb.at(reference_block);
@@ -14061,7 +14124,7 @@ fn array_value_write(shape: ArrayShape) -> Function {
             array_descriptor: desc,
         },
     );
-    mb.branch(compatible, store_block, trap);
+    mb.branch(compatible, store_block, refuse);
 
     mb.at(store_block);
     let addr = array_element_address_by_width(&mut mb, base, index, width, header);
@@ -14072,10 +14135,8 @@ fn array_value_write(shape: ArrayShape) -> Function {
     });
     mb.ret_void();
 
+    // A null sets an element of any value type to its default, which for a `Nullable<T>` is no value.
     mb.at(value_block);
-    let (nullable_block, element_block) = branch_on_nullable_element(&mut mb, kind);
-
-    mb.at(nullable_block);
     let element_at = array_element_address_by_width(&mut mb, base, index, width, header);
     let given = mb.emit(i32t, Inst::Convert { value, kind: ConvKind::RefToInt });
     let clear = mb.emit(i32t, c(0));
@@ -14092,16 +14153,18 @@ fn array_value_write(shape: ArrayShape) -> Function {
     });
     mb.ret_void();
 
-    mb.at(given_block);
-    let value_desc = nullable_value_descriptor(&mut mb, desc, None);
-    let given_desc = mb.emit(i32t, Inst::LoadTypeDesc { object: value });
-    let exact = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: given_desc, rhs: value_desc });
-    let take = mb.block();
-    let refuse = mb.block();
-    mb.branch(exact, take, refuse);
-
     mb.at(refuse);
     raise_from_array_accessor(&mut mb, "InvalidCastException", ARRAY_STORE_REFUSAL, None);
+
+    mb.at(given_block);
+    let given_desc = mb.emit(i32t, Inst::LoadTypeDesc { object: value });
+    let (nullable_block, element_block) = branch_on_nullable_element(&mut mb, kind);
+
+    mb.at(nullable_block);
+    let value_desc = nullable_value_descriptor(&mut mb, desc, None);
+    let exact = mb.emit(i32t, Inst::Compare { op: CmpOp::Eq, lhs: given_desc, rhs: value_desc });
+    let take = mb.block();
+    mb.branch(exact, take, refuse);
 
     mb.at(take);
     let value_size = nullable_value_size(&mut mb, value_desc, width, trap);
@@ -14127,40 +14190,18 @@ fn array_value_write(shape: ArrayShape) -> Function {
     });
     mb.ret_void();
 
-    // Reject a missing box before reading its descriptor.
     mb.at(element_block);
-    let box_bits = mb.emit(
-        i32t,
-        Inst::Convert {
-            value,
-            kind: ConvKind::RefToInt,
-        },
-    );
-    let no_box = mb.emit(i32t, c(0));
-    let boxed = mb.emit(
-        i32t,
-        Inst::Compare {
-            op: CmpOp::Ne,
-            lhs: box_bits,
-            rhs: no_box,
-        },
-    );
-    let unbox_block = mb.block();
-    mb.branch(boxed, unbox_block, trap);
-
-    mb.at(unbox_block);
     let element_desc_p = array_element_descriptor(&mut mb, desc, trap);
-    let box_desc = mb.emit(i32t, Inst::LoadTypeDesc { object: value });
     let same_type = mb.emit(
         i32t,
         Inst::Compare {
             op: CmpOp::Eq,
-            lhs: box_desc,
+            lhs: given_desc,
             rhs: element_desc_p,
         },
     );
     let size_block = mb.block();
-    mb.branch(same_type, size_block, trap);
+    mb.branch(same_type, size_block, refuse);
 
     mb.at(size_block);
     let payload = mb.emit(
@@ -14183,10 +14224,9 @@ fn array_value_write(shape: ArrayShape) -> Function {
     mb.branch(agree, copy_block, trap);
 
     mb.at(copy_block);
-    let destination = array_element_address_by_width(&mut mb, base, index, width, header);
     mb.side(Inst::CopyBlock {
-        dst: destination,
-        src: box_bits,
+        dst: element_at,
+        src: given,
         size: payload,
     });
     mb.ret_void();
@@ -14573,24 +14613,35 @@ fn monitor_owner_only_body(param_types: &[MirType], import: &str, target: SeamTa
     b.finish(None)
 }
 
-/// A synthesized MIR body for `System.Threading.Thread.StartThread(ThreadStart, bool)` (the
-/// `[RuntimeProvided]` spawn). The native scheduler cannot invoke a managed delegate, so the body
-/// passes THREE things to `lamella_thread_start`: the code address of the compiled managed entry
-/// helper `Thread.ThreadEntry` (`entry_func`'s [`Inst::FuncAddr`] -- the same pool-word-with-Thumb-bit
-/// mechanism a delegate's `_methodPtr` uses, so the native trampoline calls it directly), the
-/// ThreadStart delegate as a raw pointer (`RefToInt`; opaque to the native side, handed back as
-/// ThreadEntry's argument), and `isBackground` through. Returns the new thread's scheduler id. The
-/// delegate stays reachable from the caller's frame across the call (a call site is a safepoint;
-/// the cooperative tier collects only at safepoints), and the scheduler slot holding it is a de-facto
-/// root until Tier 3 GC rooting -- fine for the no-collection tier this bridges.
+/// Thread.CurrentThread returns the running object (ECMA-335 IV.5.3).
+/// The scheduler keeps the reference in its root table across collections.
+fn thread_current_body() -> Function {
+    let (mut b, _) = MirBuilder::new(&[]);
+    let raw = b.emit(
+        MirType::I32,
+        Inst::PInvoke {
+            import: "lamella_thread_current".into(),
+            args: Vec::new(),
+        },
+    );
+    let thread = b.emit(
+        MirType::ObjectRef,
+        Inst::Convert { value: raw, kind: ConvKind::IntToRef },
+    );
+    b.ret(thread);
+    b.finish(Some(MirType::ObjectRef))
+}
+
+/// Pass the Thread object to its compiled ThreadEntry. In libraries with
+/// the two-argument StartThread, ThreadEntry takes the delegate itself.
 fn thread_start_body(param_types: &[MirType], entry_func: u32) -> Function {
     let i32t = MirType::I32;
     let (mut b, params) = MirBuilder::new(param_types);
     let entry = b.emit(i32t, Inst::FuncAddr { func: entry_func });
-    let delegate = b.emit(
+    let argument = b.emit(
         i32t,
         Inst::Convert {
-            value: params[0],
+            value: params.get(2).copied().unwrap_or(params[0]),
             kind: ConvKind::RefToInt,
         },
     );
@@ -14598,7 +14649,7 @@ fn thread_start_body(param_types: &[MirType], entry_func: u32) -> Function {
         i32t,
         Inst::PInvoke {
             import: "lamella_thread_start".into(),
-            args: vec![entry, delegate, params[1]],
+            args: vec![entry, argument, params[1]],
         },
     );
     b.ret(id);
@@ -15137,6 +15188,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_number_is_widened_to_the_types_that_dotnet_widens_it_to() {
+        use lamella_metadata::signature::element::{BOOLEAN, CHAR, I1, I2, I4, I8, R4, R8, U1, U2, U4, U8};
+        for (from, to) in [
+            (BOOLEAN, &[][..]),
+            (CHAR, &[U2, I4, U4, I8, U8, R4, R8]),
+            (I1, &[I2, I4, I8, R4, R8]),
+            (U1, &[CHAR, I2, U2, I4, U4, I8, U8, R4, R8]),
+            (I2, &[I4, I8, R4, R8]),
+            (U2, &[CHAR, I4, U4, I8, U8, R4, R8]),
+            (I4, &[I8, R4, R8]),
+            (U4, &[I8, U8, R4, R8]),
+            (I8, &[R4, R8]),
+            (U8, &[R4, R8]),
+            (R4, &[R8]),
+            (R8, &[]),
+        ] {
+            let expected = to.iter().fold(1u16 << from, |set, code| set | 1 << code);
+            assert_eq!(array_conversions::destinations(from), expected, "type code {from:#x}");
+        }
+    }
+
+    #[cfg(all(feature = "arm32", feature = "riscv32"))]
+    #[test]
+    fn the_conversions_of_an_array_verify_and_lower() {
+        let bodies = [array_conversions::copy(), array_conversions::store()];
+        for body in &bodies {
+            lamella_ir::verify(body).expect("a conversion verifies");
+        }
+        let names = ["Array_CopyConverted", "ArrayAccess_StoreConverted"];
+        crate::arm32::lower_object(&bodies, &names, &[]).expect("both lower for ARM");
+        crate::riscv32::lower_object(&bodies, &names, &[], &[]).expect("both lower for RISC-V");
+    }
+
     #[cfg(feature = "arm32")]
     #[test]
     fn set_value_checks_assignability_and_never_stores_on_a_verdict_it_did_not_branch_on() {
@@ -15193,7 +15278,7 @@ mod tests {
             .collect();
         assert_eq!(
             value_bits.len(),
-            3,
+            2,
             "each half takes the value's bits exactly once"
         );
         for bits in value_bits {
@@ -16934,6 +17019,7 @@ mod tests {
     #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
     #[test]
     fn thread_seam_bodies_marshal_and_lower() {
+        // A stand-in ThreadEntry at index 1 gives the function address a real target.
         let obj = MirType::ObjectRef;
         let i32t = MirType::I32;
         let entry_stub = || Function {
@@ -16947,8 +17033,19 @@ mod tests {
                 terminator: Some(Terminator::Return(None)),
             }],
         };
-        let start = thread_start_body(&[obj, i32t], 1);
-        lamella_ir::verify(&start).expect("StartThread body verifies");
+        let current = thread_current_body();
+        lamella_ir::verify(&current).expect("GetCurrentThread body verifies");
+        assert_eq!(current.ret, Some(obj));
+        assert_eq!(seam_call(&current).0, "lamella_thread_current");
+        let legacy = thread_start_body(&[obj, i32t], 1);
+        let start = thread_start_body(&[obj, i32t, obj], 1);
+        for (body, index) in [(&legacy, 0), (&start, 2)] {
+            lamella_ir::verify(body).expect("StartThread body verifies");
+            let entry = &body.blocks[body.entry.index()];
+            assert!(entry.insts.iter().any(|(_, inst)| matches!(
+                inst, Inst::Convert { value, kind: ConvKind::RefToInt } if *value == entry.params[index]
+            )));
+        }
         #[cfg(feature = "arm32")]
         crate::arm32::lower_object(
             &[start.clone(), entry_stub()],

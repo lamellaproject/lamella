@@ -139,6 +139,7 @@ impl Session {
             };
         }
 
+        let parsed = lamella_binder::records::prepare_submission(parsed, || self.build_model(&[]), self.language_version);
         let new_imports = self.new_imports(&parsed.usings);
 
         let mut model = self.build_model(&parsed.types);
@@ -157,6 +158,7 @@ impl Session {
                 unsafe_blocks: Vec::new(),
                 identifier_spans: Vec::new(),
                 callback_operators: Vec::new(),
+                caller_source: None,
             };
             let (reports, generated) = bind_unit_and_generated_types(
                 &types_unit,
@@ -264,6 +266,7 @@ impl Session {
                 unsafe_blocks: Vec::new(),
                 identifier_spans: Vec::new(),
                 callback_operators: Vec::new(),
+                caller_source: None,
             };
             collect_into(&mut model, &unit);
             let mut binder = lamella_binder::Binder::with_model(model);

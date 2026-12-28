@@ -25,11 +25,15 @@ use lamella_syntax::ast::{
 };
 use lamella_syntax::version::LanguageVersion;
 
+mod obsolete_indexers;
+mod reference_delegates;
+
 /// Builds the [`Model`] of every type and member declared in `unit`, resolving constants
 /// at their declared types. Constants that need an external reference remain unresolved.
 #[must_use]
 pub fn collect_model(unit: &CompilationUnit) -> Model {
     let mut model = Model::new();
+    let unit = &*crate::records::prepare_unit(unit, &model, LanguageVersion::DEFAULT);
     collect_into(&mut model, unit);
     model.link_bases();
     resolve_constants(&mut model, core::slice::from_ref(unit));
@@ -41,6 +45,7 @@ pub fn collect_model(unit: &CompilationUnit) -> Model {
 /// Collected constant and parameter-default values are provisional until
 /// [`resolve_constants`] evaluates their bound expressions.
 pub fn collect_into(model: &mut Model, unit: &CompilationUnit) {
+    let unit = &*crate::records::prepare_unit(unit, model, LanguageVersion::DEFAULT);
     collect_declared(model, unit);
     model.source_units += 1;
     model.add_scoped_global_usings(unit);
@@ -104,6 +109,7 @@ fn collect_namespace_member(
         NamespaceMember::Type(declaration) => {
             let mut info = type_info(namespace, declaration, model.language_version, model.source_units);
             record_declaration_modifiers(&mut info, declaration);
+            info.type_parameter_variance = crate::program::variance::interface_variance(declaration, enclosing_parameters.len());
             let mut parameters = enclosing_parameters.to_vec();
             parameters.extend_from_slice(&info.type_parameters);
             bind_collected_parameters(&mut info, &parameters);
@@ -155,6 +161,7 @@ fn collect_namespace_member(
             info.type_parameters = TypeParameterOwner::source_type(
                 &qualified_type_name(namespace, &info.name), &declaration.type_parameters,
             );
+            info.type_parameter_variance = crate::program::variance::declared_variance(&declaration.type_parameters, enclosing_parameters.len());
             info.type_parameter_constraints =
                 constraints_by_parameter(&info.type_parameters, &declaration.constraints);
             info.accessibility = accessibility_of(&declaration.modifiers);
@@ -193,6 +200,7 @@ fn collect_namespace_member(
                 type_parameters: Vec::new(),
                 type_parameter_constraints: Vec::new(),
             });
+            reference_delegates::record_invoke_result(&mut info, &declaration.return_type);
             let mut parameters = enclosing_parameters.to_vec();
             parameters.extend_from_slice(&info.type_parameters);
             bind_collected_parameters(&mut info, &parameters);
@@ -835,6 +843,7 @@ pub(crate) fn fold_const_binary(
 /// initializers, including circular dependencies (CS0110), unresolved names, nonconstant
 /// expressions (CS0133), and constant overflow. Emission requires a value for every constant.
 pub fn resolve_constants(model: &mut Model, units: &[CompilationUnit]) {
+    crate::bound::caller_info::index_caller_units(model, units);
     // The binder uses the model's dialect. Its diagnostics are discarded because
     // declaration validation reports initializer errors separately.
     // Only declarations in these units can suppress dependent initializer errors;
@@ -1188,6 +1197,7 @@ fn record_attribute_class_metadata(
         let Some(info) = binder.model_mut().get_mut(namespace, name) else {
             continue;
         };
+        crate::task_types::record_task_builder(info, &bound);
         if bound.class == usage
             && let [AttributeValue::Constant(Literal::Integer { value, .. })] = bound.fixed.as_slice()
         {
@@ -1226,7 +1236,7 @@ fn obsolete_attribute_values(bound: &crate::bound::BoundAttribute) -> Option<Obs
         Some(Literal::String(units)) => Some(String::from_utf16_lossy(units).into_boxed_str()),
         _ => return None,
     };
-    Some(ObsoleteUse { message, error })
+    Some(ObsoleteUse { message, error, site: crate::symbols::ObsoleteSite::Member })
 }
 
 // The defaults pass can resolve aliases in the declaring file and read
@@ -1347,7 +1357,7 @@ fn member_defaults(binder: &mut Binder, owner: &DefaultsOwner<'_>, member: &Memb
         } => {
             let name = declared_member_name(name, explicit_interface.as_ref());
             let scope = binder.enter_type_parameters(type_parameters, constraints);
-            store_member_defaults(binder, owner, &name, type_parameters.len(), parameters, None);
+            if !crate::program::partial_methods::is_implementation(member) { store_member_defaults(binder, owner, &name, type_parameters.len(), parameters, None); }
             record_obsolete_method(binder, owner, attributes, &name, type_parameters.len(), parameters);
             binder.exit_type_parameters(scope);
         }
@@ -1397,6 +1407,8 @@ fn member_defaults(binder: &mut Binder, owner: &DefaultsOwner<'_>, member: &Memb
             let accessor = |prefix: &str| {
                 declared_indexer_accessor_name(prefix, explicit_interface.as_ref())
             };
+            binder.record_caller_indexer(owner.enclosing, member);
+            obsolete_indexers::record(binder, owner, member);
             if getter.is_some() {
                 store_member_defaults(binder, owner, &accessor("get_"), 0, parameters, None);
             }
@@ -1449,6 +1461,7 @@ fn store_member_defaults(
         .collect();
     signature.extend(trailing.map(|ty| binder.canonicalize(&bind_type(ty))));
     let values = bound_defaults(binder, owner.enclosing, parameters);
+    let callers = binder.caller_declarations(owner.enclosing, parameters);
     binder.replace_current_type(outer);
     let Some(method) = binder
         .model_mut()
@@ -1460,6 +1473,7 @@ fn store_member_defaults(
     for (index, value) in values {
         if let Some(slot) = method.parameter_info.get_mut(index) {
             slot.default = value;
+            slot.caller = callers.get(index).copied().flatten();
         }
     }
 }
@@ -1935,6 +1949,7 @@ fn record_source_readonly(info: &mut TypeInfo, member: &Member, unit: usize) {
     use lamella_syntax::ast::TypeRefKind;
 
     record_body_receiver(info, member, unit);
+    if crate::program::partial_methods::is_implementation(member) { return; }
     let readonly = |ty: &TypeRef| matches!(ty.kind, TypeRefKind::ByRef { is_readonly: true, .. });
     match member {
         Member::Method { modifiers, return_type, .. } => {
@@ -2124,6 +2139,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
                 is_override: is_override(modifiers),
                 is_sealed: is_sealed_member(modifiers),
             }),
+            _ if crate::program::partial_methods::is_implementation(member) => {}
             Member::Method {
                 modifiers,
                 return_type,
@@ -2383,6 +2399,7 @@ fn type_info(namespace: &str, declaration: &TypeDecl, version: LanguageVersion, 
         }
         _ => info.synthesized_constructor = false,
     }
+    info.record = crate::records::RecordInfo::from_part(declaration, &mut info.methods);
     info
 }
 
@@ -2539,6 +2556,7 @@ pub(crate) fn accessor_access(
 /// The accessibility a member's modifiers declare; a class member with none is
 /// `private` (10.5.1).
 pub(crate) fn accessibility_of(modifiers: &[Modifier]) -> Accessibility {
+    if let Some(access) = crate::accessibility::paired_access(modifiers) { return access; }
     let protected = modifiers.contains(&Modifier::Protected);
     let internal = modifiers.contains(&Modifier::Internal);
     if modifiers.contains(&Modifier::Public) {

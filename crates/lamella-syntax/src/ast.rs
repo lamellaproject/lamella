@@ -7,6 +7,9 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod query;
+pub mod lambda_header;
+
 /// An expression: a [`ExprKind`] together with the source [`Span`] it covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expr {
@@ -317,6 +320,8 @@ pub enum ExprKind {
         /// The parameters at these positions have slots but introduce no names
         /// (C# 9.0 proposal, Lambda discard parameters).
         discard_parameters: Box<[usize]>,
+        /// The part of the header that precedes the parameter list.
+        header: lambda_header::LambdaHeader,
     },
     /// An anonymous method (ECMA-334 4th ed 14.5.15, Anonymous methods).
     AnonymousMethod {
@@ -542,6 +547,9 @@ pub enum ExprKind {
         /// The replacements in source order.
         initializers: Vec<WithInitializer>,
     },
+    /// A query retains its source locations alongside the generated calls
+    /// (C# 3.0 spec 7.15.2, Query expression translation).
+    Query(Box<query::QueryExpansion>),
 }
 
 /// Whether an identifier can denote a discard. In C# 7 through 7.3 the
@@ -1406,6 +1414,8 @@ pub struct CompilationUnit {
     /// The operator tokens beside a delegate keyword or a closing brace.
     /// An ambiguous operator is reported at the token between its operands.
     pub callback_operators: Vec<Span>,
+    /// The text and locations for omitted caller arguments in this file.
+    pub caller_source: Option<crate::caller_source::CallerSource>,
 }
 
 /// A dotted name such as `System.Collections` (10.8).
@@ -1546,7 +1556,7 @@ pub type ArgumentName = Identifier;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Initializer {
     /// `{ F = 1, P = 2 }` -- assignments into the new object's own members.
-    Object(Vec<MemberInitializer>),
+    Object(crate::parser::object_members::ObjectMembers),
     /// `{ 1, 2 }` -- elements handed to the type's `Add` method.
     ///
     Collection(Vec<CollectionElement>),
@@ -1589,14 +1599,25 @@ pub struct WithInitializer {
     pub value: Expr,
 }
 
-/// One `name = value` inside an object initializer.
+/// One assignment inside an object initializer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberInitializer {
-    /// The member being initialized. A plain name, never qualified.
+    /// The member name, empty for an index or a missing name.
     pub name: Box<str>,
     /// What is assigned to it.
     pub value: MemberInitializerValue,
-    /// The byte range the whole `name = value` covers.
+    /// The byte range of the entire assignment.
+    pub span: Span,
+    /// The index if the target starts with a bracket.
+    pub index: Option<IndexInitializer>,
+}
+
+/// A bracketed initializer target (ECMA-334 6th ed 11.7.15.3, Object initializers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInitializer {
+    /// The arguments in the order written, including their names.
+    pub arguments: Vec<Argument>,
+    /// The byte range from the opening bracket through the closing bracket.
     pub span: Span,
 }
 
@@ -1822,8 +1843,8 @@ pub const TOP_LEVEL_ENTRY_POINT_DISPLAY: &str = "<top-level-statements-entry-poi
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordParts {
-    /// The positional parameter list, `None` when none was written.
-    ///
+    /// An empty list declares a primary constructor. A missing list does not
+    /// (C# 9 proposal, Records, Primary Constructor).
     pub parameters: Option<Vec<Parameter>>,
     /// The argument list on a base record -- the `(X)` of `record D(int X, int Y) : B(X)` (14.5.11
     /// applies to the arguments; the base type itself is the first entry in [`TypeDecl::bases`]).
@@ -1835,6 +1856,14 @@ pub struct RecordParts {
     pub keyword_form: bool,
     /// The byte range the `record` keyword itself covers, which is where the feature gate points.
     pub keyword_span: Span,
+    /// The opening parenthesis identifies a second list even when that list is empty.
+    pub parameter_list_start: Option<Span>,
+    /// The binder fills this in after it groups the declarations of the type.
+    pub layout: Option<Box<crate::parser::records::RecordLayout>>,
+    /// The binder reports problems in the parameter list at their original tokens.
+    pub parameter_spans: Box<crate::parser::records::RecordParameterSpans>,
+    /// The parentheses and arguments following the first base, including an empty list.
+    pub base_argument_span: Option<Span>,
 }
 
 /// One declared type parameter and its attributes (ECMA-334 4th ed 25.1.1, Type parameters).
@@ -1848,6 +1877,18 @@ pub struct TypeParameter {
     pub span: Span,
     /// The attribute sections to bind for this parameter.
     pub attributes: Vec<AttributeSection>,
+    /// The variance keyword and its location, if the declaration supplies one.
+    pub variance: Option<VarianceAnnotation>,
+}
+
+/// An interface or delegate can declare the direction of a type parameter
+/// (C# 4.0 spec 13.1.3, Variant type parameter lists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarianceAnnotation {
+    /// The `in` keyword marks a contravariant parameter.
+    In(Span),
+    /// The `out` keyword marks a covariant parameter.
+    Out(Span),
 }
 
 /// One `where` clause (C# 2.0; ECMA-334 4th ed 25.7): `where T : class, IComparable, new()`.

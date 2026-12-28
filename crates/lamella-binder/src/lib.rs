@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod accessibility;
 pub mod bind;
 pub mod bound;
 pub mod complete;
@@ -20,12 +21,14 @@ pub mod local_function;
 mod native_integer;
 mod partial_parts;
 pub mod program;
+pub mod records;
 pub mod reference;
 pub mod resolve;
 pub mod special;
 pub mod statement;
 mod struct_layout;
 pub mod symbols;
+mod task_types;
 pub mod top_level;
 pub mod types;
 

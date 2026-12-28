@@ -1,5 +1,7 @@
 //! Method-group applicability, target selection and delegate signature validation.
 
+mod imported;
+
 use super::{
     Better, Binder, BoundExpr, BoundExprKind, ClosedFrom, Diagnostic, DiagnosticKind, Judged,
     LanguageVersion, MemberLookupWalk, MethodInstantiation, MethodSymbol, Receiver, Span, TypeKind,
@@ -8,6 +10,8 @@ use super::{
 };
 use alloc::{boxed::Box, format, string::ToString, vec::Vec};
 use lamella_syntax::ast::{Expr, ExprKind};
+
+mod reference_outputs;
 
 #[derive(Default)]
 struct DelegateErrors {
@@ -87,7 +91,9 @@ impl Binder {
                     continue;
                 }
                 let conversion_span = match diagnostic.kind {
+                    DiagnosticKind::PartialMethod(crate::program::partial_methods::PartialMethodError::Delegate) => Some(context),
                     DiagnosticKind::ConditionalDelegate(_) => Some(context),
+                    DiagnosticKind::MethodGroupToObject(_) => Some(context),
                     // An assignment can also report an abstract event on the
                     // left. Move only the diagnostic on the method group.
                     DiagnosticKind::AbstractBaseMember { .. } => Some(location),
@@ -136,6 +142,7 @@ impl Binder {
         match kind {
             DiagnosticKind::TypeArgumentsCannotBeInferred { .. } => Some(group.span),
             DiagnosticKind::WrongDelegateReturnType { .. }
+            | DiagnosticKind::DelegateRefMismatch { .. }
             | DiagnosticKind::TypeArgumentMustBeReferenceType { .. }
             | DiagnosticKind::TypeArgumentMustBeValueType { .. }
             | DiagnosticKind::TypeArgumentMustBeUnmanaged { .. }
@@ -275,7 +282,7 @@ impl Binder {
                 self.converts(input, parameter)
             }
         }) || (filter_return
-            && !self.delegate_signature_conversion(&candidate.return_type, &invoke.return_type))
+            && !self.delegate_return_matches(owner, &candidate, origin.as_deref(), invoke))
         {
             return None;
         }
@@ -423,7 +430,7 @@ impl Binder {
             || (interface_lookup && self.declared_kind(&owner) == Some(TypeKind::Interface))
         {
             owner
-        } else if origin.is_some() {
+        } else if origin.is_some() || chosen.parameters.iter().any(|ty| matches!(ty, TypeSymbol::ByRef(_))) {
             self.method_declaring_type(&receiver.ty, &chosen)
         } else {
             self.declaring_type_in_chain(&receiver.ty, name, &chosen.parameters)
@@ -437,7 +444,7 @@ impl Binder {
         delegate: &TypeSymbol,
     ) -> Option<Box<MethodInstantiation>> {
         let filter_return = self.language_version >= LanguageVersion::CSharp7_3;
-        let (_, _, origin) = self.select_delegate_target(argument, delegate, filter_return).ok()?;
+        let (_, _, origin) = self.select_group_target(argument, delegate, filter_return).ok()?;
         let ClosedFrom { definition, arguments, .. } = *origin?;
         Some(Box::new(MethodInstantiation {
             arguments,
@@ -452,7 +459,7 @@ impl Binder {
         argument: &BoundExpr,
         delegate: &TypeSymbol,
     ) -> Option<TypeSymbol> {
-        let (_, target, _) = self.select_delegate_target(argument, delegate, false).ok()?;
+        let (_, target, _) = self.select_group_target(argument, delegate, false).ok()?;
         (target.type_parameters.is_empty() && !target.return_type.is_void()).then_some(target.return_type)
     }
 
@@ -462,6 +469,7 @@ impl Binder {
         delegate: &TypeSymbol,
     ) -> Result<(TypeSymbol, MethodSymbol), DiagnosticKind> {
         let (declaring, target, origin) = self.compatible_delegate_target(argument, delegate)?;
+        self.check_partial_delegate(&declaring, origin.as_ref().map_or(&target, |open| &open.definition))?;
         if self.is_reduced_extension(argument, &target)
             && !self.satisfies_reference_type_constraint(&target.parameters[0])
         {
@@ -569,12 +577,12 @@ impl Binder {
         // C# 7.0 to 7.2 select as C# 6 does, because the seventh edition describes C# 7.3.
         let filter_return = self.language_version == LanguageVersion::CSharp1
             || self.language_version >= LanguageVersion::CSharp7_3;
-        let (declaring, target, origin) = match self.select_delegate_target(argument, delegate, filter_return) {
+        let (declaring, target, origin) = match self.select_group_target(argument, delegate, filter_return) {
             Ok(target) => target,
             Err(DiagnosticKind::NoOverloadMatchesDelegate { .. })
                 if filter_return =>
             {
-                self.select_delegate_target(argument, delegate, false)?
+                self.select_group_target(argument, delegate, false)?
             }
             Err(error) => return Err(error),
         };
@@ -597,6 +605,7 @@ impl Binder {
         let invoke = self
             .delegate_invoke_signature(delegate)
             .ok_or_else(|| Self::no_delegate_target(argument, delegate))?;
+        self.check_delegate_result_kind(&declaring, &target, origin.as_deref(), delegate, &invoke)?;
         if !self.delegate_signature_conversion(&target.return_type, &invoke.return_type) {
             let BoundExprKind::MethodGroup { receiver, name, .. } = &argument.kind else {
                 return Err(Self::no_delegate_target(argument, delegate));
@@ -789,7 +798,7 @@ impl Binder {
             }) {
                 continue;
             }
-            let judged = trials.mapped_call(method, &filled, arguments.len(), normal);
+            let judged = super::input_calls::input_call_map(trials.mapped_call(method, &filled, arguments.len(), normal), arguments);
             if judged.types.len() == arguments.len()
                 && arguments.iter().zip(&judged.types).enumerate().all(
                     |(index, (argument, parameter))| {
@@ -878,6 +887,7 @@ impl Binder {
     ) -> Option<DiagnosticKind> {
         let error = self.method_group_target(argument, parameter).err()?;
         Some(match error {
+            DiagnosticKind::DelegateRefMismatch { .. } => error,
             DiagnosticKind::WrongDelegateReturnType { .. } | DiagnosticKind::AmbiguousCall { .. } => error,
             _ => DiagnosticKind::ArgumentConversion {
                 index,
@@ -924,6 +934,7 @@ impl Binder {
                     continue;
                 }
                 let kind = if input == Some(index) {
+                    if super::input_calls::implicit_receiver_index(&mapped, arguments).is_none() { continue; }
                     let number = index as u32 + 1;
                     match &argument.kind {
                         BoundExprKind::Ref { out: false, .. } => DiagnosticKind::RefArgumentForInput {
@@ -978,6 +989,9 @@ impl Binder {
                         _ => value.span,
                     }
                 } else if trials.is_element() || trials.is_extension()
+                    || (index < names.syntax.len() && self.is_imported_overload_group(argument))
+                    || self.failed_group_argument(argument, parameter)
+                    || matches!(kind, DiagnosticKind::DelegateRefMismatch { .. })
                     || (matches!(kind, DiagnosticKind::ArgumentConversion { .. })
                         && (trials.has_deferred() || self.method_group_on_ref_struct(argument)))
                 {

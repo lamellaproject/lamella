@@ -16,6 +16,8 @@ mod relational;
 mod sections;
 mod span;
 mod types;
+pub(super) mod declaration_spaces;
+mod positional_deconstruction;
 
 /// A local that must exist before the first effect of a pattern runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +212,7 @@ impl Binder {
         }
         let declared = self.switch_scopes.declarations.remove(&scope);
         let in_section = !self.switch_scopes.sections.is_empty();
+        if !in_section { self.close_declaration_space(scope, declared.as_ref()); }
         if in_section && let Some(declared) = declared {
             for (name, at) in declared {
                 nested.entry(name).or_default().push(at);
@@ -230,6 +233,7 @@ impl Binder {
     }
 
     pub(super) fn check_nested_declarations(&mut self, name: &str) {
+        self.check_closed_declarations(name);
         if let Some(scope) = self.innermost_scope_id()
             && let Some(nested) = self.switch_scopes.nested.get_mut(&scope)
             && let Some(sites) = nested.remove(name)

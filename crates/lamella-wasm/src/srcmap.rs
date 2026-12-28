@@ -98,12 +98,11 @@ fn srcmap_inner(
     let mut method_names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     let mut local_types: std::collections::HashMap<u32, Vec<SigType>> = std::collections::HashMap::new();
     for type_def in app_asm.type_defs() {
-        let type_name = type_def.name();
+        let type_name = app_asm.type_full_name(type_def.token());
         for method in type_def.methods() {
             let leaf = method.name().unwrap_or_default();
             let qualified = match &type_name {
-                Some(name) if !name.namespace.is_empty() => format!("{}.{}.{}", name.namespace, name.name, leaf),
-                Some(name) => format!("{}.{}", name.name, leaf),
+                Some(name) => format!("{name}.{leaf}"),
                 None => leaf.to_string(),
             };
             method_names.insert(method.rid(), qualified);

@@ -873,6 +873,18 @@ pub trait CallResolver {
         None
     }
 
+    /// The answer to `typeof(target).IsAssignableFrom(typeof(source))` when
+    /// both types and the two methods can be identified at compile time.
+    fn type_literal_assignability(
+        &self,
+        _target: &Operand,
+        _source: &Operand,
+        _get_type: &Operand,
+        _test: &Operand,
+    ) -> Option<bool> {
+        None
+    }
+
     /// The interface table tag for a type test. A methodless interface has a membership entry.
     fn cast_interface_tag(&self, _operand: &Operand) -> Option<u32> {
         None
@@ -2190,7 +2202,11 @@ fn lower_with_source(
             Ok((check, continuation))
         };
 
+        let mut next = start;
         for i in start..end {
+            if i < next {
+                continue;
+            }
             let empty = stack.is_empty() && last_local_addr.is_none() && pending_constrained.is_none();
             if kind.is_debug() && (empty || (i == start && current_exception.is_some())) {
                 if let Some((at, false)) = statement {
@@ -2200,7 +2216,23 @@ fn lower_with_source(
                 }
                 statement = Some((i, false));
             }
-            let inst = &code[i];
+            // Only combine instructions in one basic block. A branch or
+            // exception boundary can never enter the middle of the query.
+            let constant;
+            let inst = if code[i].opcode == Opcode::Ldtoken
+                && let [target, first, source, second, test, ..] = &code[i..end]
+                && first.opcode == Opcode::Call && second == first
+                && source.opcode == Opcode::Ldtoken && test.opcode == Opcode::Callvirt
+                && let Some(answer) = resolver.type_literal_assignability(
+                    &target.operand, &source.operand, &first.operand, &test.operand,
+                )
+            {
+                next = i + 5;
+                constant = Instruction::simple(if answer { Opcode::LdcI41 } else { Opcode::LdcI40 });
+                &constant
+            } else {
+                &code[i]
+            };
             let is_last = i + 1 == end;
             if let Some(operands) = constrained_reference_operands(code, i, resolver) {
                 dereference_constrained_receiver(

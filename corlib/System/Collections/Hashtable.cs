@@ -273,14 +273,30 @@ namespace System.Collections
         {
             CheckCopyTarget(array, index);
             if (index > array.Length - Count) throw new ArgumentException();
-            CopyEntries(array, index, HashtableEnumerator.Entries);
+            int n = 0;
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                if (hashes[i] < 0) continue;
+                // No other type takes a DictionaryEntry's place in an array, so nothing here is converted.
+                array.SetAsStored(new DictionaryEntry(keys[i], values[i]), index + n);
+                n = n + 1;
+            }
         }
 
+        // The copy that the Keys and Values views make, in the order of the entries. A key or a value is converted to the
+        // type of the array's elements, as SetValue does it.
         internal void CopyTo(System.Array array, int index, int kind)
         {
             CheckCopyTarget(array, index);
             if (index > array.Length - count) throw new ArgumentException();
-            CopyEntries(array, index, kind);
+            object[] copied = kind == HashtableEnumerator.Keys ? keys : values;
+            int n = 0;
+            for (int i = 0; i < hashes.Length; i++)
+            {
+                if (hashes[i] < 0) continue;
+                array.SetValue(copied[i], index + n);
+                n = n + 1;
+            }
         }
 
         private static void CheckCopyTarget(System.Array array, int index)
@@ -288,19 +304,6 @@ namespace System.Collections
             if ((object)array == null) throw new ArgumentNullException("array");
             if (array.Rank != 1) throw new ArgumentException("array");
             if (index < 0) throw new ArgumentOutOfRangeException("arrayIndex");
-        }
-
-        private void CopyEntries(System.Array array, int index, int kind)
-        {
-            int n = 0;
-            for (int i = 0; i < hashes.Length; i++)
-            {
-                if (hashes[i] < 0) continue;
-                if (kind == HashtableEnumerator.Keys) array.SetValue(keys[i], index + n);
-                else if (kind == HashtableEnumerator.Values) array.SetValue(values[i], index + n);
-                else array.SetValue(new DictionaryEntry(keys[i], values[i]), index + n);
-                n = n + 1;
-            }
         }
     }
 }

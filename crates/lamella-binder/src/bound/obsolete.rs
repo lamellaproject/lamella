@@ -5,6 +5,8 @@ use super::*;
 use crate::symbols::{ObsoleteMember, ObsoleteTarget, ObsoleteUse};
 use ObsoleteMember::*;
 
+mod initializers;
+
 /// The signature of `method` before its own type arguments closed it.
 fn open_signature<'a>(
     method: &'a MethodSymbol,
@@ -18,11 +20,7 @@ fn open_signature<'a>(
 
 impl Binder {
     fn report_obsolete_use(&mut self, member: Box<str>, value: ObsoleteUse, span: Span) {
-        if self.in_obsolete_type || self.obsolete_regions.iter().any(|region| {
-            region.start <= span.start && span.start < region.end
-        }) {
-            return;
-        }
+        if self.in_generated_record_body(span) { return; }
         let kind = if value.error && (value.message.is_some() || self.language_version < LanguageVersion::CSharp8) {
             DiagnosticKind::ObsoleteError { member, message: value.message }
         } else if let Some(message) = value.message {
@@ -30,12 +28,7 @@ impl Binder {
         } else {
             DiagnosticKind::Obsolete(member)
         };
-        // A second binding of the same expression can revisit the same
-        // declaration. Keep the check local to diagnostics that survive
-        // speculative binding.
-        if !self.diagnostics.iter().rev().any(|d| d.span == span && d.kind == kind) {
-            self.report(Diagnostic::new(kind, span));
-        }
+        self.report_obsolete_diagnostic(kind, span);
     }
 
     pub(crate) fn check_obsolete_type(&mut self, ty: &TypeSymbol, span: Span) {

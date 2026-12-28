@@ -36,6 +36,7 @@ namespace System.Threading
 
         public virtual bool WaitOne(int millisecondsTimeout, bool exitContext)
         {
+            CheckTimeout(millisecondsTimeout);
             lock (coordinator)
             {
                 ThrowIfClosed();
@@ -75,8 +76,8 @@ namespace System.Threading
             if (closed)
             {
                 const string name = "Microsoft.Win32.SafeHandles.SafeWaitHandle";
-                Lamella.Runtime.WaitHandleErrors.Throw(new ObjectDisposedException(name,
-                    "Cannot access a disposed object.\r\nObject name: '" + name + "'."));
+                throw new ObjectDisposedException(name,
+                    "Cannot access a disposed object.\r\nObject name: '" + name + "'.");
             }
         }
 
@@ -89,7 +90,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
-                CheckHandlesOpen(waitHandles);
+                CheckHandles(waitHandles, true, Timeout.Infinite);
                 while (true)
                 {
                     bool all = true;
@@ -121,7 +122,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
-                CheckHandlesOpen(waitHandles);
+                CheckHandles(waitHandles, true, millisecondsTimeout);
                 int start = Environment.TickCount;
                 while (true)
                 {
@@ -156,7 +157,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
-                CheckHandlesOpen(waitHandles);
+                CheckHandles(waitHandles, false, Timeout.Infinite);
                 while (true)
                 {
                     for (int i = 0; i < waitHandles.Length; i++)
@@ -179,7 +180,7 @@ namespace System.Threading
         {
             lock (coordinator)
             {
-                CheckHandlesOpen(waitHandles);
+                CheckHandles(waitHandles, false, millisecondsTimeout);
                 int start = Environment.TickCount;
                 while (true)
                 {
@@ -201,10 +202,43 @@ namespace System.Threading
             }
         }
 
-        private static void CheckHandlesOpen(WaitHandle[] handles)
+        // A timeout is a number of milliseconds or Timeout.Infinite.
+        private static void CheckTimeout(int millisecondsTimeout)
         {
+            if (millisecondsTimeout < Timeout.Infinite) throw new ArgumentOutOfRangeException("millisecondsTimeout");
+        }
+
+        // WaitAll requires distinct objects. WaitAny accepts repeats and returns
+        // the first matching index (ECMA-335 IV.5.3, System.Threading.WaitHandle).
+        // One call waits for 64 handles at most, as in .NET.
+        private static void CheckHandles(WaitHandle[] handles, bool waitAll, int millisecondsTimeout)
+        {
+            if (handles == null) throw new ArgumentNullException("waitHandles");
+            if (handles.Length == 0)
+                throw new ArgumentException("Waithandle array may not be empty.", "waitHandles");
+            if (handles.Length > 64)
+                throw new NotSupportedException("The number of WaitHandles must be less than or equal to 64.");
+            CheckTimeout(millisecondsTimeout);
+
             for (int i = 0; i < handles.Length; i++)
+            {
+                if (handles[i] == null)
+                    throw new ArgumentNullException("waitHandles[" + i.ToString() + "]",
+                        "At least one element in the specified array was null.");
                 handles[i].ThrowIfClosed();
+            }
+
+            // Check for repeats only after all handles are known to be open.
+            // The length limit bounds this scan without allocating a second collection.
+            if (!waitAll) return;
+            for (int i = 1; i < handles.Length; i++)
+            {
+                for (int j = 0; j < i; j++)
+                {
+                    if (handles[i] == handles[j])
+                        throw new DuplicateWaitObjectException("waitHandles[" + i.ToString() + "]");
+                }
+            }
         }
 
         internal void SetSignal()

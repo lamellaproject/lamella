@@ -43,7 +43,7 @@ namespace System.Collections.Generic
             if (list != null)
             {
                 items = new T[list.size];
-                Array.Copy(list.items, 0, items, 0, list.size);
+                Array.CopyAsStored(list.items, 0, items, 0, list.size);
                 size = list.size;
             }
             else if (known != null)
@@ -162,12 +162,12 @@ namespace System.Collections.Generic
                     }
                     if ((object)list == (object)this)
                     {
-                        Array.Copy(items, 0, items, index, index);
-                        Array.Copy(items, index + count, items, index * 2, size - index);
+                        Array.CopyAsStored(items, 0, items, index, index);
+                        Array.CopyAsStored(items, index + count, items, index * 2, size - index);
                     }
                     else if (list != null)
                     {
-                        Array.Copy(list.items, 0, items, index, count);
+                        Array.CopyAsStored(list.items, 0, items, index, count);
                     }
                     else
                     {
@@ -255,7 +255,7 @@ namespace System.Collections.Generic
             int end = index - count;
             while (i > end)
             {
-                if (Matches(items[i], item)) { return i; }
+                if (DefaultEquality<T>.AreEqual(items[i], item)) { return i; }
                 i = i - 1;
             }
             return -1;
@@ -268,18 +268,10 @@ namespace System.Collections.Generic
             int end = start + count;
             while (i < end)
             {
-                if (Matches(items[i], item)) { return i; }
+                if (DefaultEquality<T>.AreEqual(items[i], item)) { return i; }
                 i = i + 1;
             }
             return -1;
-        }
-
-        private static bool Matches(T element, T item)
-        {
-            object left = element;
-            object right = item;
-            if (left == null) { return right == null; }
-            return right != null && left.Equals(right);
         }
 
         /// Whether any element equals `item`.
@@ -614,14 +606,14 @@ namespace System.Collections.Generic
         /// Copies the elements into `array` from `arrayIndex` on.
         public void CopyTo(T[] array, int arrayIndex)
         {
-            Array.Copy(items, 0, array, arrayIndex, size);
+            Array.CopyAsStored(items, 0, array, arrayIndex, size);
         }
 
         /// Copies `count` elements from `index` on into `array` from `arrayIndex` on.
         public void CopyTo(int index, T[] array, int arrayIndex, int count)
         {
             if (size - index < count) { throw new ArgumentException(InvalidOffLen); }
-            Array.Copy(items, index, array, arrayIndex, count);
+            Array.CopyAsStored(items, index, array, arrayIndex, count);
         }
 
         /// Sets the capacity to Count, if that saves more than a tenth of it.

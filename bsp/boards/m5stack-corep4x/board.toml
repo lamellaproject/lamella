@@ -1,0 +1,37 @@
+# BOARD binding: the M5Stack CoreP4X. Board truth ONLY: its flash and how a host reaches its chip. Chip
+# truth lives in csp/esp32p4/.
+#
+# The board carries its chip and its flash on a Stamp-P4X module. Of its three USB ports, the USB-C port
+# for debugging, which also powers the board, goes to the chip's own USB Serial/JTAG controller, which
+# presents the chip's JTAG and a serial port at once, so a host debugs and writes the chip with no probe.
+# The controller is on GPIO26 and GPIO27 on this board: M5Stack moves it there from GPIO24 and GPIO25 in
+# the factory, by an eFuse. The other USB-C port, on GPIO24 and GPIO25, and the USB-A port are for devices.
+#
+# The board's power controller and its I/O expander, both on an I2C bus on GPIO11 (SDA) and GPIO9 (SCL),
+# switch the supplies of the display, the audio parts, the Ethernet port, the microSD card and the M5-Bus's
+# 3.3 V. A program that uses one of them turns its supply on first.
+
+[table]
+kind = "board"
+board = "m5stack-corep4x"
+vendor = "m5stack"
+maker = "M5Stack"
+product = "CoreP4X"
+family = "esp32p4"
+part = "esp32p4nrw32x"
+product_model = 73          # lamella_wire::product_model::M5STACK_COREP4X
+sources = ["M5Stack documentation, CoreP4X (docs.m5stack.com/en/core/CoreP4X, SKU C157): Specifications (the Stamp-P4X module with an ESP32-P4NRW32X, 16 MB of flash and 32 MB of PSRAM), USB and Factory USB Serial/JTAG Configuration (which pins each USB port reaches, and the USB_PHY_SEL eFuse), PinMap (the I2C bus of the M5PM1 and the M5IOE1). M5Stack documentation, CoreP4X M5PM1 & M5IOE1 Power Management (docs.m5stack.com/en/arduino/corep4x/m5pm1_m5ioe1): the supplies each output switches."]
+
+[[memory]]                  # the ESP32-P4 has NO flash of its own (chip flash = 0); the flash it
+name = "flash"              # boots and runs from sits in the module the board carries.
+kind = "flash"
+size = 0x1000000
+source = "M5Stack documentation, CoreP4X, Specifications: 16MB of flash, on the Stamp-P4X module. 16 MB = 0x1000000."
+
+[debug]
+signals = []
+exposure = "unknown"
+fitted = "unknown"
+onboard = "chip-usb-jtag"
+recovery = "mask-rom"
+source = "M5Stack documentation, CoreP4X: the USB-C port named for download, debug and the USB device reaches the chip's own USB Serial/JTAG controller, so a host reaches the chip's debug interface over the board's own USB connector with no probe. The chip's separate JTAG signals are on GPIO2 to GPIO5 (ESP32-P4 Series Datasheet, pre-release v0.7, Table 2-3), which the board uses for its audio parts; whether they reach a pad is not established by a document held here, so the exposure is recorded as unknown rather than guessed. The same datasheet's Table 3-3, Chip Boot Mode Control: GPIO35 low and GPIO36 high at reset select Joint Download Boot mode, which supports USB-Serial-JTAG Download Boot; the board's power button, held until its green LED flashes, starts it (CoreP4X, Learn). That mode is selected before any flash contents execute, so writing the flash cannot remove it."

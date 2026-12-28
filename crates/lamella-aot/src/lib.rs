@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod as_stored;
 pub mod cil;
 pub mod debugmap;
 pub mod dwarf;

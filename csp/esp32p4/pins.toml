@@ -1,0 +1,7 @@
+# PIN map: pin x function -> (instance, signal) for the ESP32-P4.
+# It lists only the cells a binding uses, not the datasheet's whole table, and no binding uses one.
+
+[table]
+kind = "pins"
+family = "esp32p4"
+sources = ["ESP32-P4 Series Datasheet, pre-release v0.7, chapter 2 (the pins and their functions)"]

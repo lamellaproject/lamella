@@ -296,7 +296,7 @@ impl Binder {
     /// (C# 8.0 proposal, Async Streams, Async Iterators, Syntax). Check the
     /// signature before lowering an async method or a synchronous iterator.
     pub(crate) fn check_async_iterator(&mut self, result: &TypeSymbol, member: Box<str>, name: Span) {
-        let ordinary = result.is_void() || super::is_system_task(result) || super::is_system_task_of_t(result);
+        let ordinary = result.is_void() || self.returns_a_task(result);
         if !ordinary && self.iterator_result(result) != IteratorResult::Asynchronous && self.names_a_known_type(result) {
             self.report(Diagnostic::new(DiagnosticKind::AsyncReturnType, name));
             return;

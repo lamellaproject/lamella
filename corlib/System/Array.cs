@@ -85,6 +85,15 @@ namespace System
         public void SetValue(object value, int index)
         {
             Lamella.Runtime.ArrayAccess.CheckSingleIndex(this, index);
+            if (!Lamella.Runtime.ArrayAccess.StoreConverted(this, value, index))
+                Lamella.Runtime.ArrayAccess.SetFlatValue(this, value, index);
+        }
+
+        // SetValue for a value that needs no conversion to the element type, such as one that came out of an array of that
+        // type. A compiled program that calls no more than this does not carry the code that converts.
+        internal void SetAsStored(object value, int index)
+        {
+            Lamella.Runtime.ArrayAccess.CheckSingleIndex(this, index);
             Lamella.Runtime.ArrayAccess.SetFlatValue(this, value, index);
         }
 
@@ -186,8 +195,8 @@ namespace System
             while (i < j)
             {
                 object tmp = array.GetValue(i);
-                array.SetValue(array.GetValue(j), i);
-                array.SetValue(tmp, j);
+                array.SetAsStored(array.GetValue(j), i);
+                array.SetAsStored(tmp, j);
                 i = i + 1;
                 j = j - 1;
             }
@@ -202,7 +211,26 @@ namespace System
             Copy(sourceArray, 0, destinationArray, 0, length);
         }
 
+        internal static void CopyAsStored(Array sourceArray, Array destinationArray, int length)
+        {
+            CopyAsStored(sourceArray, 0, destinationArray, 0, length);
+        }
+
         public static void Copy(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length)
+        {
+            if (!CopyConverted(sourceArray, sourceIndex, destinationArray, destinationIndex, length))
+                CopyAsStored(sourceArray, sourceIndex, destinationArray, destinationIndex, length);
+        }
+
+        // The part of Copy that converts: it widens each number, or takes each value out of its box, and refuses a pair of
+        // arrays that cannot be copied. It answers false for every other copy, and for arguments that CopyAsStored has an
+        // exception for. This body is the interpreter's, which does all of it in CopyCore. A compiled class library has the
+        // body that converts in its place.
+        private static bool CopyConverted(Array source, int sourceIndex, Array destination, int destinationIndex, int length) { return false; }
+
+        // This is Copy for two arrays between which no element is converted, such as two of one type. The class library calls it
+        // wherever it copies its own elements, so that a compiled program does not carry the code that converts.
+        internal static void CopyAsStored(Array sourceArray, int sourceIndex, Array destinationArray, int destinationIndex, int length)
         {
             if ((object)sourceArray == null) throw new ArgumentNullException("sourceArray");
             if ((object)destinationArray == null) throw new ArgumentNullException("destinationArray");
@@ -244,6 +272,12 @@ namespace System
         {
             if ((object)array != null && array.Rank != 1) throw new ArgumentException("array");
             Copy(this, GetLowerBound(0), array, index, Length);
+        }
+
+        internal void CopyToAsStored(Array array, int index)
+        {
+            if ((object)array != null && array.Rank != 1) throw new ArgumentException("array");
+            CopyAsStored(this, GetLowerBound(0), array, index, Length);
         }
 
         [Lamella.Runtime.RuntimeProvided]
@@ -298,10 +332,10 @@ namespace System
                 int j = i - 1;
                 while (j >= 0 && comparer.Compare(key, array.GetValue(j)) < 0)
                 {
-                    array.SetValue(array.GetValue(j), j + 1);
+                    array.SetAsStored(array.GetValue(j), j + 1);
                     j = j - 1;
                 }
-                array.SetValue(key, j + 1);
+                array.SetAsStored(key, j + 1);
             }
         }
 

@@ -494,7 +494,7 @@ namespace System.Net.Security
                 if (length <= 0 || length > probe.Length) return null;
             }
             byte[] der = new byte[length];
-            Array.Copy(probe, der, length);
+            Array.CopyAsStored(probe, der, length);
             return new X509Certificate(der);
         }
 

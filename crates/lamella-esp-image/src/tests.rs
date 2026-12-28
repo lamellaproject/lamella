@@ -1,5 +1,5 @@
 use super::*;
-use lamella_esp_chip::{Boot, FirstStage, FlashMmu, CHIPS, ESP32_C6, ESP32_S31, ESP32_S31_BOOT};
+use lamella_esp_chip::{Boot, FirstStage, FlashMmu, CHIPS, ESP32_C6, ESP32_P4, ESP32_S31, ESP32_S31_BOOT};
 
 /// `EM_RISCV`.
 const RISCV: u16 = 243;
@@ -86,6 +86,23 @@ fn the_rom_loaded_image_is_the_one_the_s31s_rom_ran() {
     assert_eq!(&image.bytes[..64], &ran);
     assert_eq!(&image.bytes[64..], &lamella_pe::sha256::sha256(&ran));
     assert_eq!((image.flash_offset, image.entry), (0x2000, 0x2F06_A2B0));
+}
+
+/// **AN IMAGE SAYS WHICH REVISIONS OF ITS CHIP IT RUNS ON: THE ONES THE CHIP's ROW DESCRIBES.** The
+/// ESP32-P4's row describes v3.0 to v3.99, so its image gives 300 as its lowest revision and 399 as its
+/// highest, and a loader that checks them does not start it on a chip of revision v1.x, whose memory is
+/// laid out another way. The rest of the header is the ESP32-P4's too: chip ID 18, and code `0xF` for a
+/// flash clock of 80 MHz.
+#[test]
+fn an_image_says_which_revisions_of_its_chip_it_runs_on() {
+    let at = 0x4FF8_0000;
+    let program = elf(RISCV, at, &[(at, at, &J_SELF)]);
+    let image = build(&ESP32_P4, &program, Form::RomLoaded(DIO_16MB_80MHZ)).unwrap();
+    assert_eq!(image.flash_offset, 0x2000);
+    assert_eq!(image.bytes[..4], [0xE9, 1, 2, 0x4F]);
+    assert_eq!(image.bytes[12..14], 18u16.to_le_bytes());
+    assert_eq!(image.bytes[15..17], 300u16.to_le_bytes(), "the lowest revision");
+    assert_eq!(image.bytes[17..19], 399u16.to_le_bytes(), "the highest revision");
 }
 
 /// **THE HEADER's FLASH CLOCK CODE IS THE CHIP's OWN**: asked for 80 MHz, the ESP32-C6's image carries
@@ -205,8 +222,8 @@ fn each_rule_of_a_form_refuses_a_program_that_breaks_it() {
 }
 
 /// **A FORM THE CHIP CANNOT TAKE IS REFUSED BEFORE THE PROGRAM IS READ**: a program in place on a chip
-/// whose ROM has no direct boot and whose row holds no first stage, and a flash clock the chip's row
-/// gives no code for. Bytes that are no executable are refused for the chip, not for themselves.
+/// whose row gives neither a direct boot nor a first stage, and a flash clock the chip's row gives no
+/// code for. Bytes that are no executable are refused for the chip, not for themselves.
 #[test]
 fn a_form_the_chip_cannot_take_is_refused_before_the_program_is_read() {
     let program = elf(RISCV, 0x2F00_0000, &[(0x2F00_0000, 0x2F00_0000, &J_SELF)]);
@@ -432,16 +449,19 @@ fn a_request_to_run_in_place_the_chip_cannot_take_is_refused_before_the_program_
     }
     assert_eq!(
         BuildError::NoInPlaceStart { chip: "ESP32-S31" }.to_string(),
-        "the chip table does not say how the ESP32-S31 starts a program in place: its ROM has no direct boot, and its row holds no first stage"
+        "the chip table does not say how the ESP32-S31 starts a program in place: its row holds neither a direct boot nor a first stage"
     );
 }
 
 /// **A SEGMENT THE ROM LOADS MUST LIE IN THE RAM THE ROM LEAVES AN IMAGE**, not only in the chip's
-/// SRAM: one in the ROM's own stack is refused, on the ESP32-S31 at `0x2F07_B000` and on the ESP32-C6
-/// at `0x4087_D000`.
+/// SRAM: one in the ROM's own stack is refused, on the ESP32-S31 at `0x2F07_B000`, on the ESP32-C6 at
+/// `0x4087_D000` and on the ESP32-P4 at `0x4FFB_B000`, and so is one where the ESP32-P4's L2 cache may
+/// be, at `0x4FF4_0000`.
 #[test]
 fn a_segment_the_rom_loads_must_lie_in_the_ram_the_rom_leaves() {
-    for (chip, address) in [(&ESP32_S31, 0x2F07_B000), (&ESP32_C6, 0x4087_D000)] {
+    for (chip, address) in
+        [(&ESP32_S31, 0x2F07_B000), (&ESP32_C6, 0x4087_D000), (&ESP32_P4, 0x4FFB_B000), (&ESP32_P4, 0x4FF4_0000)]
+    {
         let program = elf(RISCV, address, &[(address, address, &J_SELF)]);
         assert_eq!(
             build(chip, &program, Form::RomLoaded(DIO_16MB_80MHZ)),

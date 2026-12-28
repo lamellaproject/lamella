@@ -69,9 +69,13 @@ namespace System
             return this == obj;
         }
 
+        // Equal numbers have one hash. Both zeros are equal, and every NaN is equal to
+        // every other one, whatever their bits are, so only the exponent counts for them.
         public override int GetHashCode()
         {
-            return BitConverter.SingleToInt32Bits(this);
+            int bits = BitConverter.SingleToInt32Bits(this);
+            if (this == 0.0f || IsNaN(this)) bits &= 0x7F800000;
+            return bits;
         }
 
         [Lamella.Runtime.RuntimeProvided] public override string ToString() { return null; }

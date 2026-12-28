@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use lamella_syntax::ast::TypeParameter;
 
+mod tuple_projections;
+
 /// The declaration that introduces a type parameter in a compilation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TypeParameterOwner {
@@ -124,7 +126,7 @@ pub type TupleElementNames = [Option<Box<str>>];
 #[derive(Debug, Clone)]
 pub struct TypeArguments {
     types: Box<[TypeSymbol]>,
-    names: Option<Box<Box<TupleElementNames>>>,
+    names: Option<Box<tuple_projections::Names>>,
 }
 
 impl TypeArguments {
@@ -132,14 +134,14 @@ impl TypeArguments {
     /// is the same as none.
     #[must_use]
     pub fn named(mut self, names: Vec<Option<Box<str>>>) -> Self {
-        self.names = names.iter().any(Option::is_some).then(|| Box::new(names.into_boxed_slice()));
+        self.names = tuple_projections::Names::available(names);
         self
     }
 
     /// The names of the elements, when these are the arguments of a tuple type that names one.
     #[must_use]
     pub fn names(&self) -> Option<&TupleElementNames> {
-        self.names.as_deref().map(|names| &**names)
+        self.names.as_deref().and_then(tuple_projections::Names::visible)
     }
 
     /// Another argument for each of these, with the names kept. `types` has to have as many.
@@ -496,6 +498,7 @@ impl fmt::Display for TypeSymbol {
 pub(crate) enum IdentifierStyle {
     Plain,
     EscapeKeywords,
+    TupleTarget,
 }
 
 impl IdentifierStyle {
@@ -503,7 +506,7 @@ impl IdentifierStyle {
     // name such as `@int` from the predefined type `int` (ECMA-334 2nd ed
     // 9.4.2, Identifiers).
     pub(crate) fn identifier(self, name: &str) -> Cow<'_, str> {
-        if matches!(self, Self::EscapeKeywords) && lamella_syntax::token::Keyword::from_text(name).is_some() {
+        if matches!(self, Self::EscapeKeywords | Self::TupleTarget) && lamella_syntax::token::Keyword::from_text(name).is_some() {
             Cow::Owned(alloc::format!("@{name}"))
         } else {
             Cow::Borrowed(name)
@@ -525,6 +528,7 @@ pub(crate) fn write_type(
     namespace_parts: &dyn Fn(&TypeSymbol) -> usize,
     style: IdentifierStyle,
 ) -> fmt::Result {
+    if let Some(result) = style.write_tuple(f, ty, namespace_parts) { return result; }
     match ty {
         TypeSymbol::Special(special) => f.write_str(special.keyword()),
         TypeSymbol::Parameter(parameter) => f.write_str(&style.identifier(&parameter.name)),

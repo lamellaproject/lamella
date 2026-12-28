@@ -19,9 +19,11 @@ use core::fmt;
 
 use lamella_cil::Opcode;
 use lamella_cil_runtime::module::{IntrinsicType, RawCil};
-use lamella_cil_runtime::{MethodId, Module, TypeId, Value};
+use lamella_cil_runtime::{CastElem, MethodId, Module, TypeId, Value};
 use lamella_metadata::{Assembly, SigType};
 use lamella_token::Token;
+
+use super::variance::Variance;
 
 use super::{
     FIELD, FieldNameIndex, MEMBER_REF, METHOD_DEF, METHOD_SPEC, TYPE_DEF, TYPE_REF, TYPE_SPEC,
@@ -1540,6 +1542,8 @@ struct MadeInstantiation {
     own_field_slots: Vec<u32>,
     own_static_slots: Vec<usize>,
     methods: Vec<Option<MethodId>>,
+    /// Its arguments with their variance ([`super::settle::Constructed::varying`]).
+    varying: Vec<(Variance, CastElem)>,
 }
 
 impl SessionInstantiations {
@@ -1592,6 +1596,7 @@ impl SessionInstantiations {
                 definition: (sources.iter().position(|source| source.asm == declaring)?, row),
                 arguments: super::settle::Arguments::Named(made.arguments.clone()?),
                 methods: made.methods.clone(),
+                varying: made.varying.clone(),
             })
         };
         self.types.iter().filter_map(of).collect()
@@ -2357,6 +2362,8 @@ pub(crate) fn monomorphize<'pe>(
     for (position, source) in sources.iter().enumerate() {
         bind_closed_type_specs(
             module,
+            sources,
+            &mut next_synthetic_row,
             &source.assembly,
             source.asm,
             position,
@@ -2436,6 +2443,17 @@ pub(crate) fn monomorphize<'pe>(
         }
     }
 
+    let made = MadeTypes { sources, instantiations, emitted: &emitted };
+    let mut declared: BTreeMap<(usize, u32), Vec<Variance>> = BTreeMap::new();
+    let mut varying: Vec<Vec<(Variance, CastElem)>> = emitted
+        .iter()
+        .map(|made_type @ (index, entry)| {
+            let of = declared.entry((entry.source, entry.def_row)).or_insert_with(|| {
+                super::variance::declared(&sources[entry.source].assembly, entry.def_row, &instantiations[*index].definition)
+            });
+            made.varying(module, &mut next_synthetic_row, type_index, made_type, of)
+        })
+        .collect();
     next_synthetic_row = reflect::ReflectedTypes {
         sources,
         instantiations,
@@ -2456,7 +2474,8 @@ pub(crate) fn monomorphize<'pe>(
     lowering.member_sites = explicit.noted.into_inner();
     lowering.constructed = emitted
         .iter()
-        .map(|(index, entry)| super::settle::Constructed {
+        .zip(&varying)
+        .map(|((index, entry), varying)| super::settle::Constructed {
             type_id: entry.type_id,
             definition: (entry.source, entry.def_row),
             arguments: super::settle::Arguments::Written {
@@ -2464,6 +2483,7 @@ pub(crate) fn monomorphize<'pe>(
                 types: instantiations[*index].arguments.clone(),
             },
             methods: entry.methods.clone(),
+            varying: varying.clone(),
         })
         .collect();
     if let Some(session) = session.as_mut() {
@@ -2475,7 +2495,7 @@ pub(crate) fn monomorphize<'pe>(
             .iter()
             .any(is_new)
             .then(|| lamella_generics::Program::new(&assemblies).naming_each_assembly());
-        for (index, entry) in emitted.into_iter().filter(is_new) {
+        for ((index, entry), varying) in emitted.into_iter().zip(varying.drain(..)).filter(|(made_type, _)| is_new(made_type)) {
             let want = &instantiations[index];
             let named = |argument| program.as_ref()?.type_named(want.world, argument);
             session.add(
@@ -2487,6 +2507,7 @@ pub(crate) fn monomorphize<'pe>(
                     own_field_slots: entry.own_field_slots,
                     own_static_slots: entry.own_static_slots,
                     methods: entry.methods,
+                    varying,
                 },
             );
         }
@@ -4397,6 +4418,7 @@ fn bind_open_token<'pe>(
                 same_names.of_site(owner_source, world, &sig, type_arguments, method_arguments);
             bind_type_operand(
                 module,
+                next_synthetic_row,
                 operand,
                 asm,
                 sources,
@@ -4546,6 +4568,7 @@ fn bind_open_token<'pe>(
 #[allow(clippy::too_many_arguments)]
 fn bind_type_operand<'pe>(
     module: &mut Module,
+    next_row: &mut u32,
     operand: &DefinitionSource<'pe>,
     site_asm: u8,
     sources: &[DefinitionSource<'pe>],
@@ -4571,7 +4594,12 @@ fn bind_type_operand<'pe>(
         token: site.token.0,
     };
 
-    module.bind_cast_elem(site_asm, synthetic, cast_elem_of_sig(asm, substituted));
+    let made = MadeTypes { sources, instantiations, emitted };
+    let shape = match spelled.filter(|_| is_array_of_a_constructed_type(substituted)) {
+        Some(name) => made.shape(module, next_row, asm, substituted, name),
+        None => cast_elem_of_sig(asm, substituted),
+    };
+    module.bind_cast_elem(site_asm, synthetic, shape);
     if matches!(substituted, SigType::SzArray(_) | SigType::Array { .. } | SigType::Pointer(_)) {
         // Structural arguments can name element types that no direct operand references.
         // Bind them in the argument's assembly, including ownership marks for array bases.
@@ -4612,7 +4640,9 @@ fn bind_type_operand<'pe>(
             }
             let target = &instantiations[*target_index];
             let target_asm = sources[target.world].asm;
-            if let Some(shape) = vector_interface_shape(target_asm, &target.definition, &target.arguments) {
+            let handle = lamella_cil_runtime::module::asm_key(site_asm, synthetic.0);
+            let shape = made.shape_of_token(module, next_row, target, handle);
+            if matches!(shape, CastElem::VectorInterface(_)) {
                 for argument in &target.arguments {
                     super::bind_signature_elements(
                         &sources[target.world].assembly,
@@ -4622,15 +4652,15 @@ fn bind_type_operand<'pe>(
                         argument,
                     );
                 }
-                module.bind_cast_elem(site_asm, synthetic, shape);
             }
+            module.bind_cast_elem(site_asm, synthetic, shape);
             Ok(())
         }
         SigType::Class(token) | SigType::ValueType(token) => {
             let name = assembly.type_token_name(*token).ok_or_else(unbound)?;
             #[cfg(feature = "exceptions")]
             if site.caught {
-                let tag = super::exception_tag_for_name(name.namespace, name.name);
+                let tag = assembly.exception_tag(*token);
                 module.bind_catch_type_tag(site_asm, synthetic, tag);
             }
             // A named argument may occur only in a MethodSpec. Give its payload handle the
@@ -4754,16 +4784,122 @@ pub(crate) fn primitive_display_name(sig: &SigType) -> &'static str {
     }
 }
 
-/// The cast shape of a type test whose target is a routed vector interface at one element type --
-/// [`VECTOR_INTERFACES`] -- as `CastElem::VectorInterface` over the element's shape, the tokens in
-/// `arguments` read in assembly `asm`; `None` for any other instantiation, which a test compares by
-/// its type.
-fn vector_interface_shape(asm: u8, definition: &str, arguments: &[SigType]) -> Option<lamella_cil_runtime::CastElem> {
-    match arguments {
-        [element] if is_vector_interface(definition) => Some(lamella_cil_runtime::CastElem::VectorInterface(
-            Box::new(cast_elem_of_sig(asm, element)),
-        )),
-        _ => None,
+/// The types that a lowering made of constructed types, for the cast shapes of what is built from them.
+///
+/// An array is compatible with another array's type by its elements' type (ECMA-335 6th ed I.8.7.1,
+/// array-element-compatible-with), and the tokens of a signature do not say which constructed type an element is. So a shape has
+/// such an element by the handle of the type that was made of it, as it has a plain class: a `Crate<int>[]` is no `Crate<string>[]`.
+#[derive(Clone, Copy)]
+struct MadeTypes<'a, 'pe> {
+    sources: &'a [DefinitionSource<'pe>],
+    instantiations: &'a [Instantiation],
+    emitted: &'a [(usize, Emitted)],
+}
+
+impl MadeTypes<'_, '_> {
+    /// The cast shape of `sig`, written in assembly `asm`, whose canonical name is `name`: [`cast_elem_of_sig`]'s, with each
+    /// constructed type in it named by its type.
+    fn shape(&self, module: &mut Module, next_row: &mut u32, asm: u8, sig: &SigType, name: &str) -> CastElem {
+        let made = match sig {
+            SigType::SzArray(element) => name
+                .strip_suffix("[]")
+                .map(|name| CastElem::Array(Box::new(self.shape(module, next_row, asm, element, name)))),
+            SigType::Array { element, rank } => name
+                .strip_suffix(']')
+                .and_then(|name| name.trim_end_matches(',').strip_suffix('['))
+                .map(|name| CastElem::MdArray {
+                    element: Box::new(self.shape(module, next_row, asm, element, name)),
+                    rank: *rank,
+                }),
+            SigType::GenericInst { .. } => self.handle(module, next_row, name).map(CastElem::Named),
+            _ => None,
+        };
+        made.unwrap_or_else(|| cast_elem_of_sig(asm, sig))
+    }
+
+    /// The cast shape of a token bound to the instantiation `want`, `handle`: the type itself, or for a routed vector interface at
+    /// one element type ([`VECTOR_INTERFACES`]) `CastElem::VectorInterface` over the element's shape.
+    fn shape_of_token(&self, module: &mut Module, next_row: &mut u32, want: &Instantiation, handle: u64) -> CastElem {
+        match (&want.arguments[..], &argument_names(want)[..]) {
+            ([element], [name]) if is_vector_interface(&want.definition) => {
+                let asm = self.sources[want.world].asm;
+                CastElem::VectorInterface(Box::new(self.shape(module, next_row, asm, element, name)))
+            }
+            _ => CastElem::Named(handle),
+        }
+    }
+
+    /// The cast shapes of the type arguments of one of `emitted`, each with the variance of its type parameter, which `declared` has.
+    /// Empty where none varies.
+    fn varying(
+        &self,
+        module: &mut Module,
+        next_row: &mut u32,
+        type_index: &TypeNameIndex,
+        (index, _): &(usize, Emitted),
+        declared: &[Variance],
+    ) -> Vec<(Variance, CastElem)> {
+        if declared.is_empty() {
+            return Vec::new();
+        }
+        let want = &self.instantiations[*index];
+        let world = &self.sources[want.world];
+        let arguments = want.arguments.iter().zip(argument_names(want));
+        let shapes = arguments.map(|(argument, name)| {
+            // An argument can be the only place that names a type, whose token nothing else binds.
+            super::bind_signature_elements(&world.assembly, module, world.asm, type_index, argument);
+            self.shape(module, next_row, world.asm, argument, name)
+        });
+        declared.iter().copied().zip(shapes).collect()
+    }
+
+    /// The handle of the type that was made of the constructed type called `name`: the one it has, or a new one where no token names
+    /// it. `None` where none was made, and where two were: the types of one name of two assemblies ([`SameNames`]) are not told apart
+    /// by it.
+    fn handle(&self, module: &mut Module, next_row: &mut u32, name: &str) -> Option<u64> {
+        let mut called = self.emitted.iter().filter(|(index, _)| self.instantiations[*index].name == name);
+        let (index, entry) = called.next()?;
+        if called.next().is_some() {
+            return None;
+        }
+        if let Some(handle) = module.type_handle_of(entry.type_id) {
+            return Some(handle);
+        }
+        let want = &self.instantiations[*index];
+        let asm = self.sources[entry.source].asm;
+        let token = Token::new(SYNTHETIC_TABLE, *next_row);
+        *next_row += 1;
+        module.bind_type_token(asm, token, entry.type_id);
+        module.bind_type_name(asm, token, simple_name(&want.definition));
+        let handle = lamella_cil_runtime::module::asm_key(asm, token.0);
+        let shape = self.shape_of_token(module, next_row, want, handle);
+        module.bind_cast_elem(asm, token, shape);
+        Some(handle)
+    }
+}
+
+/// The canonical names of the type arguments in the name of `want`: `X` and `Y[,]` of ``Pair`2[X,Y[,]]``.
+fn argument_names(want: &Instantiation) -> Vec<&str> {
+    let list = want.name.strip_prefix(want.definition.as_str()).and_then(|rest| rest.strip_prefix('[')?.strip_suffix(']'));
+    let mut brackets = 0usize;
+    let mut ends_a_name = |character| {
+        match character {
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            _ => {}
+        }
+        character == ',' && brackets == 0
+    };
+    list.map(|list| list.split(&mut ends_a_name).collect()).unwrap_or_default()
+}
+
+/// Whether `sig` is an array, of arrays or not, of a constructed type.
+fn is_array_of_a_constructed_type(sig: &SigType) -> bool {
+    match sig {
+        SigType::SzArray(element) | SigType::Array { element, .. } => {
+            matches!(element.as_ref(), SigType::GenericInst { .. }) || is_array_of_a_constructed_type(element)
+        }
+        _ => false,
     }
 }
 
@@ -4788,10 +4924,14 @@ fn note_closed_site_miss(
 }
 
 /// Binds every CLOSED `TypeSpec` row naming one of these instantiations to its type identity, so a
-/// `castclass` / `isinst` / `ldtoken` / `box` of `Pair<int,string>` reaches the type this pass made.
+/// `castclass` / `isinst` / `ldtoken` / `box` of `Pair<int,string>` reaches the type this pass made. A row
+/// that names an array of one gets that type into its cast shape, and so does the row by which a rectangular
+/// array of one is made.
 #[allow(clippy::too_many_arguments)]
 fn bind_closed_type_specs<'pe>(
     module: &mut Module,
+    sources: &[DefinitionSource<'pe>],
+    next_row: &mut u32,
     assembly: &Assembly<'pe>,
     asm: u8,
     world: usize,
@@ -4800,6 +4940,19 @@ fn bind_closed_type_specs<'pe>(
     same_names: &SameNames<'_, '_>,
     lowering: &mut Lowering,
 ) {
+    let made = MadeTypes { sources, instantiations, emitted };
+    let name_the_element = |module: &mut Module, next_row: &mut u32, token: Token, sig: &SigType| {
+        let is_tested = module.cast_elem(lamella_cil_runtime::module::asm_key(asm, token.0)).is_some();
+        if let Some(name) = spell_site(assembly, sig).filter(|_| is_tested) {
+            let shape = made.shape(module, next_row, asm, sig, &name);
+            module.bind_cast_elem(asm, token, shape);
+        }
+    };
+    for (row, member) in (1u32..).map_while(|row| Some((row, assembly.member_ref(row)?))) {
+        if let Some(sig) = assembly.type_spec_signature(member.parent()).filter(is_array_of_a_constructed_type) {
+            name_the_element(module, next_row, Token::new(MEMBER_REF, row), &sig);
+        }
+    }
     for row in 1..=u32::from(u16::MAX) {
         let token = Token::new(TYPE_SPEC, row);
         let Some(sig) = assembly.type_spec_signature(token) else {
@@ -4810,6 +4963,9 @@ fn bind_closed_type_specs<'pe>(
             arguments,
         } = &sig
         else {
+            if is_array_of_a_constructed_type(&sig) {
+                name_the_element(module, next_row, token, &sig);
+            }
             continue;
         };
         let definition_token = match definition.as_ref() {
@@ -4839,10 +4995,8 @@ fn bind_closed_type_specs<'pe>(
         let (index, entry) = &emitted[target];
         module.bind_type_token(asm, token, entry.type_id);
         module.bind_type_name(asm, token, simple_name(&instantiations[*index].definition));
-        let shape = match vector_interface_shape(asm, &instantiations[*index].definition, arguments) {
-            Some(shape) => shape,
-            None => lamella_cil_runtime::CastElem::Named(lamella_cil_runtime::module::asm_key(asm, token.0)),
-        };
+        let handle = lamella_cil_runtime::module::asm_key(asm, token.0);
+        let shape = made.shape_of_token(module, next_row, &instantiations[*index], handle);
         module.bind_cast_elem(asm, token, shape);
         #[cfg(feature = "exceptions")]
         {

@@ -251,6 +251,7 @@ pub fn parameter_infos(parameters: &[Parameter]) -> alloc::vec::Vec<crate::symbo
                 .as_ref()
                 .and_then(crate::declaration::fold_parameter_default),
             default_type: None,
+            caller: None,
         })
         .collect()
 }

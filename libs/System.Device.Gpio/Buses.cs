@@ -10,6 +10,8 @@ namespace Lamella.Hardware
     internal delegate I2cDriver I2cDriverFactory();
 
     /// <summary>Creates the GPIO driver, on first use.</summary>
+    /// <remarks>Two threads that make their first controller at the same moment may each call it, and
+    /// only one of the two drivers is used, so creating one must change nothing on the chip.</remarks>
     internal delegate GpioDriver GpioDriverFactory();
 
 #if LAMELLA_SURFACE_FLOAT
@@ -53,7 +55,10 @@ namespace Lamella.Hardware
         /// standard-mode rate every I2C device supports.</summary>
         public const int DefaultI2cBusHz = 100000;
         private static GpioDriverFactory _gpioFactory;
-        private static GpioDriver _gpioDriver;
+        private static volatile GpioDriver _gpioDriver;
+#if LAMELLA_SURFACE_THREADS
+        private static int _gpioTaken;
+#endif
 #if LAMELLA_SURFACE_FLOAT
         private static PwmChannelFactory[] _pwmFactories = new PwmChannelFactory[BusCount];
 #endif
@@ -229,20 +234,24 @@ namespace Lamella.Hardware
         internal static SpiDriver FindSpi(int busId)
         {
             if (busId < 0 || busId >= BusCount) return null;
-            if ((object)_spiDrivers[busId] != null) return _spiDrivers[busId];
+            if ((object)_spiDrivers[busId] == null)
+            {
+#if LAMELLA_SURFACE_THREADS
+                lock (_spiDrivers)
+#endif
+                {
+                    if ((object)_spiDrivers[busId] == null) _spiDrivers[busId] = MakeSpi(busId);
+                }
+            }
+            return _spiDrivers[busId];
+        }
+
+        private static SpiDriver MakeSpi(int busId)
+        {
             SpiDriverFactory factory = _spiFactories[busId];
-            SpiDriver created;
-            if ((object)factory != null)
-            {
-                created = factory();
-                if ((object)created == null) throw FactoryReturnedNull("SPI", "bus", busId);
-            }
-            else
-            {
-                created = BoardDrivers.CreateSpi(busId);
-                if ((object)created == null) return null;
-            }
-            _spiDrivers[busId] = created;
+            if ((object)factory == null) return BoardDrivers.CreateSpi(busId);
+            SpiDriver created = factory();
+            if ((object)created == null) throw FactoryReturnedNull("SPI", "bus", busId);
             return created;
         }
 
@@ -263,20 +272,24 @@ namespace Lamella.Hardware
         internal static I2cDriver CreatedI2c(int busId)
         {
             if (busId < 0 || busId >= BusCount) return null;
-            if ((object)_i2cDrivers[busId] != null) return _i2cDrivers[busId];
+            if ((object)_i2cDrivers[busId] == null)
+            {
+#if LAMELLA_SURFACE_THREADS
+                lock (_spiDrivers)
+#endif
+                {
+                    if ((object)_i2cDrivers[busId] == null) _i2cDrivers[busId] = MakeI2c(busId);
+                }
+            }
+            return _i2cDrivers[busId];
+        }
+
+        private static I2cDriver MakeI2c(int busId)
+        {
             I2cDriverFactory factory = _i2cFactories[busId];
-            I2cDriver created;
-            if ((object)factory != null)
-            {
-                created = factory();
-                if ((object)created == null) throw FactoryReturnedNull("I2C", "bus", busId);
-            }
-            else
-            {
-                created = BoardDrivers.CreateI2c(busId);
-                if ((object)created == null) return null;
-            }
-            _i2cDrivers[busId] = created;
+            if ((object)factory == null) return BoardDrivers.CreateI2c(busId);
+            I2cDriver created = factory();
+            if ((object)created == null) throw FactoryReturnedNull("I2C", "bus", busId);
             return created;
         }
 
@@ -290,8 +303,16 @@ namespace Lamella.Hardware
             if ((object)driver == null) return 0;
             if (_i2cRunning[busId] == 0)
             {
-                driver.Configure(busHz);
-                _i2cRunning[busId] = busHz;
+#if LAMELLA_SURFACE_THREADS
+                lock (_spiDrivers)
+#endif
+                {
+                    if (_i2cRunning[busId] == 0)
+                    {
+                        driver.Configure(busHz);
+                        _i2cRunning[busId] = busHz;
+                    }
+                }
             }
             return _i2cRunning[busId];
         }
@@ -299,7 +320,22 @@ namespace Lamella.Hardware
         /// <summary>The GPIO controller's driver, or null where there is none.</summary>
         internal static GpioDriver FindGpio()
         {
-            if ((object)_gpioDriver != null) return _gpioDriver;
+            if ((object)_gpioDriver == null)
+            {
+                GpioDriver made = MakeGpio();
+                if ((object)made == null) return null;
+#if LAMELLA_SURFACE_THREADS
+                if (System.Threading.Interlocked.Exchange(ref _gpioTaken, 1) == 0) _gpioDriver = made;
+                while ((object)_gpioDriver == null) { }
+#else
+                _gpioDriver = made;
+#endif
+            }
+            return _gpioDriver;
+        }
+
+        private static GpioDriver MakeGpio()
+        {
             GpioDriver created;
             if ((object)_gpioFactory != null)
             {
@@ -315,7 +351,6 @@ namespace Lamella.Hardware
                 if ((object)created == null) return null;
             }
             created.Outputs = new bool[created.PinCount];
-            _gpioDriver = created;
             return created;
         }
 

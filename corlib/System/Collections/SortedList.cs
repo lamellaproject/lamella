@@ -252,7 +252,8 @@ namespace System.Collections
             if (array.Rank != 1) throw new ArgumentException("array");
             if (index < 0) throw new ArgumentOutOfRangeException("arrayIndex");
             if (index > array.Length - size) throw new ArgumentException();
-            for (int i = 0; i < size; i++) array.SetValue(new DictionaryEntry(keys[i], values[i]), index + i);
+            // No other type takes a DictionaryEntry's place in an array, so nothing here is converted.
+            for (int i = 0; i < size; i++) array.SetAsStored(new DictionaryEntry(keys[i], values[i]), index + i);
         }
     }
 }

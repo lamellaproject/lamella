@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod collection;
+
 pub(super) type ExtensionTier = Vec<(TypeSymbol, Vec<MethodSymbol>)>;
 
 pub(super) struct ExtensionSelection {
@@ -605,7 +607,7 @@ impl Binder {
     ) -> bool {
         let receiver = &inference.arguments[0];
         if !matches!(
-            self.lookup_member(&receiver.ty, name, Some(type_arguments.len())),
+            self.method_for_extension_error(receiver, name, type_arguments.len()),
             Ok(MemberResolution::NoSuchMember(_))
         ) {
             return false;

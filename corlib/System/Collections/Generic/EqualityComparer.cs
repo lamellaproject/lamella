@@ -2,6 +2,9 @@
 #if LAMELLA_SURFACE_NETFX_2_0
 namespace System.Collections.Generic
 {
+    // DefaultEquality<T> compares through IEquatable<T> when T implements
+    // that interface. Otherwise the virtual Object.Equals method decides.
+    // The object comparison boxes value types, so a search can allocate.
     /// <summary>Provides a default equality comparison for <typeparamref name="T"/>.</summary>
     /// <typeparam name="T">The type of objects to compare.</typeparam>
     public abstract class EqualityComparer<T> : IEqualityComparer<T>

@@ -277,9 +277,9 @@ fn tap_reading(idcode: Option<u32>, ir_len: usize) -> IdcodeDevice {
     IdcodeDevice { ir_len, idcode_instruction: 1, idcode }
 }
 
-/// **A CHIP IS PLACED BY ITS WHOLE CHAIN**: the C6's one TAP, and the S31's Debug Module behind the
-/// second of two, past the first in BYPASS; neither a chain's TAPs reversed nor one TAP read twice
-/// names a row, and the refusal names every TAP the chain reads, in order.
+/// **A CHIP IS PLACED BY ITS WHOLE CHAIN**: the C6's one TAP, and the S31's and the P4's Debug Module
+/// behind the second of two, past the first in BYPASS; neither a chain's TAPs reversed nor the C6's TAP
+/// read twice names a row, and the refusal names every TAP the chain reads, in order.
 #[cfg(feature = "usbbulk")]
 #[test]
 fn a_chip_is_placed_by_its_whole_chain_and_an_unknown_chain_is_refused_naming_every_tap() {
@@ -295,6 +295,10 @@ fn a_chip_is_placed_by_its_whole_chain_and_an_unknown_chain_is_refused_naming_ev
         place(vec![tap_reading(Some(0x0000_3C25), 5), tap_reading(Some(0x0002_0C25), 5)]).unwrap(),
         ("ESP32-S31", ChainPosition { ir_tdo_side: 5, ir_tdi_side: 0, dr_tdo_side: 1, dr_tdi_side: 0 })
     );
+    assert_eq!(
+        place(vec![tap_reading(Some(0x0001_2C25), 5), tap_reading(Some(0x0001_2C25), 5)]).unwrap(),
+        ("ESP32-P4", ChainPosition { ir_tdo_side: 5, ir_tdi_side: 0, dr_tdo_side: 1, dr_tdi_side: 0 })
+    );
     for (devices, read) in [
         (vec![tap_reading(Some(0x0002_0C25), 5), tap_reading(Some(0x0000_3C25), 5)], "IDCODE 0x00020c25, IDCODE 0x00003c25"),
         (vec![tap_reading(Some(0x0000_DC25), 5), tap_reading(Some(0x0000_DC25), 5)], "IDCODE 0x0000dc25, IDCODE 0x0000dc25"),
@@ -304,6 +308,27 @@ fn a_chip_is_placed_by_its_whole_chain_and_an_unknown_chain_is_refused_naming_ev
         assert!(matches!(error, ReachError::UnknownChain(_)), "{error}");
         assert!(error.to_string().ends_with(read), "{error}");
     }
+}
+
+/// **A CHIP IS USED ONLY WHERE ITS MAC ADDRESS IS THE CONTROLLER's SERIAL NUMBER AND ITS ROW DESCRIBES
+/// ITS REVISION**: an ESP32-P4 of revision v3.2 is, and one of revision v1.3 is refused, naming its
+/// revision and the ones described, though the JTAG chain and the places of its identity eFuses are the
+/// same. A chip with another MAC address is refused first.
+#[cfg(feature = "usbbulk")]
+#[test]
+fn a_chip_is_used_only_where_its_mac_is_the_controllers_and_its_row_describes_its_revision() {
+    use crate::chip::{ChipIdentity, ESP32_P4};
+    use crate::usb::{ReachError, check_identity};
+    let identity = |revision| ChipIdentity { chip: ESP32_P4, mac: [0x00, 0x00, 0x5E, 0x00, 0x53, 0x04], revision };
+    assert!(check_identity(&identity((3, 2)), "00:00:5E:00:53:04").is_ok());
+    let older = check_identity(&identity((1, 3)), "00:00:5E:00:53:04").unwrap_err();
+    assert!(matches!(older, ReachError::Revision(_)), "{older}");
+    assert_eq!(
+        older.to_string(),
+        "the chip is an ESP32-P4 of revision v1.3, and the chip table describes only its revisions v3.0 to v3.99"
+    );
+    let another = check_identity(&identity((1, 3)), "00:00:5E:00:53:31").unwrap_err();
+    assert!(matches!(another, ReachError::NotTheController { .. }), "{another}");
 }
 
 /// **A CHAIN WHOSE INSTRUCTION REGISTERS DO NOT FIT ITS ROW IS REFUSED**, though its IDCODEs are the

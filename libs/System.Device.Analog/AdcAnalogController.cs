@@ -74,7 +74,7 @@ namespace Lamella.Hardware
         {
             AdcDriver driver = Driver;
             int channel = ChannelOf(pinNumber);
-            driver.OpenChannel(channel);
+            driver.Alone(AdcDriver.Opening, channel);
             return new AdcAnalogInputPin(this, pinNumber, channel, driver);
         }
 
@@ -116,7 +116,7 @@ namespace Lamella.Hardware
 
         public override uint ReadRaw()
         {
-            int count = _driver.ReadValue(_channel);
+            int count = _driver.Alone(AdcDriver.Reading, _channel);
             if (count < 0)
             {
                 throw new System.IO.IOException("the analog-to-digital conversion failed (status " + (-count) + ")");
@@ -128,7 +128,7 @@ namespace Lamella.Hardware
         {
             if (disposing)
             {
-                _driver.CloseChannel(_channel);
+                _driver.Alone(AdcDriver.Closing, _channel);
             }
             base.Dispose(disposing);
         }

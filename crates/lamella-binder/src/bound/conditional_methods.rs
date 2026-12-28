@@ -22,7 +22,7 @@ pub(super) struct SourceMethod {
 }
 
 /// The symbol a Conditional attribute names: its first positional argument, a string literal.
-fn conditional_symbol(attribute: &Attribute) -> Option<Box<str>> {
+pub(crate) fn conditional_symbol(attribute: &Attribute) -> Option<Box<str>> {
     let expr = attribute.arguments.first().and_then(AttributeArgument::constructor_argument)?;
     let ExprKind::Literal(Literal::String(units)) = &expr.kind else {
         return None;
@@ -68,6 +68,7 @@ impl Binder {
         let ordinary =
             methods.filter(|&i| !info.methods[i].is_accessor && !info.methods[i].is_operator);
         let syntax = declaration.members.iter().filter_map(|m| match m {
+            _ if crate::program::partial_methods::is_implementation(m) => None,
             Member::Method {
                 name,
                 name_span,
@@ -162,7 +163,7 @@ impl Binder {
         }
     }
 
-    fn is_conditional_attribute(&mut self, attribute: &Attribute) -> bool {
+    pub(crate) fn is_conditional_attribute(&mut self, attribute: &Attribute) -> bool {
         const NAME: &str = "System.Diagnostics.ConditionalAttribute";
         match self.resolve_attribute_class(&attribute.name) {
             AttributeClass::Resolved(ty) => ty == named_symbol_from_dotted(NAME),

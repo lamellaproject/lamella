@@ -5,6 +5,17 @@ use alloc::borrow::Cow;
 use core::cell::{Cell, RefCell};
 use lamella_syntax::diagnostic::Severity;
 
+mod query;
+mod output;
+mod task_output;
+mod natural_functions;
+mod natural_groups;
+mod natural_conversions;
+mod untargeted_functions;
+mod natural_calls;
+mod function_errors;
+mod natural_arrays;
+
 /// One call owns the syntax of its deferred arguments and all answers about
 /// their conversions. The index is the position in the written list, even
 /// when a name moves the argument to another parameter.
@@ -17,6 +28,7 @@ pub(super) struct CallTrials<'a> {
     trials: RefCell<Vec<Trial>>,
     nested: Cell<Option<NestedTrials>>,
     site: CallSite<'a>,
+    inferred_methods: RefCell<Vec<MethodSymbol>>,
 }
 
 #[derive(Clone)]
@@ -42,6 +54,7 @@ enum CallSite<'a> {
 #[derive(Debug, Default)]
 pub(super) struct IndexOperands {
     indices: Vec<Argument>,
+    pub(super) caller_spans: Vec<Span>,
 }
 
 pub(super) fn needs_creation_target(value: &Expr) -> bool {
@@ -104,6 +117,7 @@ impl Binder {
         if deferred {
             pending.indices = syntax.to_vec();
         }
+        pending.caller_spans = self.caller_index_spans(builtin, syntax);
         (arguments, pending)
     }
 
@@ -652,6 +666,7 @@ impl<'a> CallTrials<'a> {
                 |(_, owner)| owner.clone(),
             );
         let instantiation = binder.instantiation_of(&method, &set, target, span, span);
+        let method = binder.caller_add_defaults(method, &names, arguments, span);
         Some(binder.collection_add_reference(method, declaring, instantiation, arguments.len()))
     }
 
@@ -1028,6 +1043,7 @@ impl<'a> CallTrials<'a> {
             let mut outputs = self.outputs.borrow_mut();
             let mut results = outputs.iter_mut().filter(|t| t.result.is_none()).peekable();
             if requests.peek().is_none() && results.peek().is_none() {
+                self.keep_query_trials(binder, arguments, names, &trials, &outputs);
                 return found;
             }
             binder.diagnostics.truncate(before);
@@ -1069,6 +1085,7 @@ impl<'a> CallTrials<'a> {
         if set.candidates.is_empty()
             && let Some(method) = set.uninferable.first()
         {
+            self.report_written_results(binder);
             if !self.report_unbound_errors(binder) {
                 binder.report_failed_inference(declaring, method, span);
             }
@@ -1084,7 +1101,7 @@ impl<'a> CallTrials<'a> {
             inferred,
             span,
         )?;
-        let input = chosen.input_receiver_argument();
+        let input = input_calls::implicit_receiver_index(&chosen, arguments);
         let method = if self.has_deferred() {
             self.bind_chosen(binder, name, chosen, arguments, names)?
         } else {
@@ -1261,6 +1278,7 @@ impl<'a> CallTrials<'a> {
                     binder.judge_method_group_arguments(method, arguments, names, inferred, self, true)
                 }));
             }
+            self.include_tree_overloads(binder, candidates, arguments, names, inferred, &mut applicable);
             applicable
         })
     }
@@ -1276,6 +1294,7 @@ impl<'a> CallTrials<'a> {
             applicable.iter().all(|other| {
                 core::ptr::eq(candidate, other)
                     || candidate.is_better_by_priority(other, arguments.len(), version, |index, p, q| {
+                        if let Some(choice) = self.function_preference(version, index, p, q) { return (choice, false); }
                         if let Some((_, value)) = self.deferred.iter().find(|(i, _)| *i == index)
                             && let Some(lambda) = anonymous_function(value)
                         {
@@ -1354,7 +1373,7 @@ impl<'a> CallTrials<'a> {
         invoke: &MethodSymbol,
     ) -> bool {
         !invoke.return_type.is_void()
-            && (self.comparison_output(binder, index, lambda, invoke).as_ref() == Some(&invoke.return_type)
+            && (self.comparison_output(binder, index, lambda, invoke).is_some_and(|ty| binder.matches_task_output(lambda, &ty, &invoke.return_type))
                 || self.with_nested_trials(binder, |b| b.exact_body_match(lambda, target, invoke)))
     }
 
@@ -1427,28 +1446,7 @@ impl<'a> CallTrials<'a> {
         names: &WrittenArguments<'_>,
         span: Span,
     ) -> Option<Judged<'m>> {
-        // This preference applies within the chosen set. Applying it before
-        // lookup ends could silently choose a method on a base class instead
-        // (C# 10.0 proposal, Lambda improvements, Overload resolution).
-        let mut inferred_argument = None;
-        applicable.retain(|candidate| {
-            for (index, target) in candidate.types.iter().enumerate() {
-                if self.uses_function_type(index, target) {
-                    inferred_argument.get_or_insert(index);
-                    return false;
-                }
-            }
-            true
-        });
-        if applicable.is_empty()
-            && let Some(index) = inferred_argument
-        {
-            binder.gate_feature(
-                Feature::InferredDelegateType,
-                names.syntax[index].value.span,
-            );
-            return None;
-        }
+        self.prefer_ordinary_members(binder, &mut applicable, arguments, names)?;
         if let Some(index) = self.best_candidate(binder, &applicable, arguments) {
             let judged = applicable.swap_remove(index);
             let facts = binder.written_argument_facts(arguments, names.syntax);
@@ -1546,6 +1544,7 @@ impl<'a> CallTrials<'a> {
             binder.report(Diagnostic::new(kind, span));
             return true;
         }
+        if self.first_group_failure(binder, candidates, arguments, names) { return false; }
         self.report_conversion_errors(binder, candidates, names)
             || self.report_unbound_errors(binder)
     }
@@ -1877,6 +1876,8 @@ impl<'a> CallTrials<'a> {
 pub(super) struct OutputDeclaration {
     name_start: u32,
     implicit_list_end: Option<u32>,
+    /// Where the type or `var` stands, once the argument is bound.
+    ty: Option<Span>,
 }
 
 impl crate::top_level::VariableNames for BTreeMap<Box<str>, OutputDeclaration> {
@@ -1885,6 +1886,7 @@ impl crate::top_level::VariableNames for BTreeMap<Box<str>, OutputDeclaration> {
             self.entry(name.into()).or_insert(OutputDeclaration {
                 name_start: at.start,
                 implicit_list_end: None,
+                ty: None,
             });
         }
     }
@@ -1924,6 +1926,7 @@ impl Binder {
     /// the implicitly typed variables need a type from overload resolution
     /// (ECMA-334 7th ed 12.17, Declaration expressions).
     pub(super) fn inferred_output_indices(&mut self, arguments: &[Argument]) -> Vec<usize> {
+        self.record_initializer_inputs(arguments);
         arguments
             .iter()
             .enumerate()
@@ -1943,13 +1946,14 @@ impl Binder {
                     return None;
                 };
                 let inferred = self.is_implicitly_typed(ty);
-                if let Some(scope) = self.innermost_scope_id() {
+                if let Some(scope) = self.written_output_scope(name) {
                     self.output_declarations.entry(scope).or_default().insert(
                         name.clone(),
                         OutputDeclaration {
                             name_start: name_span.start,
                             implicit_list_end: inferred
                                 .then(|| arguments.last().unwrap().value.span.end),
+                            ty: Some(ty.span),
                         },
                     );
                 }
@@ -1958,24 +1962,17 @@ impl Binder {
             .collect()
     }
 
-    /// A callback's written position determines whether it precedes a
-    /// declaration (ECMA-334 7th ed 7.7.1, General). Even after the name,
-    /// an implicitly typed output is unavailable until its argument list
-    /// ends (ECMA-334 7th ed 12.17, Declaration expressions).
+    /// Check the written position of each reference, including one in a
+    /// callback that binds later. A reference cannot precede the declaration
+    /// (ECMA-334 7th ed 7.7.1, General) or occur in the same argument list
+    /// as an implicitly typed output (12.17, Declaration expressions).
     pub(super) fn invalid_output_reference(&mut self, name: &str, span: Span) -> bool {
-        if self.output_declarations.is_empty() || self.nested_trials.is_none() {
+        if self.invalid_deconstruction_reference(name, span) { return true; }
+        if self.output_declarations.is_empty() {
             return false;
         }
-        let Some(frame) = self.lambda_frames.last() else {
-            return false;
-        };
         for (depth, scope) in self.scope_ids.iter().enumerate().rev() {
-            if depth < frame.scope_floor
-                && let Some(output) = self
-                    .output_declarations
-                    .get(scope)
-                    .and_then(|vars| vars.get(name))
-            {
+            if let Some(output) = self.output_declarations.get(scope).and_then(|vars| vars.get(name)) {
                 let kind = if span.start < output.name_start {
                     if let Some(current) = &self.current_type
                         && let MemberResolution::Field(field) =
@@ -2033,6 +2030,12 @@ impl Binder {
                 && let BoundExprKind::Local(name) = &operand.kind
             {
                 self.declare_local(name, declared.clone());
+                let written = self.innermost_scope_id()
+                    .and_then(|scope| self.output_declarations.get(&scope)?.get(name)?.ty)
+                    .filter(|_| !name.starts_with('<'));
+                if let Some(at) = written {
+                    self.gate_async_ref_struct(declared, at);
+                }
                 operand.ty = declared.clone();
             }
             argument.ty = declared.clone();
@@ -2116,7 +2119,7 @@ impl Binder {
         has_discards: bool,
     ) -> Option<(Vec<BoundExpr>, Vec<usize>, CallTrials<'a>)> {
         self.chain_scope = self.innermost_scope_id();
-        let inferred = if has_discards || syntax.iter().any(|a| self.defer_index_argument(&a.value)) {
+        let inferred = if has_discards || syntax.iter().any(constructor_locals::declares_output) {
             self.inferred_output_indices(syntax)
         } else {
             Vec::new()
@@ -2466,68 +2469,7 @@ impl Binder {
     /// function type (C# 10.0 proposal, Lambda improvements, Natural
     /// (function) type). No target supplies missing type arguments here.
     fn group_signature(&self, group: &BoundExpr) -> Option<FunctionSignature> {
-        let BoundExprKind::MethodGroup {
-            receiver,
-            name,
-            receiver_is_explicit,
-        } = &group.kind
-        else {
-            return None;
-        };
-        let via_type = matches!(receiver.kind, BoundExprKind::TypeReference(_));
-        let imported = self.is_imported_group(group);
-        let walk = self.receiver_member_walk(&receiver.ty);
-        let mut signature = None;
-        for (owner, methods) in self.invocable_method_tiers(&receiver.ty, name, walk) {
-            for method in methods {
-                if (imported && Self::is_extension_method(&method))
-                    || !self.is_accessible(&owner, method.accessibility)
-                    || (via_type && !method.is_static)
-                    || (*receiver_is_explicit && !via_type && method.is_static)
-                    || (!*receiver_is_explicit && self.in_static_method() && !method.is_static)
-                {
-                    continue;
-                }
-                if !method.type_parameters.is_empty()
-                    || (!method.is_static && self.method_group_on_ref_struct(group))
-                {
-                    return None;
-                }
-                let candidate = FunctionSignature {
-                    modes: method.signature_parameter_modes().collect(),
-                    parameters: method.parameters,
-                    result: method.return_type,
-                };
-                if signature.as_ref().is_some_and(|first| *first != candidate) {
-                    return None;
-                }
-                signature = Some(candidate);
-            }
-        }
-        // A natural type requires agreement across all extension scopes
-        // (C# 10.0 proposal, Lambda improvements, Natural (function) type).
-        if self.extension_group_receiver(receiver, *receiver_is_explicit) {
-            for (_, methods) in self.extension_scopes(name).into_iter().flatten() {
-                for method in methods {
-                    if !self.extension_group_match(receiver, &method) {
-                        continue;
-                    }
-                    if !method.type_parameters.is_empty() {
-                        return None;
-                    }
-                    let candidate = FunctionSignature {
-                        modes: method.signature_parameter_modes().skip(1).collect(),
-                        parameters: method.parameters.into_iter().skip(1).collect(),
-                        result: method.return_type,
-                    };
-                    if signature.as_ref().is_some_and(|first| *first != candidate) {
-                        return None;
-                    }
-                    signature = Some(candidate);
-                }
-            }
-        }
-        signature
+        self.natural_group_signature(group)
     }
 
     pub(super) fn inferred_return(&self) -> bool {
@@ -2536,8 +2478,7 @@ impl Binder {
             .is_some_and(|m| &*m.name == INFERRED_DELEGATE)
     }
 
-    /// Probe a returned lambda while the locals its body uses are still
-    /// in scope. The enclosing trial needs only a marker for the result.
+    /// Probe a returned lambda while the locals its body uses are still in scope.
     pub(super) fn inferred_lambda_result(&mut self, value: &Expr) -> BoundExpr {
         if let Some(target) = self.nested_trials.as_ref().and_then(|t| t.exact_return.clone()) {
             return if self.exact_return_match(value, &target) {
@@ -2546,6 +2487,7 @@ impl Binder {
                 error_expr()
             };
         }
+        if self.language_version >= LanguageVersion::CSharp10 { return self.nested_function_result(value); }
         if self
             .with_call_probe(|binder| binder.lambda_signature(value))
             .is_some()
@@ -2564,7 +2506,7 @@ impl Binder {
             return false;
         };
         !invoke.return_type.is_void()
-            && (self.probe_output(lambda, &comparison_inputs(&invoke)).as_ref() == Some(&invoke.return_type)
+            && (self.probe_output(lambda, &comparison_inputs(&invoke)).is_some_and(|ty| self.matches_task_output(lambda, &ty, &invoke.return_type))
                 || self.exact_body_match(lambda, target, &invoke))
     }
 
@@ -2578,7 +2520,7 @@ impl Binder {
             return false;
         };
         let result = if matches!(lambda.kind, ExprKind::Lambda { is_async: true, .. }) {
-            let Some(result) = task_result(&invoke.return_type) else {
+            let Some(result) = self.projected_task_result(&invoke.return_type) else {
                 return false;
             };
             result
@@ -2699,6 +2641,7 @@ impl Binder {
         let body = callback_body(lambda)?;
         let (inputs, modes) = self.enter_output_scope(lambda, known, false)?;
         let mut result = match body {
+            Lambda(_) if self.explicit_or_nested_output(lambda, known.is_some()) => return self.lambda_output(lambda, inputs, modes),
             Lambda(LambdaBody::Expression(value)) if anonymous_function(value).is_some() => {
                 self.lambda_signature(value)?;
                 inferred_delegate_type()
@@ -2740,8 +2683,7 @@ impl Binder {
         if !result.ty.is_error() && supplies_natural_type(&result.ty) {
             Some(result.ty.clone())
         } else {
-            self.group_signature(result)
-                .map(|_| inferred_delegate_type())
+            self.returned_group_type(result)
         }
     }
 
@@ -2759,7 +2701,7 @@ impl Binder {
         if values.is_empty() {
             return Some(TypeSymbol::Special(SpecialType::Void));
         }
-        if bare_return || !crate::flow::method_body_always_exits(body, self.model()) {
+        if self.incomplete_output(body, infer_output, bare_return) {
             return None;
         }
         if let [only] = &values[..] {
@@ -2771,21 +2713,14 @@ impl Binder {
         if let Some(ty) = self.best_common_type(values.iter().copied()) {
             return Some(ty);
         }
-        let groups: Vec<_> = values
-            .iter()
-            .filter(|v| !matches!(v.ty, TypeSymbol::Special(SpecialType::Null)))
-            .map(|v| self.group_signature(v))
-            .collect::<Option<_>>()?;
-        groups
-            .iter()
-            .any(|target| groups.iter().all(|f| f.fits(target, self)))
-            .then(inferred_delegate_type)
+        self.common_group_result(&values)
     }
 
     fn probe_output(&mut self, value: &Expr, inputs: &Vec<TypeSymbol>) -> Option<TypeSymbol> {
         self.cached_trial(value, inputs, |cache| &mut cache.outputs, |binder| {
             let before = binder.diagnostics.len();
-            let signature = binder.with_call_probe(|b| b.lambda_signature_with_inputs(value, Some(inputs)));
+            let signature = binder.probe_output_signature(value, inputs);
+            binder.query.keep_errors(value, &binder.diagnostics[before..]);
             binder.diagnostics.truncate(before);
             let result = signature?.result;
             (!result.is_void() && !is_inferred_delegate_type(&result)).then_some(result)
@@ -2848,7 +2783,7 @@ impl Binder {
     fn check_conversion(&mut self, value: &Expr, target: &TypeSymbol) -> Conversion {
         let before = self.diagnostics.len();
         if self.language_version >= LanguageVersion::CSharp10 && function_type_target(target) {
-            let inferred = self.with_call_probe(|binder| binder.lambda_signature(value));
+            let inferred = self.with_call_probe(|binder| binder.natural_signature(value));
             let invalid = self.diagnostics[before..].iter().any(|d| {
                 d.severity() == Severity::Error
                     && !matches!(d.kind, DiagnosticKind::ReturnValueRequired { .. })
@@ -3148,7 +3083,7 @@ impl Binder {
         target: &TypeSymbol,
         group: Option<&BoundExpr>,
     ) -> bool {
-        if self.language_version < LanguageVersion::CSharp10 || !function_type_target(target) {
+        if self.language_version < LanguageVersion::CSharp10 || !is_inferred_delegate_type(target) {
             return false;
         }
         let inferred = match group {
@@ -3231,7 +3166,7 @@ impl Binder {
         macro_rules! restore {
             ($($field:ident),* $(,)?) => {{
                 $(let $field = self.$field.clone();)*
-                let value = bind(self);
+                let value = self.probe_natural_delegates(bind);
                 $(self.$field = $field;)*
                 value
             }};
@@ -3318,6 +3253,10 @@ impl Binder {
             subscription_target,
             address_place,
             property_place,
+            task_lambdas,
+            deconstruction_names,
+            closed_names,
+            initializer_locals,
         );
         self.method_local_functions.truncate(functions);
         self.struct_constructor = constructor;

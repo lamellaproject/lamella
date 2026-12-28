@@ -451,6 +451,32 @@ pub enum DiagnosticKind {
     /// CS1022 points to a stray token after the last declaration
     /// (ECMA-334 2nd ed 16.1, Compilation units).
     TypeOrNamespaceExpected,
+    /// A query body needs a final projection or grouping
+    /// (C# 3.0 spec 7.15, Query expressions).
+    QueryBodyIncomplete,
+    /// The join clause lacks the word that introduces the first key.
+    QueryOnExpected,
+    /// The join clause lacks the word that separates its keys.
+    QueryEqualsExpected,
+    /// The group clause lacks the word that introduces the key.
+    QueryByExpected,
+    /// The range variable has an explicit type spelled `var`.
+    QueryRangeVarType,
+    /// A variance annotation appears outside an interface or delegate parameter list
+    /// (C# 4.0 spec 13.1.3, Variant type parameter lists).
+    InvalidVarianceModifier,
+    /// CS8754 identifies a creation without a target type when a version
+    /// error stops binding (C# 9 proposal, Target-typed new expressions).
+    NoTargetTypeForNew,
+    /// CS0106 identifies a modifier that the record declaration does not allow
+    /// (C# 9 proposal, Records, and C# 10 proposal, Record structs).
+    InvalidRecordModifier {
+        /// The modifier as it appears in the source.
+        modifier: &'static str,
+    },
+    /// CS8860 warns about the name introduced as a contextual keyword
+    /// by the C# 9 proposal, Records.
+    RecordAsTypeName,
 }
 
 /// The namespace a diagnostic code belongs to.
@@ -615,6 +641,15 @@ impl DiagnosticKind {
             DiagnosticKind::ConstFieldRequiresValue => 145,
             DiagnosticKind::SemicolonAfterBlock => 1597,
             DiagnosticKind::TypeOrNamespaceExpected => 1022,
+            DiagnosticKind::QueryBodyIncomplete => 742,
+            DiagnosticKind::QueryOnExpected => 743,
+            DiagnosticKind::QueryEqualsExpected => 744,
+            DiagnosticKind::QueryByExpected => 745,
+            DiagnosticKind::QueryRangeVarType => 1949,
+            DiagnosticKind::InvalidVarianceModifier => 1960,
+            DiagnosticKind::NoTargetTypeForNew => 8754,
+            DiagnosticKind::InvalidRecordModifier { .. } => 106,
+            DiagnosticKind::RecordAsTypeName => 8860,
         }
     }
 
@@ -630,6 +665,7 @@ impl DiagnosticKind {
             DiagnosticKind::UnrecognizedLineIndicator => Severity::Warning,
             DiagnosticKind::MisplacedTypeParameterTarget { .. } => Severity::Warning,
             DiagnosticKind::UnrecognizedTypeParameterTarget { .. } => Severity::Warning,
+            DiagnosticKind::RecordAsTypeName => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -637,7 +673,7 @@ impl DiagnosticKind {
     /// Whether the reference compiler reports this error when it binds the program rather than
     /// when it parses it.
     ///
-    /// The parser raises these four errors because it holds the context they need: whether the
+    /// The parser raises the four `await` errors because it knows whether the
     /// function around an `await` is async, and whether an `unsafe` block encloses it. The
     /// reference compiler raises them when it binds the `await`, and it does not bind a program
     /// that has a syntax error. So beside a syntax error none of them is reported.
@@ -649,7 +685,7 @@ impl DiagnosticKind {
                 | DiagnosticKind::AwaitInNonAsyncAnonymousMethod
                 | DiagnosticKind::AwaitInNonAsyncLambda
                 | DiagnosticKind::AwaitInUnsafe
-        )
+        ) || self.is_target_typed_new_error()
     }
 }
 
@@ -967,6 +1003,17 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::TypeOrNamespaceExpected => {
                 f.write_str("Type or namespace definition, or end-of-file expected")
             }
+            DiagnosticKind::QueryBodyIncomplete => f.write_str("A query body must end with a select clause or a group clause"),
+            DiagnosticKind::QueryOnExpected => f.write_str("Expected contextual keyword 'on'"),
+            DiagnosticKind::QueryEqualsExpected => f.write_str("Expected contextual keyword 'equals'"),
+            DiagnosticKind::QueryByExpected => f.write_str("Expected contextual keyword 'by'"),
+            DiagnosticKind::QueryRangeVarType => f.write_str("The contextual keyword 'var' cannot be used in a range variable declaration"),
+            DiagnosticKind::InvalidVarianceModifier => f.write_str("Invalid variance modifier. Only interface and delegate type parameters can be specified as variant."),
+            DiagnosticKind::NoTargetTypeForNew => f.write_str("There is no target type for 'new()'"),
+            DiagnosticKind::InvalidRecordModifier { modifier } => {
+                write!(f, "The modifier '{modifier}' is not valid for this item")
+            }
+            DiagnosticKind::RecordAsTypeName => f.write_str("Types and aliases should not be named 'record'."),
         }
     }
 }

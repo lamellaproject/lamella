@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod caller_source;
 /// Generated single-byte ANSI code-page tables, used by `decode`.
 mod codepages;
 pub mod decode;

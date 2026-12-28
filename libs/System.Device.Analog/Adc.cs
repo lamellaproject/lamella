@@ -66,7 +66,7 @@ namespace Lamella.Hardware
             AdcDriver driver = AdcControllers.Resolve();
             CheckChannel(driver, channel);
             Prepare(driver, channel);
-            return Checked(driver.ReadValue(channel));
+            return Checked(driver.Alone(AdcDriver.Reading, channel));
         }
 
 #if LAMELLA_SURFACE_FLOAT
@@ -81,7 +81,7 @@ namespace Lamella.Hardware
             AdcDriver driver = AdcControllers.Resolve();
             CheckChannel(driver, channel);
             Prepare(driver, channel);
-            return Checked(driver.ReadValue(channel)) / (double)driver.MaxValue;
+            return Checked(driver.Alone(AdcDriver.Reading, channel)) / (double)driver.MaxValue;
         }
 #endif
 
@@ -106,13 +106,13 @@ namespace Lamella.Hardware
         {
             if (channel >= PreparedMaskWidth)
             {
-                driver.OpenChannel(channel);
+                driver.Alone(AdcDriver.Opening, channel);
                 return;
             }
             uint bit = 1u << channel;
             if ((_prepared & bit) == 0u)
             {
-                driver.OpenChannel(channel);
+                driver.Alone(AdcDriver.Opening, channel);
                 _prepared = _prepared | bit;
             }
         }

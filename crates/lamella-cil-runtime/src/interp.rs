@@ -513,7 +513,22 @@ impl Vm {
     /// a delegate in turn: each a `(target, method)` pair, with `Null` for a static method's target. Raised by
     /// `Thread.Start`.
     pub fn request_spawn(&mut self, id: u32, invocations: Vec<(Value, MethodId)>, background: bool) {
-        self.thread_op = Some(ThreadOp::Spawn { id, invocations, background });
+        self.request_thread_spawn(id, invocations, background, None);
+    }
+
+    pub(crate) fn request_thread_spawn(
+        &mut self,
+        id: u32,
+        invocations: Vec<Invocation>,
+        background: bool,
+        owner: Option<ObjectRef>,
+    ) {
+        self.thread_op = Some(ThreadOp::Spawn { id, invocations, background, owner });
+    }
+
+    /// During a turn, all slots including the running thread's are in `resting`.
+    pub(crate) fn current_thread_object(&self) -> Option<ObjectRef> {
+        self.resting.iter().find(|slot| slot.id == self.current_thread_id)?.owner
     }
 
     /// Requests a cooperative yield to the scheduler (`Thread.Yield` / `Thread.Sleep`).
@@ -2012,6 +2027,8 @@ struct Frame {
     ip: usize,
     /// The instruction whose execution can propagate an exception into this frame.
     /// Kept separately because a lazy initializer rewinds `ip` to replay its trigger.
+    /// Until the first instruction, no protected region applies. A type initializer
+    /// runs before entry (ECMA-335 II.10.5.3.1), even before a try starting at zero.
     fault_ip: usize,
     stack: Vec<Value>,
     locals: Vec<Value>,
@@ -2036,8 +2053,7 @@ struct Frame {
     /// `foreach` in a `finally` compiles to. That inner chain runs to its end first, and the
     /// handler's own `endfinally` then resumes the chain beneath it.
     pending: Vec<PendingFinally>,
-    /// A `filter` expression being evaluated mid-unwind: the exception, the handler to
-    /// enter if it accepts, and where to resume the search if it rejects.
+    /// A filter is running here while younger frames wait for the handler search.
     pending_filter: Option<PendingFilter>,
     /// A multicast-delegate invocation in progress: the remaining `(target, method)`
     /// invocations and the shared arguments, so each is called as the previous returns.
@@ -2134,7 +2150,7 @@ impl FramePool {
                 frame.method = method;
                 frame.context = context;
                 frame.ip = 0;
-                frame.fault_ip = 0;
+                frame.fault_ip = usize::MAX;
                 self.give_values(core::mem::replace(&mut frame.args, args));
                 frame
             }
@@ -2407,7 +2423,7 @@ enum AfterFinally {
         exception: ObjectRef,
     },
     /// The exception was not caught in this frame: pop the frame and keep unwinding.
-    Unwind(ObjectRef),
+    Unwind { exception: ObjectRef, target: UnwindTarget },
 }
 
 /// A frame's in-progress `finally` chain: the handler it is running, the handlers still to run
@@ -2420,18 +2436,32 @@ struct PendingFinally {
     then: AfterFinally,
 }
 
-/// A `filter` expression being evaluated during the handler search for an exception.
+/// The point selected by the first pass (ECMA-335 I.12.4.2.5). A type
+/// initializer or a filter can intercept an exception before a caller sees it.
+#[derive(Clone, Copy)]
+struct UnwindTarget {
+    /// Number of frames to retain, including the owner of a selected handler.
+    depth: usize,
+    then: AfterUnwind,
+}
+
+#[derive(Clone, Copy)]
+enum AfterUnwind {
+    /// Enter the handler of this clause.
+    Enter(usize),
+    /// Go on with the search from this clause.
+    Search(usize),
+    /// Propagate past a boundary or off the stack.
+    Raise,
+}
+
 struct PendingFilter {
-    /// The exception being filtered.
     exception: ObjectRef,
-    /// The handler to enter if the filter accepts (leaves a non-zero result).
-    handler: usize,
-    /// The filter's try region, for the finallys to run before entering its handler.
-    filter_try: InstructionRange,
-    /// The clause index to resume the search from if the filter rejects.
-    resume: usize,
-    /// The original fault site, preserved across the filter's evaluation.
+    clause: usize,
+    /// The filter uses its frame's instruction pointer while it runs.
     fault_ip: usize,
+    /// These calls are still live. Their cleanup waits for a handler to be chosen.
+    suspended: Vec<Frame>,
 }
 
 /// Runs a single method that makes no calls, returning the value its `ret` leaves
@@ -2496,7 +2526,7 @@ const FOREVER_IDLE_SLICE_MS: u64 = 16;
 enum ThreadOp {
     /// Spawn a green thread (id `id`) running a delegate's bound methods in turn; `background` marks a
     /// daemon thread (a `Timer`) the run loop abandons once the foreground threads finish.
-    Spawn { id: u32, invocations: Vec<Invocation>, background: bool },
+    Spawn { id: u32, invocations: Vec<Invocation>, background: bool, owner: Option<ObjectRef> },
     /// Cooperatively yield the running thread.
     Yield,
     /// Block the running thread until thread `target` completes, or -- with a `deadline` (monotonic
@@ -2593,6 +2623,8 @@ impl LockState {
 /// and (once finished) its result.
 struct ThreadSlot {
     id: u32,
+    /// The managed Thread object supplied by Start (ECMA-335 IV.5.3, Thread.CurrentThread).
+    owner: Option<ObjectRef>,
     session: Session,
     state: ThreadState,
     result: Option<Option<Value>>,
@@ -2618,7 +2650,7 @@ fn add_callback_thread(slots: &mut Vec<ThreadSlot>, id: u32) -> bool {
     if slots.try_reserve_exact(1).is_err() || session.frames.try_reserve_exact(CALLBACK_FRAMES).is_err() {
         return false;
     }
-    slots.push(ThreadSlot { id, session, state: ThreadState::Done, result: None, background: true });
+    slots.push(ThreadSlot { id, owner: None, session, state: ThreadState::Done, result: None, background: true });
     true
 }
 
@@ -3177,6 +3209,7 @@ impl Threads {
         Threads {
             slots: alloc::vec![ThreadSlot {
                 id: 0,
+                owner: None,
                 session,
                 state: ThreadState::Ready,
                 result: None,
@@ -3498,6 +3531,7 @@ impl Threads {
                 ThreadStatus::Done(value) => {
                     let finished = self.slots[index].id;
                     self.slots[index].result = Some(value);
+                    self.slots[index].owner = None;
                     self.slots[index].state = ThreadState::Done;
                     if !self.called_back {
                         vm.mark_thread_finished(finished);
@@ -3511,13 +3545,14 @@ impl Threads {
                     self.cursor = index + 1;
                 }
                 ThreadStatus::Yielded => match vm.take_thread_op() {
-                    Some(ThreadOp::Spawn { id, invocations, background }) => {
+                    Some(ThreadOp::Spawn { id, invocations, background, owner }) => {
                         let mut session = Session::of_delegate(module, vm, invocations)?;
                         if DEBUG {
                             session.breakpoints = self.slots[index].session.breakpoints.clone();
                         }
                         self.slots.push(ThreadSlot {
                             id,
+                            owner,
                             session,
                             state: ThreadState::Ready,
                             result: None,
@@ -4405,9 +4440,7 @@ impl Session {
                 let args = core::mem::take(&mut replaced.args);
                 vm.frame_pool.retire(replaced);
                 let frame = new_frame(vm, module, target, args)?;
-                push_frame(frames, frame);
-                push_pending_cctor(frames, module, vm, target)?;
-                Ok(Status::Running)
+                enter_managed(frames, module, vm, frame)
             }
             Flow::Call { method, args } => match module.method_kind(method) {
                 Some(MethodKind::Managed) => {
@@ -4415,9 +4448,7 @@ impl Session {
                         return Err(Trap::CallStackOverflow);
                     }
                     let frame = new_frame(vm, module, method, args)?;
-                    push_frame(frames, frame);
-                    push_pending_cctor(frames, module, vm, method)?;
-                    Ok(Status::Running)
+                    enter_managed(frames, module, vm, frame)
                 }
                 Some(MethodKind::Intrinsic(func)) => match call_intrinsic(frames, module, vm, method, func, args)? {
                     Called::Returned => Ok(Status::Running),
@@ -4439,9 +4470,7 @@ impl Session {
                     start: vararg_start,
                     types: var_types,
                 });
-                push_frame(frames, frame);
-                push_pending_cctor(frames, module, vm, method)?;
-                Ok(Status::Running)
+                enter_managed(frames, module, vm, frame)
             }
             Flow::NewObj { ctor, object, args } => match module.method_kind(ctor) {
                 Some(MethodKind::Managed) => {
@@ -4455,9 +4484,7 @@ impl Session {
                     vm.frame_pool.give_values(args);
                     let mut frame = new_frame(vm, module, ctor, full_args)?;
                     frame.new_object = Some(object);
-                    push_frame(frames, frame);
-                    push_pending_cctor(frames, module, vm, ctor)?;
-                    Ok(Status::Running)
+                    enter_managed(frames, module, vm, frame)
                 }
                 Some(MethodKind::Intrinsic(func)) => {
                     let mut args = args;
@@ -4499,9 +4526,7 @@ impl Session {
                     vm.frame_pool.give_values(args);
                     let mut frame = new_frame(vm, module, ctor, full_args)?;
                     frame.new_value = Some(location);
-                    push_frame(frames, frame);
-                    push_pending_cctor(frames, module, vm, ctor)?;
-                    Ok(Status::Running)
+                    enter_managed(frames, module, vm, frame)
                 }
                 Some(MethodKind::Intrinsic(_)) => {
                     vm.frame_pool.give_values(args);
@@ -4589,40 +4614,7 @@ impl Session {
                     None => Err(Trap::Unsupported(Opcode::Endfinally)),
                 }
             }
-            Flow::EndFilter(accept) => {
-                let pending = frames
-                    .last_mut()
-                    .ok_or(Trap::StackUnderflow)?
-                    .pending_filter
-                    .take();
-                match pending {
-                    Some(filter) if accept => {
-                        let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
-                        let handlers = Handlers { module, method: frame.method };
-                        abandon_finallys_for(frame, filter.handler);
-                        let finallys = finallys_inside(handlers, filter.fault_ip, filter.filter_try);
-                        begin_finallys(
-                            frames,
-                            module,
-                            vm,
-                            finallys,
-                            AfterFinally::Catch {
-                                handler: filter.handler,
-                                exception: filter.exception,
-                            },
-                        )
-                    }
-                    Some(filter) => raise_from(
-                        frames,
-                        module,
-                        vm,
-                        filter.exception,
-                        filter.resume,
-                        filter.fault_ip,
-                    ),
-                    None => Err(Trap::Unsupported(Opcode::Endfilter)),
-                }
-            }
+            Flow::EndFilter(accept) => finish_filter(frames, module, vm, accept),
             Flow::LoadField { location, field } => {
                 let slot = module
                     .field_slot(asm, field)
@@ -4802,7 +4794,10 @@ fn call_intrinsic(
     func: crate::module::IntrinsicFn,
     mut args: Vec<Value>,
 ) -> Result<Called, Trap> {
-    run_pending_cctor_nested(module, vm, method, frames, &mut args)?;
+    if let Err(trap) = run_pending_cctor_nested(module, vm, method, frames, &mut args) {
+        vm.frame_pool.give_values(args);
+        return finish_intrinsic(frames, module, vm, method, Err(trap));
+    }
     if reads_a_native_int(module, method) {
         // An `IntPtr` can hold a pointer no instruction converted ([`pop_address`]), and its number is the
         // pointer's image. The argument is the value itself, so nothing is read through it.
@@ -4846,6 +4841,19 @@ fn call_intrinsic(
         outcome => outcome,
     };
     vm.frame_pool.give_values(args);
+    finish_intrinsic(frames, module, vm, method, outcome)
+}
+
+/// A built-in method and its type initializer both report faults at the call.
+fn finish_intrinsic(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    method: MethodId,
+    outcome: Result<Option<Value>, Trap>,
+) -> Result<Called, Trap> {
+    #[cfg(not(feature = "exceptions"))]
+    let _ = (module, vm, method);
     match outcome {
         Ok(result) => {
             if let Some(value) = result {
@@ -4892,9 +4900,7 @@ fn call_bound_methods(frames: &mut Vec<Frame>, module: &Module, vm: &mut Vm, cha
         let Some(MethodKind::Intrinsic(func)) = module.method_kind(method) else {
             let mut frame = new_frame(vm, module, method, args)?;
             frame.multicast = (!invocations.is_empty()).then(|| (invocations, params));
-            push_frame(frames, frame);
-            push_pending_cctor(frames, module, vm, method)?;
-            return Ok(Status::Running);
+            return enter_managed(frames, module, vm, frame);
         };
         let last = invocations.is_empty();
         if !last {
@@ -7511,6 +7517,30 @@ fn pinvoke_call(
     Ok(Flow::Next)
 }
 
+/// Enter a managed call only if its type can be initialized (ECMA-335 II.10.5.3.1).
+/// An earlier failure belongs at the caller's instruction. No part of the new
+/// method, including its handlers, runs in that case.
+fn enter_managed(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    frame: Frame,
+) -> Result<Status, Trap> {
+    let method = frame.method;
+    push_frame(frames, frame);
+    match push_pending_cctor(frames, module, vm, method) {
+        Ok(()) => Ok(Status::Running),
+        #[cfg(feature = "exceptions")]
+        Err(Trap::TypeInitializationFailed(id)) => {
+            drop_top_frame(frames, vm);
+            let exception = vm.cctor_failure(id).ok_or(Trap::TypeInitializationFailed(id))?;
+            vm.note_unhandled(exception);
+            raise(frames, module, vm, exception)
+        }
+        Err(trap) => Err(trap),
+    }
+}
+
 /// Pushes the not-yet-run `.cctor` frame of `method`'s declaring type, if any, on top of
 /// the just-pushed callee frame -- the initializer runs to completion first, returns
 /// void, and the callee proceeds (II.10.5.3: first method entry triggers initialization).
@@ -7576,6 +7606,12 @@ fn run_pending_cctor_nested(
             let at = caller.stack.len().saturating_sub(count);
             args.extend(caller.stack.drain(at..));
         }
+    }
+    // A failure that escaped this nested session still has a caller. Use the
+    // same stored exception as subsequent calls (ECMA-335 II.10.5.3.1).
+    #[cfg(feature = "exceptions")]
+    if matches!(ran, Err(Trap::UnhandledException(_))) && vm.cctor_failure(type_id).is_some() {
+        return Err(Trap::TypeInitializationFailed(type_id));
     }
     ran.map(|_| ())
 }
@@ -7874,7 +7910,7 @@ fn poison_failed_type(
     if let Some(existing) = vm.cctor_failure(type_id) {
         return existing;
     }
-    let name = module.type_full_name(type_id).unwrap_or("<unknown>");
+    let name = module.initializer_type_name(type_id).unwrap_or("<unknown>");
     let message = alloc::format!("The type initializer for '{name}' threw an exception.");
     let wrapper = vm.heap_mut().alloc_instance(EXTERNAL_TYPE_ID, Vec::new());
     let text = vm.heap_mut().alloc_text(&message);
@@ -7926,10 +7962,30 @@ fn catchable_fault(
     Some(exception)
 }
 
-/// Propagates `exception`: searches the call stack from the top for a catch handler
-/// whose try region covers the faulting instruction and whose type matches, entering
-/// it (eval stack cleared, exception pushed). Frames with no handler are unwound.
-/// Returns [`Trap::UnhandledException`] if the stack is exhausted.
+/// A filter accepts by returning true. An exception that escapes the filter
+/// rejects it just like a false result (ECMA-335 I.12.4.2.5, III.3.34).
+fn finish_filter(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    accept: bool,
+) -> Result<Status, Trap> {
+    let depth = frames.len();
+    let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
+    let mut filter = frame.pending_filter.take().ok_or(Trap::Unsupported(Opcode::Endfilter))?;
+    frame.stack.clear();
+    frame.fault_ip = filter.fault_ip;
+    frames.append(&mut filter.suspended);
+    #[cfg(feature = "exceptions")]
+    vm.note_unhandled(filter.exception);
+    if accept {
+        let target = UnwindTarget { depth, then: AfterUnwind::Enter(filter.clause) };
+        unwind_to(frames, module, vm, filter.exception, target)
+    } else {
+        search_handlers(frames, module, vm, filter.exception, depth, filter.clause + 1)
+    }
+}
+
 fn raise(
     frames: &mut Vec<Frame>,
     module: &Module,
@@ -7939,87 +7995,145 @@ fn raise(
     let Some(frame) = frames.last() else {
         return Err(Trap::UnhandledException(vm.unhandled_detail(module)));
     };
-    // A failed initializer propagates at its triggering instruction even though the
-    // resume position was rewound so a successful initializer could replay it.
-    let fault_ip = frame.fault_ip;
-    raise_from(frames, module, vm, exception, 0, fault_ip)
+    if frame.pending_filter.is_some() {
+        return finish_filter(frames, module, vm, false);
+    }
+    search_handlers(frames, module, vm, exception, frames.len(), 0)
 }
 
-/// Searches this frame's handler clauses, from index `from`, for one that catches
-/// `exception` -- a type-matching `catch`, or a `filter` whose expression evaluates to
-/// true. A filter is evaluated inline: the frame runs its expression and `endfilter`
-/// resumes the search here (a rejecting filter continuing from the next clause). With no
-/// catcher, the finallys and faults covering the fault run and the frame unwinds.
-fn raise_from(
+/// First pass (ECMA-335 I.12.4.2.5). Search callers before running any cleanup.
+/// A filter runs in its own frame, so it can use the actual arguments and locals
+/// and any managed pointers to them retain their frame indices.
+fn search_handlers(
     frames: &mut Vec<Frame>,
     module: &Module,
     vm: &mut Vm,
     exception: ObjectRef,
-    from: usize,
-    fault_ip: usize,
+    mut depth: usize,
+    mut from: usize,
 ) -> Result<Status, Trap> {
-    let Some(frame) = frames.last() else {
-        return Err(Trap::UnhandledException(vm.unhandled_detail(module)));
-    };
-    let handlers = Handlers { module, method: frame.method };
-    for (index, clause) in handlers.iter().enumerate().skip(from) {
-        if !covers(clause.try_range, fault_ip) {
-            continue;
+    while depth > 0 {
+        let frame = &frames[depth - 1];
+        if frame.pending_filter.is_some() {
+            // An exception escaping a helper rejects the filter after the helper unwinds.
+            break;
         }
-        match &clause.kind {
-            EhKind::Catch(type_token) => {
-                if catch_matches(
-                    module,
-                    frame.context.asm,
-                    vm,
-                    *type_token,
-                    exception,
-                ) {
-                    let handler = clause.handler_range.start as usize;
-                    let finallys = finallys_inside(handlers, fault_ip, clause.try_range);
-                    abandon_finallys_for(
-                        frames.last_mut().ok_or(Trap::StackUnderflow)?,
-                        handler,
-                    );
-                    return begin_finallys(
-                        frames,
-                        module,
-                        vm,
-                        finallys,
-                        AfterFinally::Catch {
-                            handler: clause.handler_range.start as usize,
-                            exception,
-                        },
-                    );
+        let method = frame.method;
+        for index in from..eh_clause_count(module, method) {
+            let Some(clause) = eh_clause(module, method, index) else { continue };
+            if !covers(clause.try_range, frame.fault_ip) {
+                continue;
+            }
+            match clause.kind {
+                EhKind::Catch(token) => {
+                    if catch_matches(module, frame.context.asm, vm, token, exception) {
+                        let target = UnwindTarget { depth, then: AfterUnwind::Enter(index) };
+                        return unwind_to(frames, module, vm, exception, target);
+                    }
                 }
+                EhKind::Filter { filter_start } => {
+                    // The search has passed the younger calls, so all of them end. Those on top without
+                    // cleanup of their own end now, which no program can observe, and the calls that
+                    // the filter makes use their memory: an OutOfMemoryException needs no other.
+                    while frames.len() > depth && !frames.last().is_some_and(|frame| has_cleanup(module, frame)) {
+                        drop_top_frame(frames, vm);
+                    }
+                    let mut suspended = Vec::new();
+                    if suspended.try_reserve_exact(frames.len() - depth).is_err() {
+                        // No room to set the others aside: their cleanup runs before the filter then.
+                        let target = UnwindTarget { depth, then: AfterUnwind::Search(index) };
+                        return unwind_to(frames, module, vm, exception, target);
+                    }
+                    // Keep the call stack's capacity so restoring these frames cannot fail.
+                    suspended.extend(frames.drain(depth..));
+                    let frame = &mut frames[depth - 1];
+                    frame.pending_filter = Some(PendingFilter {
+                        exception,
+                        clause: index,
+                        fault_ip: frame.fault_ip,
+                        suspended,
+                    });
+                    frame.stack.clear();
+                    frame.stack.push(Value::Object(exception));
+                    frame.ip = filter_start as usize;
+                    return Ok(Status::Running);
+                }
+                EhKind::Finally | EhKind::Fault => {}
             }
-            EhKind::Filter { filter_start } => {
-                let pending = PendingFilter {
-                    exception,
-                    handler: clause.handler_range.start as usize,
-                    filter_try: clause.try_range,
-                    resume: index + 1,
-                    fault_ip,
-                };
-                let start = *filter_start as usize;
-                let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
-                frame.stack.clear();
-                frame.stack.push(Value::Object(exception));
-                frame.ip = start;
-                frame.pending_filter = Some(pending);
-                return Ok(Status::Running);
-            }
-            EhKind::Finally | EhKind::Fault => {}
+        }
+        depth -= 1;
+        from = 0;
+        // Outside the initializer the search starts anew for its wrapper
+        // (ECMA-335 II.10.5.3.1). Its own cleanup can still change the cause.
+        if module.method_type(method).and_then(|id| module.cctor_of_type(id)) == Some(method) {
+            break;
         }
     }
-    let finallys = finallys_covering(handlers, fault_ip);
-    begin_finallys(
-        frames,
-        module,
-        vm,
-        finallys,
-        AfterFinally::Unwind(exception),
-    )
+    unwind_to(frames, module, vm, exception, UnwindTarget { depth, then: AfterUnwind::Raise })
+}
+
+/// Whether a `finally` or fault handler of `frame` runs when the exception leaves it.
+fn has_cleanup(module: &Module, frame: &Frame) -> bool {
+    Handlers { module, method: frame.method }.iter().any(|clause| {
+        matches!(clause.kind, EhKind::Finally | EhKind::Fault) && covers(clause.try_range, frame.fault_ip)
+    })
+}
+
+/// Second pass. Keep the selected clause across cleanup so filters run only once.
+/// An exception escaping a finally starts its own search at the new throw site.
+fn unwind_to(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    mut exception: ObjectRef,
+    target: UnwindTarget,
+) -> Result<Status, Trap> {
+    while frames.len() > target.depth {
+        let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
+        frame.stack.clear();
+        let handlers = Handlers { module, method: frame.method };
+        let finallys = finallys_covering(handlers, frame.fault_ip);
+        if !finallys.is_empty() {
+            return begin_finallys(
+                frames, module, vm, finallys, AfterFinally::Unwind { exception, target },
+            );
+        }
+        exception = unwind_frame(frames, module, vm, exception);
+    }
+    let index = match target.then {
+        AfterUnwind::Enter(index) => index,
+        AfterUnwind::Search(from) => return search_handlers(frames, module, vm, exception, target.depth, from),
+        AfterUnwind::Raise => return raise(frames, module, vm, exception),
+    };
+    let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
+    let clause = eh_clause(module, frame.method, index).ok_or(Trap::StackUnderflow)?;
+    let handler = clause.handler_range.start as usize;
+    let handlers = Handlers { module, method: frame.method };
+    frame.stack.clear();
+    abandon_finallys_for(frame, handler);
+    let finallys = finallys_inside(handlers, frame.fault_ip, clause.try_range);
+    begin_finallys(frames, module, vm, finallys, AfterFinally::Catch { handler, exception })
+}
+
+/// Record what actually escapes this frame. A collection during cleanup may
+/// have moved it, or a nested catch may have recorded another exception.
+fn unwind_frame(
+    frames: &mut Vec<Frame>,
+    module: &Module,
+    vm: &mut Vm,
+    exception: ObjectRef,
+) -> ObjectRef {
+    #[cfg(feature = "exceptions")]
+    let exception = match frames.last() {
+        Some(frame) => poison_failed_type(module, vm, frame.method, exception),
+        None => exception,
+    };
+    #[cfg(feature = "exceptions")]
+    vm.note_unhandled(exception);
+    #[cfg(not(feature = "exceptions"))]
+    let _ = module;
+    drop_top_frame(frames, vm);
+    exception
 }
 
 /// Runs the next pending `finally` (if any), else performs the chain's continuation.
@@ -8086,18 +8200,9 @@ fn complete_finally(
             frame.ip = handler;
             Ok(Status::Running)
         }
-        AfterFinally::Unwind(exception) => {
-            #[cfg(feature = "exceptions")]
-            let exception = match frames.last() {
-                Some(frame) => poison_failed_type(module, vm, frame.method, exception),
-                None => exception,
-            };
-            #[cfg(feature = "exceptions")]
-            vm.note_unhandled(exception);
-            if let Some(unwound) = frames.pop() {
-                vm.frame_pool.retire(unwound);
-            }
-            raise(frames, module, vm, exception)
+        AfterFinally::Unwind { exception, target } => {
+            let exception = unwind_frame(frames, module, vm, exception);
+            unwind_to(frames, module, vm, exception, target)
         }
     }
 }
@@ -9926,7 +10031,7 @@ impl Frame {
             method,
             context,
             ip: 0,
-            fault_ip: 0,
+            fault_ip: usize::MAX,
             stack: Vec::new(),
             locals: Vec::new(),
             args,
@@ -12508,6 +12613,44 @@ fn cannot_be_a_generic_value_type(module: &Module, handle: u64) -> bool {
         || module.type_full_name(type_id).is_some_and(|name| !name.contains('`') && !name.contains('['))
 }
 
+/// Whether `handle` names a value type: by its type, or by its reflection record where no type stands behind it.
+fn names_a_value_type(module: &Module, handle: u64) -> bool {
+    module.type_id_by_handle(handle).is_some_and(|type_id| module.type_is_value_type(type_id))
+        || module.reflect_type(handle).is_some_and(|reflect| reflect.is_value_type)
+}
+
+impl Module {
+    /// Whether two shapes name one type. A type that no loaded assembly defines is the same as itself alone.
+    #[must_use]
+    pub fn is_same_type(&self, one: &CastElem, other: &CastElem) -> bool {
+        match (one, other) {
+            (CastElem::Prim(one), CastElem::Prim(other)) => one == other,
+            (CastElem::String, CastElem::String) | (CastElem::Object, CastElem::Object) => true,
+            (CastElem::Named(one), CastElem::Named(other)) => {
+                one == other || self.type_id_by_handle(*one).is_some_and(|type_id| self.type_id_by_handle(*other) == Some(type_id))
+            }
+            (CastElem::Array(one), CastElem::Array(other)) => self.is_same_type(one, other),
+            (CastElem::MdArray { element: one, rank }, CastElem::MdArray { element: other, rank: other_rank }) => {
+                rank == other_rank && self.is_same_type(one, other)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `from` is a reference type, each object of which is of the type `to` as well: what a type argument asks of another
+    /// one by variance (ECMA-335 6th ed II.9.5, Generics variance; I.8.7.1). It is no such type where either is not known.
+    #[must_use]
+    pub fn converts_as_a_reference(&self, from: &CastElem, to: &CastElem) -> bool {
+        let is_known = |shape: &CastElem| match shape {
+            CastElem::Named(handle) => self.type_id_by_handle(*handle).is_some(),
+            CastElem::String | CastElem::Object | CastElem::Array(_) | CastElem::MdArray { .. } => true,
+            _ => false,
+        };
+        let is_value = matches!(from, CastElem::Named(handle) if names_a_value_type(self, *handle));
+        is_known(from) && is_known(to) && !is_value && elem_compatible(self, from, to, ElemRule::Array)
+    }
+}
+
 /// Whether an operand element shape is compatible with a target element shape under `rule`.
 /// Enums normalize to their underlying primitive for array casts, storage and unboxing.
 /// Exact reference-type identity retains enum types and signedness inside nested arrays.
@@ -12582,10 +12725,7 @@ fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: Elem
                 && array_cast_matches(module, (*handle >> 32) as u8, Some(element), Some(*rank), Token(*handle as u32))
         }
         (CastElem::Named(op_handle), CastElem::Object) => {
-            rule == ElemRule::Array
-                && module
-                    .reflect_type(*op_handle)
-                    .is_none_or(|reflect| !reflect.is_value_type)
+            rule == ElemRule::Array && !names_a_value_type(module, *op_handle)
         }
         (CastElem::Named(a), CastElem::Named(b)) => {
             match (module.type_id_by_handle(*a), module.type_id_by_handle(*b)) {
@@ -12594,9 +12734,7 @@ fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: Elem
                         return true;
                     }
                     rule == ElemRule::Array
-                        && module
-                            .reflect_type(*a)
-                            .is_none_or(|reflect| !reflect.is_value_type)
+                        && !names_a_value_type(module, *a)
                         && (module.is_subtype(a_id, b_id)
                             || module.implements_interface(a_id, b_id))
                 }
@@ -12798,7 +12936,7 @@ fn visit_frames(frames: &mut [Frame], visit: &mut dyn FnMut(&mut Value)) {
         }
         for pending in &mut frame.pending {
             match &mut pending.then {
-                AfterFinally::Catch { exception, .. } | AfterFinally::Unwind(exception) => {
+                AfterFinally::Catch { exception, .. } | AfterFinally::Unwind { exception, .. } => {
                     visit_ref(exception, visit);
                 }
                 AfterFinally::Goto(_) => {}
@@ -12806,6 +12944,7 @@ fn visit_frames(frames: &mut [Frame], visit: &mut dyn FnMut(&mut Value)) {
         }
         if let Some(filter) = &mut frame.pending_filter {
             visit_ref(&mut filter.exception, visit);
+            visit_frames(&mut filter.suspended, visit);
         }
         if let Some((invocations, params)) = &mut frame.multicast {
             for (target, _) in invocations.iter_mut() {
@@ -12890,12 +13029,14 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
             visit_frames(frames, visit);
         }
         for slot in resting.iter_mut() {
+            visit_optional_ref(&mut slot.owner, visit);
             slot.session.visit_roots(visit);
             if let Some(Some(value)) = slot.result.as_mut() {
                 visit(value);
             }
         }
-        if let Some(ThreadOp::Spawn { invocations, .. }) = thread_op {
+        if let Some(ThreadOp::Spawn { invocations, owner, .. }) = thread_op {
+            visit_optional_ref(owner, visit);
             for (target, _) in invocations.iter_mut() {
                 visit(target);
             }
@@ -17800,11 +17941,25 @@ mod tests {
         module.set_method_type(cctor, holder);
         module.add_static_ctor(cctor);
 
+        let operand = if access == Opcode::Call {
+            let token = Token::new(0x0A, 1);
+            let id = module.add_intrinsic(
+                0,
+                |_, _, _| panic!("a failed type's method cannot run"),
+                crate::intrinsic_registry::intrinsic_id("test_read"),
+                0,
+            );
+            module.set_method_type(id, holder);
+            module.bind_token(0, token, id);
+            token
+        } else {
+            field
+        };
         let mut code = vec![
             Instruction::simple(Opcode::Ldnull),
             Instruction::simple(Opcode::Stloc0),
             Instruction::simple(if access == Opcode::Stsfld { Opcode::LdcI47 } else { Opcode::Nop }),
-            Instruction::new(access, Operand::Token(field)),
+            Instruction::new(access, Operand::Token(operand)),
             Instruction::simple(if access == Opcode::Stsfld { Opcode::Nop } else { Opcode::Pop }),
             Instruction::new(Opcode::Leave, Operand::Target(0)),
         ];
@@ -17844,7 +17999,7 @@ mod tests {
     #[cfg(feature = "exceptions")]
     #[test]
     fn cctor_failure_at_first_try_instruction_is_caught_and_cached() {
-        for access in [Opcode::Ldsfld, Opcode::Ldsflda, Opcode::Stsfld] {
+        for access in [Opcode::Ldsfld, Opcode::Ldsflda, Opcode::Stsfld, Opcode::Call] {
             for frozen in [false, true] {
                 let (mut module, main, holder) = cctor_fault_program(access, false);
                 if frozen { module.freeze(); }
@@ -17866,7 +18021,7 @@ mod tests {
     #[cfg(feature = "exceptions")]
     #[test]
     fn cctor_failure_at_first_try_instruction_runs_its_finally() {
-        for access in [Opcode::Ldsfld, Opcode::Ldsflda, Opcode::Stsfld] {
+        for access in [Opcode::Ldsfld, Opcode::Ldsflda, Opcode::Stsfld, Opcode::Call] {
             let (module, main, _) = cctor_fault_program(access, true);
             let mut vm = Vm::new();
             assert!(matches!(super::run(&module, &mut vm, main, Vec::new()),

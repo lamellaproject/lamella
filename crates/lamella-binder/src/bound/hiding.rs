@@ -199,6 +199,7 @@ impl Binder {
         };
         for member in &declaration.members {
             match member {
+                _ if crate::program::partial_methods::is_implementation(member) => continue,
                 Member::Method {
                     modifiers,
                     name,
@@ -337,6 +338,7 @@ impl Binder {
         shape: MemberShape<'_>,
         has_new: bool,
     ) -> Option<Diagnostic> {
+        if matches!(name, "Deconstruct" | "Equals" | "<Clone>$") && self.in_generated_record_body(span) { return None; }
         let mut candidates = Vec::new();
         for (base, info) in bases {
             let mut add = |kind, access, virtual_slot| {

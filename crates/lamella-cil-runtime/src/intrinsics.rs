@@ -1410,8 +1410,7 @@ mod extended {
         Ok(Some(Value::Float(f64::from_bits(bits))))
     }
 
-    /// `System.Math.Max(double, double)`: the larger, or NaN if either is NaN. (The
-    /// signed-zero tie-break of .NET is not modeled; -0.0/+0.0 compare equal here.)
+    /// `System.Math.Max(double, double)` propagates NaN and orders +0 above -0.
     ///
     /// # Errors
     /// [`Trap::TypeMismatch`] for non-double arguments.
@@ -1422,17 +1421,11 @@ mod extended {
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
         let (left, right) = two_f64(args)?;
-        let result = if left.is_nan() || right.is_nan() {
-            f64::NAN
-        } else if left >= right {
-            left
-        } else {
-            right
-        };
+        let result = lamella_softmath::max(left, right);
         Ok(Some(Value::Float(result)))
     }
 
-    /// `System.Math.Min(double, double)`: the smaller, or NaN if either is NaN.
+    /// `System.Math.Min(double, double)` propagates NaN and orders -0 below +0.
     ///
     /// # Errors
     /// [`Trap::TypeMismatch`] for non-double arguments.
@@ -1443,13 +1436,7 @@ mod extended {
         args: &[Value],
     ) -> Result<Option<Value>, Trap> {
         let (left, right) = two_f64(args)?;
-        let result = if left.is_nan() || right.is_nan() {
-            f64::NAN
-        } else if left <= right {
-            left
-        } else {
-            right
-        };
+        let result = lamella_softmath::min(left, right);
         Ok(Some(Value::Float(result)))
     }
 
@@ -2908,8 +2895,10 @@ pub fn object_memberwise_clone(vm: &mut Vm, module: &Module, args: &[Value]) -> 
 /// equivalence operator, that identity imply equality, and that a boxed operand be unboxed before
 /// comparison -- all of which this satisfies. The field walk itself is described in the standard's
 /// XML library specification rather than in the partition text, so .NET's behavior is the
-/// reference here and the clause is not. Every other field shape -- the numeric, `char`, `bool`,
-/// `string` and nested-value-type fields a value type is normally made of -- agrees with .NET.
+/// reference here and the clause is not. A `decimal` field compares by the digits that it is written
+/// with, so that 1.0 and 1.00 differ here and not in .NET. Every other field shape -- the numeric,
+/// `char`, `bool`, `string` and nested-value-type fields a value type is normally made of -- agrees
+/// with .NET.
 ///
 /// # Errors
 /// Never; the signature matches the intrinsic ABI.
@@ -2971,6 +2960,11 @@ fn struct_fields_equal(vm: &Vm, left: &Value, right: &Value) -> bool {
         (Value::Object(left_ref), Value::Object(right_ref)) => {
             left_ref == right_ref || heap_strings_equal(vm, *left_ref, *right_ref)
         }
+        // As the field's own `Equals` answers: every NaN is equal to every other one.
+        #[cfg(feature = "float")]
+        (Value::Float(left), Value::Float(right)) => left == right || (left.is_nan() && right.is_nan()),
+        #[cfg(feature = "float")]
+        (Value::Single(left), Value::Single(right)) => left == right || (left.is_nan() && right.is_nan()),
         _ => left == right,
     }
 }
@@ -3075,7 +3069,7 @@ pub fn exception_runtime_inner_exception(
     }))
 }
 
-/// `System.TypeInitializationException.RuntimeTypeName`: the full name of the type whose
+/// `System.TypeInitializationException.RuntimeTypeName`: the declared name of the type whose
 /// initializer failed, for a wrapper the RUNTIME raised, or NULL for one managed code constructed.
 /// `this` is the exception.
 ///
@@ -3098,7 +3092,7 @@ pub fn type_initialization_exception_runtime_type_name(
     let Some(type_id) = vm.failed_type_of(this) else {
         return Ok(Some(Value::Null));
     };
-    let Some(name) = module.type_full_name(type_id) else {
+    let Some(name) = module.initializer_type_name(type_id) else {
         return Ok(Some(Value::Null));
     };
     let name = alloc::string::String::from(name);
@@ -4088,7 +4082,7 @@ pub fn weak_write_cell(
     Ok(None)
 }
 
-/// `System.Threading.Thread.StartThread(ThreadStart)`: reads the delegate's bound `(target,
+/// `System.Threading.Thread.StartThread`: reads the delegate's bound `(target,
 /// method)` pairs, reserves a green-thread id, and asks the scheduler to spawn a thread running them in turn (a
 /// thread IS a reified `Session`); returns the id, which the managed `Thread` stores for `Join`.
 ///
@@ -4112,9 +4106,20 @@ pub fn thread_start(
     if invocations.is_empty() {
         return Err(Trap::TypeMismatch(Opcode::Call));
     }
+    // Earlier libraries pass only the delegate and its background flag.
+    let owner = match args.get(2) {
+        Some(Value::Object(thread)) => Some(*thread),
+        None => None,
+        _ => return Err(Trap::TypeMismatch(Opcode::Call)),
+    };
     let id = vm.alloc_thread_id();
-    vm.request_spawn(id, invocations, background);
+    vm.request_thread_spawn(id, invocations, background, owner);
     Ok(Some(Value::Int32(id as i32)))
+}
+
+/// The object that started this thread. Main supplies its own in the class library.
+pub fn thread_current(vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
+    Ok(Some(vm.current_thread_object().map_or(Value::Null, Value::Object)))
 }
 
 /// `Lamella.Hardware.PinEvents.StartThread()`: makes the thread that the pin-change callbacks run on, unless the
@@ -6742,21 +6747,15 @@ pub fn object_get_type(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<O
     Ok(Some(type_reference(vm, module, handle)))
 }
 
-/// `System.Enum.Parse(Type, string)`: the enum constant named by the string, boxed.
+/// `System.Enum.Parse(Type, string)`: the value that the string stands for in the enum, boxed ([`enum_value_read`]).
 ///
 /// # Errors
-/// [`Trap::TypeMismatch`] if the name is not a constant of the enum.
+/// [`Trap::InvalidArgument`] if it stands for none, and [`Trap::Overflow`] for a number that the enum's underlying type does not hold.
 pub fn enum_parse(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
     let token = type_handle_token(args.first());
     let ignore_case = matches!(args.get(2), Some(&Value::Int32(flag)) if flag != 0);
-    let value = string_value(vm, args.get(1))
-        .and_then(|raw| {
-            let name = raw.trim();
-            module
-                .enum_value_by_name_handle(token, name, ignore_case)
-                .or_else(|| name.parse::<i64>().ok())
-        })
-        .ok_or(Trap::InvalidArgument)?;
+    let text = string_value(vm, args.get(1)).ok_or(Trap::InvalidArgument)?;
+    let value = enum_value_read(module, token, text.trim(), ignore_case)?;
     let boxed_value = if module.enum_is_wide_by_handle(token) {
         Value::Int64(value)
     } else {
@@ -6764,6 +6763,26 @@ pub fn enum_parse(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option
     };
     let boxed = vm.heap_mut().alloc_boxed(token, boxed_value);
     Ok(Some(Value::Object(boxed)))
+}
+
+/// The value that `text` stands for in the enum that `token` names: a name's, a number, or all the bits of several names with commas
+/// between them. White space around a name does not count.
+///
+/// # Errors
+/// As [`enum_parse`].
+fn enum_value_read(module: &Module, token: u64, text: &str, ignore_case: bool) -> Result<i64, Trap> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        let held = match module.enum_underlying_prim_by_handle(token) {
+            Some(CastPrim::U8) => text.parse::<u64>().ok().map(|number| number as i64),
+            Some(CastPrim::I8) => text.parse().ok(),
+            _ => text.parse().ok().filter(|&number| module.enum_value_declared(token, number) == number),
+        };
+        return held.ok_or(Trap::Overflow);
+    }
+    let bits_of = |name: &str| module.enum_value_by_name_handle(token, name.trim(), ignore_case);
+    let bits = text.split(',').try_fold(0, |bits, name| Some(bits | bits_of(name)?));
+    bits.ok_or(Trap::InvalidArgument)
 }
 
 /// `System.Enum.ToObjectCore(Type, long)`, the boxing behind `Enum.ToObject`: a value of the
@@ -12096,11 +12115,14 @@ fn struct_fields_hash(vm: &mut Vm, value: &Value) -> i32 {
         Value::Null => 0,
         Value::Int32(number) => *number,
         Value::Int64(number) => (*number as u64 ^ (*number as u64 >> 32)) as i32,
+        // By its bits, but for the numbers that are equal with different ones: both zeros, and every NaN.
         #[cfg(feature = "float")]
         Value::Float(number) => {
-            let bits = number.to_bits();
+            let bits = if number.is_nan() { f64::NAN.to_bits() } else { (*number + 0.0).to_bits() };
             (bits ^ (bits >> 32)) as i32
         }
+        #[cfg(feature = "float")]
+        Value::Single(number) => if number.is_nan() { f32::NAN.to_bits() as i32 } else { (*number + 0.0).to_bits() as i32 },
         other => {
             let _ = other;
             0

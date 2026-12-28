@@ -178,7 +178,7 @@ impl Binder {
             let before = self.diagnostic_count();
             let target = self.with_member_target(copy, name, name.span);
             let value = self.with_member_value(&member.value, &target.ty);
-            if !self.errors_since(before) && !seen.insert(&name.text) {
+            if !self.with_binding_failed(before) && !seen.insert(&name.text) {
                 self.report(Diagnostic::new(
                     DiagnosticKind::DuplicateMemberInitializer(name.text.clone()),
                     name.span,
@@ -355,19 +355,6 @@ impl Binder {
         }
         if self.property_is_init(&setter, name) {
             self.gate_feature(Feature::InitOnlySetters, span);
-            if matches!(setter, TypeSymbol::Instantiation { .. })
-                && self.language_version.supports(Feature::InitOnlySetters)
-            {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::FeatureNotInThisBuild {
-                        feature: "an init setter on a constructed type in a `with` initializer".into(),
-                        permitted_by: self.language_version,
-                        instead: None,
-                    },
-                    span,
-                ));
-                return error_expr();
-            }
         }
         let (get_args, set_args) = self.property_accessor_instantiations(&getter, &setter, name, &ty);
         Self::property_access(copy.clone(), getter, setter, get_args, set_args, name, ty)

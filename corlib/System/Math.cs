@@ -81,6 +81,7 @@ namespace System
         }
 
 #if LAMELLA_SURFACE_FLOAT
+        // Max and Min propagate NaN and order negative zero below positive zero.
         [Lamella.Runtime.RuntimeProvided] public static double Abs(double value) { return 0; }
         [Lamella.Runtime.RuntimeProvided] public static double Max(double a, double b) { return 0; }
         [Lamella.Runtime.RuntimeProvided] public static double Min(double a, double b) { return 0; }

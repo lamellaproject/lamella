@@ -20,6 +20,8 @@ use lamella_metadata::tables::table;
 use lamella_metadata::{Assembly, ConstantValue, SigType, TypeName};
 use lamella_syntax::ast::{CompilationUnit, Literal};
 
+mod task_builders;
+
 /// The attribute that carries `required` (C# 11) across an assembly boundary. There is no
 /// FieldAttributes or PropertyAttributes bit for `required` -- this attribute IS the encoding, so a
 /// reader that does not decode it answers "not required" for every imported member, which is an
@@ -29,8 +31,14 @@ const REQUIRED_MEMBER_ATTRIBUTE_NAME: &str = "RequiredMemberAttribute";
 use lamella_syntax::token::RealSuffix;
 use lamella_token::Token;
 
-/// The model of `references` alone, as an assembly named `compiling_assembly` sees them: each one
-/// added by [`load_assembly`], in order, so where two declare the same type the later one's stands.
+mod obsolete_indexers;
+pub(crate) mod ref_safety;
+
+/// Build a model of the references alone by calling [`load_assembly`] in order.
+/// When two references define the same top-level type, keep the definition
+/// visible to `compiling_assembly` if only one is visible. Otherwise, keep the
+/// later definition. Take nested types only from the assembly that supplies
+/// the chosen definition.
 ///
 /// A compiler binds against a copy of this and emits from another, so the two resolve against the
 /// same members and every reference is read once per compilation.
@@ -478,6 +486,7 @@ fn load_assembly_in_scope(
     if let Some(name) = assembly.assembly_name().filter(|_| !friends.is_empty()) {
         model.friends.insert(name.into(), friends.into_iter().map(Box::from).collect());
     }
+    crate::accessibility::remember_friend(model, assembly, internals_visible);
     let param_array = assembly.param_array_params();
     let conditional = assembly.conditional_symbols();
     let type_parameters = assembly.type_parameter_names();
@@ -576,6 +585,7 @@ fn load_assembly_in_scope(
             .is_some_and(|object| !object.is_interface() && object.extends().is_nil())
     });
     model.record_array_bases(core_library);
+    task_builders::import_task_builders(model, assembly, private);
 }
 
 /// The element names that an assembly records for the tuple types in its declarations, by the declaration.
@@ -676,7 +686,7 @@ fn attribute_class_metadata(
                         _ => None,
                     };
                     let error = matches!(value.fixed.get(1), Some(AttrArg::Bool(true)));
-                    obsolete.push((parent, ObsoleteUse { message, error }));
+                    obsolete.push((parent, ObsoleteUse { message, error, site: crate::symbols::ObsoleteSite::Member }));
                 }
             }
             (_, Some(TypeName {
@@ -704,7 +714,7 @@ fn attribute_class_metadata(
     let obsolete = obsolete.into_iter().filter(|(parent, value)| {
         !value.error || !guards.get(parent).is_some_and(|text| value.message.as_deref() == Some(*text))
     }).collect();
-    (result, obsolete)
+    (result, obsolete_indexers::associate(assembly, obsolete))
 }
 
 /// Turns one imported parameter's `(flags, constraint tokens)` into the binder's model.
@@ -1059,6 +1069,7 @@ fn type_info(
             info.hidden_parameter_overloads.push(symbol);
             continue;
         }
+        ref_safety::record_ref_safety(&mut info, &markers.safety, &method, &symbol, association);
         let property = method_name
             .strip_prefix("get_")
             .filter(|_| signature.parameters.is_empty())
@@ -1160,6 +1171,8 @@ fn type_info(
 
 fn record_imported_modifiers(info: &mut TypeInfo) {
     info.is_static_class = info.kind == TypeKind::Class && info.is_abstract && info.is_sealed;
+    crate::records::inheritance::mark_imported_clone_override(info);
+    crate::accessibility::family_property_access(info);
 }
 
 /// Each set belongs to one assembly. A token includes its table, so a method
@@ -1167,6 +1180,8 @@ fn record_imported_modifiers(info: &mut TypeInfo) {
 struct ImportedMethodMarkers {
     readonly: BTreeSet<Token>,
     extensions: BTreeSet<Token>,
+    callers: crate::bound::caller_info::ImportedCallers,
+    safety: ref_safety::RefSafetyIndex,
 }
 
 fn imported_method_markers(assembly: &Assembly) -> ImportedMethodMarkers {
@@ -1174,6 +1189,8 @@ fn imported_method_markers(assembly: &Assembly) -> ImportedMethodMarkers {
     ImportedMethodMarkers {
         readonly: assembly.tokens_with_attribute(namespace, "IsReadOnlyAttribute"),
         extensions: assembly.tokens_with_attribute(namespace, "ExtensionAttribute"),
+        callers: crate::bound::caller_info::ImportedCallers::read(assembly),
+        safety: ref_safety::index_ref_safety(assembly),
     }
 }
 
@@ -1192,6 +1209,7 @@ fn imported_method_parameters(
     use crate::symbols::{ParameterInfo, ParameterMode};
     let count = signature.parameters.len();
     let mut info = imported_parameter_info(method, count, constants, &markers.readonly);
+    markers.callers.apply(method, &mut info);
     if !markers.extensions.contains(&method.token())
         || !markers.extensions.contains(&type_def.token())
         || !method.is_static()
@@ -1230,9 +1248,6 @@ fn imported_method_parameters(
     info
 }
 
-/// Maps a referenced member's access flags (the low 3 bits) to an accessibility, over the full
-/// `MemberAccess` mask (II.23.1.5 / II.23.1.10). `FamANDAssem` maps to the most restrictive
-/// answer, since it is inaccessible from another assembly whatever the reference says.
 /// The names, passing modes, and defaults of an imported method's parameters. The
 /// `Param` row carries the flags (ECMA-335 4th ed II.22.33 and 6th ed II.22.33).
 /// A by-reference input marked with `IsReadOnlyAttribute` represents an `in` parameter.
@@ -1294,20 +1309,17 @@ fn imported_parameter_info(
 ///
 ///
 ///
-///
 /// A METHOD asks [`method_is_imported`] instead, which adds the one exemption a field cannot need.
-/// A `TypeDef`'s declared accessibility, from its visibility bits (II.23.1.15).
-///
-/// **THE TOP-LEVEL AND NESTED RANGES ARE DISJOINT AND MEAN DIFFERENT THINGS.** A top-level type is
-/// `Public` (1) or `NotPublic` (0) and nothing else -- C# has no other choice for one -- so
-/// `NotPublic` is `internal`. A nested type has the full five, because it is a member of its
-/// enclosing type and carries a member's accessibility.
+/// A `TypeDef`'s visibility bits distinguish top-level types from nested types
+/// (ECMA-335 1st ed II.22.1.14, Flags for Types [TypeAttributes]). Top-level
+/// types can be public or internal. Nested types can have any member access level.
 fn type_visibility(flags: u32) -> Accessibility {
     match flags & 0x0000_0007 {
         0x0000_0001 | 0x0000_0002 => Accessibility::Public,
         0x0000_0003 => Accessibility::Private,
         0x0000_0004 => Accessibility::Protected,
         0x0000_0007 => Accessibility::ProtectedInternal,
+        0x0000_0006 => Accessibility::PrivateProtected,
         _ => Accessibility::Internal,
     }
 }
@@ -1316,7 +1328,7 @@ fn member_is_imported(flags: u32, internals_visible: bool) -> bool {
     match flags & 0x0007 {
         0x0000 => false,
         0x0001 => false,
-        0x0002 => false,
+        0x0002 => true,
         0x0003 => internals_visible,
         _ => true,
     }
@@ -1336,7 +1348,7 @@ fn member_accessibility(flags: u32) -> Accessibility {
     match flags & 0x0007 {
         0x0000 => Accessibility::Private,
         0x0001 => Accessibility::Private,
-        0x0002 => Accessibility::Private,
+        0x0002 => Accessibility::PrivateProtected,
         0x0003 => Accessibility::Internal,
         0x0004 => Accessibility::Protected,
         0x0005 => Accessibility::ProtectedInternal,

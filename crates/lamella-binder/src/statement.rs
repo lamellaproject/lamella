@@ -19,6 +19,8 @@ use lamella_syntax::ast::{
 };
 use lamella_syntax::span::Span;
 
+mod foreach_reference;
+
 /// A constant-only switch reaches pattern binding after the binder
 /// has checked the governing conversions. Keep that value so that
 /// binding the labels does not bind the input a second time.
@@ -681,7 +683,7 @@ pub(crate) fn tuple_expression_names(
 /// any other version. At C# 7.0 there is no inference for the edition to govern, so a name is one only if csc infers
 /// it, which excludes the names its tuple members use; and only if it is not a position, which the edition decides
 /// for every `Item` name at the levels it covers, since that is a rule of tuples and C# 7.0 has them.
-fn tuple_literal_unavailable_names(expr: &Expr, version: LanguageVersion) -> Vec<Option<Box<str>>> {
+pub(crate) fn tuple_literal_unavailable_names(expr: &Expr, version: LanguageVersion) -> Vec<Option<Box<str>>> {
     if version != LanguageVersion::CSharp7 {
         return Vec::new();
     }
@@ -849,6 +851,7 @@ impl Binder {
     /// Binds a statement (ECMA-334 2nd ed 15, 4th ed 15, C# 3.0 spec, 8,
     /// C# 4.0 spec, 8, ECMA-334 5th ed 13, 6th ed 12, and 7th ed 13).
     pub fn bind_statement(&mut self, stmt: &Stmt) -> BoundStmt {
+        if let Some(bound) = self.bind_statement_spaces(stmt) { return bound; }
         let kind = match &stmt.kind {
             StmtKind::Block(statements) => {
                 self.label_scopes.enter_block(statements);
@@ -1027,6 +1030,7 @@ impl Binder {
                 collection,
                 body,
             } => self.bind_foreach_deconstruction(*var_span, targets, *targets_span, collection, body, stmt.span),
+            StmtKind::ForEach { ty, .. } if matches!(ty.kind, TypeRefKind::ByRef { .. }) => self.bind_reference_foreach(stmt),
             StmtKind::ForEach {
                 ty,
                 name,
@@ -1046,6 +1050,7 @@ impl Binder {
                     }
                     declared
                 };
+                self.gate_async_ref_struct(&element_type, ty.span);
                 // ECMA-334 2nd ed 15.8.4 uses System.Array's object-valued enumerator;
                 // 4th ed 15.8.4 uses the array's element type. From C# 2 on, this lowering
                 // uses indexed loads for single-dimensional arrays. Both editions 15.8.4 require
@@ -1841,6 +1846,7 @@ impl Binder {
             return None;
         }
         let collection = self.prepare_enumerable(collection, &get_enumerator, collection_span);
+        let over_span = crate::bound::span_element_type(&collection.ty).is_some();
         let enumerator_type = get_enumerator.return_type.clone();
         // Lookup includes inherited interface members, including IEnumerator's members on
         // IDictionaryEnumerator. A pattern enumerator need not implement IEnumerator; an
@@ -1915,6 +1921,7 @@ impl Binder {
         self.enter_scope_at(statement_span);
         self.check_variable_name_available(name, name_span);
         self.declare_iteration_variable(name, element_type.clone());
+        self.remember_iteration_value(name, Some(&enumerator_decl));
         self.enter_loop();
         let bound_body = self.bind_statement(body);
         self.exit_loop();
@@ -1943,7 +1950,7 @@ impl Binder {
             span,
         };
 
-        let loop_stmt = match self.dispose_enumerator(enumerator_ref(), span, statement_span, collection_span) {
+        let loop_stmt = match self.dispose_enumerator(enumerator_ref(), over_span, span, statement_span, collection_span) {
             Some(finally) => BoundStmt {
                 kind: BoundStmtKind::Try {
                     body: Box::new(while_stmt),
@@ -1965,6 +1972,7 @@ impl Binder {
     fn dispose_enumerator(
         &mut self,
         enumerator: BoundExpr,
+        over_span: bool,
         span: Span,
         statement_span: Span,
         collection_span: Span,
@@ -1975,7 +1983,15 @@ impl Binder {
             // The interface test would box a ref struct. C# 8 calls its own Dispose method, on the
             // local that MoveNext uses (C# 8.0 proposal, "pattern-based using" and "using
             // declarations", pattern-based using). One without such a method is not disposed.
-            let call = self.bind_dispose_pattern(enumerator)?;
+            let ty = enumerator.ty.clone();
+            let Some(call) = self.bind_dispose_pattern(enumerator) else {
+                // A loop over a span reads its elements and needs none of the enumerator's interfaces.
+                if !over_span {
+                    let keyword = Span::new(statement_span.start, statement_span.start + "foreach".len() as u32);
+                    self.gate_ref_struct_interface(&ty, keyword);
+                }
+                return None;
+            };
             self.gate_feature(Feature::PatternBasedDisposal, collection_span);
             return Some(BoundStmt {
                 kind: BoundStmtKind::Block(alloc::vec![BoundStmt {
@@ -2105,11 +2121,15 @@ impl Binder {
         let disposable =
             TypeSymbol::Named(alloc::vec!["System".into(), "IDisposable".into()].into());
         let resource = crate::conversion::nullable_underlying(ty).unwrap_or(ty);
-        if self.satisfies_named_constraint(resource, &disposable) {
-            return;
-        }
-        if self.type_is_by_ref_like(resource) && self.resolve_dispose_pattern(resource).is_some() {
-            self.gate_feature(Feature::PatternBasedDisposal, span);
+        if self.type_is_by_ref_like(resource) {
+            if self.resolve_dispose_pattern(resource).is_some() {
+                self.gate_feature(Feature::PatternBasedDisposal, span);
+                return;
+            }
+            if self.gate_ref_struct_interface(resource, span) {
+                return;
+            }
+        } else if self.satisfies_named_constraint(resource, &disposable) {
             return;
         }
         if !self.has_complete_type_hierarchy(resource) {
@@ -2585,6 +2605,7 @@ impl Binder {
     }
 
     fn bind_local(&mut self, ty: &TypeRef, declarators: &[VariableDeclarator]) -> BoundStmtKind {
+        self.check_inferred_references(ty, declarators.len());
         let initializers = declarators
             .iter()
             .filter_map(|declarator| declarator.initializer.as_ref());
@@ -2882,6 +2903,7 @@ impl Binder {
                     |current| current.return_type,
                 )
         })
+        .foreach_value_type()
     }
 
     /// Binds an implicitly typed local declaration -- `var x = expr;` (C# 3.0 spec, 8.5.1).
@@ -2995,7 +3017,7 @@ impl Binder {
                 self.report(bad_value(tuple));
                 return unusable();
             }
-            None => self.bind_inferred_value(&declarator.name, expr),
+            None => self.natural_initializer(&declarator.name, expr),
         };
         if value.ty.is_error() {
             return Some(value);
@@ -3351,6 +3373,7 @@ impl Binder {
             });
         }
         covered.finish_pattern_coverage(&mut bound_sections);
+        governing = self.positional_switch_statement(governing, &subject, &mut bound_sections, switch_span);
         self.finish_switch(outer_switch, sections, &mut bound_sections, switch_span, &BTreeSet::new());
         self.exit_scope();
         BoundStmtKind::Switch {
@@ -3781,6 +3804,7 @@ pub(crate) fn is_statement_expression_as_written(syntax: &Expr, bound: &BoundExp
         | ExprKind::PostfixUnary { .. }
         | ExprKind::Deconstruction { .. }
         | ExprKind::Error => true,
+        ExprKind::Invocation { .. } if crate::bound::reference_results::reference_invocation(bound) => true,
         ExprKind::Invocation { .. }
         | ExprKind::ObjectCreation { .. }
         | ExprKind::Unary { operator: UnaryOperator::PreIncrement | UnaryOperator::PreDecrement, .. }

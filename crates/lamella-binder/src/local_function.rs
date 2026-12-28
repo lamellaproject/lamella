@@ -100,6 +100,8 @@ pub struct BoundLocalFunction {
     pub is_async: bool,
     /// Whether the binder found a yield in this function's own body.
     pub is_iterator: bool,
+    /// The lifted method needs the declared permission as well as the reference type.
+    pub returns_readonly_ref: bool,
 }
 
 /// A local function as the block that declares it sees it: the signature its calls bind against.
@@ -200,6 +202,7 @@ impl Binder {
 
     /// [`Self::declare_local_functions`] for a block written as several statement lists, in source order.
     fn declare_local_functions_of(&mut self, lists: &[&[Stmt]]) {
+        self.remember_query_conflicts(lists);
         let mut found = Vec::new();
         let mut constants = Vec::new();
         for statements in lists {
@@ -337,6 +340,7 @@ impl Binder {
                 mode,
                 default,
                 default_type: None,
+                caller: None,
             });
             parameters.push((parameter.name.clone(), ty));
         }
@@ -356,7 +360,7 @@ impl Binder {
                 is_operator: false,
                 name: id.reference_name(),
                 return_type,
-                return_required_modifiers: Vec::new(),
+                return_required_modifiers: crate::bound::reference_results::local_return_modifiers(&function.return_type),
                 parameters: signature,
                 parameter_info,
                 is_static: true,
@@ -532,7 +536,7 @@ impl Binder {
         self.exit_type_parameters(entered);
         let return_type = &symbol.method.return_type;
         let returns_value = if symbol.is_async {
-            crate::bound::is_system_task_of_t(return_type)
+            self.task_has_result(return_type)
         } else {
             !return_type.is_void() && !return_type.is_error()
         };
@@ -544,7 +548,7 @@ impl Binder {
                 function.name_span,
             ));
         }
-        self.report_unhoistable_captures_at(&frame.captures, &frame.capture_spans);
+        self.report_reference_captures(&frame.captures, &frame.capture_spans, &frame.repeated_capture_uses);
         let labels = crate::flow::check_labels(&bound);
         self.extend_diagnostics(labels);
         let function = BoundLocalFunction {
@@ -576,6 +580,7 @@ impl Binder {
             is_static: symbol.is_static,
             is_async: symbol.is_async,
             is_iterator,
+            returns_readonly_ref: !symbol.method.return_required_modifiers.is_empty(),
         };
         self.method_local_functions.push(function.clone());
         BoundStmtKind::LocalFunction(Box::new(function))
@@ -605,6 +610,7 @@ impl Binder {
             is_static: symbol.is_static,
             is_async: symbol.is_async,
             is_iterator: false,
+            returns_readonly_ref: !symbol.method.return_required_modifiers.is_empty(),
         }
     }
 
@@ -622,7 +628,7 @@ impl Binder {
             || crate::bound::is_system_task(return_type)
             || crate::bound::is_system_task_of_t(return_type);
         if !returns_a_task && self.names_a_known_type(return_type) {
-            self.report(Diagnostic::new(DiagnosticKind::AsyncReturnType, function.name_span));
+            self.check_task_declaration(return_type, function.name_span, function.body.as_ref());
         }
         for (parameter, (_, ty)) in function.parameters.iter().zip(&symbol.parameters) {
             let by_reference = matches!(

@@ -64,7 +64,7 @@ namespace System
         internal static void CopyTo(T[] array, T[] destination, int arrayIndex)
         {
             T[] vector = Vector(array);
-            Array.Copy(vector, 0, destination, arrayIndex, vector.Length);
+            Array.CopyAsStored(vector, 0, destination, arrayIndex, vector.Length);
         }
 
         internal static bool Remove(T[] array, T item)

@@ -1,0 +1,9 @@
+# INSTANCE map: where each ESP32-P4 block copy sits.
+# It lists only the blocks a binding uses, and no binding uses one: a block joins with its first
+# binding, its base read from the manual's Table 9.3-2 with it open.
+
+[table]
+kind = "instances"
+family = "esp32p4"
+record = ["base"]
+sources = ["ESP32-P4 Technical Reference Manual, version 1.0, Table 9.3-2 (the base address of each peripheral)"]

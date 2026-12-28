@@ -17,6 +17,8 @@ use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, PostfixOperator, U
 use lamella_syntax::span::Span;
 use lamella_token::Token;
 
+pub(crate) mod reference_assignment;
+
 /// A statement's first instruction index paired with its source span -- the raw
 /// material the debug-info writer turns into a source-line mapping. `None` for the
 /// span marks a HIDDEN point: synthesized IL with no source, which a debugger steps
@@ -1550,6 +1552,7 @@ pub(crate) fn emit_statement_expression(
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
 ) -> Result<(), EmitError> {
+    if let Some(store) = reference_assignment::discarded_reassignment(expr) { return emit_statement_expression(store, frame, tokens, out); }
     match &expr.kind {
         BoundExprKind::OmittedCall(call) => {
             reserve_omitted_locals(call, frame);

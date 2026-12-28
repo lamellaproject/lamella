@@ -184,3 +184,87 @@ fn a_read_writes_nothing_and_reads_a_watchdog_only_where_its_registers_answer() 
     assert_eq!(state.rtc, (RTC_CONFIG, 0));
     assert_eq!(stores(&mut target), []);
 }
+
+/// The clock and reset words of a chip laid out as the ESP32-P4 is, in the model's RAM: one word clocks
+/// both groups' registers, one holds both resets, and each group's watchdog clock is in a word of its own.
+const SHARED_CLOCKS: u32 = RAM_BASE + 0x3810;
+const SHARED_RESETS: u32 = RAM_BASE + 0x3814;
+const WATCHDOG_CLOCKS: [u32; 2] = [RAM_BASE + 0x3818, RAM_BASE + 0x381C];
+/// Each group's bit of the word that clocks both groups' registers.
+const SHARED_CLOCK_BITS: [u8; 2] = [21, 22];
+/// Each group's watchdog clock bit, in its own word.
+const WATCHDOG_CLOCK_BITS: [u8; 2] = [30, 28];
+/// Other bits of the word that clocks the groups' registers: other peripherals' clocks.
+const OTHER_CLOCKS: u32 = 0x2098_0FDE;
+
+const fn group_with_a_shared_clock_word(index: usize) -> TimerGroup {
+    TimerGroup {
+        base: GROUPS[index],
+        registers_clock: RegisterBit { register: SHARED_CLOCKS, bit: SHARED_CLOCK_BITS[index] },
+        reset: RegisterBit { register: SHARED_RESETS, bit: 6 + index as u8 },
+        watchdog_clock: RegisterBit { register: WATCHDOG_CLOCKS[index], bit: WATCHDOG_CLOCK_BITS[index] },
+    }
+}
+
+const SHARED: Watchdogs =
+    Watchdogs { timer_groups: [group_with_a_shared_clock_word(0), group_with_a_shared_clock_word(1)], rtc: RTC };
+
+/// The model chip with one word clocking both groups' registers, which reads `clocks`; both groups are out
+/// of reset with their watchdogs' clocks on, and each watchdog is at [`RESET_CONFIG`] and unlocked. Every
+/// write from here on is logged.
+fn chip_with_a_shared_clock_word(clocks: u32) -> RiscvTarget<Model> {
+    let mut config = Config::new();
+    config.ram_len = 0x4000;
+    config.gates = (0..2)
+        .map(|index| ClockGate {
+            control: SHARED_CLOCKS,
+            bit: 1 << SHARED_CLOCK_BITS[index],
+            block: GROUPS[index],
+            len: GROUP_LEN,
+            reads: GATED_READ,
+        })
+        .collect();
+    let mut target = RiscvTarget::new(Model::new(config));
+    target.connect().unwrap();
+    let model = target.dm().dmi_mut();
+    assert!(model.store(SHARED_CLOCKS, u32::MAX, 4));
+    for (index, base) in GROUPS.into_iter().enumerate() {
+        assert!(model.store(base + 0x48, RESET_CONFIG, 4));
+        assert!(model.store(base + 0x64, KEY, 4));
+        assert!(model.store(WATCHDOG_CLOCKS[index], 1 << WATCHDOG_CLOCK_BITS[index], 4));
+    }
+    assert!(model.store(SHARED_CLOCKS, clocks, 4));
+    for (offset, value) in [(0x00, RTC_CONFIG), (0x18, 0), (0x1C, SWD_CONFIG), (0x20, 0)] {
+        assert!(model.store(RTC + offset, value, 4));
+    }
+    model.stores = Some(Vec::new());
+    target
+}
+
+/// **TWO GROUPS WHOSE REGISTERS ONE WORD CLOCKS ARE BOTH HELD AND BOTH PUT BACK**, whichever of the two
+/// were clocked before: each group's watchdog is stopped, then written back and read back while the group
+/// is still clocked, and the word they share ends as it was found, its other bits never changed.
+#[test]
+fn two_groups_whose_registers_one_word_clocks_are_both_held_and_both_put_back() {
+    let clocked = |groups: &[usize]| groups.iter().fold(OTHER_CLOCKS, |word, index| word | (1 << SHARED_CLOCK_BITS[*index]));
+    for found in [clocked(&[]), clocked(&[0]), clocked(&[1]), clocked(&[0, 1])] {
+        let mut target = chip_with_a_shared_clock_word(found);
+        let mut held = Held::new(SHARED);
+        held.hold(&mut target).unwrap();
+        for (index, base) in GROUPS.into_iter().enumerate() {
+            let config = ram(&mut target, base + 0x48);
+            assert_eq!(config & ((1 << 31) | (1 << 14)), 0, "group {index} is stopped, found {found:#010x}: {config:#010x}");
+        }
+        assert_eq!(held.let_go(&mut target).unwrap(), None, "every register read back as found, found {found:#010x}");
+        assert_eq!(ram(&mut target, SHARED_CLOCKS), found, "the shared word is as it was found");
+        for (index, base) in GROUPS.into_iter().enumerate() {
+            assert_eq!(ram(&mut target, base + 0x48) & !(1 << 22), RESET_CONFIG, "group {index}, found {found:#010x}");
+            assert_eq!(ram(&mut target, base + 0x64), KEY, "group {index}, found {found:#010x}");
+        }
+        let written = stores(&mut target);
+        assert!(
+            written.iter().filter(|(address, _)| *address == SHARED_CLOCKS).all(|(_, word)| word & OTHER_CLOCKS == OTHER_CLOCKS),
+            "no other peripheral lost its clock: {written:#x?}"
+        );
+    }
+}

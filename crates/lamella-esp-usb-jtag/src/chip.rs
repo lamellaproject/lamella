@@ -10,7 +10,9 @@ use lamella_riscv_debug::{AccessSize, Dm, DmError, Dmi};
 /// The chips the tools name, each a row of the chip table every route reads: where its identity
 /// eFuses are, where its hart starts, where its flash hangs from and which watchdogs it leaves
 /// counting.
-pub use lamella_esp_chip::{CHIPS, ChainTap, ESP32_C6, ESP32_S31, EspChip, RevisionField, chip_by_chain, chip_by_chain_in};
+pub use lamella_esp_chip::{
+    CHIPS, ChainTap, ESP32_C6, ESP32_P4, ESP32_S31, EspChip, RevisionField, Revisions, chip_by_chain, chip_by_chain_in,
+};
 
 /// What the probe alone says about a chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +149,19 @@ mod tests {
         let mut first_only = Dm::new(s31_fuses());
         assert_eq!(identify(&mut first_only, &[0x0000_3C25]), Ok(None));
         assert!(first_only.dmi_mut().reads.is_empty());
+    }
+
+    /// **THE ESP32-P4 IS NAMED BY ITS CHAIN OF TWO TAPS OF ONE IDCODE**, and its MAC address and revision are
+    /// read from its own identity eFuses, and only those, the revision's major number from its two fields.
+    #[test]
+    fn the_p4_is_named_by_its_chain_and_its_mac_and_revision_read_from_its_efuses() {
+        let fuses = Bus::new(&[(0x5012_D044, 0x5E00_5304), (0x5012_D048, 0xFFFF_0000), (0x5012_D04C, 0xFF7F_FFF2)]);
+        let mut dm = Dm::new(fuses);
+        let identity = identify(&mut dm, &[0x0001_2C25, 0x0001_2C25]).unwrap().expect("the P4's chain names it");
+        assert_eq!(identity.chip.name, "ESP32-P4");
+        assert_eq!(identity.mac_string(), "00:00:5E:00:53:04");
+        assert_eq!(identity.revision, (3, 2));
+        assert_eq!(dm.dmi_mut().reads, [0x5012_D044, 0x5012_D048, 0x5012_D04C], "only the identity eFuses are read");
     }
 
     #[test]

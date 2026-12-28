@@ -12,6 +12,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+mod visible_types;
+mod natural_delegates;
+pub(crate) use natural_delegates::DelegateTrials;
+pub use natural_delegates::NaturalDelegate;
+mod reference_contracts;
+
 /// The flavour of a declared type (17.1, 18, 21, 22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeKind {
@@ -41,6 +47,8 @@ pub enum Accessibility {
     ProtectedInternal,
     /// `private` -- the declaring type only.
     Private,
+    /// Both family and assembly access are required (ECMA-334 7th ed 7.5.3, Accessibility domains).
+    PrivateProtected,
 }
 
 impl Accessibility {
@@ -53,6 +61,7 @@ impl Accessibility {
             Accessibility::Internal => "internal",
             Accessibility::ProtectedInternal => "protected internal",
             Accessibility::Private => "private",
+            Accessibility::PrivateProtected => "private protected",
         }
     }
 }
@@ -234,6 +243,7 @@ pub struct ParameterInfo {
     /// Constant). A parameter of type `object` does not tell it. `None` for a parameter that is
     /// declared in source, whose default has been converted to the parameter's type.
     pub default_type: Option<SpecialType>,
+    pub(crate) caller: Option<crate::bound::caller_info::CallerKind>,
 }
 
 /// The constant that stands for an omitted argument, with the type that [`ParameterInfo::default_type`]
@@ -258,6 +268,7 @@ impl ParameterInfo {
             mode,
             default: None,
             default_type: None,
+            caller: None,
         }
     }
 }
@@ -693,6 +704,13 @@ pub(crate) struct AttributeClassMetadata {
 pub(crate) struct ObsoleteUse {
     pub message: Option<Box<str>>,
     pub error: bool,
+    pub site: ObsoleteSite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ObsoleteSite {
+    Member,
+    Indexer { accessor: Option<Box<ObsoleteUse>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -903,6 +921,11 @@ pub struct TypeInfo {
     /// A private protected nested type limits a constraint to the same
     /// assembly and family (ECMA-334 7th ed 7.5.3, Accessibility domains).
     pub(crate) is_private_protected: bool,
+    /// The type argument of AsyncMethodBuilderAttribute, resolved at the declaration
+    /// (ECMA-334 7th ed 15.15.1, General). A null argument is an error type.
+    pub(crate) task_builder: Option<Box<TypeSymbol>>,
+    pub(crate) record: Option<crate::records::RecordInfo>,
+    pub(crate) ref_safety: crate::reference::ref_safety::MemberContracts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1314,9 @@ impl TypeInfo {
             readonly_returns: Vec::new(),
             is_static_class: false,
             is_private_protected: false,
+            task_builder: None,
+            record: None,
+            ref_safety: Default::default(),
         }
     }
 
@@ -1314,6 +1340,7 @@ impl TypeInfo {
         let mut properties = members.properties.clone();
         for member in &declaration.members {
             let (ty, slot) = match member {
+                _ if crate::program::partial_methods::is_implementation(member) => continue,
                 Member::Method { return_type, .. } => {
                     (return_type, methods.next().map(ReadonlyReturn::Method))
                 }
@@ -1338,7 +1365,7 @@ impl TypeInfo {
         let Some(index) = self.declared_method_index(name, arity, parameters) else {
             return false;
         };
-        if self.is_external {
+        if self.is_external || self.kind == TypeKind::Delegate {
             return self.methods[index].return_required_modifiers
                 .contains(&symbol_from_key("System.Runtime.InteropServices", "InAttribute"));
         }
@@ -1399,6 +1426,7 @@ impl TypeInfo {
     /// rest of the compilation has one type to work from rather than a contradiction. A model that
     /// tried to arbitrate would answer differently from the diagnostic.
     pub fn merge_part(&mut self, part: TypeInfo) {
+        self.merge_record_info(part.record);
         self.is_partial |= part.is_partial;
         self.merge_readonly_members(part.readonly);
         merge_part_bases(&mut self.bases, part.bases);
@@ -1846,6 +1874,14 @@ pub struct Model {
     pub(crate) usual_init_marker: Option<Box<str>>,
     /// The simple names of the assemblies that a reference names as its friends, by the reference's own.
     pub(crate) friends: BTreeMap<Box<str>, Vec<Box<str>>>,
+    /// The source context for caller information, in compilation order.
+    pub(crate) caller_units: Vec<crate::bound::caller_info::CallerUnit>,
+    pub(crate) partial_methods: crate::program::partial_methods::PartialMethods,
+    /// Accessible definitions from different assemblies, keyed by namespace and metadata name.
+    pub(crate) import_conflicts: BTreeMap<(String, String), crate::DiagnosticKind>,
+    /// CS0281 names the reference that grants access. Each imported type
+    /// carries only the simple assembly name used to look up that display name.
+    pub(crate) friend_display_names: BTreeMap<Box<str>, Box<str>>,
 }
 
 /// The definitions shared by validation and each pass that writes the assembly.
@@ -1856,6 +1892,8 @@ pub type GeneratedTypes = Vec<GeneratedDefinition>;
 pub enum GeneratedDefinition {
     /// The open class shared by anonymous objects with the same ordered names.
     Anonymous(AnonymousShape),
+    /// The open signature of a function that requires its own delegate.
+    Delegate(NaturalDelegate),
 }
 
 /// The definition uses a slot for each property. Each creation supplies the types
@@ -1942,6 +1980,7 @@ impl Model {
         for definition in definitions {
             match definition {
                 GeneratedDefinition::Anonymous(shape) => self.insert(anonymous_type_info(shape)),
+                GeneratedDefinition::Delegate(shape) => self.insert(shape.type_info()),
             }
         }
         self.generated = definitions.to_vec();
@@ -2230,13 +2269,13 @@ impl Model {
         &self.global_usings
     }
 
-    /// Adds a type, replacing any earlier one with the same namespace and name.
+    /// Adds a type. When two imports share a name, prefer the visible definition.
     pub fn insert(&mut self, mut info: TypeInfo) {
         info.link_parameter_arrays(&[]);
         info.names_native_integers = crate::native_integer::names_native_integers(&mut info);
         let key = (String::from(&*info.namespace), String::from(&*info.name));
         self.source_parts.remove(&key);
-        self.types.insert(key, Arc::new(info));
+        self.insert_visible_type(key, info);
     }
 
     /// Adds a type, MERGING it into an earlier declaration of the same name when either carries
@@ -2362,18 +2401,23 @@ impl Model {
 
     /// Finds the resolved Main declarations from a single source part in their
     /// original order, so diagnostics can point to the corresponding identifiers.
+    /// The definition of a partial method is the one of its two declarations that
+    /// stands here, with what the implementation says beside it.
     pub(crate) fn entry_point_candidates(
         &self,
         namespace: &str,
         name: &str,
         unit: usize,
         start: u32,
-    ) -> impl Iterator<Item = &MethodSymbol> {
+    ) -> impl Iterator<Item = (&MethodSymbol, Option<crate::program::partial_methods::PartialBody>)> {
         let key = (String::from(namespace), String::from(name));
-        let methods = self.source_parts.get(&key)
-            .and_then(|parts| parts.get(&(unit, start)))
-            .and_then(|part| self.types.get(&key)?.methods.get(part.members.methods.clone()));
-        methods.unwrap_or_default().iter().filter(|method| &*method.name == "Main")
+        let part = self.source_parts.get(&key).and_then(|parts| parts.get(&(unit, start)));
+        let range = part.map_or(0..0, |part| part.members.methods.clone());
+        self.types.get(&key).into_iter().flat_map(move |info| {
+            let methods = info.methods.get(range.clone()).unwrap_or_default();
+            (range.start..).zip(methods).filter(|(_, method)| &*method.name == "Main")
+                .map(|(index, method)| (method, self.partial_methods.body(info, index)))
+        })
     }
 
     /// Counts the source methods that qualify without a named selection
@@ -2385,7 +2429,7 @@ impl Model {
         self.types
             .values()
             .filter(|info| !info.is_external && info.type_parameters.is_empty())
-            .flat_map(|info| info.methods.iter())
+            .flat_map(|info| self.partial_methods.entry_methods(info))
             .filter(|method| is_entry_point_method(method))
             .count()
     }
@@ -2757,16 +2801,6 @@ impl Model {
             }
         }
         found
-    }
-
-    /// Resolves a written base to a SEALED type of any kind, for the CS0509 check.
-    ///
-    /// A sealed type is never a legal base, so this exists to NAME one in a diagnostic -- which the
-    /// class-only lookup cannot do, because a class is exactly the kind that usually IS legal. It
-    /// covers a struct, an enum, a delegate and a `sealed class` alike; all four are sealed, and
-    /// deriving from any of them is CS0509.
-    pub fn resolve_sealed_base(&self, base: &TypeSymbol) -> Option<TypeSymbol> {
-        self.resolve_base_matching(base, |info| info.is_sealed)
     }
 
     /// Resolves a written base to a class in the model -- the inheritance-chain base.

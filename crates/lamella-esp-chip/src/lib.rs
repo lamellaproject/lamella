@@ -2,11 +2,15 @@
 //! stack, its flash route over JTAG and its flash route through the ROM's serial download protocol.
 //!
 //! A row says how the chip is named from its debug port alone (the TAPs of its JTAG chain, which
-//! one reaches its harts, and the eFuses that hold its MAC address and its revision), where its hart
-//! starts, which instruction set extensions its harts implement, where its SPI flash hangs from,
-//! which watchdogs keep counting while its hart is halted, and the two respects in which its ROM's
-//! serial protocol differs from another chip's. [`CHIPS`] holds every row; a route finds its chip
-//! there and reads only that row.
+//! one reaches its harts, and the eFuses that hold its MAC address and its revision), which revisions
+//! of the chip the row describes, where its hart starts, which instruction set extensions its harts
+//! implement, where its SPI flash hangs from, which watchdogs keep counting while its hart is halted,
+//! and the two respects in which its ROM's serial protocol differs from another chip's. [`CHIPS`]
+//! holds every row; a route finds its chip there and reads only that row.
+//!
+//! A chip of a revision that its row does not describe has the same JTAG chain and other facts, such as
+//! where its cache lies in its RAM. So a route reads the revision from the chip, and refuses one outside
+//! the row's before it writes anything.
 //!
 //! The facts that name a chip are in every row. The facts a route needs come in groups: what the
 //! flash route over JTAG reaches the flash with, how the ROM boots an image, and how the ROM speaks
@@ -91,6 +95,8 @@ pub struct EspChip {
     pub mac_high: u32,
     /// Where the chip revision is.
     pub revision: RevisionField,
+    /// The chip revisions the row describes. The facts of the row hold for these alone.
+    pub revisions: Revisions,
     /// Where the hart is halted after a reset with halt-on-reset requested: the first word of the
     /// boot ROM.
     pub reset_vector: u32,
@@ -153,14 +159,78 @@ impl EspChip {
     pub fn mac(&self, low: u32, high: u32) -> [u8; 6] {
         [(high >> 8) as u8, high as u8, (low >> 24) as u8, (low >> 16) as u8, (low >> 8) as u8, low as u8]
     }
+
+    /// Whether the row describes the chip at `revision`, as (M, X). A route asks once it has read the
+    /// chip's revision, and before it writes anything.
+    ///
+    /// # Errors
+    /// [`RevisionNotDescribed`] for a revision outside [`revisions`](Self::revisions).
+    pub const fn describes(&self, revision: (u8, u8)) -> Result<(), RevisionNotDescribed> {
+        if self.revisions.hold(revision) {
+            Ok(())
+        } else {
+            Err(RevisionNotDescribed { chip: self.name, revision, described: self.revisions })
+        }
+    }
 }
+
+/// A chip of a revision that its row does not describe, so that the row's other facts may not hold for
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisionNotDescribed {
+    /// The chip's name.
+    pub chip: &'static str,
+    /// The chip's revision vM.X, as (M, X).
+    pub revision: (u8, u8),
+    /// The revisions its row describes.
+    pub described: Revisions,
+}
+
+impl core::fmt::Display for RevisionNotDescribed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (major, minor) = self.revision;
+        write!(f, "the chip is an {} of revision v{major}.{minor}, and the chip table describes only its revisions {}", self.chip, self.described)
+    }
+}
+
+impl core::error::Error for RevisionNotDescribed {}
 
 impl RevisionField {
     /// The revision vM.X that `word`, read from [`register`](Self::register), holds, as (M, X).
     #[must_use]
     pub fn decode(&self, word: u32) -> (u8, u8) {
         let field = |(shift, width): (u8, u8)| ((word >> shift) & ((1 << width) - 1)) as u8;
-        (field(self.major), field(self.minor))
+        let major = self.major.iter().fold(0, |value, part| (value << part.1) | field(*part));
+        (major, field(self.minor))
+    }
+}
+
+/// The chip revisions a row describes, from `first` to `last`, both included, each as major * 100 +
+/// minor: the form in which an image's header gives the lowest and the highest revision it runs on.
+///
+/// Espressif raises the major number when software made for the revisions before does not run on the
+/// chip, and the minor number when it does. So a row's revisions have one major number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revisions {
+    /// The first.
+    pub first: u16,
+    /// The last.
+    pub last: u16,
+}
+
+impl Revisions {
+    /// Whether the revision vM.X, as (M, X), is one of them.
+    #[must_use]
+    pub const fn hold(&self, (major, minor): (u8, u8)) -> bool {
+        let revision = major as u16 * 100 + minor as u16;
+        self.first <= revision && revision <= self.last
+    }
+}
+
+impl core::fmt::Display for Revisions {
+    /// Both ends, as `v3.0 to v3.99`.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "v{}.{} to v{}.{}", self.first / 100, self.first % 100, self.last / 100, self.last % 100)
     }
 }
 
@@ -188,8 +258,6 @@ pub struct Boot {
     pub chip_id: u16,
     /// Where in the flash the ROM finds the image it boots.
     pub flash_offset: u32,
-    /// The highest chip revision an image declares it runs on, as major * 100 + minor.
-    pub max_revision_full: u16,
     /// Where the cache maps the flash into the address space.
     pub flash_window: Span,
     /// The RAM the ROM loads an image's segments into.
@@ -198,11 +266,11 @@ pub struct Boot {
     /// data, which the ROM keeps while it loads and starts the image. Every segment the ROM loads
     /// must lie in it.
     pub image_ram: Span,
-    /// The ROM's direct boot, on a chip that has one.
+    /// The ROM's direct boot, on a chip whose programs in place start through it.
     pub direct_boot: Option<DirectBoot>,
-    /// A first stage, on a chip whose ROM has no direct boot: it starts a program in place
-    /// from the flash, as a ROM's direct boot does. A row has a direct boot or a first stage, never
-    /// both.
+    /// A first stage, on a chip whose programs in place start through one: an image the ROM loads,
+    /// which starts the program from the flash, as a ROM's direct boot does. A row has a direct boot
+    /// or a first stage, never both.
     pub first_stage: Option<FirstStage>,
     /// The ELF machine (`e_machine`) the chip's programs are built for.
     pub elf_machine: u16,
@@ -233,7 +301,7 @@ pub struct DirectBoot {
     pub entry: u32,
 }
 
-/// How a first stage starts a program in place on a chip whose ROM has no direct boot.
+/// How a first stage starts a program in place from the flash.
 ///
 /// The ROM loads the first stage into RAM, as it loads any image. The first stage maps the whole
 /// flash through the MMU, so that flash offset k reads at the window's base plus k, as a direct boot
@@ -307,8 +375,9 @@ pub struct CacheInvalidate {
 pub struct RevisionField {
     /// The register's address.
     pub register: u32,
-    /// The major number's lowest bit and its width.
-    pub major: (u8, u8),
+    /// The major number's bit fields, each its lowest bit and its width, the field with the number's
+    /// most significant bits first. Most chips keep the number in one field, and the ESP32-P4 in two.
+    pub major: &'static [(u8, u8)],
     /// The minor number's lowest bit and its width.
     pub minor: (u8, u8),
 }
@@ -541,6 +610,8 @@ pub struct RomSerial {
 /// address's low 32 bits and `EFUSE_RD_MAC_SPI_SYS_1_REG` at `0x0048` its high 16 bits (section 6.4,
 /// Registers 6.18 and 6.19). The ESP32-C6 Series SoC Errata (version 1.3), section 1.2, Table 1.1,
 /// places the revision in `EFUSE_RD_MAC_SPI_SYS_3_REG` (`0x0050`): M in bits 23:22, X in bits 21:18.
+/// The revisions that the table lists, v0.0 to v0.2, have the major number 0, and so has every
+/// revision the row describes.
 /// The manual does not describe the chip's JTAG chain: it is one TAP, whose IDCODE and 5-bit
 /// instruction register here are what the TAP reads. Its ROM starts at `0x4000_0000` (Table 5.3-1),
 /// where the hart halts after a reset. Its HP hart implements RV32IMAC and no other extension (the
@@ -556,7 +627,8 @@ pub const ESP32_C6: EspChip = EspChip {
     debug_tap: 0,
     mac_low: 0x600B_0844,
     mac_high: 0x600B_0848,
-    revision: RevisionField { register: 0x600B_0850, major: (22, 2), minor: (18, 4) },
+    revision: RevisionField { register: 0x600B_0850, major: &[(22, 2)], minor: (18, 4) },
+    revisions: Revisions { first: 0, last: 99 },
     reset_vector: 0x4000_0000,
     extensions: Extensions {
         f: false,
@@ -585,9 +657,7 @@ pub const ESP32_C6_JTAG_FLASH: JtagFlash = JtagFlash {
 ///
 /// The image is at offset 0 of the flash, the offset the "Firmware Image Format" document's
 /// ESP32-C6 edition gives the image the ROM boots. Its chip ID is 13: the ROM runs an image naming
-/// 13 and stops in the ROM on one naming another chip. An image declares revisions up to v0.99,
-/// which covers every revision the chip's errata lists (v0.0 to v0.2, ESP32-C6 Series SoC Errata,
-/// version 1.3, Table 1.1).
+/// 13 and stops in the ROM on one naming another chip.
 ///
 /// The cache maps the flash at `0x4200_0000`, through a 16 MB window (the manual, section
 /// 5.3.3.1); the HP SRAM is 512 KB from `0x4080_0000` (Table 5.3-1). Direct boot (section 9.2.2)
@@ -604,7 +674,6 @@ pub const ESP32_C6_JTAG_FLASH: JtagFlash = JtagFlash {
 pub const ESP32_C6_BOOT: Boot = Boot {
     chip_id: 13,
     flash_offset: 0,
-    max_revision_full: 99,
     flash_window: Span { base: 0x4200_0000, len: 0x0100_0000 },
     sram: Span { base: 0x4080_0000, len: 0x0008_0000 },
     image_ram: Span { base: 0x4080_0000, len: 0x0007_C610 },
@@ -683,11 +752,12 @@ pub const ESP32_C6_WATCHDOGS: Watchdogs = Watchdogs {
 /// low 32 bits are in the word at `0x0050` and its high 16 bits in bits 15:0 of the word at `0x0054`,
 /// where the part reads the address its controller gives as its USB serial number. The ESP32-S31
 /// Series SoC Errata (version 0.2), section 1.2, Table 1.1, places the revision in
-/// `EFUSE_RD_MAC_SYS3_REG`, the word at `0x005C`: M in bits 23:22, X in bits 21:18. The manual does
-/// not describe the chip's JTAG chain: it is two TAPs, whose IDCODEs and 5-bit instruction registers
-/// here are what the chain reads, and the Debug Module of the chip's HP harts is behind the second,
-/// the one nearer TDI. Its ROM starts at `0x2F80_0000` (Table 5.3-1), where the hart halts after a
-/// reset.
+/// `EFUSE_RD_MAC_SYS3_REG`, the word at `0x005C`: M in bits 23:22, X in bits 21:18. The one revision
+/// that the table lists, v0.0, has the major number 0, and so has every revision the row describes.
+/// The manual does not describe the chip's JTAG chain: it is two TAPs, whose IDCODEs and 5-bit
+/// instruction registers here are what the chain reads, and the Debug Module of the chip's HP harts is
+/// behind the second, the one nearer TDI. Its ROM starts at `0x2F80_0000` (Table 5.3-1), where the hart
+/// halts after a reset.
 ///
 /// Its HP harts implement RV32IMAFC with the code size reduction extensions Zcb, Zcmp and Zcmt (the
 /// ESP32-S31 Series Datasheet, pre-release version 0.6, section 4.1.1.1). The datasheet also names
@@ -706,7 +776,8 @@ pub const ESP32_S31: EspChip = EspChip {
     debug_tap: 1,
     mac_low: 0x2071_5050,
     mac_high: 0x2071_5054,
-    revision: RevisionField { register: 0x2071_505C, major: (22, 2), minor: (18, 4) },
+    revision: RevisionField { register: 0x2071_505C, major: &[(22, 2)], minor: (18, 4) },
+    revisions: Revisions { first: 0, last: 99 },
     reset_vector: 0x2F80_0000,
     extensions: Extensions {
         f: true,
@@ -728,16 +799,17 @@ pub const ESP32_S31: EspChip = EspChip {
 ///
 /// The image is at offset `0x2000` of the flash, the offset the "Firmware Image Format" document's
 /// ESP32-S31 edition gives the image the ROM boots. Its chip ID is 32: the ROM runs an image naming 32
-/// and stops in the ROM on one naming another chip. An image declares revisions up to v0.99, which
-/// covers v0.0, the only revision the chip's errata lists (ESP32-S31 Series SoC Errata, version 0.2,
-/// Table 1.1).
+/// and stops in the ROM on one naming another chip.
 ///
 /// The cache maps the flash at `0x4000_0000`, through a window of 256 MB (the manual, section
-/// 5.3.3.1); the HP SRAM is 512 KB from `0x2F00_0000` (Table 5.3-1). The ROM has no direct boot,
-/// although the manual's section 6.2.2 describes one: it treats the two words that would select direct
-/// boot as an image header that is not valid, and stops in the ROM. So it boots only an image it loads
-/// into RAM, and a program runs in place from the flash through a first stage
-/// ([`ESP32_S31_FIRST_STAGE`]), an image the ROM loads. The chip is a RISC-V part (ELF machine 243).
+/// 5.3.3.1); the HP SRAM is 512 KB from `0x2F00_0000` (Table 5.3-1). The chip is a RISC-V part (ELF
+/// machine 243).
+///
+/// A program runs in place from the flash through a first stage ([`ESP32_S31_FIRST_STAGE`]), an image
+/// the ROM loads. The ROM also has a direct boot (the manual, section 6.2.2), which this row does not
+/// use: the ROM takes the flash's mode and clock from an image's header, and a direct boot has none.
+/// The ROM looks for the two words that select a direct boot at offset 0 of the flash, and only where
+/// no valid image header is at `0x2000`.
 ///
 /// An image's header asks for the flash clock with code `0xF` for 80 MHz, 0 for 40 MHz and 2 for
 /// 20 MHz (the "Firmware Image Format" document's ESP32-S31 edition).
@@ -747,7 +819,6 @@ pub const ESP32_S31: EspChip = EspChip {
 pub const ESP32_S31_BOOT: Boot = Boot {
     chip_id: 32,
     flash_offset: 0x2000,
-    max_revision_full: 99,
     flash_window: Span { base: 0x4000_0000, len: 0x1000_0000 },
     sram: Span { base: 0x2F00_0000, len: 0x0008_0000 },
     image_ram: Span { base: 0x2F00_0000, len: 0x0007_AFB0 },
@@ -761,8 +832,7 @@ pub const ESP32_S31_BOOT: Boot = Boot {
     ],
 };
 
-/// The ESP32-S31's first stage: how a program runs in place from the chip's flash, because the
-/// chip's ROM has no direct boot.
+/// The ESP32-S31's first stage: how a program runs in place from the chip's flash.
 ///
 /// The program starts at flash offset `0x3000`, the sector after the first stage's own, and its
 /// first two words hold `0xAEDB_041D`, as a direct-boot program's do on the ESP32-C6. The ROM loads
@@ -874,8 +944,127 @@ pub const ESP32_S31_WATCHDOGS: Watchdogs = Watchdogs {
     rtc: 0x2080_1000,
 };
 
+/// The ESP32-P4, from chip revision v3.0 on: the chips whose part numbers end in X.
+///
+/// Its manual (ESP32-P4 Technical Reference Manual, version 1.0) places the eFuse controller at
+/// `0x5012_D000` (Table 9.3-2), with `EFUSE_RD_MAC_SYS0_REG` at `0x0044` holding the MAC address's low 32
+/// bits and `EFUSE_RD_MAC_SYS1_REG` at `0x0048` its high 16 bits (Registers 10.9 and 10.10). The ESP32-P4
+/// Series SoC Errata (version 1.7), section 1.2, Table 1.1, places the revision in the word that it calls
+/// `EFUSE_RD_MAC_SPI_SYS_2_REG`, the one at `0x004C`: M in bit 23 and bits 5:4, bit 23 the most
+/// significant, and X in bits 3:0.
+///
+/// The row describes revisions v3.x. Revisions v1.x have the same JTAG chain and keep their MAC address and
+/// their revision in the same words, and still need firmware of their own (the ESP32-P4 Chip Revision v3.x
+/// User Guide, version 1.1, section 2.1.2): their L2 cache takes the top of the HP L2MEM and not the
+/// bottom, and their harts have no bit-manipulation instructions (sections 1.5 and 1.1).
+///
+/// Its JTAG chain is two TAPs, each with the IDCODE and the 5-bit instruction register here. A debugger's
+/// data enters the TAP of the two HP harts' Debug Module first and leaves the chip through the TAP of the
+/// LP hart's (the manual, section 2.11.1, Figure 2.11-1), so the HP harts' is the second counted from TDO.
+/// The hart starts in the HP ROM, at `0x4FC0_0000`, unless `LP_CLKRST_HPCPU_RESET_CTRL0_REG` is changed to
+/// start it elsewhere (Register 12.64).
+///
+/// Its HP harts implement RV32IMAFC with Zcb, Zcmp and Zcmt (the ESP32-P4 Series Datasheet, pre-release
+/// version 0.7, section 4.1.1.1), and the whole of the bit-manipulation specification, version 1.0.0: Zba,
+/// Zbb, Zbc and Zbs (the manual, section 2.6.5). Their `misa` register does not report B all the same
+/// (Register 2.6). Espressif's own extensions, XespV and XespLoop, use custom opcodes, which a listing
+/// shows as data.
+///
+/// Its watchdogs are [`ESP32_P4_WATCHDOGS`], and its ROM boots an image as [`ESP32_P4_BOOT`] says. Its ROM
+/// ends every answer with four status bytes and takes a fifth argument word in a flash write's declaration
+/// (Espressif's "Serial Protocol" document, ESP32-P4 edition). The flash hangs from pins that are not
+/// GPIOs (the datasheet, Table 2-10), so the flash route over JTAG, which drives a flash's pins as GPIOs,
+/// cannot reach it, and the row gives that route nothing.
+pub const ESP32_P4: EspChip = EspChip {
+    name: "ESP32-P4",
+    chain: &[ChainTap { idcode: 0x0001_2C25, ir_len: 5 }, ChainTap { idcode: 0x0001_2C25, ir_len: 5 }],
+    debug_tap: 1,
+    mac_low: 0x5012_D044,
+    mac_high: 0x5012_D048,
+    revision: RevisionField { register: 0x5012_D04C, major: &[(23, 1), (4, 2)], minor: (0, 4) },
+    revisions: Revisions { first: 300, last: 399 },
+    reset_vector: 0x4FC0_0000,
+    extensions: Extensions {
+        f: true,
+        zcb: true,
+        zcmp: true,
+        zcmt: true,
+        zba: true,
+        zbb: true,
+        zbc: true,
+        zbs: true,
+    },
+    watchdogs: ESP32_P4_WATCHDOGS,
+    flash: None,
+    boot: Some(ESP32_P4_BOOT),
+    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }),
+};
+
+/// How the ESP32-P4's ROM boots from its flash, on the revisions that [`ESP32_P4`] describes.
+///
+/// The image is at offset `0x2000` of the flash, the offset the "Firmware Image Format" document's
+/// ESP32-P4 edition gives the image the ROM boots, and its chip ID is 18. An image's header asks for the
+/// flash clock with code `0xF` for 80 MHz, 0 for 40 MHz, 1 for 26 MHz and 2 for 20 MHz (the same document).
+///
+/// The cache maps the flash at `0x4000_0000`, through a window of 64 MB (the manual, section 9.3.3.1). The
+/// HP L2MEM is 768 KB from `0x4FF0_0000` (Table 9.3-1), and the L2 cache is a part of it: none, 128, 256
+/// or 512 KB (section 9.3.2), taken from the bottom (the ESP32-P4 Chip Revision v3.x User Guide, section
+/// 1.5). While the ROM loads and starts an image, it keeps its own stack and data at the top, from
+/// `0x4FFB_AFC0`. So the HP L2MEM from `0x4FF8_0000` up to that address is RAM that an image the ROM loads
+/// may use, whatever the size of the cache. The chip is a RISC-V part (ELF machine 243).
+///
+/// The ROM has a direct boot (the manual, section 13.2.2). It looks for the two words that select it at
+/// offset 0 of the flash, and only where no valid image header is at `0x2000`; it then maps the flash from
+/// offset 0 at `0x4000_0000` and enters the program at `0x4000_0008`. The row holds neither that nor a first
+/// stage, so [`Boot`] does not say how a program starts in place on this chip.
+pub const ESP32_P4_BOOT: Boot = Boot {
+    chip_id: 18,
+    flash_offset: 0x2000,
+    flash_window: Span { base: 0x4000_0000, len: 0x0400_0000 },
+    sram: Span { base: 0x4FF0_0000, len: 0x000C_0000 },
+    image_ram: Span { base: 0x4FF8_0000, len: 0x0003_AFC0 },
+    direct_boot: None,
+    first_stage: None,
+    elf_machine: 243,
+    flash_frequencies: &[
+        FlashFrequency { mhz: 80, code: 0xF },
+        FlashFrequency { mhz: 40, code: 0 },
+        FlashFrequency { mhz: 26, code: 1 },
+        FlashFrequency { mhz: 20, code: 2 },
+    ],
+};
+
+/// The ESP32-P4's watchdogs: timer group 0 at `0x500C_2000`, timer group 1 at `0x500C_3000`, and the RTC
+/// watchdog at `0x5011_6000`, the block that Table 9.3-2 calls the LP watchdog timer. Their registers are at
+/// the ESP32-C6's offsets from those bases, with the same bits and keys: Registers 18.10, 18.16 and 18.17
+/// for a timer group's watchdog, and 19.1 and 19.6 to 19.9 for the RTC watchdog and the super watchdog.
+///
+/// The groups' clock and reset bits are in the HP clock and reset block, from `0x500E_6000` (Table 9.3-2),
+/// and the two groups share two of its words. `HP_SYS_CLKRST_SOC_CLK_CTRL2_REG` (`0x001C`, Register 12.8)
+/// clocks the registers of group 0 with bit 21 and of group 1 with bit 22. `HP_SYS_CLKRST_HP_RST_EN1_REG`
+/// (`0x00C4`, Register 12.49) resets group 0 with bit 6 and group 1 with bit 7. The watchdogs' own clocks
+/// are bit 30 of `HP_SYS_CLKRST_PERI_CLK_CTRL20_REG` (`0x0094`, Register 12.38) for group 0 and bit 28 of
+/// `HP_SYS_CLKRST_PERI_CLK_CTRL21_REG` (`0x0098`, Register 12.39) for group 1.
+pub const ESP32_P4_WATCHDOGS: Watchdogs = Watchdogs {
+    timer_groups: [
+        TimerGroup {
+            base: 0x500C_2000,
+            registers_clock: RegisterBit { register: 0x500E_601C, bit: 21 },
+            reset: RegisterBit { register: 0x500E_60C4, bit: 6 },
+            watchdog_clock: RegisterBit { register: 0x500E_6094, bit: 30 },
+        },
+        TimerGroup {
+            base: 0x500C_3000,
+            registers_clock: RegisterBit { register: 0x500E_601C, bit: 22 },
+            reset: RegisterBit { register: 0x500E_60C4, bit: 7 },
+            watchdog_clock: RegisterBit { register: 0x500E_6098, bit: 28 },
+        },
+    ],
+    rtc: 0x5011_6000,
+};
+
 /// Every chip the tools name, each by its JTAG chain.
-pub const CHIPS: &[EspChip] = &[ESP32_C6, ESP32_S31];
+pub const CHIPS: &[EspChip] = &[ESP32_C6, ESP32_S31, ESP32_P4];
 
 /// The chip whose JTAG chain reads `idcodes`, each TAP's IDCODE nearest TDO first, if the tools
 /// name it ([`chip_by_chain_in`] over [`CHIPS`]).

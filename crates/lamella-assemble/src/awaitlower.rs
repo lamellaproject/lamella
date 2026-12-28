@@ -1,6 +1,8 @@
 //! The async state-machine lowering (ECMA-334 5th ed, 12.8.8 and 15.15) -- a bound-tree to
 //! bound-tree rewrite, so `emit_method` and the whole instruction emitter stay untouched.
 
+pub mod builders;
+
 use crate::expr::EmitError;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,9 @@ use lamella_binder::{
 use lamella_syntax::ast::{AssignmentOperator, BinaryOperator, Literal, TypeTestOperation, UnaryOperator};
 use lamella_syntax::token::IntegerSuffix;
 use lamella_syntax::span::Span;
+
+mod conditional_reference;
+mod receivers;
 
 /// The output of lowering one async method: the machine to synthesize and the two bodies.
 #[derive(Debug)]
@@ -80,13 +85,13 @@ pub fn lower_async_method(
     enclosing: &TypeSymbol,
     machine_name: &str,
     is_static: bool,
-    returns: &AsyncReturn,
+    returns: &impl builders::Selection,
     binder: &Binder,
     parameters: &[(Box<str>, TypeSymbol)],
     bound_body: &BoundStmt,
 ) -> Result<AsyncLowering, EmitError> {
     let machine_symbol = TypeSymbol::Named([Box::from(machine_name)].into());
-    let builder = Builder::new(returns, binder);
+    let (returns, builder) = builders::unpack(returns, &machine_symbol, binder)?;
     let builder_ty = builder.ty.clone();
     let result_ty = match returns {
         AsyncReturn::TaskOf(result) => Some(result.clone()),
@@ -281,6 +286,7 @@ fn build_stub(
         int_expr(-1),
         span,
     ));
+    if let Some(start) = &builder.start { return builders::start(builder, start, sm_local(), statements, span); }
     let task_local: Box<str> = Box::from("<>a__task");
     if let Some(task) = &builder.task {
         statements.push(stmt(
@@ -343,6 +349,7 @@ struct Builder {
     set_exception: MethodReference,
     /// The `Task` property a task builder's stub returns; `None` for the void builder.
     task: Option<TaskRead>,
+    start: Option<MethodReference>,
 }
 
 /// A task builder's `Task` property: the task type it yields and its getter's open signature.
@@ -398,6 +405,7 @@ impl Builder {
             set_exception: member("SetException", vec![exception_symbol()], void, false),
             task,
             ty,
+            start: None,
         }
     }
 }
@@ -1850,6 +1858,8 @@ impl Rewriter<'_> {
         let ty = expr.ty.clone();
         let span = Span::empty_at(0);
         let kind = match &expr.kind {
+            BoundExprKind::Dereference { operand } if let Some(c) = conditional_reference::choice(operand) => return self.lower_choice(expr, c, false, pre, routes),
+            BoundExprKind::Dereference { operand } if receivers::ref_invocation(operand) => return self.awaited_ref_call(expr, operand, pre, routes),
             BoundExprKind::PatternTest(test) => BoundExprKind::PatternTest(Box::new(
                 test.try_map_children(|part| self.expression(part, pre, routes))?,
             )),
@@ -2184,6 +2194,7 @@ impl Rewriter<'_> {
         routes: &mut Vec<AwaitRoute>,
     ) -> Result<BoundExpr, EmitError> {
         let kind = match &expr.kind {
+            _ if let Some(c) = self.variable_choice(expr, keep) => return self.lower_choice_variable(expr, c, keep, pre, routes),
             BoundExprKind::Local(_) | BoundExprKind::This => return Ok(self.map_variables(expr)),
             BoundExprKind::FieldAccess {
                 receiver,
@@ -2327,8 +2338,14 @@ impl Rewriter<'_> {
         pre: &mut Vec<BoundStmt>,
         routes: &mut Vec<AwaitRoute>,
     ) -> Result<BoundExpr, EmitError> {
+        if let Some(result) = self.local_receiver_suffix(spilled, value, pre, routes) { return result; }
         let mut temps = Vec::with_capacity(spilled.len());
         for operand in spilled {
+            // A call without a result has no value to keep, so it runs where it stands.
+            if operand.ty.is_void() {
+                self.effect(operand, pre, routes, Span::empty_at(0))?;
+                continue;
+            }
             if let BoundExprKind::Ref { operand: place, .. } = &operand.kind {
                 // An address cannot be kept across an await. The variable that it points to is a field of the
                 // machine or a static field, so its address is taken again where it is used.
@@ -2704,6 +2721,7 @@ impl Rewriter<'_> {
             )),
             span,
         );
+        let (ensure_action, register) = self.registration(on_completed, &copy, index, ensure_action, register)?;
         pre.push(stmt(
             BoundStmtKind::If {
                 condition: BoundExpr {

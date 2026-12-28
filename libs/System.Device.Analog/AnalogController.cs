@@ -6,6 +6,8 @@ namespace System.Device.Analog
     /// <para>A platform derives from this and supplies <see cref="OpenPinCore"/>, exactly as in
     /// dotnet/iot. The controller owns which pins are open (opening one twice is an error) and the
     /// pins themselves report values.</para>
+    /// <para>The conversions of a board's converter run one after another, whichever threads ask for
+    /// them.</para>
     /// <para><b>The voltage-bearing half of the upstream surface is not here yet</b> -- see the list on
     /// <see cref="AnalogInputPin"/>. What ships is the raw-count surface, which is complete and needs
     /// no unit type.</para>

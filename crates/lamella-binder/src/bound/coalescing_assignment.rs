@@ -35,6 +35,7 @@ struct CoalescingPlace {
 
 impl Binder {
     pub(super) fn bind_checked_expression(&mut self, expr: &Expr) -> BoundExpr {
+        if let Some(result) = self.bind_iteration_use(expr) { return result; }
         let mut bound = if let ExprKind::NullCoalescing { left, right } = &expr.kind {
             self.bind_checked_coalescing(expr, left, right)
         } else if matches!(expr.kind, ExprKind::DefaultValue(None))
@@ -45,7 +46,7 @@ impl Binder {
             // Keep the literal's own name for the operator diagnostic.
             self.bind_arm(expr)
         } else {
-            self.bind_expression_with_arity(expr, None)
+            self.bind_expression_or_invalid_call(expr)
         };
         if matches!(bound.ty, TypeSymbol::Pointer(_))
             && let Some(operands) = &mut self.coalescing_operands
@@ -55,6 +56,7 @@ impl Binder {
             // pointer type on the operand when the operator takes the error.
             operands.pointer = Some(core::mem::replace(&mut bound.ty, TypeSymbol::Error));
         }
+        self.check_mixed_reference(expr);
         self.finish_pattern_expression(expr, bound)
     }
 
@@ -67,7 +69,7 @@ impl Binder {
             right: without_parentheses(right).span,
             pointer: None,
         });
-        let mut bound = self.bind_expression_with_arity(expr, None);
+        let mut bound = self.bind_group_coalescing(expr, right);
         let current = core::mem::replace(&mut self.coalescing_operands, outer);
         if let Some(CoalescingOperands { pointer: Some(pointer), .. }) = current
             && let BoundExprKind::NullCoalescing { left, right: fallback } = &mut bound.kind
@@ -123,7 +125,7 @@ impl Binder {
                 self.bind_convertible(value)
             }
             _ => self
-                .bind_target_typed(value, underlying.unwrap_or(storage))
+                .bind_coalescing_value(value, underlying.unwrap_or(storage), span)
                 .unwrap_or_else(|| self.bind_convertible(value)),
         };
         let method_group = matches!(rhs.kind, BoundExprKind::MethodGroup { .. });

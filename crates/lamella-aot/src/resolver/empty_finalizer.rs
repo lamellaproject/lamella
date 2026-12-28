@@ -162,7 +162,7 @@ fn callee<'a>(
     let declared = if core::ptr::eq(assembly, resolver.assembly) {
         resolver.vtable_methods(owner)
     } else {
-        reference_vtable_slots(&resolver.references, assembly, owner)
+        reference_vtable_slots(&resolver.references, &resolver.mono, assembly, owner)
     };
     let index = declared
         .iter()

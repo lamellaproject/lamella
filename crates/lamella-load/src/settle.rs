@@ -18,12 +18,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use lamella_cil_runtime::module::IntrinsicType;
-use lamella_cil_runtime::{MethodId, Module, TypeId};
+use lamella_cil_runtime::{CastElem, MethodId, Module, TypeId};
 use lamella_generics::{Program, RowAt, TypeArg, TypeAt};
 use lamella_metadata::{Assembly, Method, SigType, TypeDef};
 use lamella_token::Token;
 
 use super::monomorphize::DefinitionSource;
+use super::variance::{self, Related, Variance};
 use super::{MEMBER_REF, METHOD_DEF, METHOD_NEWSLOT, TYPE_DEF, TYPE_SPEC, generic_definition_rows, sig_encode};
 
 /// A constructed type that the load has made: its definition, what its type parameters stand for, and its methods.
@@ -36,6 +37,8 @@ pub(crate) struct Constructed {
     pub(crate) arguments: Arguments,
     /// The method made for each of the definition's, in order; `None` for one without a body.
     pub(crate) methods: Vec<Option<MethodId>>,
+    /// Its arguments as a type test compares them, each with the variance of its type parameter. Empty where none varies.
+    pub(crate) varying: Vec<(Variance, CastElem)>,
 }
 
 /// The arguments of a constructed type.
@@ -134,6 +137,8 @@ struct Types<'a> {
 ///
 /// The result are the rows of the methods that a call runs and the module does not have. That can only be methods of a class
 /// library that is brought in member by member: its loader brings these in and asks again.
+///
+/// It records first which of the constructed types stand for which by variance, for the type tests and for the calls.
 #[must_use]
 pub(crate) fn settle(
     module: &mut Module,
@@ -145,6 +150,16 @@ pub(crate) fn settle(
 ) -> BTreeSet<u32> {
     let mut missing = BTreeSet::new();
     let declared = declared_types(module, sources, constructed);
+    let related = if cfg!(feature = "generics") { variance::relate(module, constructed) } else { Related::new() };
+    let is_interface = |of: TypeId| {
+        let type_def = declared.get(&of).and_then(|declared| sources[declared.at.0].assembly.type_def(declared.at.1));
+        type_def.is_some_and(|type_def| type_def.is_interface())
+    };
+    let is_stood_for = |of: TypeId| related.iter().any(|&(_, other)| other == of) && is_interface(of);
+    let mut by_variance: BTreeSet<Member> = BTreeSet::new();
+    if cfg!(feature = "generics") {
+        by_variance.extend(sites.iter().map(|&(member, _)| member).filter(|&(of, _)| is_stood_for(of)));
+    }
     let by_member = |position: usize| sources[position].type_offset.is_none();
     let called = called.map(|keys| set_of(keys.iter().filter_map(|key| key.split(['|', '`']).next())));
     let mut doubtful = doubtful_classes(module, sources, &declared, &|at: RowAt, name: &str| {
@@ -154,7 +169,7 @@ pub(crate) fn settle(
         let called = names_called(sources, &declared, submission);
         doubtful.retain(|class| class.line[0] >= submission.first_type || called.iter().any(|name| class.names(name)));
     }
-    if doubtful.is_empty() {
+    if doubtful.is_empty() && by_variance.is_empty() {
         return missing;
     }
     let assemblies: Vec<Assembly<'_>> = sources.iter().map(|source| source.assembly).collect();
@@ -175,6 +190,9 @@ pub(crate) fn settle(
     }
     for class in &doubtful {
         types.settle_class(module, class, &mut answers);
+    }
+    if cfg!(feature = "generics") {
+        types.settle_variance(module, &related, &by_variance, submission, &mut answers);
     }
     let answered = answers.iter().filter(|(_, answers)| !answers.is_empty());
     sites.extend(answered.filter_map(|(&member, _)| Some((member, types.own_site(member)?))));
@@ -270,12 +288,7 @@ fn doubtful_classes<'a>(
         if sources[own.at.0].assembly.type_def(own.at.1).is_none_or(|type_def| type_def.is_interface()) {
             continue;
         }
-        let mut line: Vec<TypeId> = Vec::new();
-        let mut next = Some(class);
-        while let Some(at) = next.filter(|at| !line.contains(at)) {
-            line.push(at);
-            next = module.type_base(at);
-        }
+        let line = line_of(module, class);
         let mut found = Doubtful { line: Vec::new(), replaced: Vec::new(), twice: Vec::new() };
         let mut seen: Vec<(Introduced<'a>, bool)> = Vec::new();
         for class in &line {
@@ -337,6 +350,17 @@ fn facts_of<'a>(assembly: &Assembly<'a>, at: RowAt) -> Facts<'a> {
 fn parameters(method: &Method<'_>) -> Option<usize> {
     let signature = method.signature().filter(|signature| method.is_virtual() && signature.generic_param_count == 0)?;
     Some(signature.parameters.len())
+}
+
+/// The classes from `class` up, itself first.
+fn line_of(module: &Module, class: TypeId) -> Vec<TypeId> {
+    let mut line: Vec<TypeId> = Vec::new();
+    let mut next = Some(class);
+    while let Some(at) = next.filter(|at| !line.contains(at)) {
+        line.push(at);
+        next = module.type_base(at);
+    }
+    line
 }
 
 /// The interfaces that the classes of `line` list, and those that these extend.
@@ -455,10 +479,10 @@ impl<'a> Types<'a> {
     /// `answers`, which a `MemberRef` calls, nor one that is called by its own row.
     fn settle_class(&self, module: &mut Module, class: &Doubtful<'a>, answers: &mut Answers) {
         let receiver = class.line[0];
-        let (Some(of_receiver), Some(type_def)) = (self.named(receiver), self.type_def(receiver)) else {
+        let Some(of_receiver) = self.named(receiver) else {
             return;
         };
-        let has_objects = !type_def.is_abstract() || module.intrinsic_type_id(IntrinsicType::Array) == Some(receiver);
+        let has_objects = self.has_objects(module, receiver);
         let interfaces = if has_objects { interfaces_of(module, &class.line) } else { Vec::new() };
         let mut settled: Vec<u32> = Vec::new();
         for &declaring in class.line.iter().rev().chain(&interfaces) {
@@ -503,6 +527,75 @@ impl<'a> Types<'a> {
                 }
             }
         }
+    }
+
+    /// Whether an object can be of the class or structure `type_id`.
+    fn has_objects(&self, module: &Module, type_id: TypeId) -> bool {
+        let is_array = || module.intrinsic_type_id(IntrinsicType::Array) == Some(type_id);
+        self.type_def(type_id).is_some_and(|type_def| !type_def.is_interface() && (!type_def.is_abstract() || is_array()))
+    }
+
+    /// Gives `answers` what each class runs for `members`, an interface's, where an object of it is called as that interface by variance: an
+    /// `IOut<Cat>` as an `IOut<Animal>`. The tables have the method under the types of its own parameters, or for that one interface alone.
+    fn settle_variance(
+        &self,
+        module: &Module,
+        related: &Related,
+        members: &BTreeSet<Member>,
+        submission: Option<Submission<'_>>,
+        answers: &mut Answers,
+    ) {
+        for &receiver in self.declared.keys() {
+            if !self.has_objects(module, receiver) {
+                continue;
+            }
+            let line = line_of(module, receiver);
+            let implemented = interfaces_of(module, &line);
+            for &member in members {
+                let (interface, position) = member;
+                let is_new = submission.is_none_or(|new| receiver >= new.first_type || new.sites.iter().any(|&(site, _)| site == member));
+                let mut fitting = implemented.iter().copied().filter(|&one| one == interface || related.contains(&(one, interface)));
+                let Some(first) = fitting.next().filter(|_| is_new) else {
+                    continue;
+                };
+                let meant = if fitting.next().is_some() {
+                    self.meant_by_variance(related, receiver, member)
+                } else {
+                    Some(first).filter(|&one| one != interface)
+                };
+                let Some(meant) = meant else {
+                    continue;
+                };
+                let asked = answers.get(&(meant, position)).and_then(|all| all.iter().find(|(class, _)| *class == receiver));
+                let answer = asked.map(|&(_, answer)| answer).or_else(|| {
+                    let ((of_receiver, meant), row) = self.named(receiver).zip(self.named(meant)).zip(self.method_row(member))?;
+                    let (above, answer) = self.program.answer_on(&of_receiver, &meant, (meant.at.0, row))?;
+                    Some((*line.get(above)?, answer))
+                });
+                let Some(answer) = answer else {
+                    continue;
+                };
+                let known = answers.entry(member).or_default();
+                known.retain(|&(class, _)| class != receiver);
+                known.push((receiver, answer));
+            }
+        }
+    }
+
+    /// The interface by which an object of `receiver` answers a call of `member`, where several that it implements fit
+    /// ([`Program::meant_by_variance`]). `None` where it answers as the interface that is called.
+    fn meant_by_variance(&self, related: &Related, receiver: TypeId, member: Member) -> Option<TypeId> {
+        let (of, row) = (self.named(member.0)?, self.method_row(member)?);
+        let from = related.iter().filter(|&&(_, other)| other == member.0);
+        let from: Vec<(TypeId, TypeAt)> = from.filter_map(|&(one, _)| Some((one, self.named(one)?))).collect();
+        let stands_for = |arguments: &[TypeArg]| from.iter().any(|(_, one)| one.arguments == arguments);
+        let meant = self.program.meant_by_variance(&self.named(receiver)?, &of, (of.at.0, row), &stands_for)?;
+        from.iter().find(|(_, one)| *one == meant).map(|&(one, _)| one)
+    }
+
+    /// The `MethodDef` row of `member`.
+    fn method_row(&self, member: Member) -> Option<u32> {
+        Some(self.type_def(member.0)?.methods().nth(member.1)?.rid())
     }
 
     /// The places that call a member that a class of `doubtful` can answer wrongly: those of constructed types from `bound`,

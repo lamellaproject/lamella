@@ -497,6 +497,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(string_trim),
     #[cfg(feature = "finalizers")]
     entry!(suppress_finalize),
+    entry!(thread_current),
     entry!(thread_finished),
     entry!(thread_join),
     entry!(thread_join_timeout),

@@ -88,9 +88,10 @@ pub const ROM_BAUD: u32 = 115_200;
 /// [`read_back`](FlashBackend::read_back) answers `None`, and the ROM's digest is what the write gets
 /// instead.
 ///
-/// [`identify`](FlashBackend::identify) asks the ROM for the chip's MAC address before anything is
-/// erased, and refuses a chip other than the one named: the port was chosen by its USB serial number,
-/// and the chip behind it must read the same address from its eFuses.
+/// [`identify`](FlashBackend::identify) asks the ROM for the chip's MAC address and its revision before
+/// anything is erased. It refuses a chip other than the one named: the port was chosen by its USB serial
+/// number, and the chip behind it must read the same address from its eFuses. It also refuses a chip of
+/// a revision that the chip table does not describe, which an image made for the chip may not start on.
 pub struct EspRomSerial<P: Port> {
     port: P,
     chip: &'static EspChip,
@@ -164,12 +165,12 @@ impl<P: Port> FlashBackend for EspRomSerial<P> {
     }
 
     /// The chip's MAC address, which the ROM reads from its eFuses, refused unless it is the one the
-    /// port was chosen by. Nothing is attached, erased or written, and the chip stays in download
-    /// mode.
+    /// port was chosen by, and unless the chip is of a revision its row describes. Nothing is attached,
+    /// erased or written, and the chip stays in download mode.
     fn identify(&mut self) -> Result<PartIdentity, FlashError> {
         let mut session = Session::identify(self.connector, self.chip, Dialect::from_row(self.rom_serial));
-        let mac = match drive(&mut session, &mut self.port, &mut |_| {}) {
-            Outcome::Identified { mac, .. } => Mac(mac),
+        let (mac, revision) = match drive(&mut session, &mut self.port, &mut |_| {}) {
+            Outcome::Identified { mac, revision } => (Mac(mac), revision),
             other => return Err(self.stopped(other, "asking the chip's ROM which chip it is", false)),
         };
         if let Some(named) = self.named
@@ -181,6 +182,9 @@ impl<P: Port> FlashBackend for EspRomSerial<P> {
                 self.port.describe()
             )));
         }
+        self.chip.describes(revision).map_err(|why| {
+            FlashError::Refused(format!("{}: {why}.\n\nNothing was erased.", self.port.describe()))
+        })?;
         Ok(PartIdentity { value: mac.value(), what: MAC_SETTLES })
     }
 

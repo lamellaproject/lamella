@@ -3,7 +3,7 @@
 //! only ever runs CIL and holds no REPL state. A microcontroller running just the
 //! [`crate::run_program`] runner is a complete target.
 
-use crate::{ArtifactLoad, RunCollector, RunResult, send_program};
+use crate::{ArtifactLoad, OutputChunk, RunCollector, RunResult, send_program};
 use lamella_wire::{Frame, MemTransport, Transport, TransportError};
 
 #[cfg(feature = "serial")]
@@ -58,6 +58,8 @@ pub struct LoopbackLink {
     configure: fn(&mut lamella_cil_runtime::Vm),
     /// The arguments every program this link runs starts with ([`LoopbackLink::with_program_args`]).
     program_args: Vec<String>,
+    /// The most bytes of a run's output this link keeps ([`LoopbackLink::with_output_limit`]).
+    output_limit: Option<usize>,
 }
 
 impl LoopbackLink {
@@ -76,6 +78,7 @@ impl LoopbackLink {
             runner: MemTransport::new(),
             configure,
             program_args: Vec::new(),
+            output_limit: None,
         }
     }
 
@@ -85,6 +88,15 @@ impl LoopbackLink {
     #[must_use]
     pub fn with_program_args(mut self, args: Vec<String>) -> Self {
         self.program_args = args;
+        self
+    }
+
+    /// This link, which hands back at most the first `bytes` of what a program writes to each stream, and says how
+    /// much it left out ([`RunCollector::keeping_at_most`]). Without it every byte is kept, so a program that never
+    /// stops writing takes this machine's memory.
+    #[must_use]
+    pub fn with_output_limit(mut self, bytes: usize) -> Self {
+        self.output_limit = Some(bytes);
         self
     }
 }
@@ -98,6 +110,35 @@ impl LoopbackLink {
     /// # Errors
     /// As [`ReplLink::run`].
     pub fn run_collected(&mut self, seq: u16, program: &[u8]) -> Result<RunCollector, TransportError> {
+        let run = RunCollector::new(seq);
+        let run = match self.output_limit {
+            Some(bytes) => run.keeping_at_most(bytes),
+            None => run,
+        };
+        self.followed_by(run, seq, program, &mut |_chunk| {})
+    }
+
+    /// [`LoopbackLink::run_collected`], handing the output to `show` while the program runs. The collector
+    /// says how the run ended and keeps none of the output, so a program can print for as long as it runs.
+    ///
+    /// # Errors
+    /// As [`ReplLink::run`].
+    pub fn run_shown(
+        &mut self,
+        seq: u16,
+        program: &[u8],
+        show: &mut dyn FnMut(OutputChunk<'_>),
+    ) -> Result<RunCollector, TransportError> {
+        self.followed_by(RunCollector::new(seq).keeping_at_most(0), seq, program, show)
+    }
+
+    fn followed_by(
+        &mut self,
+        mut run: RunCollector,
+        seq: u16,
+        program: &[u8],
+        show: &mut dyn FnMut(OutputChunk<'_>),
+    ) -> Result<RunCollector, TransportError> {
         send_program(&mut self.driver, seq, program)?;
         self.runner.feed(&self.driver.take_sent());
         let mut arena = ArtifactLoad::new();
@@ -107,43 +148,30 @@ impl LoopbackLink {
             installed(vm);
             vm.set_program_args(program_args.clone());
         };
-        while crate::serve_one_with(&mut self.runner, &self.corlib, &mut configure, &mut arena)? {}
-        self.driver.feed(&self.runner.take_sent());
-        collect(&mut self.driver, seq)
+        let mut runner = Followed { runner: &mut self.runner, driver: &mut self.driver, run: &mut run, show };
+        while crate::serve_one_with(&mut runner, &self.corlib, &mut configure, &mut arena)? {}
+        if run.has_ended() { Ok(run) } else { Err(TransportError::Closed) }
     }
 }
 
-/// The run at `seq`, read out of a driver that already holds every frame the runner sent.
-///
-/// A poll folds at most [`RunCollector::FRAMES_PER_POLL`] frames, so a program that printed more
-/// than that is read over several polls, until its stop or until the driver has nothing left.
-fn collect(driver: &mut MemTransport, seq: u16) -> Result<RunCollector, TransportError> {
-    let mut driver = UntilDry { driver, dry: false };
-    let mut run = RunCollector::new(seq);
-    while !run.poll(&mut driver)? {
-        if driver.dry {
-            return Err(TransportError::Closed);
-        }
-    }
-    Ok(run)
-}
-
-/// A driver that remembers whether its last poll found nothing, which for a loopback is the end of
-/// what the runner sent.
-struct UntilDry<'a> {
+/// The runner's end of a loopback whose driver reads each frame as the runner sends it, so that what a program
+/// prints is shown before the program goes on.
+struct Followed<'a> {
+    runner: &'a mut MemTransport,
     driver: &'a mut MemTransport,
-    dry: bool,
+    run: &'a mut RunCollector,
+    show: &'a mut dyn FnMut(OutputChunk<'_>),
 }
 
-impl Transport for UntilDry<'_> {
+impl Transport for Followed<'_> {
     fn send(&mut self, msg_type: u8, seq: u16, payload: &[u8]) -> Result<(), TransportError> {
-        self.driver.send(msg_type, seq, payload)
+        self.runner.send(msg_type, seq, payload)?;
+        self.driver.feed(&self.runner.take_sent());
+        self.run.poll_streaming(self.driver, self.show).map(drop)
     }
 
     fn poll(&mut self) -> Result<Option<Frame>, TransportError> {
-        let frame = self.driver.poll()?;
-        self.dry = frame.is_none();
-        Ok(frame)
+        self.runner.poll()
     }
 }
 
@@ -1335,31 +1363,31 @@ mod tests {
         assert_eq!(session.transcript().collect::<Vec<_>>(), vec!["using System.Text;"]);
     }
 
-    /// A driver holding what `frames` sent, as the loopback's driver holds what its runner sent.
-    fn received(frames: impl FnOnce(&mut MemTransport)) -> MemTransport {
-        let mut target = MemTransport::new();
-        frames(&mut target);
-        let mut driver = MemTransport::new();
-        driver.feed(&target.take_sent());
-        driver
+    /// What a loopback's driver has read, and what it has shown, when its runner has sent what `frames` sends.
+    fn followed(frames: impl FnOnce(&mut Followed<'_>)) -> (RunCollector, String) {
+        let (mut runner, mut driver) = (MemTransport::new(), MemTransport::new());
+        let (mut run, mut shown) = (RunCollector::new(3), String::new());
+        let mut show = |chunk: OutputChunk<'_>| shown.push_str(chunk.text);
+        frames(&mut Followed { runner: &mut runner, driver: &mut driver, run: &mut run, show: &mut show });
+        (run, shown)
     }
 
     /// `count` lines on standard output, one frame each, numbered from 0.
-    fn print_lines(target: &mut MemTransport, count: usize) {
+    fn print_lines(target: &mut Followed<'_>, count: usize) {
         for line in 0..count {
             let mut payload = vec![crate::debug::output::STDOUT, 0];
             payload.extend_from_slice(format!("{line}\n").as_bytes());
             target.send(crate::debug::EVT_OUTPUT, 0, &payload).unwrap();
+            assert!(!target.run.has_ended());
         }
     }
 
-    /// **A LOOPBACK RUN THAT PRINTS MORE THAN ONE POLL TAKES IS READ TO ITS STOP.** The link polled
-    /// once, which read everything only while a poll read until the carrier fell silent: one bounded
-    /// poll stops short of the stop, and the run read as a closed link.
+    /// **A LOOPBACK RUN IS READ AS IT PRINTS**, and to its stop, though it prints more than one poll takes. One poll
+    /// after the run once stopped short of the stop, and the run read as a closed link.
     #[test]
-    fn a_loopback_run_that_prints_more_than_one_poll_takes_is_read_to_its_stop() {
+    fn a_loopback_run_is_read_as_it_prints_and_to_its_stop() {
         let lines = RunCollector::FRAMES_PER_POLL * 2 + 1;
-        let mut driver = received(|target| {
+        let (run, shown) = followed(|target| {
             print_lines(target, lines);
             let mut stop = vec![crate::debug::reason::DONE];
             stop.extend_from_slice(&[0; 8]);
@@ -1367,18 +1395,17 @@ mod tests {
             stop.push(0);
             target.send(crate::debug::EVT_STOPPED, 3, &stop).unwrap();
         });
-        let run = collect(&mut driver, 3).expect("the stop is behind the output");
         let every_line: String = (0..lines).map(|line| format!("{line}\n")).collect();
-        assert_eq!(run.stdout, every_line, "every line, in order");
-        assert_eq!(run.exit_value(), Some(5));
+        assert_eq!((run.stdout.as_str(), shown.as_str()), (every_line.as_str(), every_line.as_str()), "every line, in order");
+        assert_eq!((run.has_ended(), run.exit_value()), (true, Some(5)));
     }
 
-    /// A loopback run the runner left without a stop is a closed link once its output is read,
-    /// however much of it there was.
+    /// A loopback run the runner left without a stop has not ended, however much it printed, which the link reports as
+    /// closed.
     #[test]
-    fn a_loopback_run_left_without_a_stop_is_a_closed_link_once_its_output_is_read() {
-        let mut driver = received(|target| print_lines(target, RunCollector::FRAMES_PER_POLL * 2));
-        assert!(matches!(collect(&mut driver, 3), Err(TransportError::Closed)));
+    fn a_loopback_run_left_without_a_stop_has_not_ended() {
+        let (run, _) = followed(|target| print_lines(target, RunCollector::FRAMES_PER_POLL * 2));
+        assert!(!run.has_ended());
     }
 
     /// A scratch directory named for the test using it, so two tests never collide.

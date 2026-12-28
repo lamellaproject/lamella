@@ -20,6 +20,7 @@ pub(super) fn submission_definitions<'a>(
             GeneratedDefinition::Anonymous(shape) => {
                 image.set_type_assembly(&anonymous_name(shape), owner);
             }
+            GeneratedDefinition::Delegate(shape) => image.set_type_assembly(&shape.metadata_name(), owner),
         }
     }
     new
@@ -38,6 +39,7 @@ pub(super) fn reserve_generated_types(
             GeneratedDefinition::Anonymous(shape) => {
                 reserve_anonymous_type(model, shape, tokens, next_type, next_field, next_method);
             }
+            GeneratedDefinition::Delegate(shape) => natural_delegates::reserve(shape, tokens, next_type, next_method),
         }
     }
 }
@@ -86,6 +88,7 @@ pub(super) fn emit_generated_types(
     for definition in definitions {
         match definition {
             GeneratedDefinition::Anonymous(shape) => emit_anonymous_type(shape, image, tokens, object)?,
+            GeneratedDefinition::Delegate(shape) => natural_delegates::emit(shape, image, tokens)?,
         }
     }
     Ok(())

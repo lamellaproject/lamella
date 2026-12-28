@@ -12,11 +12,15 @@ use crate::symbols::{Variance, definition_symbol, substitute};
 use crate::types::{TypeArguments, TypeParameterSymbol, TypeSymbol};
 use alloc::{boxed::Box, vec::Vec};
 
+mod function_bounds;
+use function_bounds::fix_function_bounds;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundKind {
     Exact,
     Lower,
     Upper,
+    Function,
 }
 
 use BoundKind::{Exact, Lower, Upper};
@@ -243,6 +247,7 @@ impl<'a> InferenceState<'a> {
             return;
         }
         let version = self.binder.language_version;
+        self.function_bound(call, index, parameter);
         let tree = call.trials.anonymous_tree_delegate(index, parameter);
         let Some(invoke) = self.binder.delegate_invoke_signature(tree.unwrap_or(parameter)) else {
             return;
@@ -325,6 +330,8 @@ impl<'a> InferenceState<'a> {
                 };
                 if let Some(source) = result {
                     let target = substitute(&job.result, self.variables, &types);
+                    let source = call.trials.inferred_task_output(self.binder, job.index, source, &target);
+                    let (source, target) = super::reference_delegates::reference_output_pair(source, target);
                     self.relate_bound(&source, &target, Lower);
                 }
             }
@@ -576,6 +583,7 @@ pub(super) fn common_type<'a>(
 }
 
 fn fix_variable(binder: &Binder, bounds: &[(BoundKind, TypeSymbol)]) -> Option<TypeSymbol> {
+    if let Some(fixed) = fix_function_bounds(binder, bounds) { return fixed; }
     if let [(_, ty)] = bounds {
         return Some(ty.clone());
     }
@@ -591,7 +599,7 @@ fn fix_variable(binder: &Binder, bounds: &[(BoundKind, TypeSymbol)]) -> Option<T
         if !candidates.contains(&ty)
             && bounds.iter().all(|(kind, bound)| match kind {
                 Exact => bound == ty,
-                Lower => converts(bound, ty),
+                Lower | BoundKind::Function => converts(bound, ty),
                 Upper => converts(ty, bound),
             })
         {

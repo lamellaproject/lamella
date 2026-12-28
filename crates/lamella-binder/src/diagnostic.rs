@@ -3969,6 +3969,322 @@ pub enum DiagnosticKind {
     /// A method group used in `nameof` has an explicit type argument list
     /// (ECMA-334 6th ed 11.7.20, Nameof expressions).
     MethodTypeArgumentsInNameof,
+    /// A collection element calls an obsolete Add method (C# 3.0 spec
+    /// 7.5.10.3, Collection initializers, and 17.4.3, The Obsolete attribute).
+    ObsoleteCollectionAdd {
+        /// The signature of the selected method.
+        member: Box<str>,
+        /// The text supplied by the method's author, if any.
+        message: Option<Box<str>>,
+        /// Whether this use stops compilation.
+        error: bool,
+    },
+    /// An invocable value cannot supply the Add method for a collection
+    /// element (C# 3.0 spec 7.5.10.3, Collection initializers).
+    CollectionAddNotMethod(&'static str),
+    /// The parameter cannot receive the requested caller information.
+    InvalidCallerParameter(crate::bound::caller_info::InvalidCallerParameter),
+    /// The caller attribute has no effect on this parameter.
+    IneffectiveCallerAttribute(crate::bound::caller_info::IneffectiveCallerAttribute),
+    /// CS0119. The receiver of a member access denotes an imported method group.
+    ImportedMethodAsReceiver(Box<str>),
+    /// The source of a query operation is a null literal.
+    NullQuerySource,
+    /// Two range declarations introduce the same name in a query body.
+    DuplicateRangeVariable(Box<str>),
+    /// A declaration in the enclosing scope already uses this range name.
+    RangeVariableConflict(Box<str>),
+    /// A let clause has no value to store.
+    VoidRangeVariable,
+    /// Lookup cannot find a query method for a sequence.
+    MissingSequenceOperation(Box<str>, &'static str),
+    /// The source does not supply the required query method.
+    MissingQueryOperation(Box<str>, &'static str),
+    /// Lookup of a name declared by the join fails in the outer key.
+    InnerNameInOuterKey(Box<str>),
+    /// Lookup of an outer name fails in the inner key.
+    OuterNameInInnerKey(Box<str>),
+    /// A reference argument names a range variable.
+    RangeVariableByReference(Box<str>),
+    /// Key selectors do not determine the method's type arguments.
+    QueryKeyInference(&'static str, &'static str),
+    /// A selector does not determine the method's type arguments.
+    QuerySelectorInference(&'static str, &'static str),
+    /// A subsequent source does not determine the collection type.
+    QueryCollectionInference(Box<str>, Box<str>),
+    /// An assignment targets a range variable.
+    ReadOnlyRangeVariable(Box<str>),
+    /// A method type parameter already has this range name.
+    RangeVariableTypeParameter(Box<str>),
+    /// An await expression occurs in a generated query selector.
+    AwaitInQuerySelector,
+    /// The partial method or its matching declaration is invalid.
+    PartialMethod(crate::program::partial_methods::PartialMethodError),
+    /// The caller cannot omit an argument on the strength of this default.
+    IgnoredParameterDefault(Box<str>),
+    /// Two declarations disagree about the variance of an interface parameter
+    /// (ECMA-334 5th ed 18.2.3.1, General).
+    PartialVarianceMismatch(Box<str>),
+    /// A signature uses a type parameter in an unsafe position
+    /// (C# 4.0 spec 13.1.3.1, Variance safety).
+    InvalidVariance(Box<str>),
+    /// The signature requires the static member exception
+    /// (C# 9 proposal, Variance Safety for static interface members).
+    StaticMemberVariance(Box<str>),
+    /// The collection has no applicable instance method for this element
+    /// (C# 3.0 spec 7.5.10.3, Collection initializers).
+    CollectionRequiresInstanceAdd(Box<str>),
+    /// An object initializer targets an array element where an indexer
+    /// is required (ECMA-334 6th ed 11.7.15.3, Object initializers).
+    ArrayInitializerRequiresIndexer(Box<str>),
+    /// A default on the implementing declaration does not apply to calls
+    /// (C# 4.0 spec 7.5.1.1, Corresponding parameters).
+    PartialImplementationDefault(Box<str>),
+    /// A synchronous Main takes precedence over a task-returning Main
+    /// (ECMA-334 7th ed 7.1, Application startup).
+    IgnoredTaskMain {
+        /// The method that returns a task.
+        ignored: Box<str>,
+        /// The synchronous entry point.
+        selected: Box<str>,
+    },
+    /// A generic task needs a builder with one type parameter
+    /// (ECMA-334 7th ed 15.15.2, Task-type builder pattern).
+    InvalidGenericBuilder(Box<str>),
+    /// The builder's Task property must return the declared task type
+    /// (ECMA-334 7th ed 15.15.2, Task-type builder pattern).
+    WrongBuilderTask {
+        /// The constructed builder type.
+        builder: Box<str>,
+        /// The async function's declared return type.
+        task: Box<str>,
+        /// The property's actual type.
+        actual: Box<str>,
+    },
+    /// A non-generic task has no result (ECMA-334 7th ed 15.6.11, Method body).
+    UnexpectedTaskResult {
+        /// The async function.
+        method: Box<str>,
+        /// Its declared task type.
+        task: Box<str>,
+    },
+    /// A return expression must convert to the task's result type
+    /// (ECMA-334 7th ed 15.6.11, Method body).
+    ReturnedTaskInsteadOfResult {
+        /// The declared task type.
+        task: Box<str>,
+        /// The type of the result.
+        result: Box<str>,
+    },
+    /// A lambda that produces a non-generic task cannot return a value
+    /// (ECMA-334 7th ed 10.7.1, General).
+    UnexpectedLambdaTaskResult(Box<str>),
+    /// The operands must have the same number of elements
+    /// (ECMA-334 7th ed 12.12.11, Tuple equality operators).
+    TupleComparisonArity {
+        /// The number of elements on the left.
+        left: usize,
+        /// The number of elements on the right.
+        right: usize,
+    },
+    /// The operator pairs elements by position even when their names differ
+    /// (ECMA-334 7th ed 12.12.11, Tuple equality operators).
+    IgnoredTupleComparisonName(Box<str>),
+    /// The same variable is the source and destination of an assignment.
+    SelfAssignment,
+    /// The explicit result differs from the delegate's return type
+    /// (C# 10 proposal, Lambda improvements).
+    LambdaReturnTypeMismatch(Box<str>),
+    /// The lambda uses the contextual keyword var for its return type
+    /// (C# 10 proposal, Lambda improvements).
+    LambdaVarReturnType,
+    /// Only one part can supply the parameter list (C# 9 proposal, Records).
+    DuplicateRecordParameterList,
+    /// A static initializer cannot read a primary parameter (C# 9 proposal,
+    /// Records, Primary Constructor).
+    RecordParameterUnavailable(Box<str>),
+    /// A member with the parameter's name cannot supply its value
+    /// (C# 9 proposal, Records, Properties, and C# 10 proposal, Record
+    /// structs, Allow user-defined positional members to be fields).
+    RecordPositionMismatch {
+        /// The type that declares the member.
+        owner: Box<str>,
+        /// The name shared by the parameter and member.
+        name: Box<str>,
+        /// The type of the value at this position.
+        expected: Box<str>,
+    },
+    /// The primary constructor never reads this parameter (C# 9 proposal,
+    /// Records, Primary Constructor).
+    UnreadRecordParameter {
+        /// The parameter declared in the record header.
+        name: Box<str>,
+        /// The file that owns the header, which can precede other parts.
+        unit: usize,
+    },
+    /// Only a synthesized position adds the property and field targets
+    /// to a record parameter (C# 9 proposal, Records, Properties).
+    IgnoredRecordAttributeTarget {
+        /// The target word in the ignored section.
+        target: Box<str>,
+        /// Whether the target is valid on another declaration.
+        recognized: bool,
+        /// Whether the compiler generates the positional property.
+        generated: bool,
+    },
+    /// A derived record must be able to override GetHashCode
+    /// (C# 9 proposal, Records, Equality members).
+    RecordMemberSealed {
+        /// The signature of the sealed override.
+        member: Box<str>,
+    },
+    /// The declared access differs from the access of the generated member
+    /// (C# 9 proposal, Records, Equality members and Printing members).
+    RecordMemberAccess {
+        /// The signature of the written member.
+        member: Box<str>,
+        /// Whether the member must be private.
+        private: bool,
+    },
+    /// A record's equality contract needs a getter (C# 9 proposal, Records, Equality members).
+    RecordContractNeedsGetter {
+        /// The qualified property name.
+        property: Box<str>,
+    },
+    /// A protected declaration of the equality contract or printer in a sealed record.
+    ProtectedMemberInSealedRecord {
+        /// The signature of the written member.
+        member: Box<str>,
+    },
+    /// A derived record needs access to the copy constructor
+    /// (C# 9 proposal, Records, Copy and Clone members).
+    RecordCopyAccess {
+        /// The signature of the written copy constructor.
+        constructor: Box<str>,
+    },
+    /// The initializer selects the wrong constructor for a record copy
+    /// (C# 9 proposal, Records, Copy and Clone members).
+    RecordCopyInitializer,
+    /// An instance field of a record has a pointer type
+    /// (C# 9 proposal, Records, Members of a record type).
+    RecordPointerField {
+        /// The type of the field, including any pointer suffixes.
+        ty: Box<str>,
+    },
+    /// A record derives from an ordinary class other than object
+    /// (C# 9 proposal, Records, Inheritance).
+    RecordWithOrdinaryBase,
+    /// An ordinary class derives from a record (C# 9 proposal, Records, Inheritance).
+    OrdinaryClassWithRecordBase,
+    /// Only the class base can take arguments (C# 9 proposal, Records).
+    UnexpectedBaseArguments,
+    /// The record declaration passes arguments without declaring a primary constructor
+    /// (C# 9 proposal, Records).
+    BaseArgumentsWithoutParameters,
+    /// An init accessor cannot override a set accessor (C# 9 proposal, Records, Properties).
+    RecordInitMismatch {
+        /// The qualified name of the generated property.
+        member: Box<str>,
+        /// The qualified name of the inherited property.
+        base_member: Box<str>,
+    },
+    /// A derived record must override its base's contract and printer
+    /// (C# 9 proposal, Records, Equality members and Printing members).
+    RecordExpectedOverride {
+        /// The signature written in the derived record.
+        member: Box<str>,
+        /// The direct base record.
+        base: Box<str>,
+        /// Whether the declaration supplies the equality contract.
+        property: bool,
+    },
+    /// Report an imported sealed ToString at the derived record's name.
+    RecordInheritsSealedToString,
+    /// The primary constructor takes the record itself as its only parameter
+    /// (C# 9 proposal, Records, Primary Constructor and Copy and Clone members).
+    RecordPrimaryCopyConflict,
+    /// The diagnostic identifies the assembly that grants internal access.
+    /// The member still requires access through the declaring type or a
+    /// derived type (ECMA-334 7th ed 7.5.3, Accessibility domains).
+    FriendAccessDenied(Box<str>),
+    /// CS9079 reports an attempt to store a return-only reference in a
+    /// variable with caller context (C# 11 proposal, Low Level Struct Improvements).
+    ReturnOnlyRefAssignment {
+        /// The expression that supplies the reference.
+        source: Box<str>,
+        /// The variable that would hold the reference.
+        target: Box<str>,
+    },
+    /// CS9077 and CS9078 identify a parameter whose address can escape
+    /// through a result but cannot be stored through another reference
+    /// (C# 11 proposal, Low Level Struct Improvements).
+    ReturnOnlyParameter {
+        /// The parameter that supplies the address.
+        name: Box<str>,
+        /// Whether the expression takes the address of a member.
+        member: bool,
+    },
+    /// CS8349 identifies a temporary whose address could escape its
+    /// enclosing context (ECMA-334 7th ed 9.7.2.7, Values).
+    TemporaryEscapes,
+    /// CS9096 reports a ref assignment whose right operand has a wider
+    /// value context than the alias (C# 11 proposal, Low Level Struct
+    /// Improvements).
+    WiderRefValue {
+        /// The variable on the right of the assignment.
+        source: Box<str>,
+        /// The alias on the left of the assignment.
+        target: Box<str>,
+    },
+    /// CS8350 reports a call that could write a short-lived value into
+    /// a longer-lived argument (ECMA-334 7th ed 16.4.12.1, General).
+    ArgumentEscapes {
+        /// The method, constructor or accessor that could make the copy.
+        method: Box<str>,
+        /// The parameter that supplies the short-lived value.
+        parameter: Box<str>,
+    },
+    /// Only one alternative has a ref keyword (ECMA-334 7th ed 12.18, Conditional operator).
+    MixedConditionalReference,
+    /// The second variable must match the first variable's type
+    /// (ECMA-334 7th ed 12.18, Conditional operator).
+    ConditionalReferenceType(Box<str>),
+    /// The two variables have different limits on the values they can hold.
+    ConditionalReferenceScope,
+    /// The selected address would have to survive a later suspension.
+    SuspendedConditionalReference,
+    /// The method and the delegate differ in how they return their result
+    /// (ECMA-334 7th ed 20.4, Delegate compatibility).
+    DelegateRefMismatch {
+        /// The selected method with its substituted parameter types.
+        method: Box<str>,
+        /// The target delegate type.
+        delegate: Box<str>,
+    },
+    /// An auto-property cannot return a variable by reference
+    /// (ECMA-334 7th ed 15.7.4, Automatically implemented properties).
+    AutoPropertyReturnsByRef,
+    /// Only a getter can supply the referenced variable
+    /// (ECMA-334 7th ed 15.7.3, Accessors, and 15.9, Indexers).
+    RefPropertyRequiresGetter,
+    /// A ref-valued property or indexer permits only a getter
+    /// (ECMA-334 7th ed 15.7.1, General, and 15.9, Indexers).
+    RefPropertyHasSetter,
+    /// The interface and its proposed implementation disagree on the
+    /// kind of result (ECMA-334 7th ed 18.6.5, Interface mapping).
+    InterfaceReferenceMismatch {
+        /// The class or struct that lists the interface.
+        type_name: Box<str>,
+        /// The interface member that requires an implementation.
+        interface_member: Box<str>,
+        /// The candidate with a different return kind.
+        member: Box<str>,
+    },
+    /// A method marked with UnmanagedCallersOnly cannot pass or return
+    /// a managed reference (C# 9 proposal, Function Pointers).
+    UnmanagedCallersOnlyReference,
+    /// The state machine cannot recover the variable returned by this call.
+    ReferenceAcrossAwait(Box<str>),
 }
 
 impl DiagnosticKind {
@@ -4698,6 +5014,86 @@ impl DiagnosticKind {
             DiagnosticKind::ReadonlyMemberWrite { reference, .. } => if *reference { 1605 } else { 1604 },
             DiagnosticKind::ReadonlyReceiverCopy(_) => 8656,
             DiagnosticKind::MethodTypeArgumentsInNameof => 8084,
+            DiagnosticKind::ObsoleteCollectionAdd { error, message, .. } => match (error, message) {
+                (true, _) => 1063,
+                (false, Some(_)) => 1062,
+                (false, None) => 1064,
+            },
+            DiagnosticKind::CollectionAddNotMethod(_) => 118,
+            DiagnosticKind::InvalidCallerParameter(error) => error.code(),
+            DiagnosticKind::IneffectiveCallerAttribute(warning) => warning.code(),
+            DiagnosticKind::ImportedMethodAsReceiver(_) => 119,
+            DiagnosticKind::NullQuerySource => 186,
+            DiagnosticKind::DuplicateRangeVariable(_) => 1930,
+            DiagnosticKind::RangeVariableConflict(_) => 1931,
+            DiagnosticKind::VoidRangeVariable => 1932,
+            DiagnosticKind::MissingSequenceOperation(..) => 1935,
+            DiagnosticKind::MissingQueryOperation(..) => 1936,
+            DiagnosticKind::InnerNameInOuterKey(_) => 1937,
+            DiagnosticKind::OuterNameInInnerKey(_) => 1938,
+            DiagnosticKind::RangeVariableByReference(_) => 1939,
+            DiagnosticKind::QueryKeyInference(..) => 1941,
+            DiagnosticKind::QuerySelectorInference(..) => 1942,
+            DiagnosticKind::QueryCollectionInference(..) => 1943,
+            DiagnosticKind::ReadOnlyRangeVariable(_) => 1947,
+            DiagnosticKind::RangeVariableTypeParameter(_) => 1948,
+            DiagnosticKind::AwaitInQuerySelector => 1995,
+            DiagnosticKind::PartialMethod(error) => error.code(),
+            DiagnosticKind::IgnoredParameterDefault(_) => 1066,
+            DiagnosticKind::PartialVarianceMismatch(_) => 1067,
+            DiagnosticKind::InvalidVariance(_) => 1961,
+            DiagnosticKind::StaticMemberVariance(_) => 8904,
+            DiagnosticKind::CollectionRequiresInstanceAdd(_) => 1061,
+            DiagnosticKind::ArrayInitializerRequiresIndexer(_) => 21,
+            DiagnosticKind::PartialImplementationDefault(_) => 1066,
+            DiagnosticKind::IgnoredTaskMain { .. } => 8892,
+            DiagnosticKind::InvalidGenericBuilder(_) => 8940,
+            DiagnosticKind::WrongBuilderTask { .. } => 8204,
+            DiagnosticKind::UnexpectedTaskResult { .. } => 1997,
+            DiagnosticKind::ReturnedTaskInsteadOfResult { .. } => 4016,
+            DiagnosticKind::UnexpectedLambdaTaskResult(_) => 8031,
+            DiagnosticKind::TupleComparisonArity { .. } => 8384,
+            DiagnosticKind::IgnoredTupleComparisonName(_) => 8383,
+            DiagnosticKind::SelfAssignment => 1717,
+            DiagnosticKind::LambdaReturnTypeMismatch(_) => 8934,
+            DiagnosticKind::LambdaVarReturnType => 8975,
+            DiagnosticKind::DuplicateRecordParameterList => 8863,
+            DiagnosticKind::RecordParameterUnavailable(_) => 9105,
+            DiagnosticKind::RecordPositionMismatch { .. } => 8866,
+            DiagnosticKind::UnreadRecordParameter { .. } => 8907,
+            DiagnosticKind::IgnoredRecordAttributeTarget { recognized, .. } => if *recognized { 657 } else { 658 },
+            DiagnosticKind::RecordMemberSealed { .. } => 8870,
+            DiagnosticKind::RecordMemberAccess { private, .. } => if *private { 8879 } else { 8875 },
+            DiagnosticKind::RecordContractNeedsGetter { .. } => 8906,
+            DiagnosticKind::ProtectedMemberInSealedRecord { .. } => 628,
+            DiagnosticKind::RecordCopyAccess { .. } => 8878,
+            DiagnosticKind::RecordCopyInitializer => 8868,
+            DiagnosticKind::RecordPointerField { .. } => 8908,
+            DiagnosticKind::RecordWithOrdinaryBase => 8864,
+            DiagnosticKind::OrdinaryClassWithRecordBase => 8865,
+            DiagnosticKind::UnexpectedBaseArguments => 8861,
+            DiagnosticKind::BaseArgumentsWithoutParameters => 9343,
+            DiagnosticKind::RecordInitMismatch { .. } => 8853,
+            DiagnosticKind::RecordExpectedOverride { property, .. } => if *property { 8876 } else { 8871 },
+            DiagnosticKind::RecordInheritsSealedToString => 8912,
+            DiagnosticKind::RecordPrimaryCopyConflict => 8910,
+            DiagnosticKind::FriendAccessDenied(_) => 281,
+            DiagnosticKind::ReturnOnlyRefAssignment { .. } => 9079,
+            DiagnosticKind::ReturnOnlyParameter { member, .. } => if *member { 9078 } else { 9077 },
+            DiagnosticKind::TemporaryEscapes => 8349,
+            DiagnosticKind::WiderRefValue { .. } => 9096,
+            DiagnosticKind::ArgumentEscapes { .. } => 8350,
+            DiagnosticKind::MixedConditionalReference => 8326,
+            DiagnosticKind::ConditionalReferenceType(_) => 8327,
+            DiagnosticKind::ConditionalReferenceScope => 8351,
+            DiagnosticKind::SuspendedConditionalReference => 8325,
+            DiagnosticKind::DelegateRefMismatch { .. } => 8189,
+            DiagnosticKind::AutoPropertyReturnsByRef => 8145,
+            DiagnosticKind::RefPropertyRequiresGetter => 8146,
+            DiagnosticKind::RefPropertyHasSetter => 8147,
+            DiagnosticKind::InterfaceReferenceMismatch { .. } => 8152,
+            DiagnosticKind::UnmanagedCallersOnlyReference => 8977,
+            DiagnosticKind::ReferenceAcrossAwait(_) => 8178,
         }
     }
 
@@ -4758,6 +5154,16 @@ impl DiagnosticKind {
             DiagnosticKind::InvalidPinnableSignature { .. } => Severity::Warning,
             DiagnosticKind::ManagedPinnableElement(_) => Severity::Warning,
             DiagnosticKind::ReadonlyReceiverCopy(_) => Severity::Warning,
+            DiagnosticKind::ObsoleteCollectionAdd { error: false, .. } => Severity::Warning,
+            DiagnosticKind::IneffectiveCallerAttribute(_) => Severity::Warning,
+            DiagnosticKind::IgnoredParameterDefault(_) => Severity::Warning,
+            DiagnosticKind::PartialImplementationDefault(_) => Severity::Warning,
+            DiagnosticKind::IgnoredTaskMain { .. } => Severity::Warning,
+            DiagnosticKind::IgnoredTupleComparisonName(_) => Severity::Warning,
+            DiagnosticKind::SelfAssignment => Severity::Warning,
+            DiagnosticKind::UnreadRecordParameter { .. } => Severity::Warning,
+            DiagnosticKind::IgnoredRecordAttributeTarget { .. } => Severity::Warning,
+            DiagnosticKind::ProtectedMemberInSealedRecord { .. } => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -7358,6 +7764,179 @@ impl fmt::Display for DiagnosticKind {
             DiagnosticKind::MethodTypeArgumentsInNameof => {
                 f.write_str("Type parameters are not allowed on a method group as an argument to 'nameof'.")
             }
+            DiagnosticKind::ObsoleteCollectionAdd { member, message, .. } => {
+                write!(f, "The best overloaded Add method '{member}' for the collection initializer element is obsolete.")?;
+                if let Some(text) = message {
+                    write!(f, " {text}")?;
+                }
+                Ok(())
+            }
+            DiagnosticKind::CollectionAddNotMethod(kind) => write!(f, "'Add' is {kind} but is used like a method"),
+            DiagnosticKind::InvalidCallerParameter(error) => error.fmt(f),
+            DiagnosticKind::IneffectiveCallerAttribute(warning) => warning.fmt(f),
+            DiagnosticKind::ImportedMethodAsReceiver(method) => write!(f, "'{method}' is a method, which is not valid in the given context"),
+            DiagnosticKind::NullQuerySource => f.write_str("Use of null is not valid in this context"),
+            DiagnosticKind::DuplicateRangeVariable(name) => write!(f, "The range variable '{name}' has already been declared"),
+            DiagnosticKind::RangeVariableConflict(name) => write!(f, "The range variable '{name}' conflicts with a previous declaration of '{name}'"),
+            DiagnosticKind::VoidRangeVariable => f.write_str("Cannot assign void to a range variable"),
+            DiagnosticKind::MissingSequenceOperation(ty, method) => write!(f, "Could not find an implementation of the query pattern for source type '{ty}'.  '{method}' not found.  Are you missing required assembly references or a using directive for 'System.Linq'?"),
+            DiagnosticKind::MissingQueryOperation(ty, method) => write!(f, "Could not find an implementation of the query pattern for source type '{ty}'.  '{method}' not found."),
+            DiagnosticKind::InnerNameInOuterKey(name) => write!(f, "The name '{name}' is not in scope on the left side of 'equals'.  Consider swapping the expressions on either side of 'equals'."),
+            DiagnosticKind::OuterNameInInnerKey(name) => write!(f, "The name '{name}' is not in scope on the right side of 'equals'.  Consider swapping the expressions on either side of 'equals'."),
+            DiagnosticKind::RangeVariableByReference(name) => write!(f, "Cannot pass the range variable '{name}' as an out or ref parameter"),
+            DiagnosticKind::QueryKeyInference(clause, method) => write!(f, "The type of one of the expressions in the {clause} clause is incorrect.  Type inference failed in the call to '{method}'."),
+            DiagnosticKind::QuerySelectorInference(clause, method) => write!(f, "The type of the expression in the {clause} clause is incorrect.  Type inference failed in the call to '{method}'."),
+            DiagnosticKind::QueryCollectionInference(ty, source) => write!(f, "An expression of type '{ty}' is not allowed in a subsequent from clause in a query expression with source type '{source}'.  Type inference failed in the call to 'SelectMany'."),
+            DiagnosticKind::ReadOnlyRangeVariable(name) => write!(f, "Range variable '{name}' cannot be assigned to -- it is read only"),
+            DiagnosticKind::RangeVariableTypeParameter(name) => write!(f, "The range variable '{name}' cannot have the same name as a method type parameter"),
+            DiagnosticKind::AwaitInQuerySelector => f.write_str("The 'await' operator may only be used in a query expression within the first collection expression of the initial 'from' clause or within the collection expression of a 'join' clause"),
+            DiagnosticKind::PartialMethod(error) => error.fmt(f),
+            DiagnosticKind::IgnoredParameterDefault(name) => write!(f, "The default value specified for parameter '{name}' will have no effect because it applies to a member that is used in contexts that do not allow optional arguments"),
+            DiagnosticKind::PartialVarianceMismatch(name) => write!(f, "Partial declarations of '{name}' must have the same type parameter names and variance modifiers in the same order"),
+            DiagnosticKind::InvalidVariance(reason) => write!(f, "Invalid variance: {reason}"),
+            DiagnosticKind::StaticMemberVariance(reason) => write!(f, "Invalid variance: {reason}"),
+            DiagnosticKind::CollectionRequiresInstanceAdd(ty) => write!(
+                f, "'{ty}' has no applicable instance method 'Add'. A collection initializer can use an extension method in C# 6 or later."
+            ),
+            DiagnosticKind::ArrayInitializerRequiresIndexer(ty) => write!(
+                f, "An object initializer requires an indexer in this language version. To set an element of '{ty}' here, use C# 8 or later."
+            ),
+            DiagnosticKind::PartialImplementationDefault(name) => write!(
+                f, "The default value for parameter '{name}' has no effect here. Put the default on the defining declaration of the partial method."
+            ),
+            DiagnosticKind::IgnoredTaskMain { ignored, selected } => write!(
+                f, "Method '{ignored}' will not be used as an entry point because a synchronous entry point '{selected}' was found."
+            ),
+            DiagnosticKind::InvalidGenericBuilder(builder) => write!(
+                f, "A generic task-like return type was expected, but the type '{builder}' found in 'AsyncMethodBuilder' attribute was not suitable. It must be an unbound generic type of arity one, and its containing type (if any) must be non-generic."
+            ),
+            DiagnosticKind::WrongBuilderTask { builder, task, actual } => write!(
+                f, "For type '{builder}' to be used as an AsyncMethodBuilder for type '{task}', its Task property should return type '{task}' instead of type '{actual}'."
+            ),
+            DiagnosticKind::UnexpectedTaskResult { method, task } => write!(
+                f, "Since '{method}' is an async method that returns '{task}', a return keyword must not be followed by an object expression"
+            ),
+            DiagnosticKind::ReturnedTaskInsteadOfResult { task, result } => write!(
+                f, "Since this is an async method, the return expression must be of type '{result}' rather than '{task}'"
+            ),
+            DiagnosticKind::UnexpectedLambdaTaskResult(task) => write!(
+                f, "Async lambda expression converted to a '{task}' returning delegate cannot return a value"
+            ),
+            DiagnosticKind::TupleComparisonArity { left, right } => write!(
+                f, "Tuple types used as operands of an == or != operator must have matching cardinalities. But this operator has tuple types of cardinality {left} on the left and {right} on the right."
+            ),
+            DiagnosticKind::IgnoredTupleComparisonName(name) => write!(
+                f, "The tuple element name '{name}' is ignored because a different name or no name is specified on the other side of the tuple == or != operator."
+            ),
+            DiagnosticKind::SelfAssignment => f.write_str(
+                "Assignment made to same variable; did you mean to assign something else?"
+            ),
+            DiagnosticKind::LambdaReturnTypeMismatch(target) => write!(
+                f, "Cannot convert lambda expression to type '{target}' because the return type does not match the delegate return type"
+            ),
+            DiagnosticKind::LambdaVarReturnType => f.write_str(
+                "The contextual keyword 'var' cannot be used as an explicit lambda return type"
+            ),
+            DiagnosticKind::DuplicateRecordParameterList => f.write_str("Only a single partial type declaration may have a parameter list"),
+            DiagnosticKind::RecordParameterUnavailable(parameter) => write!(f, "Cannot use primary constructor parameter '{parameter}' in this context."),
+            DiagnosticKind::RecordPositionMismatch { owner, name, expected } => write!(
+                f, "Record member '{owner}.{name}' must be a readable instance property or field of type '{expected}' to match positional parameter '{name}'."
+            ),
+            DiagnosticKind::UnreadRecordParameter { name, .. } => write!(
+                f, "Parameter '{name}' is unread. Did you forget to use it to initialize the property with that name?"
+            ),
+            DiagnosticKind::IgnoredRecordAttributeTarget { target, recognized, generated } => write!(
+                f, "'{target}' is {}. Valid attribute locations for this declaration are '{}'. All attributes in this block will be ignored.",
+                if *recognized { "not a valid attribute location for this declaration" } else { "not a recognized attribute location" },
+                if *generated { "field, property, param" } else { "param" }
+            ),
+            DiagnosticKind::RecordMemberSealed { member } => write!(
+                f, "'{member}' cannot be sealed because containing record is not sealed."
+            ),
+            DiagnosticKind::RecordMemberAccess { member, private } => write!(
+                f, "Record member '{member}' must be {}.", if *private { "private" } else { "protected" }
+            ),
+            DiagnosticKind::RecordContractNeedsGetter { property } => write!(
+                f, "Record equality contract property '{property}' must have a get accessor."
+            ),
+            DiagnosticKind::ProtectedMemberInSealedRecord { member } => write!(
+                f, "'{member}': new protected member declared in sealed type"
+            ),
+            DiagnosticKind::RecordCopyAccess { constructor } => write!(
+                f, "A copy constructor '{constructor}' must be public or protected because the record is not sealed."
+            ),
+            DiagnosticKind::RecordCopyInitializer => f.write_str(
+                "A copy constructor in a record must call a copy constructor of the base, or a parameterless object constructor if the record inherits from object."
+            ),
+            DiagnosticKind::RecordPointerField { ty } => write!(
+                f, "The type '{ty}' may not be used for a field of a record."
+            ),
+            DiagnosticKind::RecordWithOrdinaryBase => f.write_str("Records may only inherit from object or another record"),
+            DiagnosticKind::OrdinaryClassWithRecordBase => f.write_str("Only records may inherit from records."),
+            DiagnosticKind::UnexpectedBaseArguments => f.write_str("Unexpected argument list."),
+            DiagnosticKind::BaseArgumentsWithoutParameters => f.write_str("Cannot pass arguments to the base type without a parameter list on the type declaration."),
+            DiagnosticKind::RecordInitMismatch { member, base_member } => write!(f, "'{member}' must match by init-only of overridden member '{base_member}'"),
+            DiagnosticKind::RecordExpectedOverride { member, base, property } => write!(
+                f, "'{member}' does not override expected {} from '{base}'.", if *property { "property" } else { "method" }
+            ),
+            DiagnosticKind::RecordInheritsSealedToString => f.write_str(
+                "Inheriting from a record with a sealed 'Object.ToString' is not supported in C# 9.0. Please use language version '10.0' or greater."
+            ),
+            DiagnosticKind::RecordPrimaryCopyConflict => f.write_str(
+                "The primary constructor conflicts with the synthesized copy constructor."
+            ),
+            DiagnosticKind::FriendAccessDenied(assembly) => write!(
+                f, "Friend access was granted by '{assembly}', but the public key of the output assembly ('') does not match that specified by the InternalsVisibleTo attribute in the granting assembly."
+            ),
+            DiagnosticKind::ReturnOnlyRefAssignment { source, target } => write!(
+                f, "Cannot ref-assign '{source}' to '{target}' because '{source}' can only escape the current method through a return statement."
+            ),
+            DiagnosticKind::ReturnOnlyParameter { name, member } => {
+                let subject = if *member { "by reference a member of parameter" } else { "a parameter by reference" };
+                write!(f, "Cannot return {subject} '{name}' through a ref parameter; it can only be returned in a return statement")
+            }
+            DiagnosticKind::TemporaryEscapes => f.write_str(
+                "Expression cannot be used in this context because it may indirectly expose variables outside of their declaration scope"
+            ),
+            DiagnosticKind::WiderRefValue { source, target } => write!(
+                f, "Cannot ref-assign '{source}' to '{target}' because '{source}' has a wider value escape scope than '{target}' allowing assignment through '{target}' of values with narrower escape scopes than '{source}'."
+            ),
+            DiagnosticKind::ArgumentEscapes { method, parameter } => write!(
+                f, "This combination of arguments to '{method}' is disallowed because it may expose variables referenced by parameter '{parameter}' outside of their declaration scope"
+            ),
+            DiagnosticKind::MixedConditionalReference => f.write_str(
+                "Both conditional operator values must be ref values or neither may be a ref value"
+            ),
+            DiagnosticKind::ConditionalReferenceType(ty) => write!(
+                f, "The expression must be of type '{ty}' to match the alternative ref value"
+            ),
+            DiagnosticKind::ConditionalReferenceScope => f.write_str(
+                "Branches of a ref conditional operator cannot refer to variables with incompatible declaration scopes"
+            ),
+            DiagnosticKind::SuspendedConditionalReference => f.write_str(
+                "'await' cannot be used in an expression containing a ref conditional operator"
+            ),
+            DiagnosticKind::DelegateRefMismatch { method, delegate } => write!(
+                f, "Ref mismatch between '{method}' and delegate '{delegate}'"
+            ),
+            DiagnosticKind::AutoPropertyReturnsByRef => f.write_str(
+                "Auto-implemented properties cannot return by reference"
+            ),
+            DiagnosticKind::RefPropertyRequiresGetter => f.write_str(
+                "Properties which return by reference must have a get accessor"
+            ),
+            DiagnosticKind::RefPropertyHasSetter => f.write_str(
+                "Properties which return by reference cannot have set accessors"
+            ),
+            DiagnosticKind::InterfaceReferenceMismatch { type_name, interface_member, member } => write!(
+                f, "'{type_name}' does not implement interface member '{interface_member}'. '{member}' cannot implement '{interface_member}' because it does not have matching return by reference."
+            ),
+            DiagnosticKind::UnmanagedCallersOnlyReference => f.write_str(
+                "Cannot use 'ref', 'in', or 'out' in the signature of a method attributed with 'UnmanagedCallersOnly'."
+            ),
+            DiagnosticKind::ReferenceAcrossAwait(member) => write!(
+                f, "A reference returned by a call to '{member}' cannot be preserved across 'await' or 'yield' boundary."
+            ),
         }
     }
 }

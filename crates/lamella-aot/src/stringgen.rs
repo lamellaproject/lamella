@@ -78,6 +78,15 @@ impl<L: Copy> LiteralPool<L> {
     }
 }
 
+/// The symbols of the functions that the expansions below append to a module, at the indices `appended`. Those of a library have its own hash behind
+/// them, as its descriptors do (`own`, [`DescQualifiers::own`](crate::resolver::DescQualifiers::own)): a link has one function for a symbol, and two
+/// libraries can have the same number of methods. Only the program's have the index alone.
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) fn helper_symbols(appended: core::ops::Range<usize>, own: Option<&str>) -> impl Iterator<Item = alloc::string::String> {
+    let owner = own.map_or_else(Default::default, |own| alloc::format!("_{own}"));
+    appended.map(move |index| alloc::format!("__lamella_strgen_{index}{owner}"))
+}
+
 /// The linker follows references by name even for local definitions.
 /// Qualify the index so a use in one object cannot keep another object's
 /// string alive. A standalone module can use its first function name.

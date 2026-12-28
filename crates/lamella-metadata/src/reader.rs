@@ -485,6 +485,9 @@ pub fn decode_custom_attribute<'a>(
 /// How many types a walk outward from a nested one passes before it takes the metadata for malformed.
 const MOST_ENCLOSING_TYPES: usize = 128;
 
+/// How many assemblies in a row can forward a type to the next.
+const MOST_FORWARDS: usize = 16;
+
 /// Which of an assembly's own types a build of compiled code calls by the assembly's name and their full name
 /// ([`Assembly::qualifier`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -510,6 +513,8 @@ pub struct Assembly<'a> {
     told_apart: ToldApart<'a>,
     /// The rows that [`naming_hidden`](Self::naming_hidden) was given.
     hidden_named: &'a [u32],
+    /// The rows that [`naming_forwarded`](Self::naming_forwarded) was given.
+    forwarded_named: &'a [(u32, Box<str>)],
 }
 
 impl<'a> Assembly<'a> {
@@ -531,6 +536,7 @@ impl<'a> Assembly<'a> {
             file: None,
             told_apart: ToldApart::None,
             hidden_named: &[],
+            forwarded_named: &[],
         })
     }
 
@@ -552,6 +558,14 @@ impl<'a> Assembly<'a> {
     #[must_use]
     pub fn naming_hidden(mut self, rows: &'a [u32]) -> Assembly<'a> {
         self.hidden_named = rows;
+        self
+    }
+
+    /// The same assembly, for a build in which its `TypeRef` rows `rows`, in order, name types that the assembly in the row has forwarded, each to the
+    /// assembly beside it ([`assembly_that_declares`](Self::assembly_that_declares)). The build tells those types from others by that assembly's name.
+    #[must_use]
+    pub fn naming_forwarded(mut self, rows: &'a [(u32, Box<str>)]) -> Assembly<'a> {
+        self.forwarded_named = rows;
         self
     }
 
@@ -584,7 +598,11 @@ impl<'a> Assembly<'a> {
                 };
                 if apart { self.assembly_name() } else { None }
             }
-            table::TYPE_REF if self.hidden_named.binary_search(&token.row()).is_ok() => self.assembly_of_type_ref(token),
+            table::TYPE_REF => match self.forwarded_named.binary_search_by_key(&token.row(), |(row, _)| *row) {
+                Ok(at) => Some(&self.forwarded_named[at].1),
+                Err(_) if self.hidden_named.binary_search(&token.row()).is_ok() => self.assembly_of_type_ref(token),
+                Err(_) => None,
+            },
             _ => None,
         }
     }
@@ -743,9 +761,9 @@ impl<'a> Assembly<'a> {
     /// The type that `type_ref`, a `TypeRef` row of this assembly, names, and which of `references` declares it.
     ///
     /// **THE ROW SAYS WHICH ASSEMBLY IT MEANS** (ECMA-335 6th ed II.22.38, ResolutionScope), and a full name that two assemblies declare is two
-    /// types (I.8.5.2). So the reference of that name comes first, wherever it stands. When it is not there, or does not declare the type,
-    /// the row was written against a reference assembly (`System.Runtime`), or against one that has forwarded the type since (II.6.8), and
-    /// others declare it: the first of `references` that shows the type is meant.
+    /// types (I.8.5.2). So the reference of that name comes first, wherever it stands, or the one that it has forwarded the type to
+    /// ([`assembly_that_declares`](Self::assembly_that_declares)). When neither is there, or declares the type, the row was written against a
+    /// reference assembly (`System.Runtime`), and others declare it: the first of `references` that shows the type is meant.
     #[must_use]
     pub fn referenced_type<'x>(
         &self,
@@ -755,7 +773,8 @@ impl<'a> Assembly<'a> {
         if type_ref.table() != table::TYPE_REF {
             return None;
         }
-        let meant = self.assembly_of_type_ref(type_ref);
+        let given = |name: &str| references.iter().find(|reference| reference.assembly_name() == Some(name)).map(|reference| **reference);
+        let meant = self.assembly_that_declares(type_ref, &given);
         let declared = |(ordinal, reference): (usize, &&Assembly<'x>)| {
             Some((ordinal, reference.type_of_full_name(self, type_ref)?))
         };
@@ -780,6 +799,34 @@ impl<'a> Assembly<'a> {
             }
         }
         None
+    }
+
+    /// The name of the assembly that declares the type which the `TypeRef` row `type_ref` names, as far as `given`, which finds an assembly by its
+    /// name, has the assemblies to say it: the one in the row ([`assembly_of_type_ref`](Self::assembly_of_type_ref)), or the one that this has
+    /// forwarded the type to (ECMA-335 6th ed II.6.8 and II.22.14).
+    ///
+    /// A program is compiled against a library that declares a type, and a later version of the library moves the type into another one and says so.
+    #[must_use]
+    pub fn assembly_that_declares<'y>(&'y self, type_ref: Token, given: &dyn Fn(&str) -> Option<Assembly<'y>>) -> Option<&'y str> {
+        let mut meant = self.assembly_of_type_ref(type_ref)?;
+        let (namespace, around, own) = self.type_name_chain(type_ref)?;
+        let outermost = around.first().copied().unwrap_or(own);
+        for _ in 0..MOST_FORWARDS {
+            let Some(next) = given(meant).and_then(|assembly| assembly.forwards(namespace, outermost)) else {
+                break;
+            };
+            meant = next;
+        }
+        Some(meant)
+    }
+
+    /// The name of the assembly that this one has forwarded its type `namespace`.`name` to: a row of the ExportedType table whose Implementation
+    /// is an assembly (ECMA-335 6th ed II.22.14). `None` for a type that it has not forwarded.
+    fn forwards(&self, namespace: &str, name: &str) -> Option<&'a str> {
+        let rows = (1..=self.tables.row_count(table::EXPORTED_TYPE)).filter_map(|row| self.tables.row(table::EXPORTED_TYPE, row));
+        let text = |at: u32| self.strings().get(at).ok();
+        let mut moved = rows.filter(|row| text(row.raw(2)) == Some(name) && text(row.raw(3)) == Some(namespace)).map(|row| row.token(4));
+        self.assembly_ref(moved.find(|to| to.table() == table::ASSEMBLY_REF)?.row())?.name()
     }
 
     /// The type of this assembly that has the full name of `token`, a `TypeDef` or `TypeRef` row of `other`: the same name, the same
@@ -1499,57 +1546,61 @@ impl<'a> Assembly<'a> {
         }
     }
 
-    /// The `(namespace, name)` a type token is IDENTIFIED by, with a NESTED type's enclosing chain
-    /// standing in for its namespace: `` Widget.Nested `` answers `("Lamella.Checks.Widget",
-    /// "Nested")`. `None` for a token that names no type.
-    ///
-    /// **[`Assembly::type_token_name`] IS NOT AN IDENTITY, AND THE DIFFERENCE IS INVISIBLE UNTIL A
-    /// NESTED TYPE ARRIVES.** A nested type's namespace is EMPTY on both sides of the metadata --
-    /// a `TypeDef` puts its enclosing type in `NestedClass` (II.22.32) and a `TypeRef` puts it in
-    /// its `ResolutionScope` (II.22.38) -- so reading the row directly answers a bare `Nested` for
-    /// every nested type in an assembly, and `Widget.Nested` and `Gadget.Nested` become one key.
-    /// A consumer that indexes on it either misses the type or, worse, binds it to the other one.
-    ///
-    /// **THE TWO TABLES MUST ANSWER ALIKE OR A CROSS-ASSEMBLY REFERENCE CANNOT FIND ITS
-    /// DEFINITION**, which is the whole reason this is one function rather than a walk at each
-    /// consumer: the DEFINING assembly reaches the type as a `TypeDef` and the referencing one as
-    /// a `TypeRef`, and they meet only if both spell it the same way.
-    ///
-    /// Only the OUTERMOST type carries a namespace, so reaching one ends the walk. THE WALK FOLLOWS THE
-    /// WHOLE CHAIN, however deep: one bounded at sixteen enclosers gave two types that differ only
-    /// above their sixteenth encloser a single pair, so a lookup by it found one of them for both. Each
-    /// type has one encloser (II.22.32, rule 5), so a chain meeting a token twice is a cycle, which
-    /// only malformed metadata can hold: that type has no pair (`None`) rather than a spinning walk.
-    #[must_use]
-    pub fn type_token_full_name(&self, token: Token) -> Option<(String, String)> {
+    /// The namespace, enclosing types in declaration order, and simple name.
+    /// A definition names its parent through NestedClass and a reference
+    /// through ResolutionScope (ECMA-335 II.22.32 and II.22.38). A repeated
+    /// row means a cycle, so malformed metadata has no name.
+    fn type_name_chain(&self, token: Token) -> Option<(&'a str, Vec<&'a str>, &'a str)> {
         let own = self.type_token_name(token)?;
-        let mut prefix = String::new();
-        let mut seen = alloc::vec![token];
-        let mut current = self.enclosing_token(token);
-        while let Some(outer) = current {
+        let mut namespace = own.namespace;
+        let mut parents = Vec::new();
+        let mut seen = Vec::new();
+        let mut current = token;
+        while let Some(outer) = self.enclosing_token(current) {
             if seen.contains(&outer) {
                 return None;
             }
             seen.push(outer);
-            let outer_name = self.type_token_name(outer)?;
-            let mut next = String::from(outer_name.name);
-            if !prefix.is_empty() {
-                next.push('.');
-                next.push_str(&prefix);
-            }
-            prefix = next;
-            if !outer_name.namespace.is_empty() {
-                prefix = alloc::format!("{}.{}", outer_name.namespace, prefix);
-                break;
-            }
-            current = self.enclosing_token(outer);
+            let name = self.type_token_name(outer)?;
+            parents.push(name.name);
+            namespace = name.namespace;
+            current = outer;
         }
-        let namespace = if prefix.is_empty() {
-            String::from(own.namespace)
-        } else {
-            prefix
-        };
-        Some((namespace, String::from(own.name)))
+        parents.reverse();
+        Some((namespace, parents, own.name))
+    }
+
+    /// The dotted parent path and simple name used by member lookup. For
+    /// `Ns.Outer+Inner` this returns `("Ns.Outer", "Inner")`.
+    #[must_use]
+    pub fn type_token_full_name(&self, token: Token) -> Option<(String, String)> {
+        let (namespace, parents, name) = self.type_name_chain(token)?;
+        let mut path = String::from(namespace);
+        for outer in parents {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(outer);
+        }
+        Some((path, String::from(name)))
+    }
+
+    /// The reflection name of a definition or reference. A plus sign separates
+    /// nested types so that `Ns.Outer+Inner` and `Ns.Outer.Inner` are distinct
+    /// (ECMA-335 IV.5.5, System.Type.AssemblyQualifiedName).
+    #[must_use]
+    pub fn type_full_name(&self, token: Token) -> Option<String> {
+        let (namespace, parents, name) = self.type_name_chain(token)?;
+        let mut full = String::from(namespace);
+        if !namespace.is_empty() {
+            full.push('.');
+        }
+        for outer in parents {
+            full.push_str(outer);
+            full.push('+');
+        }
+        full.push_str(name);
+        Some(full)
     }
 
     /// The token of the type `token` is nested in, or `None` when it is top level. The enclosing
@@ -1587,15 +1638,13 @@ impl<'a> Assembly<'a> {
     /// A type that a build calls by its assembly as well ([`qualifier`](Self::qualifier)) has the tag of that whole name.
     #[must_use]
     pub fn exception_tag(&self, type_token: Token) -> u32 {
-        if let Some(assembly) = self.qualifier(type_token)
-            && let Some((namespace, name)) = self.type_token_full_name(type_token)
-        {
-            return exception_tag_for_name(&alloc::format!("{assembly}::{namespace}"), &name);
-        }
-        let Some(name) = self.type_token_name(type_token) else {
+        let Some(full) = self.type_full_name(type_token) else {
             return 0;
         };
-        exception_tag_for_name(name.namespace, name.name)
+        match self.qualifier(type_token) {
+            Some(assembly) => exception_tag_for_name("", &alloc::format!("{assembly}::{full}")),
+            None => exception_tag_for_name("", &full),
+        }
     }
 
     /// The AOT exception base-chain tag vector for `type_token` -- `[tag(T), tag(base(T)),

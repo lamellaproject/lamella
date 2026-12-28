@@ -16,6 +16,8 @@ use lamella_syntax::ast::{
     VariableDeclarator,
 };
 
+mod receiver_writes;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Variable {
     Local(u32),
@@ -33,6 +35,7 @@ struct Place {
 pub(super) struct Bindings {
     places: BTreeMap<Span, Place>,
     constants: BTreeMap<Span, bool>,
+    receiver_writes: BTreeMap<Span, receiver_writes::ReceiverWrite>,
 }
 
 impl Binder {
@@ -40,6 +43,7 @@ impl Binder {
     /// has the type and the selected member, but only the syntax has the
     /// position of the name. Overload resolution may visit it several times.
     pub(super) fn record_iterator_operand(&mut self, expr: &Expr, bound: &BoundExpr) {
+        self.record_receiver_write(expr, bound);
         if bound.ty == TypeSymbol::Special(SpecialType::Boolean)
             && let Some(Literal::Boolean(value)) = self.constant_value(bound)
             && let Some(iterator) = &mut self.iterator
@@ -712,10 +716,12 @@ impl Graph<'_> {
 
     fn expression(&mut self, expr: &Expr, next: usize) -> usize {
         use ExprKind as E;
+        let next = self.receiver_expression(expr, next);
         if let Some(place) = self.place(expr) {
             return self.step(Action::Read(place.clone()), next);
         }
         match &expr.kind {
+            E::Query(query) => self.expression(&query.expression, next),
             E::Assignment { operator, target, value } => {
                 self.assign(target, Some(value), *operator != AssignmentOperator::Assign, next)
             }
@@ -800,6 +806,7 @@ impl Graph<'_> {
     /// 12.3.3.22, Simple assignment expressions). A store through a property
     /// or an indexer still evaluates its receiver before that operand.
     fn assign(&mut self, target: &Expr, value: Option<&Expr>, read: bool, next: usize) -> usize {
+        if let Some(start) = self.receiver_assignment(target, value, read, next) { return start; }
         if let Some(place) = self.place(target).cloned() {
             let write = self.step(Action::Write(place.clone()), next);
             let rhs = value.map_or(write, |e| self.expression(e, write));
@@ -842,6 +849,7 @@ impl Graph<'_> {
                         MemberInitializerValue::Expression(value) => self.expression(value, next),
                         MemberInitializerValue::Nested(inner) => self.initializer(inner, next),
                     };
+                    if let Some(index) = &member.index { next = self.arguments(&index.arguments, next); }
                 }
             }
             Initializer::Collection(elements) => {

@@ -62,6 +62,28 @@ namespace Lamella.Hardware
         /// error instead of passing it on as a value.</remarks>
         public abstract int ReadValue(int channel);
 
+        internal const int Reading = 0;
+        internal const int Opening = 1;
+        internal const int Closing = 2;
+
+        /// <summary><see cref="ReadValue"/>, <see cref="OpenChannel"/> or <see cref="CloseChannel"/>, while every
+        /// other thread's use of the converter waits.</summary>
+        /// <param name="step"><see cref="Reading"/>, <see cref="Opening"/> or <see cref="Closing"/>.</param>
+        /// <param name="channel">The channel that is read, opened or closed.</param>
+        /// <returns>What <see cref="ReadValue"/> returned; 0 for the other two.</returns>
+        internal int Alone(int step, int channel)
+        {
+#if LAMELLA_SURFACE_THREADS
+            lock (this)
+#endif
+            {
+                if (step == Reading) return ReadValue(channel);
+                if (step == Opening) OpenChannel(channel);
+                else CloseChannel(channel);
+                return 0;
+            }
+        }
+
         public void Dispose()
         {
             Dispose(true);

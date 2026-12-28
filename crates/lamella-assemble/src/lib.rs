@@ -22,6 +22,7 @@ extern crate alloc;
 #[cfg(all(not(test), any(unix, windows)))]
 extern crate std;
 
+mod accessibility;
 pub mod awaitlower;
 pub mod compile;
 pub mod debug;

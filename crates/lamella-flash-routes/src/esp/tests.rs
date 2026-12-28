@@ -1,5 +1,5 @@
 use super::*;
-use lamella_esp_chip::{ESP32_S31, ESP32_S31_BOOT, ESP32_S31_JTAG_FLASH};
+use lamella_esp_chip::{ESP32_P4, ESP32_S31, ESP32_S31_BOOT, ESP32_S31_JTAG_FLASH};
 use lamella_esp_serial::{Command, md5_hex};
 use lamella_flash_backend::{flash, Allow, Verification, VerifyPolicy};
 use lamella_serial_port::UsbIdentity;
@@ -31,6 +31,10 @@ struct Rom {
     signals_after_end: usize,
     /// How many status bytes end each answer: four, as the ESP32-C6's ROM sends, or two.
     status_bytes: usize,
+    /// The chip the ROM is in, whose identity eFuses a register read reaches: the ESP32-C6, or another.
+    chip: &'static EspChip,
+    /// The word its revision is read from: v0.2 on the ESP32-C6.
+    revision_word: u32,
 }
 
 impl Rom {
@@ -44,6 +48,8 @@ impl Rom {
             gone_after_end: false,
             signals_after_end: 0,
             status_bytes: 4,
+            chip: &ESP32_C6,
+            revision_word: 2 << 18,
         }
     }
 
@@ -84,7 +90,8 @@ impl Port for Rom {
         let command = body[1];
         let words: Vec<u32> =
             body[8..].chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect();
-        let efuses = [(ESP32_C6.mac_low, 0x0143_DDC8), (ESP32_C6.mac_high, 0x0000_9CCC), (ESP32_C6.revision.register, 2 << 18)];
+        let chip = self.chip;
+        let efuses = [(chip.mac_low, 0x0143_DDC8), (chip.mac_high, 0x0000_9CCC), (chip.revision.register, self.revision_word)];
         let value: u32 = match command {
             READ_REG => efuses.iter().find(|(address, _)| words.first() == Some(address)).map_or(0, |(_, word)| *word),
             _ => 0,
@@ -161,6 +168,29 @@ fn a_chip_reading_another_mac_is_refused_before_anything_is_erased() {
         assert!(refused.contains(part), "{part}: {refused}");
     }
     assert!(!route.into_port().opcodes().contains(&BEGIN));
+}
+
+/// **A CHIP OF A REVISION THE CHIP TABLE DOES NOT DESCRIBE IS REFUSED BEFORE ANYTHING IS ERASED**: an
+/// ESP32-P4 of revision v1.3, which keeps its memory in another order than the row says, so that software
+/// made for the row's revisions does not start on it. The refusal names the chip's revision and the ones
+/// described. The same write to a chip of revision v3.2 is made, at flash offset `0x2000`.
+#[test]
+fn a_chip_of_a_revision_the_table_does_not_describe_is_refused_before_anything_is_erased() {
+    let image = [0x6F, 0, 0, 0];
+    let route_to = |revision_word: u32| {
+        let rom = Rom { chip: &ESP32_P4, revision_word, ..Rom::holding(&image) };
+        let facts = serial_route_facts(&ESP32_P4).unwrap();
+        EspRomSerial::new(rom, &ESP32_P4, facts, Connector::ChipUsbSerial, FlashParams::serial_nor(16 << 20), Some(ITS_MAC))
+    };
+    let mut older = route_to(0x13);
+    let refused = write(&mut older, &image, 0x2000).unwrap_err().to_string();
+    for part in ["ESP32-P4", "v1.3", "v3.0 to v3.99", "Nothing was erased."] {
+        assert!(refused.contains(part), "{part}: {refused}");
+    }
+    assert!(!older.into_port().opcodes().contains(&BEGIN), "no write is declared");
+    let mut described = route_to(0x32);
+    write(&mut described, &image, 0x2000).unwrap();
+    assert_eq!(described.into_port().request(BEGIN)[3], 0x2000);
 }
 
 /// **AN IMAGE IS WRITTEN COMPRESSED AT ITS FLASH OFFSET AND CHECKED BY THE ROM's DIGEST, AND THE

@@ -21,6 +21,10 @@ use crate::statement::{BoundDeclarator, BoundStmt, BoundStmtKind};
 use crate::symbols::TypeKind;
 use crate::types::TypeSymbol;
 
+mod result;
+mod self_assignment;
+mod source_names;
+
 /// A positional pattern gets each output type from the selected method
 /// (C# 8.0 proposal, Recursive Pattern Matching, Positional Pattern).
 /// Use a spelling that no source type or alias can capture.
@@ -53,14 +57,14 @@ fn piece(kind: BoundStmtKind, at: Span) -> BoundStmt {
 }
 
 /// What a deconstruction assigns to, once everything that its targets evaluate has been bound.
-enum Destination {
+pub(crate) enum Destination {
     /// A discard. Its element is evaluated and not kept; `int _` converts it first.
     Discard {
         /// The written type, or `None` where the discard takes the type of its element.
         ty: Option<TypeSymbol>,
         span: Span,
     },
-    /// A variable that the deconstruction declares and that is not in scope while the value is bound.
+    /// The binder reserves this name while binding the source and declares the local at its store.
     Declared {
         /// The written type, or `None` for `var`.
         ty: Option<TypeRef>,
@@ -108,6 +112,7 @@ struct ElementBinding {
     /// the original type arguments separate from conversion errors.
     untyped: bool,
     static_arguments: Vec<Diagnostic>,
+    names: source_names::SourceNames,
 }
 
 /// What an element's value can meet between its evaluation and its assignment.
@@ -137,7 +142,7 @@ enum Stage {
 /// A deconstructing assignment evaluates its targets, then its value with every conversion, and assigns last, each from
 /// left to right (ECMA-334 7th ed 12.21.2, Simple assignment). So `(a[i], i) = (i, a[i])` uses the old `i` throughout,
 /// and an exception in the value leaves every target as it was.
-struct Steps {
+struct Steps<'a> {
     /// Where the deconstruction is written. The position names its synthesized locals.
     span: Span,
     /// Where its value is written, which is where an error of a `Deconstruct` is reported.
@@ -157,9 +162,11 @@ struct Steps {
     /// Whether an assignment can change a local that it does not name: a setter runs code, and a pointer or a
     /// reference can point at a local.
     changes_unnamed_locals: bool,
+    /// When the caller needs a result, each leaf contributes its converted value.
+    leaves: Option<&'a mut Vec<BoundExpr>>,
 }
 
-impl Steps {
+impl Steps<'_> {
     fn new(span: Span, value_span: Span) -> Self {
         Steps {
             span,
@@ -171,6 +178,7 @@ impl Steps {
             stores: Vec::new(),
             assigned: BTreeSet::new(),
             changes_unnamed_locals: false,
+            leaves: None,
         }
     }
 
@@ -264,18 +272,14 @@ fn name_held_operands(expr: &mut BoundExpr, held: &[BoundExpr]) {
 }
 
 impl Binder {
-    /// Binds a DECONSTRUCTION STATEMENT, or `None` when `expr` is not one.
-    ///
-    /// **STATEMENT POSITION IS ITS OWN ENTRY POINT, THE WAY A NULL-CONDITIONAL ACCESS'S IS**, and
-    /// for a related reason: the declaring forms are not expressions at all (`CS8185`), and the
-    /// lowering wants to produce STATEMENTS -- a declaration per target -- rather than a value
-    /// that nothing reads.
+    /// Bind a deconstruction statement without constructing a tuple for the unused result.
+    /// Return `None` for any other expression.
     pub(crate) fn bind_deconstruction_statement(&mut self, expr: &Expr) -> Option<BoundStmtKind> {
         let ExprKind::Deconstruction { targets, value, .. } = &expr.kind else {
             return None;
         };
         let mut statements = Vec::new();
-        self.lower_deconstruction(targets, value, expr.span, &mut statements);
+        self.lower_deconstruction(targets, value, expr.span, &mut statements, None);
         if is_foreach_iteration(value) {
             self.mark_iteration_variables(targets);
         }
@@ -290,14 +294,13 @@ impl Binder {
             && statement == expr.span
     }
 
-    /// Binds a deconstruction that stands where an expression does and whose value nothing uses: an iterator of a `for`
-    /// statement, the body of a lambda that returns nothing, or a member's expression body. It assigns as a statement
-    /// does, but it may not declare a variable (`CS8185`). `None` when `expr` is not a deconstruction.
+    /// Check the targets before discarding the result in a `for` iterator, a lambda
+    /// that returns nothing or a member's expression body.
     pub(crate) fn bind_unused_deconstruction(&mut self, expr: &Expr) -> Option<BoundStmtKind> {
         let ExprKind::Deconstruction { var_span, targets, .. } = &expr.kind else {
             return None;
         };
-        if let Some(at) = first_declaration_span(targets, *var_span) {
+        if let Some(at) = self.forbidden_declaration(targets, *var_span) {
             self.report(Diagnostic::new(DiagnosticKind::DeclarationNotPermitted, at));
             return Some(BoundStmtKind::Expression(error_expr()));
         }
@@ -318,11 +321,7 @@ impl Binder {
         }
     }
 
-    /// Binds a deconstruction in VALUE position -- `M((a, b) = t)`, `var q = ((a, b) = t)`.
-    ///
-    ///
-    /// **THE RESULT TYPE IS THE TARGETS' TYPES, NOT THE VALUE'S**: `long a; int b;
-    /// ((a, b) = (40, 2))` is `(long, int)`, measured.
+    /// Binds a deconstruction whose result is used, as in `M((a, b) = t)`.
     pub(crate) fn bind_deconstruction_value(
         &mut self,
         var_span: Option<Span>,
@@ -330,28 +329,7 @@ impl Binder {
         value: &Expr,
         span: Span,
     ) -> BoundExpr {
-        if let Some(at) = first_declaration_span(targets, var_span) {
-            self.report(Diagnostic::new(DiagnosticKind::DeclarationNotPermitted, at));
-            return error_expr();
-        }
-        let mut statements = Vec::new();
-        let mark = self.diagnostic_count();
-        let types = self.lower_deconstruction(targets, value, span, &mut statements);
-        let ty = match types {
-            Some(types) if !self.errors_since(mark) => {
-                self.report(Diagnostic::new(
-                    DiagnosticKind::FeatureNotInThisBuild {
-                        feature: "deconstruction as a value".into(),
-                        permitted_by: self.language_version(),
-                        instead: None,
-                    },
-                    span,
-                ));
-                crate::bind::value_tuple(&types)
-            }
-            _ => TypeSymbol::Error,
-        };
-        Self::deconstruction_sequence(statements, BoundExpr { ty, ..error_expr() })
+        self.bind_assignment_result(var_span, targets, value, span)
     }
 
     /// Keeps each assignment visible to flow analysis, including assignments that recover
@@ -406,20 +384,29 @@ impl Binder {
         value: &Expr,
         span: Span,
         statements: &mut Vec<BoundStmt>,
+        leaves: Option<&mut Vec<BoundExpr>>,
     ) -> Option<Vec<TypeSymbol>> {
+        // Only statements and initializers need this version check. The expression
+        // and foreach binders check their own targets before lowering. Name lookup
+        // tells us whether a bare underscore names a variable.
         let from_loop = is_foreach_iteration(value);
-        if !from_loop && self.mixes_declarations_and_assignments(targets) {
+        if leaves.is_none() && !from_loop && self.mixes_declarations_and_assignments(targets) {
             self.gate_feature(Feature::MixedDeconstruction, Span::empty_at(span.start));
         }
+        // Declare typed locals early when flow analysis needs to see their
+        // assignments in the source. A foreach supplies a synthetic source.
         let declare_first = self.language_version() >= LanguageVersion::CSharp8 && !from_loop;
         let value = without_parentheses(value);
         let mut steps = Steps::new(span, value.span);
+        steps.leaves = leaves;
         let destinations = self.evaluate_targets(targets, declare_first, &mut steps);
+        self.push_declarations(&destinations, value.span);
         let types = if let Some(written) = tuple_elements(value, destinations.len()) {
             self.report_tuple_element_names(written);
-            let mut binding = ElementBinding::default();
+            let mut binding = self.source_binding(written);
             let elements = self.bind_elements(&destinations, written, &mut binding);
-            if binding.fails {
+            self.warn_self_assignments(targets, &destinations, &elements, &steps);
+            let types = if binding.fails {
                 self.recover_targets(destinations, 0, &mut steps);
                 None
             } else {
@@ -427,13 +414,15 @@ impl Binder {
                 let mut facts = ElementFacts::default();
                 self.survey(&elements, &mut facts);
                 Some(self.assign_elements(destinations, elements, &mut facts, &mut steps))
-            }
+            };
+            self.check_source_names(value, written, types, binding.names)
         } else if let Some(bound) = self.bind_value_to_take_apart(value) {
             self.assign_parts(destinations, bound, holder_name(span, ""), value.span, Stage::Elements, &mut steps)
         } else {
             self.recover_targets(destinations, 0, &mut steps);
             None
         };
+        self.pop_declarations();
         statements.extend(steps.into_statements());
         types
     }
@@ -520,11 +509,13 @@ impl Binder {
         BoundExpr { ty: self.lookup_local_type(name), kind: BoundExprKind::Local(name.into()) }
     }
 
-    /// Declares `name`, a `var` variable, with the type of `value`. `written` is the expression that `value` was bound
-    /// from, when the source has one, and can name the elements of a tuple.
-    fn declare_inferred(&mut self, name: &str, name_span: Span, written: Option<&Expr>, value: &BoundExpr) {
+    /// Declares `name`, a `var` variable, with the type of `value`. `target` is the whole target, with its `var` if it has
+    /// one of its own. `written` is the expression that `value` was bound from, when the source has one, and can name the
+    /// elements of a tuple.
+    fn declare_inferred(&mut self, name: &str, name_span: Span, target: Span, written: Option<&Expr>, value: &BoundExpr) {
         self.check_variable_name_available(name, name_span);
         self.declare_local(name, value.ty.clone());
+        self.gate_async_ref_struct(&value.ty, target);
         self.record_unavailable_tuple_names(name, written, Some(value));
         self.exempt_local_from_unused(name);
     }
@@ -873,8 +864,7 @@ impl Binder {
             && names.iter().all(|name| !steps.assigned.contains(name) && !self.names_by_reference(name))
     }
 
-    /// Binds each element of a tuple expression for its target. The elements are bound before any variable is declared
-    /// for them, so a name in them never means one of those.
+    /// Bind all the elements before inferring any of the new locals' types.
     fn bind_elements<'a>(
         &mut self,
         destinations: &[Destination],
@@ -992,7 +982,7 @@ impl Binder {
             ExprKind::Tuple { elements } if arity != Some(elements.len())
         );
         if !of_another_shape
-            && let Some(value) = self.bind_target_typed(written, ty)
+            && let Some(value) = self.bind_source_toward(written, ty, binding)
         {
             binding.untyped |= !Self::target_typed_element_has_type(&value, written);
             if let Some(error) = self.static_tuple_element_error(ty, written.span) {
@@ -1008,6 +998,7 @@ impl Binder {
         } else if let Some(error) = original {
             binding.static_arguments.push(error);
         }
+        binding.names.note_conversion(&value.ty, ty);
         if !self.fits_in_a_tuple(&value, written.span, index, count) {
             return error_expr();
         }
@@ -1135,7 +1126,8 @@ impl Binder {
         facts: &ElementFacts,
         steps: &mut Steps,
     ) -> TypeSymbol {
-        let at = written.span;
+        if steps.leaves.is_some() { return self.save_leaf(destination, value, Some(written), steps); }
+        let at = self.deconstruction_site(written.span, &value);
         match destination {
             Destination::Refused { target, ty, .. } => {
                 steps.stores.push(store(target, value, at));
@@ -1148,9 +1140,9 @@ impl Binder {
                 }
                 ty
             }
-            Destination::Declared { ty: None, name, name_span, .. } => {
+            Destination::Declared { ty: None, name, name_span, span } => {
                 let ty = value.ty.clone();
-                self.declare_inferred(&name, name_span, Some(written), &value);
+                self.declare_inferred(&name, name_span, span, Some(written), &value);
                 let initializer = if self.can_take_its_value_at_once(&name, facts) {
                     Some(value)
                 } else {
@@ -1227,8 +1219,11 @@ impl Binder {
         let (taken_apart, converted) = (steps.taken_apart.len(), steps.converted.len());
         let is_tuple = tuple_arity(&value.ty).is_some();
         let types = self.assign_parts(targets, value, holder_name(span, ""), at, Stage::Elements, steps);
-        // A tuple expression evaluates and converts one element before the next (ECMA-334 7th ed 10.2.13, Implicit
-        // tuple conversions).
+        // In C# 7 through 7.3, tuple conversion evaluates and converts each element from left to right
+        // (ECMA-334 7th ed 12.21.2, Simple assignment, and 10.2.13, Implicit tuple conversions).
+        // In `((a, b), c) = (First(), Second())`, this puts the call that returns the pair, `First()`,
+        // before the scalar call, `Second()`. From C# 8 we call `Second()` first and evaluate `First()`
+        // when we extract the pair. A call to `Deconstruct` stays in the extraction stage at every version.
         if is_tuple && self.language_version() < LanguageVersion::CSharp8 {
             steps.bring_forward(taken_apart, converted);
         }
@@ -1253,6 +1248,7 @@ impl Binder {
             kind => {
                 let stage = if tuple_arity(&source_ty).is_some() { Stage::TakenApart } else { stage };
                 let value = BoundExpr { kind, ty: value.ty };
+                let at = self.deconstruction_site(at, &value);
                 self.spill(holder.clone(), source_ty.clone(), value, at, steps.at(stage));
                 holder
             }
@@ -1279,6 +1275,7 @@ impl Binder {
     /// the local.
     fn assign_part(&mut self, destination: Destination, part: &Expr, steps: &mut Steps) -> TypeSymbol {
         let value = self.bind_expression(part);
+        if steps.saves_part(&destination) { return self.save_leaf(destination, value, None, steps); }
         let (target, span, is_new) = match destination {
             Destination::Discard { ty: None, .. } => return value.ty,
             Destination::Discard { ty: Some(ty), span } => {
@@ -1293,9 +1290,9 @@ impl Binder {
                 steps.stores.push(store(target, value, span));
                 return ty;
             }
-            Destination::Declared { ty: None, name, name_span, .. } => {
+            Destination::Declared { ty: None, name, name_span, span: whole } => {
                 let ty = value.ty.clone();
-                self.declare_inferred(&name, name_span, None, &value);
+                self.declare_inferred(&name, name_span, whole, None, &value);
                 steps.converted.push(piece(
                     BoundStmtKind::Local {
                         ty: ty.clone(),

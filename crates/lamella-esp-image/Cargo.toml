@@ -16,7 +16,7 @@ lamella-esp-chip = { path = "../lamella-esp-chip" }
 lamella-elf = { path = "../lamella-elf" }
 # The image's appended SHA-256: the tree's one hash.
 lamella-pe = { path = "../lamella-pe" }
-# Assembles our first stage's instructions, on a chip whose ROM has no direct boot.
+# Assembles our first stage's instructions, on a chip whose programs in place start through one.
 lamella-asm-riscv32 = { path = "../lamella-asm-riscv32" }
 
 [lints]

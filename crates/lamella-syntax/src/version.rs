@@ -823,11 +823,9 @@ pub enum Feature {
     ///
     ///
     RecordStructs,
-    /// A record that INHERITS -- `record D(int Y) : B(X)` -- C# 9.0, and gated separately from
-    /// [`Feature::Records`] because the members csc generates for it are not the ones it generates
-    /// for a base record.
-    ///
-    ///
+    /// A record can derive from another record (C# 9 proposal, Records,
+    /// Inheritance). The binder resolves the base types before choosing
+    /// which members to generate and which inherited members to override.
     RecordInheritance,
     /// An `init` accessor in place of a property or indexer `set` -- C# 9.0.
     ///
@@ -1096,10 +1094,8 @@ pub enum Feature {
     /// Extension GetEnumerator support for foreach loops). The enumerator pattern looks for an
     /// instance method only, so it refuses the extension by name.
     ExtensionGetEnumerator,
-    /// An extension method that answers a collection initializer's `Add` (ECMA-334 7th ed 12.8.16.4,
-    /// Collection initializers: each element is an invocation of `Add`, which an extension method
-    /// can answer). The initializer looks for an instance method only, so it refuses the extension
-    /// by name.
+    /// A collection initializer can call an extension method named `Add`
+    /// (ECMA-334 6th ed 11.7.15.4, Collection initializers).
     ExtensionCollectionAdd,
     /// An extension method that answers a `fixed` statement's `GetPinnableReference` (C# 7.3
     /// proposal, Pattern-based fixed statement). The pinnable pattern looks for an instance method
@@ -1126,6 +1122,46 @@ pub enum Feature {
     /// The binder checks it on the resource of a `using` statement, and on the collection of a
     /// `foreach` loop whose enumerator has the method.
     PatternBasedDisposal,
+    /// A bracketed target in an object initializer
+    /// (ECMA-334 6th ed 11.7.15.3, Object initializers).
+    IndexInitializer,
+    /// A query starts with a range variable and a source
+    /// (C# 3.0 spec 7.15, Query expressions).
+    QueryExpression,
+    /// A method can have separate defining and implementing declarations
+    /// (C# 3.0 spec 10.2.7, Partial methods).
+    PartialMethod,
+    /// An explicit accessibility modifier makes the implementation mandatory
+    /// (C# 9 proposal, Extending Partial Methods).
+    ExtendedPartialMethods,
+    /// An interface or delegate can declare variance on its type parameters
+    /// (C# 4.0 spec 13.1.3, Variant type parameter lists).
+    TypeVariance,
+    /// An async function can return a type with its own builder
+    /// (ECMA-334 7th ed 15.15.1, General).
+    CustomTaskType,
+    /// An attribute on an async method can select the builder for that method
+    /// (C# 10 proposal, AsyncMethodBuilder override).
+    AsyncMethodBuilderOverride,
+    /// A lambda with an explicit return type (C# 10 proposal, Lambda improvements).
+    LambdaReturnType,
+    /// A lambda that declares a reference return (C# 10 proposal, Lambda improvements).
+    RefLambdaReturnType,
+    /// An instance field can supply a record position (C# 10 proposal,
+    /// Record structs, Allow user-defined positional members to be fields).
+    PositionalRecordFields,
+    /// Check the version of a sealed ToString override on a record class
+    /// that permits derived classes.
+    SealedRecordToString,
+    /// A foreach variable can refer to the current element by `ref` or `ref readonly`
+    /// (ECMA-334 7th ed 13.9.5, The foreach statement).
+    RefForeachIterationVariables,
+    /// A conditional can select a variable by reference
+    /// (ECMA-334 7th ed 12.18, Conditional operator).
+    RefConditional,
+    /// A for initializer can declare reference variables
+    /// (ECMA-334 7th ed 13.9.4, The for statement).
+    RefForLoopVariables,
 }
 
 impl Feature {
@@ -1153,6 +1189,8 @@ impl Feature {
             Feature::ObjectInitializer | Feature::CollectionInitializer => true,
             Feature::ImplicitlyTypedLocalVariable => true,
             Feature::Generics => true,
+            // The binder checks RecordInheritance only if the base list
+            // names a record. A list of interfaces needs no such check.
             Feature::Records => true,
 
             Feature::DefaultOperator => true,
@@ -1203,8 +1241,8 @@ impl Feature {
             Feature::MethodGroupConversion => true,
             Feature::SwitchOnBool => true,
             Feature::AnonymousObjectCreation => true,
+            Feature::RecordInheritance => true,
             Feature::RecordStructs
-            | Feature::RecordInheritance
             | Feature::DefaultInterfaceImplementation
             | Feature::ParameterlessStructConstructor
             | Feature::StaticAbstractMembersInInterfaces
@@ -1217,12 +1255,12 @@ impl Feature {
             Feature::TargetTypedNew => true,
             Feature::AsyncFunction => true,
             Feature::PartialTypes => true,
-            Feature::AsyncMain => false,
+            Feature::AsyncMain => true,
             Feature::DefaultLiteral => true,
             Feature::AsyncTaskOfT => true,
             Feature::AsyncGenericMethod
-            | Feature::AwaitInCatchOrFinally
-            | Feature::CallerInfoAttribute => false,
+            | Feature::AwaitInCatchOrFinally => false,
+            Feature::CallerInfoAttribute => true,
             Feature::LambdaCapturingThis => true,
             Feature::LambdaCapturingLocals => true,
             Feature::LambdaCapturingNestedScope => true,
@@ -1242,8 +1280,8 @@ impl Feature {
             Feature::GenericLocalFunction
             | Feature::LocalFunctionInGenericScope
             | Feature::ExternLocalFunction
-            | Feature::LocalFunctionAttributes
-            | Feature::ReadOnlyRefLocalFunction => false,
+            | Feature::LocalFunctionAttributes => false,
+            Feature::ReadOnlyRefLocalFunction => true,
             Feature::TypeParameterAttributes => true,
             Feature::LocalFunctionDelegateNestedCapture => true,
             Feature::MixedDeconstruction => true,
@@ -1269,8 +1307,8 @@ impl Feature {
             Feature::RefExtensionMethods => true,
             Feature::ExtensionGetAwaiter => false,
             Feature::ExtensionGetEnumerator => false,
-            Feature::ExtensionCollectionAdd => false,
-            Feature::ExtensionGetPinnableReference => false,
+            Feature::ExtensionCollectionAdd => true,
+            Feature::ExtensionGetPinnableReference => true,
             Feature::FixedSizeBuffers => true,
             Feature::IndexingMovableFixedBuffers => true,
             Feature::WithExpression => true,
@@ -1278,6 +1316,20 @@ impl Feature {
             Feature::RefExtensionDeconstruct => false,
             Feature::ExternAlias => true,
             Feature::PatternBasedDisposal => true,
+            Feature::IndexInitializer => true,
+            Feature::QueryExpression => true,
+            Feature::PartialMethod => true,
+            Feature::ExtendedPartialMethods => true,
+            Feature::TypeVariance => true,
+            Feature::CustomTaskType => true,
+            Feature::AsyncMethodBuilderOverride => false,
+            Feature::LambdaReturnType => true,
+            Feature::RefLambdaReturnType => false,
+            Feature::PositionalRecordFields => true,
+            Feature::SealedRecordToString => true,
+            Feature::RefForeachIterationVariables => true,
+            Feature::RefConditional => true,
+            Feature::RefForLoopVariables => true,
         }
     }
 
@@ -1293,7 +1345,7 @@ impl Feature {
     /// Two things keep this honest and they are both compiler-enforced, not remembered: the
     /// exhaustive `match` in `every_feature_is_in_all` fails to compile when a variant is added,
     /// and the length assertion beside it fails until the variant is added HERE too.
-    pub const ALL: [Feature; 137] = [
+    pub const ALL: [Feature; 151] = [
         Feature::Generics,
         Feature::StaticClasses,
         Feature::AnonymousMethods,
@@ -1431,6 +1483,20 @@ impl Feature {
         Feature::RefExtensionDeconstruct,
         Feature::ExternAlias,
         Feature::PatternBasedDisposal,
+        Feature::IndexInitializer,
+        Feature::QueryExpression,
+        Feature::PartialMethod,
+        Feature::ExtendedPartialMethods,
+        Feature::TypeVariance,
+        Feature::CustomTaskType,
+        Feature::AsyncMethodBuilderOverride,
+        Feature::LambdaReturnType,
+        Feature::RefLambdaReturnType,
+        Feature::PositionalRecordFields,
+        Feature::SealedRecordToString,
+        Feature::RefForeachIterationVariables,
+        Feature::RefConditional,
+        Feature::RefForLoopVariables,
     ];
 
     /// The first language version in which this feature is available.
@@ -1565,6 +1631,20 @@ impl Feature {
             Feature::RefExtensionDeconstruct => LanguageVersion::CSharp7_2,
             Feature::ExternAlias => LanguageVersion::CSharp2,
             Feature::PatternBasedDisposal => LanguageVersion::CSharp8,
+            Feature::IndexInitializer => LanguageVersion::CSharp6,
+            Feature::QueryExpression => LanguageVersion::CSharp3,
+            Feature::PartialMethod => LanguageVersion::CSharp3,
+            Feature::ExtendedPartialMethods => LanguageVersion::CSharp9,
+            Feature::TypeVariance => LanguageVersion::CSharp4,
+            Feature::CustomTaskType => LanguageVersion::CSharp7,
+            Feature::AsyncMethodBuilderOverride => LanguageVersion::CSharp10,
+            Feature::LambdaReturnType => LanguageVersion::CSharp10,
+            Feature::RefLambdaReturnType => LanguageVersion::CSharp10,
+            Feature::PositionalRecordFields => LanguageVersion::CSharp10,
+            Feature::SealedRecordToString => LanguageVersion::CSharp10,
+            Feature::RefForeachIterationVariables => LanguageVersion::CSharp7_3,
+            Feature::RefConditional => LanguageVersion::CSharp7_2,
+            Feature::RefForLoopVariables => LanguageVersion::CSharp7_3,
         }
     }
 
@@ -1722,6 +1802,20 @@ impl Feature {
             Feature::RefExtensionDeconstruct => "extension Deconstruct with a ref receiver",
             Feature::ExternAlias => "extern alias",
             Feature::PatternBasedDisposal => "pattern-based disposal",
+            Feature::IndexInitializer => "dictionary initializer",
+            Feature::QueryExpression => "query expression",
+            Feature::PartialMethod => "partial method",
+            Feature::ExtendedPartialMethods => "extended partial methods",
+            Feature::TypeVariance => "type variance",
+            Feature::CustomTaskType => "custom task type",
+            Feature::AsyncMethodBuilderOverride => "async method builder override",
+            Feature::LambdaReturnType => "lambda return type",
+            Feature::RefLambdaReturnType => "lambda return type",
+            Feature::PositionalRecordFields => "positional fields in records",
+            Feature::SealedRecordToString => "sealed ToString in record",
+            Feature::RefForeachIterationVariables => "ref foreach iteration variables",
+            Feature::RefConditional => "ref conditional expression",
+            Feature::RefForLoopVariables => "ref for-loop variables",
         }
     }
 
@@ -1733,9 +1827,9 @@ impl Feature {
         match self {
             Feature::WithExpression => "with expression",
             Feature::PatternCaseLabel => "patterns in case labels",
-            Feature::RecordInheritance => "records with a base list",
             Feature::LambdaArgument => "lambda expression as an argument",
             Feature::InterfaceConstraintMember => "member access through an interface constraint",
+            Feature::RefLambdaReturnType => "lambda with a ref return type",
             _ => self.description(),
         }
     }
@@ -2103,11 +2197,25 @@ mod tests {
                 Feature::RefExtensionDeconstruct => {}
                 Feature::ExternAlias => {}
                 Feature::PatternBasedDisposal => {}
+                Feature::IndexInitializer => {}
+                Feature::QueryExpression => {}
+                Feature::PartialMethod => {}
+                Feature::ExtendedPartialMethods => {}
+                Feature::TypeVariance => {}
+                Feature::CustomTaskType => {}
+                Feature::AsyncMethodBuilderOverride => {}
+                Feature::LambdaReturnType => {}
+                Feature::RefLambdaReturnType => {}
+                Feature::PositionalRecordFields => {}
+                Feature::SealedRecordToString => {}
+                Feature::RefForeachIterationVariables => {}
+                Feature::RefConditional => {}
+                Feature::RefForLoopVariables => {}
             }
         }
         assert_eq!(
             Feature::ALL.len(),
-            137,
+            151,
             "a Feature variant was added without being added to Feature::ALL"
         );
     }
@@ -2356,13 +2464,13 @@ mod tests {
     /// permit a construct never reaches the question of whether it was built.
     #[test]
     fn the_version_bit_is_asked_first() {
-        assert!(!Feature::RecordInheritance.is_implemented());
+        assert!(!Feature::RefFields.is_implemented());
         assert!(matches!(
-            Feature::RecordInheritance.gate_against(LanguageVersion::CSharp1),
-            Some(FeatureGate::RequiresLaterVersion { required: "9.0", .. })
+            Feature::RefFields.gate_against(LanguageVersion::CSharp1),
+            Some(FeatureGate::RequiresLaterVersion { required: "11.0", .. })
         ));
         assert!(matches!(
-            Feature::RecordInheritance.gate_against(LanguageVersion::CSharp9),
+            Feature::RefFields.gate_against(LanguageVersion::CSharp11),
             Some(FeatureGate::NotInThisBuild { .. })
         ));
     }
@@ -2387,13 +2495,7 @@ mod tests {
             })
         );
         assert_eq!(Feature::PatternCaseLabel.gate_against(LanguageVersion::CSharp7), None);
-        assert!(matches!(
-            Feature::RecordInheritance.gate_against(LanguageVersion::CSharp9),
-            Some(FeatureGate::NotInThisBuild {
-                feature: "records with a base list",
-                ..
-            })
-        ));
+        assert_eq!(Feature::RecordInheritance.gate_against(LanguageVersion::CSharp9), None);
         assert!(matches!(
             Feature::AsyncStreams.gate_against(LanguageVersion::CSharp11),
             Some(FeatureGate::NotInThisBuild { feature: "async streams", .. })

@@ -1,5 +1,5 @@
-//! The first stage: the instructions of a small image that the ROM loads into RAM on a chip whose
-//! ROM has no direct boot, and that starts a program in place from the flash, as a direct boot does.
+//! The first stage: the instructions of a small image that the ROM loads into RAM, and that starts a
+//! program in place from the flash, as a ROM's direct boot does.
 //!
 //! The first stage turns interrupts off, and goes on only if the MMU's pages are the size its map is
 //! written for. It writes every entry of the MMU: each page of the board's flash maps at the window's

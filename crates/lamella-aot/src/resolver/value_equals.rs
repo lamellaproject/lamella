@@ -71,7 +71,7 @@ impl<'a> MetadataResolver<'a> {
             .find(|a| a.is_core_library())?;
         let object = core.find_type("System", "Object")?;
         let key = param_key(core, 0, &[SigType::Object]);
-        let slot = reference_vtable_slots(self.references(), core, object)
+        let slot = reference_vtable_slots(self.references(), &self.mono, core, object)
             .iter()
             .position(|slot| slot.name == Some("Equals") && slot.key == key)?;
         Some((self.equality_handle(core, object.token())?, slot as u32))

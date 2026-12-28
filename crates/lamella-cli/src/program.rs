@@ -5,11 +5,13 @@ use crate::ending::Ended;
 use crate::folders::{Folders, REF_DIR, RUNTIME_SUPPORT_DIR};
 use lamella_catalog::{self as catalog, BOARD_PYTHON};
 use lamella_bsp_gen::fit::{fit, fit_program_store};
-use lamella_wire_host::debug::reason;
+use lamella_wire_host::OutputChunk;
+use lamella_wire_host::debug::{output, reason};
 use lamella_wire_host::engine::{
     LcscCompiler, LoopbackLink, ReplError, install_host_clock,
 };
 use lamella_js_frontend::interpreter::{Completion, Interpreter};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -373,25 +375,15 @@ fn run_csharp_on_target(_path: &Path, _target: &str, _folders: &Folders) -> Ende
 /// declares no `--unsafe` at all.
 fn run_csharp(path: &Path, source: &str, program_args: &[String], folders: &Folders) -> Ended {
     match compile_csharp_assembly_with_corlib(path, source, false, &[], None, "run", folders) {
-        Ok((assembly, corlib)) => report(run_here(corlib, &assembly, program_args)),
+        Ok((assembly, corlib)) => report(corlib, &assembly, program_args),
         Err(text) => refuse_diagnostics(&text),
     }
 }
 
-/// A program's run on this machine: what it wrote to each stream, and how it ended.
-#[derive(Debug)]
-pub(crate) struct HostRun {
-    /// What the program wrote to its standard output.
-    stdout: String,
-    /// What it wrote to its standard error, with the runner's report of how it failed, if it
-    /// did, at the end.
-    stderr: String,
-    /// How it ended.
-    ended: Ended,
-}
-
 /// Runs a compiled program on this machine against `corlib`, the one it was bound against, with
-/// `program_args` as the program's own arguments, which a `Main(string[] args)` receives.
+/// `program_args` as the program's own arguments, which a `Main(string[] args)` receives. What the
+/// program writes goes to `out` as it writes it, and the report of an exception nothing caught to
+/// `err`.
 ///
 /// **THE STOP SAYS HOW IT ENDED, AND THE CODE ALONE CANNOT.** An exception nothing caught ends a
 /// run with a code a program could return itself, 134, so the stop's reason says which it was; the
@@ -403,16 +395,46 @@ pub(crate) fn run_here(
     corlib: Vec<u8>,
     assembly: &[u8],
     program_args: &[String],
-) -> Result<HostRun, ReplError> {
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Ended, ReplError> {
     let mut link =
         LoopbackLink::new(corlib, install_host_clock).with_program_args(program_args.to_vec());
-    let run = link.run_collected(1, assembly).map_err(ReplError::Transport)?;
-    let ended = match (run.stop_reason(), run.exit_value()) {
+    let mut open_error_line = false;
+    let run = link
+        .run_shown(1, assembly, &mut |chunk| {
+            if chunk.stream == output::STDERR {
+                open_error_line = !chunk.ends_a_line();
+            }
+            show(chunk, out, err);
+        })
+        .map_err(ReplError::Transport)?;
+    if open_error_line && run.stop_reason() == Some(reason::TRAP) {
+        write_now(err, "\n");
+    }
+    Ok(match (run.stop_reason(), run.exit_value()) {
         (Some(reason::DONE), Some(code)) => Ended::Program(code),
         (Some(reason::TRAP), Some(code)) => Ended::Stopped(code),
         _ => Ended::Failed,
-    };
-    Ok(HostRun { stdout: run.stdout, stderr: run.stderr, ended })
+    })
+}
+
+/// Writes one piece of a program's output to the stream it belongs to, and out of its buffer at once, so that a
+/// program that waits, or that is stopped, has shown what it wrote. Nothing is added to it, not even an end for a
+/// line that is still open when the other stream writes, as `dotnet run` adds none.
+fn show(chunk: OutputChunk<'_>, out: &mut dyn Write, err: &mut dyn Write) {
+    match chunk.stream {
+        output::DEBUG => {}
+        output::STDERR => write_now(err, chunk.text),
+        _ => write_now(out, chunk.text),
+    }
+}
+
+/// Writes `text` and flushes. A writer that refuses it, such as a pipe whose reader has gone, has nowhere else to put it,
+/// and the program goes on, as .NET's console and CPython's let one go on.
+fn write_now(writer: &mut dyn Write, text: &str) {
+    let _ = writer.write_all(text.as_bytes());
+    let _ = writer.flush();
 }
 
 /// The compiler's diagnostics, and a word on the one a reader of this verb meets most.
@@ -442,8 +464,8 @@ fn refuse_diagnostics(text: &str) -> Ended {
 /// class library alone, so a name that resolves into a library of the project's own would load with
 /// nothing to resolve to -- a failure that would point at the program rather than at this verb.
 fn run_project(path: &Path, program_args: &[String], folders: &Folders) -> Ended {
-    match project_run(path, program_args, folders) {
-        Ok(run) => report(run),
+    match project_assembly(path, folders) {
+        Ok((assembly, corlib)) => report(corlib, &assembly, program_args),
         Err(refusal) => {
             crate::own_lines::full_failure(&mut std::io::stderr(), &refusal);
             Ended::Failed
@@ -451,25 +473,20 @@ fn run_project(path: &Path, program_args: &[String], folders: &Folders) -> Ended
     }
 }
 
-/// Compiles the project at `path` and runs it on this machine, or says why it will not -- the half
-/// of [`run_project`] that decides, kept apart from the half that prints.
+/// Compiles the project at `path` for this machine, to its assembly and the corlib it was bound against, or says why it
+/// will not.
 ///
 /// # Errors
 /// A project that cannot be read or compiled, a class library, or a project naming libraries of its
 /// own, each with the sentence that says so.
-fn project_run(
-    path: &Path,
-    program_args: &[String],
-    folders: &Folders,
-) -> Result<Result<HostRun, ReplError>, String> {
+fn project_assembly(path: &Path, folders: &Folders) -> Result<(Vec<u8>, Vec<u8>), String> {
     let project = program_project(
         path,
         "run",
         "This verb runs a program on this machine",
         &format!("lamella build {} --board <board> --format <format>", path.display()),
     )?;
-    let (assembly, corlib) = compile_project_assembly(&project, &[], None, "run", folders)?;
-    Ok(run_here(corlib, &assembly, program_args))
+    compile_project_assembly(&project, &[], None, "run", folders)
 }
 
 /// The C# project at `path`, read as a program, or why it is not one: a class library has no entry
@@ -525,44 +542,43 @@ pub(crate) fn program_project(
     Ok(project)
 }
 
-/// What `run` shows for a C# program, however it was compiled, and how it ends.
+/// Runs a compiled program on this machine ([`run_here`]) with this process's own streams, and ends as it ended.
 ///
-/// **ONE REPORTER FOR BOTH ROUTES**, so a source file and a project that run the same program are
-/// reported the same way rather than by two copies that drift.
-pub(crate) fn report(run: Result<HostRun, ReplError>) -> Ended {
-    match run {
-        Ok(run) => print_host_run(&run, &mut std::io::stdout(), &mut std::io::stderr()),
+/// Nothing of this tool's is added to a program's own ending, whatever its code, as `dotnet run`,
+/// `python` and `node` add nothing: the code itself is the answer, and an exception's report is
+/// already on standard error.
+pub(crate) fn report(corlib: Vec<u8>, assembly: &[u8], program_args: &[String]) -> Ended {
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    match run_here(corlib, assembly, program_args, &mut out, &mut err) {
+        Ok(ended) => say_a_lost_ending(ended, &mut err),
         Err(error) => {
-            crate::own_lines::full_failure(&mut std::io::stderr(), &error.to_string());
+            crate::own_lines::full_failure(&mut err, &error.to_string());
             Ended::Failed
         }
     }
 }
 
-/// Prints a run on this machine -- what the program wrote to each stream, on that stream -- and
-/// ends as it ended.
-///
-/// Nothing of this tool's is added to a program's own ending, whatever its code, as `dotnet run`,
-/// `python` and `node` add nothing: the code itself is the answer, and an exception's report is
-/// already on standard error.
-fn print_host_run(run: &HostRun, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> Ended {
-    let _ = write!(out, "{}", run.stdout);
-    let _ = out.flush();
-    let _ = write!(err, "{}", run.stderr);
-    if run.ended == Ended::Failed {
+/// `ended`, after a sentence to `err` where the program did not end by itself.
+fn say_a_lost_ending(ended: Ended, err: &mut dyn Write) -> Ended {
+    if ended == Ended::Failed {
         crate::own_lines::fail(
             err,
             "The run ended without the program's exit code, so how the program ended is not known."
         );
     }
-    run.ended
+    ended
 }
 
 /// Compile a Python program and run it on the host interpreter, optionally against a board's
 /// generated `board` module.
 fn run_python(path: &Path, source: &str, board: Option<&str>) -> Ended {
-    match python_run(path, source, board) {
-        Ok(run) => print_host_run(&run, &mut std::io::stdout(), &mut std::io::stderr()),
+    let consoles: (Console, Console) =
+        (|text| write_now(&mut std::io::stdout(), text), |text| write_now(&mut std::io::stderr(), text));
+    match python_run(path, source, board, Some(consoles)) {
+        Ok(run) => {
+            write_now(&mut std::io::stderr(), &run.stderr);
+            run.ended
+        }
         Err(error) => {
             crate::own_lines::full_failure(&mut std::io::stderr(), &error);
             Ended::Failed
@@ -570,14 +586,40 @@ fn run_python(path: &Path, source: &str, board: Option<&str>) -> Ended {
     }
 }
 
-/// A Python program's run on this machine: what it wrote to each stream, and how it ended.
+/// Where a Python program's text goes the moment that the program writes it.
+type Console = fn(&str);
+
+/// A Python program's run on this machine: what it left on each stream, and how it ended.
+#[derive(Debug)]
+struct PythonRun {
+    /// What the program wrote to its standard output, unless a console took it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "a run of this tool has consoles, which leave it empty"))]
+    stdout: String,
+    /// What it wrote to its standard error, unless a console took it, and then what is said of how it ended, if
+    /// anything is.
+    stderr: String,
+    /// How it ended.
+    ended: Ended,
+}
+
+/// Runs a Python program on this machine. With `consoles`, what the program writes to its standard output and to its
+/// standard error goes to them as it writes it; without them it comes back in the answer.
 ///
 /// # Errors
 /// A program that does not compile.
-fn python_run(path: &Path, source: &str, board: Option<&str>) -> Result<HostRun, String> {
+fn python_run(
+    path: &Path,
+    source: &str,
+    board: Option<&str>,
+    consoles: Option<(Console, Console)>,
+) -> Result<PythonRun, String> {
     let bundle = compile_python(path, source, None, board)?;
     let mut model = lamella_py_runtime::ObjectModel::new(Vec::new(), 16 * 1024 * 1024);
     model.set_clock(host_wall_ns, host_monotonic_ns, host_sleep_ns);
+    if let Some((out, err)) = consoles {
+        model.set_console(out);
+        model.set_error_console(err);
+    }
     let outcome = lamella_py_runtime::run_bundle(bundle, &mut model);
     let (ended, said) = match outcome {
         Ok(_) => (Ended::Program(0), String::new()),
@@ -585,7 +627,7 @@ fn python_run(path: &Path, source: &str, board: Option<&str>) -> Result<HostRun,
     };
     let stdout = model.take_stdout();
     let stderr = model.take_stderr() + &said;
-    Ok(HostRun { stdout, stderr, ended })
+    Ok(PythonRun { stdout, stderr, ended })
 }
 
 /// How a Python program a trap stopped ended, and what is said about it on standard error.
@@ -741,10 +783,6 @@ fn refuse_directive(directive: &lamella_syntax::lexer::FileDirective) -> Result<
 /// addresses, so what it answers is whether a program names a board's facts correctly, and never
 /// what the hardware would do. **That is a check wearing a run-shaped verb, which is why it is not
 /// one of `run`'s modes.**
-///
-/// **IT PRINTS NOTHING FOR A PROGRAM THAT DOES NOT TERMINATE**, which is most device programs:
-/// output is buffered in the object model and flushed after the program returns, so a `while True:`
-/// loop interrupted at the keyboard loses everything it printed.
 pub fn board_module_run_command(args: &[String]) -> ExitCode {
     eprintln!(
         "lamella board-module-run: DEPRECATED and internal. It runs the program on this machine \
@@ -2341,12 +2379,11 @@ mod tests {
         let screen = Screen(Rc::new(RefCell::new(Vec::new())));
         let mut out = LineWriter::new(screen.clone());
         let mut err = screen.clone();
-        let run = HostRun {
-            stdout: "hello, with no newline".to_owned(),
-            stderr: "TRAP: unhandled exception: System.Exception: boom\n".to_owned(),
-            ended: Ended::Stopped(134),
-        };
-        assert_eq!(print_host_run(&run, &mut out, &mut err), Ended::Stopped(134));
+        for (stream, text) in
+            [(output::STDOUT, "hello, with no newline"), (output::DEBUG, "for a debugger"), (output::STDERR, "TRAP: unhandled exception: System.Exception: boom\n")]
+        {
+            show(OutputChunk { stream, flags: 0, text }, &mut out, &mut err);
+        }
         drop(out);
 
         let shown = String::from_utf8(screen.0.borrow().clone()).expect("text");
@@ -2357,16 +2394,14 @@ mod tests {
     /// one says so, as this tool's failure.
     #[test]
     fn a_programs_own_ending_is_not_annotated_and_a_lost_one_is_said() {
-        let printed = |ended: Ended| {
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let run = HostRun { stdout: "out\n".to_owned(), stderr: String::new(), ended };
-            let returned = print_host_run(&run, &mut out, &mut err);
-            (returned, String::from_utf8(out).expect("text"), String::from_utf8(err).expect("text"))
+        let said = |ended: Ended| {
+            let mut err = Vec::new();
+            (say_a_lost_ending(ended, &mut err), String::from_utf8(err).expect("text"))
         };
         for code in [0, 3, 70, -1] {
-            assert_eq!(printed(Ended::Program(code)), (Ended::Program(code), "out\n".to_owned(), String::new()));
+            assert_eq!(said(Ended::Program(code)), (Ended::Program(code), String::new()));
         }
-        let (ended, _, err) = printed(Ended::Failed);
+        let (ended, err) = said(Ended::Failed);
         assert_eq!(ended, Ended::Failed);
         assert!(err.starts_with("The run ended without the program's exit code"), "{err}");
     }
@@ -2427,8 +2462,8 @@ mod tests {
     }
 
     /// A Python program run on this machine from `source`.
-    fn python(source: &str) -> HostRun {
-        python_run(Path::new("program.py"), source, None).expect("compiles")
+    fn python(source: &str) -> PythonRun {
+        python_run(Path::new("program.py"), source, None, None).expect("compiles")
     }
 
     /// **`sys.exit` GIVES ITS CODE BACK AS PYTHON DOES**: none or `None` is 0, an integer is

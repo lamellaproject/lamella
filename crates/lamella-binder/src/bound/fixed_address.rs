@@ -286,7 +286,7 @@ impl Binder {
             }
             return init;
         }
-        self.lower_pattern_pin(init, target, syntax.span, error_span)
+        self.lower_pattern_pin(init, target, syntax, error_span)
     }
 
     /// A pinned element has to be unmanaged, which a constructed struct is from C# 8.0 on (C# 8.0 proposal,
@@ -298,16 +298,20 @@ impl Binder {
     }
 
     fn lower_pattern_pin(
-        &mut self, init: BoundExpr, target: &TypeSymbol, span: Span, error_span: Span,
+        &mut self, mut init: BoundExpr, target: &TypeSymbol, syntax: &Expr, error_span: Span,
     ) -> BoundExpr {
+        let span = syntax.span;
         let before = self.diagnostics.len();
-        let method = self.pinnable_method(&init.ty, span);
-        let extension = matches!(method, Err(PinFailure::NoApplicableMethod))
-            && self.extension_answers(&init, "GetPinnableReference", span);
-        if self.language_version < LanguageVersion::CSharp7_3 || extension {
+        let method = match self.pinnable_method(&init.ty, span) {
+            Ok(method) => Some(method),
+            Err(failure) => self.select_pin_if_needed(
+                &mut init, syntax, before, matches!(failure, PinFailure::InvalidCall),
+            ),
+        };
+        if self.language_version < LanguageVersion::CSharp7_3 {
             self.diagnostics.truncate(before);
         }
-        if let Ok(method) = method {
+        if let Some(method) = method {
             self.gate_feature(Feature::ExtensibleFixedStatement, span);
             let TypeSymbol::ByRef(element) = &method.return_type else { unreachable!() };
             if self.managed_kind(element) == super::ManagedKind::Managed {
@@ -326,22 +330,12 @@ impl Binder {
             }
             return self.pinnable_address(init, method, pointer, span);
         }
-        if extension {
-            if self.language_version < LanguageVersion::CSharp7_3 {
-                self.gate_feature(Feature::ExtensibleFixedStatement, span);
-            } else {
-                self.gate_feature(Feature::ExtensionGetPinnableReference, span);
-            }
-        } else if self.language_version < LanguageVersion::CSharp8
+        if self.language_version < LanguageVersion::CSharp8
             || !self.diagnostics.iter().any(|d| {
                 span.start <= d.span.start && d.span.end <= span.end
                     && matches!(d.kind, DiagnosticKind::MoveableVariableAddress)
             })
         {
-            // The call of an extension method that does not suit fails with its own error as well.
-            if self.language_version >= LanguageVersion::CSharp7_3 {
-                self.report_unsuitable_extension(&init, "GetPinnableReference", span, span);
-            }
             self.report(Diagnostic::new(DiagnosticKind::NotFixable, error_span));
         }
         init
@@ -486,6 +480,7 @@ impl Binder {
         use alloc::boxed::Box;
         use lamella_syntax::ast::Literal;
 
+        if method.is_static { return self.static_pin_address(receiver, method, pointer, span); }
         let mut spilled = Vec::new();
         let mut receiver = receiver;
         let usage = self.receiver_use(&receiver, || self.readonly_method(&method).receiver);

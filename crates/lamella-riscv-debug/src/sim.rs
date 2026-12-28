@@ -255,6 +255,8 @@ pub struct Model {
     pub memory_commands: u32,
     /// Every value written to `tdata1`.
     pub tdata1_writes: Vec<u32>,
+    /// The address of each breakpoint that halted the hart, in order.
+    pub breakpoints: Vec<u32>,
     /// The privilege level a step leaves the hart in, as stepping over `mret` would.
     pub step_prv: Option<u32>,
     /// Whether a resume runs the hart to the first armed breakpoint, wherever it is.
@@ -353,6 +355,7 @@ impl Model {
             exceptions: 0,
             memory_commands: 0,
             tdata1_writes: Vec::new(),
+            breakpoints: Vec::new(),
             step_prv: None,
             runs_to_breakpoints: false,
             callee: None,
@@ -1005,6 +1008,7 @@ impl Model {
 
     fn fire(&mut self, index: usize) {
         self.tdata1[index] |= if self.tdata1[index] >> 28 == 6 { 1 << 22 } else { 1 << 20 };
+        self.breakpoints.push(self.tdata2[index]);
         self.halt(2);
     }
 

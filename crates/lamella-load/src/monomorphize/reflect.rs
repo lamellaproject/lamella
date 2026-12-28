@@ -94,6 +94,11 @@ impl ReflectedTypes<'_, '_> {
             return;
         };
         let fresh = !(entry.made && module.reflect_type(handle).is_some());
+        let definition = asm_key(source.asm, type_def.token().0);
+        let is_enum = module.is_enum_by_handle(definition);
+        if fresh && is_enum {
+            module.copy_enum(definition, handle);
+        }
         if fresh {
             let base = module.type_base(entry.type_id);
             let base_handle = base.and_then(|base| self.handle_of_type(module, base)).unwrap_or(0);
@@ -102,7 +107,7 @@ impl ReflectedTypes<'_, '_> {
                 ReflectType {
                     namespace: type_def.name().map_or(String::new(), |name| String::from(name.namespace)),
                     full_name: self.instantiations[*index].name.clone(),
-                    is_enum: false,
+                    is_enum,
                     is_value_type: entry.is_value_type,
                     is_interface: type_def.is_interface(),
                     is_abstract: type_def.is_abstract(),

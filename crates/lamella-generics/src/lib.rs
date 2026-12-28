@@ -17,6 +17,7 @@ use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -2499,51 +2500,7 @@ pub fn definition_named<'a>(
 /// drift. A second spelling of a nested chain is exactly where they would.
 #[must_use]
 pub fn type_def_full_name(assembly: &Assembly<'_>, token: Token) -> Option<String> {
-    let mut chain = Vec::new();
-    let mut namespace;
-    let mut current = token;
-    loop {
-        match current.table() {
-            table::TYPE_DEF => {
-                let type_def = assembly.type_def(current.row())?;
-                let name = type_def.name()?;
-                chain.push(name.name);
-                namespace = name.namespace;
-                match type_def.enclosing_type() {
-                    Some(enclosing) => current = enclosing.token(),
-                    None => break,
-                }
-            }
-            table::TYPE_REF => {
-                let type_ref = assembly.type_ref(current.row())?;
-                let name = type_ref.name()?;
-                chain.push(name.name);
-                namespace = name.namespace;
-                let scope = type_ref.resolution_scope();
-                if scope.table() == table::TYPE_REF {
-                    current = scope;
-                } else {
-                    break;
-                }
-            }
-            _ => return None,
-        }
-        if chain.len() > PATH_BACKSTOP {
-            return None;
-        }
-    }
-    chain.reverse();
-    let mut out = String::new();
-    if !namespace.is_empty() {
-        out.push_str(namespace);
-        out.push('.');
-    }
-    for (index, part) in chain.iter().enumerate() {
-        if index > 0 {
-            out.push('+');
-        }
-        out.push_str(part);
-    }
+    let out = assembly.type_full_name(token)?;
     Some(match assembly.qualifier(token) {
         Some(assembly) => format!("{assembly}{OF_ASSEMBLY}{out}"),
         None => out,
@@ -2804,6 +2761,39 @@ pub struct MonoPlan {
     endless_calls: BTreeMap<u32, Box<str>>,
     /// The types that [`stopped_before`](Self::stopped_before) answers for.
     endless_types: BTreeSet<Box<str>>,
+    /// The virtual generic methods of the module's own that its code calls: what an assembly that uses the module answers for its own types.
+    called: Vec<CalledMethod>,
+    /// The plans that [`library`](Self::library) gives.
+    libraries: Vec<Option<Rc<MonoPlan>>>,
+    /// The bodies that [`only_for_a_library`](Self::only_for_a_library) answers for.
+    only_for_a_library: BTreeSet<u32>,
+    /// What [`unwritten_answers`](Self::unwritten_answers) gives.
+    unwritten: Vec<UnwrittenAnswer>,
+}
+
+/// A virtual generic method of the module's own that a library's call would run, where the plan has no body for the call: the module cannot write
+/// its type arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwrittenAnswer {
+    /// The method's `MethodDef` row.
+    pub rid: u32,
+    /// The method, by its type: `Mine.Tag`.
+    pub method: Box<str>,
+    /// What the library calls, with its arguments: `` Node+Accept``1[Lib.Result] ``.
+    pub called: Box<str>,
+    /// The library's name.
+    pub library: Box<str>,
+}
+
+/// A virtual generic method that the module declares and calls, with the arguments as the module's rows write them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CalledMethod {
+    /// Its `MethodDef` row.
+    rid: u32,
+    /// The arguments of the type that declares it, none for an ordinary type.
+    type_arguments: Vec<SigType>,
+    /// The method's own.
+    arguments: Vec<SigType>,
 }
 
 /// A call of a generic method in the module's code: the `MethodSpec` row that names it, and, when the row
@@ -2840,6 +2830,7 @@ struct MethodAxis {
     /// The base's body, when it has one, for each call that must DISPATCH.
     virtual_sites: BTreeMap<CallSite, Option<u32>>,
     virtual_pairs: Vec<MethodPair>,
+    called: Vec<CalledMethod>,
     endless_calls: BTreeMap<u32, Box<str>>,
     /// The body of each planned method, by the assembly that declares it, its row there, the arguments of
     /// the type that declares it and its own arguments.
@@ -3019,6 +3010,14 @@ impl MethodAxis {
             let Some(pair) = Self::virtual_pair(program, &method, tokens) else {
                 return;
             };
+            if method.owner == 0
+                && let Some(type_arguments) = expressed(&method.type_arguments, tokens)
+            {
+                let called = CalledMethod { rid: method.rid, type_arguments, arguments: pair.arguments.clone() };
+                if !self.called.contains(&called) {
+                    self.called.push(called);
+                }
+            }
             if !self.virtual_pairs.contains(&pair) {
                 self.virtual_pairs.push(pair);
             }
@@ -3043,14 +3042,77 @@ impl MethodAxis {
     ) -> Option<MethodPair> {
         let definition = program.definition(declaration)?;
         let signature = definition.signature()?;
+        let parameters = if declaration.owner == 0 {
+            signature.parameters
+        } else {
+            let written = |ty| program.from_sig(&program.assemblies[declaration.owner], ty).ok();
+            signature.parameters.iter().map(|ty| restated(&written(ty)?, tokens)).collect::<Option<_>>()?
+        };
         Some(MethodPair {
             declaring: declaration.declaring.clone(),
             method: Box::from(definition.name()?),
-            parameters: signature.parameters,
+            parameters,
             arity: signature.generic_param_count,
             arguments: expressed(&declaration.arguments, tokens)?,
         })
     }
+
+    /// The method that a library calls, `called`, as the module's tables key it. `None` where the module cannot write the arguments of the call:
+    /// no row of it names a type among them, or it calls another type by that name. The module's classes have no body for such a call, and their
+    /// tables a trap in its place.
+    fn pair_of_a_library(
+        program: &Program<'_>,
+        called: &MethodInstantiation,
+        written: &[SigType],
+        tokens: &BTreeMap<String, Token>,
+    ) -> Option<MethodPair> {
+        let pair = Self::virtual_pair(program, called, tokens)?;
+        let (module, library) = (&program.assemblies[0], &program.assemblies[called.owner]);
+        let alike = |(here, there): (&SigType, &SigType)| spell_sig(module, here).is_some_and(|name| Some(name) == spell_sig(library, there));
+        pair.arguments.iter().zip(written).all(alike).then_some(pair)
+    }
+}
+
+/// `ty`, which can mention type parameters, as the module's rows write it, or `None` when the module has no row for a type in it.
+fn restated(ty: &TypeArg, tokens: &BTreeMap<String, Token>) -> Option<SigType> {
+    let within = |inner: &TypeArg| restated(inner, tokens).map(Box::new);
+    Some(match ty {
+        TypeArg::Var(number) => SigType::Var(*number),
+        TypeArg::MVar(number) => SigType::MVar(*number),
+        TypeArg::Pointer(inner) => SigType::Pointer(within(inner)?),
+        TypeArg::ByRef(inner) => SigType::ByRef(within(inner)?),
+        TypeArg::SzArray(element) => SigType::SzArray(within(element)?),
+        TypeArg::Array { element, rank } => SigType::Array { element: within(element)?, rank: *rank },
+        TypeArg::Instance { definition, value_type, arguments } => {
+            let token = *tokens.get(&**definition)?;
+            let definition = if *value_type { SigType::ValueType(token) } else { SigType::Class(token) };
+            let arguments = arguments.iter().map(|argument| restated(argument, tokens)).collect::<Option<_>>()?;
+            SigType::GenericInst { definition: Box::new(definition), arguments }
+        }
+        TypeArg::Primitive(_) | TypeArg::Named { .. } => type_arg_to_sig(ty, tokens)?,
+    })
+}
+
+/// Whether `assembly` declares a virtual generic method, or overrides or implements one.
+fn has_virtual_generic_methods(assembly: &Assembly<'_>) -> bool {
+    let of_a_method = (1..=assembly.tables().row_count(table::GENERIC_PARAM))
+        .filter_map(|row| assembly.tables().row(table::GENERIC_PARAM, row))
+        .map(|row| row.raw(2))
+        .filter(|owner| owner & 1 == 1)
+        .map(|owner| owner >> 1);
+    let mut of_a_method: Vec<u32> = of_a_method.collect();
+    of_a_method.dedup();
+    of_a_method.into_iter().any(|rid| assembly.method(rid).is_some_and(|method| method.is_virtual()))
+}
+
+/// The places in `references` of the assemblies that the build of the one at `position` is given: the class library, and what that assembly
+/// references, in the order of the list. Its plan is made with those and no other. A class of another library that overrides a method of it brings
+/// bodies into a plan, and those behind them would have other numbers than in the object.
+fn references_of_its_own_build(references: &[&Assembly<'_>], position: usize) -> Vec<usize> {
+    let available: Vec<Assembly<'_>> = references.iter().map(|reference| **reference).collect();
+    let referenced = Assembly::referenced_assemblies(references[position], &available);
+    let is_given = |at: &usize| *at != position && (references[*at].is_core_library() || referenced.contains(at));
+    (0..references.len()).filter(is_given).collect()
 }
 
 impl MonoPlan {
@@ -3185,6 +3247,74 @@ impl MonoPlan {
         references: &[&Assembly<'a>],
         first_index: u32,
     ) -> Result<MonoPlan, Refusal> {
+        Self::beside_libraries(assembly, references, first_index, Self::of_libraries(references))
+    }
+
+    /// The plan of each of `references` that [`library`](Self::library) gives of a plan that is made with them.
+    #[must_use]
+    pub fn of_libraries(references: &[&Assembly<'_>]) -> Vec<Option<Rc<MonoPlan>>> {
+        let mut made = alloc::vec![None; references.len()];
+        for position in 0..references.len() {
+            Self::of_library(position, references, &mut made);
+        }
+        made.into_iter().map(Option::flatten).collect()
+    }
+
+    /// Makes the plan of the assembly at `position` of `references`, behind those of what it references, unless `made` has them.
+    fn of_library(position: usize, references: &[&Assembly<'_>], made: &mut Vec<Option<Option<Rc<MonoPlan>>>>) {
+        if made[position].is_some() {
+            return;
+        }
+        made[position] = Some(None);
+        let own = references_of_its_own_build(references, position);
+        for &at in &own {
+            Self::of_library(at, references, made);
+        }
+        let library = references[position];
+        let libraries: Vec<_> = own.iter().map(|&at| made[at].clone().flatten()).collect();
+        if !has_virtual_generic_methods(library) && libraries.iter().all(Option::is_none) {
+            return;
+        }
+        let own: Vec<_> = own.into_iter().map(|at| references[at]).collect();
+        let first = library.tables().row_count(table::METHOD_DEF) + 1;
+        let plan = Self::beside_libraries(library, &own, first, libraries);
+        made[position] = Some(plan.ok().map(Rc::new));
+    }
+
+    /// The plan of the referenced assembly at `position` of the list that this plan was made with, as that assembly's own build makes it.
+    /// `None` for one without a virtual generic method in it and in what it references, whose tables do not depend on its plan.
+    ///
+    /// It says what an assembly that uses the library has to know: which argument lists the library calls its virtual generic methods with,
+    /// because each of them is a slot of the library's tables, and the number of the body in each.
+    #[must_use]
+    pub fn library(&self, position: usize) -> Option<&MonoPlan> {
+        self.libraries.get(position)?.as_deref()
+    }
+
+    /// Whether the plan has the body at `index` for a library's calls alone: a library calls a virtual generic method that it declares, and an
+    /// object of one of the module's types would run this body. The module's own code does not reach it.
+    ///
+    /// Whether an image does depends on what the program uses of the library, which this plan does not say. So a body that cannot be compiled
+    /// may stand as a trap where this is true, and nowhere else.
+    #[must_use]
+    pub fn only_for_a_library(&self, index: u32) -> bool {
+        self.only_for_a_library.contains(&index)
+    }
+
+    /// The module's methods that a library's calls would run and that have no body for them. A table has the method's own row in such a place, and a
+    /// build has to put a trap there. An image that keeps one makes a call that this module cannot answer.
+    #[must_use]
+    pub fn unwritten_answers(&self) -> &[UnwrittenAnswer] {
+        &self.unwritten
+    }
+
+    /// [`for_assembly_with_references`](Self::for_assembly_with_references), with the plans of the references.
+    fn beside_libraries<'a>(
+        assembly: &Assembly<'a>,
+        references: &[&Assembly<'a>],
+        first_index: u32,
+        libraries: Vec<Option<Rc<MonoPlan>>>,
+    ) -> Result<MonoPlan, Refusal> {
         let mut assemblies = Vec::with_capacity(1 + references.len());
         assemblies.push(*assembly);
         assemblies.extend(references.iter().map(|reference| **reference));
@@ -3262,9 +3392,12 @@ impl MonoPlan {
                 next += 1;
             }
         }
-        let closed = program.closed(Roots::Program)?;
+        let called = Self::called_by_libraries(&program, &libraries)?;
+        let declarations: Vec<MethodInstantiation> = called.iter().map(|(method, _)| method.clone()).collect();
+        let closed = program.closed_beside(&declarations)?;
         refuse_collisions(&closed.types)?;
         let tokens = Self::named_tokens(&program);
+        let first_of_the_set = next;
         Self::extend_with_instantiations(
             &program,
             &tokens,
@@ -3273,8 +3406,40 @@ impl MonoPlan {
             &mut next,
             &closed.types,
         )?;
-        let axis = MethodAxis::of(&program, &closed, (&bodies, &planned), &tokens, &mut next);
+        let mut axis = MethodAxis::of(&program, &closed, (&bodies, &planned), &tokens, &mut next);
+        let mut unwritten = Vec::new();
+        for (place, (method, written)) in called.iter().enumerate() {
+            if !closed.answers_beside.iter().any(|(called, answer)| *called == place && answer.owner == 0) {
+                continue;
+            }
+            if let Some(pair) = MethodAxis::pair_of_a_library(&program, method, written, &tokens) {
+                if !axis.virtual_pairs.contains(&pair) {
+                    axis.virtual_pairs.push(pair);
+                }
+                continue;
+            }
+            for (_, answer) in closed.answers_beside.iter().filter(|(called, answer)| *called == place && answer.owner == 0) {
+                let name = program.definition(answer).and_then(|definition| definition.name()).unwrap_or_default();
+                unwritten.push(UnwrittenAnswer {
+                    rid: answer.rid,
+                    method: format!("{}.{name}", answer.declaring).into(),
+                    called: method.name.clone(),
+                    library: assemblies[method.owner].assembly_name().unwrap_or_default().into(),
+                });
+            }
+        }
         refuse_two_bodies_for_one_slot(&program, &axis.virtual_pairs)?;
+        let mut only_for_a_library = BTreeSet::new();
+        if !closed.answers_beside.is_empty() {
+            let own = program.closed(Roots::Program)?;
+            let types: BTreeSet<&str> = own.types.iter().map(|ty| &*ty.name).collect();
+            let of_a_type = bodies.iter().filter(|body| body.index >= first_of_the_set && !types.contains(&*body.instantiation));
+            only_for_a_library.extend(of_a_type.map(|body| body.index));
+            for method in closed.methods.iter().filter(|method| !own.methods.contains(method)) {
+                let key = (method.owner, method.rid, method.type_arguments.clone(), method.arguments.clone());
+                only_for_a_library.extend(axis.planned.get(&key));
+            }
+        }
         Ok(MonoPlan {
             bodies,
             method_bodies: axis.method_bodies,
@@ -3283,7 +3448,37 @@ impl MonoPlan {
             virtual_pairs: axis.virtual_pairs,
             endless_calls: axis.endless_calls,
             endless_types: closed.cut_types.into_iter().collect(),
+            called: axis.called,
+            libraries,
+            only_for_a_library,
+            unwritten,
         })
+    }
+
+    /// Each virtual generic method that a library declares and calls, as `program` names it, with its own arguments as the library writes them.
+    /// `libraries` has the plans of `program`'s assemblies behind the first.
+    fn called_by_libraries(
+        program: &Program<'_>,
+        libraries: &[Option<Rc<MonoPlan>>],
+    ) -> Result<Vec<(MethodInstantiation, Vec<SigType>)>, Refusal> {
+        let mut found = Vec::new();
+        for (position, plan) in libraries.iter().enumerate() {
+            let owner = position + 1;
+            let library = &program.assemblies[owner];
+            for called in plan.iter().flat_map(|plan| &plan.called) {
+                let read = |types: &[SigType]| types.iter().map(|ty| program.from_sig(library, ty)).collect::<Result<Vec<_>, _>>();
+                let row = Token::new(table::METHOD_DEF, called.rid);
+                let declaring = library.method_def_owner(row).and_then(|ty| type_def_full_name(library, ty.token()));
+                let name = library.method(called.rid).and_then(|method| method.name());
+                let (Some(declaring), Some(name)) = (declaring, name) else {
+                    return Err(undecodable("called virtual method"));
+                };
+                let arguments = (read(&called.type_arguments)?, read(&called.arguments)?);
+                let method = MethodInstantiation::new(owner, called.rid, &declaring, name, arguments.0, arguments.1);
+                found.push((method, called.arguments.clone()));
+            }
+        }
+        Ok(found)
     }
 
     /// What `program` calls a type -> the MODULE's own token for it, over its `TypeDef` and `TypeRef` rows:
@@ -3426,15 +3621,37 @@ impl MonoPlan {
         constructed: Option<&str>,
         arguments: &[SigType],
     ) -> Option<u32> {
-        self.method_bodies
-            .iter()
-            .find(|body| {
-                body.owner == BodyOwner::Own
-                    && body.rid == rid
-                    && body.constructed.as_deref() == constructed
-                    && body.arguments == arguments
-            })
-            .map(|body| body.index)
+        self.own_method_body_meant(rid, constructed, &|given| given == arguments)
+    }
+
+    /// [`own_method_body`](Self::own_method_body), where `meant` says which arguments are the ones: another assembly has them by their names.
+    #[must_use]
+    pub fn own_method_body_meant(
+        &self,
+        rid: u32,
+        constructed: Option<&str>,
+        meant: &dyn Fn(&[SigType]) -> bool,
+    ) -> Option<u32> {
+        let is_it = |body: &&MonoMethodBody| {
+            body.owner == BodyOwner::Own && body.rid == rid && body.constructed.as_deref() == constructed && meant(&body.arguments)
+        };
+        self.method_bodies.iter().find(is_it).map(|body| body.index)
+    }
+
+    /// The index of the body of a generic method that a constructed type has, whoever declares the type: `declaring` is the full name of its
+    /// definition, `constructed` its canonical spelling, and `rid` the method's row in the assembly that declares it. `meant` says whether a list
+    /// of arguments, which the module's rows write, is the one that is meant.
+    #[must_use]
+    pub fn constructed_method_body(
+        &self,
+        (declaring, constructed): (&str, &str),
+        rid: u32,
+        meant: &dyn Fn(&[SigType]) -> bool,
+    ) -> Option<u32> {
+        let is_it = |body: &&MonoMethodBody| {
+            body.rid == rid && *body.declaring == *declaring && body.constructed.as_deref() == Some(constructed) && meant(&body.arguments)
+        };
+        self.method_bodies.iter().find(is_it).map(|body| body.index)
     }
 
     /// Every generic-METHOD body to emit, in index order.

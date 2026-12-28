@@ -6,6 +6,7 @@ use crate::interop;
 use crate::lambdalower::generic;
 use crate::method::{ConstructorPrologue, EmittedBody, emit_body, max_stack};
 use crate::tokens::{InitMarker, Tokens};
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -47,6 +48,14 @@ use lamella_token::Token;
 
 pub(crate) mod iterator;
 mod anonymous;
+mod index_initializer;
+pub(crate) mod partial_methods;
+mod variance;
+mod natural_delegates;
+mod async_entry;
+mod task_machine;
+mod records;
+mod reference_delegates;
 
 const TYPE_REF: u8 = 0x01;
 const TYPE_DEF: u8 = 0x02;
@@ -446,7 +455,7 @@ fn compile_source_on_this_stack(
     let unsafe_option_missing = !options.unsafe_code;
     let embed_pdb = options.embed_pdb;
     let recovery = (language_version == LanguageVersion::CSharp1).then(|| options.clone());
-    let parsed = parse_compilation_unit_with(source, options);
+    let parsed = parse_compilation_unit_with(source, options).with_caller_path(source_path);
     let parse_diagnostics: Vec<Diagnostic> = parsed
         .diagnostics
         .iter()
@@ -578,6 +587,9 @@ fn compile_with_target(
     target: OutputKind,
 ) -> Compilation {
     let imported = load_references(references, assembly_name);
+    // The members of the records come first. The search for an entry point reads the declarations.
+    let unit = &*lamella_binder::records::prepare_unit(unit, &imported, language_version);
+    let unit: &CompilationUnit = &async_entry::prepare_unit(unit, &imported, language_version, target);
     let (reports, generated) = lamella_binder::program::bind_unit_and_generated_types(
         unit,
         imported.clone(),
@@ -991,7 +1003,7 @@ fn compile_sources_on_this_stack(
     let mut pragmas: Vec<Vec<lamella_syntax::lexer::PragmaWarning>> =
         Vec::with_capacity(sources.len());
     for (source, _path) in sources {
-        let parsed = parse_compilation_unit_with(source, options.clone());
+        let parsed = parse_compilation_unit_with(source, options.clone()).with_caller_path(_path);
         let parse_diagnostics: Vec<Diagnostic> = parsed
             .diagnostics
             .iter()
@@ -1012,6 +1024,15 @@ fn compile_sources_on_this_stack(
     }
     let mut any_error = false;
     let imported = selected_reference_model(references, assembly_name, selection, &units);
+    // The members of the records come first. The search for an entry point reads the declarations.
+    let prepared = match lamella_binder::records::prepare_records(&units, &imported, language_version) {
+        Cow::Owned(prepared) => Some(prepared),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(prepared) = prepared {
+        units = prepared;
+    }
+    async_entry::prepare_units(&mut units, &imported, language_version, target);
     let (reports, generated) = lamella_binder::program::bind_units_and_generated_types(
         &units,
         imported.clone(),
@@ -1405,10 +1426,11 @@ fn exception_base_chain_tags(model: &Model, symbol: &TypeSymbol) -> Option<Vec<u
     let mut chain = Vec::new();
     let mut current = symbol.clone();
     loop {
-        let (namespace, name) = split_type_name(&current)?;
-        let namespace = metadata_type_namespace(&namespace);
-        chain.push(exception_tag_for_name(namespace, &name));
-        if namespace == "System" && name == "Exception" {
+        // A nested TypeRef has its enclosing type as its scope (ECMA-335
+        // II.22.38). Use the same '+' separator as the metadata reader.
+        let (full_name, _) = attribute_type_name_parts(model, &current)?;
+        chain.push(exception_tag_for_name("", &full_name));
+        if full_name == "System.Exception" {
             return Some(chain);
         }
         if chain.len() > 64 {
@@ -1447,6 +1469,7 @@ fn emit_attributes<'a>(
             | (Some("param"), PARAM)
             | (Some("property"), table::PROPERTY)
             | (Some("event"), table::EVENT) => parent,
+            (Some("field"), table::PROPERTY) => { records::emit_position_field_attributes(image, binder, tokens, enclosing, section); continue; }
             (Some("return"), METHOD_DEF) => {
                 if return_param.is_none() {
                     let existing = image
@@ -2637,7 +2660,7 @@ fn emit_generic_parameters(
     }
     for (number, parameter) in names.iter().enumerate() {
         let written = constraints.get(number);
-        let mut flags = 0u16;
+        let mut flags = variance::variance_bits(tokens, owner, number);
         if let Some(written) = written {
             if written.reference_type {
                 flags |= 0x0004;
@@ -2874,7 +2897,7 @@ fn emit_interface(
                     image.add_nested_class(token, enclosing_token);
                 }
             }
-            emit_generic_parameters(
+            variance::emit_variant_parameters(binder, &enclosing,
                 image,
                 tokens,
                 token,
@@ -2889,6 +2912,7 @@ fn emit_interface(
     }
     emit_attributes(image, binder, tokens, &enclosing, type_token, &declaration.attributes);
     for member in &declaration.members {
+        if partial_methods::is_definition(member) { continue; }
         if let Member::Method {
             attributes,
             return_type,
@@ -3099,7 +3123,7 @@ fn emit_delegate(
     );
     emit_attributes(image, binder, tokens, &delegate_ty, delegate_token, &declaration.attributes);
     let delegate_parameters = type_parameter_names(binder, &delegate_ty);
-    emit_generic_parameters(
+    variance::emit_variant_parameters(binder, &delegate_ty,
         image,
         tokens,
         delegate_token,
@@ -3123,6 +3147,7 @@ fn emit_delegate(
         tokens,
         &binder.canonicalize(&bind_type(&declaration.return_type)),
     )?;
+    let return_sig = bodyless_return_sig(&declaration.return_type, return_sig, image, tokens);
     let parameter_sigs: Vec<TypeSig> = declaration
         .parameters
         .iter()
@@ -3157,7 +3182,7 @@ fn emit_delegate(
         .attributes
         .iter()
         .filter(|section| section.target.as_deref() == Some("return"));
-    emit_attributes(image, binder, tokens, &delegate_ty, invoke, return_attributes);
+    reference_delegates::emit_invoke_return(image, binder, tokens, &delegate_ty, invoke, return_attributes);
     emit_declared_parameter_metadata(
         image,
         binder,
@@ -3665,6 +3690,7 @@ fn record_part_ordinals(
     for member in &declaration.members {
         match member {
             Member::Field { declarators, .. } => ordinal += declarators.len(),
+            _ if partial_methods::is_definition(member) => {}
             Member::Method {
                 name,
                 parameters,
@@ -4133,6 +4159,7 @@ fn emit_type_inner(
     }
     for member in &declaration.members {
         match member {
+            m if async_entry::is_wrapper(declaration, m) => *entry_point = Some(async_entry::emit(image, binder, &enclosing, tokens, m, debug)?),
             Member::Method {
                 modifiers,
                 return_type,
@@ -4146,7 +4173,7 @@ fn emit_type_inner(
                 attributes,
                 ..
             } => {
-                tokens.next_impl_flags = method_impl_flags(attributes);
+                let definition = partial_methods::prepare(binder, tokens, partials, namespace, declaration, member, attributes)?;
                 let async_entry_point = declaration.from_top_level_statements
                     && &**name == TOP_LEVEL_ASYNC_ENTRY_POINT;
                 let token = emit_one_method(
@@ -4166,7 +4193,8 @@ fn emit_type_inner(
                     if async_entry_point { SPECIAL_NAME } else { 0 },
                     debug,
                 )?;
-                emit_attributes(image, binder, tokens, &enclosing, token, attributes);
+                partial_methods::finish(image, binder, tokens, &enclosing, token, attributes, definition)?;
+                records::emit_record_method_markers(image, binder, tokens, &enclosing, declaration, member, token)?;
                 if async_entry_point {
                     emit_debugger_step_through(image, tokens, token);
                 }
@@ -4223,6 +4251,7 @@ fn emit_type_inner(
                     type_parameters, constraints, parameters, &[],
                 )?;
                 emit_attributes(image, binder, tokens, &enclosing, token, attributes);
+                records::emit_record_method_markers(image, binder, tokens, &enclosing, declaration, member, token)?;
             }
             Member::Operator {
                 modifiers,
@@ -4259,6 +4288,7 @@ fn emit_type_inner(
                     )?
                 };
                 emit_attributes(image, binder, tokens, &enclosing, token, attributes);
+                records::emit_record_markers(image, tokens, &enclosing, declaration, member, token);
             }
             Member::ConversionOperator {
                 modifiers,
@@ -4339,6 +4369,7 @@ fn emit_type_inner(
                     type_parts,
                 )?;
                 emit_attributes(image, binder, tokens, &enclosing, token, attributes);
+                records::emit_record_markers(image, tokens, &enclosing, declaration, member, token);
                 if !sets_required_members(attributes)
                     && binder.has_required_members_in_chain(&enclosing)
                 {
@@ -4389,6 +4420,7 @@ fn emit_type_inner(
                 debug,
             )?;
             emit_attributes(image, binder, tokens, &enclosing, property, attributes);
+            records::emit_record_markers(image, tokens, &enclosing, declaration, member, property);
             if modifiers.contains(&Modifier::Required) {
                 emit_required_member_marker(image, tokens, property);
             }
@@ -4635,6 +4667,7 @@ fn mint_closure_signature_types(
     for (_, ty) in &site.parameters {
         mint_signature_type(binder, ty, image, tokens)?;
     }
+    reference_delegates::mint_reference_result(image, tokens, site);
     mint_signature_type(binder, &site.return_type, image, tokens)
 }
 
@@ -4655,7 +4688,7 @@ fn closure_method_signature(
             parameter_sigs.push(TypeSig::ByRef(Box::new(TypeSig::ValueType(token))));
         }
     }
-    let return_sig = type_sig(tokens, &site.return_type)?;
+    let return_sig = reference_delegates::closure_result_signature(tokens, site)?;
     Ok(method_signature(!site.is_static(), &parameter_sigs, &return_sig))
 }
 
@@ -4669,6 +4702,7 @@ fn emit_local_function_parameter_metadata(
     method: Token,
     site: &crate::lambdalower::LoweredLambda,
 ) {
+    reference_delegates::mark_closure_result(image, tokens, method, site);
     let Some(local) = &site.local else {
         return;
     };
@@ -6468,6 +6502,7 @@ fn emit_declared_parameter_metadata(
     member: DeclaredMember<'_>,
     parameters: &[Parameter],
 ) {
+    if partial_methods::implementation_attributes(image, binder, tokens, enclosing, method, parameters) { return; }
     let rows = image.method_parameters(method);
     // Only the first parameter identifies an extension method
     // (C# 3.0 spec, 10.6.9, Extension methods).
@@ -6946,6 +6981,7 @@ fn emit_constructor(
                 .ok_or(crate::EmitError::Unsupported(
                     "a constructor initializer chain that did not resolve",
                 ))?;
+            binder.select_initializer_locals(init);
             let ctor = constructor_chain_token(image, tokens, &method)
                 .ok_or(crate::EmitError::Unsupported(
                     "a resolved constructor initializer has no method token",
@@ -6967,9 +7003,8 @@ fn emit_constructor(
     );
     // A record class's copy constructor skips instance field and property initializers
     // (C# 9.0 proposal, Records, Copy and Clone members).
-    let record_copy = declaration.record.is_some() && declaration.kind == TypeKind::Class
-        && !is_vararg && matches!(parameters, [source] if source.modifier.is_none()
-            && params[0].1 == self_type_symbol(tokens, enclosing));
+    let role = records::record_constructor_role(declaration, body);
+    let record_copy = role == Some(lamella_syntax::parser::records::RecordRole::Copy);
     let (initializers, contexts) = if chains_to_this || record_copy {
         (Vec::new(), Vec::new())
     } else {
@@ -6977,6 +7012,8 @@ fn emit_constructor(
             field_initializer_statements(part)
         })
     };
+    let (initializers, contexts, tail) = records::record_initializer_statements(role, body, initializers, contexts);
+    let body = tail.as_ref().unwrap_or(body);
     if let Some(prologue) = prologue.as_mut() {
         if !chains_to_this {
             prologue.leading_body = initializers.len();
@@ -6993,10 +7030,7 @@ fn emit_constructor(
     if !contexts.is_empty() {
         binder.set_next_method_statement_contexts(contexts);
     }
-    let positional_record = declaration
-        .record
-        .as_ref()
-        .is_some_and(|record| record.parameters.is_some());
+    let positional_record = role == Some(lamella_syntax::parser::records::RecordRole::Primary);
     if !positional_record {
         binder.set_next_method_initializer_statements(initializer_count);
     }
@@ -7740,7 +7774,7 @@ fn emit_method_body(
     if chain.is_some() {
         binder.join_constructor_scopes();
     }
-    let method_type_parameters: Vec<_> = method_slots.iter().map(|slot| slot.name.clone()).collect();
+    let method_type_parameters = partial_methods::type_parameter_names(tokens, method_slots);
     let info = binder.model().get_by_symbol(enclosing);
     let generic = !method_slots.is_empty()
         || info.as_ref().is_some_and(|ty| !ty.type_parameters.is_empty());
@@ -7796,7 +7830,7 @@ fn emit_method_body(
             enclosing,
             &machine_name,
             is_static,
-            &crate::awaitlower::AsyncReturn::of(return_symbol),
+            return_symbol,
             &*binder,
             params,
             &bound,
@@ -7821,7 +7855,7 @@ fn emit_method_body(
             &signature,
             flags,
             IL_MANAGED,
-            &by_value_parameter_names(params),
+            &partial_methods::parameter_rows(tokens, by_value_parameter_names(params)),
         );
         tokens.pending_async.push(PendingAsync {
             stub_token,
@@ -7935,7 +7969,7 @@ fn mint_input_referents(
     passing: &[ParamPassing],
 ) {
     for ((_, ty), mode) in params.iter().zip(passing) {
-        if *mode == ParamPassing::In
+        if mode.is_byref()
             && matches!(ty, TypeSymbol::Instantiation { .. })
             && is_value_type(ty, tokens)
         {
@@ -8179,7 +8213,7 @@ fn emit_bound_body_in_scope(
         &body_bytes,
         flags,
         IL_MANAGED | impl_flags,
-        &parameter_names,
+        &partial_methods::parameter_rows(tokens, parameter_names),
     );
     if readonly_return {
         mark_readonly_return(image, tokens, method);
@@ -8565,7 +8599,7 @@ fn land_closure_body(
             receiver.as_ref().unwrap_or(home),
             &format!("<{}>d", site.method_name),
             site.is_static(),
-            &crate::awaitlower::AsyncReturn::of(&site.return_type),
+            &site.return_type,
             binder,
             &site.parameters,
             &site.body,
@@ -8830,6 +8864,7 @@ fn emit_closure_type(
             IL_MANAGED,
             &closure_parameter_rows(site),
         );
+        reference_delegates::mark_closure_result(image, tokens, token, site);
         tokens.insert_method(&closure, &site.method_name, &site.signature_parameters(), token);
         body_tokens.push(token);
     }
@@ -8872,6 +8907,7 @@ fn emit_async_machine(
     tokens: &mut Tokens,
     pending: PendingAsync,
 ) -> Result<(), crate::EmitError> {
+    let machine_token = task_machine::define(image, binder, tokens, &pending);
     let PendingAsync {
         stub_token,
         lowering,
@@ -8884,8 +8920,6 @@ fn emit_async_machine(
         flags,
     } = pending;
     let machine = &lowering.machine_symbol;
-    let base = system_base(image, tokens, "Object");
-    let machine_token = image.add_type("", &lowering.machine_name, base, 0x0000_0003 | TYPE_SEALED);
     tokens.insert_type(machine, machine_token);
     if let Some(parameters) = &generic {
         emit_closure_parameters(image, tokens, machine_token, parameters);
@@ -8929,14 +8963,7 @@ fn emit_async_machine(
         None,
     )?;
     tokens.insert_method(machine, ".ctor", &[], ctor_token);
-    let move_next_signature = method_signature(true, &[], &TypeSig::Void);
-    let move_next_token = image.add_method_deferred_body(
-        "MoveNext",
-        &move_next_signature,
-        METHOD_PUBLIC | METHOD_HIDEBYSIG,
-        IL_MANAGED,
-        &[],
-    );
+    let move_next_token = task_machine::move_next(image, binder, tokens, &lowering, generic.as_ref(), &return_symbol)?;
     tokens.insert_method(machine, "MoveNext", &[], move_next_token);
     mint_references(&lowering.move_next_body, image, tokens);
     emit_bound_body_into(
@@ -10057,6 +10084,7 @@ fn member_slot_flags(
 /// else Private (1, the C# default for a class member). So reflection's NonPublic/Public
 /// binding flags see the real accessibility (a `private` field is not reported as public).
 fn member_visibility(modifiers: &[Modifier]) -> u16 {
+    if let Some(bits) = crate::accessibility::family_visibility(modifiers) { return bits; }
     if modifiers.contains(&Modifier::Public) {
         0x0006
     } else if modifiers.contains(&Modifier::Protected) {
@@ -10657,6 +10685,7 @@ fn mint_in_expr(expr: &BoundExpr, image: &mut ImageBuilder, tokens: &mut Tokens)
                 }
             }
             if let Some(method) = method {
+                if index_initializer::mint_init_indexer(method, image, tokens) { return; }
                 if let Some(instantiation) = method.instantiation.as_deref() {
                     mint_generic_call_site(method, instantiation, image, tokens);
                 } else {
@@ -11290,6 +11319,7 @@ fn mint_member_ref(
     image: &mut ImageBuilder,
     tokens: &mut Tokens,
 ) {
+    if reference_delegates::mint_closure_reference(method, image, tokens) { return; }
     mint_member_ref_with_init(method, false, image, tokens);
 }
 
@@ -13556,6 +13586,7 @@ fn collect_type_tokens(
     }
     for member in &declaration.members {
         match member {
+            _ if partial_methods::is_definition(member) => {}
             Member::Method {
                 modifiers,
                 return_type,
@@ -13970,6 +14001,7 @@ fn collect_tokens(
                     .map(|parameter| binder.canonicalize(&parameter_symbol(parameter)))
                     .collect();
                 tokens.insert_method(&declaring, "Invoke", &params, invoke);
+                reference_delegates::reserve_invoke_result(tokens, invoke, &declaration.return_type);
                 binder.exit_type_parameters(entered);
             }
         }
