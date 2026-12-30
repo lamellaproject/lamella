@@ -1,5 +1,7 @@
 //! The object heap: a realm that may live in flash, and everything a program allocated.
 
+use core::cell::Cell;
+
 use crate::{Box, Vec};
 use crate::object::Object;
 use crate::value::ObjectId;
@@ -19,9 +21,83 @@ const CHUNK_BITS: u32 = 5;
 /// the allocator for is one chunk.
 ///
 /// A chunk is a fixed array rather than a vector, so a place in it, masked to the chunk's size, is
-/// in bounds by construction and costs no check: an id resolves with one shift, one mask and one
-/// check against the directory.
+/// in bounds by construction and costs no check: an id resolves with one shift, one mask, one check
+/// against the directory and one against the place's generation.
 const CHUNK: usize = 1 << CHUNK_BITS;
+
+/// Every place of a chunk, as a mask with one bit for each.
+const ALL_PLACES: u32 = if CHUNK == 32 { u32::MAX } else { (1 << CHUNK) - 1 };
+
+/// The end of the list of chunks with a free place: no chunk.
+const NO_CHUNK: u32 = u32::MAX;
+
+/// One entry of the directory: a chunk, while its memory is held, and what the table knows about each
+/// of its places.
+///
+/// What the table knows about a place outlives the chunk's memory. A chunk whose every place was freed
+/// may give its memory back, and its generations stay, so an id kept from before still reaches no
+/// object once the chunk holds objects again.
+struct Entry {
+    /// The chunk's objects; `None` while its memory is given back.
+    objects: Option<Box<[Object; CHUNK]>>,
+    /// One bit for each place that holds an object an id names.
+    occupied: u32,
+    /// One bit for each place the stress build freed and never gives out again. Always 0 outside it.
+    retired: u32,
+    /// The chunk listed after this one among the chunks with a free place: the lowest above it with
+    /// one, or [`NO_CHUNK`].
+    next_with_room: u32,
+    /// Each place's generation: the high bits of the id its object gets.
+    generation: [u8; CHUNK],
+    /// One bit for each place the collection under way has reached. A cell, so the collector marks
+    /// what an object names while it reads the object.
+    marked: Cell<u32>,
+    /// One bit for each reached place whose object is still to be traced: one reached while the
+    /// collector's mark stack was full.
+    grey: Cell<u32>,
+}
+
+impl Entry {
+    /// An entry holding `objects`, every place free and in its first generation.
+    fn holding(objects: Box<[Object; CHUNK]>) -> Self {
+        Self {
+            objects: Some(objects),
+            occupied: 0,
+            retired: 0,
+            next_with_room: NO_CHUNK,
+            generation: [0; CHUNK],
+            marked: Cell::new(0),
+            grey: Cell::new(0),
+        }
+    }
+
+    /// Whether a place of this chunk can be given to a new object.
+    fn has_room(&self) -> bool {
+        self.occupied | self.retired != ALL_PLACES
+    }
+
+    /// Frees the object at `place`: the object is dropped, and the place holds no object and takes its
+    /// next generation; in the stress build it is retired, never to be given out again.
+    fn release(&mut self, place: usize) {
+        if let Some(objects) = self.objects.as_mut() {
+            objects[place] = Object::new(None);
+        }
+        self.occupied &= !(1 << place);
+        self.generation[place] = next_generation(self.generation[place]);
+        if cfg!(feature = "gc-stress") {
+            self.retired |= 1 << place;
+        }
+    }
+}
+
+/// The generation a place takes when its object is freed: the next one, and after `u8::MAX`, 1 again.
+///
+/// 0 is only a place's first generation, so objects made in order in an empty table, as the realm's
+/// are, have their places as their ids, and an id of a place's first generation is never given out
+/// twice.
+const fn next_generation(generation: u8) -> u8 {
+    if generation == u8::MAX { 1 } else { generation + 1 }
+}
 
 /// The object table: `ObjectId` resolution, and the write barrier for whole objects.
 ///
@@ -46,14 +122,23 @@ pub(crate) struct Heap {
     /// Addressed only through `promoted`, so it may reallocate freely: a promotion records an
     /// INDEX, never a pointer.
     copies: Vec<Object>,
-    /// Everything the running program allocated, at ids `resident.len()..`, in chunks of [`CHUNK`].
+    /// Everything the running program allocated, at places `resident.len()..`, in chunks of
+    /// [`CHUNK`].
     ///
-    /// Every chunk but the last is full, and an object's place never changes once it is made. Only
-    /// this directory of chunks grows by doubling, and it is one pointer per chunk.
-    program: Vec<Box<[Object; CHUNK]>>,
-    /// How many objects the program has made. The last chunk's places past it hold empty objects
-    /// that no id reaches.
-    made: usize,
+    /// An object's place never changes while it lives. A freed place holds an empty object that no
+    /// id reaches until a new object is given the place. Only this directory of chunks grows by
+    /// doubling, and it is one [`Entry`] per chunk.
+    program: Vec<Entry>,
+    /// How many places of [`Self::program`] hold an object.
+    live: usize,
+    /// The lowest chunk with a free place, or [`NO_CHUNK`]. The chunks with a free place are listed
+    /// from here, through each one's `next_with_room`, in place order, so a new object takes the
+    /// lowest free place of the lowest chunk with one, and a new chunk is opened only when no chunk
+    /// has one.
+    with_room: u32,
+    /// The lowest chunk that may hold an object the collection under way recorded as still to be
+    /// traced, or [`NO_CHUNK`]: where the next search for one starts.
+    grey_from: Cell<u32>,
 }
 
 /// A chunk of empty objects, made in place: the slots are collected to exactly [`CHUNK`] and the
@@ -87,7 +172,9 @@ impl Heap {
             promoted: Vec::new(),
             copies: Vec::new(),
             program: Vec::with_capacity(hint.div_ceil(CHUNK)),
-            made: 0,
+            live: 0,
+            with_room: NO_CHUNK,
+            grey_from: Cell::new(NO_CHUNK),
         }
     }
 
@@ -96,26 +183,37 @@ impl Heap {
     /// NOTE: `promoted` is sized here and never grows, so it is the one allocation a resident realm
     /// costs -- four bytes per object, against the 128 a slot costs.
     ///
+    /// # Panics
+    ///
+    /// Where the realm holds more objects than the object table's index range names.
+    ///
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn with_resident(resident: &'static [Object]) -> Self {
+        assert!(
+            resident.len() <= ObjectId::PLACES,
+            "the realm holds more objects than the object table's index range names"
+        );
         Self {
             resident,
             promoted: crate::vec![NOT_PROMOTED; resident.len()],
             copies: Vec::new(),
             program: Vec::new(),
-            made: 0,
+            live: 0,
+            with_room: NO_CHUNK,
+            grey_from: Cell::new(NO_CHUNK),
         }
     }
 
-    /// How many objects are addressable: the resident realm plus what the program allocated.
+    /// How many objects are addressable: the resident realm plus the program's objects that are not
+    /// freed.
     ///
     /// **NOT how many objects are in RAM**, which is [`Self::ram_objects`]. Keeping the two names
     /// apart is deliberate: the whole point of a resident realm is that those two numbers differ,
     /// and a residency figure that used this one would report no saving at all.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.resident.len() + self.made
+        self.resident.len() + self.live
     }
 
     /// How many objects the realm holds in flash. Zero until the tables exist.
@@ -133,7 +231,7 @@ impl Heap {
     /// How many `Object` structs are actually in RAM: the promoted copies and the program's own.
     #[must_use]
     pub(crate) fn ram_objects(&self) -> usize {
-        self.copies.len() + self.made
+        self.copies.len() + self.live
     }
 
     /// The bytes the RAM-side object tables have RESERVED, which is what the allocator was made to
@@ -141,13 +239,16 @@ impl Heap {
     /// [`Object::property_store_bytes`] gives.
     #[must_use]
     pub(crate) fn ram_table_bytes(&self) -> usize {
-        (self.copies.capacity() + self.program.len() * CHUNK) * core::mem::size_of::<Object>()
-            + self.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>()
+        let chunks = self.program.iter().filter(|entry| entry.objects.is_some()).count();
+        (self.copies.capacity() + chunks * CHUNK) * core::mem::size_of::<Object>()
+            + self.program.capacity() * core::mem::size_of::<Entry>()
             + self.promoted.capacity() * core::mem::size_of::<u32>()
     }
 
-    /// Whether this id is still being read from flash. False for a program object, and false for a
-    /// resident object that has been promoted.
+    /// Whether this id is still being read from flash. False for a program object, false for a
+    /// resident object that has been promoted, and false for an id that names no object.
+    ///
+    /// The whole id is compared, its generation included, as in [`Self::is_realm`].
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn is_resident(&self, id: ObjectId) -> bool {
@@ -159,59 +260,283 @@ impl Heap {
     ///
     /// A range check, for the reason `realm_boundary` is an index rather than a flag on every
     /// object: the realm is built first and the id space is ordered, so the question is a
-    /// comparison.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// comparison. It compares the whole id, its generation included: a realm object has only its
+    /// place's first generation, so an id of a realm object's place in any other generation names
+    /// no object, the realm's or another.
     #[must_use]
     pub(crate) fn is_realm(&self, id: ObjectId) -> bool {
         (id.0 as usize) < self.resident.len()
     }
 
+    /// Gives `object` a place and answers its id: the lowest free place of the lowest chunk with
+    /// one, or the first place of a new chunk where no chunk has a free place.
+    ///
+    /// # Panics
+    ///
+    /// Where the object table's index range is full.
     pub(crate) fn allocate(&mut self, object: Object) -> ObjectId {
-        if self.made % CHUNK == 0 {
-            self.program.push(new_chunk());
+        if self.with_room == NO_CHUNK {
+            let chunk = self.program.len();
+            assert!(self.can_open(chunk), "the object table's index range is full");
+            self.program.push(Entry::holding(new_chunk()));
+            self.with_room = chunk as u32;
+        }
+        let entry = &mut self.program[self.with_room as usize];
+        if entry.objects.is_none() {
+            entry.objects = Some(new_chunk());
         }
         self.place(object)
     }
 
     /// [`Self::allocate`], asked of the allocator in a way it can refuse: `None`, with the table as
-    /// it was, where it cannot give the chunk the object needs or the directory's room for it.
+    /// it was, where it cannot give the chunk the object needs or the directory's room for it, or
+    /// where the object table's index range is full.
     pub(crate) fn try_allocate(&mut self, object: Object) -> Option<ObjectId> {
-        if self.made % CHUNK == 0 {
-            let chunk = try_new_chunk()?;
+        if self.with_room == NO_CHUNK {
+            let chunk = self.program.len();
+            if !self.can_open(chunk) {
+                return None;
+            }
+            let objects = try_new_chunk()?;
             self.program.try_reserve(1).ok()?;
-            self.program.push(chunk);
+            self.program.push(Entry::holding(objects));
+            self.with_room = chunk as u32;
+        }
+        let entry = &mut self.program[self.with_room as usize];
+        if entry.objects.is_none() {
+            entry.objects = Some(try_new_chunk()?);
         }
         Some(self.place(object))
     }
 
-    /// The bytes [`Self::try_allocate`] asks the allocator for: none while the last chunk has a
-    /// place left, and otherwise a chunk and the directory's growth.
+    /// Whether chunk `chunk` can be opened: whether every place in it can be named by an id.
+    fn can_open(&self, chunk: usize) -> bool {
+        self.resident.len() + (chunk + 1) * CHUNK <= ObjectId::PLACES
+    }
+
+    /// The bytes [`Self::try_allocate`] asks the allocator for: none while the lowest chunk with a
+    /// free place holds its memory, a chunk where that chunk gave its memory back, and a chunk and
+    /// the directory's growth where no chunk has a free place.
     pub(crate) fn growth_for_next(&self) -> usize {
-        if self.made % CHUNK != 0 {
-            return 0;
+        let chunk_bytes = CHUNK * core::mem::size_of::<Object>();
+        if self.with_room != NO_CHUNK {
+            return if self.program[self.with_room as usize].objects.is_some() { 0 } else { chunk_bytes };
         }
         let directory = crate::object::growth_bytes(
             self.program.len(),
             self.program.capacity(),
             1,
-            core::mem::size_of::<Box<[Object; CHUNK]>>(),
+            core::mem::size_of::<Entry>(),
         );
-        (CHUNK * core::mem::size_of::<Object>()).saturating_add(directory)
+        chunk_bytes.saturating_add(directory)
     }
 
-    /// Puts `object` in the next place of the last chunk, which has one.
+    /// Puts `object` in the lowest free place of the lowest chunk with one, which holds its memory.
     fn place(&mut self, object: Object) -> ObjectId {
-        let id = ObjectId((self.resident.len() + self.made) as u32);
-        self.program[self.made >> CHUNK_BITS][self.made & (CHUNK - 1)] = object;
-        self.made += 1;
-        id
+        let chunk = self.with_room as usize;
+        let entry = &mut self.program[chunk];
+        let place = (!(entry.occupied | entry.retired)).trailing_zeros() as usize;
+        match entry.objects.as_mut() {
+            Some(objects) => objects[place] = object,
+            None => unreachable!("a chunk is given its memory before any place in it"),
+        }
+        entry.occupied |= 1 << place;
+        if !entry.has_room() {
+            self.with_room = entry.next_with_room;
+            entry.next_with_room = NO_CHUNK;
+        }
+        self.live += 1;
+        ObjectId::at(self.resident.len() + chunk * CHUNK + place, entry.generation[place])
+    }
+
+    /// Frees the object `id` names: the object is dropped, its place takes its next generation, and
+    /// the place can be given to another object, under another id. `id`, and every copy of it, then
+    /// reaches no object until the place's generation comes round to `id`'s again, `u8::MAX` objects
+    /// later ([`ObjectId`] says how); an id of a place's first generation never does.
+    ///
+    /// In the stress build the place is never given out again, so its generation never comes round,
+    /// and a copy of `id` reaches no object at any use.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object of the program: a resident realm object lives as long as the
+    /// table, and an object is freed once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn free(&mut self, id: ObjectId) {
+        let (chunk, place) = self.locate(id);
+        let entry = &mut self.program[chunk];
+        let had_room = entry.has_room();
+        entry.release(place);
+        let gained_room = !had_room && entry.has_room();
+        self.live -= 1;
+        if gained_room {
+            self.list_with_room(chunk);
+        }
+    }
+
+    /// Lists chunk `chunk`, which has just gained a free place and holds its memory, among the chunks
+    /// with a free place, where the list's order puts it: after every listed chunk below it that
+    /// holds its memory, and before every other.
+    fn list_with_room(&mut self, chunk: usize) {
+        let mut below = NO_CHUNK;
+        let mut above = self.with_room;
+        while above != NO_CHUNK && (above as usize) < chunk && self.program[above as usize].objects.is_some() {
+            below = above;
+            above = self.program[above as usize].next_with_room;
+        }
+        self.program[chunk].next_with_room = above;
+        if below == NO_CHUNK {
+            self.with_room = chunk as u32;
+        } else {
+            self.program[below as usize].next_with_room = chunk as u32;
+        }
+    }
+
+    /// Marks the object `id` names as reached by the collection under way, and answers whether it
+    /// had not been reached before. A resident realm object is never marked: the collector traces
+    /// every one as a root.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object, as [`Self::get`].
+    pub(crate) fn try_mark(&self, id: ObjectId) -> bool {
+        if self.is_realm(id) {
+            return false;
+        }
+        let (chunk, place) = self.locate(id);
+        let marked = &self.program[chunk].marked;
+        let bit = 1 << place;
+        if marked.get() & bit != 0 {
+            return false;
+        }
+        marked.set(marked.get() | bit);
+        true
+    }
+
+    /// Records that the reached object `id` names is still to be traced: the collector's mark stack
+    /// had no room for it. A resident realm object is traced as a root, and never recorded.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object, as [`Self::get`].
+    pub(crate) fn set_grey(&self, id: ObjectId) {
+        if self.is_realm(id) {
+            return;
+        }
+        let (chunk, place) = self.locate(id);
+        let grey = &self.program[chunk].grey;
+        grey.set(grey.get() | 1 << place);
+        if (chunk as u32) < self.grey_from.get() {
+            self.grey_from.set(chunk as u32);
+        }
+    }
+
+    /// A reached object still to be traced, taken off that record; `None` when there is none.
+    ///
+    /// The search starts at the lowest chunk an object was recorded in since the last search ended,
+    /// so a collection's searches together read each chunk's record about once, however many objects
+    /// its mark stack had no room for.
+    pub(crate) fn take_grey(&self) -> Option<ObjectId> {
+        let from = self.grey_from.get() as usize;
+        let found = self.program.iter().enumerate().skip(from).find(|(_, entry)| entry.grey.get() != 0);
+        let Some((chunk, entry)) = found else {
+            self.grey_from.set(NO_CHUNK);
+            return None;
+        };
+        self.grey_from.set(chunk as u32);
+        let grey = entry.grey.get();
+        let place = grey.trailing_zeros() as usize;
+        entry.grey.set(grey & (grey - 1));
+        Some(ObjectId::at(self.resident.len() + chunk * CHUNK + place, entry.generation[place]))
+    }
+
+    /// Frees every object of the program that the collection did not reach, except those whose
+    /// places are below `keep_below` (the realm's), and clears every mark for the next collection;
+    /// answers how many it freed. Each object is freed as [`Self::free`] frees one.
+    ///
+    /// Then a chunk left with no object gives its memory back to the allocator, except one, kept
+    /// for the next objects made (in the stress build, a chunk whose every place was freed gives its
+    /// memory back too, since none of its places is given out again); and the chunks with a free place
+    /// are listed so that a new object takes the lowest free place of a chunk that holds its memory,
+    /// before any chunk that does not.
+    pub(crate) fn sweep(&mut self, keep_below: usize) -> usize {
+        let resident = self.resident.len();
+        let mut freed = 0;
+        for (chunk, entry) in self.program.iter_mut().enumerate() {
+            let mut dying = entry.occupied & !entry.marked.replace(0);
+            entry.grey.set(0);
+            while dying != 0 {
+                let place = dying.trailing_zeros() as usize;
+                dying &= dying - 1;
+                if resident + chunk * CHUNK + place < keep_below {
+                    continue;
+                }
+                entry.release(place);
+                freed += 1;
+            }
+        }
+        self.grey_from.set(NO_CHUNK);
+        self.live -= freed;
+        self.relist_chunks_with_room();
+        freed
+    }
+
+    /// Gives back the memory of every chunk with no object, but one with a free place, and lists the
+    /// chunks with a free place: those holding their memory first, each group in place order.
+    fn relist_chunks_with_room(&mut self) {
+        let mut kept_one = false;
+        for entry in &mut self.program {
+            if entry.occupied != 0 || entry.objects.is_none() {
+                continue;
+            }
+            if entry.has_room() && !kept_one {
+                kept_one = true;
+            } else {
+                entry.objects = None;
+            }
+        }
+        self.with_room = NO_CHUNK;
+        for holding in [false, true] {
+            for chunk in (0..self.program.len()).rev() {
+                let entry = &mut self.program[chunk];
+                if entry.has_room() && entry.objects.is_some() == holding {
+                    entry.next_with_room = self.with_room;
+                    self.with_room = chunk as u32;
+                } else if !entry.has_room() {
+                    entry.next_with_room = NO_CHUNK;
+                }
+            }
+        }
+    }
+
+    /// The chunk and the place of the program object `id` names.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object of the program: a place past the directory, a place that holds no
+    /// object, or one whose generation is not the id's.
+    fn locate(&self, id: ObjectId) -> (usize, usize) {
+        let index = id.place().wrapping_sub(self.resident.len());
+        let (chunk, place) = (index >> CHUNK_BITS, index & (CHUNK - 1));
+        let named = id.place() >= self.resident.len()
+            && self.program.get(chunk).is_some_and(|entry| {
+                entry.occupied & (1 << place) != 0 && entry.generation[place] == id.generation()
+            });
+        assert!(named, "no object has the id {}", id.0);
+        (chunk, place)
     }
 
     /// Reading. Incapable of promoting anything, on either side of the split.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object: past the last place made, a freed place, or a place whose
+    /// generation has moved on since the id was given out.
     #[must_use]
     pub(crate) fn get(&self, id: ObjectId) -> &Object {
-        let index = id.0 as usize;
+        let index = id.place();
         if index < self.resident.len() {
+            assert!(id.generation() == 0, "no object has the id {}", id.0);
             let slot = self.promoted[index];
             return if slot == NOT_PROMOTED {
                 &self.resident[index]
@@ -219,9 +544,11 @@ impl Heap {
                 &self.copies[slot as usize]
             };
         }
-        let index = index - self.resident.len();
-        assert!(index < self.made, "no object has the id {}", id.0);
-        &self.program[index >> CHUNK_BITS][index & (CHUNK - 1)]
+        let (chunk, place) = self.locate(id);
+        match &self.program[chunk].objects {
+            Some(objects) => &objects[place],
+            None => unreachable!("a chunk holding an object holds its memory"),
+        }
     }
 
     /// Writing, and **the only way to obtain a `&mut Object` in the engine.**
@@ -229,9 +556,14 @@ impl Heap {
     /// A resident object is copied into RAM here, once, and every later write finds the copy. See
     /// the module header for why the barrier is one object-level promotion rather than a wrapper
     /// around each of the twenty slots.
+    ///
+    /// # Panics
+    ///
+    /// Where `id` names no object, as [`Self::get`].
     pub(crate) fn get_mut(&mut self, id: ObjectId) -> &mut Object {
-        let index = id.0 as usize;
+        let index = id.place();
         if index < self.resident.len() {
+            assert!(id.generation() == 0, "no object has the id {}", id.0);
             let mut slot = self.promoted[index];
             if slot == NOT_PROMOTED {
                 self.copies.push(self.resident[index].clone());
@@ -240,12 +572,27 @@ impl Heap {
             }
             return &mut self.copies[slot as usize];
         }
-        let index = index - self.resident.len();
-        assert!(index < self.made, "no object has the id {}", id.0);
-        &mut self.program[index >> CHUNK_BITS][index & (CHUNK - 1)]
+        let (chunk, place) = self.locate(id);
+        match &mut self.program[chunk].objects {
+            Some(objects) => &mut objects[place],
+            None => unreachable!("a chunk holding an object holds its memory"),
+        }
     }
 
-    /// Every addressable object in id order, resolving each id the way [`Self::get`] would.
+    /// The program's objects, in place order: each occupied place of each chunk.
+    fn program_objects(&self) -> impl Iterator<Item = &Object> {
+        self.program.iter().flat_map(|entry| {
+            let occupied = entry.occupied;
+            entry
+                .objects
+                .iter()
+                .flat_map(move |objects| (0..CHUNK).filter(move |place| occupied & (1 << place) != 0).map(move |place| &objects[place]))
+        })
+    }
+
+    /// Every addressable object, resolving each id the way [`Self::get`] would: the resident realm's
+    /// in id order, then the program's in place order. Place order is id order only until a place is
+    /// given out again, since an id carries its place's generation in its high bits.
     ///
     /// Used by the residency census, which must see the EFFECTIVE object for each id: a promoted
     /// realm object's copy is what costs RAM, and its flash original costs none.
@@ -259,7 +606,7 @@ impl Heap {
                     &self.copies[slot as usize]
                 }
             })
-            .chain(self.program.iter().flat_map(|chunk| chunk.iter()).take(self.made))
+            .chain(self.program_objects())
     }
 
     /// Every object that is in RAM, which is what a residency figure counts.
@@ -268,7 +615,7 @@ impl Heap {
     /// 462 objects whether they are resident or not, and this walks only what was paid for.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn iter_ram(&self) -> impl Iterator<Item = &Object> {
-        self.copies.iter().chain(self.program.iter().flat_map(|chunk| chunk.iter()).take(self.made))
+        self.copies.iter().chain(self.program_objects())
     }
 
     /// Moves a realm that is entirely in RAM into leaked memory, and reopens this heap on top of it
@@ -300,10 +647,20 @@ impl Heap {
     pub(crate) fn make_resident_by_leaking(&mut self) {
         assert!(self.resident.is_empty(), "the realm is already resident");
         assert!(self.copies.is_empty(), "there is nothing to promote from yet");
-        let made = self.made;
-        let chunks = core::mem::take(&mut self.program);
-        let mut objects: Vec<Object> =
-            chunks.into_iter().flat_map(|chunk| chunk.into_iter()).take(made).collect();
+        let made = self.live;
+        let dense = self.program.iter().enumerate().all(|(chunk, entry)| {
+            let held = made.saturating_sub(chunk * CHUNK).min(CHUNK);
+            let expected = if held == CHUNK { ALL_PLACES } else { (1u32 << held) - 1 };
+            entry.occupied == expected && entry.generation.iter().all(|generation| *generation == 0)
+        });
+        assert!(dense, "a realm with a freed place cannot be made resident with its ids kept");
+        let entries = core::mem::take(&mut self.program);
+        let mut objects: Vec<Object> = entries
+            .into_iter()
+            .filter_map(|entry| entry.objects)
+            .flat_map(|chunk| chunk.into_iter())
+            .take(made)
+            .collect();
         let count = objects.len();
         for object in &mut objects {
             object.make_stores_static_for_test();
@@ -367,7 +724,7 @@ mod the_table_grows_a_chunk_at_a_time {
         }
         let walked: Vec<_> = heap.iter().map(|object| object.prototype).collect();
         let made: Vec<_> = (0..count).map(|index| Some(ObjectId(index as u32))).collect();
-        assert_eq!(walked, made, "iteration is in id order");
+        assert_eq!(walked, made, "iteration is in place order, which is id order while no place was given out again");
     }
 
     /// A write through the last id of one chunk and the first of the next lands on that object and
@@ -412,7 +769,7 @@ mod the_table_grows_a_chunk_at_a_time {
         assert_eq!(
             heap.ram_table_bytes(),
             6 * CHUNK * core::mem::size_of::<Object>()
-                + heap.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>(),
+                + heap.program.capacity() * core::mem::size_of::<Entry>(),
         );
     }
 
@@ -426,19 +783,19 @@ mod the_table_grows_a_chunk_at_a_time {
         assert_eq!(heap.iter_ram().count(), CHUNK + 1, "a RAM walk saw an unused place");
     }
 
-    /// The directory is the table's one block that is not a chunk: one pointer per chunk, so it is
-    /// smaller than a chunk until the table has more chunks than a chunk has bytes per pointer, and
+    /// The directory is the table's one block that is not a chunk: one entry per chunk, so it is
+    /// smaller than a chunk until the table has more chunks than a chunk has bytes per entry, and
     /// only then do the objects' storage and the largest block part company.
     #[test]
-    fn the_directory_is_smaller_than_a_chunk_until_it_holds_a_chunks_worth_of_pointers() {
+    fn the_directory_is_smaller_than_a_chunk_until_it_holds_a_chunks_worth_of_entries() {
         let chunk_bytes = CHUNK * core::mem::size_of::<Object>();
-        let pointer_bytes = core::mem::size_of::<Box<[Object; CHUNK]>>();
-        let chunks_before_it_outgrows_one = chunk_bytes / pointer_bytes;
+        let entry_bytes = core::mem::size_of::<Entry>();
+        let chunks_before_it_outgrows_one = chunk_bytes / entry_bytes;
         let below = Heap::new((chunks_before_it_outgrows_one - 1) * CHUNK);
-        assert!(below.program.capacity() * pointer_bytes <= chunk_bytes, "the directory outgrew a chunk early");
+        assert!(below.program.capacity() * entry_bytes <= chunk_bytes, "the directory outgrew a chunk early");
         let above = Heap::new((chunks_before_it_outgrows_one + 1) * CHUNK);
         assert!(
-            above.program.capacity() * pointer_bytes > chunk_bytes,
+            above.program.capacity() * entry_bytes > chunk_bytes,
             "past {chunks_before_it_outgrows_one} chunks the directory is the largest block, and the claim about chunks no longer bounds it"
         );
     }
@@ -449,8 +806,382 @@ mod the_table_grows_a_chunk_at_a_time {
         let heap = Heap::new(512);
         assert!(heap.program.capacity() >= 512 / CHUNK);
         assert_eq!(heap.len(), 0);
-        let directory = heap.program.capacity() * core::mem::size_of::<Box<[Object; CHUNK]>>();
+        let directory = heap.program.capacity() * core::mem::size_of::<Entry>();
         assert_eq!(heap.ram_table_bytes(), directory, "the hint reserved a chunk");
+    }
+}
+
+#[cfg(test)]
+mod the_table_reuses_its_places {
+    use super::*;
+
+    /// An object that says which object it was made as, through its prototype slot.
+    fn tagged(index: usize) -> Object {
+        Object::new(Some(ObjectId(index as u32)))
+    }
+
+    /// The place an id names: its low 24 bits. The bits above them are the place's generation.
+    fn place_of(id: ObjectId) -> u32 {
+        id.0 & 0x00FF_FFFF
+    }
+
+    fn heap_of(count: usize) -> (Heap, Vec<ObjectId>) {
+        let mut heap = Heap::new(0);
+        let ids = (0..count).map(|index| heap.allocate(tagged(index))).collect();
+        (heap, ids)
+    }
+
+    /// Objects made in order in an empty table get their places as their ids, 0, 1, 2 and so on:
+    /// the realm's generated tables write the ids of its objects as those numbers.
+    #[test]
+    fn objects_made_in_order_in_an_empty_table_get_their_places_as_ids() {
+        let (_, ids) = heap_of(3 * CHUNK + 1);
+        let expected: Vec<_> = (0..3 * CHUNK as u32 + 1).map(ObjectId).collect();
+        assert_eq!(ids, expected);
+    }
+
+    /// A freed place is given to the next object made, under an id that is not the freed object's.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_freed_place_is_given_to_the_next_object_under_a_new_id() {
+        let (mut heap, ids) = heap_of(3 * CHUNK);
+        let freed = ids[CHUNK + 5];
+        heap.free(freed);
+        let made = heap.allocate(tagged(999));
+        assert_eq!(place_of(made), place_of(freed), "the freed place was not given out again");
+        assert_ne!(made, freed, "the new object took the freed object's id");
+        assert_eq!(heap.get(made).prototype, Some(ObjectId(999)));
+        assert_eq!(heap.iter().count(), 3 * CHUNK, "a walk of the table counts the freed object");
+    }
+
+    /// Freeing one object leaves every other object under its id, and a walk of the table skips the
+    /// freed place.
+    #[test]
+    fn freeing_one_object_leaves_every_other_under_its_own_id() {
+        let (mut heap, ids) = heap_of(2 * CHUNK);
+        heap.free(ids[CHUNK]);
+        for (index, id) in ids.iter().enumerate() {
+            if index != CHUNK {
+                assert_eq!(heap.get(*id).prototype, Some(ObjectId(index as u32)), "id {index}");
+            }
+        }
+        let walked: Vec<_> = heap.iter().map(|object| object.prototype).collect();
+        let kept: Vec<_> =
+            (0..2 * CHUNK).filter(|index| *index != CHUNK).map(|index| Some(ObjectId(index as u32))).collect();
+        assert_eq!(walked, kept, "a walk of the table saw the freed place");
+    }
+
+    /// A walk of the table goes in place order, which is not id order once a place is given out
+    /// again: the object made in a freed place is in a later generation of it, and so has the larger
+    /// id.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_walk_of_the_table_goes_in_place_order() {
+        let (mut heap, ids) = heap_of(3);
+        heap.free(ids[0]);
+        let made = heap.allocate(tagged(9));
+        assert_eq!(place_of(made), 0, "the freed place was not given out again");
+        assert!(made > ids[2], "the object made in the freed place does not have the larger id");
+        let walked: Vec<_> = heap.iter().map(|object| object.prototype).collect();
+        let by_place = [Some(ObjectId(9)), Some(ObjectId(1)), Some(ObjectId(2))];
+        assert_eq!(walked, by_place, "the walk is not in place order");
+    }
+
+    /// An id kept after its object was freed reaches no object.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_kept_past_its_object_is_refused_when_read() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        heap.free(ids[3]);
+        let _ = heap.get(ids[3]);
+    }
+
+    /// Nor does it reach the object later made in its place.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_kept_past_its_object_is_refused_when_its_place_holds_another() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        heap.free(ids[3]);
+        let _ = heap.allocate(tagged(7));
+        heap.get_mut(ids[3]).extensible = false;
+    }
+
+    /// An object is freed once.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_object_is_freed_once() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        heap.free(ids[3]);
+        heap.free(ids[3]);
+    }
+
+    /// A freed place is given out before any new chunk is opened, and asks the allocator for
+    /// nothing: the table does not grow while it has a place to give. The lowest chunk with a free
+    /// place gives first, though its place was freed before the other's.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_freed_place_is_given_out_before_a_new_chunk_is_opened() {
+        let (mut heap, ids) = heap_of(2 * CHUNK);
+        heap.free(ids[4]);
+        heap.free(ids[CHUNK + 9]);
+        assert_eq!(heap.growth_for_next(), 0, "a freed place needs no new room");
+        let first = heap.allocate(tagged(100));
+        let second = heap.allocate(tagged(101));
+        assert_eq!(heap.program.len(), 2, "a chunk was opened while a freed place was free");
+        assert_eq!(
+            [place_of(first), place_of(second)],
+            [4, CHUNK as u32 + 9],
+            "the lowest chunk with a free place did not give first"
+        );
+        assert_ne!(heap.growth_for_next(), 0, "with every place held, the next object needs a chunk");
+    }
+
+    /// A new object takes the lowest free place of the lowest chunk with one, whatever order the
+    /// places were freed in.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_new_object_takes_the_lowest_free_place_whatever_order_the_places_were_freed_in() {
+        let (mut heap, ids) = heap_of(4 * CHUNK);
+        for index in [2 * CHUNK + 1, 7, 3 * CHUNK + 30, CHUNK + 2, 5] {
+            heap.free(ids[index]);
+        }
+        let given: Vec<_> = (0..5).map(|turn| place_of(heap.allocate(tagged(200 + turn)))).collect();
+        let lowest_first = [5, 7, CHUNK as u32 + 2, 2 * CHUNK as u32 + 1, 3 * CHUNK as u32 + 30];
+        assert_eq!(given, lowest_first, "a new object did not take the lowest free place");
+        assert_eq!(heap.program.len(), 4, "a chunk was opened while a freed place was free");
+    }
+
+    /// A place's generation runs from 1 to 255 and then from 1 again: never back to 0, which is only
+    /// a place's first generation.
+    #[test]
+    fn a_places_generation_never_comes_back_to_its_first() {
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(254), 255);
+        assert_eq!(next_generation(255), 1);
+        let mut generation = 0;
+        for _ in 0..600 {
+            generation = next_generation(generation);
+            assert_ne!(generation, 0);
+        }
+    }
+
+    /// An id kept past its object names none of the objects made in its place after it until the
+    /// place's generation comes round to the id's, `u8::MAX` objects later, and the object made then
+    /// gets the kept id: how far the check reaches, as `ObjectId`'s doc states it. An id of the
+    /// place's first generation is never given out again.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_kept_id_names_no_later_object_until_its_places_generation_comes_round() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        let first = ids[3];
+        heap.free(first);
+        let kept = heap.allocate(tagged(500));
+        assert_eq!(place_of(kept), place_of(first), "the freed place was not given out again");
+        heap.free(kept);
+        for later in 1..u8::MAX {
+            let made = heap.allocate(tagged(600));
+            assert_ne!(made, kept, "the kept id was given out again {later} objects later");
+            assert_ne!(made, first, "an id of the place's first generation was given out again");
+            heap.free(made);
+        }
+        let made = heap.allocate(tagged(700));
+        assert_eq!(made, kept, "the place's generation did not come round to the kept id's");
+    }
+
+    /// A place past the object table's index range has no id: asking for one stops the engine, where
+    /// the place's high bits would have been taken for a generation, naming another place.
+    #[test]
+    #[should_panic(expected = "a place past the object table's index range has no id")]
+    fn a_place_past_the_index_range_has_no_id() {
+        let _ = ObjectId::at(ObjectId::PLACES, 0);
+    }
+
+    /// An id outside the object table's index range, or a place's id in the wrong generation, names
+    /// no object.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_of_a_live_place_in_another_generation_is_refused() {
+        let (heap, ids) = heap_of(CHUNK);
+        let other = ObjectId::at(ids[5].place(), 7);
+        let _ = heap.get(other);
+    }
+
+    /// In the stress build a freed place is never given out again, so the next object goes to a
+    /// place no object has had.
+    #[cfg(feature = "gc-stress")]
+    #[test]
+    fn in_the_stress_build_a_freed_place_is_never_given_out_again() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        heap.free(ids[3]);
+        let made = heap.allocate(tagged(100));
+        assert_eq!(place_of(made), CHUNK as u32, "the stress build gave a freed place out again");
+        assert_eq!(heap.program.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod a_sweep_frees_what_no_collection_reached {
+    use super::*;
+
+    /// An object that says which object it was made as, through its prototype slot.
+    fn tagged(index: usize) -> Object {
+        Object::new(Some(ObjectId(index as u32)))
+    }
+
+    /// The place an id names: its low 24 bits. The bits above them are the place's generation.
+    fn place_of(id: ObjectId) -> u32 {
+        id.0 & 0x00FF_FFFF
+    }
+
+    fn heap_of(count: usize) -> (Heap, Vec<ObjectId>) {
+        let mut heap = Heap::new(0);
+        let ids = (0..count).map(|index| heap.allocate(tagged(index))).collect();
+        (heap, ids)
+    }
+
+    /// Marks the objects at `indexes` of `ids` as reached, as a collection would.
+    fn reach(heap: &Heap, ids: &[ObjectId], indexes: impl IntoIterator<Item = usize>) {
+        for index in indexes {
+            assert!(heap.try_mark(ids[index]), "object {index} was reached twice");
+        }
+    }
+
+    /// Which chunks hold their memory.
+    fn held(heap: &Heap) -> Vec<bool> {
+        heap.program.iter().map(|entry| entry.objects.is_some()).collect()
+    }
+
+    /// A sweep frees exactly the objects the collection did not reach, each reached one keeps its id
+    /// and what it holds, and the marks are cleared for the next collection.
+    #[test]
+    fn a_sweep_frees_what_was_not_reached_and_keeps_what_was() {
+        let (mut heap, ids) = heap_of(3 * CHUNK);
+        let kept = [0, 5, CHUNK + 1, 2 * CHUNK + 31];
+        reach(&heap, &ids, kept);
+        assert_eq!(heap.sweep(0), 3 * CHUNK - kept.len(), "the sweep freed the wrong number of objects");
+        assert_eq!(heap.len(), kept.len());
+        for index in kept {
+            assert_eq!(heap.get(ids[index]).prototype, Some(ObjectId(index as u32)), "object {index}");
+        }
+        assert_eq!(heap.sweep(0), kept.len(), "a mark outlived its collection");
+        assert_eq!(heap.len(), 0);
+    }
+
+    /// An id the sweep freed names no object.
+    #[test]
+    #[should_panic(expected = "no object has the id")]
+    fn an_id_the_sweep_freed_names_no_object() {
+        let (mut heap, ids) = heap_of(CHUNK);
+        reach(&heap, &ids, [0]);
+        heap.sweep(0);
+        let _ = heap.get(ids[1]);
+    }
+
+    /// Nothing below `keep_below` is freed, reached or not: the realm's objects.
+    #[test]
+    fn a_sweep_frees_nothing_below_its_bound() {
+        let (mut heap, ids) = heap_of(2 * CHUNK);
+        assert_eq!(heap.sweep(CHUNK + 3), CHUNK - 3);
+        for (index, id) in ids.iter().enumerate().take(CHUNK + 3) {
+            assert_eq!(heap.get(*id).prototype, Some(ObjectId(index as u32)), "object {index}");
+        }
+    }
+
+    /// A table whose chunk 0 is empty and kept, as the one empty chunk kept for the next objects;
+    /// whose chunk 1 is empty and gave its memory back; and whose chunk 2 holds all its objects but
+    /// the one at its place 7.
+    #[cfg(not(feature = "gc-stress"))]
+    fn a_table_with_a_given_back_chunk_below_a_held_one() -> Heap {
+        let (mut heap, ids) = heap_of(3 * CHUNK);
+        reach(&heap, &ids, (2 * CHUNK..3 * CHUNK).filter(|index| *index != 2 * CHUNK + 7));
+        heap.sweep(0);
+        assert_eq!(held(&heap), [true, false, true], "the sweep kept the wrong chunks' memory");
+        heap
+    }
+
+    /// Once the kept empty chunk is full, a new object takes the free place of a chunk that holds its
+    /// memory, though a chunk below it with free places gave its memory back, and asks the allocator
+    /// for nothing.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_held_chunks_free_place_is_given_before_a_chunk_that_gave_its_memory_back() {
+        let mut heap = a_table_with_a_given_back_chunk_below_a_held_one();
+        let first: Vec<_> = (0..CHUNK).map(|turn| place_of(heap.allocate(tagged(100 + turn)))).collect();
+        assert_eq!(first, (0..CHUNK as u32).collect::<Vec<_>>(), "the kept empty chunk did not give first");
+        assert_eq!(heap.growth_for_next(), 0, "the next object asked for room a held chunk had");
+        let made = heap.allocate(tagged(200));
+        assert_eq!(place_of(made), 2 * CHUNK as u32 + 7, "the held chunk's free place was not given next");
+    }
+
+    /// A chunk that gave its memory back is given it again when an object needs one of its places,
+    /// and `growth_for_next` answers the chunk's bytes for it; both ways of asking.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_chunk_that_gave_its_memory_back_takes_an_object_again() {
+        let chunk_bytes = CHUNK * core::mem::size_of::<Object>();
+        for refusable in [false, true] {
+            let mut heap = a_table_with_a_given_back_chunk_below_a_held_one();
+            for turn in 0..=CHUNK {
+                heap.allocate(tagged(100 + turn));
+            }
+            assert_eq!(heap.growth_for_next(), chunk_bytes, "the given-back chunk's room was mispriced");
+            let made = if refusable {
+                heap.try_allocate(tagged(300)).expect("a host heap gives a chunk")
+            } else {
+                heap.allocate(tagged(300))
+            };
+            assert_eq!(place_of(made), CHUNK as u32, "the given-back chunk did not take the object");
+            assert_eq!(heap.get(made).prototype, Some(ObjectId(300)));
+            assert_eq!(held(&heap), [true, true, true]);
+        }
+    }
+
+    /// A place freed in a held chunk is listed before a chunk below it that gave its memory back, so
+    /// the next object takes it and asks the allocator for nothing.
+    #[cfg(not(feature = "gc-stress"))]
+    #[test]
+    fn a_freed_place_in_a_held_chunk_is_given_before_a_chunk_that_gave_its_memory_back() {
+        let (mut heap, ids) = heap_of(4 * CHUNK);
+        reach(&heap, &ids, 2 * CHUNK..4 * CHUNK);
+        heap.sweep(0);
+        assert_eq!(held(&heap), [true, false, true, true]);
+        for turn in 0..CHUNK {
+            heap.allocate(tagged(100 + turn));
+        }
+        heap.free(ids[3 * CHUNK + 4]);
+        assert_eq!(heap.growth_for_next(), 0, "the freed place was listed after a chunk without memory");
+        let made = heap.allocate(tagged(200));
+        assert_eq!(place_of(made), 3 * CHUNK as u32 + 4);
+    }
+
+    /// In the stress build no freed place is given out again, so a chunk whose every place was freed
+    /// gives its memory back, and the next object opens a new chunk.
+    #[cfg(feature = "gc-stress")]
+    #[test]
+    fn in_the_stress_build_a_chunk_whose_every_place_was_freed_gives_its_memory_back() {
+        let (mut heap, _) = heap_of(2 * CHUNK);
+        assert_eq!(heap.sweep(0), 2 * CHUNK);
+        assert_eq!(held(&heap), [false, false], "a chunk no place of which can hold an object kept its memory");
+        let made = heap.allocate(tagged(100));
+        assert_eq!(place_of(made), 2 * CHUNK as u32);
+        assert_eq!(held(&heap), [false, false, true]);
+    }
+
+    /// An object recorded as still to be traced is found again, once, whichever chunk it is in, and
+    /// a search with none left finds none.
+    #[test]
+    fn an_object_recorded_as_still_to_be_traced_is_found_once() {
+        let (heap, ids) = heap_of(3 * CHUNK);
+        for index in [2 * CHUNK + 9, 4, CHUNK + 30] {
+            assert!(heap.try_mark(ids[index]));
+            heap.set_grey(ids[index]);
+        }
+        let mut found: Vec<_> = core::iter::from_fn(|| heap.take_grey()).collect();
+        found.sort_unstable();
+        assert_eq!(found, [ids[4], ids[CHUNK + 30], ids[2 * CHUNK + 9]]);
+        assert_eq!(heap.take_grey(), None);
+        heap.set_grey(ids[1]);
+        assert_eq!(heap.take_grey(), Some(ids[1]), "a record made after a search found none was missed");
     }
 }
 
@@ -708,6 +1439,18 @@ mod the_id_mapping {
         heap.get_mut(ObjectId(0)).extensible = false;
         assert_eq!(heap.len(), 4, "promotion changed the addressable count");
         assert_eq!(heap.allocate(Object::new(None)), ObjectId(4));
+    }
+
+    /// A realm object has only its place's first generation, so an id of a realm object's place in
+    /// any other generation names no object: it is neither resident nor the realm's.
+    #[test]
+    fn a_realm_places_id_in_another_generation_is_neither_resident_nor_the_realms() {
+        let heap = Heap::with_resident(resident_realm());
+        let other = ObjectId::at(0, 7);
+        assert!(!heap.is_resident(other), "an id in another generation read as resident");
+        assert!(!heap.is_realm(other), "an id in another generation read as the realm's");
+        assert!(heap.is_resident(ObjectId(0)), "the realm's own id stopped reading as resident");
+        assert!(heap.is_realm(ObjectId(0)), "the realm's own id stopped reading as the realm's");
     }
 
     /// With no resident realm this type behaves as a plain `Vec<Object>`: every id is a program id

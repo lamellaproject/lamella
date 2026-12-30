@@ -31,7 +31,6 @@ macro_rules! anchor_seam_shim {
 
 anchor_seam_shim!("lamella_gc_new");
 
-const STACK_BYTES: u32 = super::worker_stack_top(1) - super::worker_stack_top(0);
 const RECORD_BYTES: u32 = size_of::<Record>() as u32;
 // Startup initializes the pool before installing its hook or entering
 // managed code. The boot stub needs only to clear this storage.
@@ -101,14 +100,14 @@ unsafe fn install() -> bool {
     );
     let base = unsafe { ptr::read_volatile(base) };
     let top = unsafe { ptr::read_volatile(end) } & !15;
-    let available = top.saturating_sub(base).saturating_sub(STACK_BYTES);
+    let available = top.saturating_sub(base).saturating_sub(super::worker_stacks().bytes);
     let count = (available / (16 * RECORD_BYTES)).min(4096) & !1;
     if base == 0 || count == 0 {
         return false;
     }
     let records = top - count * RECORD_BYTES;
     unsafe {
-        ptr::write_volatile(end, records - STACK_BYTES);
+        ptr::write_volatile(end, records - super::worker_stacks().bytes);
         if !collector::ensure_device_heap() {
             return false;
         }
@@ -123,6 +122,7 @@ unsafe fn install() -> bool {
             count as usize,
         )));
         STACK_TOP = records;
+        publish_callback_limit(0);
 
         // Main is the only runnable thread. The service owns the last
         // place even while idle. The intervening places are free for
@@ -130,10 +130,12 @@ unsafe fn install() -> bool {
         sched_ensure_init();
         let s = &mut *state();
         s.contexts[MAX_THREADS] = start_service(records);
+        s.entries[MAX_THREADS] = 0;
+        s.entry_args[MAX_THREADS] = 0;
         s.count = PLACES as u32;
         s.done = (1 << MAX_THREADS) - 2;
     }
-    lamella_gc::set_device_collect_hook(collect);
+    lamella_gc::set_device_collect_hook(worker_collect);
     true
 }
 
@@ -142,7 +144,7 @@ unsafe fn install() -> bool {
 #[no_mangle]
 pub extern "C" fn lamella_start_finalizers() -> u32 {
     if !with_interrupts_masked(|| unsafe { install() }) {
-        super::lamella_heap_exhausted(STACK_BYTES + 2 * RECORD_BYTES, 0);
+        super::lamella_heap_exhausted(super::worker_stacks().bytes + 2 * RECORD_BYTES, 0);
     }
     unsafe { f0() }
 }
@@ -189,7 +191,11 @@ fn retry_after_finalizers<T>(attempt: impl Fn() -> Option<T>) -> Option<T> {
         }
         // The mask and every borrow of the registry end before the switch.
         // A finalizer may yield several times before it releases a record.
-        while (*state()).runnable & (1 << MAX_THREADS) != 0 {
+        // It releases none while it waits for a type initializer that
+        // needs this allocation.
+        while (*state()).runnable & (1 << MAX_THREADS) != 0
+            && !initializer_needs(AWAITED[MAX_THREADS], (*state()).current as usize)
+        {
             sched_yield();
         }
     }
@@ -252,12 +258,12 @@ fn state() -> *mut Scheduler {
 
 unsafe fn start_service(top: u32) -> ThreadContext {
     if CHECK_CANARY {
-        unsafe { ptr::write_volatile((top - STACK_BYTES) as *mut u32, CANARY) };
+        unsafe { ptr::write_volatile((top - super::worker_stacks().bytes) as *mut u32, CANARY) };
     }
     let entry = service as *const () as u32;
     #[cfg(target_arch = "arm")]
     {
-        ThreadContext::starting(top, entry | 1, top - STACK_BYTES)
+        ThreadContext::starting(top, entry | 1, top - super::worker_stacks().bytes)
     }
     #[cfg(target_arch = "riscv32")]
     {
@@ -269,19 +275,22 @@ unsafe fn start_service(top: u32) -> ThreadContext {
     }
 }
 
+fn current_stack_top(place: usize) -> u32 {
+    if place == MAX_THREADS {
+        unsafe { STACK_TOP }
+    } else {
+        super::worker_stack_top(place)
+    }
+}
+
 fn check_stack() {
     if CHECK_CANARY {
-        let limit = unsafe { STACK_TOP } - STACK_BYTES;
+        let top = unsafe { STACK_TOP };
+        let limit = top - super::worker_stacks().bytes;
         if unsafe { ptr::read_volatile(limit as *const u32) } != CANARY {
-            // Stop without another call on a damaged stack.
-            #[cfg(target_arch = "arm")]
-            unsafe {
-                core::arch::asm!("udf #0", options(noreturn, nostack))
-            }
-            #[cfg(target_arch = "riscv32")]
-            unsafe {
-                core::arch::asm!("unimp", options(noreturn, nostack))
-            }
+            // No managed frame will resume. Use the top of the service's
+            // own stack to print the failure without another push here.
+            unsafe { stop(top, report::<true>, super::worker_stacks().bytes, 0) }
         }
     }
 }
@@ -321,6 +330,16 @@ extern "C" fn service() -> ! {
                 let entry = entry | 1;
                 let call: extern "C" fn(u32) = core::mem::transmute(entry);
                 call(object.0);
+                // Read the traced owner after the callback, which may have
+                // moved it. Restore its settings before another finalizer
+                // runs or a waiter can inspect the saved Thread.
+                let reset = (*state()).entries[MAX_THREADS];
+                if reset != 0 && ptr::read_volatile(in_flight_pair()) == 0 {
+                    #[cfg(target_arch = "arm")]
+                    let reset = reset | 1;
+                    let restore: extern "C" fn(u32) = core::mem::transmute(reset);
+                    restore((*state()).entry_args[MAX_THREADS]);
+                }
                 check_stack();
                 let tag = ptr::read_volatile(in_flight_pair());
                 if tag != 0 {
@@ -399,3 +418,9 @@ extern "C" fn reregister(object: u32) -> u32 {
     });
     u32::from(registered.is_some())
 }
+
+macro_rules! worker_prefix {
+    () => { "__finalizing_" };
+}
+use lamella_gc::DeviceHeap;
+include!("workers.rs");

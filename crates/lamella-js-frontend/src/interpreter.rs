@@ -8,7 +8,6 @@ use crate::abstract_ops::{self as ops, Comparison, NeedsObjectProtocol};
 use crate::ast::*;
 use crate::object::{Callable, Object, Property, PropertyKey, PropertyKind};
 use crate::string_value::{JsString, JsStringBuilder, KeyText, STRING_BOX};
-use crate::source::Span;
 use crate::value::{JsValue, ObjectId, SymbolId};
 
 /// What an evaluation produced.
@@ -82,8 +81,7 @@ pub(crate) use ok_or_abrupt;
 enum Binds {
     /// `var [a] = x`: find the binding hoisting already created, wherever it went.
     Var,
-    /// A `var` at the TOP LEVEL OF A SCRIPT, whose binding is also a property of the global object
-    /// and has to move with it.
+    /// A `var` at the TOP LEVEL OF A SCRIPT, whose binding is a property of the global object.
     ///
     /// A SEPARATE MODE RATHER THAN A TEST ON THE SCOPE, because `let` and `const` reach the same
     /// leaf through [`Binds::Var`] and must NOT touch the object. Mirroring on "is this the global
@@ -240,7 +238,42 @@ enum Found {
 pub struct Environment {
     bindings: BTreeMap<String, Binding>,
     parent: Option<Rc<core::cell::RefCell<Environment>>>,
+    /// `[[BindingObject]]` (ECMA-262 17th ed, 9.1.1.2), where `kind` is [`EnvironmentKind::With`];
+    /// read nowhere else.
+    with_object: ObjectId,
+    /// The number of the collection that last traced this environment, so one that many closures
+    /// share is traced once in each collection; 0 for one no collection has traced.
+    ///
+    /// Sixteen bits, and the count wraps. When a collection begins, each environment's stamp is the
+    /// last collection's number or 0, because the last collection traced every environment it kept:
+    /// one that no root reached was freed with whatever held it. So a collection's number has only
+    /// to differ from the last one's, and from 0.
+    stamp: core::cell::Cell<u16>,
     kind: EnvironmentKind,
+}
+
+// The kind, the `with` object and the collector's stamp together take the room the kind took when it
+// held the `with` object itself, so an environment costs what it cost before there was a collector.
+const _: () = assert!(
+    core::mem::size_of::<Environment>()
+        == core::mem::size_of::<BTreeMap<String, Binding>>()
+            + core::mem::size_of::<Option<Scope>>()
+            + core::mem::size_of::<Option<ObjectId>>(),
+    "an environment's kind, `with` object and collector's stamp cost what its `with` object alone did",
+);
+
+/// Lets go of the parents in a loop: an environment whose last holder drops it drops each parent it
+/// held the last count of in turn, without recursing as deep as the chain.
+impl Drop for Environment {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(scope) = parent {
+            parent = match Rc::try_unwrap(scope) {
+                Ok(cell) => cell.into_inner().parent.take(),
+                Err(_) => None,
+            };
+        }
+    }
 }
 
 /// What an environment is besides its map of names.
@@ -260,8 +293,9 @@ pub struct Environment {
 /// first environment with a `this` binding (9.4.3), which is a non-arrow function's own,
 /// [`EnvironmentKind::Function`] here, or the global one.
 ///
-/// One field with the `with` statement's binding object, because no environment is two of these
-/// that cannot be named together: the size an `Environment` had is kept.
+/// A `with` environment's binding object is kept beside its kind, in [`Environment`], rather than in
+/// it: the kind is then one byte, and the collector's stamp fits in the room the kind took when it
+/// held the object, so an environment costs what it did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum EnvironmentKind {
     /// A block, a `catch` clause, a loop iteration, an arrow's parameters when its body declares
@@ -279,8 +313,9 @@ enum EnvironmentKind {
     /// A non-arrow function's own environment that its body declares in too: one with simple
     /// parameters.
     FunctionVariable,
-    /// `[[BindingObject]]` of a `with` statement's object environment record.
-    With(ObjectId),
+    /// A `with` statement's object environment record (ECMA-262 17th ed, 9.1.1.2), whose
+    /// `[[BindingObject]]` is the environment's `with_object`.
+    With,
 }
 
 impl EnvironmentKind {
@@ -304,11 +339,6 @@ impl EnvironmentKind {
         }
     }
 }
-
-const _: () = assert!(
-    core::mem::size_of::<EnvironmentKind>() == core::mem::size_of::<Option<ObjectId>>(),
-    "an environment's kind costs what its `with` object alone did",
-);
 
 /// The variable environment of the code whose lexical environment is `scope`: the nearest
 /// environment of the chain that is one, or the global environment, which ends every chain.
@@ -345,10 +375,7 @@ fn in_function(scope: &Scope) -> bool {
 impl Environment {
     /// `[[BindingObject]]`, when this is a `with` statement's object environment record.
     fn with_object(&self) -> Option<ObjectId> {
-        match self.kind {
-            EnvironmentKind::With(object) => Some(object),
-            _ => None,
-        }
+        (self.kind == EnvironmentKind::With).then_some(self.with_object)
     }
 }
 
@@ -438,51 +465,78 @@ impl Reference {
     }
 }
 
-fn new_scope(parent: Option<Scope>) -> Scope {
-    new_scope_of(parent, EnvironmentKind::Declarative)
+/// A new environment over `parent`, which nothing puts on the root stack: the global environment,
+/// made before the interpreter that holds it. Every other environment is made through
+/// [`Interpreter::new_scope_of`], which does.
+fn make_environment(parent: Option<Scope>, kind: EnvironmentKind) -> Scope {
+    Rc::new(core::cell::RefCell::new(Environment {
+        bindings: BTreeMap::new(),
+        parent,
+        with_object: ObjectId::default(),
+        stamp: core::cell::Cell::new(0),
+        kind,
+    }))
 }
 
-fn new_scope_of(parent: Option<Scope>, kind: EnvironmentKind) -> Scope {
-    Rc::new(core::cell::RefCell::new(Environment { bindings: BTreeMap::new(), parent, kind }))
-}
-
-/// The environment a call of `closure` binds its parameters in, over the one the closure was made
-/// in: a non-arrow function's own, which has a `this` binding; an arrow's, which does not.
-fn function_environment(closure: &Closure) -> Scope {
-    let kind =
-        if closure.is_arrow { EnvironmentKind::Declarative } else { EnvironmentKind::Function };
-    new_scope_of(Some(Rc::clone(&closure.scope)), kind)
-}
-
-/// `NewObjectEnvironment(obj, true, outerEnv)`: the environment a `with` statement runs its body in.
-///
-/// It is a REAL LINK IN THE CHAIN and outlives the statement, because a closure made inside the
-/// body captures it -- `with (o) { f = function () { return x; } }` then `o.x = 99` makes `f()`
-/// answer 99. Popping it at the end of the statement would be an environment the program can still
-/// reach and this engine no longer has.
-fn new_with_scope(object: ObjectId, parent: Scope) -> Scope {
-    new_scope_of(Some(parent), EnvironmentKind::With(object))
-}
-
-/// `CreatePerIterationEnvironment`: a fresh environment holding the loop head's `let` bindings,
-/// carrying their current values forward. Returns the environment unchanged when there is nothing
-/// to copy, which is every loop but a `let`-headed `for`.
-fn copy_for_iteration(previous: &Scope, names: &[String]) -> Scope {
-    if names.is_empty() {
-        return Rc::clone(previous);
+impl Interpreter {
+    /// A new declarative environment over `parent`, on the root stack.
+    fn new_scope(&mut self, parent: Option<Scope>) -> Scope {
+        self.new_scope_of(parent, EnvironmentKind::Declarative)
     }
-    let parent = previous.borrow().parent.clone();
-    let next = new_scope(parent);
-    {
-        let source = previous.borrow();
-        let mut target = next.borrow_mut();
-        for name in names {
-            if let Some(binding) = source.bindings.get(name) {
-                target.bindings.insert(name.clone(), binding.clone());
+
+    /// A new environment of the kind given over `parent`, put on the root stack: a block's, a call's
+    /// or an iteration's environment is held by the walk running in it, which no collection can see,
+    /// until a closure or an object takes it.
+    fn new_scope_of(&mut self, parent: Option<Scope>, kind: EnvironmentKind) -> Scope {
+        let scope = make_environment(parent, kind);
+        self.root_scope(&scope);
+        scope
+    }
+
+    /// The environment a call of `closure` binds its parameters in, over the one the closure was
+    /// made in: a non-arrow function's own, which has a `this` binding; an arrow's, which does not
+    /// (ECMA-262 17th ed, 9.1.2.4 step 3; 9.1.1.3.2 step 1).
+    fn function_environment(&mut self, closure: &Closure) -> Scope {
+        let kind =
+            if closure.is_arrow { EnvironmentKind::Declarative } else { EnvironmentKind::Function };
+        self.new_scope_of(Some(Rc::clone(&closure.scope)), kind)
+    }
+
+    /// `NewObjectEnvironment(obj, true, outerEnv)`: the environment a `with` statement runs its body
+    /// in (ECMA-262 17th ed, 14.11.2 step 4; 9.1.2.3).
+    ///
+    /// It is a REAL LINK IN THE CHAIN and outlives the statement, because a closure made inside the
+    /// body captures it (15.2.5 step 2), and the environment reads its object's property at each
+    /// lookup (9.1.1.2.6 step 4) -- `with (o) { f = function () { return x; } }` then `o.x = 99`
+    /// makes `f()` answer 99. Popping it at the end of the statement would be an environment the
+    /// program can still reach and this engine no longer has.
+    fn new_with_scope(&mut self, object: ObjectId, parent: Scope) -> Scope {
+        let scope = self.new_scope_of(Some(parent), EnvironmentKind::With);
+        scope.borrow_mut().with_object = object;
+        scope
+    }
+
+    /// `CreatePerIterationEnvironment` (ECMA-262 17th ed, 14.7.4.4): a fresh environment holding
+    /// the loop head's `let` bindings, carrying their current values forward. Returns the
+    /// environment unchanged when there is nothing to copy, which is every loop but a `let`-headed
+    /// `for`.
+    fn copy_for_iteration(&mut self, previous: &Scope, names: &[String]) -> Scope {
+        if names.is_empty() {
+            return Rc::clone(previous);
+        }
+        let parent = previous.borrow().parent.clone();
+        let next = self.new_scope(parent);
+        {
+            let source = previous.borrow();
+            let mut target = next.borrow_mut();
+            for name in names {
+                if let Some(binding) = source.bindings.get(name) {
+                    target.bindings.insert(name.clone(), binding.clone());
+                }
             }
         }
+        next
     }
-    next
 }
 
 /// The artifact walker: **the whole evaluator.** A program is parsed, encoded and then executed
@@ -491,6 +545,13 @@ fn copy_for_iteration(previous: &Scope, names: &[String]) -> Scope {
 /// Declared HERE, after `macro_rules! normal!`, because macro_rules is TEXTUALLY scoped: a module
 /// declared above the macro cannot use it.
 pub mod artifact;
+
+/// The collector: frees the objects a program can no longer reach.
+mod collector;
+
+/// The root stack: what a run is working on, which a collection in the middle of it reaches.
+mod roots;
+pub(crate) use roots::RootMark;
 
 /// What a freshly built realm contains. See [`Interpreter::realm_census`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -532,7 +593,7 @@ pub struct RealmCensus {
     /// container elements immortal, with different nouns. Counting them is the first step to being
     /// able to say so with a number instead of an opinion.
     pub bounds: usize,
-    /// Tagged-template strings arrays, cached per CALL SITE and keyed by span.
+    /// Tagged-template strings arrays, cached per CALL SITE.
     pub template_objects: usize,
     /// Loaded program artifacts. Never released -- see `Interpreter::programs`.
     pub programs: usize,
@@ -665,11 +726,12 @@ impl From<&'static [u8]> for ProgramBytes {
 ///
 /// It is also FREE. `Option<u32>` occupies eight bytes once padded, and so does this -- the
 /// per-closure RAM story is unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CodeRef {
     /// Which of the interpreter's loaded programs the offset belongs to.
     pub program: u32,
-    /// The byte offset of the closure's own function node within that program.
+    /// The byte offset of the node within that program: a closure's own function node, or a tagged
+    /// template's.
     pub at: u32,
 }
 
@@ -1010,6 +1072,10 @@ pub struct BoundFunction {
 /// many -- must not thereby break array indexing. Holding the id is what keeps the two independent.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Intrinsics {
+    /// The realm's global object (ECMA-262 17th ed, 9.3.1), once the realm has it. Held by its id as every
+    /// built-in is: `globalThis` is a property a script may shadow, replace or delete (19.1.1), and none of
+    /// that moves the realm's globals.
+    pub global_object: Option<ObjectId>,
     pub object_prototype: ObjectId,
     pub map_prototype: ObjectId,
     pub date_prototype: ObjectId,
@@ -1281,9 +1347,9 @@ pub struct Interpreter {
     pub(crate) nested_refused: u32,
     /// Which tags fell back inside a body, so the work list stays evidence-led there too.
     pub(crate) nested_by_tag: [u32; 256],
-    closures: Vec<Closure>,
+    closures: collector::Table<Closure>,
     natives: Vec<NativeFunction>,
-    bounds: Vec<BoundFunction>,
+    bounds: collector::Table<BoundFunction>,
     /// The microtask queue: work deferred until the running program has nothing left to do.
     ///
     /// **IT IS A COLLECTOR ROOT.** A job holds `ObjectId`s, and a promise with a job in flight
@@ -1312,6 +1378,22 @@ pub struct Interpreter {
     /// writes to it -- see that module's header for the barrier and for why the promotion table is
     /// an indirection rather than a pointer.
     heap: crate::heap::Heap,
+    /// The collector's mark stack. Its room is reserved here, when the interpreter is made, so a
+    /// collection asks the allocator for nothing.
+    mark_stack: Vec<collector::Grey>,
+    /// The root stack: the objects and environments the runs under way are working on, which no
+    /// other field holds. See [`roots`].
+    roots: roots::Roots,
+    /// The number of the last collection, which marks the environments it traced: counted from 1,
+    /// wrapping past 0 (see `Environment`'s `stamp`).
+    collections: u16,
+    /// The places the realm's objects hold, set once the realm is built: the realm's objects are
+    /// made first, in order, so every id below it is the realm's, and the collector never frees one.
+    realm_places: usize,
+    /// Whether every object made while a run is under way is followed by a collection: how the tests
+    /// collect in the middle of a construct.
+    #[cfg(test)]
+    collect_at_every_allocation: bool,
     /// Set only while the installers replay over a realm the build-time tables already built.
     ///
     /// `None` in every other instant, including for the whole life of a running program, so what a
@@ -1447,8 +1529,10 @@ pub struct Interpreter {
     /// -- so an engine with only the sloppy behaviour accepts programs the standard rejects,
     /// silently.
     strict: bool,
-    /// The strings array each tagged-template CALL SITE hands its tag, keyed by span.
-    template_objects: BTreeMap<(usize, usize), ObjectId>,
+    /// The strings array each tagged-template CALL SITE hands its tag, by where the template stands: the
+    /// program and its node there, which is the parse node the standard finds the array by (ECMA-262 17th
+    /// ed, 13.2.8.4 step 3.a).
+    template_objects: BTreeMap<CodeRef, ObjectId>,
     /// How many calls are under way: a run begun with none under way is the outermost.
     depth: u32,
     /// The address of a local where the OUTERMOST entry under way began -- a run, or a call an
@@ -1470,8 +1554,8 @@ pub struct Interpreter {
     /// The host's heap probe and the reserve it keeps free. See [`Interpreter::set_heap_probe`].
     heap_probe: Option<fn() -> (usize, usize)>,
     heap_reserve: usize,
-    /// While a program has been told it is out of memory: how few bytes may be left free before it is
-    /// told again. `None` while the heap has its reserve.
+    /// From an error that told the program it is out of memory until the heap has room again
+    /// ([`Interpreter::heap_keep`]): how few bytes may be left free before it is told again.
     heap_floor: Option<usize>,
     /// The `RangeError` a program is told it is out of memory with, made when the probe is
     /// installed: making one at the moment the heap has no room would need room.
@@ -1610,7 +1694,7 @@ impl Interpreter {
     }
 
     fn with_realm_from(source: RealmSource) -> Self {
-        let global = new_scope(None);
+        let global = make_environment(None, EnvironmentKind::Declarative);
         let mut interpreter = Self {
             global,
             programs: Vec::new(),
@@ -1618,14 +1702,20 @@ impl Interpreter {
             nested_walked: 0,
             nested_refused: 0,
             nested_by_tag: [0; 256],
-            closures: Vec::new(),
+            closures: collector::Table::new(),
             natives: Vec::with_capacity(REALM_NATIVE_HINT),
-            bounds: Vec::new(),
+            bounds: collector::Table::new(),
             jobs: Vec::new(),
             host_prints: Vec::new(),
             host_clock: None,
             entropy: DEFAULT_ENTROPY_SEED,
             heap: crate::heap::Heap::new(REALM_OBJECT_HINT),
+            mark_stack: Vec::with_capacity(collector::MARK_STACK),
+            roots: roots::Roots::with_room(),
+            collections: 0,
+            realm_places: 0,
+            #[cfg(test)]
+            collect_at_every_allocation: false,
             replay: None,
             #[cfg(feature = "mutation-census")]
             realm_boundary: 0,
@@ -1683,6 +1773,7 @@ impl Interpreter {
         {
             interpreter.realm_objects = interpreter.heap.len();
         }
+        interpreter.realm_places = interpreter.heap.len();
         interpreter
     }
 
@@ -1735,6 +1826,9 @@ impl Interpreter {
     /// Adds an object to the heap and returns its id -- **unless the installers are replaying**, in
     /// which case the object already exists and this hands back the id it was given.
     ///
+    /// A new object goes on the root stack, so what made it holds it until the statement, the call or
+    /// the loop's turn it was made in ends (see [`roots`]).
+    ///
     /// See [`Replay`]. The id sequence is the same either way because it comes from the same code
     /// running in the same order; that it really is the same is not left to argument, because
     /// [`Interpreter::finish_replay`] refuses a realm whose object count moved.
@@ -1745,7 +1839,11 @@ impl Interpreter {
             replay.next_id += 1;
             return id;
         }
-        self.heap.allocate(object)
+        let id = self.heap.allocate(object);
+        self.root_object(id);
+        #[cfg(test)]
+        self.collect_if_testing();
+        id
     }
 
     /// [`Self::allocate`], asked of the heap in a way it can refuse: `None` where it cannot give
@@ -1754,7 +1852,20 @@ impl Interpreter {
         if self.replay.is_some() {
             return Some(self.allocate(object));
         }
-        self.heap.try_allocate(object)
+        let id = self.heap.try_allocate(object)?;
+        self.root_object(id);
+        #[cfg(test)]
+        self.collect_if_testing();
+        Some(id)
+    }
+
+    /// Collects when the tests asked for a collection after every object a run makes, and a run is
+    /// under way.
+    #[cfg(test)]
+    fn collect_if_testing(&mut self) {
+        if self.collect_at_every_allocation && self.stack_base.is_some() {
+            self.collect_now();
+        }
     }
 
     pub(crate) fn object(&self, id: ObjectId) -> &Object {
@@ -1884,11 +1995,15 @@ impl Interpreter {
     ///
     /// It is NOT reachable through `ToString` -- that operation refuses a symbol on purpose. This
     /// is the EXPLICIT form, and the two must stay apart or the refusal has a hole in it.
-    pub(crate) fn symbol_to_display(&self, id: SymbolId) -> String {
-        match self.symbol_description(id) {
-            Some(text) => format!("Symbol({})", text.to_lossy_string()),
-            None => "Symbol()".to_string(),
+    ///
+    /// The description's code units are kept as they are (ECMA-262 17th ed, 20.4.3.3.1).
+    pub(crate) fn symbol_to_display(&self, id: SymbolId) -> JsString {
+        let mut text = JsString::from("Symbol(");
+        if let Some(description) = self.symbol_description(id) {
+            text.extend_from(&description);
         }
+        text.push_str(")");
+        text
     }
 
     /// Defines a global binding. Used by the realm builder.
@@ -1907,7 +2022,7 @@ impl Interpreter {
             name.to_string(),
             Binding::var(value.clone()),
         );
-        if let Some(JsValue::Object(global_object)) = self.global_value("globalThis") {
+        if let Some(global_object) = self.intrinsics.global_object {
             self.define_builtin(global_object, name, value);
         }
     }
@@ -1936,6 +2051,9 @@ impl Interpreter {
     }
 
     /// Builds a JavaScript array a host function can return.
+    ///
+    /// The values are reached from the moment they are handed in: an object among them that only the
+    /// host holds is kept through the array's making, and then the array holds it.
     pub fn array_from(&mut self, values: Vec<JsValue>) -> JsValue {
         let id = self.new_array(values);
         JsValue::Object(id)
@@ -1987,6 +2105,7 @@ impl Interpreter {
     /// left to an ordinary assignment -- an enumerable `length` shows up in every `for-in` over
     /// every array the built-ins produce.
     pub(crate) fn new_array(&mut self, elements: Vec<JsValue>) -> ObjectId {
+        elements.iter().for_each(|value| self.root_value(value));
         let mut object = Object::new(Some(self.intrinsics.array_prototype));
         object.is_array = true;
         let id = self.allocate(object);
@@ -2066,6 +2185,11 @@ impl Interpreter {
     }
 
     fn set_function_metadata(&mut self, id: ObjectId, name: &str, length: u32) {
+        self.set_function_name_and_length(id, JsString::from(name), length);
+    }
+
+    /// [`Self::set_function_metadata`] for a name a program gave, its code units as they are.
+    fn set_function_name_and_length(&mut self, id: ObjectId, name: JsString, length: u32) {
         let fixed = |value: JsValue| Property {
             kind: PropertyKind::Data { value, writable: false },
             enumerable: false,
@@ -2074,7 +2198,25 @@ impl Interpreter {
         self.object_mut(id)
             .set_own(PropertyKey::from_str("length"), fixed(JsValue::Number(f64::from(length))));
         self.object_mut(id)
-            .set_own(PropertyKey::from_str("name"), fixed(JsValue::string(name)));
+            .set_own(PropertyKey::from_str("name"), fixed(JsValue::String(name)));
+    }
+
+    /// The name in the text of the function `id` names (ECMA-262 17th ed, 20.2.3.5), or `None` where the
+    /// object is no function. A built-in's is the name it was made with (step 3), whatever a program has
+    /// made of its `name` since. Another function's is its own `name` where that holds a String, and it has
+    /// none where it does not: the text's syntax leaves the name out.
+    ///
+    /// Nothing of the program's runs: the standard reads no property for the text.
+    pub(crate) fn name_in_text(&self, id: ObjectId) -> Option<JsString> {
+        let object = self.object(id);
+        if let Callable::Native(index) = object.callable? {
+            return Some(JsString::from(self.natives[index as usize].name));
+        }
+        let own = object.own(&PropertyKey::from_str("name")).and_then(Property::data_value);
+        Some(match own {
+            Some(JsValue::String(name)) => name.clone(),
+            _ => JsString::new(),
+        })
     }
 
     /// Attaches a built-in method to an object, with the attributes every built-in method has.
@@ -2147,8 +2289,8 @@ impl Interpreter {
         self.define_global("print", JsValue::Object(print));
 
         let host = self.allocate(Object::new(Some(self.intrinsics.object_prototype)));
-        if let Some(global) = self.global_value("globalThis") {
-            self.define_builtin(host, "global", global);
+        if let Some(global) = self.intrinsics.global_object {
+            self.define_builtin(host, "global", JsValue::Object(global));
         }
         self.define_method(host, "detachArrayBuffer", 1, |interpreter, _this, arguments| {
             crate::binary::detach(interpreter, &crate::builtins::arg(arguments, 0))
@@ -2246,11 +2388,13 @@ impl Interpreter {
         });
     }
 
-    /// `Date.now()`'s value: the anchor plus however much has elapsed since it was taken.
+    /// `Date.now()`'s value: the anchor plus however much has elapsed since it was taken, in whole
+    /// milliseconds, since a time value is an integral Number (ECMA-262 17th ed, 21.4.1.1) and a host's
+    /// clock may count finer.
     pub(crate) fn host_now_millis(&self) -> f64 {
         let Some(clock) = &self.host_clock else { return 0.0 };
         let elapsed = (clock.monotonic)() - clock.anchor_monotonic_millis;
-        clock.anchor_epoch_millis.unwrap_or(0.0) + elapsed
+        crate::math::floor(clock.anchor_epoch_millis.unwrap_or(0.0) + elapsed)
     }
 
     /// Adds a job to the microtask queue.
@@ -2274,6 +2418,7 @@ impl Interpreter {
     pub(crate) fn drain_jobs(&mut self) {
         const MAX_JOBS_PER_TURN: usize = 100_000;
         let mut ran = 0usize;
+        let mark = self.roots_mark();
         while self.host_poll.is_some() || ran < MAX_JOBS_PER_TURN {
             if self.jobs.is_empty() {
                 return;
@@ -2283,11 +2428,13 @@ impl Interpreter {
                 return;
             }
             let job = self.jobs.remove(0);
+            self.root_job(&job);
             if let Completion::Throw(error) = crate::promise::run_job(self, job) {
                 if !self.terminating && self.job_error.is_none() {
                     self.job_error = Some(error);
                 }
             }
+            self.cut_back(mark);
             ran += 1;
         }
     }
@@ -2329,12 +2476,19 @@ impl Interpreter {
     /// rule under test. `assert.throws` is worse -- it reports "Thrown value was not an object!",
     /// burying the real cause under a harness message.
     pub(crate) fn make_error(&mut self, kind: &str, message: &str) -> JsValue {
+        self.make_error_saying(kind, Some(JsString::from(message)))
+    }
+
+    /// [`Self::make_error`] with a message a program gave, its code units as they are, or with none: an
+    /// error made without one has no `message` of its own, and its prototype's shows through (ECMA-262
+    /// 17th ed, 20.5.1.1 step 3).
+    pub(crate) fn make_error_saying(&mut self, kind: &str, message: Option<JsString>) -> JsValue {
         let object = self.error_object(kind);
         let id = self.allocate(object);
-        self.object_mut(id).set_own(
-            PropertyKey::from_str("message"),
-            Property::builtin(JsValue::string(message)),
-        );
+        if let Some(message) = message {
+            self.object_mut(id)
+                .set_own(PropertyKey::from_str("message"), Property::builtin(JsValue::String(message)));
+        }
         JsValue::Object(id)
     }
 
@@ -2350,8 +2504,10 @@ impl Interpreter {
 
     /// A new `RangeError: out of memory`, its place in the object table and the room for its
     /// `message` asked of the heap in a way it can refuse, out of what is free beyond the reserve:
-    /// `None` where the heap cannot give them. Its key and its text are constant data, so those
-    /// are its only requests.
+    /// `None` where the heap cannot give them. Its key and its text are constant data, and its place
+    /// on the root stack comes out of the room the stack keeps free, so those two are its only
+    /// requests. Where taking that place leaves the stack short of the room it keeps free, the stack
+    /// asks for more as it always does, out of what is free beyond the reserve.
     fn new_out_of_memory_error(&mut self) -> Option<JsValue> {
         let mut error = self.error_object("RangeError");
         let key = PropertyKey::from_static_units(&MESSAGE_UNITS);
@@ -2412,8 +2568,10 @@ impl Interpreter {
         arguments: Vec<JsValue>,
     ) -> Completion {
         if self.take_stack_base() {
+            self.cut_back(roots::RootMark::EMPTY);
             let completion = self.call_value(callee, this, arguments);
             self.stack_base = None;
+            self.cut_back(roots::RootMark::EMPTY);
             return completion;
         }
         let JsValue::Object(id) = callee else {
@@ -2432,6 +2590,10 @@ impl Interpreter {
             return self.stack_exhausted();
         }
         self.depth += 1;
+        let mark = self.roots_mark();
+        self.root_value(callee);
+        self.root_value(&this);
+        arguments.iter().for_each(|argument| self.root_value(argument));
         let completion = match callable {
             Callable::Closure(index) => {
                 let closure = self.closures[index as usize].clone();
@@ -2486,8 +2648,10 @@ impl Interpreter {
         };
         self.depth -= 1;
         if self.terminating {
+            self.cut_back(mark);
             return Completion::Throw(JsValue::Undefined);
         }
+        self.cut_back_keeping(mark, &completion);
         completion
     }
 
@@ -2541,19 +2705,21 @@ impl Interpreter {
     ///
     /// At every safe point -- every function call and every loop iteration -- a heap with less than
     /// `reserve` bytes free throws a `RangeError: out of memory` the program can catch. The `catch`
-    /// then has half of what was free when the error was thrown: the error is thrown again only once
-    /// that half is gone, and each time after that with half of what is left, until the heap has its
-    /// whole reserve free once more.
+    /// then has half of what was left of the reserve when the error was thrown: the error is thrown
+    /// again only once that half is gone, and each time after that with half of what is left, until
+    /// the heap has its reserve and half as much again free once more.
     ///
-    /// These requests are refused where they are made, with the same error, when they would leave
-    /// less than that free:
+    /// These requests are refused where they are made when they would leave less than that free. The
+    /// error is the same, and so is the room its `catch` has, half of the reserve where the heap
+    /// still had the whole of it:
     ///
     /// - an `ArrayBuffer`'s or a typed array's bytes, the result of `ArrayBuffer.prototype.slice`,
-    ///   and the values a typed array's `set` (from another typed array), `copyWithin`, `sort` and
-    ///   `toSorted` gather;
+    ///   and the values a typed array's constructor and its `set` (each from another typed array),
+    ///   `copyWithin`, `sort` and `toSorted` gather;
     /// - the string that `+`, `+=`, a template literal, `concat`, `repeat`, `padStart`, `padEnd`,
-    ///   `Array.prototype.join`, `replace`, `replaceAll` or a regular expression's replacement
-    ///   builds, and the box it is shared from, the `$` substitution of a replacement string
+    ///   `Array.prototype.join`, a typed array's `join` and `toLocaleString`, an error's `toString`,
+    ///   `replace`, `replaceAll` or a regular expression's replacement builds, and the box it is
+    ///   shared from, the `$` substitution of a replacement string and the name a `$<name>` looks up
     ///   included, and the line `print` writes;
     /// - the room a new property takes in an object's store, an array's elements included, when the
     ///   program adds it by assignment (to an undeclared name too), `Object.defineProperty`, `push`,
@@ -2561,23 +2727,33 @@ impl Interpreter {
     ///   hole, which asks for the whole run of elements the fill makes dense; on a built-in object
     ///   nothing has written to yet, that room and the copy of the object's own table, asked for at
     ///   once;
+    /// - the room an entry added to a `Map`, a `Set`, a `WeakMap` or a `WeakSet` takes;
     /// - the room a `var` or a function declaration at a script's top level takes on the global
     ///   object, in the same way (ECMA-262 17th ed, 16.1.7 steps 16.c and 17.a). The declarations
     ///   are made before the script's first statement runs, so the script has no `catch` of its own
     ///   around a refusal of one (16.1.6 steps 12, 13 and 17);
-    /// - the list a spread, in a call or in an array literal, or `Array.from` gathers from an
-    ///   iterator or an array-like;
-    /// - a key's text when it becomes a String value the program is handed -- each key
-    ///   `Reflect.ownKeys` lists (ECMA-262 17th ed, 28.1.10 step 3), and the key a proxy's trap is
-    ///   handed (as `get`'s is, 10.5.8 step 7): the box the value is shared from, and, for a trap's
-    ///   key, the copy of the units the key holds.
+    /// - the list that a spread, in a call or in an array literal, a typed array's constructor or
+    ///   `AggregateError` gathers from an iterator;
+    /// - a key's text when it becomes a String value the program is handed -- each key that
+    ///   `Reflect.ownKeys` (ECMA-262 17th ed, 28.1.10 step 3), `Object.keys`,
+    ///   `Object.getOwnPropertyNames`, `Object.entries` or a `for`-`in` loop lists, and the key that a
+    ///   proxy's trap (as `get`'s is, 10.5.8 step 7), `JSON.parse`'s reviver, `JSON.stringify`'s
+    ///   replacer or a `toJSON` is handed: the box the value is shared from, and, for a key that a
+    ///   function is handed, the copy of the units the key holds. A key made from a String value, as
+    ///   each name in a JSON text is, shares that value's units and asks for nothing.
+    ///
+    /// The room the engine keeps free on its root stack, which holds what the runs under way are
+    /// working on so that a collection reaches it, is asked for in the same way, out of what is free
+    /// beyond the reserve whatever a `catch` has been given. A heap that refuses it throws nothing:
+    /// the engine goes on in the room the stack has, and where the stack has none left it runs no
+    /// collection until the stack is shorter again. What the program makes meanwhile stays in the
+    /// heap, and the program is told as at any safe point when the heap runs short.
     ///
     /// No other request is refused this way: among them a key the engine builds from a name or an
     /// index to look a property up, whose text every copy of it copies, what `replace`,
     /// `replaceAll` and a regular expression's replacement make on the way to their string (the
-    /// list of matches, each match's captures, and the name a `$<name>` looks up), the strings and
-    /// arrays other built-ins build (`split`, `match`, `JSON.parse`, a typed array's `join`,
-    /// `toLocaleString`), the values `Array.prototype.copyWithin` gathers, the list of a call's
+    /// list of matches and each match's captures), the strings and arrays other built-ins build
+    /// (`split`, `match`, `JSON.parse`, `Array.prototype.toLocaleString`), the list of a call's
     /// written arguments, the list `apply`, `Reflect.apply` and `Reflect.construct` make from an
     /// array-like, the list of an object's own keys a built-in or a spread reads before it walks
     /// them, the properties the engine gives an object it makes (a String wrapper's code units, an
@@ -2637,36 +2813,31 @@ impl Interpreter {
         Some(capacity.saturating_sub(live))
     }
 
-    /// How many bytes must stay free: the reserve, or, while the program has been told, what its
-    /// `catch` was given.
-    fn heap_keep(&self, free: usize) -> usize {
-        match self.heap_floor {
-            Some(floor) if free < self.heap_reserve => floor,
-            _ => self.heap_reserve,
+    /// How many bytes must stay free of the `free` there are now: the reserve, or, from an error until
+    /// the heap has room again, what its `catch` was given.
+    ///
+    /// The heap has room again with the reserve and half as much beyond it free. That half is as much
+    /// as a `catch` is ever given, so the program has it before it is told again.
+    fn heap_keep(&mut self, free: usize) -> usize {
+        if free >= self.heap_reserve.saturating_add(self.heap_reserve / 2) {
+            self.heap_floor = None;
         }
+        self.heap_floor.unwrap_or(self.heap_reserve)
     }
 
     /// A safe point's heap check: whether the program is to be told it is out of memory.
     fn heap_is_exhausted(&mut self) -> bool {
         let Some(free) = self.heap_free() else { return false };
-        if free >= self.heap_reserve {
-            self.heap_floor = None;
-            return false;
-        }
-        match self.heap_floor {
-            None => true,
-            Some(floor) => free <= floor,
-        }
+        let keep = self.heap_keep(free);
+        if self.heap_floor.is_some() { free <= keep } else { free < keep }
     }
 
-    /// Throws `RangeError: out of memory`, and gives the `catch` half of what is free now: a new
-    /// error where the heap can give one beyond its reserve, and the one [`Self::set_heap_probe`]
-    /// made where it cannot.
+    /// Throws `RangeError: out of memory`, and gives the `catch` half of what is free of the reserve
+    /// now: a new error where the heap can give one beyond its reserve, and the one
+    /// [`Self::set_heap_probe`] made where it cannot.
     pub(crate) fn out_of_memory(&mut self) -> Completion {
         if let Some(free) = self.heap_free() {
-            if free < self.heap_reserve {
-                self.heap_floor = Some(free / 2);
-            }
+            self.heap_floor = Some(free.min(self.heap_reserve) / 2);
         }
         if let Some(error) = self.new_out_of_memory_error() {
             return Completion::Throw(error);
@@ -2884,8 +3055,10 @@ impl Interpreter {
         new_target: ObjectId,
     ) -> Completion {
         if self.take_stack_base() {
+            self.cut_back(roots::RootMark::EMPTY);
             let completion = self.construct_with_new_target(id, arguments, new_target);
             self.stack_base = None;
+            self.cut_back(roots::RootMark::EMPTY);
             return completion;
         }
         let Some(callable) = self.object(id).callable else {
@@ -2901,6 +3074,10 @@ impl Interpreter {
             return self.stack_exhausted();
         }
         self.depth += 1;
+        let mark = self.roots_mark();
+        self.root_object(id);
+        self.root_object(new_target);
+        arguments.iter().for_each(|argument| self.root_value(argument));
         let completion = match callable {
             Callable::Native(index) => match self.natives[index as usize].construct {
                 Some(construct) => {
@@ -3001,8 +3178,10 @@ impl Interpreter {
         };
         self.depth -= 1;
         if self.terminating {
+            self.cut_back(mark);
             return Completion::Throw(JsValue::Undefined);
         }
+        self.cut_back_keeping(mark, &completion);
         completion
     }
 
@@ -3033,16 +3212,15 @@ impl Interpreter {
         target: ObjectId,
         this: JsValue,
         arguments: Vec<JsValue>,
-        name: &str,
+        name: JsString,
         length: f64,
         prototype: Option<ObjectId>,
     ) -> ObjectId {
-        self.bounds.push(BoundFunction { target, this, arguments });
-        let index = (self.bounds.len() - 1) as u32;
+        let index = self.bounds.push(BoundFunction { target, this, arguments });
         let mut object = Object::new(prototype);
         object.callable = Some(Callable::Bound(index));
         let id = self.allocate(object);
-        self.set_function_metadata(id, name, 0);
+        self.set_function_name_and_length(id, name, 0);
         self.object_mut(id).set_own(
             PropertyKey::from_str("length"),
             Property {
@@ -3074,6 +3252,13 @@ impl Interpreter {
         key: &PropertyKey,
         receiver: JsValue,
     ) -> Completion {
+        let completion = self.read_property(id, key, receiver);
+        self.root_completion(&completion);
+        completion
+    }
+
+    /// [`Self::get_property_with_receiver`], without putting what it answers on the root stack.
+    fn read_property(&mut self, id: ObjectId, key: &PropertyKey, receiver: JsValue) -> Completion {
         if self.access_is_a_safe_point() {
             return Completion::Throw(JsValue::Undefined);
         }
@@ -3248,10 +3433,7 @@ impl Interpreter {
         let Some(Some(home)) = self.home_stack.last().copied() else {
             return Err(self.throw("SyntaxError", "`super.x` is only legal inside a method"));
         };
-        Ok(match self.object(home).prototype {
-            Some(start) => JsValue::Object(start),
-            None => JsValue::Null,
-        })
+        Ok(self.ordinary_prototype_of(home).map_or(JsValue::Null, JsValue::Object))
     }
 
     /// The read half of a compound or logical assignment, which for `super.x` starts on the home
@@ -3715,28 +3897,23 @@ impl Interpreter {
     /// parser and the early-error passes into an image whose entire purpose is to ship none of
     /// them. A device reading one number back would pay ~40 KB of flash for the question.
     ///
-    /// # THE OBJECT FIRST, THEN THE BINDING, BECAUSE THE GLOBAL RECORD IS TWO RECORDS
+    /// # THE GLOBAL RECORD IS TWO RECORDS, AND THIS READS THEM IN THE ORDER A PROGRAM DOES
     ///
-    /// A top-level `var`, a function declaration and an assignment to an undeclared name are all
-    /// PROPERTIES of the global object -- so a read that consults only the scope map answers
-    /// `undefined` for the very results an embedder asks about. `let`, `const` and `class` are the
-    /// other half: bindings with deliberately no property, which is why the map is still consulted
-    /// rather than replaced. Reading the object is also what makes `this.answer = 42` visible here.
+    /// `let`, `const` and `class` are bindings with deliberately no property, and one of them shadows a
+    /// property of its name (ECMA-262 17th ed, 9.1.1.4.6). A top-level `var`, a function declaration, an
+    /// assignment to an undeclared name and every built-in are PROPERTIES of the global object, which is
+    /// also what makes `this.answer = 42` visible here, and a deleted one gone.
     ///
     /// AN OWN **DATA** PROPERTY ONLY. This takes `&self` and must stay that way: running an
     /// accessor is user code, and an embedder reading a finished program's result should not be
-    /// able to re-enter it. A global that is an accessor falls through to the binding.
+    /// able to re-enter it. A global that is an accessor has no value here.
     #[must_use]
     pub fn global(&self, name: &str) -> Option<JsValue> {
-        if let Some(JsValue::Object(global)) = self.global_value("globalThis") {
-            if let Some(property) = self.object(global).own(&PropertyKey::from_str(name)) {
-                if let PropertyKind::Data { value, .. } = &property.kind {
-                    return Some(value.clone());
-                }
-            }
+        let lexical = self.global.borrow().bindings.get(name).filter(|binding| binding.lexical).cloned();
+        if let Some(binding) = lexical {
+            return binding.initialized.then_some(binding.value);
         }
-        let binding = self.global.borrow().bindings.get(name).cloned()?;
-        binding.initialized.then_some(binding.value)
+        self.object(self.intrinsics.global_object?).own(&PropertyKey::from_str(name))?.data_value().cloned()
     }
 
     /// What the realm is MADE OF, counted rather than estimated.
@@ -3922,7 +4099,7 @@ impl Interpreter {
             } else {
                 (None, None, None, None, None)
             };
-        self.closures.push(Closure {
+        let pushed = self.closures.push(Closure {
             code_at: Some(CodeRef { program: self.current_program, at: code_at }),
             needs_arguments,
             scope: Rc::clone(scope),
@@ -3938,7 +4115,7 @@ impl Interpreter {
             captured_new_target: new_target,
             strict: self.strict || strict,
         });
-        let value = self.callable_object((self.closures.len() - 1) as u32);
+        let value = self.callable_object(pushed);
         if let JsValue::Object(id) = value {
             self.set_function_metadata(id, name, length);
         }
@@ -3972,11 +4149,27 @@ impl Interpreter {
         if let Some(Callable::Closure(closure)) = self.object(function).callable {
             self.closures[closure as usize].home_object = Some(home);
         }
-        let mut name = match kind {
-            crate::ast::MethodKind::Get => JsString::from("get "),
-            crate::ast::MethodKind::Set => JsString::from("set "),
-            _ => JsString::new(),
+        let prefix = match kind {
+            crate::ast::MethodKind::Get => "get ",
+            crate::ast::MethodKind::Set => "set ",
+            _ => "",
         };
+        let name = self.name_from_key(prefix, key);
+        self.object_mut(function).set_own(
+            PropertyKey::from_str("name"),
+            Property {
+                kind: PropertyKind::Data { value: JsValue::String(name), writable: false },
+                enumerable: false,
+                configurable: true,
+            },
+        );
+    }
+
+    /// The name a function gets from the key it is written under, after `prefix` (ECMA-262 17th ed,
+    /// 10.2.9): the key's own units, or a symbol's description in brackets, and nothing for a symbol
+    /// without one.
+    pub(crate) fn name_from_key(&self, prefix: &str, key: &PropertyKey) -> JsString {
+        let mut name = JsString::from(prefix);
         match key {
             PropertyKey::String(text) => name.extend_from_units(text.units()),
             PropertyKey::Symbol(id) => {
@@ -3987,14 +4180,7 @@ impl Interpreter {
                 }
             }
         }
-        self.object_mut(function).set_own(
-            PropertyKey::from_str("name"),
-            Property {
-                kind: PropertyKind::Data { value: JsValue::String(name), writable: false },
-                enumerable: false,
-                configurable: true,
-            },
-        );
+        name
     }
 
     /// Wraps a closure index in a heap object, so a function IS an object -- which is what makes
@@ -4269,7 +4455,7 @@ impl Interpreter {
         name: &str,
         strict: bool,
     ) -> Result<JsValue, Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else {
+        let Some(global) = self.intrinsics.global_object else {
             return Ok(JsValue::Undefined);
         };
         let key = PropertyKey::from_str(name);
@@ -4306,7 +4492,7 @@ impl Interpreter {
     /// returned. What this exists for is the OTHER half -- deciding whether the name resolves at
     /// all -- which `typeof` needs without a value and which must not throw for an absent name.
     fn global_object_has_binding(&mut self, name: &str) -> Result<bool, Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else {
+        let Some(global) = self.intrinsics.global_object else {
             return Ok(false);
         };
         self.has_property(global, &PropertyKey::from_str(name))
@@ -4466,7 +4652,9 @@ impl Interpreter {
         let JsValue::Object(prototype) = prototype else {
             return Err(self.type_error("the constructor's `prototype` is not an object"));
         };
+        let mark = self.roots_mark();
         loop {
+            self.cut_back(mark);
             match self.get_prototype_of(current)? {
                 Some(next) if next == prototype => return Ok(true),
                 Some(next) => current = next,
@@ -4539,7 +4727,7 @@ impl Interpreter {
         value: JsValue,
         strict: bool,
     ) -> Result<(), Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else {
+        let Some(global) = self.intrinsics.global_object else {
             return Ok(());
         };
         let key = PropertyKey::from_str(name);
@@ -4568,19 +4756,9 @@ impl Interpreter {
             let message = format!("assignment to the undeclared `{name}`");
             return Err(self.throw("ReferenceError", &message));
         }
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let Some(global) = self.intrinsics.global_object else { return Ok(()) };
         let key = PropertyKey::from_str(name);
-        if self.object(global).own(&key).is_none() {
-            self.make_room_for_property(global, &key)?;
-        }
-        self.object_mut(global).set_own(
-            key,
-            Property {
-                kind: PropertyKind::Data { value, writable: true },
-                enumerable: true,
-                configurable: true,
-            },
-        );
+        self.ordinary_set(global, key, value, JsValue::Object(global))?;
         Ok(())
     }
 
@@ -4634,7 +4812,7 @@ impl Interpreter {
         name: &str,
         deletable: bool,
     ) -> Result<(), Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let Some(global) = self.intrinsics.global_object else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         if self.object(global).own(&key).is_some() || !self.object(global).extensible {
             return Ok(());
@@ -4678,7 +4856,7 @@ impl Interpreter {
         value: JsValue,
         deletable: bool,
     ) -> Result<(), Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let Some(global) = self.intrinsics.global_object else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         let existing = self.object(global).own(&key).cloned();
         let replace = match &existing {
@@ -4714,7 +4892,7 @@ impl Interpreter {
     /// nothing of the declaration behind, and the room the function would have taken is there for
     /// the error. Nothing is asked for a name the global object has already.
     pub(crate) fn make_room_for_global_function(&mut self, name: &str) -> Result<(), Completion> {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(()) };
+        let Some(global) = self.intrinsics.global_object else { return Ok(()) };
         let key = PropertyKey::from_str(name);
         if self.object(global).own(&key).is_some() {
             return Ok(());
@@ -4735,7 +4913,7 @@ impl Interpreter {
     /// constructors are configurable) and `let undefined` is a SyntaxError. A `var` or a function
     /// creates non-configurable properties, which is why a `let` cannot follow one either.
     fn has_restricted_global_property(&mut self, name: &str) -> bool {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return false };
+        let Some(global) = self.intrinsics.global_object else { return false };
         self.object(global)
             .own(&PropertyKey::from_str(name))
             .is_some_and(|property| !property.configurable)
@@ -4744,7 +4922,7 @@ impl Interpreter {
     /// `CanDeclareGlobalVar(N)`: a redundant `var`, or a `var` for a name the object already has,
     /// is always allowed; a NEW one needs an extensible global object.
     fn can_declare_global_var(&mut self, name: &str) -> bool {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return true };
+        let Some(global) = self.intrinsics.global_object else { return true };
         self.object(global).own(&PropertyKey::from_str(name)).is_some()
             || self.object(global).extensible
     }
@@ -4757,7 +4935,7 @@ impl Interpreter {
     /// `script-decl-func-err-non-configurable.js` is about, and the one an "is it writable" reading
     /// lets through.
     fn can_declare_global_function(&mut self, name: &str) -> bool {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return true };
+        let Some(global) = self.intrinsics.global_object else { return true };
         let key = PropertyKey::from_str(name);
         let Some(property) = self.object(global).own(&key).cloned() else {
             return self.object(global).extensible;
@@ -4866,7 +5044,7 @@ impl Interpreter {
             let parent = environment.borrow().parent.clone();
             current = parent;
         }
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return Ok(true) };
+        let Some(global) = self.intrinsics.global_object else { return Ok(true) };
         let key = PropertyKey::from_str(name);
         let Some(property) = self.object(global).own(&key).cloned() else {
             return Ok(!self.global.borrow().bindings.contains_key(name));
@@ -4925,7 +5103,7 @@ impl Interpreter {
     }
 
     fn update_on_global_object(&mut self, name: &str, value: JsValue) {
-        let Some(JsValue::Object(global)) = self.global_value("globalThis") else { return };
+        let Some(global) = self.intrinsics.global_object else { return };
         let key = PropertyKey::from_str(name);
         let Some(existing) = self.object(global).own(&key).cloned() else { return };
         if !existing.is_writable() {
@@ -5002,13 +5180,14 @@ impl Interpreter {
     /// **THE SAME CALL SITE MUST HAND OVER THE SAME ARRAY EVERY TIME, and that is observable:**
     /// `function f(s) { return s; } f`a` === f`a`` is TRUE. Tags rely on it to cache work against
     /// the site -- a fresh array each evaluation makes every such cache miss forever and turns a
-    /// memoised template into a leak. Keyed on the SPAN, which is the call site's identity.
+    /// memoised template into a leak. `site` is the call site's identity: the template's node and the
+    /// program it stands in.
     ///
     /// An invalid escape is NOT an error here, unlike in a plain template: `cooked` is
     /// `undefined` and `raw` still carries the text as written. That is the whole reason a tag can
     /// implement a DSL with its own escape rules.
-    fn template_object(&mut self, span: Span, quasis: &[TemplateElement]) -> ObjectId {
-        if let Some(cached) = self.template_objects.get(&(span.start, span.end)) {
+    fn template_object(&mut self, site: CodeRef, quasis: &[TemplateElement]) -> ObjectId {
+        if let Some(cached) = self.template_objects.get(&site) {
             return *cached;
         }
         let cooked: Vec<JsValue> = quasis
@@ -5026,7 +5205,7 @@ impl Interpreter {
         self.object_mut(strings)
             .set_own(PropertyKey::from_str("raw"), Property::builtin(JsValue::Object(raw_array)));
         self.freeze_template(strings);
-        self.template_objects.insert((span.start, span.end), strings);
+        self.template_objects.insert(site, strings);
         strings
     }
 
@@ -5079,7 +5258,8 @@ impl Interpreter {
     ) -> Completion {
         const MAX_ITERATIONS: u64 = 10_000_000;
         let mut iterations = 0u64;
-        let mut head = copy_for_iteration(scope, per_iteration);
+        let mark = self.roots_mark();
+        let mut head = self.copy_for_iteration(scope, per_iteration);
         loop {
             if self.stop_requested() {
                 return Completion::Throw(JsValue::Undefined);
@@ -5091,9 +5271,11 @@ impl Interpreter {
             if self.host_poll.is_none() && iterations > MAX_ITERATIONS {
                 return self.internal_defect("loop iteration limit");
             }
-            let inner = new_scope(Some(Rc::clone(&head)));
+            let inner = self.new_scope(Some(Rc::clone(&head)));
             let completion = step(self, &inner);
-            head = copy_for_iteration(&head, per_iteration);
+            head = self.copy_for_iteration(&head, per_iteration);
+            self.cut_back_keeping(mark, &completion);
+            self.root_scope(&head);
             match completion {
                 Completion::Normal(_) | Completion::Continue(None) => {}
                 Completion::Continue(Some(target)) if Some(&target) == label.as_ref() => {}
@@ -5123,21 +5305,18 @@ impl Interpreter {
         binds: Binds,
     ) -> Result<(), Completion> {
         match binds {
-            Binds::Var | Binds::GlobalVar => {
+            Binds::Var => {
                 {
                     let mut borrowed = scope.borrow_mut();
                     if let Some(binding) = borrowed.bindings.get_mut(name) {
-                        binding.value = value.clone();
+                        binding.value = value;
                         binding.initialized = true;
-                        drop(borrowed);
-                        if binds == Binds::GlobalVar {
-                            self.update_on_global_object(name, value);
-                        }
                         return Ok(());
                     }
                 }
                 self.assign_existing(scope, name, value)
             }
+            Binds::GlobalVar => self.global_set_mutable_binding(name, value, self.strict),
             Binds::Declare => {
                 scope.borrow_mut().bindings.insert(
                     name.to_string(),
@@ -5175,15 +5354,16 @@ impl Interpreter {
             return Ok(());
         }
         let from = self.to_object(source)?;
-        for key in self.object(from).own_keys() {
+        let keys = self.own_keys_of(from)?;
+        let mark = self.roots_mark();
+        for key in keys {
+            self.cut_back(mark);
             if excluded.contains(&key) {
                 continue;
             }
-            let Some(enumerable) = self.object(from).own(&key).map(|p| p.enumerable) else {
-                continue;
-            };
-            if !enumerable {
-                continue;
+            match self.own_property(from, &key)? {
+                Some(property) if property.enumerable => {}
+                _ => continue,
             }
             let item = match self.get_property(from, &key) {
                 Completion::Normal(item) => item,
@@ -5204,13 +5384,8 @@ impl Interpreter {
     fn call(&mut self, closure: &Closure, arguments: Vec<JsValue>, this: JsValue) -> Completion {
         let caller_strict = self.strict;
         self.strict = closure.strict;
-        let completion = self.call_body(
-            closure,
-            arguments,
-            this,
-            &function_environment(closure),
-            BodyPhase::Whole,
-        );
+        let scope = self.function_environment(closure);
+        let completion = self.call_body(closure, arguments, this, &scope, BodyPhase::Whole);
         self.strict = caller_strict;
         completion
     }
@@ -5231,7 +5406,7 @@ impl Interpreter {
     ) -> Completion {
         let caller_strict = self.strict;
         self.strict = closure.strict;
-        let scope = function_environment(closure);
+        let scope = self.function_environment(closure);
         let bound = self.call_body(closure, arguments, this, &scope, BodyPhase::ParametersOnly);
         self.strict = caller_strict;
         let Completion::Normal(_) = bound else { return bound };
@@ -5254,7 +5429,7 @@ impl Interpreter {
             crate::generator_transform::FRAME.to_string(),
             Binding::var(JsValue::Object(frame)),
         );
-        let body_scope = crate::interpreter::artifact::body_environment(&scope, simple);
+        let body_scope = self.body_environment(&scope, simple);
         crate::generator::create(
             self,
             function,
@@ -5383,12 +5558,17 @@ impl Interpreter {
             let slot = slot_index(&crate::builtins::arg(arguments, 0));
             let mut record = load_record(interpreter, frame, slot);
             let mut values = Vec::new();
+            let mut mark = interpreter.roots_mark();
             while !record.done {
                 match crate::iterator::iterator_step(interpreter, &mut record) {
                     Ok(None) => break,
                     Ok(Some(result)) => {
                         match crate::iterator::iterator_value(interpreter, result) {
-                            Ok(value) => values.push(value),
+                            Ok(value) => {
+                                interpreter.cut_back_keeping_value(mark, &value);
+                                mark = interpreter.roots_mark();
+                                values.push(value);
+                            }
                             Err(abrupt) => {
                                 store_record(interpreter, frame, slot, &record);
                                 return abrupt;
@@ -5481,7 +5661,7 @@ impl Interpreter {
     /// `class C extends null {}` needs no special case: its own prototype is `%Function.prototype%`,
     /// which is not a constructor, so the check answers the TypeError directly.
     pub(crate) fn super_constructor(&mut self, class_object: ObjectId) -> Option<ObjectId> {
-        self.object(class_object).prototype
+        self.ordinary_prototype_of(class_object)
     }
 
     /// `SuperCall` steps 5-6: refuse a superclass that is not a constructor, then
@@ -5554,7 +5734,7 @@ impl Interpreter {
         }
         match self.this_stack.last() {
             Some(value) => value.clone(),
-            None => self.global_value("globalThis").unwrap_or(JsValue::Undefined),
+            None => self.current_global_object(),
         }
     }
 
@@ -5813,8 +5993,9 @@ impl Interpreter {
         }
     }
 
+    /// The realm's global object as a value: what `this` is at a script's top level.
     fn current_global_object(&self) -> JsValue {
-        self.global_value("globalThis").unwrap_or(JsValue::Undefined)
+        self.intrinsics.global_object.map_or(JsValue::Undefined, JsValue::Object)
     }
 
     /// Leaves a call frame. One function so the three stacks cannot be popped out of step.
@@ -5836,7 +6017,7 @@ impl Interpreter {
     /// object (9.1.1.4.9). Without this frame its run read its caller's.
     #[cfg(feature = "eval")]
     pub(crate) fn push_global_code_frame(&mut self) {
-        let this = self.global_value("globalThis").unwrap_or(JsValue::Undefined);
+        let this = self.current_global_object();
         self.this_stack.push(this);
         self.derived_this.push(None);
         self.home_stack.push(None);
@@ -5911,9 +6092,12 @@ impl Interpreter {
             None => self.take_new_target(),
         };
         self.new_target_stack.push(new_target);
+        // Taken on every call, whether or not the body builds an `arguments` object, so the
+        // hand-off holds no object once the call has begun: a value left in it would be a root of
+        // the collector's, keeping a function the program no longer reaches.
+        let callee = self.pending_callee.take();
         if !closure.is_arrow {
             if closure.needs_arguments {
-                let callee = self.pending_callee.take();
                 let arguments_object =
                     self.new_arguments_object(&arguments, closure.strict, callee, &scope);
                 scope.borrow_mut().bindings.insert(
@@ -5946,7 +6130,9 @@ impl Interpreter {
         let completion = self.call_body_from_artifact(at, &arguments, &scope, phase);
         if phase == BodyPhase::ParametersOnly {
             let simple = self.pending_params_simple.take().unwrap_or(true);
-            self.pending_generator_frame = Some((simple, this.clone()));
+            if !completion.is_abrupt() {
+                self.pending_generator_frame = Some((simple, this.clone()));
+            }
         }
         let mut bound = None;
         let verdict = match &completion {
@@ -6373,7 +6559,18 @@ impl Interpreter {
         if self.object(id).proxy.is_some() {
             return crate::proxy::get_prototype_of(self, id);
         }
-        Ok(self.object(id).prototype)
+        Ok(self.ordinary_prototype_of(id))
+    }
+
+    /// An ordinary object's prototype (ECMA-262 17th ed, 10.1.1.1), put on the root stack as every
+    /// value a property read answers is: the program may re-parent the object, and make objects, while
+    /// whoever asked still uses the answer.
+    fn ordinary_prototype_of(&mut self, id: ObjectId) -> Option<ObjectId> {
+        let prototype = self.object(id).prototype;
+        if let Some(prototype) = prototype {
+            self.root_object(prototype);
+        }
+        prototype
     }
 
     /// `IsArray` (7.2.2), which is the one question that FOLLOWS a proxy instead of trapping it.
@@ -6499,20 +6696,6 @@ impl Interpreter {
         self.retain_enumerable(id, keys)
     }
 
-    /// Enumerable own keys of BOTH kinds, which only `Object.assign` wants.
-    ///
-    /// `Object.keys`, `for-in`, `getOwnPropertyNames` and `JSON.stringify` are all STRING-key
-    /// operations and must keep using [`Self::enumerable_keys_of`]; a symbol appearing in any of
-    /// them would defeat the point of symbol keys. `assign` is the one that copies everything
-    /// enumerable, symbols included, and it was using the string-only list.
-    pub(crate) fn enumerable_own_keys(
-        &mut self,
-        id: ObjectId,
-    ) -> Result<Vec<PropertyKey>, Completion> {
-        let keys = self.own_keys_of(id)?;
-        self.retain_enumerable(id, keys)
-    }
-
     /// Keeps the keys whose `[[GetOwnProperty]]` reports them enumerable.
     ///
     /// IT IS A LOOP RATHER THAN A `filter` BECAUSE THE TEST CAN THROW AND CAN RUN CODE. On a
@@ -6525,7 +6708,9 @@ impl Interpreter {
         keys: Vec<PropertyKey>,
     ) -> Result<Vec<PropertyKey>, Completion> {
         let mut kept = Vec::with_capacity(keys.len());
+        let mark = self.roots_mark();
         for key in keys {
+            self.cut_back(mark);
             if self.own_property(id, &key)?.is_some_and(|property| property.enumerable) {
                 kept.push(key);
             }
@@ -7000,7 +7185,9 @@ fn print_line(interpreter: &mut Interpreter, _this: JsValue, arguments: &[JsValu
     const SYMBOL_OPEN: &str = "Symbol(";
     const SYMBOL_CLOSE: char = ')';
     let mut pieces: Vec<Piece<'_>> = Vec::new();
+    let mark = interpreter.roots_mark();
     for value in arguments {
+        interpreter.cut_back(mark);
         let piece = match value {
             JsValue::Symbol(id) => Piece::Symbol(*id),
             JsValue::String(text) => Piece::Units(text.units()),

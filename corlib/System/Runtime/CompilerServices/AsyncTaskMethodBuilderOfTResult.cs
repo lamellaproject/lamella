@@ -32,14 +32,14 @@ namespace System.Runtime.CompilerServices
             _task.SetResult(result);
         }
 
-        /// <summary>Completes the task with <paramref name="exception"/>.</summary>
+        /// <summary>Records the exception that escaped the async method.
+        /// An <see cref="OperationCanceledException"/> cancels the task.</summary>
         /// <param name="exception">The exception the method threw.</param>
         /// <exception cref="ArgumentNullException"><paramref name="exception"/> is null.</exception>
         /// <exception cref="InvalidOperationException">The task has already finished.</exception>
         public void SetException(Exception exception)
         {
-            if (exception == null) throw new ArgumentNullException("exception");
-            _task.SetException(exception);
+            _task.SetAsyncException(exception);
         }
 
         /// <summary>Runs the state machine to its first suspension or to its end. Compiler-generated code calls it.</summary>

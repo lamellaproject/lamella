@@ -57,7 +57,39 @@ pub struct DeviceTypeDesc {
     pub ref_offsets: [u32; 1],
 }
 
+// The private cell has one pointer-sized payload slot. Only the collector
+// may treat it as a reference during relocation. In particular, its strong
+// offset count must be zero. Keep the weak offset beside the descriptor.
+// Generated interface calls depend on the layout after the strong offsets.
+#[cfg(feature = "gc-collect")]
+static WEAK_LAYOUTS: [(DeviceTypeDesc, u32); 1] = [(
+    DeviceTypeDesc {
+        payload_size: 4,
+        nrefs: 0,
+        type_tag: 0,
+        base_ptr: 0,
+        ref_offsets: [0],
+    },
+    0,
+)];
+
 impl DeviceTypeDesc {
+    /// Descriptor passed to the ordinary allocator by System.WeakReference.
+    /// Each cell lives exactly as long as the strong reference to the cell.
+    #[cfg(feature = "gc-collect")]
+    pub fn weak_cell() -> &'static Self {
+        &WEAK_LAYOUTS[0].0
+    }
+
+    #[cfg(feature = "gc-collect")]
+    fn weak_offsets(desc: *const Self, visit: &mut dyn FnMut(u32)) {
+        for (cell, offset) in &WEAK_LAYOUTS {
+            if core::ptr::eq(desc, cell) {
+                visit(*offset);
+            }
+        }
+    }
+
     /// The byte offset, within a [`DeviceTypeDesc`], of the inline `ref_offsets` array: past the
     /// FOUR fixed header words `payload_size@0`, `nrefs@4`, `type_tag@8`, `base_ptr@12`.
     ///
@@ -345,27 +377,9 @@ impl TypeResolver for PtrResolver {
         }
     }
 
-    /// NONE, and stated rather than defaulted (see [`TypeResolver::for_each_weak_offset`]).
-    ///
-    /// [`DeviceTypeDesc`] IS the backend's emitted bytes, and its layout --
-    /// `[payload_size][nrefs][type_tag][base_ptr][ref_offsets...]` -- has no field naming a weak
-    /// slot, so there is nothing here to answer with. That is a true answer today rather than a
-    /// placeholder: no emitted type declares one, because the only weak reference the C# tier has
-    /// is the interpreter heap's `Object::Weak`, which is a different heap.
-    ///
-    /// **And giving it one is NOT merely a wire-format change.** The descriptor is packed between
-    /// two computed-offset structures, and the backend emits
-    /// the itable's address as `desc + 16 + nrefs * 4` INTO THE INSTRUCTION STREAM. So a new
-    /// per-slot array between `ref_offsets` and the itable moves the itable for every
-    /// `CallInterface` site already compiled into every shipped image -- the shape is frozen by
-    /// emitted machine code, not just by a reader.
-    ///
-    /// **The way round it is the one this crate already took for the host: keep strength BESIDE the
-    /// descriptor rather than inside it.** [`crate::Heap::set_weak_offsets`] is a map keyed by
-    /// type-descriptor id and touches no descriptor byte; the device equivalent would key by the
-    /// descriptor's ADDRESS, which is what a device header word already holds. So a weak slot on
-    /// device costs a lookup, not a format break.
-    fn for_each_weak_offset(&self, _header_word: u32, _f: &mut dyn FnMut(u32)) {}
+    fn for_each_weak_offset(&self, header_word: u32, f: &mut dyn FnMut(u32)) {
+        DeviceTypeDesc::weak_offsets(header_word as *const DeviceTypeDesc, f);
+    }
 }
 
 /// A garbage-collected heap over a fixed raw memory region, with the on-device object and
@@ -951,6 +965,26 @@ mod tests {
     use alloc::boxed::Box;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[cfg(feature = "gc-collect")]
+    #[test]
+    fn only_the_private_weak_cell_has_a_weak_slot() {
+        let cell = DeviceTypeDesc::weak_cell();
+        assert_eq!((cell.payload_size, cell.nrefs), (4, 0));
+        let mut offsets = Vec::new();
+        DeviceTypeDesc::weak_offsets(cell, &mut |offset| offsets.push(offset));
+        assert_eq!(offsets, [0]);
+
+        // A word of ordinary data can have the same descriptor contents.
+        let ordinary = DeviceTypeDesc {
+            payload_size: 4,
+            nrefs: 0,
+            type_tag: 0,
+            base_ptr: 0,
+            ref_offsets: [0],
+        };
+        DeviceTypeDesc::weak_offsets(&ordinary, &mut |_| panic!("ordinary data treated as weak"));
+    }
 
     /// A backend-shaped type descriptor built on the host, leaked so its address is stable (the
     /// object header stores that address, exactly as on device).

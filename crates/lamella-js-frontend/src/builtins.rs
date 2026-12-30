@@ -441,27 +441,30 @@ fn install_function_prototype(interpreter: &mut Interpreter) {
         } else {
             0.0
         };
-        let target_name = match interpreter
+        let mut name = JsString::from("bound ");
+        match interpreter
             .get_member(&JsValue::Object(target), &PropertyKey::from_str("name"))
         {
-            Completion::Normal(JsValue::String(name)) => name.to_lossy_string(),
-            Completion::Normal(_) => String::new(),
+            Completion::Normal(JsValue::String(target_name)) => name.extend_from(&target_name),
+            Completion::Normal(_) => {}
             abrupt => return abrupt,
-        };
-        let name = format!("bound {target_name}");
-        let id = interpreter.bind_function(target, arg(arguments, 0), bound, &name, length, proto);
+        }
+        let id = interpreter.bind_function(target, arg(arguments, 0), bound, name, length, proto);
         Completion::Normal(JsValue::Object(id))
     });
 
     interpreter.define_method(prototype, "toString", 0, |interpreter, this, _| {
-        if !interpreter.is_callable(&this) {
-            return interpreter.type_error("Function.prototype.toString requires a function");
-        }
-        let name = match interpreter.get_member(&this, &PropertyKey::from_str("name")) {
-            Completion::Normal(JsValue::String(name)) => name.to_lossy_string(),
-            _ => String::new(),
+        let name = match &this {
+            JsValue::Object(id) => interpreter.name_in_text(*id),
+            _ => None,
         };
-        Completion::Normal(JsValue::string(&format!("function {name}() {{ [native code] }}")))
+        let Some(name) = name else {
+            return interpreter.type_error("Function.prototype.toString requires a function");
+        };
+        let mut text = JsString::from("function ");
+        text.extend_from(&name);
+        text.push_str("() { [native code] }");
+        Completion::Normal(JsValue::String(text))
     });
 
     #[cfg(not(feature = "eval"))]
@@ -503,10 +506,15 @@ pub(crate) fn array_like_to_vec(
     }
     let mut values = Vec::new();
     let mut index = 0.0f64;
+    let mut mark = interpreter.roots_mark();
     while index < length {
         let key = PropertyKey::from_str(&ops::number_to_string(index));
         match interpreter.get_member(value, &key) {
-            Completion::Normal(element) => values.push(element),
+            Completion::Normal(element) => {
+                interpreter.cut_back_keeping_value(mark, &element);
+                mark = interpreter.roots_mark();
+                values.push(element);
+            }
             abrupt => return Err(abrupt),
         }
         index += 1.0;
@@ -615,7 +623,9 @@ fn install_object(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let mut current = ok_or_abrupt!(interpreter.get_prototype_of(target));
+        let mark = interpreter.roots_mark();
         while let Some(id) = current {
+            interpreter.cut_back(mark);
             if id == this_id {
                 return Completion::Normal(JsValue::Boolean(true));
             }
@@ -670,21 +680,15 @@ fn install_object(interpreter: &mut Interpreter) {
         };
         if let JsValue::Object(id) = &this {
             let key = PropertyKey::Symbol(interpreter.well_known_symbol("toStringTag"));
-            let tagged = match interpreter.has_property(*id, &key) {
-                Ok(tagged) => tagged,
-                Err(abrupt) => return abrupt,
-            };
-            if tagged {
-                match interpreter.get_property(*id, &key) {
-                    Completion::Normal(JsValue::String(text)) => {
-                        let mut rendered = JsString::from("[object ");
-                        rendered.extend_from(&text);
-                        rendered.push_str("]");
-                        return Completion::Normal(JsValue::String(rendered));
-                    }
-                    Completion::Normal(_) => {}
-                    abrupt => return abrupt,
+            match interpreter.get_property(*id, &key) {
+                Completion::Normal(JsValue::String(text)) => {
+                    let mut rendered = JsString::from("[object ");
+                    rendered.extend_from(&text);
+                    rendered.push_str("]");
+                    return Completion::Normal(JsValue::String(rendered));
                 }
+                Completion::Normal(_) => {}
+                abrupt => return abrupt,
             }
         }
         Completion::Normal(JsValue::string(&format!("[object {tag}]")))
@@ -767,7 +771,9 @@ fn install_object(interpreter: &mut Interpreter) {
         };
         let object_prototype = interpreter.intrinsics.object_prototype;
         let target = interpreter.allocate(Object::new(Some(object_prototype)));
+        let mark = interpreter.roots_mark();
         loop {
+            interpreter.cut_back(mark);
             let result = match crate::iterator::iterator_step(interpreter, &mut record) {
                 Ok(Some(result)) => result,
                 Ok(None) => break,
@@ -894,7 +900,9 @@ fn install_object(interpreter: &mut Interpreter) {
             Ok(id) => id,
             Err(abrupt) => return abrupt,
         };
+        let mark = interpreter.roots_mark();
         for source in arguments.iter().skip(1) {
+            interpreter.cut_back(mark);
             if matches!(source, JsValue::Undefined | JsValue::Null) {
                 continue;
             }
@@ -902,11 +910,18 @@ fn install_object(interpreter: &mut Interpreter) {
                 Ok(id) => id,
                 Err(abrupt) => return abrupt,
             };
-            let keys = match interpreter.enumerable_own_keys(source_id) {
+            let keys = match interpreter.own_keys_of(source_id) {
                 Ok(keys) => keys,
                 Err(abrupt) => return abrupt,
             };
+            let from_source = interpreter.roots_mark();
             for key in keys {
+                interpreter.cut_back(from_source);
+                match interpreter.own_property(source_id, &key) {
+                    Ok(Some(property)) if property.enumerable => {}
+                    Ok(_) => continue,
+                    Err(abrupt) => return abrupt,
+                }
                 let value = match interpreter.get_property(source_id, &key) {
                     Completion::Normal(value) => value,
                     abrupt => return abrupt,
@@ -961,7 +976,9 @@ fn install_object(interpreter: &mut Interpreter) {
                 Ok(keys) => keys,
                 Err(abrupt) => return abrupt,
             };
+            let mark = interpreter.roots_mark();
             for key in keys {
+                interpreter.cut_back(mark);
                 let property = match interpreter.own_property(id, &key) {
                     Ok(Some(property)) => property,
                     Ok(None) => continue,
@@ -1026,8 +1043,12 @@ fn own_key_list(
         Ok(keys) => keys,
         Err(abrupt) => return abrupt,
     };
-    let values: Vec<JsValue> =
-        keys.iter().map(|key| JsValue::string(&key.to_display())).collect();
+    let mut values = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let PropertyKey::String(text) = key {
+            values.push(JsValue::String(ok_or_abrupt!(interpreter.key_text_into_value(text))));
+        }
+    }
     let array = interpreter.new_array(values);
     Completion::Normal(JsValue::Object(array))
 }
@@ -1043,7 +1064,9 @@ fn object_entries(interpreter: &mut Interpreter, value: &JsValue, pairs: bool) -
         Err(abrupt) => return abrupt,
     };
     let mut elements = Vec::new();
+    let mut mark = interpreter.roots_mark();
     for key in keys {
+        interpreter.cut_back(mark);
         match interpreter.own_property(id, &key) {
             Ok(Some(property)) if property.enumerable => {}
             Err(abrupt) => return abrupt,
@@ -1053,13 +1076,16 @@ fn object_entries(interpreter: &mut Interpreter, value: &JsValue, pairs: bool) -
             Completion::Normal(element) => element,
             abrupt => return abrupt,
         };
-        elements.push(if pairs {
-            let pair = interpreter
-                .new_array(vec![JsValue::string(&key.to_display()), element]);
-            JsValue::Object(pair)
-        } else {
-            element
-        });
+        let element = match key {
+            PropertyKey::String(text) if pairs => {
+                let name = JsValue::String(ok_or_abrupt!(interpreter.key_text_into_value(text)));
+                JsValue::Object(interpreter.new_array(vec![name, element]))
+            }
+            _ => element,
+        };
+        interpreter.cut_back_keeping_value(mark, &element);
+        mark = interpreter.roots_mark();
+        elements.push(element);
     }
     let array = interpreter.new_array(elements);
     Completion::Normal(JsValue::Object(array))
@@ -1104,13 +1130,17 @@ fn install_errors(interpreter: &mut Interpreter) {
                 abrupt => return abrupt,
             };
             let rendered = match (name.is_empty(), message.is_empty()) {
-                (true, _) => message.to_lossy_string(),
-                (false, true) => name.to_lossy_string(),
+                (true, _) => message,
+                (false, true) => name,
                 (false, false) => {
-                    format!("{}: {}", name.to_lossy_string(), message.to_lossy_string())
+                    let mut text = ok_or_abrupt!(interpreter.units_with_room(name.len() + 2 + message.len()));
+                    text.extend_from_slice(name.units());
+                    text.extend_from_slice(&[u16::from(b':'), u16::from(b' ')]);
+                    text.extend_from_slice(message.units());
+                    text.finish()
                 }
             };
-            Completion::Normal(JsValue::string(&rendered))
+            Completion::Normal(JsValue::String(rendered))
             });
         }
 
@@ -1168,17 +1198,9 @@ const ERROR_MAKERS: [crate::interpreter::NativeFn; ERROR_KINDS.len()] = [
 fn make_error(interpreter: &mut Interpreter, kind: &str, arguments: &[JsValue]) -> Completion {
     let message = match arg(arguments, 0) {
         JsValue::Undefined => None,
-        value => match interpreter.to_string_value(&value) {
-            Ok(text) => Some(text.to_lossy_string()),
-            Err(abrupt) => return abrupt,
-        },
+        value => Some(ok_or_abrupt!(interpreter.to_string_value(&value))),
     };
-    let error = interpreter.make_error(kind, message.as_deref().unwrap_or(""));
-    if message.is_none() {
-        if let JsValue::Object(id) = error {
-            interpreter.object_mut(id).delete_own(&PropertyKey::from_str("message"));
-        }
-    }
+    let error = interpreter.make_error_saying(kind, message);
     if let JsValue::Object(id) = error {
         if let Err(abrupt) = install_error_cause(interpreter, id, &arg(arguments, 1)) {
             return abrupt;
@@ -1325,7 +1347,9 @@ fn install_array(interpreter: &mut Interpreter) {
             return interpreter
                 .type_error("push would take the length past the largest integer index");
         }
+        let mark = interpreter.roots_mark();
         for value in arguments {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(length));
             if let Err(abrupt) = set_element(interpreter, &this, key, value.clone()) {
                 return abrupt;
@@ -1388,7 +1412,9 @@ fn install_array(interpreter: &mut Interpreter) {
         };
         let mut out = JsStringBuilder::new();
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             if index > 0.0 {
                 if let Err(abrupt) = interpreter.append_units(&mut out, separator.units()) {
                     return abrupt;
@@ -1440,7 +1466,9 @@ fn install_array(interpreter: &mut Interpreter) {
         };
         let mut out = JsString::new();
         let mut index = 0.0;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             if index > 0.0 {
                 out.push_str(",");
             }
@@ -1485,7 +1513,9 @@ fn install_array(interpreter: &mut Interpreter) {
             None => 0.0,
         };
         let mut index = start;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let present = ok_or_abrupt!(has_index(interpreter, &this, &key));
             if present {
@@ -1530,7 +1560,9 @@ fn install_array(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let mut index = start;
+        let mark = interpreter.roots_mark();
         while index < end {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             if ok_or_abrupt!(has_index(interpreter, &this, &key)) {
                 let element = match interpreter.get_member(&this, &key) {
@@ -1560,7 +1592,9 @@ fn install_array(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let mut n = 0.0f64;
+        let mark = interpreter.roots_mark();
         for value in core::iter::once(&this).chain(arguments.iter()) {
+            interpreter.cut_back(mark);
             let spreadable = match value {
                 JsValue::Object(id) => {
                     let key =
@@ -1582,7 +1616,9 @@ fn install_array(interpreter: &mut Interpreter) {
                         Err(abrupt) => return abrupt,
                     };
                     let mut index = 0.0f64;
+                    let spread = interpreter.roots_mark();
                     while index < length {
+                        interpreter.cut_back(spread);
                         let key = PropertyKey::from_str(&ops::number_to_string(index));
                         if ok_or_abrupt!(has_index(interpreter, value, &key)) {
                             let element = match interpreter.get_member(value, &key) {
@@ -1654,7 +1690,9 @@ fn install_array(interpreter: &mut Interpreter) {
             },
             None => length - 1.0,
         };
+        let mark = interpreter.roots_mark();
         while index >= 0.0 {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let present = ok_or_abrupt!(has_index(interpreter, &this, &key));
             if present {
@@ -1691,7 +1729,9 @@ fn install_array(interpreter: &mut Interpreter) {
             abrupt => return abrupt,
         };
         let mut index = 1.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let from = PropertyKey::from_str(&ops::number_to_string(index));
             let to = PropertyKey::from_str(&ops::number_to_string(index - 1.0));
             if ok_or_abrupt!(has_index(interpreter, &this, &from)) {
@@ -1733,7 +1773,9 @@ fn install_array(interpreter: &mut Interpreter) {
                     .type_error("unshift would take the length past the largest integer index");
             }
             let mut index = length;
+            let mark = interpreter.roots_mark();
             while index > 0.0 {
+                interpreter.cut_back(mark);
                 let from = PropertyKey::from_str(&ops::number_to_string(index - 1.0));
                 let to = PropertyKey::from_str(&ops::number_to_string(index + added - 1.0));
                 if ok_or_abrupt!(has_index(interpreter, &this, &from)) {
@@ -1750,6 +1792,7 @@ fn install_array(interpreter: &mut Interpreter) {
                 index -= 1.0;
             }
             for (slot, value) in arguments.iter().enumerate() {
+                interpreter.cut_back(mark);
                 let key = PropertyKey::from_str(&slot.to_string());
                 if let Err(abrupt) = set_element(interpreter, &this, key, value.clone()) {
                     return abrupt;
@@ -1794,7 +1837,9 @@ fn install_array(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let mut offset = 0.0f64;
+        let mark = interpreter.roots_mark();
         while offset < delete_count {
+            interpreter.cut_back(mark);
             let from = PropertyKey::from_str(&ops::number_to_string(start + offset));
             if ok_or_abrupt!(has_index(interpreter, &this, &from)) {
                 let element = match interpreter.get_member(&this, &from) {
@@ -1816,6 +1861,7 @@ fn install_array(interpreter: &mut Interpreter) {
         if inserted < delete_count {
             let mut index = start;
             while index < length - delete_count {
+                interpreter.cut_back(mark);
                 let from = PropertyKey::from_str(&ops::number_to_string(index + delete_count));
                 let to = PropertyKey::from_str(&ops::number_to_string(index + inserted));
                 if ok_or_abrupt!(has_index(interpreter, &this, &from)) {
@@ -1833,6 +1879,7 @@ fn install_array(interpreter: &mut Interpreter) {
             }
             let mut index = length;
             while index > length - delete_count + inserted {
+                interpreter.cut_back(mark);
                 let key = PropertyKey::from_str(&ops::number_to_string(index - 1.0));
                 if let Err(abrupt) = delete_index(interpreter, &this, &key) {
                     return abrupt;
@@ -1842,6 +1889,7 @@ fn install_array(interpreter: &mut Interpreter) {
         } else if inserted > delete_count {
             let mut index = length - delete_count;
             while index > start {
+                interpreter.cut_back(mark);
                 let from = PropertyKey::from_str(&ops::number_to_string(index + delete_count - 1.0));
                 let to = PropertyKey::from_str(&ops::number_to_string(index + inserted - 1.0));
                 if ok_or_abrupt!(has_index(interpreter, &this, &from)) {
@@ -1859,6 +1907,7 @@ fn install_array(interpreter: &mut Interpreter) {
             }
         }
         for (offset, element) in insert.into_iter().enumerate() {
+            interpreter.cut_back(mark);
             let at = PropertyKey::from_str(&ops::number_to_string(start + offset as f64));
             if let Err(abrupt) = set_element(interpreter, &this, at, element) {
                 return abrupt;
@@ -1895,7 +1944,9 @@ fn install_array(interpreter: &mut Interpreter) {
             Err(abrupt) => return abrupt,
         };
         let mut index = start;
+        let mark = interpreter.roots_mark();
         while index < end {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             if let Err(abrupt) = set_element(interpreter, &this, key, value.clone()) {
                 return abrupt;
@@ -1922,7 +1973,9 @@ fn install_array(interpreter: &mut Interpreter) {
             Ok(present) => present,
             Err(abrupt) => return abrupt,
         };
+        let mark = interpreter.roots_mark();
         for (at, value) in present.iter().enumerate() {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&at.to_string());
             if let Err(abrupt) = set_element(interpreter, &this, key, value.clone()) {
                 return abrupt;
@@ -1931,6 +1984,7 @@ fn install_array(interpreter: &mut Interpreter) {
         if let JsValue::Object(id) = &this {
             let mut at = present.len() as f64;
             while at < length {
+                interpreter.cut_back(mark);
                 let key = PropertyKey::from_str(&ops::number_to_string(at));
                 if let abrupt @ Completion::Throw(_) =
                     interpreter.delete_property_or_throw(*id, &key)
@@ -1963,7 +2017,9 @@ fn install_array(interpreter: &mut Interpreter) {
             },
             None => 0.0,
         };
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let element = match interpreter.get_member(&this, &key) {
                 Completion::Normal(element) => element,
@@ -2033,35 +2089,37 @@ fn install_array(interpreter: &mut Interpreter) {
             Ok(length) => length,
             Err(abrupt) => return abrupt,
         };
-        let mut bound = |slot: usize, fallback: f64| match arguments.get(slot) {
-            Some(JsValue::Undefined) | None => Ok(fallback),
-            Some(given) => {
-                interpreter.to_number_value(given).map(|n| relative_index(to_integer(n), length))
+        let mut bounds = [0.0, 0.0, length];
+        for (slot, bound) in bounds.iter_mut().enumerate() {
+            if let Some(given) = arguments.get(slot).filter(|given| !matches!(given, JsValue::Undefined)) {
+                *bound = relative_index(to_integer(ok_or_abrupt!(interpreter.to_number_value(given))), length);
             }
+        }
+        let [mut to, mut from, last] = bounds;
+        let mut count = (last - from).min(length - to);
+        let direction = if from < to && to < from + count {
+            from += count - 1.0;
+            to += count - 1.0;
+            -1.0
+        } else {
+            1.0
         };
-        let (target, start, end) = match (bound(0, 0.0), bound(1, 0.0), bound(2, length)) {
-            (Ok(target), Ok(start), Ok(end)) => (target, start, end),
-            (Err(abrupt), _, _) | (_, Err(abrupt), _) | (_, _, Err(abrupt)) => return abrupt,
-        };
-        let count = (end - start).min(length - target).max(0.0);
-        let mut lifted = Vec::new();
-        let mut step = 0.0f64;
-        while step < count {
-            let key = PropertyKey::from_str(&ops::number_to_string(start + step));
-            let present = ok_or_abrupt!(has_index(interpreter, &this, &key));
-            let element = if present {
-                match interpreter.get_member(&this, &key) {
+        let mark = interpreter.roots_mark();
+        while count > 0.0 {
+            interpreter.cut_back(mark);
+            let from_key = PropertyKey::from_str(&ops::number_to_string(from));
+            let key = PropertyKey::from_str(&ops::number_to_string(to));
+            let element = if ok_or_abrupt!(has_index(interpreter, &this, &from_key)) {
+                match interpreter.get_member(&this, &from_key) {
                     Completion::Normal(element) => Some(element),
                     abrupt => return abrupt,
                 }
             } else {
                 None
             };
-            lifted.push(element);
-            step += 1.0;
-        }
-        for (offset, element) in lifted.into_iter().enumerate() {
-            let key = PropertyKey::from_str(&ops::number_to_string(target + offset as f64));
+            from += direction;
+            to += direction;
+            count -= 1.0;
             match element {
                 Some(element) => {
                     if let Err(abrupt) = set_element(interpreter, &this, key, element) {
@@ -2092,7 +2150,9 @@ fn install_array(interpreter: &mut Interpreter) {
         };
         let middle = crate::math::floor(length / 2.0);
         let mut lower = 0.0f64;
+        let mark = interpreter.roots_mark();
         while lower != middle {
+            interpreter.cut_back(mark);
             let upper = length - lower - 1.0;
             let lower_key = PropertyKey::from_str(&ops::number_to_string(lower));
             let upper_key = PropertyKey::from_str(&ops::number_to_string(upper));
@@ -2162,7 +2222,9 @@ fn install_array_copy_methods(interpreter: &mut Interpreter, prototype: crate::v
             Err(abrupt) => return abrupt,
         };
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let from = PropertyKey::from_str(&ops::number_to_string(length - index - 1.0));
             let element = match interpreter.get_member(&this, &from) {
                 Completion::Normal(element) => element,
@@ -2240,7 +2302,9 @@ fn install_array_copy_methods(interpreter: &mut Interpreter, prototype: crate::v
             Err(abrupt) => return abrupt,
         };
         let mut write = 0.0f64;
+        let mark = interpreter.roots_mark();
         while write < start {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(write));
             let element = match interpreter.get_member(&this, &key) {
                 Completion::Normal(element) => element,
@@ -2260,6 +2324,7 @@ fn install_array_copy_methods(interpreter: &mut Interpreter, prototype: crate::v
         }
         let mut read = start + skip;
         while write < new_length {
+            interpreter.cut_back(mark);
             let from = PropertyKey::from_str(&ops::number_to_string(read));
             let element = match interpreter.get_member(&this, &from) {
                 Completion::Normal(element) => element,
@@ -2298,7 +2363,9 @@ fn install_array_copy_methods(interpreter: &mut Interpreter, prototype: crate::v
         };
         let replacement = arg(arguments, 1);
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let element = if index == at {
                 replacement.clone()
@@ -2372,7 +2439,12 @@ fn reduce(
     let mut accumulator = if arguments.len() >= 2 { Some(arguments[1].clone()) } else { None };
     let mut saw_any = accumulator.is_some();
     let mut step = 0.0f64;
+    let mark = interpreter.roots_mark();
     while step < length {
+        interpreter.cut_back(mark);
+        if let Some(accumulator) = &accumulator {
+            interpreter.root_value(accumulator);
+        }
         let index = if from_right { length - 1.0 - step } else { step };
         step += 1.0;
         let key = PropertyKey::from_str(&ops::number_to_string(index));
@@ -2431,12 +2503,18 @@ fn sort_indexed_properties(
 ) -> Result<Vec<JsValue>, Completion> {
     let mut items = Vec::new();
     let mut index = 0.0f64;
+    let mut mark = interpreter.roots_mark();
     while index < length {
+        interpreter.cut_back(mark);
         let key = PropertyKey::from_str(&ops::number_to_string(index));
         let present = if read_through_holes { true } else { has_index(interpreter, this, &key)? };
         if present {
             match interpreter.get_member(this, &key) {
-                Completion::Normal(element) => items.push(element),
+                Completion::Normal(element) => {
+                    interpreter.cut_back_keeping_value(mark, &element);
+                    mark = interpreter.roots_mark();
+                    items.push(element);
+                }
                 abrupt => return Err(abrupt),
             }
         }
@@ -2444,9 +2522,11 @@ fn sort_indexed_properties(
     }
     let (mut present, undefined): (Vec<JsValue>, Vec<JsValue>) =
         items.into_iter().partition(|value| !matches!(value, JsValue::Undefined));
+    let mark = interpreter.roots_mark();
     for boundary in 1..present.len() {
         let mut at = boundary;
         while at > 0 {
+            interpreter.cut_back(mark);
             let ordering =
                 compare_for_sort(interpreter, comparator, &present[at - 1], &present[at])?;
             if ordering <= 0.0 {
@@ -2520,7 +2600,9 @@ fn iterate(
     };
     let mut kept = 0.0f64;
     let mut index = 0.0f64;
+    let mark = interpreter.roots_mark();
     while index < length {
+        interpreter.cut_back(mark);
         let key = PropertyKey::from_str(&ops::number_to_string(index));
         let present = match kind {
             IterationKind::Find | IterationKind::FindIndex => true,
@@ -2674,7 +2756,10 @@ fn lookup_accessor_half(
         Ok(key) => key,
         Err(abrupt) => return abrupt,
     };
+    let mark = interpreter.roots_mark();
     loop {
+        interpreter.cut_back(mark);
+        interpreter.root_object(current);
         match ok_or_abrupt!(interpreter.own_property(current, &key)) {
             Some(Property { kind: PropertyKind::Accessor { get, set }, .. }) => {
                 let found = if setter { set } else { get };
@@ -2717,25 +2802,33 @@ fn flatten(
         Err(abrupt) => return abrupt,
     };
 
-    /// One level of the walk: what is being read, how far it has got, and how much deeper it may go.
+    /// One level of the walk: what is being read, how far it has got, how much deeper it may go,
+    /// and where the root stack stood when the level began.
     struct Frame {
         source: JsValue,
         length: f64,
         index: f64,
         depth: f64,
+        mark: crate::interpreter::RootMark,
     }
 
-    let mut frames =
-        crate::vec![Frame { source: source.clone(), length: source_length, index: 0.0, depth }];
+    let mut frames = crate::vec![Frame {
+        source: source.clone(),
+        length: source_length,
+        index: 0.0,
+        depth,
+        mark: interpreter.roots_mark(),
+    }];
     let mut target_index = 0.0f64;
     while let Some(frame) = frames.last_mut() {
+        interpreter.cut_back(frame.mark);
         if frame.index >= frame.length {
             frames.pop();
             continue;
         }
         let index = frame.index;
         frame.index += 1.0;
-        let (element_source, remaining) = (frame.source.clone(), frame.depth);
+        let (element_source, remaining, mark) = (frame.source.clone(), frame.depth, frame.mark);
         let outermost = frames.len() == 1;
         let key = PropertyKey::from_str(&ops::number_to_string(index));
         if !ok_or_abrupt!(has_index(interpreter, &element_source, &key)) {
@@ -2766,7 +2859,14 @@ fn flatten(
                 Ok(length) => length,
                 Err(abrupt) => return abrupt,
             };
-            frames.push(Frame { source: element, length, index: 0.0, depth: remaining - 1.0 });
+            interpreter.cut_back_keeping_value(mark, &element);
+            frames.push(Frame {
+                source: element,
+                length,
+                index: 0.0,
+                depth: remaining - 1.0,
+                mark: interpreter.roots_mark(),
+            });
             continue;
         }
         if target_index >= 9_007_199_254_740_991.0 {
@@ -3087,8 +3187,7 @@ fn install_string(interpreter: &mut Interpreter) {
                 return Completion::Normal(JsValue::string(""));
             }
             if let JsValue::Symbol(id) = &arguments[0] {
-                let text = interpreter.symbol_to_display(*id);
-                return Completion::Normal(JsValue::string(&text));
+                return Completion::Normal(JsValue::String(interpreter.symbol_to_display(*id)));
             }
             match interpreter.to_string_value(&arguments[0]) {
                 Ok(text) => Completion::Normal(JsValue::String(text)),
@@ -3116,7 +3215,9 @@ fn install_string(interpreter: &mut Interpreter) {
 
     interpreter.define_method(constructor, "fromCharCode", 1, |interpreter, _this, arguments| {
         let mut out = JsString::new();
+        let mark = interpreter.roots_mark();
         for argument in arguments {
+            interpreter.cut_back(mark);
             match interpreter.to_number_value(argument) {
                 Ok(number) => out.push_code_unit(ops::to_uint32(number) as u16),
                 Err(abrupt) => return abrupt,
@@ -3127,7 +3228,9 @@ fn install_string(interpreter: &mut Interpreter) {
 
     interpreter.define_method(constructor, "fromCodePoint", 1, |interpreter, _this, arguments| {
         let mut out = JsString::new();
+        let mark = interpreter.roots_mark();
         for argument in arguments {
+            interpreter.cut_back(mark);
             let number = match interpreter.to_number_value(argument) {
                 Ok(number) => number,
                 Err(abrupt) => return abrupt,
@@ -3162,7 +3265,9 @@ fn install_string(interpreter: &mut Interpreter) {
         };
         let mut out = JsString::new();
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             let part = match interpreter.get_member(&raw, &key) {
                 Completion::Normal(part) => part,
@@ -3448,7 +3553,9 @@ fn install_string(interpreter: &mut Interpreter) {
         }
         let mut parts: Vec<JsString> = Vec::new();
         let mut length = text.len();
+        let mark = interpreter.roots_mark();
         for argument in arguments {
+            interpreter.cut_back(mark);
             let other = match interpreter.to_string_value(argument) {
                 Ok(other) => other,
                 Err(abrupt) => return abrupt,
@@ -3641,7 +3748,9 @@ fn install_string(interpreter: &mut Interpreter) {
         let units = text.units();
         let mut out = JsStringBuilder::new();
         let mut at = 0usize;
+        let mark = interpreter.roots_mark();
         while at <= units.len() {
+            interpreter.cut_back(mark);
             let Some(found) = find_units(units, pattern.units(), at) else { break };
             if let Err(abrupt) = interpreter.append_units(&mut out, &units[at..found]) {
                 return abrupt;
@@ -4620,8 +4729,7 @@ fn install_symbol(interpreter: &mut Interpreter) {
     interpreter.define_method(prototype, "toString", 0, |interpreter, this, _| {
         match this_symbol_value(interpreter, &this) {
             Ok(id) => {
-                let text = interpreter.symbol_to_display(id);
-                Completion::Normal(JsValue::string(&text))
+                Completion::Normal(JsValue::String(interpreter.symbol_to_display(id)))
             }
             Err(abrupt) => abrupt,
         }
@@ -4731,7 +4839,9 @@ fn install_math(interpreter: &mut Interpreter) {
         let mut sum = 0.0f64;
         let mut infinite = false;
         let mut nan = false;
+        let mark = interpreter.roots_mark();
         for argument in arguments {
+            interpreter.cut_back(mark);
             match interpreter.to_number_value(argument) {
                 Ok(number) if number.is_infinite() => infinite = true,
                 Ok(number) if number.is_nan() => nan = true,
@@ -4848,7 +4958,9 @@ fn unary_math(
 fn extremum(interpreter: &mut Interpreter, arguments: &[JsValue], maximum: bool) -> Completion {
     let mut result = if maximum { f64::NEG_INFINITY } else { f64::INFINITY };
     let mut saw_nan = false;
+    let mark = interpreter.roots_mark();
     for argument in arguments {
+        interpreter.cut_back(mark);
         let number = match interpreter.to_number_value(argument) {
             Ok(number) => number,
             Err(abrupt) => return abrupt,
@@ -4997,6 +5109,7 @@ fn install_global_this(interpreter: &mut Interpreter) {
     ] {
         interpreter.define_constant(global, name, value);
     }
+    interpreter.intrinsics.global_object = Some(global);
     interpreter.define_global("globalThis", JsValue::Object(global));
 }
 
@@ -5496,7 +5609,9 @@ fn define_properties(
     };
     let keys = ok_or_abrupt!(interpreter.own_keys_of(source));
     let mut pending = Vec::new();
+    let mut mark = interpreter.roots_mark();
     for key in keys {
+        interpreter.cut_back(mark);
         let existing = ok_or_abrupt!(interpreter.own_property(source, &key));
         let Some(existing) = existing else { continue };
         if !existing.enumerable {
@@ -5507,14 +5622,23 @@ fn define_properties(
             abrupt => return abrupt,
         };
         match to_property_descriptor(interpreter, &descriptor) {
-            Ok(descriptor) => pending.push((key, descriptor)),
+            Ok(descriptor) => {
+                interpreter.cut_back_keeping_value(mark, &descriptor.value);
+                for id in descriptor.get.into_iter().chain(descriptor.set) {
+                    interpreter.root_object(id);
+                }
+                mark = interpreter.roots_mark();
+                pending.push((key, descriptor));
+            }
             Err(abrupt) => return abrupt,
         }
     }
     let JsValue::Object(id) = target else {
         return interpreter.type_error("Object.defineProperties called on a non-object");
     };
+    let mark = interpreter.roots_mark();
     for (key, descriptor) in pending {
+        interpreter.cut_back(mark);
         let completion = define_property_or_throw(interpreter, *id, key, &descriptor);
         if completion.is_abrupt() {
             return completion;
@@ -5569,7 +5693,9 @@ fn integrity(interpreter: &mut Interpreter, value: &JsValue, level: Integrity) -
         return interpreter.type_error("this object refused to become non-extensible");
     }
     if !matches!(level, Integrity::PreventExtensions) {
+        let mark = interpreter.roots_mark();
         for key in ok_or_abrupt!(interpreter.own_keys_of(*id)) {
+            interpreter.cut_back(mark);
             let mut descriptor = RawDescriptor::empty();
             descriptor.present.configurable = true;
             if matches!(level, Integrity::Freeze) {
@@ -5600,7 +5726,9 @@ fn tests_integrity(interpreter: &mut Interpreter, value: &JsValue, frozen: bool)
             return Completion::Normal(JsValue::Boolean(false));
         }
     }
+    let mark = interpreter.roots_mark();
     for key in ok_or_abrupt!(interpreter.own_keys_of(*id)) {
+        interpreter.cut_back(mark);
         let Some(property) = ok_or_abrupt!(interpreter.own_property(*id, &key)) else { continue };
         if property.configurable {
             return Completion::Normal(JsValue::Boolean(false));

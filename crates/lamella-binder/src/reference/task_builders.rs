@@ -6,24 +6,26 @@ use crate::task_types::{ATTRIBUTE, NAMESPACE};
 use crate::types::TypeSymbol;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use lamella_metadata::{Assembly, AttrArg, SigType, TypeName, decode_custom_attribute, signature::element};
+use lamella_metadata::{
+    Assembly, AttrArg, AttributeConstructors, SigType, TypeName, decode_custom_attribute, signature::element,
+};
 use lamella_metadata::tables::table;
 
 pub(super) fn import_task_builders(
     model: &mut Model, assembly: &Assembly, private: &BTreeMap<&str, PrivateScope>,
+    constructors: &mut AttributeConstructors,
 ) {
-    let owners = assembly.method_owners();
     for (parent, attr) in assembly.all_custom_attributes() {
         if parent.table() != table::TYPE_DEF {
             continue;
         }
-        let Some(ctor) = owners.resolve_method(attr.constructor) else { continue };
+        let Some(ctor) = constructors.resolve(attr.constructor) else { continue };
         if ctor.name != Some(".ctor") || !matches!(
             ctor.declaring_type, Some(TypeName { namespace: NAMESPACE, name: ATTRIBUTE })
         ) {
             continue;
         }
-        let Some(signature) = ctor.signature else { continue };
+        let Some(signature) = &ctor.signature else { continue };
         let parameters = signature.parameters.as_slice();
         if !matches!(parameters, [SigType::Class(token)] if matches!(
             assembly.type_token_name(*token), Some(TypeName { namespace: "System", name: "Type" })

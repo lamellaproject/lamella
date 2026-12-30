@@ -55,14 +55,25 @@ pub enum Placement {
     Behind(ShippedBootloader),
     /// At the start of flash, over the bootloader.
     Over(ShippedBootloader),
+    /// On an Espressif chip, where the image's own header and the board's flash say. What the chip's ROM starts goes to
+    /// the offset the ROM boots from. A program for a bootloader goes into the partition that the board's bootloader
+    /// starts, which the write reads from the flash before it erases anything.
+    ByTheImage {
+        /// The flash offset that the chip's ROM boots from.
+        rom: u32,
+        /// The flash offset that the image's record gives, where the image has a record with one. The write is refused
+        /// where the image would start from another.
+        stated: Option<u32>,
+    },
 }
 
 impl Placement {
-    /// The address the image's first byte is written to.
+    /// The address the image's first byte is written to: on an Espressif chip, the offset for an image that the chip's
+    /// ROM starts, before which the flash holds no image at all.
     #[must_use]
     pub fn base(&self) -> u32 {
         match self {
-            Placement::Start { base } => *base,
+            Placement::Start { base } | Placement::ByTheImage { rom: base, .. } => *base,
             Placement::Behind(bootloader) => bootloader.end(),
             Placement::Over(bootloader) => bootloader.base,
         }
@@ -73,7 +84,7 @@ impl Placement {
     pub fn kept(&self) -> Option<&ShippedBootloader> {
         match self {
             Placement::Behind(bootloader) => Some(bootloader),
-            Placement::Start { .. } | Placement::Over(_) => None,
+            Placement::Start { .. } | Placement::Over(_) | Placement::ByTheImage { .. } => None,
         }
     }
 
@@ -82,8 +93,24 @@ impl Placement {
     pub fn replaced(&self) -> Option<&ShippedBootloader> {
         match self {
             Placement::Over(bootloader) => Some(bootloader),
-            Placement::Start { .. } | Placement::Behind(_) => None,
+            Placement::Start { .. } | Placement::Behind(_) | Placement::ByTheImage { .. } => None,
         }
+    }
+
+    /// The same placement for an image whose record gives `base`, where it gives one. Only a write to an Espressif chip
+    /// finds the image's place itself, and so has the record's to compare with it.
+    #[must_use]
+    pub fn stating(self, base: Option<u32>) -> Placement {
+        match self {
+            Placement::ByTheImage { rom, .. } => Placement::ByTheImage { rom, stated: base },
+            other => other,
+        }
+    }
+
+    /// The flash offset that the image's record gives, on an Espressif chip.
+    #[must_use]
+    pub fn stated(&self) -> Option<u32> {
+        if let Placement::ByTheImage { stated, .. } = self { *stated } else { None }
     }
 
     /// How many bytes of flash the write keeps in front of the image, which the image cannot have.
@@ -131,6 +158,18 @@ fn place(
     choice: BootloaderChoice,
 ) -> Result<Placement, String> {
     let start = route.flash_base()?;
+    if let Some(chip) = route.esp_chip() {
+        return match choice {
+            BootloaderChoice::Keep => Ok(Placement::ByTheImage { rom: start, stated: None }),
+            BootloaderChoice::Replace => Err(format!(
+                "--replace-bootloader has no meaning on an Espressif chip, where the image itself says what starts \
+                 it.\nWithout the option, an image that the {}'s ROM starts replaces the bootloader at {start:#x} in \
+                 the flash,\nand a program that a bootloader starts goes into the partition that the board's bootloader \
+                 starts.",
+                chip.name
+            )),
+        };
+    }
     let Some(stated) = stated else {
         return match choice {
             BootloaderChoice::Keep => Ok(Placement::Start { base: start }),
@@ -267,6 +306,25 @@ mod tests {
             why.contains("--replace-bootloader") && why.contains("state none"),
             "{why}"
         );
+    }
+
+    /// **ON AN ESPRESSIF CHIP THE IMAGE AND THE BOARD's FLASH SAY WHERE AN IMAGE GOES**: its placement holds the offset
+    /// that the ROM boots from, and the one that the image's record gives, which no other board's placement keeps.
+    /// `--replace-bootloader` is refused there, saying what a write without it does.
+    #[test]
+    fn on_an_espressif_chip_the_image_and_the_flash_say_where_an_image_goes() {
+        for (board, rom) in [("espressif-esp32-c6-devkitc-1", 0), ("espressif-esp32-s31-function-coreboard-1", 0x2000)] {
+            let row = crate::programmer_for(board).expect("the board is routed");
+            let placement = placement_for(row, row.programmer, BootloaderChoice::Keep).expect("a place");
+            assert_eq!(placement, Placement::ByTheImage { rom, stated: None });
+            assert_eq!((placement.base(), placement.stated(), placement.kept(), placement.replaced()), (rom, None, None, None));
+            assert_eq!(placement.stating(Some(0x1_0000)).stated(), Some(0x1_0000), "{board}");
+            let why = placement_for(row, row.programmer, BootloaderChoice::Replace).unwrap_err();
+            assert!(why.contains("--replace-bootloader") && why.contains(&format!("at {rom:#x} in the flash")), "{why}");
+        }
+        let zero = placement_for(zero(), zero().programmer, BootloaderChoice::Keep).expect("a place");
+        assert_eq!(zero.clone().stating(Some(0x1_0000)), zero);
+        assert_eq!(zero.stated(), None);
     }
 
     /// Every routed board has a placement for the default write, and only a board that states a

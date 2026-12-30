@@ -6,10 +6,18 @@ use lamella_elf::{Binding, Relocation, Symbol, SymbolSection, SymbolType};
 #[derive(Default)]
 pub(crate) struct Records {
     pub(crate) handles: BTreeSet<TypeHandle>,
-    pub(super) vectors: BTreeMap<TypeHandle, cil::ArrayElement>,
+    pub(super) arrays: BTreeMap<TypeHandle, ArrayType>,
     pub(super) name: &'static str,
     groups: BTreeMap<TypeHandle, Group>,
     images: Option<ImageDirectory>,
+}
+
+/// Type identity does not require a storage layout. A parameter can
+/// describe an open array without ever being used in an allocation.
+pub(super) struct ArrayType {
+    pub(super) rank: u32,
+    pub(super) element: TypeHandle,
+    pub(super) layout: Option<(u32, u32)>,
 }
 
 struct ImageDirectory {
@@ -107,8 +115,30 @@ fn begin_directory(
 }
 
 impl Records {
-    pub(crate) fn vector_element(&self, handle: TypeHandle) -> Option<TypeHandle> {
-        self.vectors.get(&handle)?.element
+    pub(super) fn array(
+        &mut self,
+        handle: TypeHandle,
+        rank: u32,
+        element: TypeHandle,
+        layout: Option<&cil::ArrayElement>,
+    ) -> Option<()> {
+        let entry = self.arrays.entry(handle).or_insert(ArrayType {
+            rank,
+            element,
+            layout: None,
+        });
+        if (entry.rank, entry.element) != (rank, element) {
+            return None;
+        }
+        if let Some(layout) = layout {
+            entry.layout = Some((layout.element_kind, layout.element_cast_class));
+        }
+        self.handles.insert(element);
+        Some(())
+    }
+
+    pub(crate) fn array_element(&self, handle: TypeHandle) -> Option<TypeHandle> {
+        Some(self.arrays.get(&handle)?.element)
     }
 
     pub(super) fn images(

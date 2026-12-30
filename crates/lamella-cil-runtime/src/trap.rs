@@ -184,12 +184,20 @@ pub enum Trap {
     DivideByZero,
     /// A `call` token resolved to no method in the module.
     UnresolvedCall(Token),
+    /// The module has no type for a catch clause's class token.
+    #[cfg(feature = "exceptions")]
+    UnresolvedCatch(Token),
     /// An `ldstr` token resolved to no string in the module's user-string heap.
     UnresolvedString(Token),
     /// A resolved method id did not exist in the module.
     NoSuchMethod(u32),
     /// The call stack grew past the interpreter's depth limit (runaway recursion).
     CallStackOverflow,
+    /// A foreground thread is blocked and no thread can complete the pending task.
+    #[cfg(feature = "bcl")]
+    TaskWait,
+    /// Main is blocked and no thread or external event can wake it.
+    ThreadWait,
     /// The managed heap reached its configured budget, or the memory an allocation asked for could
     /// not be had, and a collection could not free enough (the `OutOfMemoryException` site) --
     /// raised before the underlying allocator would fail hard, so it is catchable like the other
@@ -274,11 +282,18 @@ impl fmt::Display for Trap {
             Trap::UnresolvedCall(token) => {
                 write!(f, "call token 0x{:08X} resolved to no method", token.0)
             }
+            #[cfg(feature = "exceptions")]
+            Trap::UnresolvedCatch(token) => {
+                write!(f, "catch token 0x{:08X} resolved to no type", token.0)
+            }
             Trap::UnresolvedString(token) => {
                 write!(f, "ldstr token 0x{:08X} resolved to no string", token.0)
             }
             Trap::NoSuchMethod(id) => write!(f, "method id {id} does not exist"),
             Trap::CallStackOverflow => f.write_str("call stack overflow"),
+            #[cfg(feature = "bcl")]
+            Trap::TaskWait => f.write_str("waiting for a task with no runnable producer"),
+            Trap::ThreadWait => f.write_str("Main is blocked with no runnable thread to wake it"),
             Trap::OutOfMemory => f.write_str("out of memory"),
             Trap::UnhandledException(detail) => detail.fmt(f),
             Trap::StaticCtorsNotRun => {

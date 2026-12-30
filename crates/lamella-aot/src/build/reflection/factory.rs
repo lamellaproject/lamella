@@ -64,6 +64,10 @@ impl<'a, 'b> Factories<'a, 'b> {
         Some(array)
     }
 
+    pub(super) fn vector_type(&self, element: TypeHandle) -> Option<TypeHandle> {
+        self.program.reflected_array_handle(element, 1)
+    }
+
     pub(super) fn constructed_array(
         &self,
         image: usize,
@@ -153,10 +157,12 @@ impl<'a, 'b> Factories<'a, 'b> {
     fn assignment(
         &self,
         mut ty: Definition,
-        named: &Named<'_>,
+        named: Named<'_>,
         base: ValueId,
-        value: ValueId,
+        mb: &mut MirBuilder,
+        exhausted: usize,
     ) -> Option<Inst> {
+        let value = self.argument(mb, named.value, exhausted)?;
         let mut seen = BTreeSet::new();
         while seen.insert(ty) {
             let image = ty.image;
@@ -222,28 +228,13 @@ impl<'a, 'b> Factories<'a, 'b> {
         None
     }
 
-    fn argument(
-        &self,
-        mb: &mut MirBuilder,
-        arg: &Argument<'_>,
-        exhausted: usize,
-    ) -> Option<ValueId> {
+    fn argument(&self, mb: &mut MirBuilder, arg: Argument, exhausted: usize) -> Option<ValueId> {
         let object = MirType::ObjectRef;
         Some(match arg {
             Argument::Null => mb.emit(object, cil::zero_inst(object)),
-            Argument::Text(text) => mb.emit(
-                object,
-                Inst::StringLiteral {
-                    utf16: text.encode_utf16().collect(),
-                },
-            ),
-            Argument::Type(ty) => {
-                let descriptor = mb.emit(
-                    MirType::I32,
-                    Inst::TypeDescAddr {
-                        handle: ty.handle()?,
-                    },
-                );
+            Argument::Text(utf16) => mb.emit(object, Inst::StringLiteral { utf16 }),
+            Argument::Type(handle) => {
+                let descriptor = mb.emit(MirType::I32, Inst::TypeDescAddr { handle });
                 mb.emit(object, Inst::TypeObject { descriptor })
             }
             Argument::Number {
@@ -257,7 +248,7 @@ impl<'a, 'b> Factories<'a, 'b> {
                     el::R8 => MirType::F64,
                     _ => MirType::I32,
                 };
-                let number = mb.emit(ty, Inst::ConstInt { ty, value: *bits });
+                let number = mb.emit(ty, Inst::ConstInt { ty, value: bits });
                 if !boxed {
                     return Some(number);
                 }
@@ -280,7 +271,7 @@ impl<'a, 'b> Factories<'a, 'b> {
                 count.checked_mul(stride)?.checked_add(8)?;
                 let length = integer(mb, count);
                 let array = allocate_array(mb, info, length, exhausted);
-                for (i, item) in items.iter().enumerate() {
+                for (i, item) in items.into_iter().enumerate() {
                     let value = self.argument(mb, item, exhausted)?;
                     let index = integer(mb, i as u32);
                     mb.side(Inst::ArrayStore {
@@ -316,7 +307,7 @@ impl<'a, 'b> Factories<'a, 'b> {
         let exhausted = mb.block();
         let failed = mb.block();
         let mut args = Vec::new();
-        for arg in &arguments.fixed {
+        for arg in arguments.fixed {
             args.push(self.argument(&mut mb, arg, exhausted)?);
         }
         let view = self.view(kind.image);
@@ -328,10 +319,10 @@ impl<'a, 'b> Factories<'a, 'b> {
         let base = allocate(&mut mb, kind.handle()?, layout, exhausted);
         args.insert(0, base);
         mb.call_preserving_exception(self.call(constructor, args)?, failed);
-        for named in &arguments.named {
-            let value = self.argument(&mut mb, &named.value, exhausted)?;
-            let assign = self.assignment(kind, named, base, value)?;
-            if named.field {
+        for named in arguments.named {
+            let field = named.field;
+            let assign = self.assignment(kind, named, base, &mut mb, exhausted)?;
+            if field {
                 mb.side(assign);
             } else {
                 // A failing setter requires CustomAttributeFormatException.
@@ -392,7 +383,7 @@ fn checked(mb: &mut MirBuilder, inst: Inst, exhausted: usize) -> ValueId {
     object
 }
 
-fn allocate(
+pub(super) fn allocate(
     mb: &mut MirBuilder,
     handle: TypeHandle,
     layout: cil::ReferenceLayout,

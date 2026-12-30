@@ -17,7 +17,7 @@ use lamella_metadata::flags::{
     method_is_abstract, method_is_final, method_is_newslot, method_is_static, method_is_virtual,
 };
 use lamella_metadata::tables::table;
-use lamella_metadata::{Assembly, ConstantValue, SigType, TypeName};
+use lamella_metadata::{Assembly, AttributeConstructors, ConstantValue, SigType, TypeName};
 use lamella_syntax::ast::{CompilationUnit, Literal};
 
 mod task_builders;
@@ -31,8 +31,10 @@ const REQUIRED_MEMBER_ATTRIBUTE_NAME: &str = "RequiredMemberAttribute";
 use lamella_syntax::token::RealSuffix;
 use lamella_token::Token;
 
+mod first;
 mod obsolete_indexers;
 pub(crate) mod ref_safety;
+pub use first::FirstReferences;
 
 /// Build a model of the references alone by calling [`load_assembly`] in order.
 /// When two references define the same top-level type, keep the definition
@@ -48,10 +50,15 @@ pub fn load_references(references: &[Assembly], compiling_assembly: &str) -> Mod
     for reference in references {
         load_assembly(&mut model, reference, compiling_assembly);
     }
-    model.buffer_element_assembly = buffer_element_identity(&model, references);
-    model.unreferenced_types = unreferenced_types(&model, references);
-    settle_init_markers(&mut model, references);
+    settle_references(&mut model, references);
     model
+}
+
+/// What only all of the references together say, once each of them is in `model`.
+fn settle_references(model: &mut Model, references: &[Assembly]) {
+    model.buffer_element_assembly = buffer_element_identity(model, references);
+    model.unreferenced_types = unreferenced_types(model, references);
+    settle_init_markers(model, references);
 }
 
 /// The namespace and the name of the type that marks an `init` setter.
@@ -504,10 +511,11 @@ fn load_assembly_in_scope(
         "System.Runtime.CompilerServices",
         "IsByRefLikeAttribute",
     );
-    let (mut attribute_classes, mut obsolete) = attribute_class_metadata(assembly, &by_ref_like);
-    let markers = imported_method_markers(assembly);
+    let mut constructors = assembly.attribute_constructors();
+    let (mut attribute_classes, mut obsolete) = attribute_class_metadata(assembly, &by_ref_like, &mut constructors);
+    let markers = imported_method_markers(assembly, &mut constructors);
     let constants = assembly.constants();
-    let decimal_constants = decimal_field_constants(assembly);
+    let decimal_constants = decimal_field_constants(assembly, &mut constructors);
     let tuple_names = tuple_names(assembly);
     // Keep the associated property or event so that its attributes stay
     // separate from the accessor's (ECMA-335 1st ed II.21.26, MethodSemantics : 0x18).
@@ -585,7 +593,7 @@ fn load_assembly_in_scope(
             .is_some_and(|object| !object.is_interface() && object.extends().is_nil())
     });
     model.record_array_bases(core_library);
-    task_builders::import_task_builders(model, assembly, private);
+    task_builders::import_task_builders(model, assembly, private, &mut constructors);
 }
 
 /// The element names that an assembly records for the tuple types in its declarations, by the declaration.
@@ -627,10 +635,10 @@ fn with_tuple_names(ty: TypeSymbol, names: &TupleNames, declaration: Token) -> T
 fn attribute_class_metadata(
     assembly: &Assembly,
     by_ref_like: &BTreeSet<Token>,
+    constructors: &mut AttributeConstructors,
 ) -> (BTreeMap<Token, AttributeClassMetadata>, BTreeMap<Token, ObsoleteUse>) {
     use lamella_metadata::{AttrArg, decode_custom_attribute, signature::element};
 
-    let owners = assembly.method_owners();
     let mut result = BTreeMap::<Token, AttributeClassMetadata>::new();
     let mut obsolete = Vec::new();
     let mut guards = BTreeMap::new();
@@ -640,13 +648,13 @@ fn attribute_class_metadata(
         ) {
             continue;
         }
-        let Some(ctor) = owners.resolve_method(attribute.constructor) else {
+        let Some(ctor) = constructors.resolve(attribute.constructor) else {
             continue;
         };
         if ctor.name != Some(".ctor") {
             continue;
         }
-        let Some(signature) = ctor.signature else { continue };
+        let Some(signature) = &ctor.signature else { continue };
         let parameters = signature.parameters.as_slice();
         match (parent.table(), ctor.declaring_type, parameters) {
             (table::TYPE_DEF, Some(TypeName { namespace: "System", name: "AttributeUsageAttribute" }),
@@ -908,9 +916,10 @@ fn type_info(
         }
     }
     for field in type_def.fields() {
-        if !member_is_imported(field.flags(), internals_visible) {
+        let flags = field.flags();
+        if !member_is_imported(flags, internals_visible) {
             if info.kind == TypeKind::Struct
-                && field.flags() & 0x0010 == 0
+                && flags & 0x0010 == 0
                 && let Some(signature) = field.signature()
             {
                 info.hidden_instance_field_types
@@ -936,18 +945,18 @@ fn type_info(
                     // instance fields retain their variable semantics
                     // (ECMA-334 2nd ed 17.4; 4th ed 17.4).
                     (ty == TypeSymbol::Special(SpecialType::Decimal)
-                        && field.flags() & 0x0070 == 0x0030)
+                        && flags & 0x0070 == 0x0030)
                         .then(|| decimal_constants.get(&field.token()).cloned())
                         .flatten()
                 });
             info.fields.push(FieldSymbol {
                 name: field_name.into(),
                 ty,
-                is_static: field.flags() & 0x0010 != 0
-                    && (field.flags() & 0x0040 == 0 || constant.is_some()),
-                is_readonly: field.flags() & 0x0020 != 0,
+                is_static: flags & 0x0010 != 0
+                    && (flags & 0x0040 == 0 || constant.is_some()),
+                is_readonly: flags & 0x0020 != 0,
                 is_volatile: false,
-                accessibility: member_accessibility(field.flags()),
+                accessibility: member_accessibility(flags),
                 constant,
                 is_required: required_members.contains(&field.token()),
             });
@@ -970,7 +979,8 @@ fn type_info(
     }
     for method in type_def.methods() {
         let association = accessor_methods.get(&method.rid()).copied();
-        let imported = method_is_imported(method.flags(), internals_visible);
+        let flags = method.flags();
+        let imported = method_is_imported(flags, internals_visible);
         if !imported {
             info.hidden_constructors |= method.name() == Some(".ctor");
             if !method.name().is_some_and(|name| parameter_arrays.contains(
@@ -1019,8 +1029,8 @@ fn type_info(
             is_accessor: association.is_some(),
             // CLI operators carry SpecialName as well as their operator name
             // (ECMA-335 1st ed I.9.3 and 4th ed I.10.3).
-            is_operator: method.flags() & 0x0800 != 0
-                && method_is_static(method.flags())
+            is_operator: flags & 0x0800 != 0
+                && method_is_static(flags)
                 && method_name.starts_with("op_"),
             explicit_interface: None,
             return_required_modifiers,
@@ -1051,11 +1061,11 @@ fn type_info(
                 .params()
                 .any(|parameter| param_array.contains(&parameter.token().row())),
             is_vararg: signature.is_vararg,
-            is_virtual: method_is_virtual(method.flags()),
-            is_abstract: method_is_abstract(method.flags()),
-            is_override: method_is_virtual(method.flags()) && !method_is_newslot(method.flags()),
-            is_sealed: method_is_final(method.flags()),
-            accessibility: member_accessibility(method.flags()),
+            is_virtual: method_is_virtual(flags),
+            is_abstract: method_is_abstract(flags),
+            is_override: method_is_virtual(flags) && !method_is_newslot(flags),
+            is_sealed: method_is_final(flags),
+            accessibility: member_accessibility(flags),
             uninstantiated_parameters: None,
             type_parameter_constraints: method_own_parameters.iter().map(|slot| {
                 let owner = (method.rid() << 1) | 1;
@@ -1154,7 +1164,7 @@ fn type_info(
             && symbol.accessibility == Accessibility::Public
             && symbol.is_static
             // SpecialName (ECMA-335 1st ed II.22.1.9; 4th ed II.23.1.10).
-            && method.flags() & 0x0800 != 0
+            && flags & 0x0800 != 0
         {
             info.push_conversion(symbol);
         } else {
@@ -1184,12 +1194,12 @@ struct ImportedMethodMarkers {
     safety: ref_safety::RefSafetyIndex,
 }
 
-fn imported_method_markers(assembly: &Assembly) -> ImportedMethodMarkers {
+fn imported_method_markers(assembly: &Assembly, constructors: &mut AttributeConstructors) -> ImportedMethodMarkers {
     let namespace = "System.Runtime.CompilerServices";
     ImportedMethodMarkers {
         readonly: assembly.tokens_with_attribute(namespace, "IsReadOnlyAttribute"),
         extensions: assembly.tokens_with_attribute(namespace, "ExtensionAttribute"),
-        callers: crate::bound::caller_info::ImportedCallers::read(assembly),
+        callers: crate::bound::caller_info::ImportedCallers::read(assembly, constructors),
         safety: ref_safety::index_ref_safety(assembly),
     }
 }
@@ -1359,14 +1369,13 @@ fn member_accessibility(flags: u32) -> Accessibility {
 /// Indexes decimal values carried by DecimalConstantAttribute (ECMA-335 1st ed
 /// II.20.2.5; 4th ed II.21.2.5). Decimal is not a Constant-table type (1st ed
 /// II.21.9; 4th ed II.22.9); field import checks whether the field can be constant.
-fn decimal_field_constants(assembly: &Assembly) -> BTreeMap<Token, Literal> {
-    let owners = assembly.method_owners();
+fn decimal_field_constants(assembly: &Assembly, constructors: &mut AttributeConstructors) -> BTreeMap<Token, Literal> {
     let mut constants = BTreeMap::new();
     for (parent, attribute) in assembly.all_custom_attributes() {
         if parent.table() != table::FIELD {
             continue;
         }
-        let Some(constructor) = owners.resolve_method(attribute.constructor) else {
+        let Some(constructor) = constructors.resolve(attribute.constructor) else {
             continue;
         };
         if constructor.name != Some(".ctor")
@@ -1377,7 +1386,7 @@ fn decimal_field_constants(assembly: &Assembly) -> BTreeMap<Token, Literal> {
         {
             continue;
         }
-        let Some(signature) = constructor.signature else {
+        let Some(signature) = &constructor.signature else {
             continue;
         };
         if !signature.has_this
@@ -1615,11 +1624,13 @@ fn token_type_symbol(assembly: &Assembly, token: Token) -> TypeSymbol {
     // A temporary first component carries the owner until the model can
     // select its namespace. The null character distinguishes it from any
     // component read from the metadata string heap.
-    let mut parts = Vec::new();
-    if let Some(owner) = signature_owner(assembly, token) {
-        parts.push(alloc::format!("\0{owner}").into_boxed_str());
+    let owner = signature_owner(assembly, token);
+    let path = || namespace.split('.').filter(|part| !part.is_empty());
+    let mut parts: Vec<Box<str>> = Vec::with_capacity(usize::from(owner.is_some()) + path().count() + 1);
+    if let Some(owner) = owner {
+        parts.push(["\0", owner].concat().into_boxed_str());
     }
-    parts.extend(namespace.split('.').filter(|part| !part.is_empty()).map(Box::from));
+    parts.extend(path().map(Box::from));
     parts.push(name.into_boxed_str());
     TypeSymbol::Named(parts.into())
 }

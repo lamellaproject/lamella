@@ -1,7 +1,13 @@
-//! An image without finalizable classes can still force a collection.
-//! Its managed callers check both object arguments for null.
+//! Collector controls shared by ARM and RISC-V.
 
 use super::*;
+
+// This is a read of immutable data. The managed caller then calls
+// lamella_gc_alloc at a normal safepoint with the target still rooted.
+#[no_mangle]
+extern "C" fn lamella_gc_weak_cell_type() -> *const lamella_gc::DeviceTypeDesc {
+    lamella_gc::DeviceTypeDesc::weak_cell()
+}
 
 anchor_seam_shim!("lamella_gc_force");
 anchor_seam_shim!("lamella_gc_wait");

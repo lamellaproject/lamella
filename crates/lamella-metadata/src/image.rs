@@ -125,6 +125,14 @@ impl<'a> MetadataImage<'a> {
         self.version
     }
 
+    /// The major version of the table schemata that the `#~` stream names: 1 in the libraries of the .NET
+    /// Framework 1.0 and 1.1 (ECMA-335 1st ed II.23.2.6, #~ stream), 2 in every later one (ECMA-335 6th ed
+    /// II.24.2.6, #~ stream).
+    #[must_use]
+    pub fn table_schema(&self) -> Option<u8> {
+        self.tables.get(4).copied()
+    }
+
     /// The `#Strings` heap.
     #[must_use]
     pub fn strings(&self) -> StringsHeap<'a> {

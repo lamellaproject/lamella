@@ -11,10 +11,8 @@ namespace System.Threading.Tasks
 
         internal Task() { }
 
-        /// <summary>The value the task produced, once it has finished; reading it waits for a task that
-        /// has not.</summary>
-        /// <exception cref="AggregateException">The task faulted; its exception is the inner
-        /// exception.</exception>
+        /// <summary>Waits for the operation to finish and returns its value.</summary>
+        /// <exception cref="AggregateException">The operation faulted or was canceled.</exception>
         public TResult Result
         {
             get
@@ -41,38 +39,24 @@ namespace System.Threading.Tasks
 
         internal void SetResult(TResult result)
         {
-            if (!TrySetResult(result)) throw new InvalidOperationException(AlreadySettled);
+            if (!TryPublishResult(result)) RefuseSecondResult();
+            Dispatch(this, Nested);
         }
 
-        internal bool TrySetResult(TResult result)
+        // A losing producer must leave the winning value untouched.
+        // Publish the typed payload under the same lock as the state
+        // (ECMA-335 I.12.6.5 and I.12.6.7). The caller dispatches.
+        internal bool TryPublishResult(TResult result)
         {
-            Action first;
-            Action[] rest;
-            int restCount;
-            bool settled;
 #if LAMELLA_SURFACE_THREADS
             lock (this)
-            {
-                settled = StoreAndTransitionLocked(result, out first, out rest, out restCount);
-            }
-#else
-            settled = StoreAndTransitionLocked(result, out first, out rest, out restCount);
 #endif
-            if (settled) RunContinuations(first, rest, restCount);
-            return settled;
-        }
-
-        private bool StoreAndTransitionLocked(TResult result, out Action first, out Action[] rest, out int restCount)
-        {
-            if (IsCompleted)
             {
-                first = null;
-                rest = null;
-                restCount = 0;
-                return false;
+                if (IsCompleted) return false;
+                _result = result;
+                PublishLocked(Succeeded, null);
             }
-            _result = result;
-            return TransitionLocked(null, out first, out rest, out restCount);
+            return true;
         }
     }
 }

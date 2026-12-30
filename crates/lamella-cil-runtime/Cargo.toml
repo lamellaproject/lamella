@@ -52,7 +52,11 @@ lamella-wire = { path = "../lamella-wire" }
 libm = { version = "0.2.16", optional = true }
 
 [features]
-default = ["bcl", "NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "generics", "board-buses"]
+default = ["bcl", "NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "generics", "board-buses", "runtime-async"]
+# Keep a marked call across suspension and complete its task on return or
+# exception (runtime async draft I.8.4.5). Pair this with the class library's
+# `LAMELLA_SURFACE_RUNTIME_ASYNC`. Without it, use classic async methods.
+runtime-async = ["exceptions", "generics", "bcl"]
 # The base BCL intrinsics (System.Console / System.String core / Object..ctor): the
 # ECMA-335 Kernel Profile floor. Off => the minimal interpreter core (arithmetic,
 # control flow, the object model) with no BCL surface -- the smallest build for a

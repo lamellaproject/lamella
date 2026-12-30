@@ -589,7 +589,7 @@ impl RegisterBit {
 }
 
 /// How a chip's ROM speaks the serial download protocol, in the two respects that differ between
-/// chips.
+/// chips, and what a host does there for the chip's flash to have its supply.
 ///
 /// **Guessing either wrong does not fail cleanly.** A wrong status length mis-slices every
 /// response that carries a payload, and a flash-write declaration with the wrong number of argument
@@ -601,6 +601,50 @@ pub struct RomSerial {
     pub status_bytes: u8,
     /// Whether the command that opens a flash write takes a fifth argument word.
     pub flash_begin_takes_fifth_word: bool,
+    /// How the flash gets its supply in download mode, on a chip whose ROM leaves it off there. `None` where the flash has
+    /// it, as on a chip that does not switch it.
+    pub flash_supply: Option<FlashSupply>,
+}
+
+/// How a host switches on the supply of a chip's flash in the ROM's download mode, where the ROM leaves it off.
+///
+/// **A ROM does not say that its flash has no supply.** It answers every command for the flash with success, reads noise
+/// and writes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlashSupply {
+    /// The first of the chip's revisions whose ROM leaves the supply off, as major * 100 + minor.
+    pub off_from: u16,
+    /// What switches it on, in this order.
+    pub on: &'static [RegisterChange],
+    /// How long after the last of them the flash is ready, in milliseconds.
+    pub ready_after_ms: u32,
+    /// The eFuse that has the ROM do it.
+    pub by_the_rom: SupplyByTheRom,
+}
+
+/// The eFuse that has a chip's ROM switch the flash's supply on itself, as it attaches the flash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupplyByTheRom {
+    /// The first of the chip's revisions whose ROM looks at the eFuse, as major * 100 + minor.
+    pub from: u16,
+    /// The eFuse's bit, 1 where it is burnt.
+    pub efuse: RegisterBit,
+    /// What has to be changed before the ROM attaches the flash: the supply let go that a host switched on before.
+    pub before: &'static [RegisterChange],
+}
+
+/// One change of a register that a host has a chip's ROM make: the bits of `clear` are cleared and those of `set` are set
+/// in one write, and the others stay as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisterChange {
+    /// The register's address.
+    pub register: u32,
+    /// The bits that are set.
+    pub set: u32,
+    /// The bits that are cleared.
+    pub clear: u32,
+    /// How long to wait before the change, in microseconds.
+    pub wait_us: u32,
 }
 
 /// The ESP32-C6.
@@ -643,7 +687,7 @@ pub const ESP32_C6: EspChip = EspChip {
     watchdogs: ESP32_C6_WATCHDOGS,
     flash: Some(ESP32_C6_JTAG_FLASH),
     boot: Some(ESP32_C6_BOOT),
-    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }),
+    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true, flash_supply: None }),
 };
 
 /// What the flash route over JTAG reaches the ESP32-C6's flash with: its flash pins
@@ -792,7 +836,7 @@ pub const ESP32_S31: EspChip = EspChip {
     watchdogs: ESP32_S31_WATCHDOGS,
     flash: Some(ESP32_S31_JTAG_FLASH),
     boot: Some(ESP32_S31_BOOT),
-    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }),
+    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true, flash_supply: None }),
 };
 
 /// How the ESP32-S31's ROM boots from its flash.
@@ -972,9 +1016,10 @@ pub const ESP32_S31_WATCHDOGS: Watchdogs = Watchdogs {
 ///
 /// Its watchdogs are [`ESP32_P4_WATCHDOGS`], and its ROM boots an image as [`ESP32_P4_BOOT`] says. Its ROM
 /// ends every answer with four status bytes and takes a fifth argument word in a flash write's declaration
-/// (Espressif's "Serial Protocol" document, ESP32-P4 edition). The flash hangs from pins that are not
-/// GPIOs (the datasheet, Table 2-10), so the flash route over JTAG, which drives a flash's pins as GPIOs,
-/// cannot reach it, and the row gives that route nothing.
+/// (Espressif's "Serial Protocol" document, ESP32-P4 edition). From revision v3.1 on it leaves the flash without
+/// its supply in download mode, and [`ESP32_P4_FLASH_SUPPLY`] says how a host switches that on. The flash hangs
+/// from pins that are not GPIOs (the datasheet, Table 2-10), so the flash route over JTAG, which drives a
+/// flash's pins as GPIOs, cannot reach it, and the row gives that route nothing.
 pub const ESP32_P4: EspChip = EspChip {
     name: "ESP32-P4",
     chain: &[ChainTap { idcode: 0x0001_2C25, ir_len: 5 }, ChainTap { idcode: 0x0001_2C25, ir_len: 5 }],
@@ -997,7 +1042,48 @@ pub const ESP32_P4: EspChip = EspChip {
     watchdogs: ESP32_P4_WATCHDOGS,
     flash: None,
     boot: Some(ESP32_P4_BOOT),
-    rom_serial: Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }),
+    rom_serial: Some(RomSerial {
+        status_bytes: 4,
+        flash_begin_takes_fifth_word: true,
+        flash_supply: Some(ESP32_P4_FLASH_SUPPLY),
+    }),
+};
+
+/// How the flash of an ESP32-P4 gets its supply in the ROM's download mode.
+///
+/// The flash is fed by the chip's output regulator VO1, `VDDO_FLASH` (the manual, section 16.4.2.9), which a start from the
+/// flash switches on. From revision v3.1 on, the ROM's download mode leaves it off.
+///
+/// The changes switch on the supply of the pads, at `0x5011_010C`, and then the regulator, by the two lowest bits of the word
+/// at `0x5011_53FC`: bit 1 takes the regulator's switch over, and bit 0 is the switch. The manual calls that word a version
+/// register (Register 16.72) and gives neither bit. The current is limited while the capacitor behind the regulator charges, by
+/// `PMU_ANA_0P1A_EN_CUR_LIM_0` (Register 16.59, `0x5011_51BC`, bit 27). For as long, the regulator's mode is taken from a
+/// register, by `PMU_0P1A_FORCE_TIEH_SEL_0` (Register 16.58, `0x5011_51B8`, bit 7), and after it from the eFuses again. In
+/// between, the counter that the regulator starts as it comes on gets 0 as its target, in `PMU_0P1A_TARGET0_0` (bits 30:23),
+/// because the chip takes up the voltage that its eFuses give when the counter gets there. The counter runs on a sixteenth of
+/// the slow clock (Table 16.4-6), so the 0 stands for 2 ms, and then the field's reset value, `0x80`, goes back.
+///
+/// A chip whose eFuse `DOWNLOAD_MODE_XPD_ON` is burnt (bit 16 of the word at `0x5012_D034`) needs none of this from revision v3.2
+/// on: its ROM switches the supply on itself as it attaches the flash. It waits there for the supply to come on, and the ROM of
+/// v3.2 waits for ever for one that is on already. So the two bits that hold the supply on are cleared first.
+pub const ESP32_P4_FLASH_SUPPLY: FlashSupply = FlashSupply {
+    off_from: 301,
+    on: &[
+        RegisterChange { register: 0x5011_010C, set: 1, clear: 0, wait_us: 0 },
+        RegisterChange { register: 0x5011_51BC, set: 1 << 27, clear: 0, wait_us: 10_000 },
+        RegisterChange { register: 0x5011_51B8, set: 1 << 7, clear: 0, wait_us: 0 },
+        RegisterChange { register: 0x5011_53FC, set: 0b11, clear: 0, wait_us: 0 },
+        RegisterChange { register: 0x5011_51BC, set: 0, clear: 1 << 27, wait_us: 1_000 },
+        RegisterChange { register: 0x5011_51B8, set: 0, clear: 0xFF << 23, wait_us: 0 },
+        RegisterChange { register: 0x5011_51B8, set: 0x80 << 23, clear: 0x7F << 23, wait_us: 2_000 },
+        RegisterChange { register: 0x5011_51B8, set: 0, clear: 1 << 7, wait_us: 0 },
+    ],
+    ready_after_ms: 2,
+    by_the_rom: SupplyByTheRom {
+        from: 302,
+        efuse: RegisterBit { register: 0x5012_D034, bit: 16 },
+        before: &[RegisterChange { register: 0x5011_53FC, set: 0, clear: 0b11, wait_us: 0 }],
+    },
 };
 
 /// How the ESP32-P4's ROM boots from its flash, on the revisions that [`ESP32_P4`] describes.
@@ -1080,6 +1166,13 @@ pub fn chip_by_chain_in<'a>(chips: &'a [EspChip], idcodes: &[u32]) -> Option<&'a
     chips.iter().find(|chip| {
         chip.chain.len() == idcodes.len() && chip.chain.iter().zip(idcodes).all(|(tap, &idcode)| tap.idcode == idcode)
     })
+}
+
+/// The chip that an image's header names by `number` ([`Boot::chip_id`]), if the tools name it. The chip's
+/// ROM answers the same number when it is asked which chip it is in.
+#[must_use]
+pub fn chip_by_number(number: u16) -> Option<&'static EspChip> {
+    CHIPS.iter().find(|chip| chip.boot.is_some_and(|boot| boot.chip_id == number))
 }
 
 #[cfg(test)]

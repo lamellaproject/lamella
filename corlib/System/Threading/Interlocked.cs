@@ -32,6 +32,30 @@ namespace System.Threading
             return original;
         }
 
+#if LAMELLA_SURFACE_NETFX_4_5
+        // Two threads can construct the first tasks at the same time, and an
+        // allocation can fail. So this method makes all the objects first. The
+        // constructor of Thread is not a member of this class, so another
+        // thread can run in the middle of it and finish this work earlier.
+        // Nothing is called between the second test and the last store, so
+        // every thread finds all of the objects or none of them.
+        internal static void PrepareTaskHelper()
+        {
+            if ((object)Thread.TaskThreads.CallHelper != null) return;
+            Thread first = new Thread(true);
+            Thread second = new Thread(true);
+            Thread helper = new Thread(true);
+            ThreadStart entry = new ThreadStart(Thread.Serve);
+            Action call = new Action(Thread.BeginWait);
+            if ((object)Thread.TaskThreads.CallHelper != null) return;
+            helper._start = entry;
+            Thread.TaskThreads.First = first;
+            Thread.TaskThreads.Second = second;
+            Thread.TaskThreads.Helper = helper;
+            Thread.TaskThreads.CallHelper = call;
+        }
+#endif
+
 #if LAMELLA_SURFACE_NETFX_2_0
         public static long Increment(ref long location) { location = location + 1; return location; }
         public static long Decrement(ref long location) { location = location - 1; return location; }

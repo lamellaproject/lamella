@@ -28,18 +28,25 @@ pub enum Method {
 /// checks.
 #[must_use]
 pub fn zlib(data: &[u8], method: Method) -> Vec<u8> {
-    let blocks = match method {
-        Method::Stored => stored(data),
+    zlib_in_packets(data, method, usize::MAX).0
+}
+
+/// [`zlib`]'s stream, and how many bytes of `data` a target has inflated once it has the stream's first `packet` bytes, its first two packets, and so on
+/// to its end. A packet that holds a long run of equal bytes inflates to more than a hundred times its own length.
+#[must_use]
+pub fn zlib_in_packets(data: &[u8], method: Method, packet: usize) -> (Vec<u8>, Vec<usize>) {
+    let (blocks, mut inflated) = match method {
+        Method::Stored => (stored(data), Vec::new()),
         Method::Fixed => {
-            let compressed = fixed(data);
+            let (compressed, inflated) = fixed(data, packet);
             if compressed.len() < data.len() {
-                compressed
+                (compressed, inflated)
             } else {
                 let plain = stored(data);
                 if compressed.len() < plain.len() {
-                    compressed
+                    (compressed, inflated)
                 } else {
-                    plain
+                    (plain, Vec::new())
                 }
             }
         }
@@ -50,7 +57,11 @@ pub fn zlib(data: &[u8], method: Method) -> Vec<u8> {
     out.push(flg);
     out.extend_from_slice(&blocks);
     out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
+    if inflated.is_empty() {
+        inflated.extend((1..=out.len() / packet).map(|n| (n * packet).min(data.len())));
+    }
+    inflated.resize(out.len().div_ceil(packet), data.len());
+    (out, inflated)
 }
 
 /// The bytes the wrapper adds: two of header and four of checksum.
@@ -124,17 +135,20 @@ fn stored(data: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `data` as one fixed-Huffman block.
+/// `data` as one fixed-Huffman block, and how much of it each whole `packet` of the stream inflates to, as
+/// [`zlib_in_packets`] counts it.
 ///
 /// One block for the whole input: a compressed block has no size limit, and the fixed tables are the
 /// same for every block, so splitting would add framing and change nothing else.
-fn fixed(data: &[u8]) -> Vec<u8> {
+fn fixed(data: &[u8], packet: usize) -> (Vec<u8>, Vec<usize>) {
+    let mut inflated = Vec::new();
     let mut bits = BitWriter::with_capacity(data.len());
     bits.bits(1, 1);
     bits.bits(BTYPE_FIXED, 2);
     let mut chains = Chains::new(data.len());
     let mut at = 0;
     while at < data.len() {
+        let before = at;
         let from = chains.advance_to(data, at);
         match longest_match(data, &chains, at, from) {
             None => {
@@ -161,9 +175,12 @@ fn fixed(data: &[u8]) -> Vec<u8> {
                 }
             }
         }
+        while (bits.out.len() + 2) / packet > inflated.len() {
+            inflated.push(before);
+        }
     }
     literal_code(&mut bits, END_OF_BLOCK);
-    bits.finish()
+    (bits.finish(), inflated)
 }
 
 /// The block types this encoder emits.

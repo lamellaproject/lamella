@@ -4,6 +4,9 @@
 //! a C# assembly into a `.wasm` widget OR a flashable chip image in the browser. No filesystem or
 //! `std`: it takes the CIL bytes and returns the output bytes, so it runs inside the compile-only wasm.
 
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+pub(crate) mod worker_stacks;
+
 #[cfg(feature = "wasm")]
 use alloc::format;
 #[cfg(feature = "wasm")]
@@ -48,6 +51,7 @@ mod type_names;
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
 use type_names::{LibraryReferences, TypeNames};
 mod value_equals;
+mod vector_interfaces;
 
 #[cfg(feature = "linked")]
 pub use generic_share::GenericShare;
@@ -994,14 +998,22 @@ pub fn ch32v003_boot_image(code: &[u8]) -> Vec<u8> {
 pub fn build_wasm(cil: &[u8]) -> Result<Vec<u8>, BuildError> {
     let assembly = read_assembly(cil)?;
     let entry = find_main(&assembly);
-    let (mut funcs, plan) = lower_assembly(&assembly, entry, &[], BuildKind::Release)?;
+    let (mut funcs, _maps, fails, duplicates, plan, thunks) =
+        lower_assembly_debug(&assembly, entry, &[], BuildKind::Release)?;
+    refuse_duplicate_bodies(&duplicates)?;
+    if let Some((rid, error)) = fails.into_iter().next() {
+        return Err(lower_cil_error(&assembly, rid, error));
+    }
     let exports = method_exports(&assembly, entry.is_some());
     let export_refs: Vec<(&str, u32)> = exports.iter().map(|(n, i)| (n.as_str(), *i)).collect();
     let static_region = crate::resolver::static_region_words(&assembly, &plan, &[]) * 4;
-    let resolver = MetadataResolver::new(&assembly).with_monomorphized(plan);
+    let resolver = MetadataResolver::new(&assembly).with_monomorphized(plan).with_type_init_thunks(thunks);
+    let addressed = called_unasked(&resolver, &funcs);
+    let named = exports.iter().map(|(_, index)| *index).filter(|index| !addressed.contains(index));
+    guard_statics(&resolver, &mut funcs, &mut [], named);
     let mut descriptors = resolver.image_descriptors();
     value_equals::append(&resolver, &mut funcs, &mut descriptors, "");
-    append_reference_descriptors(&funcs, &resolver, &mut descriptors);
+    append_reference_descriptors(&funcs, &resolver, &mut descriptors)?;
     let string_handle = resolver.string_type_handle().map(|handle| handle.0);
     wasm::lower_module_with_exports(
         &funcs,
@@ -1392,11 +1404,12 @@ const NORDIC_RAM_BASE: u32 = 0x2000_0000;
 /// RAM and the allocator's seed words at [`NORDIC_HEAP_PTR`].
 #[cfg(feature = "linked")]
 const NORDIC_LOW_STATICS_BASE: u32 = 0x2000_0200;
-/// The green threads' stacks, `[base, top)`: the runtime-support archive lays three 1 KiB stacks
-/// here, at fixed addresses, for every part it is built for (`worker_stack_top`). Every Nordic RAM
-/// plan keeps clear of them, and the main stack sits directly above them.
+/// The smallest layout also keeps the original statics and heap addresses
+/// in an image that cannot start a worker. Larger stacks move the bands
+/// above them only when the trimmed program can call Thread.Start.
 #[cfg(feature = "linked")]
-const NORDIC_WORKER_STACKS: (u32, u32) = (0x2000_2000, 0x2000_2C00);
+const COMPACT_WORKERS: worker_stacks::WorkerStacks =
+    worker_stacks::WorkerStacks::new(worker_stacks::ARM_WORKERS, 16 * 1024);
 
 /// Compiles a CIL assembly to a flashable bare-metal image for a Nordic Cortex-M chip, LINKED
 /// against `corlib` and the target ISA's runtime-support archive -- **the tier that has the class
@@ -1517,7 +1530,7 @@ pub fn build_linked_cortex_m_moved(
     if !matches!(linked_part(target)?, LinkedPart::Stm32(_)) {
         return Err(BuildError::UnsupportedTarget);
     }
-    let moved = Stm32Part { flash_base: code_base, ram_top };
+    let moved = Stm32Part { flash_base: code_base, ram_top, statics_base: STM32_STATICS_BASE };
     if moved.statics_capacity().is_none() {
         return Err(BuildError::UnsupportedTarget);
     }
@@ -1597,7 +1610,7 @@ struct NordicRam {
 /// The micro:bit v2's nRF52833: 128 KiB of RAM from `0x2000_0000`.
 ///
 /// **The main stack keeps 8 KiB directly above the worker stacks, and the statics and the heap take
-/// everything above it, to the end of RAM**: the heap spans 109 KiB less what the statics need.
+/// everything above it, to the end of RAM**: the heap spans 109 KiB less the statics and any extra space for workers.
 /// Below the worker stacks, `0x2000_0200` to `0x2000_2000` holds nothing.
 ///
 /// 8 KiB is more than half again the 5 KiB the micro:bit v1 runs the same programs in, and more than
@@ -1610,9 +1623,9 @@ struct NordicRam {
 /// stack, where an overflow cannot reach them.
 #[cfg(feature = "linked")]
 const NRF52833_RAM: NordicRam = NordicRam {
-    initial_sp: NORDIC_WORKER_STACKS.1 + 0x2000,
-    stack_floor: NORDIC_WORKER_STACKS.1,
-    statics_base: NORDIC_WORKER_STACKS.1 + 0x2000,
+    initial_sp: COMPACT_WORKERS.end() + 0x2000,
+    stack_floor: COMPACT_WORKERS.end(),
+    statics_base: COMPACT_WORKERS.end() + 0x2000,
     heap_end: NORDIC_RAM_BASE + 0x2_0000,
 };
 
@@ -1628,9 +1641,9 @@ const NRF52833_RAM: NordicRam = NordicRam {
 #[cfg(feature = "linked")]
 const NRF51822_RAM: NordicRam = NordicRam {
     initial_sp: NORDIC_RAM_BASE + 0x4000,
-    stack_floor: NORDIC_WORKER_STACKS.1,
+    stack_floor: COMPACT_WORKERS.end(),
     statics_base: NORDIC_LOW_STATICS_BASE,
-    heap_end: NORDIC_WORKER_STACKS.0,
+    heap_end: COMPACT_WORKERS.base,
 };
 
 /// The linked tier's Nordic parts, each with its RAM plan.
@@ -1660,6 +1673,8 @@ struct Stm32Part {
     /// The main stack's top: one past the last byte of the band of SRAM, from `0x2000_0000`, that the
     /// part has clocked from reset.
     ram_top: u32,
+    /// First address above the reserved runtime bands.
+    statics_base: u32,
 }
 
 #[cfg(feature = "linked")]
@@ -1675,11 +1690,11 @@ impl Stm32Part {
         self.ram_top - STM32_STACK_BYTES
     }
 
-    /// The statics window's capacity in bytes: from [`STM32_STATICS_BASE`] to the stack's floor, so the
+    /// The statics window's capacity in bytes: from [`Self::statics_base`] to the stack's floor, so the
     /// heap laid after the statics always ends below the stack. `None` for a plan whose top leaves no
     /// room above the statics' base.
     fn statics_capacity(self) -> Option<u32> {
-        let room = self.ram_top.checked_sub(STM32_STACK_BYTES)?.checked_sub(STM32_STATICS_BASE)?;
+        let room = self.ram_top.checked_sub(STM32_STACK_BYTES)?.checked_sub(self.statics_base)?;
         (room >= 8).then_some(room & !7)
     }
 
@@ -1704,9 +1719,9 @@ const STM32_STUB_OFFSET: u32 = 0x40;
 const STM32_TEXT_OFFSET: u32 = 0x100;
 /// Where an STM32 row lays its statics: just above the bands the runtime archive fixes at the base of
 /// SRAM, which are the fault record at `0x2000_0000`, the heap's seed words at `0x2000_0100` and the
-/// three worker stacks at `0x2000_2000..0x2000_2C00`.
+/// smallest worker band. A threaded link raises this to the actual end of the stacks.
 #[cfg(feature = "linked")]
-const STM32_STATICS_BASE: u32 = 0x2000_2C00;
+const STM32_STATICS_BASE: u32 = COMPACT_WORKERS.end();
 /// How much of an STM32 row's band the main stack keeps below its top: more than three times the
 /// 5 KiB a micro:bit v1 runs the same programs in.
 #[cfg(feature = "linked")]
@@ -1717,6 +1732,7 @@ const STM32_STACK_BYTES: u32 = 16 * 1024;
 #[cfg(feature = "linked")]
 const STM32F769: Stm32Part = Stm32Part {
     flash_base: STM32_FLASH_BASE,
+    statics_base: STM32_STATICS_BASE,
     ram_top: 0x2008_0000,
 };
 /// The STM32F746 (Cortex-M7): 320 KB of SRAM from `0x2000_0000`, the 64 KB DTCM followed by SRAM1 at
@@ -1726,6 +1742,7 @@ const STM32F769: Stm32Part = Stm32Part {
 #[cfg(feature = "linked")]
 const STM32F746: Stm32Part = Stm32Part {
     flash_base: STM32_FLASH_BASE,
+    statics_base: STM32_STATICS_BASE,
     ram_top: 0x2005_0000,
 };
 /// The STM32U5A5 (Cortex-M33): SRAM1, SRAM2, SRAM3 and SRAM5 run on from `0x2000_0000` to
@@ -1733,6 +1750,7 @@ const STM32F746: Stm32Part = Stm32Part {
 #[cfg(feature = "linked")]
 const STM32U5A5: Stm32Part = Stm32Part {
     flash_base: STM32_FLASH_BASE,
+    statics_base: STM32_STATICS_BASE,
     ram_top: 0x2027_0000,
 };
 /// The STM32U585 (Cortex-M33): SRAM1, SRAM2 and SRAM3 run on from `0x2000_0000` to `0x200C_0000`,
@@ -1740,6 +1758,7 @@ const STM32U5A5: Stm32Part = Stm32Part {
 #[cfg(feature = "linked")]
 const STM32U585: Stm32Part = Stm32Part {
     flash_base: STM32_FLASH_BASE,
+    statics_base: STM32_STATICS_BASE,
     ram_top: 0x200C_0000,
 };
 /// The STM32H747's Cortex-M7: its band is the 128 KB DTCM at `0x2000_0000` (RM0399 2.4), and it boots
@@ -1748,6 +1767,7 @@ const STM32U585: Stm32Part = Stm32Part {
 #[cfg(feature = "linked")]
 const STM32H747_CM7: Stm32Part = Stm32Part {
     flash_base: STM32_FLASH_BASE,
+    statics_base: STM32_STATICS_BASE,
     ram_top: 0x2002_0000,
 };
 
@@ -1803,6 +1823,45 @@ impl LinkedPart {
         }
     }
 
+    /// Size the stacks from the contiguous RAM the boot plan can use.
+    /// The placement follows the reserved bands below the statics.
+    fn workers(self) -> worker_stacks::WorkerStacks {
+        use worker_stacks::{ARM_BASE, ARM_HIGH_WORKERS, ARM_WORKERS, WorkerStacks};
+        let (base, top) = match self {
+            Self::Nordic(ram) => (ARM_WORKERS, ram.heap_end.max(ram.initial_sp)),
+            Self::Stm32(part) => (ARM_WORKERS, part.ram_top),
+            Self::Rp2350 => (ARM_HIGH_WORKERS, RP2350_LINKED_SP_TOP),
+        };
+        WorkerStacks::new(base, top - ARM_BASE)
+    }
+
+    /// Only a retained call can start a worker. An unused declaration in
+    /// a library's symbol table reserves nothing. Preserve the size of
+    /// Main's stack when the whole band above the workers moves up.
+    fn for_program(self, objects: &[lamella_elf::Object]) -> Self {
+        let starts_threads = objects.iter().any(|obj| obj.relocations.iter().any(|r| {
+            obj.symbols.get(r.symbol as usize).is_some_and(|s| s.name == "lamella_thread_start")
+        }));
+        if !starts_threads {
+            return self;
+        }
+        let end = self.workers().end();
+        match self {
+            Self::Nordic(mut ram) => {
+                let extra = end - ram.stack_floor;
+                ram.stack_floor = end;
+                ram.initial_sp += extra;
+                ram.statics_base += extra;
+                Self::Nordic(ram)
+            }
+            Self::Stm32(mut part) => {
+                part.statics_base = end;
+                Self::Stm32(part)
+            }
+            Self::Rp2350 => self,
+        }
+    }
+
     /// The RAM window the link lays this part's statics in, as `(base, capacity in bytes)`: the
     /// managed statics and every zero-initialized static of the runtime archive, which the startup
     /// clears and the heap is laid above.
@@ -1813,7 +1872,7 @@ impl LinkedPart {
                 RP2350_STATICS_BASE,
                 RP2350_STACK_FLOOR - RP2350_STATICS_BASE,
             ),
-            LinkedPart::Stm32(part) => (STM32_STATICS_BASE, part.statics_capacity().unwrap_or(0)),
+            LinkedPart::Stm32(part) => (part.statics_base, part.statics_capacity().unwrap_or(0)),
         }
     }
 }
@@ -1930,6 +1989,7 @@ fn link_linked_image(
     let mut trimmed =
         reachable_objects(program_object, deferred, inputs.corlib, inputs.libraries, part.wide())?;
     inputs.refuse_a_shared_handle(&trimmed)?;
+    let part = part.for_program(&trimmed);
     if let Some(words) = board.buses {
         trimmed.push(board_buses_object(words)?);
     }
@@ -1978,7 +2038,7 @@ fn link_linked_image(
             stm32,
             linked.entry_offset,
             &linked.text,
-            statics_end.map_or(STM32_STATICS_BASE, |end| end.max(STM32_STATICS_BASE)),
+            statics_end.map_or(stm32.statics_base, |end| end.max(stm32.statics_base)),
             board_init,
             console,
         ),
@@ -2626,7 +2686,7 @@ pub fn link_product_image(
     entry: &str,
     target: &str,
 ) -> Result<lamella_linker::LinkedImage, BuildError> {
-    link_part_image(linked_part(target)?, trimmed, archives, entry).map_err(BuildError::Link)
+    link_part_image(linked_part(target)?.for_program(trimmed), trimmed, archives, entry).map_err(BuildError::Link)
 }
 
 /// [`link_product_image`] for a part already resolved.
@@ -2646,14 +2706,37 @@ fn link_part_image(
         LinkedPart::Rp2350 => lamella_linker::link_gc_with_archives_ram_and_data,
         LinkedPart::Nordic(_) | LinkedPart::Stm32(_) => lamella_linker::link_gc_with_archives_ram,
     };
-    link(
+    let mut image = link(
         trimmed,
         archives,
         entry,
         &[BOARD_INIT_SYMBOL, CONSOLE_ARM_SYMBOL, CONSOLE_FINISH_SYMBOL],
         Some(part.text_base()),
         part.statics_window(),
-    )
+    )?;
+    // The same archive serves several RAM sizes. Replace the emulator
+    // defaults in the read-only words kept by the link, including the
+    // scheduler with a private place for finalizers.
+    let workers = part.workers();
+    let main = match part {
+        LinkedPart::Nordic(ram) => ram.stack_floor,
+        LinkedPart::Stm32(stm32) => stm32.stack_floor(),
+        LinkedPart::Rp2350 => RP2350_STACK_FLOOR,
+    };
+    for (name, site) in &image.symbols {
+        let words: &[u32] = match name.strip_prefix("__finalizing_").unwrap_or(name) {
+            "__lamella_main_stack_floor" => &[main],
+            "__lamella_worker_stacks" => &[workers.base, workers.bytes],
+            _ => continue,
+        };
+        let offset = *site as usize;
+        let dest = image.text.get_mut(offset..offset + words.len() * 4)
+            .ok_or(lamella_linker::LinkError::RelocationOutOfRange(*site))?;
+        for (word, bytes) in words.iter().zip(dest.chunks_exact_mut(4)) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    Ok(image)
 }
 
 /// Wraps LINKED text in a Nordic boot image: `[initial SP][reset -> the startup]`, the startup, then
@@ -3026,7 +3109,7 @@ pub fn build_debug(
     };
     let assembly = read_assembly(cil)?;
     let entry = find_main(&assembly);
-    let (funcs, maps, fails, duplicates, plan) = lower_assembly_debug(&assembly, entry, &[], kind)?;
+    let (funcs, maps, fails, duplicates, plan, _thunks) = lower_assembly_debug(&assembly, entry, &[], kind)?;
     refuse_duplicate_bodies(&duplicates)?;
     if let Some((rid, error)) = fails.into_iter().next() {
         return Err(lower_cil_error(&assembly, rid, error));
@@ -4401,6 +4484,7 @@ fn build_program_object(
             find_native_export(&assembly, "lamella_time_init"),
             &reference_cctors,
             &startup_cctors(&assembly, &references),
+            MetadataResolver::new(&assembly).with_type_init_thunks(thunks.clone()).addressed_static_init(entry_rid),
             entry_rid,
             argument,
             void_exit_status(&assembly, &references, entry_rid),
@@ -4424,6 +4508,7 @@ fn build_program_object(
     let mut statics = assembly_statics(cil, &assembly, true, resolver.monomorphized(), resolver.references());
     caught_exception::append(&resolver, &mut statics, &mut funcs, &mut names)?;
     let mut readers = reflection::append(&resolver, &mut funcs, &descriptors)?;
+    readers.reserve_statics(&mut statics)?;
     names.append(&mut readers.names);
     replace_exception_message(&assembly, &mut funcs);
     entry_arguments::share_empty_literal(&assembly, &references, &mut funcs, &mut names);
@@ -4436,7 +4521,7 @@ fn build_program_object(
         refuse_silent_seam_edges(&silent_edges)?;
     }
     readers.descriptors(&resolver, &mut descriptors)?;
-    append_reference_descriptors(&funcs, &resolver, &mut descriptors);
+    append_reference_descriptors(&funcs, &resolver, &mut descriptors)?;
     {
         let owner_images: Vec<&[u8]> = corlib
             .into_iter()
@@ -4628,8 +4713,11 @@ fn append_reference_descriptors(
     funcs: &[Function],
     resolver: &MetadataResolver,
     descriptors: &mut Vec<crate::resolver::TypeMeta>,
-) {
+) -> Result<(), BuildError> {
     let mut added: Vec<u32> = Vec::new();
+    let mut literals = alloc::collections::BTreeMap::new();
+    // Generic collection interfaces belong to vectors alone. The caller
+    // checks the element type and selects the method in `vector_interfaces`.
     let array_base = resolver.system_array_meta();
     if !descriptors.is_empty()
         || funcs.iter().any(|f| {
@@ -4660,8 +4748,21 @@ fn append_reference_descriptors(
                     Inst::AllocArray { handle, .. }
                     | Inst::AllocArray2D { handle, .. }
                     | Inst::AllocArrayMD { handle, .. } => Some(*handle),
-                    Inst::TypeDescLiteral { handle, words, .. }
-                        if crate::resolver::array_header(words).is_some() => Some(TypeHandle(*handle)),
+                    Inst::TypeDescLiteral { handle, words, element, .. } => {
+                        let handle = TypeHandle(*handle);
+                        let header = crate::resolver::array_header(words);
+                        if let Some((rank, _, _)) = header
+                            && crate::resolver::is_reflected_array(handle)
+                        {
+                            let shape = (rank, TypeHandle(element.ok_or(BuildError::Parse)?));
+                            if let Some(previous) = literals.insert(handle, shape)
+                                && previous != shape
+                            {
+                                return Err(BuildError::UnmetDemand("conflicting array type identities".into()));
+                            }
+                        }
+                        header.map(|_| handle)
+                    }
                     _ => None,
                 };
                 if let (Some(handle), Some(base)) = (array, array_base.as_ref()) {
@@ -4700,6 +4801,23 @@ fn append_reference_descriptors(
             }
         }
     }
+    // Follow the element links after all reference descriptors are present.
+    // The name of an array of matrices is the leaf name followed by [,][].
+    for &handle in literals.keys() {
+        let mut suffix = alloc::string::String::new();
+        let mut leaf = handle;
+        while let Some(&(rank, element)) = literals.get(&leaf) {
+            suffix = alloc::format!("[{}]{suffix}", ",".repeat((rank - 1) as usize));
+            leaf = element;
+        }
+        if let Some(name) = descriptors.iter().find(|d| d.handle == leaf)
+            .and_then(|d| d.full_name.as_deref())
+            .map(|name| alloc::format!("{name}{suffix}").into_boxed_str())
+            && let Some(meta) = descriptors.iter_mut().find(|d| d.handle == handle)
+        {
+            meta.full_name = Some(name);
+        }
+    }
     let mut i = 0;
     while i < descriptors.len() {
         if let Some(base) = descriptors[i].descriptor_link() {
@@ -4712,6 +4830,7 @@ fn append_reference_descriptors(
         }
         i += 1;
     }
+    Ok(())
 }
 
 /// Synthesizes a `ToString()` for every enum this assembly declares and points that enum's ToString
@@ -5406,6 +5525,18 @@ fn build_object_riscv_inner(
     profile: riscv32::RiscvProfile,
     argument_count: u32,
 ) -> Result<Vec<u8>, BuildError> {
+    build_program_object_riscv(cil, reference_cils, profile, argument_count, false)
+        .map(|(bytes, _)| bytes)
+}
+
+#[cfg(feature = "riscv32")]
+fn build_program_object_riscv(
+    cil: &[u8],
+    reference_cils: &[&[u8]],
+    profile: riscv32::RiscvProfile,
+    argument_count: u32,
+    defer: bool,
+) -> Result<(Vec<u8>, Vec<DeferredBody>), BuildError> {
     let assembly = read_assembly(cil)?;
     let reference_assemblies: Vec<Assembly> = reference_cils
         .iter()
@@ -5428,8 +5559,14 @@ fn build_object_riscv_inner(
                 .map(|rid| alloc::format!("{prefix}f{rid}")),
         );
     }
+    let mut failures = Vec::new();
+    let policy = if defer {
+        MonomorphizedFailure::Defer(&mut failures)
+    } else {
+        MonomorphizedFailure::Refuse
+    };
     let (mut funcs, plan, mut readers) = lower_reachable(
-        &assembly, entry, &references, &reference_cctors, BuildKind::Release, argument_count,
+        &assembly, entry, &references, &reference_cctors, BuildKind::Release, argument_count, policy,
     )?;
     let resolver = resolver.with_monomorphized(plan);
     let mut descriptors = resolver.image_descriptors();
@@ -5447,10 +5584,11 @@ fn build_object_riscv_inner(
     names.extend(append_catch_matchers(&resolver, &mut funcs));
     let mut statics = assembly_statics(cil, &assembly, true, resolver.monomorphized(), resolver.references());
     caught_exception::append(&resolver, &mut statics, &mut funcs, &mut names)?;
+    readers.reserve_statics(&mut statics)?;
     replace_exception_message(&assembly, &mut funcs);
     entry_arguments::share_empty_literal(&assembly, &references, &mut funcs, &mut names);
     readers.descriptors(&resolver, &mut descriptors)?;
-    append_reference_descriptors(&funcs, &resolver, &mut descriptors);
+    append_reference_descriptors(&funcs, &resolver, &mut descriptors)?;
     point_referenced_enums_at_their_owner(&resolver, reference_cils, &mut descriptors);
     value_equals::point_references(&resolver, reference_cils, &mut descriptors);
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
@@ -5476,6 +5614,7 @@ fn build_object_riscv_inner(
             .map(|bytes| alloc::format!("{:08x}", lamella_metadata::fnv1a32(0x811c_9dc5, bytes)))
             .collect(),
     };
+    let deferred = deferred_bodies(&LibraryBuildReport::default(), failures, &names, &[])?;
     riscv32::lower_object_with_records(
         &funcs,
         &name_refs,
@@ -5490,7 +5629,7 @@ fn build_object_riscv_inner(
         &readers.records,
         Some(&resolver),
     )
-    .map(|(bytes, ..)| bytes)
+    .map(|(bytes, ..)| (bytes, deferred))
     .map_err(BuildError::LowerRiscv)
 }
 
@@ -5961,6 +6100,39 @@ pub(crate) fn library_function_symbols<'a>(
     )
 }
 
+/// In a method from a library, ldtoken can resolve a caller's parameter
+/// directly. Other uses of the parameter need their own ownership checks.
+/// In particular, unbox.any on a caller's class must not become a no-op.
+fn parameter_literals_only(owner: &Assembly<'_>, body: &lamella_cil::MethodBodyImage) -> bool {
+    use lamella_cil::{EhKind, Opcode, Operand};
+
+    let mut found = false;
+    for inst in &body.code {
+        let Operand::Token(token) = inst.operand else { continue };
+        match token.table() {
+            table::TYPE_SPEC => {
+                if inst.opcode != Opcode::Ldtoken
+                    || !matches!(owner.type_spec_signature(token), Some(SigType::Var(_) | SigType::MVar(_)))
+                {
+                    return false;
+                }
+                found = true;
+            }
+            table::METHOD_SPEC => return false,
+            table::MEMBER_REF => {
+                let Some(member) = owner.member_ref(token.row()) else { return false };
+                if member.parent().table() == table::TYPE_SPEC {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    found && !body.handlers.iter().any(|clause| {
+        matches!(clause.kind, EhKind::Catch(token) if token.table() == table::TYPE_SPEC)
+    })
+}
+
 /// Lowers one generic METHOD's body under the type arguments a call site supplied -- the method-axis
 /// twin of [`lower_monomorphized_body`].
 ///
@@ -6012,28 +6184,83 @@ pub fn lower_monomorphized_method_body<'a>(
     let method = owner_assembly
         .method(body.rid)
         .ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
-    let mut cil_body = method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
-    definitions.mark_calls_as_stored(&method, &mut cil_body);
-    if rebased.is_some() {
-        if let Some(argument) = body
-            .type_arguments
-            .iter()
-            .chain(&body.arguments)
-            .find(|argument| crate::generics::names_a_type(argument))
-        {
-            return Err(gap(MonoGap::CrossAssemblyNamedArgument {
-                argument: crate::generics::spell_sig(assembly, argument)
-                    .unwrap_or_else(|| alloc::format!("{argument:?}")),
-            }));
+    // The public Activator method is a placeholder. Its templates contain
+    // only core library tokens. Resolve the one substitution in the caller.
+    if body.declaring.as_ref() == "System.Activator"
+        && body.name.as_ref() == "CreateInstance"
+        && owner_assembly.is_core_library()
+        && owner_assembly.is_runtime_provided(method.token())
+    {
+        let [argument] = body.arguments.as_slice() else {
+            return Err(gap(MonoGap::NoArguments));
+        };
+        let mut template = definitions;
+        let (slot, method) = template.activation_template(resolver, argument)
+            .ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
+        let Some(method) = method else {
+            let (mut builder, _) = MirBuilder::new(&[]);
+            let result = builder.emit(slot, cil::zero_inst(slot));
+            builder.ret(result);
+            return Ok(builder.finish(Some(slot)));
+        };
+        let locals = method.local_variables().iter().map(|ty| {
+            // Construct saves the result across the leave from its try block.
+            if *ty == SigType::Object {
+                Ok(slot)
+            } else {
+                substituted_mir_type(ty, (&[], &[]), owner_assembly, None, template.references())
+                    .ok_or_else(|| gap(MonoGap::UnsubstitutedSlot))
+            }
+        }).collect::<Result<Vec<_>, _>>()?;
+        let (mut func, _) = cil::lower_method_typed(
+            &method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?,
+            &template,
+            &[],
+            &locals,
+            cil::Returns::Value(slot),
+            cil::Narrowing::default(),
+        ).map_err(|e| gap(MonoGap::LowerCil(e)))?;
+        if let Some(ordinal) = rebased {
+            rebase_identities(&mut func, ordinal).map_err(gap)?;
         }
+        return Ok(func);
     }
+    let mut cil_body = method.body().ok_or_else(|| gap(MonoGap::NoDefinitionBody))?;
+    // A library method can load a caller's type handle. Keep its original
+    // arguments for identity and resolve slot layouts in the caller, just
+    // as for a method of a constructed class. Check the emitted identities
+    // below. Leave the existing restriction on virtual generic methods.
+    let named = rebased.and_then(|_| {
+        body.type_arguments.iter().chain(&body.arguments).find(|a| crate::generics::names_a_type(a))
+    });
+    let refuse = |argument: &SigType| gap(MonoGap::CrossAssemblyNamedArgument {
+        argument: crate::generics::spell_sig(assembly, argument)
+            .unwrap_or_else(|| alloc::format!("{argument:?}")),
+    });
+    let layouts = if let Some(argument) = named {
+        if method.is_virtual() || !parameter_literals_only(owner_assembly, &cil_body) {
+            return Err(refuse(argument));
+        }
+        let resolve = |args: &[SigType]| {
+            crate::resolver::caller_resolved_arguments(args, assembly, resolver.references())
+                .ok_or_else(|| refuse(argument))
+        };
+        Some((resolve(&body.type_arguments)?, resolve(&body.arguments)?))
+    } else {
+        None
+    };
+    definitions.mark_calls_as_stored(&method, &mut cil_body);
+    let (type_args, method_args) = match &layouts {
+        Some((types, methods)) => (types.as_slice(), methods.as_slice()),
+        None => (body.type_arguments.as_ref(), body.arguments.as_ref()),
+    };
     let typed = |sig: &SigType| -> Result<MirType, BuildError> {
         substituted_mir_type(
             sig,
-            (&body.type_arguments, &body.arguments),
+            (type_args, method_args),
             owner_assembly,
-            None,
-            definitions.references(),
+            named.map(|_| assembly),
+            if named.is_some() { resolver.references() } else { definitions.references() },
         )
         .ok_or_else(|| gap(MonoGap::UnsubstitutedSlot))
     };
@@ -6058,10 +6285,13 @@ pub fn lower_monomorphized_method_body<'a>(
     for local in &method.local_variables() {
         local_types.push(typed(local)?);
     }
-    let instantiated = definitions
+    let mut instantiated = definitions
         .with_type_arguments(body.type_arguments.clone())
         .with_method_arguments(body.arguments.clone())
         .with_planned_body(body.index);
+    if let Some((types, methods)) = layouts {
+        instantiated = instantiated.with_layout_arguments(types).with_method_layout_arguments(methods);
+    }
     let mut func = cil::lower_method_typed(
         &cil_body,
         &instantiated,
@@ -6079,7 +6309,10 @@ pub fn lower_monomorphized_method_body<'a>(
     })
     .map_err(|error| gap(endless_type_or(&instantiated, &cil_body, spelled, error)))?;
     if let Some(ordinal) = rebased {
-        rebase_identities(&mut func, ordinal).map_err(gap)?;
+        let minted = rebase_identities(&mut func, ordinal).map_err(gap)?;
+        if let Some(argument) = named.filter(|_| minted) {
+            return Err(refuse(argument));
+        }
     }
     Ok(func)
 }
@@ -6157,6 +6390,7 @@ fn lower_reachable<'a>(
     reference_cctors: &[alloc::string::String],
     kind: BuildKind,
     argument_count: u32,
+    mut monomorphized: MonomorphizedFailure<'_>,
 ) -> Result<(Vec<Function>, crate::generics::MonoPlan, reflection::Readers), BuildError> {
     let mut max_rid = entry;
     for type_def in assembly.type_defs() {
@@ -6198,6 +6432,11 @@ fn lower_reachable<'a>(
         .chain(cctors.iter().copied())
         .chain(init)
         .collect();
+    let entry_init = resolver.addressed_static_init(entry);
+    if let Some(cil::TypeInitThunk::Local(init)) = &entry_init {
+        worklist.push(*init);
+    }
+    let exported = assembly.unmanaged_callers_only();
     let void_status = void_exit_status(assembly, references, entry);
     if let Some(Inst::Call { callee, .. }) = &void_status {
         worklist.push(*callee);
@@ -6230,7 +6469,10 @@ fn lower_reachable<'a>(
     // The exception factory is emitted after this walk. When a program
     // supplies its own wrapper, follow the factory's call to its constructor
     // as soon as a reachable method requests the helpers.
+    let resolver = resolver.with_exception_tests(funcs.len());
+    let before_tests = funcs.len();
     let mut wrapper = caught_exception::local_wrapper(&resolver);
+    let (resolver, vectors) = vector_interfaces::Routes::plan(resolver);
     while let Some(rid) = worklist.pop() {
         let Some(seen) = lowered.get_mut(rid as usize) else {
             continue;
@@ -6239,9 +6481,25 @@ fn lower_reachable<'a>(
             continue;
         }
         *seen = true;
+        if exported.contains_key(&rid)
+            && let Some(cil::TypeInitThunk::Local(init)) = resolver.addressed_static_init(rid)
+        {
+            worklist.push(init);
+        }
         let func = match plan.bodies().iter().find(|body| body.index == rid) {
             Some(body) if body.declaration_only => deferred_trap_body(),
-            Some(body) => trap_if_only_for_a_library(&plan, rid, lower_monomorphized_body(assembly, &resolver, body))?,
+            Some(body) => trap_if_only_for_a_library(
+                &plan,
+                rid,
+                lower_monomorphized_body(assembly, &resolver, body).or_else(|error| {
+                    if matches!(monomorphized, MonomorphizedFailure::Defer(_))
+                        && resolver.references_constructed_override(body)
+                    {
+                        return Err(error);
+                    }
+                    monomorphized.absorb(rid, &body.instantiation, &body.name, error)
+                }),
+            )?,
             None => match plan.method_bodies().iter().find(|body| body.index == rid) {
                 Some(body) => trap_if_only_for_a_library(&plan, rid, lower_monomorphized_method_body(assembly, &resolver, body))?,
                 None => match thunk_indices.iter().position(|(_, index)| *index == rid) {
@@ -6263,10 +6521,15 @@ fn lower_reachable<'a>(
                 },
             },
         };
-        for block in &func.blocks {
+        let start = funcs.len();
+        resolver.append_exception_tests(&mut funcs);
+        for block in func.blocks.iter().chain(funcs[start..].iter().flat_map(|test| &test.blocks)) {
             for (_, inst) in &block.insts {
                 if wrapper.is_some() && caught_exception::requests_helpers(inst) {
                     worklist.extend(wrapper.take());
+                }
+                if let Some((_, target)) = vectors.target(inst) {
+                    worklist.push(target);
                 }
                 if let Inst::Call { callee, .. } = inst {
                     if lowered.get(*callee as usize) == Some(&false) {
@@ -6304,7 +6567,8 @@ fn lower_reachable<'a>(
         }
         funcs[rid as usize] = func;
     }
-    let first = funcs.len();
+    let first = before_tests;
+    vectors.bind(&mut funcs);
     lay_null_receivers(&mut funcs);
     readers.names.extend((first..funcs.len()).map(|index| alloc::format!("f{index}")));
     guard_addressed_statics(&resolver, &mut funcs, &mut []);
@@ -6312,6 +6576,7 @@ fn lower_reachable<'a>(
         init,
         reference_cctors,
         &cctors,
+        entry_init,
         entry,
         entry_argument(assembly, references, entry, kind, argument_count)?,
         void_status,
@@ -6364,6 +6629,9 @@ fn lower_one_reachable(
                 continue;
             }
             let signature = method.signature();
+            if assembly.is_delegate_copy(type_def.name(), &method, signature.as_ref()) {
+                return Ok(Some(delegates::copy_entries()));
+            }
             if let Some(owner) = type_def.name()
                 && gc::required(assembly, &owner, &method, signature.as_ref())
             {
@@ -6509,7 +6777,7 @@ fn build_library_object_riscv_inner(
     let imported_edges = imported_silent_seam_edges(&funcs, &references, &display_names);
     refuse_silent_seam_edges(&imported_edges)?;
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-    append_reference_descriptors(&funcs, &resolver, &mut descriptors);
+    append_reference_descriptors(&funcs, &resolver, &mut descriptors)?;
     point_referenced_enums_at_their_owner(&resolver, reference_cils, &mut descriptors);
     value_equals::point_references(&resolver, reference_cils, &mut descriptors);
     let statics = assembly_statics(cil, &assembly, false, resolver.monomorphized(), resolver.references());
@@ -6835,7 +7103,7 @@ fn build_library_object_deferring(
 /// A method a deferring build could not produce and emitted as a TRAP under its own symbol: any
 /// method of a library ([`build_library_object_deferring`]), or a monomorphized body of the program
 /// ([`build_linked_program_object`]).
-#[cfg(feature = "arm32")]
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
 #[cfg_attr(not(feature = "linked"), allow(dead_code))]
 struct DeferredBody {
     /// The symbol its object defines the trap under, which is what the link is asked about.
@@ -6936,7 +7204,7 @@ fn build_library_object_core(
     let imported_edges = imported_silent_seam_edges(&funcs, &reference_list, &display_names);
     refuse_silent_seam_edges(&imported_edges)?;
     let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-    append_reference_descriptors(&funcs, &resolver, &mut descriptors);
+    append_reference_descriptors(&funcs, &resolver, &mut descriptors)?;
     point_referenced_enums_at_their_owner(&resolver, references, &mut descriptors);
     value_equals::point_references(&resolver, references, &mut descriptors);
     let statics = assembly_statics(cil, &assembly, false, resolver.monomorphized(), resolver.references());
@@ -7022,7 +7290,7 @@ fn library_seam_edges(
 ///
 /// `unsupplied` pairs a CIL fail's rid with the assemblies its body uses that the build was not
 /// given; a rid it does not list uses none.
-#[cfg(feature = "arm32")]
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
 fn deferred_bodies(
     report: &LibraryBuildReport,
     monomorphized: Vec<(u32, alloc::string::String, alloc::string::String)>,
@@ -7870,9 +8138,18 @@ fn stub() -> Function {
 /// recursive access sees the state assigned so far. If the call fails,
 /// later accesses must raise the failure without running the initializer
 /// again (ECMA-335 1st ed II.9.5.3.1, Type Initialization Guarantees).
+/// While the initializer of a linked program runs, the flag holds the
+/// address of a word on the stack of the thread that runs it.
 const TYPE_INIT_RAN: i64 = 1;
 const TYPE_INIT_POISONED: i64 = 2;
 const FAILED_INITIALIZER: &str = "__lamella_failed_initializer";
+/// Takes the address of the flag of a class whose initializer runs. The
+/// thread that runs it goes on at once and sees the class as it is. Any
+/// other thread waits for the end, except where that would be a deadlock
+/// between initializers (ECMA-335 6th ed II.10.5.3.3, Races and deadlocks).
+/// The program's own function is right for a single thread. The linker
+/// puts the scheduler's in its place in an image with more than one.
+const RUNNING_INITIALIZER: &str = "__lamella_running_initializer";
 
 /// The wrapper names the declaring type, including the arity of a generic
 /// definition. Each closed type has a separate flag for that same name.
@@ -7901,18 +8178,34 @@ fn type_init_thunk(
     };
     let ty = assembly.method_def_owner(Token::new(table::METHOD_DEF, rid)).ok_or(BuildError::Parse)?;
     let name = crate::resolver::joined_full_name(&ty.name().ok_or(BuildError::Parse)?);
-    Ok(type_init_thunk_body(owner, flag_offset, cctor, Some(&name)))
+    // Only a constructor with handlers or calls can start a search
+    // before returning to this thunk. A direct throw just sets the tag.
+    use lamella_cil::Opcode;
+    let isolate = cil::CallResolver::exception_tests(resolver).is_some()
+        && assembly.method(rid).and_then(|m| m.body()).is_some_and(|body| {
+            !body.handlers.is_empty() || body.code.iter().any(|i| {
+                matches!(i.opcode, Opcode::Newobj | Opcode::Call | Opcode::Callvirt | Opcode::Calli)
+            })
+        });
+    Ok(type_init_thunk_body(owner, flag_offset, cctor, Some((&name, isolate))))
 }
 
-/// Native callers pass the address of the flag and the name to the shared
-/// failure handler. A flat image publishes only the tag. Both paths assume
-/// serialized initialization and let a recursive call return immediately.
-fn type_init_thunk_body(owner: StaticOwner, flag_offset: u32, cctor: u32, name: Option<&str>) -> Function {
+/// Native callers pass the address of the flag and the name to a shared
+/// function, which waits for another thread's initializer and raises a
+/// failure. A flat image has a single thread and publishes only the tag.
+/// In both, the thread that runs the initializer goes on when it meets the
+/// class again.
+fn type_init_thunk_body(
+    owner: StaticOwner,
+    flag_offset: u32,
+    cctor: u32,
+    native: Option<(&str, bool)>,
+) -> Function {
     let (mut mb, _) = MirBuilder::new(&[]);
     let run = mb.block();
     let poison = mb.block();
     let already = mb.block();
-    let raise = name.is_none().then(|| mb.block());
+    let raise = native.is_none().then(|| mb.block());
     let done = mb.block();
 
     let flag = mb.emit(MirType::I32, Inst::StaticLoad { owner, offset: flag_offset });
@@ -7930,8 +8223,23 @@ fn type_init_thunk_body(owner: StaticOwner, flag_offset: u32, cctor: u32, name: 
     mb.branch(flag, already, run);
 
     mb.at(run);
-    mb.side(Inst::StaticStore { owner, offset: flag_offset, value: ran });
-    mb.call_preserving_exception(Inst::Call { callee: cctor, args: Vec::new() }, poison);
+    let running = if native.is_some() { mb.frame_address() } else { ran };
+    mb.side(Inst::StaticStore { owner, offset: flag_offset, value: running });
+    mb.with_saved_exception(poison, |mb| {
+        let call = Inst::Call { callee: cctor, args: Vec::new() };
+        let result = if native.is_some_and(|(_, isolate)| isolate) {
+            cil::filters::isolated_call(call, &mut mb.value_types, &mut mb.blocks[mb.cur].insts)
+        } else {
+            mb.emit(MirType::I32, call)
+        };
+        // The initializer has ended. The shared function marks a failure
+        // before any other thread can run.
+        if native.is_some() {
+            let ended = mb.emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: TYPE_INIT_RAN });
+            mb.side(Inst::StaticStore { owner, offset: flag_offset, value: ended });
+        }
+        result
+    });
     mb.jump(done, Vec::new());
 
     if let Some((raise, poisoned, exception)) = flat {
@@ -7947,7 +8255,7 @@ fn type_init_thunk_body(owner: StaticOwner, flag_offset: u32, cctor: u32, name: 
         mb.at(raise);
         mb.publish_exception(exception, None);
         mb.jump(done, Vec::new());
-    } else if let Some(name) = name {
+    } else if let Some((name, _)) = native {
         mb.at(poison);
         let key = mb.emit(MirType::ManagedPtr, Inst::StaticAddr { owner, offset: flag_offset });
         let name = mb.emit(MirType::ObjectRef, Inst::StringLiteral { utf16: name.encode_utf16().collect() });
@@ -7981,11 +8289,12 @@ fn type_init_thunk_body(owner: StaticOwner, flag_offset: u32, cctor: u32, name: 
 fn startup(
     init: Option<u32>,
     cctors: &[u32],
+    entry_init: Option<cil::TypeInitThunk>,
     entry_rid: u32,
     argument: EntryArgument,
     void_status: Option<Inst>,
 ) -> Function {
-    startup_with_references(init, &[], cctors, entry_rid, argument, void_status)
+    startup_with_references(init, &[], cctors, entry_init, entry_rid, argument, void_status)
 }
 
 /// Reads the process status after a void entry point (ECMA-335 6th ed IV.5.3,
@@ -8076,12 +8385,18 @@ fn entry_args_withheld(argument: &EntryArgument) -> bool {
 /// reference `.cctor` cannot name program state at all -- corlib does not know the program. Each
 /// call before the entry is void (its result is a dead placeholder).
 ///
+/// `entry_init` is the thunk of the entry's own class, for a class whose initializer is precisely
+/// timed: this call is the first invocation of a static method of that class (ECMA-335 6th ed
+/// I.8.9.5), and no other site asks for it. If it throws, the entry does not run, and the startup
+/// returns with the exception in flight, as it does when the entry throws.
+///
 /// The entry is given `argument`, made after the last initializer has run and immediately before
 /// the call, so no initializer's allocation finds it live.
 fn startup_with_references(
     init: Option<u32>,
     reference_cctors: &[alloc::string::String],
     cctors: &[u32],
+    entry_init: Option<cil::TypeInitThunk>,
     entry_rid: u32,
     argument: EntryArgument,
     void_status: Option<Inst>,
@@ -8114,6 +8429,15 @@ fn startup_with_references(
             },
         );
     }
+    let failed = entry_init.map(|init| {
+        let failed = mb.block();
+        let enter = mb.block();
+        mb.side(init.into_call());
+        let exception = mb.load_own_static(MirType::I32, cil::G_EXCEPTION_TAG_OFFSET);
+        mb.branch(exception, failed, enter);
+        mb.at(enter);
+        failed
+    });
     let args = match argument {
         EntryArgument::None => Vec::new(),
         EntryArgument::Null => {
@@ -8160,6 +8484,11 @@ fn startup_with_references(
     );
     let result = void_status.map_or(result, |status| mb.emit(MirType::I32, status));
     mb.ret(result);
+    if let Some(failed) = failed {
+        mb.at(failed);
+        let status = mb.emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: 0 });
+        mb.ret(status);
+    }
     mb.finish(Some(MirType::I32))
 }
 
@@ -8184,15 +8513,40 @@ fn find_native_export(assembly: &Assembly, export: &str) -> Option<u32> {
     None
 }
 
-/// Both Substring overloads branch here when an argument is out of range.
-/// A native handler can retain the exception, including its parameter name
-/// and the boxed value of a negative argument.
+/// The string constructor allocates its result once the count is known
+/// (ECMA-335 III.4.21). Check the signed value before computing the byte size.
+fn repeat_string_body(library: Option<&Assembly<'_>>) -> Option<Function> {
+    let (mut mb, args) = MirBuilder::new(&[MirType::I32, MirType::I32]);
+    let zero = mb.emit(MirType::I32, cil::zero_inst(MirType::I32));
+    let negative = mb.emit(MirType::I32, Inst::Compare {
+        op: CmpOp::SignedLt, lhs: args[1], rhs: zero,
+    });
+    let allocate = mb.block();
+    mb.branch(negative, mb.blocks.len(), allocate);
+    mb.at(allocate);
+    let text = mb.emit(MirType::ObjectRef, Inst::PInvoke {
+        import: "lamella_string_repeat".into(), args,
+    });
+    mb.ret(text);
+    with_out_of_range_block(mb.finish(Some(MirType::ObjectRef)), library, StringRange::Count)
+}
+
+/// The failing operation determines the parameter and its index in the entry block.
+enum StringRange {
+    Count,
+    Substring {
+        negative_start: ValueId,
+        past_end: ValueId,
+        negative_length: Option<ValueId>,
+    },
+}
+
+/// Append the failure block. A native handler can retain the exception,
+/// including its parameter name and the boxed value of a negative argument.
 fn with_out_of_range_block(
     body: Function,
     library: Option<&Assembly<'_>>,
-    negative_start: ValueId,
-    past_end: ValueId,
-    negative_length: Option<ValueId>,
+    range: StringRange,
 ) -> Option<Function> {
     let mut mb = MirBuilder {
         cur: body.blocks.len(),
@@ -8206,9 +8560,7 @@ fn with_out_of_range_block(
     let object = MirType::ObjectRef;
     if let Some(core) = library {
         let failed = mb.block();
-        let instance = substring_exception(
-            &mut mb, core, negative_start, past_end, negative_length, failed,
-        )?;
+        let instance = string_range_exception(&mut mb, core, range, failed)?;
         let tag = mb.emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: i64::from(tag) });
         mb.publish_exception(tag, Some(instance));
         mb.jump(failed, Vec::new());
@@ -8224,12 +8576,10 @@ fn with_out_of_range_block(
 /// Report an invalid start before checking the length. An argument past the
 /// end has no ActualValue. A negative argument supplies an Int32 and its
 /// decimal spelling. The managed getter appends the parameter and value.
-fn substring_exception(
+fn string_range_exception(
     mb: &mut MirBuilder,
     core: &Assembly<'_>,
-    negative_start: ValueId,
-    past_end: ValueId,
-    negative_length: Option<ValueId>,
+    range: StringRange,
     failed: usize,
 ) -> Option<ValueId> {
     use cil::CallResolver;
@@ -8264,18 +8614,27 @@ fn substring_exception(
         let null = mb.emit(object, cil::zero_inst(object));
         mb.jump(construct, vec![parameter, null, text]);
     };
-    if let Some(negative) = negative_length {
-        let bad_start = mb.emit(MirType::I32, Inst::Binary {
-            op: BinOp::Or, lhs: negative_start, rhs: past_end,
-        });
-        let index = mb.block();
-        let length = mb.block();
-        mb.branch(bad_start, index, length);
-        mb.at(length);
-        error(mb, 2, negative, "length", "Index and length must refer to a location within the string.");
-        mb.at(index);
+    match range {
+        StringRange::Count => {
+            let parameter = literal(mb, "count");
+            let prefix = literal(mb, "count ('");
+            mb.jump(format, vec![parameter, mb.blocks[0].params[1], prefix]);
+        }
+        StringRange::Substring { negative_start, past_end, negative_length } => {
+            if let Some(negative) = negative_length {
+                let bad_start = mb.emit(MirType::I32, Inst::Binary {
+                    op: BinOp::Or, lhs: negative_start, rhs: past_end,
+                });
+                let index = mb.block();
+                let length = mb.block();
+                mb.branch(bad_start, index, length);
+                mb.at(length);
+                error(mb, 2, negative, "length", "Index and length must refer to a location within the string.");
+                mb.at(index);
+            }
+            error(mb, 1, negative_start, "startIndex", "startIndex cannot be larger than length of string.");
+        }
     }
-    error(mb, 1, negative_start, "startIndex", "startIndex cannot be larger than length of string.");
 
     let values = mb.enter(format, &[object, MirType::I32, object]);
     // Each string operation can allocate. Preserve a failure from the
@@ -8447,7 +8806,9 @@ fn synthesize_runtime_reader(
                     terminator: Some(Terminator::Return(Some(ValueId(9)))),
                 },
             ],
-        }, library, ValueId(6), ValueId(7), None),
+        }, library, StringRange::Substring {
+            negative_start: ValueId(6), past_end: ValueId(7), negative_length: None,
+        }),
         (Some("Substring"), 2) => with_out_of_range_block(Function {
             params: vec![MirType::ObjectRef, MirType::I32, MirType::I32],
             ret: Some(MirType::ObjectRef),
@@ -8580,7 +8941,9 @@ fn synthesize_runtime_reader(
                     terminator: Some(Terminator::Return(Some(ValueId(14)))),
                 },
             ],
-        }, library, ValueId(6), ValueId(8), Some(ValueId(7))),
+        }, library, StringRange::Substring {
+            negative_start: ValueId(6), past_end: ValueId(8), negative_length: Some(ValueId(7)),
+        }),
         (Some("CreateFromChars"), 3) => Some(Function {
             params: vec![MirType::ObjectRef, MirType::I32, MirType::I32],
             ret: Some(MirType::ObjectRef),
@@ -8619,7 +8982,7 @@ fn synthesize_runtime_reader(
 
 /// A synthesized MIR body for the `[RuntimeProvided]` seams of `System.Type` and `System.RuntimeType`
 /// this tier backs: `GetTypeFromHandle`, `HandleEquals`, `FullName`, `ToString`, `BaseType`,
-/// `IsPointer` and `GetElementType`.
+/// `IsPointer`, `IsArray` and `GetElementType`.
 ///
 /// `typeof(T)` is the one `System.Type` object for `T` (ECMA-334 4th ed, 14.5.11), and csc and lcsc
 /// compile it to `ldtoken T ; call GetTypeFromHandle`: `ldtoken` pushes the type's `RuntimeTypeHandle`
@@ -8669,11 +9032,12 @@ fn synthesize_type_seam(
             Some(mb.finish(Some(MirType::ObjectRef)))
         }
         (Some("get_FullName"), 0) => Some(synthesize_type_full_name()),
-        (Some(name @ ("get_BaseType" | "get_IsPointer" | "GetElementType")), 0) => {
+        (Some(name @ ("get_BaseType" | "get_IsPointer" | "get_IsArray" | "GetElementType")), 0) => {
             let handle = type_object_class_handle(assembly)?;
             let query = match name {
                 "get_BaseType" => TypeQuery::Base,
-                "get_IsPointer" => TypeQuery::IsPointer,
+                "get_IsPointer" => TypeQuery::Kind(crate::resolver::POINTER_TYPE_KIND),
+                "get_IsArray" => TypeQuery::Kind(crate::resolver::ARRAY_TYPE_KIND),
                 _ => TypeQuery::Element,
             };
             Some(synthesize_type_query(handle, query))
@@ -8786,7 +9150,7 @@ fn reflected_descriptor(mb: &mut MirBuilder, receiver: ValueId) -> ValueId {
 
 enum TypeQuery {
     Base,
-    IsPointer,
+    Kind(u8),
     Element,
 }
 
@@ -8831,13 +9195,14 @@ fn synthesize_type_query(type_object_class: TypeHandle, query: TypeQuery) -> Fun
         let value = mb.emit(word, Inst::ConstInt { ty: word, value: i64::from(k) });
         mb.emit(word, Inst::Compare { op: CmpOp::Eq, lhs: kind, rhs: value })
     };
-    let pointer = has_kind(&mut mb, crate::resolver::POINTER_TYPE_KIND);
     let result = match query {
-        TypeQuery::IsPointer => {
-            mb.ret(pointer);
+        TypeQuery::Kind(expected) => {
+            let answer = has_kind(&mut mb, expected);
+            mb.ret(answer);
             word
         }
         TypeQuery::Base | TypeQuery::Element => {
+            let pointer = has_kind(&mut mb, crate::resolver::POINTER_TYPE_KIND);
             let descriptor = reflected_descriptor(&mut mb, receiver);
             let none = mb.block();
             let link = mb.block();
@@ -10525,7 +10890,7 @@ fn native_seam_body(
     if gc::required(assembly, owner, method, Some(signature)) {
         return gc::body(assembly, method, signature).map(SeamEmission::Synthesized);
     }
-    if (owner.namespace, owner.name) == ("System.Threading", "Thread") {
+    if owner.namespace == "System.Threading" && matches!(owner.name, "Thread" | "Monitor") {
         if !method.is_static() || method.is_virtual() || signature.has_this || signature.explicit_this
             || signature.is_vararg || signature.generic_param_count != 0
             || !signature.required_modifiers.is_empty() || !assembly.is_runtime_provided(method.token())
@@ -10533,11 +10898,22 @@ fn native_seam_body(
             return None;
         }
         let params = signature.parameters.as_slice();
-        let (import, types, returns_value) = match (method.name()?, params, &signature.return_type) {
-            ("JoinThreadTimeout", [SigType::I4, SigType::I4], SigType::Void) => {
+        let lock = &[MirType::ObjectRef, MirType::I32][..];
+        // The scheduler keeps one answer for each thread: how its last wait with a time ended.
+        let (import, types, returns_value) = match (owner.name, method.name()?, params, &signature.return_type) {
+            ("Thread", "JoinThreadTimeout", [SigType::I4, SigType::I4], SigType::Void) => {
                 ("lamella_thread_join_timeout", &[MirType::I32; 2][..], false)
             }
-            ("JoinTimedOut", [], SigType::Boolean) => ("lamella_thread_join_timed_out", &[][..], true),
+            ("Monitor", "TryEnterLockTimeout", [SigType::Object, SigType::I4], SigType::Void) => {
+                ("lamella_monitor_try_enter_timeout", lock, false)
+            }
+            ("Monitor", "WaitLockTimeout", [SigType::Object, SigType::I4], SigType::Void) => {
+                let body = monitor_owner_only_body(lock, "lamella_monitor_wait_timeout", SeamTarget::Library);
+                return Some(SeamEmission::Synthesized(body));
+            }
+            ("Thread", "JoinTimedOut", [], SigType::Boolean) | ("Monitor", "WaitTimedOut", [], SigType::Boolean) => {
+                ("lamella_thread_join_timed_out", &[][..], true)
+            }
             _ => return None,
         };
         return Some(SeamEmission::Synthesized(runtime_seam_body(
@@ -10592,6 +10968,15 @@ fn synthesized_seam_body<'a>(
         } else {
             SeamEmission::Synthesized(constant_i32_body(&[], 4))
         };
+    }
+    if (type_name.namespace, type_name.name, method.name()) == ("System", "String", Some(".ctor"))
+        && signature.as_ref().is_some_and(|sig| {
+            sig.has_this && sig.return_type == SigType::Void
+                && crate::resolver::string_ctor_form(&sig.parameters) == Some(cil::StringCtorForm::Repeat)
+        })
+    {
+        return repeat_string_body((target != SeamTarget::Flat).then_some(assembly))
+            .map_or(SeamEmission::Placeholder, SeamEmission::Synthesized);
     }
     if let Some(func) = synthesize_runtime_reader(
         type_name.namespace,
@@ -10842,6 +11227,14 @@ fn synthesized_seam_body<'a>(
         && !sig.has_this && !sig.explicit_this && !sig.is_vararg && sig.generic_param_count == 0
     {
         match (method.name(), sig.parameters.as_slice(), &sig.return_type) {
+            (Some("ElementType"), [SigType::Class(_)], SigType::Class(_)) => {
+                return SeamEmission::Synthesized(array_element_type_body(
+                    type_object_class_handle(assembly),
+                ));
+            }
+            (Some("CanWriteAs"), [SigType::Class(_), SigType::Class(_)], SigType::Boolean) => {
+                return SeamEmission::Synthesized(array_can_write_as_body());
+            }
             (Some("GetFlatValue"), [SigType::Class(_), SigType::I4], SigType::Object) => {
                 return SeamEmission::Synthesized(array_value_read(ArrayShape::AnyRank));
             }
@@ -10884,11 +11277,12 @@ fn synthesized_seam_body<'a>(
         }
     }
     // StartThread supplies the code address of ThreadEntry and its managed
-    // argument. GetCurrentThread reads that same argument from the running slot.
+    // argument. GetCurrentThread also handles threads with no Start call.
     if (type_name.namespace, type_name.name) == ("System.Threading", "Thread")
         && method.name() == Some("GetCurrentThread")
     {
-        return SeamEmission::Synthesized(thread_current_body());
+        let reset = find_method_rid(assembly, "System.Threading", "Thread", "ResetFinalizerThread");
+        return SeamEmission::Synthesized(thread_current_body(reset));
     }
     if (type_name.namespace, type_name.name) == ("System.Threading", "Thread")
         && method.name() == Some("StartThread")
@@ -11094,7 +11488,8 @@ fn traps_in_place_of_its_body(namespace: &str, type_name: &str, method: Option<&
 }
 
 /// Trap either half of a timed wait if synthesis could not supply it. A linked
-/// native image supplies both halves of Thread.Join. Sleep has no result to report.
+/// native image supplies both halves of Thread.Join and of Monitor.Wait. Sleep has
+/// no result to report.
 fn timed_seam_placeholder_lies(namespace: &str, type_name: &str, method: Option<&str>) -> bool {
     matches!(
         (namespace, type_name, method),
@@ -11113,7 +11508,7 @@ fn lower_assembly<'a>(
     references: &[&'a Assembly<'a>],
     kind: BuildKind,
 ) -> Result<(Vec<Function>, crate::generics::MonoPlan), BuildError> {
-    let (funcs, _maps, fails, duplicates, plan) =
+    let (funcs, _maps, fails, duplicates, plan, _thunks) =
         lower_assembly_debug(assembly, entry, references, kind)?;
     refuse_duplicate_bodies(&duplicates)?;
     if let Some((rid, error)) = fails.into_iter().next() {
@@ -11131,10 +11526,10 @@ fn lower_assembly_debug<'a>(
     references: &[&'a Assembly<'a>],
     kind: BuildKind,
 ) -> Result<LoweredAssemblyDebug, BuildError> {
-    let (mut funcs, maps, fails, _seams, duplicates, _thunks, plan) =
+    let (mut funcs, maps, fails, _seams, duplicates, thunks, plan) =
         lower_assembly_seams(assembly, entry, references, MonomorphizedFailure::Refuse, kind, false, false, false)?;
     lay_constructed_statics_flat(&mut funcs, &crate::resolver::constructed_statics(assembly, &plan, references));
-    Ok((funcs, maps, fails, duplicates, plan))
+    Ok((funcs, maps, fails, duplicates, plan, thunks))
 }
 
 /// Puts each constructed type's static fields where a FLAT image has them. Such an image has one static
@@ -11165,6 +11560,7 @@ type LoweredAssemblyDebug = (
     Vec<(u32, cil::CilError)>,
     Vec<u32>,
     crate::generics::MonoPlan,
+    Vec<(u32, u32)>,
 );
 
 /// The rid-indexed function table, with the 1:1 invariant MADE OBSERVABLE.
@@ -11362,15 +11758,6 @@ fn lower_assembly_seams<'a>(
     let mut bodies = BodySlots::new(total);
     let mut maps: Vec<cil::CilSourceMap> =
         (0..total).map(|_| cil::CilSourceMap::default()).collect();
-    if let Some(entry_rid) = entry {
-        bodies.funcs[0] = startup(
-            find_native_export(assembly, "lamella_time_init"),
-            &startup_cctors(assembly, references),
-            entry_rid,
-            entry_argument(assembly, references, entry_rid, kind, 0)?,
-            void_exit_status(assembly, references, entry_rid),
-        );
-    }
     // The row of a virtual generic method has a place in its type's table, and no code, because it has no type for its parameters. A call names the
     // type arguments and finds the body for them. Where a table has no such body, the row stands in its place, and must not return as if it had run.
     for rid in open_virtuals {
@@ -11386,13 +11773,29 @@ fn lower_assembly_seams<'a>(
         .with_monomorphized(plan.clone())
         .with_linked_library(linked_library)
         .with_catch_matchers(catch_matchers)
+        .with_exception_tests(total)
         .with_type_init_thunks(thunk_indices.clone())
         .with_generic_type_init_thunks(generic_thunk_indices.clone());
+    let (resolver, vectors) = vector_interfaces::Routes::plan(resolver);
+    if let Some(entry_rid) = entry {
+        bodies.funcs[0] = startup(
+            find_native_export(assembly, "lamella_time_init"),
+            &startup_cctors(assembly, references),
+            resolver.addressed_static_init(entry_rid),
+            entry_rid,
+            entry_argument(assembly, references, entry_rid, kind, 0)?,
+            void_exit_status(assembly, references, entry_rid),
+        );
+    }
     refuse_undispatchable_instantiations(&resolver)?;
     let mut fails: Vec<(u32, cil::CilError)> = Vec::new();
     let mut seams: Vec<SeamRow> = Vec::new();
     for (rid, method, type_name, is_delegate, value_type) in &methods {
         let signature = method.signature();
+        if assembly.is_delegate_copy(*type_name, method, signature.as_ref()) {
+            bodies.write(*rid, delegates::copy_entries());
+            continue;
+        }
         #[cfg(any(feature = "arm32", feature = "riscv32"))]
         if let Some(owner) = type_name
             && (linked_library || catch_matchers)
@@ -11570,6 +11973,8 @@ fn lower_assembly_seams<'a>(
     for ((_, cctor, place, flag_slot), (_, index)) in generic_inits.iter().zip(&generic_thunk_indices) {
         bodies.write(*index, type_init_thunk(&resolver, StaticOwner::Constructed(*place), flag_slot * 4, *cctor)?);
     }
+    resolver.append_exception_tests(&mut bodies.funcs);
+    vectors.bind(&mut bodies.funcs);
     lay_null_receivers(&mut bodies.funcs);
     maps.resize_with(bodies.funcs.len(), cil::CilSourceMap::default);
     guard_addressed_statics(&resolver, &mut bodies.funcs, &mut maps);
@@ -11700,6 +12105,13 @@ impl MirBuilder {
         self.side(Inst::StaticStore { owner: StaticOwner::Own, offset, value });
     }
 
+    /// The address of a word in this function's frame, which says on whose stack the call runs.
+    fn frame_address(&mut self) -> ValueId {
+        let ty = MirType::ValueType { handle: lamella_ir::TypeHandle(0), size: 4, refs: lamella_ir::RefWords::NONE, align: 4 };
+        let base = self.emit(ty, Inst::InitStruct);
+        self.emit(MirType::NativeInt, Inst::FieldAddr { base, offset: 0 })
+    }
+
     fn publish_exception(&mut self, tag: ValueId, payload: Option<ValueId>) {
         cil::publish_exception(tag, payload, &mut self.value_types, &mut self.blocks[self.cur].insts);
     }
@@ -11708,10 +12120,14 @@ impl MirBuilder {
     /// A successful call restores the pending tag and reference. A failing call
     /// leaves its own exception in flight and transfers control to the failure block.
     fn call_preserving_exception(&mut self, call: Inst, failed: usize) -> ValueId {
+        self.with_saved_exception(failed, |mb| mb.emit(MirType::I32, call))
+    }
+
+    fn with_saved_exception(&mut self, failed: usize, call: impl FnOnce(&mut Self) -> ValueId) -> ValueId {
         let saved = cil::PassingException::take(
             true, &mut self.value_types, &mut self.blocks[self.cur].insts,
         );
-        let result = self.emit(MirType::I32, call);
+        let result = call(self);
         let exception = self.load_own_static(MirType::I32, cil::G_EXCEPTION_TAG_OFFSET);
         let resume = self.block();
         self.branch(exception, failed, resume);
@@ -11764,6 +12180,7 @@ impl MirBuilder {
 
 /// Taking a method's address does not invoke it. An indirect call must run
 /// its initializer on entry (ECMA-335 1st ed I.7.9.5, Class Type Definition).
+/// So must a call from native code, to a method that the assembly exports to it.
 /// Collect the addresses after lowering so that the order of the methods
 /// cannot affect the choice. A direct call already checks the initializer.
 fn guard_addressed_statics(
@@ -11771,7 +12188,16 @@ fn guard_addressed_statics(
     funcs: &mut [Function],
     maps: &mut [cil::CilSourceMap],
 ) {
-    let addresses: alloc::collections::BTreeSet<_> = funcs
+    let methods = called_unasked(resolver, funcs);
+    guard_statics(resolver, funcs, maps, methods);
+}
+
+/// The methods that a caller can enter without a call site that names them.
+fn called_unasked(
+    resolver: &MetadataResolver<'_>,
+    funcs: &[Function],
+) -> alloc::collections::BTreeSet<u32> {
+    funcs
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|block| &block.insts)
@@ -11779,8 +12205,18 @@ fn guard_addressed_statics(
             Inst::FuncAddr { func } => Some(*func),
             _ => None,
         })
-        .collect();
-    for index in addresses {
+        .chain(resolver.assembly().unmanaged_callers_only().into_keys())
+        .collect()
+}
+
+/// Has each of the static `methods` run the initializer of its class on entry.
+fn guard_statics(
+    resolver: &MetadataResolver<'_>,
+    funcs: &mut [Function],
+    maps: &mut [cil::CilSourceMap],
+    methods: impl IntoIterator<Item = u32>,
+) {
+    for index in methods {
         let Some(init) = resolver.addressed_static_init(index) else { continue };
         let slot = &mut funcs[index as usize];
         let body = core::mem::replace(slot, stub());
@@ -12655,6 +13091,52 @@ fn array_element_descriptor(mb: &mut MirBuilder, desc: ValueId, decline: usize) 
             rhs: element_rel,
         },
     )
+}
+
+/// A vector keeps the element descriptor even at length zero. Return the same type
+/// object as a type literal, or null if the array has no element descriptor.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn array_element_type_body(class: Option<TypeHandle>) -> Function {
+    let obj = MirType::ObjectRef;
+    let (mut mb, args) = MirBuilder::new(&[obj]);
+    keep_type_object_class(&mut mb, class);
+    let missing = mb.block();
+    let array = mb.emit(MirType::I32, Inst::LoadTypeDesc { object: args[0] });
+    let descriptor = array_element_descriptor(&mut mb, array, missing);
+    let element = mb.emit(obj, Inst::TypeObject { descriptor });
+    mb.ret(element);
+    mb.at(missing);
+    let null = mb.emit(obj, Inst::ConstInt { ty: obj, value: 0 });
+    mb.ret(null);
+    mb.finish(Some(obj))
+}
+
+/// Checks a writable view of an empty reference array. Compare the element descriptor
+/// with the requested type. Arrays of the same type can have different descriptors
+/// when they were allocated in different assemblies.
+#[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+fn array_can_write_as_body() -> Function {
+    let i32t = MirType::I32;
+    let (mut mb, args) = MirBuilder::new(&[MirType::ObjectRef, MirType::ObjectRef]);
+    let untracked = mb.block();
+    let array = mb.emit(i32t, Inst::LoadTypeDesc { object: args[0] });
+    let lhs = array_element_descriptor(&mut mb, array, untracked);
+    let rhs = reflected_descriptor(&mut mb, args[1]);
+    let same = mb.emit(
+        i32t,
+        Inst::Compare {
+            op: CmpOp::Eq,
+            lhs,
+            rhs,
+        },
+    );
+    mb.ret(same);
+
+    // As for reference stores, a missing element descriptor cannot establish a mismatch.
+    mb.at(untracked);
+    let yes = mb.emit(i32t, Inst::ConstInt { ty: i32t, value: 1 });
+    mb.ret(yes);
+    mb.finish(Some(i32t))
 }
 
 /// Emits one shared compatibility check for reference stores in this module.
@@ -14595,7 +15077,8 @@ fn monitor_owner_only_body(param_types: &[MirType], import: &str, target: SeamTa
     );
     b.branch(held, owned, not_owned);
     b.at(owned);
-    b.side(Inst::PInvoke { import: import.into(), args: vec![object] });
+    let args = core::iter::once(object).chain(params[1..].iter().copied()).collect();
+    b.side(Inst::PInvoke { import: import.into(), args });
     b.ret_void();
     b.at(not_owned);
     let tag = lamella_metadata::exception_tag_for_name("System.Threading", "SynchronizationLockException");
@@ -14614,14 +15097,25 @@ fn monitor_owner_only_body(param_types: &[MirType], import: &str, target: SeamTa
 }
 
 /// Thread.CurrentThread returns the running object (ECMA-335 IV.5.3).
-/// The scheduler keeps the reference in its root table across collections.
-fn thread_current_body() -> Function {
-    let (mut b, _) = MirBuilder::new(&[]);
+/// Pass Main and the optional new object as raw addresses. The scheduler
+/// cannot collect during this call and keeps the result in its root table.
+fn thread_current_body(reset: Option<u32>) -> Function {
+    let (mut b, params) = MirBuilder::new(&[MirType::ObjectRef, MirType::ObjectRef]);
+    let mut args: Vec<_> = params
+        .into_iter()
+        .map(|value| b.emit(MirType::I32, Inst::Convert { value, kind: ConvKind::RefToInt }))
+        .collect();
+    let import = if let Some(func) = reset {
+        args.push(b.emit(MirType::I32, Inst::FuncAddr { func }));
+        "lamella_thread_current_with_reset"
+    } else {
+        "lamella_thread_current"
+    };
     let raw = b.emit(
         MirType::I32,
         Inst::PInvoke {
-            import: "lamella_thread_current".into(),
-            args: Vec::new(),
+            import: import.into(),
+            args,
         },
     );
     let thread = b.emit(
@@ -15082,6 +15576,20 @@ mod tests {
                 )));
             }
         }
+    }
+
+    #[test]
+    fn an_empty_array_checks_its_element_type_without_addressing_an_element() {
+        let body = array_can_write_as_body();
+        lamella_ir::verify(&body).expect("verify empty array type check");
+        assert_eq!(body.params, vec![MirType::ObjectRef, MirType::ObjectRef]);
+        assert_eq!(body.ret, Some(MirType::I32));
+        #[cfg(feature = "arm32")]
+        crate::arm32::lower_object(core::slice::from_ref(&body), &["CanWriteAs"], &[])
+            .expect("lower empty array type check to ARM");
+        #[cfg(feature = "riscv32")]
+        crate::riscv32::lower_object(&[body], &["CanWriteAs"], &[], &[])
+            .expect("lower empty array type check to RISC-V");
     }
 
     #[cfg(feature = "arm32")]
@@ -15884,10 +16392,63 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_in_the_caller_only_sees_the_wrapped_initialization_failure() {
+        use cil::filters::{CHOICE, HEAD, STATE};
+        let f = type_init_thunk_body(StaticOwner::Own, 16, 7, Some(("Sample", true)));
+        lamella_ir::verify(&f).expect("valid isolated initializer");
+        let run = f.blocks.iter().find(|b| {
+            b.insts.iter().any(|(_, inst)| matches!(inst, Inst::Call { callee: 7, .. }))
+        }).unwrap();
+        let call = run.insts.iter().position(|(_, inst)| matches!(inst, Inst::Call { .. })).unwrap();
+        let state = run.insts.iter().find_map(|(id, inst)| match inst {
+            Inst::PInvoke { import, .. } if &**import == STATE => Some(*id),
+            _ => None,
+        }).unwrap();
+        for slot in [HEAD, CHOICE] {
+            let before = &run.insts[..call];
+            let saved = before.iter().find_map(|(id, inst)| match inst {
+                Inst::FieldLoad { base, offset } if *base == state && *offset == slot => Some(*id),
+                _ => None,
+            }).unwrap();
+            let written = |inst: &Inst| match inst {
+                Inst::FieldStore { base, offset, value } if *base == state && *offset == slot => Some(*value),
+                _ => None,
+            };
+            let cleared = before.iter().find_map(|(_, inst)| written(inst)).unwrap();
+            assert!(before.iter().any(|(id, inst)| *id == cleared && matches!(inst, Inst::ConstInt { value: 0, .. })));
+            assert_eq!(run.insts[call + 1..].iter().find_map(|(_, inst)| written(inst)), Some(saved));
+        }
+    }
+
+    /// While an initializer runs, the flag of its class tells another thread whose stack it runs on.
+    /// It has its final value before the thunk looks at how the call ended.
+    #[test]
+    fn the_flag_names_the_stack_an_initializer_runs_on_until_it_has_ended() {
+        for (owner, isolate) in [(StaticOwner::Own, false), (StaticOwner::Own, true), (StaticOwner::Constructed(3), true)] {
+            let func = type_init_thunk_body(owner, 16, 7, Some(("Sample", isolate)));
+            lamella_ir::verify(&func).expect("valid native initializer");
+            let source = |v: ValueId| func.blocks.iter().flat_map(|b| &b.insts).find_map(|(id, inst)| (*id == v).then_some(inst));
+            let run = func.blocks.iter().find(|b| b.insts.iter().any(|(_, i)| matches!(i, Inst::Call { callee: 7, .. }))).unwrap();
+            let call = run.insts.iter().position(|(_, i)| matches!(i, Inst::Call { callee: 7, .. })).unwrap();
+            let marks = |insts: &[(ValueId, Inst)]| -> Vec<ValueId> {
+                insts.iter().filter_map(|(_, i)| match i {
+                    Inst::StaticStore { owner: region, offset: 16, value } if *region == owner => Some(*value),
+                    _ => None,
+                }).collect()
+            };
+            let [running] = marks(&run.insts[..call])[..] else { panic!("one mark before the call") };
+            let Some(Inst::FieldAddr { base, offset: 0 }) = source(running) else { panic!("an address in the frame") };
+            assert!(matches!(source(*base), Some(Inst::InitStruct)));
+            let [ended] = marks(&run.insts[call..])[..] else { panic!("one mark behind the call") };
+            assert!(matches!(source(ended), Some(Inst::ConstInt { value: TYPE_INIT_RAN, .. })));
+        }
+    }
+
+    #[test]
     fn exception_pair_for_initialization_and_a_later_access() {
         check_exception_pairs(&type_init_thunk_body(StaticOwner::Own, 16, 7, None), 2, 1);
         for owner in [StaticOwner::Own, StaticOwner::Constructed(3)] {
-            let func = type_init_thunk_body(owner, 16, 7, Some("Sample.Box`1"));
+            let func = type_init_thunk_body(owner, 16, 7, Some(("Sample.Box`1", false)));
             lamella_ir::verify(&func).expect("valid native initializer");
             let insts = || func.blocks.iter().flat_map(|b| &b.insts);
             let calls: Vec<_> = insts().filter_map(|(_, inst)| match inst {
@@ -16396,6 +16957,21 @@ mod tests {
         crate::wasm::lower(&f).expect("wasm lowers Combine");
     }
 
+    #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
+    #[test]
+    fn delegate_copy_retypes_both_single_and_multicast_entries() {
+        let f = delegates::copy_entries();
+        lamella_ir::verify(&f).expect("delegate copy body verifies");
+        #[cfg(feature = "arm32")]
+        crate::arm32::lower_object(core::slice::from_ref(&f), &["copy"], &[])
+            .expect("ARM32 lowers delegate copy");
+        #[cfg(feature = "riscv32")]
+        crate::riscv32::lower_object(core::slice::from_ref(&f), &["copy"], &[], &[])
+            .expect("RISC-V lowers delegate copy");
+        #[cfg(feature = "wasm")]
+        crate::wasm::lower(&f).expect("wasm lowers delegate copy");
+    }
+
     #[test]
     fn a_delegate_invoke_thunk_dispatches_instead_of_returning() {
         for ret in [Some(MirType::I32), None] {
@@ -16536,6 +17112,7 @@ mod tests {
                 match entry.insts.iter().find(|(id, _)| *id == value).map(|(_, inst)| inst) {
                     Some(Inst::Convert { value, .. }) => tell(entry, *value),
                     Some(Inst::ConstInt { value, .. }) => alloc::format!("{value}"),
+                    Some(Inst::FuncAddr { func }) => alloc::format!("f{func}"),
                     Some(Inst::Load { address, .. }) => alloc::format!("[{}]", tell(entry, *address)),
                     Some(Inst::Binary { op: BinOp::Add, lhs, rhs }) => {
                         alloc::format!("{}+{}", tell(entry, *lhs), tell(entry, *rhs))
@@ -17033,10 +17610,17 @@ mod tests {
                 terminator: Some(Terminator::Return(None)),
             }],
         };
-        let current = thread_current_body();
+        let current = thread_current_body(None);
         lamella_ir::verify(&current).expect("GetCurrentThread body verifies");
         assert_eq!(current.ret, Some(obj));
-        assert_eq!(seam_call(&current).0, "lamella_thread_current");
+        assert_eq!(current.params, [obj, obj]);
+        assert_eq!(seam_call(&current), ("lamella_thread_current".into(), vec!["p0".into(), "p1".into()]));
+        let reset = thread_current_body(Some(1));
+        lamella_ir::verify(&reset).expect("the reset function is a code address");
+        assert_eq!(
+            seam_call(&reset),
+            ("lamella_thread_current_with_reset".into(), vec!["p0".into(), "p1".into(), "f1".into()])
+        );
         let legacy = thread_start_body(&[obj, i32t], 1);
         let start = thread_start_body(&[obj, i32t, obj], 1);
         for (body, index) in [(&legacy, 0), (&start, 2)] {
@@ -17332,12 +17916,9 @@ mod tests {
             base, 0x2001_0000,
             "above the archive's thread stacks, which end by 0x2000_F800"
         );
-        let archive = include_str!("../../../tools/runtime/runtime-support/src/lib.rs");
-        assert!(
-            archive.contains("0x2000_3800 + (id as u32) * 0x4000") && archive.contains("const MAX_THREADS: usize = 4;"),
-            "the archive's RP2350 stacks moved: their end has to stay below the statics"
-        );
-        assert!(0x2000_3800 + 3 * 0x4000 <= base);
+        let workers = LinkedPart::Rp2350.workers();
+        assert_eq!((workers.base, workers.bytes, workers.end()), (0x2000_3800, 16384, 0x2000_F800));
+        assert!(workers.end() <= base);
         assert_eq!(
             base + capacity,
             RP2350_STACK_FLOOR,
@@ -17380,6 +17961,73 @@ mod tests {
         }
         assert!(nordic_heap(NRF52833_RAM, 0x2000_4C00 + 4_096).bytes() > 106_000);
         assert!(nordic_heap(NRF51822_RAM, 0x2000_0200 + 1_180).bytes() > 6_400);
+    }
+
+    #[cfg(feature = "linked")]
+    #[test]
+    fn worker_stack_size_changes_at_the_two_ram_boundaries() {
+        use worker_stacks::{MAX_THREADS, WorkerStacks, VIRT_SCHEDULER, VIRT_WORKERS};
+        assert_eq!(MAX_THREADS, 4);
+        for (ram, bytes) in [(32767, 1024), (32768, 4096), (262143, 4096), (262144, 16384)] {
+            let stacks = WorkerStacks::new(8192, ram);
+            assert_eq!((stacks.bytes, stacks.end()), (bytes, 8192 + 3 * bytes));
+        }
+        assert_eq!(VIRT_WORKERS.bytes, 16384);
+        assert!(VIRT_WORKERS.base >= VIRT_SCHEDULER + 4096);
+        assert!(VIRT_WORKERS.end() <= 0x8050_0000);
+    }
+
+    #[cfg(feature = "linked")]
+    #[test]
+    fn only_a_live_thread_start_expands_the_worker_band() {
+        use lamella_elf::{Binding, Machine, Relocation, Symbol, SymbolSection, SymbolType};
+        let start = Symbol {
+            name: "lamella_thread_start",
+            value: 0,
+            size: 0,
+            binding: Binding::Global,
+            kind: SymbolType::NoType,
+            section: SymbolSection::Undefined,
+        };
+        let call = Relocation { symbol: 0, offset: 0, kind: lamella_elf::arm::R_ARM_THM_CALL, addend: 0 };
+        let program = |calls: &[Relocation]| {
+            let bytes = lamella_elf::write_relocatable_object(Machine::Arm, &[0; 4], &[start], calls);
+            lamella_elf::read_object(&bytes).unwrap()
+        };
+        let idle = [program(&[])];
+        let threaded = [program(&[call])];
+        for (target, bytes, base, main) in [
+            ("microbit", 1024, 0x2000_0200, 5120),
+            ("nrf52833", 4096, 0x2000_7000, 8192),
+            ("stm32h747-cm7", 4096, 0x2000_5000, 16384),
+            ("stm32f746", 16384, 0x2000_E000, 16384),
+            ("stm32f769", 16384, 0x2000_E000, 16384),
+            ("stm32u585", 16384, 0x2000_E000, 16384),
+            ("stm32u5a5", 16384, 0x2000_E000, 16384),
+            ("rp2350", 16384, 0x2001_0000, 65536),
+        ] {
+            let part = linked_part(target).unwrap();
+            assert_eq!(part.for_program(&idle).statics_window(), part.statics_window(), "{target}");
+            let live = part.for_program(&threaded);
+            let workers = live.workers();
+            assert_eq!((workers.bytes, live.statics_window().0), (bytes, base), "{target}");
+            match live {
+                LinkedPart::Nordic(ram) => {
+                    assert_eq!(ram.stack_floor, workers.end());
+                    assert_eq!(ram.initial_sp - ram.stack_floor, main);
+                    assert!(ram.heap_end <= workers.base || ram.statics_base >= ram.initial_sp);
+                }
+                LinkedPart::Stm32(ram) => {
+                    assert_eq!(ram.ram_top - ram.stack_floor(), main);
+                    assert_eq!(ram.statics_base, workers.end());
+                    assert_eq!(base + live.statics_window().1, ram.stack_floor());
+                }
+                LinkedPart::Rp2350 => {
+                    assert_eq!(RP2350_LINKED_SP_TOP - RP2350_STACK_FLOOR, main);
+                    assert!(base >= workers.end());
+                }
+            }
+        }
     }
 
     /// THE HEAP A LINKED NORDIC IMAGE CHOSE READS BACK FROM THE IMAGE, from the two words the startup
@@ -17990,7 +18638,7 @@ mod tests {
     fn an_stm32_image_moved_for_qemu_differs_only_in_what_the_move_names() {
         let text = [0xAAu8; 8];
         let row = stm32_linked_image(STM32F769, 4, &text, 0x2000_3000, None, None);
-        let moved_part = Stm32Part { flash_base: STM32_FLASH_BASE, ram_top: 0x2002_0000 };
+        let moved_part = Stm32Part { flash_base: STM32_FLASH_BASE, ram_top: 0x2002_0000, statics_base: STM32_STATICS_BASE };
         let moved = stm32_linked_image(moved_part, 4, &text, 0x2000_3000, None, None);
         assert_eq!(row.len(), moved.len());
         let differing: Vec<usize> = (0..row.len()).step_by(4).filter(|&at| row[at..at + 4] != moved[at..at + 4]).collect();
@@ -18205,7 +18853,7 @@ mod tests {
 
     #[test]
     fn startup_runs_cctors_before_main() {
-        let f = startup(None, &[5, 7], 3, EntryArgument::None, None);
+        let f = startup(None, &[5, 7], None, 3, EntryArgument::None, None);
         let callees = |g: &Function| -> Vec<u32> {
             g.blocks[0]
                 .insts
@@ -18222,17 +18870,38 @@ mod tests {
             Some(Terminator::Return(Some(_)))
         ));
         assert_eq!(
-            startup(None, &[], 3, EntryArgument::None, None).blocks[0]
+            startup(None, &[], None, 3, EntryArgument::None, None).blocks[0]
                 .insts
                 .len(),
             1
         );
         assert_eq!(
-            callees(&startup(Some(9), &[5, 7], 3, EntryArgument::None, None)),
+            callees(&startup(Some(9), &[5, 7], None, 3, EntryArgument::None, None)),
             vec![9, 5, 7, 3],
             "init hook, then .cctors, then Main"
         );
         assert!(lamella_ir::verify(&f).is_ok());
+    }
+
+    #[test]
+    fn the_startup_enters_main_only_behind_its_class_initializer() {
+        let f = startup(None, &[5], Some(cil::TypeInitThunk::Local(8)), 3, EntryArgument::None, None);
+        assert!(lamella_ir::verify(&f).is_ok());
+        let callees = |block: BlockId| -> Vec<u32> {
+            let insts = &f.blocks[block.index()].insts;
+            insts.iter().filter_map(|(_, inst)| if let Inst::Call { callee, .. } = inst { Some(*callee) } else { None }).collect()
+        };
+        assert_eq!(callees(f.entry), [5, 8]);
+        let Some(Terminator::Branch { cond, if_true, if_false, .. }) = &f.blocks[f.entry.index()].terminator else {
+            panic!("the startup asks whether the initializer threw");
+        };
+        let asked = f.blocks[f.entry.index()].insts.last().expect("the entry block has instructions");
+        assert!(matches!(asked, (value, Inst::StaticLoad { offset: cil::G_EXCEPTION_TAG_OFFSET, .. }) if value == cond));
+        assert_eq!(callees(*if_true), [], "Main does not run after an initializer that threw");
+        assert_eq!(callees(*if_false), [3]);
+        for block in [if_true, if_false] {
+            assert!(matches!(f.blocks[block.index()].terminator, Some(Terminator::Return(Some(_)))));
+        }
     }
 
     #[test]
@@ -18241,7 +18910,7 @@ mod tests {
             alloc::string::String::from("Ldeadbeef.f12"),
             alloc::string::String::from("Ldeadbeef.f31"),
         ];
-        let f = startup_with_references(Some(9), &refs, &[5, 7], 3, EntryArgument::None, None);
+        let f = startup_with_references(Some(9), &refs, &[5, 7], None, 3, EntryArgument::None, None);
         let order: Vec<alloc::string::String> = f.blocks[0]
             .insts
             .iter()
@@ -18272,11 +18941,11 @@ mod tests {
             }
         };
 
-        let none = startup(None, &[5], 3, EntryArgument::None, None);
+        let none = startup(None, &[5], None, 3, EntryArgument::None, None);
         assert!(entry_call(&none).is_empty());
         assert_eq!(none.blocks[0].insts.len(), 2);
 
-        let null = startup(None, &[5], 3, EntryArgument::Null, None);
+        let null = startup(None, &[5], None, 3, EntryArgument::Null, None);
         assert_eq!(entry_call(&null), vec![ValueId(2)]);
         assert!(matches!(
             null.blocks[0].insts[1].1,
@@ -18303,7 +18972,7 @@ mod tests {
             element_kind: ELEMENT_KIND_REFERENCE,
             element_cast_class: crate::resolver::ARRAY_CAST_CLASS_NONE,
         };
-        let array = startup(None, &[5], 3, EntryArgument::Array { element, count: 0 }, None);
+        let array = startup(None, &[5], None, 3, EntryArgument::Array { element, count: 0 }, None);
         assert_eq!(entry_call(&array), vec![ValueId(2)]);
         assert!(matches!(
             array.blocks[0].insts[1].1,

@@ -52,6 +52,15 @@ eval = []
 # set of realm objects a program mutates small enough that a copy-on-write realm is justified?
 mutation-census = []
 
+# THE COLLECTOR's STRESS BUILD, FOR TESTS ONLY: a place the object table frees is never given to another
+# object, so no place's generation comes round again, and an id kept past its object reaches no object
+# at any use. (In an ordinary build a freed place is given out again, and its generation, which an id
+# carries, comes round after enough reuses: an id kept that long reaches the object then in its place.)
+# A build for a board, or for any target without an operating system, refuses it (`lib.rs`), and the
+# CLI refuses an engine built with it, so it never ships. It is turned on only to run the engine's tests
+# and the Test262 runner.
+gc-stress = []
+
 [dependencies]
 libm = { version = "0.2.16", default-features = false }
 

@@ -223,6 +223,8 @@ extern "C" {
     fn lamella_thread_switch_riscv(save: *mut ThreadContext, restore: *const ThreadContext);
 }
 
+// The context-switch demonstration has its own stack below the
+// scheduler page. Managed workers occupy the band above that page.
 const CTX_MAIN: *mut ThreadContext = 0x8040_0000 as *mut ThreadContext;
 const CTX_WORKER: *mut ThreadContext = 0x8040_0040 as *mut ThreadContext;
 const PING_COUNT: *mut u32 = 0x8040_0080 as *mut u32;
@@ -321,13 +323,21 @@ pub extern "C" fn lamella_thread_pingpong_demo_riscv() -> u32 {
 // PLACES also counts the finalizer when the linker selects its scheduler.
 // Both layouts use the same queue, locks and root walk. Each entry point
 // must save its caller's anchor in the layout that the collector walks.
-const MAX_THREADS: usize = 4;
+#[path = "../../../../crates/lamella-aot/src/build/worker_stacks.rs"]
+mod stack_plan;
+use stack_plan::{MAX_LOCKS, MAX_THREADS};
 /// Leave room for older class libraries that add one to the scheduler id to get `ManagedThreadId`.
 const MAX_THREAD_ID: u32 = i32::MAX as u32 - 1;
 
-/// Thread `id`'s stack top (4 KiB apart). Thread 0 (main) keeps the boot stack; only ids 1.. use these.
-const fn worker_stack_top(id: usize) -> u32 {
-    0x8040_0000 + (id as u32) * 0x1000
+const MAIN_FLOOR: u32 = stack_plan::VIRT_MAIN_FLOOR;
+const CALLBACK_LIMIT: *mut u32 = stack_plan::VIRT_CALLBACK_LIMIT as *mut u32;
+
+fn worker_stacks() -> stack_plan::WorkerStacks {
+    stack_plan::VIRT_WORKERS
+}
+
+fn worker_stack_top(place: usize) -> u32 {
+    worker_stacks().top(place)
 }
 
 /// Why a parked thread is waiting, for the reactor block point below. Mirrors
@@ -393,7 +403,7 @@ struct Scheduler {
     /// Each caller has one bit for the result of its last timed join.
     join_timeouts: u32,
 }
-const SCHED_BASE: usize = 0x8040_4000;
+const SCHED_BASE: usize = stack_plan::VIRT_SCHEDULER as usize;
 const SCHED: *mut Scheduler = SCHED_BASE as *mut Scheduler;
 const _: () = assert!(core::mem::size_of::<Scheduler>() <= 0x800);
 
@@ -426,7 +436,7 @@ unsafe fn swap_in_flight(s: &mut Scheduler, from: usize, to: usize) {
 }
     };
 }
-const SCHED_COUNTER: *mut u32 = 0x8040_4800 as *mut u32;
+const SCHED_COUNTER: *mut u32 = (SCHED_BASE + 0x800) as *mut u32;
 
 macro_rules! emit_anchor {
     ($prefix:literal, $name:literal) => {
@@ -459,10 +469,14 @@ anchor_seam_shim!("lamella_thread_join_timeout");
 anchor_seam_shim!("lamella_thread_sleep");
 anchor_seam_shim!("lamella_monitor_enter");
 anchor_seam_shim!("lamella_monitor_wait");
+anchor_seam_shim!("lamella_monitor_wait_timeout");
+anchor_seam_shim!("lamella_monitor_try_enter_timeout");
+anchor_seam_shim!("lamella_initializer_wait");
 anchor_seam_shim!("lamella_gc_walk_roots");
 anchor_seam_shim!("lamella_gc_count_roots");
 anchor_seam_shim!("lamella_gc_alloc");
 anchor_seam_shim!("lamella_string_substring");
+anchor_seam_shim!("lamella_string_repeat");
 anchor_seam_shim!("lamella_char_to_string");
 anchor_seam_shim!("lamella_double_to_string");
 anchor_seam_shim!("lamella_single_to_string");
@@ -561,13 +575,18 @@ unsafe fn place_holds_a_lock(place: u32) -> bool {
     (*LOCKS).entries.iter().any(|e| e.recursion != 0 && e.owner == place)
 }
 
-/// Whether thread `id` has ended. Its place answers for it while the place still has that id; once the
-/// place has another, the thread `id` names ended before that one began. An id that no start returned
-/// counts as ended, since nothing can ever wait for such a thread.
+/// Main has id and place zero. The class library reserves i32::MAX for a
+/// runtime thread that lives between batches of work. A worker whose
+/// place has been reused has already ended (ECMA-335 IV.5.3, Thread.Join).
+// Share the check across IsAlive and both Join loops.
+#[inline(never)]
 unsafe fn thread_finished(id: i32) -> bool {
+    if id == i32::MAX {
+        return false;
+    }
     let s = &*SCHED;
     let place = id as usize % MAX_THREADS;
-    id < 1 || s.ids[place] != id as u32 || s.done & (1u32 << place) != 0
+    id < 0 || s.ids[place] != id as u32 || s.done & (1u32 << place) != 0
 }
 
 /// Start a green thread running `entry` in `place`, on that place's stack from its top; add it to the ready
@@ -630,16 +649,16 @@ pub extern "C" fn lamella_sched_demo_riscv() -> u32 {
 
 
 /// Mock monotonic clock (ms) for the self-contained reactor demo; a net build reads the real clock seam.
-const REACTOR_NOW: *mut u64 = 0x8040_4C00 as *mut u64;
+const REACTOR_NOW: *mut u64 = (SCHED_BASE + 0xC00) as *mut u64;
 /// The one socket handle the mock poll reports ready (0 = none); a net build calls the real network poll.
-const REACTOR_NET_READY: *mut u32 = 0x8040_4C08 as *mut u32;
+const REACTOR_NET_READY: *mut u32 = (SCHED_BASE + 0xC08) as *mut u32;
 
 /// The mock reactor environment over [`REACTOR_NOW`]/[`REACTOR_NET_READY`] -- no clock hardware, no
 /// net stack. The mock "wait" ADVANCES the clock by the timeout (there is no real time source), so a
 /// timed park deterministically wakes. The RV32 twin of the ARM crate's featureless flavor.
 mod reactor_env {
     use super::{REACTOR_NET_READY, REACTOR_NOW};
-
+    include!("../../runtime-support/src/worker_entry.rs");
     pub fn now_millis() -> Option<u64> {
         Some(unsafe { core::ptr::read_volatile(REACTOR_NOW) })
     }
@@ -1078,6 +1097,35 @@ pub extern "C" fn lamella_reactor_demo_riscv() -> u32 {
     }
 }
 
+/// The managed clock and scheduler use the same 10 MHz virt timer.
+mod clock {
+    pub(super) const TICKS_PER_MS: u64 = 10_000;
+
+    /// Retry if the low word wrapped between reads of the high word.
+    pub(super) fn ticks() -> u64 {
+        let mtime = 0x0200_bff8 as *const u32;
+        unsafe {
+            loop {
+                let high = core::ptr::read_volatile(mtime.add(1));
+                let low = core::ptr::read_volatile(mtime);
+                if high == core::ptr::read_volatile(mtime.add(1)) {
+                    return (u64::from(high) << 32) | u64::from(low);
+                }
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lamella_clock_now_ms() -> u64 {
+        ticks() / TICKS_PER_MS
+    }
+
+    /// SetTicks has already updated the managed clock. This archive has
+    /// no native clock that needs a copy of the calendar date.
+    #[no_mangle]
+    pub extern "C" fn lamella_clock_wall_changed(_utc_ticks: i64, _is_set: u32) {}
+}
+
 // Thread.Start passes the address of the managed entry point and the object
 // it runs on. The trampoline calls that entry point on the worker stack.
 
@@ -1116,6 +1164,8 @@ fn unhandled_thread_exception() -> ! {
 /// `count == 0` marks "never used"; a real-silicon boot path zeroes SCHED explicitly before managed
 /// code. Idempotent -- a later call with threads live is a no-op. Every seam that can spawn OR park
 /// calls this first, so a single-threaded program's very first park finds a coherent scheduler.
+// Keep one copy of the scheduler setup even when Main joins before the first Start.
+#[inline(never)]
 unsafe fn sched_ensure_init() {
     let s = &mut *SCHED;
     if s.count == 0 {
@@ -1151,8 +1201,8 @@ unsafe fn visit_in_flight_roots(s: &mut Scheduler, visit: RootVisitor, live: &mu
 /// a new worker. It returns a positive id from [`next_thread_id`] or -1 if
 /// [`sched_free_place`] finds no free worker. Main and the finalizer
 /// each have their own place outside the three worker places.
-/// `is_background` is accepted but unused: Tier 1 has no daemon-abandon semantics.
-#[export_name = concat!($prefix, "lamella_thread_start")]
+#[inline(never)]
+#[export_name = concat!($prefix, "lamella_thread_start_impl")]
 pub extern "C" fn lamella_thread_start(entry: u32, argument: u32, _is_background: i32) -> i32 {
     unsafe {
         sched_ensure_init();
@@ -1166,13 +1216,38 @@ pub extern "C" fn lamella_thread_start(entry: u32, argument: u32, _is_background
     }
 }
 
-/// The managed Thread object for the running worker (ECMA-335 IV.5.3,
-/// Thread.CurrentThread). Main has no entry argument, so its slot holds zero.
+/// Thread.CurrentThread (ECMA-335 IV.5.3). Main has a static root. Start
+/// supplies a worker's entry argument. The finalizer's argument is empty
+/// until the library supplies its Thread, then traced even while it waits.
 #[export_name = concat!($prefix, "lamella_thread_current")]
-pub extern "C" fn lamella_thread_current() -> u32 {
+pub extern "C" fn lamella_thread_current(main: u32, created: u32) -> u32 {
+    lamella_thread_current_with_reset(main, created, 0)
+}
+
+/// The finalizer has no Start delegate. Its entry holds the library's
+/// settings reset, with the Thread in the matching traced argument.
+#[export_name = concat!($prefix, "lamella_thread_current_with_reset")]
+pub extern "C" fn lamella_thread_current_with_reset(main: u32, created: u32, reset: u32) -> u32 {
     unsafe {
-        let s = &*SCHED;
-        s.entry_args[s.current as usize]
+        let s = &mut *SCHED;
+        if s.current == 0 {
+            return main;
+        }
+        // SAFETY: current starts at zero. A switch selects a runnable
+        // place below count, which never exceeds PLACES. This call cannot
+        // yield or collect while the slot is borrowed.
+        let owner = s.entry_args.get_unchecked_mut(s.current as usize);
+        if *owner == 0 {
+            *owner = created;
+            if s.current as usize == MAX_THREADS && created != 0 {
+                *s.entries.get_unchecked_mut(MAX_THREADS) = reset;
+                if reset != 0 {
+                    // Ask the library to apply the initial settings too.
+                    return 0;
+                }
+            }
+        }
+        *owner
     }
 }
 
@@ -1187,52 +1262,42 @@ extern "C" fn lamella_thread_yield_impl() {
     }
 }
 
-/// C# `Thread.Join(id)` -> run the other threads until thread `id` has ended ([`thread_finished`], asked
-/// again at each turn, since a later thread can have its place by then). The
-/// joiner stays RUNNABLE and donates its turn while anything else can run (the cooperative
-/// busy-join); with everything else PARKED it drives the reactor block point instead -- so joining a
-/// thread that is asleep or blocked on a socket waits in the ONE real wait rather than spinning a
-/// no-op yield forever. A false block point (nothing external left to wait on) means the joined
-/// thread can never finish: fail loud -- unless a thread is asleep for good, and then the join waits
-/// for good as well, as .NET's does ([`sched_idle`]). An id no spawn returned returns at once rather
-/// than hanging.
+/// Keep the caller runnable. Let another thread run, or wait for a
+/// timer or a socket when all the other threads are parked.
+unsafe fn join_turn() {
+    let s = &mut *SCHED;
+    let cur = s.current as usize;
+    if sched_next_runnable(s, cur) != cur {
+        sched_yield();
+    } else {
+        sched_idle(s);
+    }
+}
+
+/// Explicit Join waits for its thread even when it runs in the background
+/// (ECMA-335 6th ed IV.5.3, System.Threading.Thread.Join). An unknown ID,
+/// a finished worker or a different ID in the slot ends the wait.
+/// Main and a runtime thread are live even before the first worker starts.
+#[inline(never)]
 #[export_name = concat!($prefix, "lamella_thread_join_impl")]
 extern "C" fn lamella_thread_join_impl(id: i32) {
     unsafe {
+        sched_ensure_init();
         while !thread_finished(id) {
-            let s = &mut *SCHED;
-            let cur = s.current as usize;
-            if sched_next_runnable(s, cur) != cur {
-                sched_yield();
-            } else {
-                sched_idle(s);
-            }
+            join_turn();
         }
     }
 }
 
-/// Read the virt machine timer as two words. Retry if the low word
-/// wrapped between the two reads of the high word.
-fn join_ticks() -> u64 {
-    let mtime = 0x0200_bff8 as *const u32;
-    unsafe {
-        loop {
-            let high = core::ptr::read_volatile(mtime.add(1));
-            let low = core::ptr::read_volatile(mtime);
-            if high == core::ptr::read_volatile(mtime.add(1)) {
-                return (u64::from(high) << 32) | u64::from(low);
-            }
-        }
-    }
-}
-
-/// The virt timer advances by 10,000 ticks per millisecond. Keep the caller
-/// runnable so a worker can hand control straight back on exit.
-unsafe fn join_expired(id: i32, milliseconds: u32) -> bool {
-    let interval = u64::from(milliseconds) * 10_000;
-    let start = join_ticks();
-    while !thread_finished(id) {
-        if join_ticks().wrapping_sub(start) >= interval {
+/// Runs the other threads until `over(id)` or until the time has passed, and answers whether the time
+/// was first. Keep the caller runnable so a worker can hand control straight back on exit.
+unsafe fn expires_first(over: unsafe fn(i32) -> bool, id: i32, milliseconds: u32) -> bool {
+    // Main can wait before the first Start has created the runnable set.
+    sched_ensure_init();
+    let interval = u64::from(milliseconds) * clock::TICKS_PER_MS;
+    let start = clock::ticks();
+    while !over(id) {
+        if clock::ticks().wrapping_sub(start) >= interval {
             return true;
         }
         sched_yield();
@@ -1251,19 +1316,25 @@ extern "C" fn lamella_thread_join_timeout_impl(id: i32, milliseconds: i32) {
         } else if thread_finished(id) {
             false
         } else {
-            milliseconds == 0 || join_expired(id, milliseconds as u32)
+            milliseconds == 0 || expires_first(thread_finished, id, milliseconds as u32)
         };
-        let s = &mut *SCHED;
-        let mask = 1 << s.current;
-        if expired {
-            s.join_timeouts |= mask;
-        } else {
-            s.join_timeouts &= !mask;
-        }
+        record_expired(expired);
     }
 }
 
-/// Thread.Join returns the opposite of this answer for the calling thread.
+/// Keeps how the caller's last wait with a time ended, for [`lamella_thread_join_timed_out`].
+unsafe fn record_expired(expired: bool) {
+    let s = &mut *SCHED;
+    let mask = 1 << s.current;
+    if expired {
+        s.join_timeouts |= mask;
+    } else {
+        s.join_timeouts &= !mask;
+    }
+}
+
+/// Whether the calling thread's last wait with a time ran out. `Thread.Join`, `Monitor.Wait` and
+/// `Monitor.TryEnter` return the opposite.
 #[export_name = concat!($prefix, "lamella_thread_join_timed_out")]
 extern "C" fn lamella_thread_join_timed_out() -> i32 {
     let s = unsafe { &*SCHED };
@@ -1271,19 +1342,15 @@ extern "C" fn lamella_thread_join_timed_out() -> i32 {
 }
 
 /// C# `Thread.IsAlive`'s and `Thread.ThreadState`'s backing seam: has thread `id` finished? It answers from
-/// [`thread_finished`], the question [`lamella_thread_join_impl`] loops on, so the two cannot drift, and an
-/// id no start returned is finished here as it is there. It neither parks nor allocates, so it needs no
+/// [`thread_finished`], the question [`lamella_thread_join_impl`] loops on. It neither parks nor allocates, so it needs no
 /// anchor shim and carries no `_impl`.
 #[export_name = concat!($prefix, "lamella_thread_finished")]
 pub extern "C" fn lamella_thread_finished(id: i32) -> i32 {
     i32::from(unsafe { thread_finished(id) })
 }
 
-/// C# `Thread.Sleep(ms)`. This archive links no clock, so a timed park could never truly wait: a
-/// positive timeout degrades to one cooperative yield, the managed surface's documented no-clock
-/// behavior. `Timeout.Infinite` (-1) needs no clock, because a wait that never ends has nothing to
-/// measure: it parks the thread for good. The managed `Sleep` refuses anything below -1 before this
-/// seam is reached, with .NET's `ArgumentOutOfRangeException`.
+/// Thread.Sleep(0) yields once. A finite wait gives other runnable threads
+/// turns until the same clock that Stopwatch reads has measured the delay.
 #[export_name = concat!($prefix, "lamella_thread_sleep_impl")]
 extern "C" fn lamella_thread_sleep_impl(milliseconds: i32) {
     if milliseconds < 0 {
@@ -1292,13 +1359,16 @@ extern "C" fn lamella_thread_sleep_impl(milliseconds: i32) {
             sched_park_forever()
         }
     }
-    lamella_thread_yield_impl();
+    let interval = milliseconds as u64 * clock::TICKS_PER_MS;
+    let start = clock::ticks();
+    loop {
+        lamella_thread_yield_impl();
+        if clock::ticks().wrapping_sub(start) >= interval {
+            return;
+        }
+    }
 }
 
-
-/// Fixed capacity of DISTINCT objects concurrently locked or awaited. Exceeding it fails loud
-/// ([`monitor_table_full_trap`]) rather than silently dropping mutual exclusion.
-const MAX_LOCKS: usize = 8;
 
 /// One per-object lock: the interp `LockState`'s fixed-RAM twin.
 #[repr(C)]
@@ -1328,7 +1398,7 @@ struct LockTable {
 
 /// The lock table follows the scheduler counter in fixed RAM. It must
 /// end before the reactor cells even with a private grant depth.
-const LOCKS: *mut LockTable = 0x8040_4810 as *mut LockTable;
+const LOCKS: *mut LockTable = (SCHED_BASE + 0x810) as *mut LockTable;
 const _: () = assert!(core::mem::size_of::<LockTable>() <= 0x3f0);
 
 /// More than [`MAX_LOCKS`] DISTINCT objects locked/awaited at once: the fixed table cannot grow,
@@ -1520,24 +1590,90 @@ extern "C" fn lamella_monitor_wait_impl(obj: u32) {
     unsafe {
         sched_ensure_init();
         let me = (*SCHED).current;
-        {
-            let t = &mut *LOCKS;
-            let Some(i) = t.entries.iter().position(|e| e.obj == obj) else {
-                monitor_not_owner_trap();
-            };
-            if t.entries[i].recursion == 0 || t.entries[i].owner != me {
-                monitor_not_owner_trap();
-            }
-            t.grant_depth[me as usize] = t.entries[i].recursion;
-            t.entries[i].wait_set |= 1u32 << me;
-            lock_release_outermost(t, i);
-        }
+        enter_wait_set(obj, me);
         loop {
             sched_block_for_handoff();
             if lock_owned_by(obj, me) {
                 return;
             }
         }
+    }
+}
+
+/// Puts thread `me`, which owns the lock on `obj`, into the wait set at its recursion depth, and
+/// releases the lock.
+unsafe fn enter_wait_set(obj: u32, me: u32) {
+    let t = &mut *LOCKS;
+    let Some(i) = t.entries.iter().position(|e| e.obj == obj) else {
+        monitor_not_owner_trap();
+    };
+    if t.entries[i].recursion == 0 || t.entries[i].owner != me {
+        monitor_not_owner_trap();
+    }
+    t.grant_depth[me as usize] = t.entries[i].recursion;
+    t.entries[i].wait_set |= 1u32 << me;
+    lock_release_outermost(t, i);
+}
+
+/// Whether the running thread owns the lock on the object at address `obj`.
+unsafe fn holds_lock(obj: i32) -> bool {
+    lock_owned_by(obj as u32, (*SCHED).current)
+}
+
+/// C# `Monitor.Wait(obj, milliseconds)`: [`lamella_monitor_wait_impl`] with a limit to the wait for
+/// a pulse. A thread whose time runs out leaves the wait set and queues for the lock as a pulsed one
+/// does, so it comes back holding the lock at its old depth either way, however long the lock takes
+/// (ECMA-335 6th ed IV.5.3, System.Threading.Monitor.Wait). [`lamella_thread_join_timed_out`] then
+/// tells the two apart.
+#[export_name = concat!($prefix, "lamella_monitor_wait_timeout_impl")]
+extern "C" fn lamella_monitor_wait_timeout_impl(obj: u32, milliseconds: i32) {
+    unsafe {
+        sched_ensure_init();
+        let me = (*SCHED).current;
+        let bit = 1u32 << me;
+        enter_wait_set(obj, me);
+        let mut expired = milliseconds == 0 || expires_first(holds_lock, obj as i32, milliseconds as u32);
+        if expired {
+            let t = &mut *LOCKS;
+            if let Some(e) = t.entries.iter_mut().find(|e| e.obj == obj) {
+                expired = e.wait_set & bit != 0;
+                e.wait_set &= !bit;
+                if e.recursion == 0 {
+                    e.owner = me;
+                    e.recursion = t.grant_depth[me as usize];
+                } else {
+                    e.waiters |= bit;
+                }
+            }
+        }
+        record_expired(expired);
+        while !lock_owned_by(obj, me) {
+            sched_block_for_handoff();
+        }
+    }
+}
+
+/// C# `Monitor.TryEnter(obj, milliseconds)` for a lock that another thread owns: queues for it as
+/// [`lamella_monitor_enter_impl`] does, and leaves the queue when the time runs out.
+/// [`lamella_thread_join_timed_out`] then says whether it did.
+#[export_name = concat!($prefix, "lamella_monitor_try_enter_timeout_impl")]
+extern "C" fn lamella_monitor_try_enter_timeout_impl(obj: u32, milliseconds: i32) {
+    unsafe {
+        sched_ensure_init();
+        let me = (*SCHED).current;
+        let mut expired = false;
+        if !lock_try_acquire(obj, me) {
+            let t = &mut *LOCKS;
+            t.grant_depth[me as usize] = 1;
+            if let Some(i) = t.entries.iter().position(|e| e.obj == obj) {
+                t.entries[i].waiters |= 1u32 << me;
+                expired = expires_first(holds_lock, obj as i32, milliseconds as u32);
+                if expired {
+                    (*LOCKS).entries[i].waiters &= !(1u32 << me);
+                }
+            }
+        }
+        record_expired(expired);
     }
 }
 
@@ -1953,7 +2089,7 @@ mod collector {
     /// compaction move an object a parked native callee still addresses; a bitmap short of the region
     /// would report everything past its end as unreachable. Both conditions return `false` and
     /// leave all objects in place. The allocator then reports failure if the request still cannot fit.
-    fn collect_device_heap(heap: &mut lamella_gc::DeviceHeap) -> bool {
+    pub(super) fn collect_device_heap(heap: &mut lamella_gc::DeviceHeap) -> bool {
         collect(heap, None, |visit| lamella_gc_walk_roots_impl(visit))
     }
 
@@ -2317,6 +2453,9 @@ extern "C" fn lamella_string_substring_impl(s: *const u32, start: u32, len: u32)
     }
     obj
 }
+
+#[path = "../../runtime-support/src/string_repeat.rs"]
+mod string_repeat;
 
 /// `System.Char.ToString()` on device: a one-unit string holding the code unit `c`.
 #[no_mangle]

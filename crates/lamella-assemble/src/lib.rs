@@ -33,6 +33,8 @@ pub(crate) mod iterlower;
 pub(crate) mod lambdalower;
 pub mod method;
 pub mod session;
+#[cfg(any(unix, windows))]
+pub mod shared;
 pub(crate) mod stackallocspill;
 pub mod tokens;
 

@@ -8,7 +8,7 @@
 //! frame constants.
 
 use alloc::vec::Vec;
-use lamella_ir::{Function, Inst, MirType};
+use lamella_ir::{Function, Inst, MirType, ValueId};
 
 /// `.lamella_stackmaps` record mode: one METHOD_SLOTS record per safepoint-bearing method --
 /// `frame_words`/`ret_lr_word` give the fixed frame hop, `roots` enumerate EVERY ref-typed slot
@@ -167,7 +167,11 @@ pub(crate) const ANCHOR_SEAM_EXTERNS: &[&str] = &[
     "lamella_gc_reregister",
     "lamella_monitor_enter",
     "lamella_monitor_wait",
+    "lamella_monitor_wait_timeout",
+    "lamella_monitor_try_enter_timeout",
+    "lamella_initializer_wait",
     "lamella_string_substring",
+    "lamella_string_repeat",
     "lamella_char_to_string",
     "lamella_double_to_string",
     "lamella_single_to_string",
@@ -442,9 +446,99 @@ pub(crate) fn pinned_values(func: &Function, externs: &[alloc::string::String]) 
     pinned
 }
 
+/// Direct calls to any of the class library's GC.Collect overloads. The
+/// following dot separates the method name from its encoded signature.
+pub(crate) fn collection_args<'a>(
+    inst: &'a Inst,
+    externs: &[alloc::string::String],
+) -> Option<&'a [ValueId]> {
+    let Inst::CallNative { symbol, args } = inst else {
+        return None;
+    };
+    externs
+        .get(*symbol as usize)?
+        .starts_with("System.GC.Collect.")
+        .then_some(args)
+}
+
+/// A method record names the same slots at every call. Before an explicit
+/// collection, remove stale strong references left by earlier temporaries.
+/// A slot can have several names on ARM. Preserve it if ANY name is live,
+/// pinned or needed to marshal an argument. Addressable cells, structures
+/// and interior pointers have their own lifetime rules and stay untouched.
+pub(crate) fn dead_object_slots<T: Copy + Eq>(
+    func: &Function,
+    externs: &[alloc::string::String],
+    offsets: &[T],
+    live: &[ValueId],
+    args: &[ValueId],
+) -> Vec<T> {
+    let pinned = pinned_values(func, externs);
+    let mut keep: Vec<T> = live.iter().chain(args).map(|v| offsets[v.index()]).collect();
+    for (v, &pin) in pinned.iter().enumerate() {
+        if pin {
+            keep.push(offsets[v]);
+        }
+    }
+    let mut clear = Vec::new();
+    for (v, ty) in func.value_types.iter().enumerate() {
+        if *ty == MirType::ObjectRef && !keep.contains(&offsets[v]) && !clear.contains(&offsets[v]) {
+            clear.push(offsets[v]);
+        }
+    }
+    clear
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_collection_distinguishes_overloads_from_other_calls() {
+        let names = [
+            "System.GC.Collect..v".into(),
+            "System.GC.Collect.iVSystem.GCCollectionMode;zz.v".into(),
+            "System.GC.CollectAs.iVSystem.GCCollectionMode;zz.v".into(),
+            "App.GC.Collect..v".into(),
+        ];
+        for symbol in 0..=4 {
+            let call = Inst::CallNative { symbol, args: Vec::new() };
+            assert_eq!(collection_args(&call, &names).is_some(), symbol < 2);
+        }
+    }
+
+    #[test]
+    fn explicit_collection_clears_only_dead_unpinned_object_slots() {
+        use alloc::vec;
+        use lamella_ir::{BasicBlock, BlockId, ConvKind, Terminator};
+        use MirType::{I32, ManagedPtr, NativeInt, ObjectRef};
+
+        let params = vec![ObjectRef, ObjectRef, ObjectRef, ObjectRef, ObjectRef, ManagedPtr];
+        let mut value_types = params.clone();
+        value_types.extend([NativeInt, I32]);
+        let func = Function {
+            params,
+            value_types,
+            ret: Some(ObjectRef),
+            entry: BlockId(0),
+            blocks: vec![BasicBlock {
+                params: (0..6).map(ValueId).collect(),
+                insts: vec![
+                    (ValueId(6), Inst::Convert { value: ValueId(2), kind: ConvKind::ToNativeInt }),
+                    (ValueId(7), Inst::CallNative { symbol: 0, args: Vec::new() }),
+                ],
+                terminator: Some(Terminator::Return(Some(ValueId(1)))),
+            }],
+        };
+        let sites = crate::regalloc::safepoint_roots(&func, &func.value_types);
+        let live = sites[0][1].as_deref().unwrap();
+        assert_eq!(live, [ValueId(1)]);
+        // The returned object occupies slot 0 after its earlier occupant.
+        // Slot 4 holds a pin. The two dead copies share slot 8.
+        let slots = [0, 0, 4, 8, 8, 12, 16, 20];
+        assert_eq!(dead_object_slots(&func, &[], &slots, live, &[]), [8]);
+        assert!(dead_object_slots(&func, &[], &slots, live, &[ValueId(4)]).is_empty());
+    }
 
     #[test]
     fn direct_and_prefixed_anchors_count_each_function_once() {

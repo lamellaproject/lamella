@@ -52,24 +52,25 @@ Running on a microcontroller is measured separately.
 
 ## Summary
 
-| ECMAScript edition | features | complete | in progress | not yet | no tests yet | Test262 runs passed |
-|---|---:|---:|---:|---:|---:|---|
-| [ECMAScript 5.1](#ecmascript-51) | 75 | 47 | 28 | 0 | 0 | 26,509 of 26,887, 98% |
-| [ECMAScript 2015](#ecmascript-2015) | 52 | 22 | 28 | 2 | 0 | 22,110 of 23,434, 94% |
-| [ECMAScript 2016](#ecmascript-2016) | 2 | 1 | 1 | 0 | 0 | 206 of 208, 99% |
-| [ECMAScript 2017](#ecmascript-2017) | 6 | 4 | 2 | 0 | 0 | 212 of 1,699, 12% |
-| [ECMAScript 2018](#ecmascript-2018) | 9 | 3 | 5 | 1 | 0 | 816 of 9,519, 8% |
-| [ECMAScript 2019](#ecmascript-2019) | 8 | 7 | 1 | 0 | 0 | 339 of 349, 97% |
-| [ECMAScript 2020](#ecmascript-2020) | 9 | 1 | 5 | 3 | 0 | 497 of 3,962, 12% |
-| [ECMAScript 2021](#ecmascript-2021) | 5 | 0 | 4 | 1 | 0 | 663 of 924, 71% |
-| [ECMAScript 2022](#ecmascript-2022) | 8 | 3 | 2 | 3 | 0 | 264 of 10,447, 2% |
-| [ECMAScript 2023](#ecmascript-2023) | 4 | 0 | 1 | 3 | 0 | 248 of 537, 46% |
-| [ECMAScript 2024](#ecmascript-2024) | 7 | 1 | 0 | 6 | 0 | 62 of 1,683, 3% |
-| [ECMAScript 2025](#ecmascript-2025) | 10 | 1 | 2 | 6 | 1 | 528 of 2,323, 22% |
-| [ECMAScript 2026](#ecmascript-2026) | 7 | 0 | 0 | 7 | 0 | 0 of 620, 0% |
+| ECMAScript edition | features | complete | in progress | not yet | no tests yet | new Test262 runs passed | all Test262 runs passed |
+|---|---:|---:|---:|---:|---:|---|---|
+| [ECMAScript 5.1](#ecmascript-51) | 75 | 47 | 28 | 0 | 0 | 26,509 of 26,887, 98% | 26,509 of 26,887, 98% |
+| [ECMAScript 2015](#ecmascript-2015) | 52 | 22 | 28 | 2 | 0 | 22,110 of 23,434, 94% | 48,619 of 50,321, 96% |
+| [ECMAScript 2016](#ecmascript-2016) | 2 | 1 | 1 | 0 | 0 | 206 of 208, 99% | 48,825 of 50,529, 96% |
+| [ECMAScript 2017](#ecmascript-2017) | 6 | 4 | 2 | 0 | 0 | 212 of 1,699, 12% | 49,037 of 52,228, 93% |
+| [ECMAScript 2018](#ecmascript-2018) | 9 | 3 | 5 | 1 | 0 | 816 of 9,519, 8% | 49,853 of 61,747, 80% |
+| [ECMAScript 2019](#ecmascript-2019) | 8 | 7 | 1 | 0 | 0 | 339 of 349, 97% | 50,192 of 62,096, 80% |
+| [ECMAScript 2020](#ecmascript-2020) | 9 | 1 | 5 | 3 | 0 | 497 of 3,962, 12% | 50,689 of 66,058, 76% |
+| [ECMAScript 2021](#ecmascript-2021) | 5 | 0 | 4 | 1 | 0 | 663 of 924, 71% | 51,352 of 66,982, 76% |
+| [ECMAScript 2022](#ecmascript-2022) | 8 | 3 | 2 | 3 | 0 | 264 of 10,447, 2% | 51,616 of 77,429, 66% |
+| [ECMAScript 2023](#ecmascript-2023) | 4 | 0 | 1 | 3 | 0 | 248 of 537, 46% | 51,864 of 77,966, 66% |
+| [ECMAScript 2024](#ecmascript-2024) | 7 | 1 | 0 | 6 | 0 | 62 of 1,683, 3% | 51,926 of 79,649, 65% |
+| [ECMAScript 2025](#ecmascript-2025) | 10 | 1 | 2 | 6 | 1 | 528 of 2,323, 22% | 52,454 of 81,972, 63% |
+| [ECMAScript 2026](#ecmascript-2026) | 7 | 0 | 0 | 7 | 0 | 0 of 620, 0% | 52,454 of 82,592, 63% |
 
-Each run counts once, under the newest edition among the features it needs, so the summary rows
-add up to the whole-corpus total.
+A run is new in the newest edition among the features it needs, so each run is new once and the new
+runs add up to the whole-corpus total. All runs are the new runs of this edition and of every earlier
+one. Test262 follows the newest edition, so a run checks a rule as that edition states it.
 
 ## ECMAScript 5.1
 

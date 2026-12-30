@@ -206,13 +206,11 @@ pub fn bind_unit_and_generated_types(
     let mut declared_types: DeclaredTypes = DeclaredTypes::new();
     bind_unit(&mut binder, unit, &mut declared_types);
     binder.report_unused_fields();
-    let (entry_points, top_level) = program_entry_point_reports(binder.model(), units, target);
+    let entry_points = program_entry_point_reports(binder.model(), units, target);
     let generated = binder.model().generated_types().to_vec();
-    let mut diagnostics = binder.into_diagnostics();
-    diagnostics.extend(entry_points);
-    let mut per_unit = [diagnostics];
+    let mut per_unit = [binder.into_diagnostics()];
+    attach_entry_point_reports(&mut per_unit, entry_points);
     withhold_body_diagnostics_after_declaration_error(&mut per_unit);
-    attach_top_level_reports(&mut per_unit, top_level);
     withhold_emission_diagnostics_after_language_error(&mut per_unit);
     let [diagnostics] = per_unit;
     (diagnostics, generated)
@@ -236,13 +234,10 @@ pub fn bind_compilation_unit_with_model(
     let mut declared_types: DeclaredTypes = DeclaredTypes::new();
     bind_unit(&mut binder, unit, &mut declared_types);
     binder.report_unused_fields();
-    let (entry_points, top_level) =
-        program_entry_point_reports(binder.model(), units, OutputKind::Inferred);
-    let mut diagnostics = binder.into_diagnostics();
-    diagnostics.extend(entry_points);
-    let mut per_unit = [diagnostics];
+    let entry_points = program_entry_point_reports(binder.model(), units, OutputKind::Inferred);
+    let mut per_unit = [binder.into_diagnostics()];
+    attach_entry_point_reports(&mut per_unit, entry_points);
     withhold_body_diagnostics_after_declaration_error(&mut per_unit);
-    attach_top_level_reports(&mut per_unit, top_level);
     withhold_emission_diagnostics_after_language_error(&mut per_unit);
     let [diagnostics] = per_unit;
     diagnostics
@@ -2087,49 +2082,6 @@ fn report_restricted_input(binder: &mut Binder, parameter: &Parameter) {
     }
 }
 
-/// The whole-program entry-point rules: `CS0017` for more than one, `CS5001` for none where one is
-/// required. Both are conditions on the FINISHED model, so both belong here rather than at any
-/// declaration site.
-///
-/// **ONE FUNCTION FOR THREE CALLERS, AND THE SPLIT IS WHY IT IS ONE.** The `CS0017` half had two
-/// implementations -- this helper and an inline copy in the multi-unit path -- so the target rule
-/// below would have reached whichever one the next reader happened to edit. Extracting it makes
-/// "every bind checks its entry points the same way" true by construction.
-///
-/// **`CS5001` NEEDS AN EXPLICIT EXECUTABLE TARGET AND `CS0017` DOES NOT**, which is the one
-/// asymmetry here and it is not arbitrary:
-///
-/// ```text
-///     /target:library, two Mains     csc OK      -- a library has no entry point to be ambiguous
-///     /target:library, no Main       csc OK      -- nor one to be missing
-///     /target:exe,     no Main       csc CS5001
-///     no /target:,     two Mains     csc CS0017  -- csc defaults to exe, and the inference
-///                                                   agrees: two Mains is an executable either way
-/// ```
-///
-/// So `CS0017` fires wherever an executable is being produced -- asked for, or inferred -- and
-/// `CS5001` only where one was ASKED for. An inferred kind cannot demand what it read off the
-/// sources: [`OutputKind::Inferred`] with no `Main` is a library, and a library is not missing
-/// anything.
-fn entry_point_diagnostics(model: &Model, target: OutputKind) -> Vec<Diagnostic> {
-    let mut into = Vec::new();
-    let count = model.entry_point_count();
-    let produces_executable = match target {
-        OutputKind::Executable => true,
-        OutputKind::Library => false,
-        OutputKind::Inferred => count > 0,
-    };
-    let at = lamella_syntax::span::Span::new(0, 0);
-    if produces_executable && count > 1 {
-        into.push(Diagnostic::new(DiagnosticKind::MultipleEntryPoints, at));
-    }
-    if matches!(target, OutputKind::Executable) && count == 0 {
-        into.push(Diagnostic::new(DiagnosticKind::NoEntryPoint, at));
-    }
-    into
-}
-
-
 /// Binds several compilation units as ONE program (a multi-file compilation, 16.1):
 /// every unit's declared types enter one model first -- so each file names the others'
 /// types -- then each unit's bodies are bound against the whole. Returns one diagnostic
@@ -2242,33 +2194,32 @@ pub fn bind_units_and_generated_types(
             }
         }
     }
-    let (entry_points, top_level) = program_entry_point_reports(binder.model(), units, target);
-    if let Some(first) = per_unit.first_mut() {
-        first.extend(entry_points);
+    let entry_points = program_entry_point_reports(binder.model(), units, target);
+    attach_entry_point_reports(&mut per_unit, entry_points);
+    for (index, diagnostic) in several_units {
+        per_unit[index].insert(0, diagnostic);
     }
     withhold_body_diagnostics_after_declaration_error(&mut per_unit);
-    let mut reports = several_units;
-    reports.extend(top_level);
-    attach_top_level_reports(&mut per_unit, reports);
     withhold_emission_diagnostics_after_language_error(&mut per_unit);
     (per_unit, binder.model().generated_types().to_vec())
 }
 
-/// Return program-wide diagnostics separately from those with a source location.
-/// An explicit choice takes precedence over the implicit entry point.
+/// The reports about where the program starts, each with the index of the source file that it belongs to.
+///
+/// The entry point is looked for together with the method bodies. An error in a declaration therefore withholds
+/// these reports, and they withhold nothing: a program without a `Main` shows the mistakes in its methods too.
 fn program_entry_point_reports(
     model: &Model,
     units: &[CompilationUnit],
     target: OutputKind,
-) -> (Vec<Diagnostic>, Vec<(usize, Diagnostic)>) {
-    if let Some(reports) = validate_async_entry_points(model, units, target) { return (Vec::new(), reports); }
-    if let Some(name) = model.entry_request() {
-        return (Vec::new(), selected_entry_reports(model, units, name));
+) -> Vec<(usize, Diagnostic)> {
+    let mut reports = async_entry::entry_reports(model, units, target)
+        .or_else(|| crate::top_level::top_level_entry_point_diagnostics(units, target))
+        .unwrap_or_default();
+    for (_, report) in &mut reports {
+        report.phase = DiagnosticPhase::Body;
     }
-    match crate::top_level::top_level_entry_point_diagnostics(units, target) {
-        Some(reports) => (Vec::new(), reports),
-        None => (entry_point_diagnostics(model, target), Vec::new()),
-    }
+    reports
 }
 
 /// Collects every part of the named type before deciding whether its Main is
@@ -2377,7 +2328,7 @@ impl EntryCandidates {
                 continue;
             }
             let Some((method, partial)) = methods.next() else { continue };
-            let has_body = partial.map_or(body.is_some(), |body| body.present);
+            let has_body = partial.map_or(body.is_some() || modifiers.contains(&Modifier::Extern), |body| body.present);
             let is_async = partial.map_or_else(|| modifiers.contains(&Modifier::Async), |body| body.asynchronous);
             if !method.is_static || !has_body {
                 continue;
@@ -2421,23 +2372,17 @@ fn declare_top_level_statements(binder: &mut Binder, units: &[CompilationUnit]) 
     }
 }
 
-/// Adds the top-level statements' whole-program reports to the lists of the units they belong to:
-/// `CS8802` and `CS8805` first, where csc lists them, and each `CS7022` after the unit's other
-/// diagnostics.
-///
-fn attach_top_level_reports(per_unit: &mut [Vec<Diagnostic>], reports: Vec<(usize, Diagnostic)>) {
+/// Puts the reports about where the program starts behind the first diagnostics about declarations of their files and
+/// before everything about method bodies, in their own order.
+fn attach_entry_point_reports(per_unit: &mut [Vec<Diagnostic>], reports: Vec<(usize, Diagnostic)>) {
+    let mut places: Vec<usize> = per_unit
+        .iter()
+        .map(|unit| unit.iter().take_while(|d| d.phase == DiagnosticPhase::Declaration).count())
+        .collect();
     for (index, diagnostic) in reports {
-        let Some(unit) = per_unit.get_mut(index) else {
-            continue;
-        };
-        if matches!(
-            diagnostic.kind,
-            DiagnosticKind::TopLevelStatementsInSeveralUnits
-                | DiagnosticKind::TopLevelStatementsNeedExecutable
-        ) {
-            unit.insert(0, diagnostic);
-        } else {
-            unit.push(diagnostic);
+        if let Some(unit) = per_unit.get_mut(index) {
+            unit.insert(places[index], diagnostic);
+            places[index] += 1;
         }
     }
 }
@@ -7859,14 +7804,6 @@ fn written_as_task_of_t(ty: &lamella_syntax::ast::TypeRef) -> bool {
     &*last.name == "Task"
         && last.arguments.len() == 1
         && qualifiers.iter().all(|part| part.arguments.is_empty())
-}
-
-fn validate_async_entry_points(
-    model: &Model,
-    units: &[CompilationUnit],
-    target: OutputKind,
-) -> Option<Vec<(usize, Diagnostic)>> {
-    async_entry::entry_reports(model, units, target)
 }
 
 fn validate_async_modifiers(binder: &mut Binder, declaration: &TypeDecl) {
@@ -15108,7 +15045,7 @@ mod tests {
         );
         assert_eq!(
             sorted_codes("class A { static void Main() {} static void Main(int x) {} }"),
-            []
+            [28]
         );
         assert_eq!(
             sorted_codes("class A { void Main() {} } class B { static void Main() {} }"),
@@ -15152,12 +15089,12 @@ mod tests {
         assert_eq!(codes(none, OutputKind::Inferred), []);
         assert_eq!(codes(two, OutputKind::Inferred), [17]);
 
-        assert_eq!(codes("class P<T> { static void Main() {} }", OutputKind::Executable), [5001]);
+        assert_eq!(codes("class P<T> { static void Main() {} }", OutputKind::Executable), [402, 5001]);
         assert_eq!(
             codes("class O<T> { class I { static void Main() {} } }", OutputKind::Executable),
-            [5001]
+            [402, 5001]
         );
-        assert_eq!(codes("class P { static void Main<T>() {} }", OutputKind::Executable), [5001]);
+        assert_eq!(codes("class P { static void Main<T>() {} }", OutputKind::Executable), [402, 5001]);
         assert_eq!(
             codes("class O { class I { static void Main() {} } }", OutputKind::Executable),
             []
@@ -15167,7 +15104,7 @@ mod tests {
                 "class G<T> { static void Main() {} } class P { static void Main() {} }",
                 OutputKind::Executable
             ),
-            []
+            [402]
         );
     }
 

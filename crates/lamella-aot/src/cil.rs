@@ -1,5 +1,8 @@
 //! Lowering CIL method bodies to the middle IR by abstract interpretation.
 
+pub(crate) mod filters;
+pub use filters::ExceptionTests;
+
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -201,6 +204,8 @@ pub enum CilError {
     Unsupported(Opcode),
     /// A `call` target token could not be resolved (no [`CallResolver`] mapping).
     UnresolvedCall,
+    /// The operand names the member even though no call target could be bound.
+    UnresolvedCallTo(alloc::string::String),
     /// A control-flow shape this lowering does not handle yet, named by [`ControlFlowGap`].
     ///
     /// The reason is part of the error because these shapes have nothing in common but the
@@ -381,6 +386,7 @@ impl core::fmt::Display for CilError {
     /// other error by its name and contents.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            CilError::UnresolvedCallTo(name) => write!(f, "could not resolve the call to {name}"),
             CilError::UnsupportedControlFlow(gap) => write!(f, "{gap}"),
             CilError::UnalignedValue(value) => write!(
                 f,
@@ -392,6 +398,7 @@ impl core::fmt::Display for CilError {
 }
 
 /// What a `call`'s target is, recovered from its metadata token by a [`CallResolver`].
+#[derive(Clone)]
 pub enum CallTarget {
     /// A method within this program, by function index -- lowered to a direct call.
     Internal(u32),
@@ -478,6 +485,12 @@ const PINVOKE_FRAME_END: &str = "lamella_pinvoke_frame_end";
 /// implementation (over `lamella-metadata`) lives in the caller, so CIL->MIR lowering
 /// needs no metadata of its own and stays testable against a mock.
 pub trait CallResolver {
+    /// Native links with two-pass exception handling supply the table
+    /// in which the outlined tests are assigned function indices.
+    fn exception_tests(&self) -> Option<&ExceptionTests> {
+        None
+    }
+
     /// A direct call to ValueType.Equals takes a boxed receiver, as a method of a class does
     /// (ECMA-335 6th ed II.13.3).
     fn calls_value_type_equals(&self, _operand: &Operand) -> bool {
@@ -487,6 +500,11 @@ pub trait CallResolver {
     /// Resolves a `call`'s operand (its metadata token) to a [`CallInfo`], or `None` if
     /// the target is unknown or unsupported.
     fn resolve(&self, operand: &Operand) -> Option<CallInfo>;
+
+    /// The member as written in the caller's metadata, for a failed lookup.
+    fn call_name(&self, _operand: &Operand) -> Option<alloc::string::String> {
+        None
+    }
 
     /// Resolves the operand of a `call` to a virtual method that [`resolve`](Self::resolve) has no answer for, because no table
     /// holds what overrides the method. A `call` runs the method itself (ECMA-335 6th ed III.3.19, call - call a method), so it can
@@ -509,6 +527,11 @@ pub trait CallResolver {
     /// value type's layout. Defaults to `None`.
     fn field_offset(&self, _operand: &Operand) -> Option<u32> {
         None
+    }
+
+    /// Whether this store sets Thread.IsBackground.
+    fn is_thread_background(&self, _operand: &Operand) -> bool {
+        false
     }
 
     /// The MIR type of a field (an `ldfld` operand token), so the lowering types the loaded
@@ -642,9 +665,7 @@ pub trait CallResolver {
         false
     }
 
-    /// Which [`StringCtorForm`] a `newobj` names, or `None` for any other constructor. Both forms
-    /// lower to the string-alloc seam rather than to an allocation plus a bodyless stub. Defaults to
-    /// `None`.
+    /// Which [`StringCtorForm`] a `newobj` names, or `None` for any other constructor.
     fn newobj_string_ctor(&self, _operand: &Operand) -> Option<StringCtorForm> {
         None
     }
@@ -885,8 +906,19 @@ pub trait CallResolver {
         None
     }
 
+    /// An array literal also needs the descriptor of every inner array.
+    fn runtime_array_type(&self, _operand: &Operand) -> Option<Box<(u32, ArrayElement)>> {
+        None
+    }
+
     /// The interface table tag for a type test. A methodless interface has a membership entry.
     fn cast_interface_tag(&self, _operand: &Operand) -> Option<u32> {
+        None
+    }
+
+    /// For a generic collection interface, the vector type that also satisfies it
+    /// (ECMA-335 I.8.9.1). Ordinary implementations still use their interface table.
+    fn vector_interface_test(&self, _operand: &Operand) -> Option<ArrayCastTest> {
         None
     }
 
@@ -1049,6 +1081,12 @@ pub trait CallResolver {
         None
     }
 
+    /// Whether the vector helper or the array descriptor supplies this method.
+    /// A resolver without a descriptor leaves the call unchecked.
+    fn array_implements(&self, _tag: u32) -> bool {
+        true
+    }
+
     /// Where a `constrained. T` prefix names a value type that ITSELF provides the method the
     /// following `callvirt` names, the implementation to call -- directly, on the byref receiver,
     /// with no box (ECMA-335 4th ed, III.2.1's first case).
@@ -1086,20 +1124,12 @@ pub trait CallResolver {
     }
 }
 
-/// Which `System.String` constructor a `newobj` names, among the forms that build a string from a
-/// `char[]`. Both are `[RuntimeProvided]` with an EMPTY body, so the ordinary constructor path
-/// allocates a fixed-size object and calls a stub that writes nothing -- the string's code units are
-/// never copied and its length word is whatever the allocator left. `String.Copy` and both of
-/// `Convert`'s base64 readers are built on this constructor, so the wrong answer reaches a caller
-/// that never mentions a constructor.
-///
-/// The runtime cannot supply it as a body, which is why the stub was empty rather than merely
-/// unimplemented: a `String` is variable-length, so its size is not known until the arguments are,
-/// and `newobj` allocates BEFORE the constructor runs. The lowering therefore treats these two as
-/// FACTORIES and calls the string-alloc seam directly, exactly as it already special-cases the
-/// bodyless `Delegate(object, native int)` constructor.
+/// These constructors produce a variable-length string at the `newobj` instruction
+/// (ECMA-335 III.4.21). The constructor arguments determine the allocation size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringCtorForm {
+    /// `String(char c, int count)` repeats a UTF-16 code unit.
+    Repeat,
     /// `String(char[] value)` -- every code unit in the array.
     WholeArray,
     /// `String(char[] value, int startIndex, int length)` -- a window of it.
@@ -1108,6 +1138,7 @@ pub enum StringCtorForm {
 
 /// The layout of a reference type a `newobj` allocates: its identity ([`TypeHandle`]), payload
 /// size in bytes, and the byte offsets of its reference fields within the payload (the GC map).
+#[derive(Clone)]
 pub struct ReferenceLayout {
     /// The reference type's identity, for the emitted TypeDesc.
     pub handle: TypeHandle,
@@ -1169,6 +1200,11 @@ pub enum ClosedCastTarget {
     /// The closed type is named by this token in the lowering assembly's own tables, so every cast
     /// question is asked of it exactly as if the body had written the type out.
     Token(lamella_token::Token),
+    /// A class in the caller's assembly. The generic body sees only the
+    /// library's subclasses, so follow the object's base classes instead.
+    Chain(TypeHandle),
+    /// A non-generic interface supplied by the caller.
+    Interface(u32),
     /// The closed type accepts exactly these descriptors. `System.String` is sealed, and a
     /// signature spells it with a byte rather than a row, so it has no token to ask.
     Exactly(Vec<TypeHandle>),
@@ -1217,9 +1253,17 @@ pub enum ArrayElementTest {
     /// A REFERENCE element: the object's `element_desc@16` must reach this descriptor by the
     /// base-pointer chain -- the same walk `castclass` uses on an object, run one level in.
     Chain(TypeHandle),
-    /// An INTERFACE element: the object's element must be that interface, which its
-    /// `cast_class@20` word says, or `element_desc@16` must carry this tag in its itable.
-    Interface(u32),
+    /// An interface element accepts the interface itself, an implementation
+    /// with this tag, or a compatible vector (ECMA-335 6th ed I.8.7.1).
+    Interface {
+        /// The identifier of the closed interface.
+        tag: u32,
+        /// The rank and element test when a vector supplies the interface.
+        vector: Option<Box<ArrayCastTest>>,
+    },
+    /// A nullable array stores the complete `Nullable<T>` value. Its element
+    /// descriptor must match, even if two underlying types have the same size.
+    Nullable(TypeHandle),
     /// A STRUCT element, whose only partner is itself: the object's element must be a struct, and
     /// `element_desc@16` must be this descriptor. An emitter that had no size for the element leaves
     /// that edge absent, and then the kind answers alone, so a valid cast is never refused.
@@ -1432,13 +1476,31 @@ fn lower_with_source(
     narrowing: Narrowing<'_>,
     kind: crate::BuildKind,
 ) -> Result<(Function, CilSourceMap), CilError> {
+    lower_body(body, resolver, arg_types, local_types, returns, narrowing, kind, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_body(
+    body: &MethodBodyImage,
+    resolver: &dyn CallResolver,
+    arg_types: &[MirType],
+    local_types: &[MirType],
+    returns: Returns,
+    narrowing: Narrowing<'_>,
+    kind: crate::BuildKind,
+    callback: Option<&filters::Captures>,
+) -> Result<(Function, CilSourceMap), CilError> {
     let code = &body.code;
-    // The filter decides whether to enter the handler (ECMA-335 1st ed III.3.34,
-    // endfilter - end filter clause of SEH). Refuse it before building ordinary
-    // control flow, which has no edge for that decision.
-    if body.handlers.iter().any(|clause| matches!(clause.kind, EhKind::Filter { .. })) {
+    let tests = resolver.exception_tests().filter(|_| !body.handlers.is_empty());
+    if tests.is_none() && body.handlers.iter().any(|clause| matches!(clause.kind, EhKind::Filter { .. })) {
         return Err(CilError::UnsupportedControlFlow(ControlFlowGap::ExceptionFilter));
     }
+    let shared = if tests.is_some() {
+        filters::Captures::scan(body, arg_types, local_types)?
+    } else {
+        filters::Captures::default()
+    };
+    let captures = callback.unwrap_or(&shared);
     if let Some(value) = resolver.unaligned_value(body) {
         return Err(CilError::UnalignedValue(value));
     }
@@ -1466,6 +1528,7 @@ fn lower_with_source(
         &|op| resolver.array_length_read(op),
         &|op| resolver.type_operand_mir(op) == Some(MirType::ObjectRef),
         &widths,
+        callback.is_some(),
     );
     let mut preds = control_flow::predecessors(code, &blocks);
     let reachable = {
@@ -1474,9 +1537,6 @@ fn lower_with_source(
         let mut work: Vec<usize> = alloc::vec![0];
         for clause in body.handlers.iter() {
             work.extend(block_at(clause.handler_range.start as usize));
-            if let EhKind::Filter { filter_start } = clause.kind {
-                work.extend(block_at(filter_start as usize));
-            }
         }
         while let Some(b) = work.pop() {
             if b >= live.len() || live[b] {
@@ -1500,6 +1560,8 @@ fn lower_with_source(
     let described_locals = local_types.len().max(local_count);
     let arg_count = used_args.max(arg_types.len());
 
+    // A filter needs an address shared with its owner. It uses a traced reference cell instead
+    // of the ordinary promotion described below.
     let mut arg_written = alloc::vec![false; arg_count];
     let mut arg_addr_taken = alloc::vec![false; arg_count];
     for inst in code.iter() {
@@ -1516,11 +1578,26 @@ fn lower_with_source(
     let mut promoted_types: Vec<MirType> = Vec::new();
     for n in 0..arg_count {
         if arg_written[n]
+            && captures.arg(n).is_none()
             && !arg_addr_taken[n]
             && matches!(arg_types.get(n), Some(MirType::ObjectRef))
         {
             promoted_arg[n] = Some(local_count + promoted_types.len());
             promoted_types.push(MirType::ObjectRef);
+        }
+    }
+    let mut arg_addr_used = alloc::vec![false; arg_count];
+    for &(start, end) in blocks.iter() {
+        for at in start..end {
+            let (Opcode::Ldarga | Opcode::LdargaS, Operand::Variable(n)) = (code[at].opcode, &code[at].operand) else {
+                continue;
+            };
+            let n = usize::from(*n);
+            arg_addr_used[n] |= match arg_types.get(n) {
+                Some(MirType::ObjectRef) => arg_written[n] || !only_receives_a_call(code, at, end, resolver),
+                Some(MirType::ValueType { .. }) => !only_reads_a_field(&code[at + 1..end]),
+                _ => false,
+            };
         }
     }
 
@@ -1531,11 +1608,18 @@ fn lower_with_source(
         }
     }
 
+    // The outlined filter reads and writes its owner's storage.
+    for (n, home) in mem_elem.iter_mut().enumerate() {
+        if captures.local(n).is_some() {
+            *home = Some(local_types[n]);
+        }
+    }
     // A branch to the first instruction must skip the initialization of local and
     // argument storage. The empty entry block falls through to the loop header.
     if preds.first().is_some_and(|incoming| {
         !incoming.is_empty()
             && (incoming.len() > 1
+                || tests.is_some()
                 || arg_written.contains(&true)
                 || arg_addr_taken.contains(&true)
                 || mem_elem.iter().any(Option::is_some))
@@ -1555,7 +1639,7 @@ fn lower_with_source(
         .collect();
     let keeps_passing: Vec<bool> = finally_clauses
         .iter()
-        .map(|clause| handler_keeps_the_passing_exception(code, clause, &body.handlers, resolver))
+        .map(|clause| tests.is_some() || handler_keeps_the_passing_exception(code, clause, &body.handlers, resolver))
         .collect();
     for (clause, _) in finally_clauses.iter().zip(&keeps_passing).filter(|&(_, &keeps)| keeps) {
         let handler = clause.handler_range.start as usize..clause.handler_range.end as usize;
@@ -1575,21 +1659,7 @@ fn lower_with_source(
 
     let mut cell_types: Vec<MirType> = (0..local_count)
         .map(|n| match mem_elem[n] {
-            Some(ty @ MirType::ValueType { .. }) => ty,
-            Some(elem) => MirType::ValueType {
-                handle: if elem == MirType::ObjectRef {
-                    crate::stackmaps::REF_CELL_HANDLE
-                } else {
-                    lamella_ir::TypeHandle(0)
-                },
-                refs: if elem == MirType::ObjectRef {
-                    lamella_ir::RefWords::at_word(0)
-                } else {
-                    lamella_ir::RefWords::NONE
-                },
-                size: elem.stack_slot_bytes(),
-                align: 4,
-            },
+            Some(elem) => cell_type(elem),
             None => local_types.get(n).copied().unwrap_or(MirType::I32),
         })
         .collect();
@@ -1628,7 +1698,7 @@ fn lower_with_source(
     let catch_clauses: Vec<&EhClause> = body
         .handlers
         .iter()
-        .filter(|clause| matches!(clause.kind, EhKind::Catch(_)))
+        .filter(|clause| matches!(clause.kind, EhKind::Catch(_) | EhKind::Filter { .. }))
         .collect();
     let rethrow_owner = |i: usize| -> Option<usize> {
         catch_clauses
@@ -1668,6 +1738,7 @@ fn lower_with_source(
         rethrow_slots[owner] = Some((tag_slot, payload_slot));
     }
     let local_count = local_count + rethrow_slot_count;
+    let declared_locals = local_types;
     let local_types: &[MirType] = &cell_types;
     let carried_locals: Vec<usize> = (0..local_count)
         .filter(|&slot| mem_elem[slot].is_none())
@@ -1682,22 +1753,29 @@ fn lower_with_source(
         ) = (inst.opcode, &inst.operand)
         {
             if let Some(slot) = mem_arg.get_mut(*n as usize) {
-                *slot = arg_types.get(*n as usize).copied().filter(|t| {
-                    is_cell_backable(*t) || (matches!(t, MirType::ValueType { .. }) && arg_written[*n as usize])
+                *slot = arg_types.get(*n as usize).copied().filter(|t| match t {
+                    MirType::ValueType { .. } => arg_written[*n as usize],
+                    MirType::ObjectRef => arg_addr_used[*n as usize],
+                    t => is_cell_backable(*t),
                 });
             }
         }
     }
 
+    for (n, home) in mem_arg.iter_mut().enumerate() {
+        if captures.arg(n).is_some() {
+            *home = Some(arg_types[n]);
+        }
+    }
     let is_merge = |b: usize| preds.get(b).is_some_and(|p| p.len() > 1);
 
-    let handler_block_of_clause: Vec<usize> = catch_clauses
+    let mut handler_block_of_clause: Vec<CatchTarget> = catch_clauses
         .iter()
-        .map(|clause| {
-            blocks
-                .iter()
+        .map(|clause| CatchTarget {
+            block: blocks.iter()
                 .position(|&(start, end)| start < end && start == clause.handler_range.start as usize)
-                .unwrap_or(0)
+                .unwrap_or(0),
+            record: None,
         })
         .collect();
     let handler_clause: Vec<Option<usize>> = blocks
@@ -1790,7 +1868,7 @@ fn lower_with_source(
                 return None;
             }
             let kind = trap_kind_at(code, start, widths[start], resolver);
-            if throw_clauses[b].is_empty()
+            if callback.is_none() && throw_clauses[b].is_empty()
                 && finally_protect[b].is_none()
                 && !kind
                     .as_ref()
@@ -1804,6 +1882,8 @@ fn lower_with_source(
 
     let mut value_types: Vec<MirType> = Vec::new();
     let mut strings: Vec<(ValueId, Box<[u16]>)> = Vec::new();
+    // Value identities survive the block boundaries at allocation and call checks.
+    let mut arrays = Vec::new();
     let args: Vec<ValueId> = (0..arg_count)
         .map(|i| {
             new_value(
@@ -1822,7 +1902,14 @@ fn lower_with_source(
     let local_homes: Vec<Option<ValueId>> = mem_elem
         .iter()
         .enumerate()
-        .map(|(slot, elem)| elem.map(|_| new_value(&mut value_types, local_types[slot])))
+        .map(|(slot, elem)| elem.map(|_| {
+            let ty = if callback.is_some() && captures.local(slot).is_some() {
+                MirType::NativeInt
+            } else {
+                local_types[slot]
+            };
+            new_value(&mut value_types, ty)
+        }))
         .collect();
     let locals_from_params = |params: &[ValueId]| {
         let mut locals = local_homes.clone();
@@ -1835,7 +1922,7 @@ fn lower_with_source(
     let mut block_params: Vec<Vec<ValueId>> = Vec::with_capacity(blocks.len());
     for (b, handler) in handler_clause.iter().enumerate() {
         let params = if b == 0 {
-            args.clone()
+            if callback.is_some() { filters::entry(&mut value_types) } else { args.clone() }
         } else if handler.is_some() || takes_local_params(b) {
             let mut params: Vec<_> = carried_locals
                 .iter()
@@ -1862,6 +1949,7 @@ fn lower_with_source(
     let mut split_source: Vec<(Vec<u32>, Vec<(u32, u16, Option<ValueId>)>)> = Vec::new();
     let mut propagate_fixups: Vec<usize> = Vec::new();
     let mut passing: Vec<Option<PassingException>> = alloc::vec![None; finally_clauses.len()];
+    let mut frame: Option<filters::Frame> = None;
     // Limit the space fixed buffers can add to a native frame. Larger requests take
     // the checked local memory pool even when their sizes are known at build time.
     let mut fixed_buffer_budget = 256u32;
@@ -1930,6 +2018,8 @@ fn lower_with_source(
             handler_clause[b].and(block_params[b].get(carried_locals.len()).copied());
         if let Some(exception) = current_exception {
             stack.push(exception);
+        } else if callback.is_some() && b == 0 {
+            stack.push(block_params[0][1]);
         }
         // Only a flat image needs to limit uses of a temporary catch object.
         let catch_binding_layout = match handler_clause[b].filter(|_| !exception_objects)
@@ -1990,11 +2080,18 @@ fn lower_with_source(
         }
         let mut insts: Vec<(ValueId, Inst)> = Vec::new();
         let mut il_index: Vec<u32> = Vec::new();
+        if handler_clause[b].is_some() && let Some(frame) = &frame {
+            frame.clear(&mut value_types, &mut insts);
+            il_index.resize(insts.len(), byte_offsets[start]);
+        }
         let input = handler_clause[b].map(|c| (catch_inputs[c], catch_clauses[c]));
         let (caught, accepts_reserve) = match input {
             Some((CatchInput::Object, clause)) => {
-                let EhKind::Catch(token) = clause.kind else { return Err(CilError::UnmatchableCatchType) };
-                let accepts_reserve = catches_exhaustion(resolver, &Operand::Token(token));
+                let accepts_reserve = match clause.kind {
+                    EhKind::Catch(token) => catches_exhaustion(resolver, &Operand::Token(token)),
+                    EhKind::Filter { .. } => true,
+                    _ => return Err(CilError::UnmatchableCatchType),
+                };
                 let payload = load_exception_word(
                     G_EXCEPTION_MESSAGE_OFFSET, MirType::ObjectRef, &mut value_types, &mut insts,
                 );
@@ -2030,7 +2127,18 @@ fn lower_with_source(
             }
         }
         if let Some(clause) = finally_handler[b].filter(|&clause| keeps_passing[clause]) {
-            passing[clause] = Some(PassingException::take(with_payload, &mut value_types, &mut insts));
+            let choice = frame.as_ref().map(|frame| {
+                // A nested try can start at the first instruction of this
+                // cleanup. Only catches surrounding the protected region
+                // can handle the exception that brought us here.
+                let first = filters::first(
+                    &catch_clauses, &handler_block_of_clause, finally_clauses[clause].try_range,
+                );
+                frame.suspend(first, &mut value_types, &mut insts)
+            });
+            let mut saved = PassingException::take(with_payload, &mut value_types, &mut insts);
+            saved.choice = choice;
+            passing[clause] = Some(saved);
             il_index.resize(insts.len(), byte_offsets[start]);
         }
         // These saves belong to the innermost handler that owns the rethrow.
@@ -2088,16 +2196,13 @@ fn lower_with_source(
         if b == 0 {
             for n in 0..arg_count {
                 let Some(elem) = mem_arg[n] else { continue };
-                let cell_type = match elem {
-                    MirType::ValueType { .. } => elem,
-                    _ => MirType::ValueType {
-                        handle: TypeHandle(0),
-                        size: elem.stack_slot_bytes(),
-                        refs: lamella_ir::RefWords::NONE,
-                        align: 4,
-                    },
-                };
-                let cell = new_value(&mut value_types, cell_type);
+                if callback.is_some() && let Some(offset) = captures.arg(n) {
+                    let cell = new_value(&mut value_types, MirType::NativeInt);
+                    insts.push((cell, Inst::FieldLoad { base: block_params[0][0], offset }));
+                    arg_cells[n] = Some(cell);
+                    continue;
+                }
+                let cell = new_value(&mut value_types, cell_type(elem));
                 insts.push((cell, Inst::InitStruct));
                 let placeholder = new_value(&mut value_types, MirType::I32);
                 insts.push((
@@ -2112,15 +2217,36 @@ fn lower_with_source(
             }
             for (slot, &home) in local_homes.iter().enumerate() {
                 if let Some(home) = home {
-                    insts.push((home, Inst::InitStruct));
+                    let init = match captures.local(slot).filter(|_| callback.is_some()) {
+                        Some(offset) => Inst::FieldLoad { base: block_params[0][0], offset },
+                        None => Inst::InitStruct,
+                    };
+                    insts.push((home, init));
                     locals[slot] = Some(home);
                 }
+            }
+            if let Some(table) = tests {
+                frame = Some(filters::Frame::create(
+                    table, body, &catch_clauses, &mut handler_block_of_clause, resolver, arg_types,
+                    declared_locals, narrowing, captures, &arg_cells, &local_homes,
+                    &mut value_types, &mut insts,
+                )?);
             }
             while il_index.len() < insts.len() {
                 il_index.push(byte_offsets[start]);
             }
         }
 
+        let active = frame.as_ref().and_then(|_| {
+            filters::first(
+                &catch_clauses, &handler_block_of_clause,
+                lamella_cil::InstructionRange { start: start as u32, end: end as u32 },
+            )
+        });
+        // Check the first instruction using the operands on the entry stack.
+        // In a catch (T e), csc can put unbox.any here. The check that obtained
+        // the exception object may already have ended the entry block. Close
+        // its continuation in that case so later blocks keep their indices.
         if let Some(kind) = trap_access[b].clone() {
             let operand_types = trap_operand_types(code, start, widths[start], resolver);
             let first = stack
@@ -2167,13 +2293,11 @@ fn lower_with_source(
             while il_index.len() < insts.len() {
                 il_index.push(byte_offsets[start]);
             }
-            mir_blocks.push(BasicBlock {
-                params: block_params[b].clone(),
-                insts: core::mem::take(&mut insts),
-                terminator: Some(check),
-            });
-            source_map.push((core::mem::take(&mut il_index), segment_changes.clone()));
-            segment = Some(continuation);
+            close_segment_at_check(
+                check, continuation, &mut segment, &block_params[b], &locals, &known_local,
+                &mut insts, &mut il_index, &mut prev_locals, &mut segment_changes,
+                &mut mir_blocks, &mut source_map, &mut split_blocks, &mut split_source,
+            );
         }
 
         // An initializer and the operation it guards can each throw. Both
@@ -2413,7 +2537,13 @@ fn lower_with_source(
                     &mut insts,
                 )?;
             }
-            if is_last && inst.opcode == Opcode::Ret {
+            if is_last && inst.opcode == Opcode::Endfilter && callback.is_some() {
+                let answer = stack.pop().ok_or(CilError::StackUnderflow)?;
+                if !stack.is_empty() || value_types[answer.index()] != MirType::I32 {
+                    return Err(CilError::UnsupportedControlFlow(ControlFlowGap::ExceptionFilter));
+                }
+                terminator = Some(Terminator::Return(Some(answer)));
+            } else if is_last && inst.opcode == Opcode::Ret {
                 terminator = Some(Terminator::Return(stack.pop()));
             } else if is_last && matches!(inst.opcode, Opcode::Throw | Opcode::Rethrow) {
                 let thrown = if inst.opcode == Opcode::Rethrow {
@@ -2657,6 +2787,7 @@ fn lower_with_source(
                     &mut pending_throw,
                     i > start && control_flow::pushes_i4_constant(code[i - 1].opcode),
                     (inst.opcode == Opcode::Call).then(|| array_of_constant_size(code, i, resolver)).flatten(),
+                    argument_load_slot(inst).is_some_and(|n| arg_addr_used[n]) && !taken_at_once(code, i, resolver),
                     &mut value_types,
                     &mut stack,
                     &mut locals,
@@ -2679,11 +2810,23 @@ fn lower_with_source(
             // its constructor call or payload copy (ECMA-335 6th ed III.4.20 and III.4.21). A
             // nullable box allocates only when present (III.4.1).
             let emitted = nullable_box.map_or(&insts[before..], |p| &split_blocks[p].insts[..]);
+            // An implicit conversion from a vector to a collection interface can omit
+            // castclass (ECMA-335 I.8.9.1). The dispatch still requires a method body.
+            if let Some((_, Inst::CallInterface { tag, args, .. })) = emitted.last()
+                && args.first().is_some_and(|value| arrays.contains(value))
+                && !resolver.array_implements(*tag)
+            {
+                let name = resolver.call_name(&inst.operand).ok_or(CilError::UnresolvedCall)?;
+                return Err(CilError::UnresolvedCallTo(alloc::format!("{name} on System.Array")));
+            }
             if let Some(offset) = emitted.iter().position(|(_, inst)| inst.is_heap_allocation()) {
                 let (object, allocation) = &emitted[offset];
                 let object = *object;
                 let dims: Vec<ValueId> = match allocation {
-                    Inst::AllocArray { .. } => array_length.into_iter().collect(),
+                    Inst::AllocArray { .. } => {
+                        arrays.push(object);
+                        array_length.into_iter().collect()
+                    }
                     Inst::AllocArray2D { dim0, dim1, .. } => vec![*dim0, *dim1],
                     Inst::AllocArrayMD { dims, .. } => dims.to_vec(),
                     _ => Vec::new(),
@@ -2782,6 +2925,11 @@ fn lower_with_source(
                         *made = true;
                     }
                 }
+            }
+            if let (Some(frame), Some(first)) = (&frame, active)
+                && insts[before..].iter().any(|(_, inst)| may_leave_exception(inst))
+            {
+                frame.protect_call(first, before, &mut value_types, &mut insts);
             }
             for _ in before..insts.len() {
                 il_index.push(byte_offsets[i]);
@@ -2992,9 +3140,7 @@ fn lower_with_source(
     };
 
     let function = Function {
-        params: (0..arg_count)
-            .map(|i| arg_types.get(i).copied().unwrap_or(MirType::I32))
-            .collect(),
+        params: block_params[0].iter().map(|id| value_types[id.index()]).collect(),
         ret,
         value_types,
         entry: BlockId(0),
@@ -4223,8 +4369,8 @@ impl AddrOf {
 /// Whether a primitive local of this type is memory-backed as a one-cell value type when its address
 /// is taken: the scalar numeric and native-integer types. A value type already carries its own address
 /// (its slot is the instance), and an object reference / managed pointer / tagged value is a collector
-/// root whose address-taking needs GC-map support, so those are excluded (an address-taken one stays on
-/// the deferred path).
+/// root whose address-taking needs GC-map support, so those are excluded. An object reference whose address is needed has
+/// a cell that the collector traces ([`cell_type`]).
 fn is_cell_backable(ty: MirType) -> bool {
     matches!(
         ty,
@@ -4232,11 +4378,34 @@ fn is_cell_backable(ty: MirType) -> bool {
     )
 }
 
+/// The type of the cell that holds a local or an argument in memory: a structure's own type, or one slot for any other
+/// value. The collector traces the slot of a reference.
+fn cell_type(held: MirType) -> MirType {
+    match held {
+        MirType::ValueType { .. } => held,
+        MirType::ObjectRef => MirType::ValueType {
+            handle: crate::stackmaps::REF_CELL_HANDLE,
+            size: held.stack_slot_bytes(),
+            refs: lamella_ir::RefWords::at_word(0),
+            align: 4,
+        },
+        _ => MirType::ValueType {
+            handle: TypeHandle(0),
+            size: held.stack_slot_bytes(),
+            refs: lamella_ir::RefWords::NONE,
+            align: 4,
+        },
+    }
+}
+
 /// Resolves a pending address source to the MIR value it points at, allocating an
 /// uninitialized struct local's zeroed slot on demand: `Point a; a.X = 1;` (definite
 /// assignment, no `initobj`) writes through `&a` before `a` is ever stored, and an in-place
 /// `new A(...)` constructs into one. Arguments are always defined on entry, so the fill-in
 /// is locals-only.
+///
+/// The value of a structure is its storage. An argument of any other type is refused here: one whose address is needed has a
+/// cell, and the address of that cell is never pending.
 fn addr_base(
     source: AddrOf,
     locals: &mut [Option<ValueId>],
@@ -4246,6 +4415,9 @@ fn addr_base(
     insts: &mut Vec<(ValueId, Inst)>,
 ) -> Result<ValueId, CilError> {
     if let Some(base) = source.value(locals, args) {
+        if matches!(source, AddrOf::Arg(_)) && !matches!(value_types[base.index()], MirType::ValueType { .. }) {
+            return Err(CilError::Unsupported(Opcode::Ldarga));
+        }
         return Ok(base);
     }
     let AddrOf::Local(n) = source else {
@@ -4389,6 +4561,7 @@ fn apply_value_op(
     pending_throw: &mut Option<ThrowOperand>,
     after_a_constant: bool,
     filled: Option<(u32, u32)>,
+    copies_argument: bool,
     value_types: &mut Vec<MirType>,
     stack: &mut Vec<ValueId>,
     locals: &mut [Option<ValueId>],
@@ -4414,15 +4587,15 @@ fn apply_value_op(
             }
             *pending_constrained = Some(inst.operand.clone());
         }
-        Opcode::Ldarg0 => read_arg(arg_cells, promoted_arg, value_types, args, locals, stack, insts, 0)?,
-        Opcode::Ldarg1 => read_arg(arg_cells, promoted_arg, value_types, args, locals, stack, insts, 1)?,
-        Opcode::Ldarg2 => read_arg(arg_cells, promoted_arg, value_types, args, locals, stack, insts, 2)?,
-        Opcode::Ldarg3 => read_arg(arg_cells, promoted_arg, value_types, args, locals, stack, insts, 3)?,
+        Opcode::Ldarg0 => read_arg(arg_cells, promoted_arg, copies_argument, value_types, args, locals, stack, insts, 0)?,
+        Opcode::Ldarg1 => read_arg(arg_cells, promoted_arg, copies_argument, value_types, args, locals, stack, insts, 1)?,
+        Opcode::Ldarg2 => read_arg(arg_cells, promoted_arg, copies_argument, value_types, args, locals, stack, insts, 2)?,
+        Opcode::Ldarg3 => read_arg(arg_cells, promoted_arg, copies_argument, value_types, args, locals, stack, insts, 3)?,
         Opcode::LdargS | Opcode::Ldarg => {
             let Operand::Variable(n) = &inst.operand else {
                 return Err(CilError::BadOperand);
             };
-            read_arg(arg_cells, promoted_arg, value_types, args, locals, stack, insts, *n as usize)?;
+            read_arg(arg_cells, promoted_arg, copies_argument, value_types, args, locals, stack, insts, *n as usize)?;
         }
         Opcode::StargS | Opcode::Starg => {
             let Operand::Variable(n) = &inst.operand else {
@@ -4587,7 +4760,7 @@ fn apply_value_op(
         Opcode::Ldftn => {
             let info = resolver
                 .resolve(&inst.operand)
-                .ok_or(CilError::UnresolvedCall)?;
+                .ok_or_else(|| unresolved_call(resolver, &inst.operand))?;
             let CallTarget::Internal(func) = info.target else {
                 return Err(CilError::UnresolvedCall);
             };
@@ -4612,7 +4785,7 @@ fn apply_value_op(
             } else {
                 let info = resolver
                     .resolve(&inst.operand)
-                    .ok_or(CilError::UnresolvedCall)?;
+                    .ok_or_else(|| unresolved_call(resolver, &inst.operand))?;
                 let CallTarget::Internal(func) = info.target else {
                     return Err(CilError::UnresolvedCall);
                 };
@@ -4668,6 +4841,12 @@ fn apply_value_op(
             push_const(value_types, stack, insts, i64::from(size));
         }
         Opcode::Ldtoken => {
+            if let Some(array) = resolver.runtime_array_type(&inst.operand) {
+                let result = emit_array_components(Some(&array), value_types, insts)
+                    .ok_or(CilError::Unsupported(inst.opcode))?;
+                stack.push(result);
+                return Ok(());
+            }
             let handle = match resolver.field_data(&inst.operand) {
                 Some(bytes) => Inst::DataAddr { bytes },
                 None => Inst::TypeDescAddr {
@@ -5226,7 +5405,7 @@ fn apply_value_op(
             let direct = constrained_direct.is_some();
             let info = match constrained_direct {
                 Some(info) => info,
-                None => called(resolver, inst).ok_or(CilError::UnresolvedCall)?,
+                None => called(resolver, inst).ok_or_else(|| unresolved_call(resolver, &inst.operand))?,
             };
             if matches!(info.target, CallTarget::Intrinsic(Intrinsic::IntToString)) {
                 let receiver = take_recorded_operand(
@@ -5592,18 +5771,17 @@ fn apply_value_op(
             }
         }
         Opcode::Initobj => {
-            let target = match direct_address {
+            let without_a_cell = match direct_address {
+                Some(PendingAddr { source: AddrOf::Local(slot), offset: 0, .. })
+                    if mem_elem.get(slot).copied().flatten().is_none() =>
+                {
+                    Some(slot)
+                }
                 // Clear the addressed bytes in place (ECMA-335 6th ed III.4.5). A field at offset
-                // zero can be smaller than the enclosing local.
-                Some(
-                    field @ PendingAddr {
-                        source: AddrOf::Local(slot),
-                        offset,
-                        ..
-                    },
-                ) if offset != 0 || mem_elem.get(slot).copied().flatten().is_some() => {
+                // zero can be smaller than the enclosing local. An argument is cleared in the storage it has.
+                Some(held) => {
                     materialize_pending(
-                        field,
+                        held,
                         stack,
                         locals,
                         local_types,
@@ -5613,13 +5791,10 @@ fn apply_value_op(
                     )?;
                     None
                 }
-                target => target,
+                None => None,
             };
-            match target {
-                Some(PendingAddr {
-                    source: AddrOf::Local(n),
-                    ..
-                }) => {
+            match without_a_cell {
+                Some(n) => {
                     let (handle, size, refs, align) = match resolver.type_operand_mir(&inst.operand) {
                         Some(MirType::ValueType { handle, size, refs, align }) => (handle, size, refs, align),
                         _ => {
@@ -5674,7 +5849,6 @@ fn apply_value_op(
                         },
                     ));
                 }
-                Some(_) => return Err(CilError::BadOperand),
             }
         }
         Opcode::Ldfld => {
@@ -5737,6 +5911,16 @@ fn apply_value_op(
                         value,
                     },
                 )),
+            }
+            // The managed setter rejects stopped threads before this store.
+            // A live worker's flag also determines when the process may exit
+            // (ECMA-335 6th ed IV.5.3, System.Threading.Thread.IsBackground).
+            if resolver.is_thread_background(&inst.operand) {
+                let unused = new_value(value_types, MirType::I32);
+                insts.push((unused, Inst::PInvoke {
+                    import: "lamella_thread_set_background".into(),
+                    args: alloc::vec![base, value],
+                }));
             }
         }
         Opcode::Newarr => {
@@ -6228,6 +6412,27 @@ fn apply_value_op(
             }
             if let Some(form) = resolver.newobj_string_ctor(&inst.operand) {
                 let (chars, start, length) = match form {
+                    // The synthesized constructor checks the count and returns the string.
+                    // It consumes just the two explicit arguments, without a receiver.
+                    StringCtorForm::Repeat => {
+                        take_arguments(2)?;
+                        let count = stack.pop().ok_or(CilError::StackUnderflow)?;
+                        let unit = stack.pop().ok_or(CilError::StackUnderflow)?;
+                        let args = vec![unit, count];
+                        let info = resolver.resolve(&inst.operand)
+                            .ok_or_else(|| unresolved_call(resolver, &inst.operand))?;
+                        let call = match info.target {
+                            CallTarget::Internal(callee) => Inst::Call { callee, args },
+                            CallTarget::External(import) => Inst::PInvoke { import, args },
+                            CallTarget::Intrinsic(_) => return Err(CilError::UnresolvedCall),
+                        };
+                        let result = new_value(value_types, MirType::ObjectRef);
+                        insts.push((result, call));
+                        stack.push(result);
+                        return Ok(());
+                    }
+                    // An array has the same length word and code units as a string,
+                    // so Substring can copy either the requested window or all units.
                     StringCtorForm::Window => {
                         take_arguments(3)?;
                         let length = stack.pop().ok_or(CilError::StackUnderflow)?;
@@ -6390,7 +6595,7 @@ fn apply_value_op(
             }
             let info = resolver
                 .resolve(&inst.operand)
-                .ok_or(CilError::UnresolvedCall)?;
+                .ok_or_else(|| unresolved_call(resolver, &inst.operand))?;
             let (this, result_value) = match resolver.newobj_value_type(&inst.operand) {
                 Some(ty) => {
                     let temp = new_value(value_types, ty);
@@ -6535,32 +6740,46 @@ fn apply_value_op(
         }
         Opcode::Isinst => {
             let object = stack.pop().ok_or(CilError::StackUnderflow)?;
+            // Resolve !n and !!n as castclass does. Testing for object
+            // returns the original reference, including null.
+            let closed = resolver.closed_cast_target(&inst.operand);
+            let named;
+            let operand = match closed {
+                Some(ClosedCastTarget::Anything) => {
+                    stack.push(object);
+                    return Ok(());
+                }
+                Some(ClosedCastTarget::Token(token)) => {
+                    named = Operand::Token(token);
+                    &named
+                }
+                _ => &inst.operand,
+            };
             let object_desc = new_value(value_types, MirType::I32);
             insts.push((object_desc, Inst::LoadTypeDesc { object }));
-            let chain_target = resolver
-                .cast_target_chain(&inst.operand)
-                .filter(|target| {
-                    crate::resolver::reference_handle_parts(*target).is_some()
-                        || resolver.cast_target_may_be_extended_elsewhere(&inst.operand)
-                })
-                .or_else(|| resolver.constructed_cast_chain(&inst.operand));
-            let matched = if let Some(nullable) = resolver.nullable_layout(&inst.operand)? {
+            let chain_target = match closed {
+                Some(ClosedCastTarget::Chain(target)) => Some(target),
+                None | Some(ClosedCastTarget::Token(_)) => resolver
+                    .cast_target_chain(operand)
+                    .filter(|target| {
+                        crate::resolver::reference_handle_parts(*target).is_some()
+                            || resolver.cast_target_may_be_extended_elsewhere(operand)
+                    })
+                    .or_else(|| resolver.constructed_cast_chain(operand)),
+                _ => None,
+            };
+            let matched = if let Some(nullable) = resolver.nullable_layout(operand)? {
                 // A nullable type test asks whether the object is a boxed T (ECMA-335 6th ed III.4.6).
                 let descriptor = new_value(value_types, MirType::I32);
                 insts.push((descriptor, Inst::TypeDescAddr { handle: nullable.boxed.handle }));
                 cmp_value(CmpOp::Eq, object_desc, descriptor, value_types, insts)
-            } else if let Some(test) = resolver.array_cast_test(&inst.operand) {
+            } else if let Some(test) = resolver.array_cast_test(operand) {
                 array_cast_match(&test, object_desc, value_types, insts)
-            } else if let Some(tag) = resolver.cast_interface_tag(&inst.operand) {
-                let present = new_value(value_types, MirType::I32);
-                insts.push((
-                    present,
-                    Inst::InterfaceHasTag {
-                        descriptor: object_desc,
-                        tag,
-                    },
-                ));
-                present
+            } else if let Some(ClosedCastTarget::Interface(tag)) = closed {
+                interface_match(tag, None, object_desc, value_types, insts)
+            } else if let Some(tag) = resolver.cast_interface_tag(operand) {
+                let vector = resolver.vector_interface_test(operand);
+                interface_match(tag, vector.as_ref(), object_desc, value_types, insts)
             } else if let Some(target) = chain_target {
                 let target_desc = new_value(value_types, MirType::I32);
                 insts.push((target_desc, Inst::TypeDescAddr { handle: target }));
@@ -6573,7 +6792,10 @@ fn apply_value_op(
                 ));
                 scanned
             } else {
-                let handles = resolver.cast_subtype_handles(&inst.operand);
+                let handles = match closed {
+                    Some(ClosedCastTarget::Exactly(handles)) => handles,
+                    _ => resolver.cast_subtype_handles(operand),
+                };
                 if handles.is_empty() {
                     return Err(CilError::Unsupported(inst.opcode));
                 }
@@ -6796,6 +7018,13 @@ enum DispatchMatch {
     /// whose list is long, so that one matcher serves every clause that names it. The program's object lays each
     /// matcher, from every assembly of the image.
     Matcher(u32),
+    /// Address of this invocation's clause record.
+    Filter(ValueId),
+}
+
+struct CatchTarget {
+    block: usize,
+    record: Option<ValueId>,
 }
 
 /// The symbol of the matcher for the class whose exception tag is `tag`: a function of the program's object that
@@ -6808,9 +7037,14 @@ pub(crate) fn catch_matcher_symbol(tag: u32) -> alloc::string::String {
 fn catch_dispatch(
     resolver: &dyn CallResolver,
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     clause_index: usize,
 ) -> Result<(DispatchMatch, usize), CilError> {
+    let target = &handler_block_of_clause[clause_index];
+    if let EhKind::Filter { .. } = catch_clauses[clause_index].kind {
+        let record = target.record.ok_or(CilError::UnsupportedControlFlow(ControlFlowGap::ExceptionFilter))?;
+        return Ok((DispatchMatch::Filter(record), target.block));
+    }
     let EhKind::Catch(catch_token) = &catch_clauses[clause_index].kind else {
         return Err(CilError::Unsupported(Opcode::Throw));
     };
@@ -6826,7 +7060,7 @@ fn catch_dispatch(
         }
         DispatchMatch::Tags(tags)
     };
-    Ok((match_kind, handler_block_of_clause[clause_index]))
+    Ok((match_kind, target.block))
 }
 
 /// Maps catch clause indices (in first-match order) to their (match rule, handler block) pairs, for
@@ -6835,7 +7069,7 @@ fn catch_dispatch_list(
     clause_indices: &[usize],
     resolver: &dyn CallResolver,
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
 ) -> Result<Vec<(DispatchMatch, usize)>, CilError> {
     clause_indices
         .iter()
@@ -6847,6 +7081,70 @@ fn catch_dispatch_list(
 /// Flat images use the reference slot for the tag until they build a temporary object.
 fn catch_tag_type(resolver: &dyn CallResolver) -> MirType {
     if resolver.carries_exception_objects() { MirType::I32 } else { MirType::ObjectRef }
+}
+
+fn match_tag(
+    match_kind: &DispatchMatch,
+    loaded: ValueId,
+    value_types: &mut Vec<MirType>,
+    dispatch_insts: &mut Vec<(ValueId, Inst)>,
+) -> ValueId {
+    match match_kind {
+        DispatchMatch::Filter(record) => {
+            let selected = filters::search(*record, value_types, dispatch_insts);
+            cmp_value(CmpOp::Eq, selected, *record, value_types, dispatch_insts)
+        }
+        DispatchMatch::CatchAll => loaded,
+        DispatchMatch::Tags(tags) => {
+            let mut cond: Option<ValueId> = None;
+            for &tag in tags {
+                let expected = new_value(value_types, MirType::I32);
+                dispatch_insts.push((
+                    expected,
+                    Inst::ConstInt {
+                        ty: MirType::I32,
+                        value: i64::from(tag),
+                    },
+                ));
+                let matched = new_value(value_types, MirType::I32);
+                dispatch_insts.push((
+                    matched,
+                    Inst::Compare {
+                        op: CmpOp::Eq,
+                        lhs: loaded,
+                        rhs: expected,
+                    },
+                ));
+                cond = Some(match cond {
+                    None => matched,
+                    Some(prev) => {
+                        let combined = new_value(value_types, MirType::I32);
+                        dispatch_insts.push((
+                            combined,
+                            Inst::Binary {
+                                op: BinOp::Or,
+                                lhs: prev,
+                                rhs: matched,
+                            },
+                        ));
+                        combined
+                    }
+                });
+            }
+            cond.unwrap_or(loaded)
+        }
+        DispatchMatch::Matcher(tag) => {
+            let answer = new_value(value_types, MirType::I32);
+            dispatch_insts.push((
+                answer,
+                Inst::PInvoke {
+                    import: catch_matcher_symbol(*tag).into_boxed_str(),
+                    args: alloc::vec![loaded],
+                },
+            ));
+            answer
+        }
+    }
 }
 
 /// Tests the catch clauses in order. The first match saves the tag, clears
@@ -6890,58 +7188,7 @@ fn synthesize_dispatch(
                 offset: G_EXCEPTION_TAG_OFFSET,
             },
         ));
-        let cond = match match_kind {
-            DispatchMatch::CatchAll => loaded,
-            DispatchMatch::Tags(tags) => {
-                let mut cond: Option<ValueId> = None;
-                for &tag in tags {
-                    let expected = new_value(value_types, MirType::I32);
-                    dispatch_insts.push((
-                        expected,
-                        Inst::ConstInt {
-                            ty: MirType::I32,
-                            value: i64::from(tag),
-                        },
-                    ));
-                    let matched = new_value(value_types, MirType::I32);
-                    dispatch_insts.push((
-                        matched,
-                        Inst::Compare {
-                            op: CmpOp::Eq,
-                            lhs: loaded,
-                            rhs: expected,
-                        },
-                    ));
-                    cond = Some(match cond {
-                        None => matched,
-                        Some(prev) => {
-                            let combined = new_value(value_types, MirType::I32);
-                            dispatch_insts.push((
-                                combined,
-                                Inst::Binary {
-                                    op: BinOp::Or,
-                                    lhs: prev,
-                                    rhs: matched,
-                                },
-                            ));
-                            combined
-                        }
-                    });
-                }
-                cond.unwrap_or(loaded)
-            }
-            DispatchMatch::Matcher(tag) => {
-                let answer = new_value(value_types, MirType::I32);
-                dispatch_insts.push((
-                    answer,
-                    Inst::PInvoke {
-                        import: catch_matcher_symbol(*tag).into_boxed_str(),
-                        args: alloc::vec![loaded],
-                    },
-                ));
-                answer
-            }
-        };
+        let cond = match_tag(match_kind, loaded, value_types, &mut dispatch_insts);
         split_blocks.push(BasicBlock {
             params: Vec::new(),
             insts: dispatch_insts,
@@ -7039,6 +7286,41 @@ fn local_load_slot(inst: &Instruction) -> Option<usize> {
     }
 }
 
+/// The argument slot that an `ldarg` in any of its spellings reads, or `None` for any other opcode.
+fn argument_load_slot(inst: &Instruction) -> Option<usize> {
+    match (inst.opcode, &inst.operand) {
+        (Opcode::Ldarg0, _) => Some(0),
+        (Opcode::Ldarg1, _) => Some(1),
+        (Opcode::Ldarg2, _) => Some(2),
+        (Opcode::Ldarg3, _) => Some(3),
+        (Opcode::LdargS | Opcode::Ldarg, Operand::Variable(n)) => Some(usize::from(*n)),
+        _ => None,
+    }
+}
+
+/// Whether the instruction behind `code[at]` takes the value that `code[at]` pushes, so that nothing runs while it waits.
+fn taken_at_once(code: &[Instruction], at: usize, resolver: &dyn CallResolver) -> bool {
+    let Some(next) = code.get(at + 1) else {
+        return false;
+    };
+    match next.opcode {
+        Opcode::Dup => false,
+        Opcode::Ret => true,
+        Opcode::Call | Opcode::Callvirt => called(resolver, next).is_some_and(|info| info.args > 0),
+        Opcode::Newobj => called(resolver, next).is_some_and(|info| info.args > usize::from(info.has_this)),
+        opcode => pending_operand_reads(opcode).is_some_and(|taken| taken > 0),
+    }
+}
+
+/// Whether the address of a structure, taken by the instruction before `behind`, is only used to read a field, of the
+/// structure or of one inside it.
+fn only_reads_a_field(behind: &[Instruction]) -> bool {
+    behind
+        .iter()
+        .find(|inst| inst.opcode != Opcode::Ldflda)
+        .is_some_and(|inst| inst.opcode == Opcode::Ldfld)
+}
+
 /// The local slot a store-ish opcode writes (`stloc` in all its spellings), or `None` otherwise.
 fn local_store_slot(inst: &Instruction) -> Option<usize> {
     match (inst.opcode, &inst.operand) {
@@ -7065,7 +7347,7 @@ fn catches_exhaustion(resolver: &dyn CallResolver, operand: &Operand) -> bool {
 /// A bare rethrow must use the exception that reached the handler
 /// (ECMA-334 2nd ed 15.10, The try statement). If the factory had to
 /// substitute a memory fault, only the returned object knows its type.
-fn caught_exception_tag(
+pub(crate) fn caught_exception_tag(
     original: ValueId,
     object: ValueId,
     value_types: &mut Vec<MirType>,
@@ -7398,7 +7680,7 @@ enum ThrowOperand {
 fn build_eh_throw(
     throw_clauses: &[usize],
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     finally_protect: Option<usize>,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
@@ -7510,6 +7792,7 @@ fn build_eh_throw(
 /// (ECMA-334 2nd ed 15.9.5, The throw statement).
 #[derive(Clone, Copy)]
 pub(crate) struct PassingException {
+    choice: Option<(ValueId, ValueId)>,
     tag: ValueId,
     payload: Option<ValueId>,
 }
@@ -7540,11 +7823,14 @@ impl PassingException {
             saved
         });
         store_exception_word(G_EXCEPTION_TAG_OFFSET, none, value_types, insts);
-        Self { tag, payload }
+        Self { tag, payload, choice: None }
     }
 
     /// Puts the exception back in flight, where the search for its handler goes on.
     pub(crate) fn put_back(self, value_types: &mut Vec<MirType>, insts: &mut Vec<(ValueId, Inst)>) {
+        if let Some((state, choice)) = self.choice {
+            filters::store(state, filters::CHOICE, choice, value_types, insts);
+        }
         publish_exception(self.tag, self.payload, value_types, insts);
     }
 }
@@ -7661,7 +7947,7 @@ fn build_eh_leave(
     leave_target: usize,
     throw_clauses: &[usize],
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     unwind: Option<usize>,
     resolver: &dyn CallResolver,
     takes_edge_params: &impl Fn(usize) -> bool,
@@ -7760,7 +8046,7 @@ fn may_leave_exception(inst: &Inst) -> bool {
 fn eh_landing(
     throw_clauses: &[usize],
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     finally_protect: Option<usize>,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
@@ -7876,7 +8162,7 @@ enum TrapKind {
     /// `castclass I` for an INTERFACE I: the object's type must IMPLEMENT it, which is an itable lookup
     /// of one of I's method tags rather than any kind of subtype test -> `InvalidCastException`. NULL
     /// passes, as it does for every reference cast. See [`lamella_ir::Inst::InterfaceHasTag`].
-    CastInterface(u32),
+    CastInterface(u32, Option<ArrayCastTest>),
     /// Integer division and remainder check for a zero divisor. Signed operations
     /// also raise overflow for the minimum value divided by minus one
     /// (ECMA-335 6th ed III.3.31 and III.3.55).
@@ -7918,7 +8204,7 @@ impl TrapKind {
             | TrapKind::CastClass(_)
             | TrapKind::CastClassChain(_)
             | TrapKind::CastArray(_)
-            | TrapKind::CastInterface(_)
+            | TrapKind::CastInterface(..)
             | TrapKind::Overflow(_)
             | TrapKind::ConvOverflow { .. } => true,
             TrapKind::BoundsThenArrayStore | TrapKind::BoundsThenArrayAddress(_) => true,
@@ -7993,6 +8279,10 @@ fn array_length_leader(code: &[Instruction], i: usize, resolver: &dyn CallResolv
         })
 }
 
+fn unresolved_call(resolver: &dyn CallResolver, operand: &Operand) -> CilError {
+    resolver.call_name(operand).map_or(CilError::UnresolvedCall, CilError::UnresolvedCallTo)
+}
+
 /// What the `call` or `callvirt` at `inst` calls.
 fn called(resolver: &dyn CallResolver, inst: &Instruction) -> Option<CallInfo> {
     resolver
@@ -8063,6 +8353,47 @@ fn constrained_reference_operands(
     (info.has_this && info.args > 0).then_some(info.args)
 }
 
+/// Whether the address of an argument of a reference type that `code[at]` takes goes no further than the `constrained.` call
+/// in the same block that it is the receiver of. That call is made on the object which the argument names (ECMA-335 6th ed
+/// III.2.1), so nothing needs the argument to be in memory. Generic code calls every method of a type parameter so.
+///
+/// `end` is where the block ends.
+fn only_receives_a_call(code: &[Instruction], at: usize, end: usize, resolver: &dyn CallResolver) -> bool {
+    let mut above = 0usize;
+    for (offset, inst) in code[at + 1..end].iter().enumerate() {
+        if constrained_reference_operands(code, at + 1 + offset, resolver) == Some(above + 1) {
+            return true;
+        }
+        let transition = match inst.opcode {
+            Opcode::Ldarga | Opcode::LdargaS | Opcode::Ldloca | Opcode::LdlocaS => None,
+            Opcode::Call | Opcode::Callvirt => {
+                called(resolver, inst).map(|info| (info.args, usize::from(info.has_result)))
+            }
+            Opcode::Newobj => called(resolver, inst).map(|info| (info.args - usize::from(info.has_this), 1)),
+            Opcode::Dup => Some((1, 2)),
+            opcode => pending_operand_reads(opcode).map(|taken| (taken, usize::from(leaves_a_value(opcode)))),
+        };
+        let Some((rest, left)) = transition.and_then(|(taken, left)| Some((above.checked_sub(taken)?, left))) else {
+            return false;
+        };
+        above = rest + left;
+    }
+    false
+}
+
+/// Whether an instruction that no signature describes leaves a value on the evaluation stack (ECMA-335 6th ed III.1.3, Stack
+/// transition diagram). The answer means nothing for an instruction that ends a block.
+fn leaves_a_value(opcode: Opcode) -> bool {
+    use Opcode::*;
+    !matches!(
+        opcode,
+        Nop | Break | Pop | Constrained | Readonly | Tail | Unaligned | Volatile | Stloc0 | Stloc1 | Stloc2 | Stloc3 | StlocS
+            | Stloc | StargS | Starg | Stfld | Stsfld | Stobj | Cpobj | Initobj | Cpblk | Initblk | StindRef | StindI1 | StindI2
+            | StindI4 | StindI8 | StindI | StindR4 | StindR8 | StelemI | StelemI1 | StelemI2 | StelemI4 | StelemI8 | StelemR4
+            | StelemR8 | StelemRef | Stelem
+    )
+}
+
 /// Puts the OBJECT a `constrained.` call at a reference type is made on where its receiver sits, in
 /// place of the managed pointer CIL passes, and returns it. ECMA-335 III.2.1: when `thisType` is a
 /// reference type, the pointer is dereferenced and the object passed as `this` -- which is also what
@@ -8096,7 +8427,10 @@ fn dereference_constrained_receiver(
         value_types,
         insts,
     )? {
-        let base = addr_base(held.source, locals, local_types, args, value_types, insts)?;
+        let base = match held.source {
+            AddrOf::Arg(n) if args.get(n).and_then(|arg| value_types.get(arg.index())) == Some(&MirType::ObjectRef) => args[n],
+            source => addr_base(source, locals, local_types, args, value_types, insts)?,
+        };
         let object =
             if held.offset == 0 && value_types.get(base.index()) == Some(&MirType::ObjectRef) {
                 base
@@ -8146,6 +8480,8 @@ fn castclass_check(resolver: &dyn CallResolver, operand: &Operand) -> Option<Tra
             return castclass_check_named(resolver, &Operand::Token(named));
         }
         Some(ClosedCastTarget::Exactly(handles)) => return Some(TrapKind::CastClass(handles)),
+        Some(ClosedCastTarget::Chain(target)) => return Some(TrapKind::CastClassChain(target)),
+        Some(ClosedCastTarget::Interface(tag)) => return Some(TrapKind::CastInterface(tag, None)),
         Some(ClosedCastTarget::Anything) => return None,
         None => {}
     }
@@ -8158,7 +8494,7 @@ fn castclass_check_named(resolver: &dyn CallResolver, operand: &Operand) -> Opti
         return Some(TrapKind::CastArray(test));
     }
     if let Some(tag) = resolver.cast_interface_tag(operand) {
-        return Some(TrapKind::CastInterface(tag));
+        return Some(TrapKind::CastInterface(tag, resolver.vector_interface_test(operand)));
     }
     if let Some(target) = resolver.constructed_cast_chain(operand) {
         return Some(TrapKind::CastClassChain(target));
@@ -8864,6 +9200,24 @@ fn cmp_value(
     v
 }
 
+/// Both isinst and castclass use the same predicate. The array may come from
+/// another assembly whose descriptors predate this particular interface view.
+fn interface_match(
+    tag: u32,
+    vector: Option<&ArrayCastTest>,
+    descriptor: ValueId,
+    value_types: &mut Vec<MirType>,
+    insts: &mut Vec<(ValueId, Inst)>,
+) -> ValueId {
+    let present = new_value(value_types, MirType::I32);
+    insts.push((present, Inst::InterfaceHasTag { descriptor, tag }));
+    let Some(test) = vector else { return present };
+    let array = array_cast_match(test, descriptor, value_types, insts);
+    let matched = new_value(value_types, MirType::I32);
+    insts.push((matched, Inst::Binary { op: BinOp::Or, lhs: present, rhs: array }));
+    matched
+}
+
 /// The most header any backend lays before an array's elements: the length word, and the type
 /// descriptor's word where the backend writes one itself.
 const ARRAY_HEADER_BYTES_MAX: u32 = 8;
@@ -9183,16 +9537,9 @@ fn array_cast_match(
             ));
             matched
         }
-        ArrayElementTest::Interface(tag) => {
+        ArrayElementTest::Interface { tag, vector } => {
             let element_desc = array_element_descriptor(object_desc, value_types, insts);
-            let present = new_value(value_types, MirType::I32);
-            insts.push((
-                present,
-                Inst::InterfaceHasTag {
-                    descriptor: element_desc,
-                    tag: *tag,
-                },
-            ));
+            let present = interface_match(*tag, vector.as_deref(), element_desc, value_types, insts);
             let implemented = new_value(value_types, MirType::I32);
             insts.push((
                 implemented,
@@ -9223,6 +9570,16 @@ fn array_cast_match(
                 },
             ));
             matched
+        }
+        ArrayElementTest::Nullable(target) => {
+            let kind = descriptor_word(object_desc, ARRAY_ELEMENT_KIND_OFFSET, value_types, insts);
+            let want = konst(i64::from(crate::resolver::ELEMENT_KIND_NULLABLE), value_types, insts);
+            let nullable = cmp_value(CmpOp::Eq, kind, want, value_types, insts);
+            let actual = array_element_descriptor(object_desc, value_types, insts);
+            let expected = new_value(value_types, MirType::I32);
+            insts.push((expected, Inst::TypeDescAddr { handle: *target }));
+            let same = cmp_value(CmpOp::Eq, actual, expected, value_types, insts);
+            and(nullable, same, value_types, insts)
         }
         ArrayElementTest::Struct(target) => {
             let target = *target;
@@ -9288,7 +9645,7 @@ fn array_cast_match(
             rhs: zero,
         },
     ));
-    let element_ok = if matches!(test.element, ArrayElementTest::Chain(_) | ArrayElementTest::Interface(_) | ArrayElementTest::Nested(_)) {
+    let element_ok = if matches!(test.element, ArrayElementTest::Chain(_) | ArrayElementTest::Interface { .. } | ArrayElementTest::Nested(_)) {
         let kind = descriptor_word(object_desc, ARRAY_ELEMENT_KIND_OFFSET, value_types, insts);
         let want = konst(
             i64::from(crate::resolver::ELEMENT_KIND_REFERENCE),
@@ -9719,7 +10076,7 @@ fn build_trap_access_check(
     operands: &[ValueId],
     throw_clauses: &[usize],
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     finally_protect: Option<usize>,
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
@@ -9912,18 +10269,11 @@ fn build_trap_access_check(
             let mismatch = null_passes_the_cast(insts, value_types, object_desc, zero, unmatched);
             (mismatch, "InvalidCastException")
         }
-        TrapKind::CastInterface(tag) => {
+        TrapKind::CastInterface(tag, vector) => {
             let object = operands[0];
             let object_desc = new_value(value_types, MirType::I32);
             insts.push((object_desc, Inst::LoadTypeDesc { object }));
-            let present = new_value(value_types, MirType::I32);
-            insts.push((
-                present,
-                Inst::InterfaceHasTag {
-                    descriptor: object_desc,
-                    tag,
-                },
-            ));
+            let present = interface_match(tag, vector.as_ref(), object_desc, value_types, insts);
             let zero = new_value(value_types, MirType::I32);
             insts.push((
                 zero,
@@ -10568,7 +10918,7 @@ fn build_eh_endfinally(
     resume_catches: &[usize],
     resume_finally: Option<usize>,
     catch_clauses: &[&EhClause],
-    handler_block_of_clause: &[usize],
+    handler_block_of_clause: &[CatchTarget],
     finally_handler_block: &[usize],
     resolver: &dyn CallResolver,
     locals: &[Option<ValueId>],
@@ -11078,13 +11428,18 @@ fn push_arg(args: &[ValueId], stack: &mut Vec<ValueId>, index: usize) -> Result<
     Ok(())
 }
 
-/// Pushes the value of argument `index`. A memory-backed primitive argument (its address is taken, so it
+/// Pushes the value of argument `index`. A memory-backed argument (its address is taken, so it
 /// lives in an entry-laid one-cell value type) reads its cell with a `FieldLoad` at offset 0, typed by the
-/// argument's declared type; any other argument pushes its incoming SSA value directly ([`push_arg`]).
+/// argument's declared type; any other argument pushes its incoming SSA value directly ([`push_arg`]), or a copy of it.
+///
+/// The value of a structure is its storage. Where the method changes the argument while the value waits on the stack,
+/// `copied` keeps the value what it was: `F(p, p.Raise())` passes `p` as it was before the call of `Raise` (ECMA-334 2nd ed
+/// 14.4.1, Argument lists).
 #[allow(clippy::too_many_arguments)]
 fn read_arg(
     arg_cells: &[Option<ValueId>],
     promoted: &[Option<usize>],
+    copied: bool,
     value_types: &mut Vec<MirType>,
     args: &[ValueId],
     locals: &mut [Option<ValueId>],
@@ -11096,7 +11451,13 @@ fn read_arg(
         return push_local(value_types, locals, stack, insts, pidx);
     }
     let Some(cell) = arg_cells.get(index).copied().flatten() else {
-        return push_arg(args, stack, index);
+        push_arg(args, stack, index)?;
+        if copied && let Some(top) = stack.last_mut() {
+            let copy = new_value(value_types, value_types[top.index()]);
+            insts.push((copy, Inst::CopyStruct { src: *top }));
+            *top = copy;
+        }
+        return Ok(());
     };
     let elem = *value_types
         .get(args[index].index())
@@ -11658,7 +12019,7 @@ mod control_flow {
     fn is_return(op: Opcode) -> bool {
         matches!(
             op,
-            Opcode::Ret | Opcode::Throw | Opcode::Rethrow | Opcode::Endfinally
+            Opcode::Ret | Opcode::Throw | Opcode::Rethrow | Opcode::Endfinally | Opcode::Endfilter
         )
     }
 
@@ -11853,6 +12214,7 @@ mod control_flow {
         is_array_length_read: &dyn Fn(&Operand) -> bool,
         is_reference_element: &dyn Fn(&Operand) -> bool,
         top_of_stack: &[MirType],
+        in_filter: bool,
     ) -> Vec<(usize, usize)> {
         let mut leaders: BTreeSet<usize> = BTreeSet::new();
         leaders.insert(0);
@@ -11911,9 +12273,10 @@ mod control_flow {
                     | Opcode::MulOvfUn
             );
             let is_range_checked = checked_range(inst.opcode).is_some();
-            let in_protected_try = handlers.iter().any(|clause| {
-                matches!(clause.kind, EhKind::Catch(_) | EhKind::Finally | EhKind::Fault)
-                    && (clause.try_range.start as usize..clause.try_range.end as usize).contains(&i)
+            // A fault in a filter is a false result, including a failed
+            // check that would otherwise trap inline.
+            let in_protected_try = in_filter || handlers.iter().any(|clause| {
+                (clause.try_range.start as usize..clause.try_range.end as usize).contains(&i)
             });
             let checks_element_type = array_type_check(code, i, is_reference_element).is_some();
             if ((is_may_trap_access(inst.opcode)
@@ -14386,6 +14749,180 @@ mod tests {
         );
     }
 
+    /// Every method takes `arguments` values, the first of them its receiver when `receiver` says so, and returns one. A
+    /// `constrained.` prefix names a reference type.
+    struct Calls {
+        arguments: usize,
+        receiver: bool,
+    }
+
+    impl CallResolver for Calls {
+        fn resolve(&self, _: &Operand) -> Option<CallInfo> {
+            Some(CallInfo {
+                args: self.arguments,
+                has_result: true,
+                result_type: Some(MirType::I32),
+                has_this: self.receiver,
+                target: CallTarget::Internal(7),
+            })
+        }
+        fn field_offset(&self, _: &Operand) -> Option<u32> {
+            Some(0)
+        }
+        fn field_type(&self, _: &Operand) -> Option<MirType> {
+            Some(MirType::I32)
+        }
+        fn box_is_noop(&self, _: &Operand) -> bool {
+            true
+        }
+    }
+
+    const PAIR: MirType =
+        MirType::ValueType { handle: TypeHandle(0x0200_0002), size: 8, align: 4, refs: lamella_ir::RefWords::NONE };
+
+    fn lower_with_arguments(code: &[(Opcode, Operand)], arguments: &[MirType], calls: &Calls) -> Result<Function, CilError> {
+        let body = MethodBodyImage {
+            max_stack: 4,
+            init_locals: false,
+            local_var_sig: None,
+            code: code.iter().map(|(opcode, operand)| Instruction::new(*opcode, operand.clone())).collect(),
+            handlers: Vec::new().into_boxed_slice(),
+        };
+        let returns = Returns::Value(MirType::I32);
+        let (func, _) = lower_method_typed(&body, calls, arguments, &[], returns, Narrowing::default())?;
+        assert!(lamella_ir::verify(&func).is_ok(), "{:?}", lamella_ir::verify(&func));
+        Ok(func)
+    }
+
+    fn cells_of_references(func: &Function) -> usize {
+        func.value_types.iter().filter(|ty| crate::stackmaps::is_ref_cell(**ty)).count()
+    }
+
+    fn instructions(func: &Function) -> impl Iterator<Item = &(ValueId, Inst)> {
+        func.blocks.iter().flat_map(|block| &block.insts)
+    }
+
+    #[test]
+    fn the_address_of_a_reference_argument_is_the_address_of_a_cell_that_the_collector_traces() {
+        // `int M(object o) { return Foo(ref o); }`
+        let func = lower_with_arguments(
+            &[
+                (Opcode::LdargaS, Operand::Variable(0)),
+                (Opcode::Call, Operand::None),
+                (Opcode::Ret, Operand::None),
+            ],
+            &[MirType::ObjectRef],
+            &Calls { arguments: 1, receiver: false },
+        )
+        .unwrap();
+        assert_eq!(cells_of_references(&func), 1);
+        let argument = func.blocks[0].params[0];
+        let filled = instructions(&func).find_map(|(_, inst)| match inst {
+            Inst::FieldStore { base, value, .. } if *value == argument => Some(*base),
+            _ => None,
+        });
+        let passed = instructions(&func).find_map(|(_, inst)| match inst {
+            Inst::FieldAddr { base, .. } => Some(*base),
+            _ => None,
+        });
+        assert!(filled.is_some(), "the cell takes the value that came in");
+        assert_eq!(passed, filled, "the callee is given the address of the cell, and not one in the object");
+    }
+
+    #[test]
+    fn a_generic_call_on_a_reference_argument_needs_no_cell_until_something_comes_between() {
+        // `a.Equals(b)` with two values of a type parameter that is a class: the receiver is the object itself.
+        let equals = |between: &[(Opcode, Operand)]| {
+            let mut code = vec![(Opcode::LdargaS, Operand::Variable(0))];
+            code.extend_from_slice(between);
+            code.extend([
+                (Opcode::Constrained, Operand::Token(lamella_token::Token::new(0x1B, 1))),
+                (Opcode::Callvirt, Operand::Token(lamella_token::Token::new(0x0A, 1))),
+                (Opcode::Ret, Operand::None),
+            ]);
+            lower_with_arguments(&code, &[MirType::ObjectRef, MirType::ObjectRef], &Calls { arguments: 2, receiver: true }).unwrap()
+        };
+        let plain = equals(&[(Opcode::Ldarg1, Operand::None)]);
+        assert_eq!(cells_of_references(&plain), 0);
+        let receiver = instructions(&plain).find_map(|(_, inst)| match inst {
+            Inst::Call { args, .. } => args.first().copied(),
+            _ => None,
+        });
+        assert_eq!(receiver, Some(plain.blocks[0].params[0]), "the call is made on the argument's own object");
+        let computed = equals(&[
+            (Opcode::LdcI41, Operand::None),
+            (Opcode::LdcI42, Operand::None),
+            (Opcode::Add, Operand::None),
+            (Opcode::Box, Operand::Token(lamella_token::Token::new(0x01, 1))),
+        ]);
+        assert_eq!(cells_of_references(&computed), 0);
+
+        // `a.Equals(b == null ? a : b)`: the address waits on the stack while the condition branches.
+        let conditional = equals(&[
+            (Opcode::Ldarg1, Operand::None),
+            (Opcode::BrtrueS, Operand::Target(5)),
+            (Opcode::Ldarg0, Operand::None),
+            (Opcode::BrS, Operand::Target(6)),
+            (Opcode::Ldarg1, Operand::None),
+        ]);
+        assert_eq!(cells_of_references(&conditional), 1);
+    }
+
+    #[test]
+    fn an_argument_that_nothing_can_hold_in_memory_has_no_address() {
+        // The address of a managed pointer: no C# source takes one, and the pointer's own value is not it.
+        let refused = lower_with_arguments(
+            &[
+                (Opcode::LdargaS, Operand::Variable(0)),
+                (Opcode::Call, Operand::None),
+                (Opcode::Ret, Operand::None),
+            ],
+            &[MirType::ManagedPtr],
+            &Calls { arguments: 1, receiver: false },
+        );
+        assert_eq!(refused.unwrap_err(), CilError::Unsupported(Opcode::Ldarga));
+    }
+
+    #[test]
+    fn a_structure_argument_is_copied_where_it_waits_for_a_change_and_nowhere_else() {
+        let copies = |code: &[(Opcode, Operand)], calls: &Calls| {
+            let func = lower_with_arguments(code, &[PAIR], calls).unwrap();
+            instructions(&func).filter(|(_, inst)| matches!(inst, Inst::CopyStruct { .. })).count()
+        };
+        let method = &Calls { arguments: 1, receiver: true };
+        // `p.Raise(); return p.A;`: the field is read at once.
+        let raised = [
+            (Opcode::LdargaS, Operand::Variable(0)),
+            (Opcode::Call, Operand::None),
+            (Opcode::Pop, Operand::None),
+            (Opcode::Ldarg0, Operand::None),
+            (Opcode::Ldfld, Operand::None),
+            (Opcode::Ret, Operand::None),
+        ];
+        assert_eq!(copies(&raised, method), 0);
+        // `Two(p, p.Raise())`: the first `p` waits for the call of `Raise`.
+        let waiting = [
+            (Opcode::Ldarg0, Operand::None),
+            (Opcode::LdargaS, Operand::Variable(0)),
+            (Opcode::Call, Operand::None),
+            (Opcode::Pop, Operand::None),
+            (Opcode::Ldfld, Operand::None),
+            (Opcode::Ret, Operand::None),
+        ];
+        assert_eq!(copies(&waiting, method), 1);
+        // Reading fields through the address changes nothing.
+        let reading = [
+            (Opcode::Ldarg0, Operand::None),
+            (Opcode::LdargaS, Operand::Variable(0)),
+            (Opcode::Ldflda, Operand::None),
+            (Opcode::Ldfld, Operand::None),
+            (Opcode::Pop, Operand::None),
+            (Opcode::Ldfld, Operand::None),
+            (Opcode::Ret, Operand::None),
+        ];
+        assert_eq!(copies(&reading, method), 0);
+    }
+
     #[test]
     fn a_may_trap_access_carries_the_eval_stack_below_its_operands() {
         struct TrapArray;
@@ -14749,6 +15286,73 @@ mod tests {
             Err(CilError::UnsupportedControlFlow(ControlFlowGap::NoBuiltinExceptionTag)),
         );
         assert!(insts.is_empty());
+    }
+
+    #[test]
+    fn a_catch_that_starts_with_unbox_any_checks_the_returned_object() {
+        struct Guard;
+        impl CallResolver for Guard {
+            fn resolve(&self, _: &Operand) -> Option<CallInfo> {
+                None
+            }
+            fn carries_exception_objects(&self) -> bool {
+                true
+            }
+            fn builtin_exception_tag(&self, namespace: &str, name: &str) -> Option<u32> {
+                Some(lamella_metadata::exception_tag_for_name(namespace, name))
+            }
+            fn exception_tag(&self, _: &Operand) -> Option<u32> {
+                self.builtin_exception_tag("System", "ArgumentException")
+            }
+            fn is_catch_all_type(&self, operand: &Operand) -> bool {
+                *operand == Operand::Token(lamella_token::Token::new(0x01, 2))
+            }
+            fn box_is_noop(&self, _: &Operand) -> bool {
+                true
+            }
+            fn closed_cast_target(&self, _: &Operand) -> Option<ClosedCastTarget> {
+                Some(ClosedCastTarget::Chain(lamella_ir::TypeHandle(0x02000002)))
+            }
+        }
+
+        // csc starts a catch (T e) with unbox.any !0, before the first store.
+        let parameter = lamella_token::Token::new(0x1b, 1);
+        let body = MethodBodyImage {
+            max_stack: 1,
+            init_locals: true,
+            local_var_sig: None,
+            code: vec![
+                Instruction::simple(Opcode::Ldarg0),
+                Instruction::simple(Opcode::Throw),
+                Instruction::new(Opcode::UnboxAny, Operand::Token(parameter)),
+                Instruction::simple(Opcode::Stloc0),
+                Instruction::new(Opcode::Leave, Operand::Target(7)),
+                Instruction::simple(Opcode::Stloc0),
+                Instruction::new(Opcode::Leave, Operand::Target(7)),
+                Instruction::simple(Opcode::Ldloc0),
+                Instruction::simple(Opcode::Ret),
+            ].into_boxed_slice(),
+            handlers: vec![
+                EhClause {
+                    try_range: lamella_cil::InstructionRange { start: 0, end: 2 },
+                    handler_range: lamella_cil::InstructionRange { start: 2, end: 5 },
+                    kind: EhKind::Catch(parameter),
+                },
+                EhClause {
+                    try_range: lamella_cil::InstructionRange { start: 0, end: 2 },
+                    handler_range: lamella_cil::InstructionRange { start: 5, end: 7 },
+                    kind: EhKind::Catch(lamella_token::Token::new(0x01, 2)),
+                },
+            ].into_boxed_slice(),
+        };
+        let (func, _) = lower_method_typed(
+            &body, &Guard, &[MirType::ObjectRef], &[MirType::ObjectRef],
+            Returns::FromBody, Narrowing::default(),
+        ).unwrap();
+        lamella_ir::verify(&func).unwrap();
+        assert!(func.blocks.iter().flat_map(|b| &b.insts).any(|(_, inst)| {
+            matches!(inst, Inst::TypeDescAddr { handle } if handle.0 == 0x02000002)
+        }));
     }
 
     #[test]
@@ -15559,7 +16163,7 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        let (func, _) = lower_method_typed(&body, &OneIntField, &[MirType::ManagedPtr], &[], Returns::FromBody, Narrowing::default())
+        let (func, _) = lower_method_typed(&body, &OneIntField, &[PAIR], &[], Returns::FromBody, Narrowing::default())
             .expect("a compound assignment through a deferred field address lowers");
         assert!(lamella_ir::verify(&func).is_ok());
         let insts: Vec<&Inst> = func
@@ -15612,7 +16216,7 @@ mod tests {
             .into_boxed_slice(),
             handlers: Vec::new().into_boxed_slice(),
         };
-        let (func, _) = lower_method_typed(&body, &OneIntField, &[MirType::ManagedPtr], &[], Returns::FromBody, Narrowing::default())
+        let (func, _) = lower_method_typed(&body, &OneIntField, &[PAIR], &[], Returns::FromBody, Narrowing::default())
             .expect("the deferred chain lowers");
         assert!(lamella_ir::verify(&func).is_ok());
         assert!(
@@ -17518,7 +18122,7 @@ mod tests {
             Instruction::simple(Opcode::LdcI41),
             Instruction::simple(Opcode::Ret),
         ];
-        let blocks = control_flow::discover_blocks(&code, &[], &|_| false, &|_| false, &|_| false, &|_| false, &[]);
+        let blocks = control_flow::discover_blocks(&code, &[], &|_| false, &|_| false, &|_| false, &|_| false, &[], false);
         assert_eq!(blocks, vec![(0, 3), (3, 5), (5, 7)]);
         let preds = control_flow::predecessors(&code, &blocks);
         assert!(preds[0].is_empty());
@@ -17720,7 +18324,7 @@ mod tests {
             Instruction::new(Opcode::LdcI4S, Operand::Int8(30)),
             Instruction::simple(Opcode::Ret),
         ];
-        let blocks = control_flow::discover_blocks(&code, &[], &|_| false, &|_| false, &|_| false, &|_| false, &[]);
+        let blocks = control_flow::discover_blocks(&code, &[], &|_| false, &|_| false, &|_| false, &|_| false, &[], false);
         assert_eq!(blocks, vec![(0, 2), (2, 4), (4, 6), (6, 8), (8, 10)]);
         let preds = control_flow::predecessors(&code, &blocks);
         assert!(preds[0].is_empty());

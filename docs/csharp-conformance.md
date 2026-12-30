@@ -37,8 +37,7 @@ The specification column cites ECMA-334's 2nd edition for C# 1.0, its 4th for C#
 its 5th for C# 5.0 and its 6th for C# 6.0.
 It identifies features those editions do not specify, implementation-defined rules and informative text.
 ECMA-334's latest edition is the 7th (C# 7.3); tests for later versions follow their language proposals
-and cover only part of their features. The summary shows "suite tests pending" for C# 8.0 and later
-because a cumulative count would mostly reflect tests of earlier versions.
+and cover only part of their features, so the summary shows "suite tests pending" for C# 8.0 and later.
 
 Each feature is scored at its own language version, counting only the tests that version can express. For
 example, a C# 2.0 feature is scored at `/langversion:2`.
@@ -60,28 +59,29 @@ The suite was not run at C# 12.0 or later, so every feature of those versions ha
 
 ## Summary
 
-| C# version | features | complete | in progress | not yet | no tests yet | suite tests passed at this version |
-|---|---:|---:|---:|---:|---:|---|
-| [C# 1.0](#c-10) | 169 | 157 | 8 | 0 | 4 | 5,970 of 5,984, 99% |
-| [C# 2.0](#c-20) | 38 | 15 | 15 | 0 | 8 | 9,894 of 9,917, 99% |
-| [C# 3.0](#c-30) | 11 | 3 | 7 | 1 | 0 | 11,111 of 11,256, 98% |
-| [C# 4.0](#c-40) | 4 | 1 | 3 | 0 | 0 | 11,223 of 11,495, 97% |
-| [C# 5.0](#c-50) | 2 | 0 | 2 | 0 | 0 | 11,378 of 11,524, 98% |
-| [C# 6.0](#c-60) | 18 | 7 | 8 | 0 | 3 | 11,501 of 11,662, 98% |
-| [C# 7.0](#c-70) | 19 | 9 | 10 | 0 | 0 | 11,870 of 12,036, 98% |
-| [C# 7.1](#c-71) | 4 | 2 | 2 | 0 | 0 | 11,886 of 12,054, 98% |
-| [C# 7.2](#c-72) | 11 | 8 | 3 | 0 | 0 | 12,043 of 12,214, 98% |
-| [C# 7.3](#c-73) | 12 | 3 | 9 | 0 | 0 | 12,105 of 12,280, 98% |
-| [C# 8.0](#c-80) | 30 | 5 | 0 | 0 | 25 | suite tests pending |
-| [C# 9.0](#c-90) | 25 | 2 | 3 | 0 | 20 | suite tests pending |
-| [C# 10.0](#c-100) | 21 | 2 | 2 | 0 | 17 | suite tests pending |
-| [C# 11.0](#c-110) | 22 | 0 | 5 | 2 | 15 | suite tests pending |
-| [C# 12.0](#c-120) | 12 | 0 | 0 | 0 | 12 | suite tests pending |
-| [C# 13.0](#c-130) | 12 | 0 | 0 | 0 | 12 | suite tests pending |
-| [C# 14.0](#c-140) | 17 | 0 | 0 | 0 | 17 | suite tests pending |
-| [C# 15.0](#c-150) | 12 | 0 | 0 | 0 | 12 | suite tests pending |
+| C# version | features | complete | in progress | not yet | no tests yet | new suite tests passed | all suite tests passed |
+|---|---:|---:|---:|---:|---:|---|---|
+| [C# 1.0](#c-10) | 169 | 157 | 8 | 0 | 4 | 5,970 of 5,984, 99% | 5,970 of 5,984, 99% |
+| [C# 2.0](#c-20) | 38 | 15 | 15 | 0 | 8 | 4,009 of 4,022, 99% | 9,894 of 9,917, 99% |
+| [C# 3.0](#c-30) | 11 | 3 | 7 | 1 | 0 | 1,466 of 1,578, 92% | 11,111 of 11,256, 98% |
+| [C# 4.0](#c-40) | 4 | 1 | 3 | 0 | 0 | 97 of 239, 40% | 11,223 of 11,495, 97% |
+| [C# 5.0](#c-50) | 2 | 0 | 2 | 0 | 0 | 67 of 73, 91% | 11,378 of 11,524, 98% |
+| [C# 6.0](#c-60) | 18 | 7 | 8 | 0 | 3 | 99 of 114, 86% | 11,501 of 11,662, 98% |
+| [C# 7.0](#c-70) | 19 | 9 | 10 | 0 | 0 | 371 of 383, 96% | 11,870 of 12,036, 98% |
+| [C# 7.1](#c-71) | 4 | 2 | 2 | 0 | 0 | 16 of 18, 88% | 11,886 of 12,054, 98% |
+| [C# 7.2](#c-72) | 11 | 8 | 3 | 0 | 0 | 157 of 160, 98% | 12,043 of 12,214, 98% |
+| [C# 7.3](#c-73) | 12 | 3 | 9 | 0 | 0 | 62 of 66, 93% | 12,105 of 12,280, 98% |
+| [C# 8.0](#c-80) | 30 | 5 | 0 | 0 | 25 | suite tests pending | suite tests pending |
+| [C# 9.0](#c-90) | 25 | 2 | 3 | 0 | 20 | suite tests pending | suite tests pending |
+| [C# 10.0](#c-100) | 21 | 2 | 2 | 0 | 17 | suite tests pending | suite tests pending |
+| [C# 11.0](#c-110) | 22 | 0 | 5 | 2 | 15 | suite tests pending | suite tests pending |
+| [C# 12.0](#c-120) | 12 | 0 | 0 | 0 | 12 | suite tests pending | suite tests pending |
+| [C# 13.0](#c-130) | 12 | 0 | 0 | 0 | 12 | suite tests pending | suite tests pending |
+| [C# 14.0](#c-140) | 17 | 0 | 0 | 0 | 17 | suite tests pending | suite tests pending |
+| [C# 15.0](#c-150) | 12 | 0 | 0 | 0 | 12 | suite tests pending | suite tests pending |
 
-The last column counts every suite test that runs at that version, whichever feature it belongs to.
+New suite tests are those that run at this version and at no earlier one. All suite tests are every test
+that runs at this version, those of earlier versions included, whichever feature a test belongs to.
 
 ## C# 1.0
 

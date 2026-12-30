@@ -97,7 +97,7 @@ namespace Lamella.Net.Time
             for (int i = 12; i < 16; i++)
             {
                 int c = reply[i];
-                if (c >= 0x20 && c < 0x7F) code = code + ((char)c).ToString();
+                if (c >= 0x20 && c < 0x7F) code = string.Concat(code, ((char)c).ToString());
             }
             return code.Length == 0 ? "(none)" : code;
         }

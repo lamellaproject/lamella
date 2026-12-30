@@ -735,7 +735,9 @@ fn build_indices(
         JsValue::Undefined
     } else {
         let holder = interpreter.allocate(Object::new(None));
+        let mark = interpreter.roots_mark();
         for (name, index) in group_name_writes(&data.compiled.names, slots) {
+            interpreter.cut_back(mark);
             let value = at(interpreter, index as usize);
             set_own(interpreter, holder, name, value);
         }
@@ -881,7 +883,9 @@ pub(crate) fn install_protocol_methods(interpreter: &mut Interpreter, prototype:
         }
 
         let mut found: Vec<JsValue> = Vec::new();
+        let mark = interpreter.roots_mark();
         loop {
+            interpreter.cut_back(mark);
             let result = match regexp_exec(interpreter, &JsValue::Object(id), &subject) {
                 Completion::Normal(value) => value,
                 abrupt => return abrupt,
@@ -1025,12 +1029,16 @@ fn replace_all_matches(
     }
 
     let mut matches: Vec<ObjectId> = Vec::new();
+    let mut mark = interpreter.roots_mark();
     loop {
         let result = match regexp_exec(interpreter, &JsValue::Object(id), subject) {
             Completion::Normal(value) => value,
             abrupt => return abrupt,
         };
         let JsValue::Object(result) = result else { break };
+        interpreter.cut_back(mark);
+        interpreter.root_object(result);
+        mark = interpreter.roots_mark();
         matches.push(result);
         if !global {
             break;
@@ -1061,7 +1069,9 @@ fn replace_all_matches(
     let mut out = JsStringBuilder::new();
     let mut copied = 0usize;
 
+    let mark = interpreter.roots_mark();
     for result in matches {
+        interpreter.cut_back(mark);
         let length = match interpreter.get_property(result, &PropertyKey::from_str("length")) {
             Completion::Normal(value) => match interpreter.to_number_value(&value) {
                 Ok(number) => to_length(number),
@@ -1085,7 +1095,9 @@ fn replace_all_matches(
         };
 
         let mut captures: Vec<Option<JsString>> = Vec::new();
+        let captures_mark = interpreter.roots_mark();
         for index in 1..=captures_count {
+            interpreter.cut_back(captures_mark);
             let mut key = String::from("");
             key.push_str(&crate::format!("{index}"));
             let value = match interpreter.get_property(result, &PropertyKey::from_str(&key)) {
@@ -1128,6 +1140,13 @@ fn replace_all_matches(
             }
         } else {
             let literal = literal.clone().unwrap_or_default();
+            let named = match &named {
+                JsValue::Undefined => JsValue::Undefined,
+                given => JsValue::Object(match interpreter.to_object(given) {
+                    Ok(groups) => groups,
+                    Err(abrupt) => return abrupt,
+                }),
+            };
             match get_substitution(
                 interpreter,
                 &matched,
@@ -1194,8 +1213,10 @@ pub(crate) fn get_substitution(
 
     let mut out = JsStringBuilder::new();
     let mut index = 0usize;
+    let mark = interpreter.roots_mark();
 
     while index < template_units.len() {
+        interpreter.cut_back(mark);
         let unit = template_units[index];
         if unit != 0x24 {
             let run = template_units[index..].iter().position(|&unit| unit == 0x24);
@@ -1241,13 +1262,12 @@ pub(crate) fn get_substitution(
                                 index += 1;
                             }
                             Some(close) => {
-                                let name =
-                                    JsString::from_units(&template_units[index + 2..close]);
+                                let units = &template_units[index + 2..close];
+                                let mut name = interpreter.units_with_room(units.len())?;
+                                name.extend_from_slice(units);
+                                let key = PropertyKey::String(name.finish().into());
                                 let value = match named {
-                                    JsValue::Object(holder) => match interpreter.get_property(
-                                        *holder,
-                                        &PropertyKey::from_str(&name.to_lossy_string()),
-                                    ) {
+                                    JsValue::Object(holder) => match interpreter.get_property(*holder, &key) {
                                         Completion::Normal(value) => value,
                                         abrupt => return Err(abrupt),
                                     },
@@ -1383,7 +1403,15 @@ pub(crate) fn install_split(interpreter: &mut Interpreter, prototype: ObjectId) 
 
         let mut start = 0usize;
         let mut cursor = 0usize;
+        let mut mark = interpreter.roots_mark();
+        let mut kept = pieces.len();
         while cursor < units.len() {
+            interpreter.cut_back(mark);
+            for piece in &pieces[kept..] {
+                interpreter.root_value(piece);
+            }
+            kept = pieces.len();
+            mark = interpreter.roots_mark();
             if let Completion::Throw(error) = interpreter.set_property_or_throw(
                 splitter,
                 PropertyKey::from_str("lastIndex"),
@@ -1430,12 +1458,15 @@ pub(crate) fn install_split(interpreter: &mut Interpreter, prototype: ObjectId) 
                 },
                 abrupt => return abrupt,
             };
+            let mut capture_mark = interpreter.roots_mark();
             for index in 1..=captures {
                 let key = crate::format!("{index}");
                 let value = match interpreter.get_property(found, &PropertyKey::from_str(&key)) {
                     Completion::Normal(value) => value,
                     abrupt => return abrupt,
                 };
+                interpreter.cut_back_keeping_value(capture_mark, &value);
+                capture_mark = interpreter.roots_mark();
                 pieces.push(value);
                 if pieces.len() == limit {
                     return Completion::Normal(JsValue::Object(interpreter.new_array(pieces)));
@@ -1573,6 +1604,7 @@ fn regexp_string_iterator_next(
             true,
         ));
     };
+    interpreter.root_object(pattern);
 
     let found = match regexp_exec(interpreter, &JsValue::Object(pattern), &text) {
         Completion::Normal(value) => value,

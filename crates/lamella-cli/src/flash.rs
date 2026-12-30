@@ -298,7 +298,7 @@ pub fn flash_command(args: &[String]) -> ExitCode {
         BootloaderChoice::Keep
     };
     let placement = match placement_for(row, chosen, choice) {
-        Ok(placement) => placement,
+        Ok(placement) => placement.stating(manifest.as_ref().and_then(|manifest| manifest.base)),
         Err(why) => {
             eprintln!("lamella flash: {why}");
             return ExitCode::FAILURE;
@@ -543,10 +543,11 @@ fn user_row_step_beside_a_replace(
 }
 
 /// What a person is told before a write about the bootloader it keeps or replaces, or `None` on a
-/// board whose facts state no bootloader.
+/// board whose facts state no bootloader. On an Espressif chip the write reads from the board's flash what it
+/// keeps and what it replaces, and says so itself.
 fn placement_line(placement: &Placement) -> Option<String> {
     match placement {
-        Placement::Start { .. } => None,
+        Placement::Start { .. } | Placement::ByTheImage { .. } => None,
         Placement::Behind(bootloader) => Some(format!(
             "keeping the {} at {:#010x}-{:#010x}; the image is written behind it, from {:#010x}",
             bootloader.name,
@@ -583,12 +584,21 @@ fn placement_line(placement: &Placement) -> Option<String> {
 /// **AN IMAGE THAT THE PART HELD BEFORE THE WRITE IS NOT SAID TO BE WRITTEN.** A route that reads the
 /// flash before it writes finds it there and erases nothing, and the line says so.
 ///
+/// **A WRITE THAT THE PART ITSELF CHECKED SAYS SO.** An Espressif chip's ROM reads back what it wrote and
+/// answers a digest of it, which the write compares with the image's. That is a check of every byte, and the
+/// line names what made it.
+///
 /// A pure function so the wording is testable without a board.
 fn completion_line(programmer: Programmer, report: &lamella_flash_backend::Report) -> String {
     let bytes = report.bytes;
+    let digest = |what: &str| format!("by the digest that {what} worked out of the flash");
     if report.held {
+        let known = match report.verification {
+            lamella_flash_backend::Verification::Digest(what) => digest(what),
+            _ => String::from("as read back"),
+        };
         return format!(
-            "Nothing was written: the board already held these {bytes} B, as read back. The board is now running the \
+            "Nothing was written: the board already held these {bytes} B, {known}. The board is now running the \
              program."
         );
     }
@@ -600,6 +610,9 @@ fn completion_line(programmer: Programmer, report: &lamella_flash_backend::Repor
             ),
             _ => format!("Wrote and verified {bytes} B. The board is now running the program."),
         },
+        lamella_flash_backend::Verification::Digest(what) => {
+            format!("Wrote and verified {bytes} B, {}. The board is now running the program.", digest(what))
+        }
         lamella_flash_backend::Verification::NotPossible(_) => {
             format!("Wrote {bytes} B. The board is now running the program.\n{}", not_verified(programmer))
         }
@@ -615,8 +628,10 @@ fn completion_line(programmer: Programmer, report: &lamella_flash_backend::Repor
 fn two_region_completion(report: &lamella_flash_backend::SetReport) -> String {
     use lamella_flash_backend::Verification;
     let (boot, window) = (report.boot.bytes, report.window.bytes);
-    let read_back = |region: &lamella_flash_backend::Report| matches!(region.verification, Verification::ReadBack);
-    let mut text = if read_back(&report.boot) && read_back(&report.window) {
+    let checked = |region: &lamella_flash_backend::Report| {
+        matches!(region.verification, Verification::ReadBack | Verification::Digest(_))
+    };
+    let mut text = if checked(&report.boot) && checked(&report.window) {
         format!("Wrote and verified {boot} B, plus {window} B of external flash.")
     } else {
         format!("Wrote {boot} B, plus {window} B of external flash.")
@@ -624,7 +639,7 @@ fn two_region_completion(report: &lamella_flash_backend::SetReport) -> String {
     text.push_str(" The board is now running the program.");
     for (region, name) in [(&report.boot, "the part's flash"), (&report.window, "the external flash")] {
         match region.verification {
-            Verification::ReadBack => {}
+            Verification::ReadBack | Verification::Digest(_) => {}
             Verification::NotPossible(_) => {
                 text.push_str(&format!("\nNot verified: this route cannot read {name} back."));
             }
@@ -641,10 +656,6 @@ fn not_verified(programmer: Programmer) -> &'static str {
     match programmer {
         Programmer::Uf2Volume { .. } => {
             "Not verified: this route cannot read the flash back. The bootloader accepted the UF2 file."
-        }
-        Programmer::EspRomSerial { .. } => {
-            "Not read back: the chip's ROM cannot return its flash. It hashed the flash it wrote, and the MD5 \
-             matched the image's."
         }
         _ => "Not verified: this route cannot read the flash back.",
     }
@@ -2026,8 +2037,8 @@ What happens:
   The image is written to the board's chip, and the board then runs it. This does not compile
   anything: `lamella build <file> --board <board> --format <format>` writes what this takes, and
   `lamella deploy` does both in one step. The board needs nothing on it first. The last line says
-  whether the image was read back. The exit code is 0 once the image is written, and 1 when the
-  write is refused or fails.
+  how the write was checked. The exit code is 0 once the image is written, and 1 when the write is
+  refused or fails.
 
 Examples:
   lamella flash Program.uf2 --board raspberrypi-pico-2
@@ -2049,12 +2060,21 @@ Details:
   does --via probe. LAMELLA_PROBE_SERIAL says which probe to open, and it does not choose the
   route.
 
-  On an ESP32-C6 or ESP32-S31 board both routes go through the USB connector that reaches the chip's
-  own USB-Serial-JTAG controller, so neither needs a probe. The default writes over the chip's own
-  JTAG and reads every byte back. --via serial-port writes through the chip's ROM over the
-  controller's serial port, and compares the MD5 the ROM reports of what it wrote.
-  --probe <serial-number> names the controller on either route, by its USB serial number, which is
-  the chip's MAC address.
+  An Espressif board needs no probe. It is written through the USB connector that reaches the
+  chip's own USB-Serial-JTAG controller. An ESP32-C6 or ESP32-S31 board is written over the chip's
+  own JTAG, which reads every byte back, or with --via serial-port through the chip's ROM, over the
+  controller's serial port. An ESP32-P4 board is written through the ROM. That route writes only
+  the 64 KiB blocks of the flash that differ, and compares the MD5 that the ROM works out of the
+  flash with the image's. --probe <serial-number> names the controller on either route, by its USB
+  serial number, which is the chip's MAC address.
+
+  On an Espressif board the image itself says where it goes. One that the chip's ROM starts, such
+  as the firmware of Lamella's interpreter, goes to the place the ROM starts an image from, where it
+  replaces the board's bootloader. A program that a bootloader starts, such as the .bin of an
+  ESP-IDF project, goes into the partition that the board's own bootloader starts, and the
+  bootloader, its partition table and every other partition stay as they are. The write reads from
+  the board's flash which partition that is. It says what it keeps and what it replaces before it
+  erases anything.
 
   When several probes, drives or bootloaders could be the one, the write is refused with every
   candidate named. A write to the wrong board succeeds and reports nothing, so it is never guessed.
@@ -2075,7 +2095,8 @@ Details:
   reads every region back. On the volume route the regions go through the board's bootloader over
   USB before the image is copied, and are read back too, which needs the board to be the only one
   waiting in BOOTSEL. When the bootloader cannot be reached that way, they go in the image's UF2
-  instead, unverified, and the write says so.
+  instead, unverified, and the write says so. Through an Espressif chip's ROM they are checked by
+  the ROM's MD5, and one that would cover a partition of the board's own table is refused.
 
   On a board whose product ships a bootloader in flash, such as an Arduino Zero, the image is
   written behind the bootloader, which stays and starts it. The write is refused when no
@@ -2456,19 +2477,23 @@ mod tests {
         );
     }
 
-    /// **A WRITE THROUGH A CHIP's ROM SAYS THAT NOTHING WAS READ BACK AND THAT THE ROM's DIGEST OF THE
-    /// FLASH MATCHED**: the check that ran is of the flash, and it is not a read-back.
+    /// **A WRITE THROUGH A CHIP's ROM SAYS THAT THE ROM's DIGEST OF THE FLASH VERIFIED IT**, and so does one that found
+    /// the image there already: the ROM read every byte back from the flash to work the digest out.
     #[test]
-    fn a_write_through_a_chips_rom_credits_its_digest_and_claims_no_read_back() {
+    fn a_write_through_a_chips_rom_credits_the_roms_digest_of_the_flash() {
         let c6 = lamella_flash_routes::programmer_for("espressif-esp32-c6-devkitc-1").expect("the C6 is routed");
         let rom = c6.alternate.expect("the C6 is written by its ROM too");
         assert!(matches!(rom, Programmer::EspRomSerial { .. }), "{rom:?}");
-        let line = completion_line(rom, &report(4096, lamella_flash_backend::Verification::NotPossible("the ROM")));
+        let written = report(4096, lamella_flash_backend::Verification::Digest("the chip's ROM"));
         assert_eq!(
-            line,
-            "Wrote 4096 B. The board is now running the program.\n\
-             Not read back: the chip's ROM cannot return its flash. It hashed the flash it wrote, and the MD5 \
-             matched the image's."
+            completion_line(rom, &written),
+            "Wrote and verified 4096 B, by the digest that the chip's ROM worked out of the flash. The board is now \
+             running the program."
+        );
+        assert_eq!(
+            completion_line(rom, &lamella_flash_backend::Report { held: true, ..written }),
+            "Nothing was written: the board already held these 4096 B, by the digest that the chip's ROM worked out of \
+             the flash. The board is now running the program."
         );
     }
 

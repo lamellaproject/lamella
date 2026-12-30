@@ -91,7 +91,6 @@ fn collect_arguments(tokens: &[Token], pairs: &mut Vec<Span>, members: &mut Vec<
                 for part in &string.parts {
                     if let InterpolatedPart::Hole(hole) = part {
                         collect_arguments(&hole.tokens, pairs, members);
-                        collect_arguments(&hole.alignment, pairs, members);
                     }
                 }
             }

@@ -7,6 +7,7 @@ use crate::cil::{CallResolver, ImplicitFault};
 use crate::stackmaps::AssemblyStatics;
 
 mod initializer;
+mod filters;
 
 fn word(mb: &mut MirBuilder, n: u32) -> ValueId {
     mb.emit(MirType::I32, Inst::ConstInt { ty: MirType::I32, value: i64::from(n) })
@@ -40,7 +41,7 @@ fn region(
 
 pub(super) fn requests_helpers(inst: &Inst) -> bool {
     matches!(inst, Inst::PInvoke { import, .. }
-        if matches!(&**import, FAILED_INITIALIZER | cil::CAUGHT_EXCEPTION))
+        if matches!(&**import, FAILED_INITIALIZER | cil::CAUGHT_EXCEPTION | cil::filters::SEARCH | cil::filters::STATE))
 }
 
 #[cfg(feature = "riscv32")]
@@ -70,11 +71,21 @@ pub(super) fn append(
     }
     let root = crate::stackmaps::STACKMAP_KIND_OBJECT_REF << 14;
     let head = region(statics, "__lamella_initializer_failures", 4, vec![root])?;
-    funcs.push(initializer::record(head));
+    funcs.push(initializer::unfinished(head));
     names.push(FAILED_INITIALIZER.into());
     let index = funcs.len() as u32;
     funcs.push(factory(resolver, statics, head, index)?);
     names.push(cil::CAUGHT_EXCEPTION.into());
+    // The program owns the chain, including entries published by libraries.
+    // Only a retained method with exception handlers can keep these helpers.
+    let filtered = resolver.has_exception_filters();
+    if filtered || !resolver.references().is_empty() {
+        filters::append(statics, funcs, names, filtered)?;
+    }
+    let (mut mb, _) = MirBuilder::new(&[MirType::ManagedPtr]);
+    mb.ret_void();
+    funcs.push(mb.finish(None));
+    names.push(RUNNING_INITIALIZER.into());
     Ok(())
 }
 

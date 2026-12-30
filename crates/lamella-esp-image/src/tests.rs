@@ -16,7 +16,7 @@ const DIO_16MB_80MHZ: FlashSettings = FlashSettings { mode: SpiMode::Dio, size: 
 
 /// A linked ELF32 executable for `machine`, entered at `entry`, with one `PT_LOAD` for each
 /// `(p_paddr, p_vaddr, bytes)`.
-fn elf(machine: u16, entry: u32, segments: &[(u32, u32, &[u8])]) -> Vec<u8> {
+pub(crate) fn elf(machine: u16, entry: u32, segments: &[(u32, u32, &[u8])]) -> Vec<u8> {
     let count = segments.len();
     let mut out = Vec::new();
     out.extend_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -449,7 +449,7 @@ fn a_request_to_run_in_place_the_chip_cannot_take_is_refused_before_the_program_
     }
     assert_eq!(
         BuildError::NoInPlaceStart { chip: "ESP32-S31" }.to_string(),
-        "the chip table does not say how the ESP32-S31 starts a program in place: its row holds neither a direct boot nor a first stage"
+        "this build cannot yet start a linked program in place from the ESP32-S31's flash"
     );
 }
 

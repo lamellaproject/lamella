@@ -1,14 +1,19 @@
-//! Driving one flash write from start to finish: the order of commands, and what to do with each
+//! Driving one job of a ROM's loader from start to finish: the order of commands, and what to do with each
 //! answer.
+//!
+//! A job writes an image, asks which chip it is, reads the flash or asks for a digest of it. On its own it
+//! resets the chip into the loader first and, after a write, out of it again. Several jobs go through one visit:
+//! each but the last leaves the chip in the loader ([`Session::staying`]), and each but the first begins there
+//! ([`Session::from_the_loader`]).
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use lamella_esp_chip::{EspChip, RomSerial};
+use lamella_esp_chip::{EspChip, FlashSupply, RegisterChange, RevisionField, RomSerial};
 
 use crate::{
     deflate, request, response, Action, Command, Connector, FrameReader, ResetInto, Response,
-    ResponseError, StatusLen, SYNC_PAYLOAD,
+    ResponseError, StatusLen, READ_FLASH_MOST, SYNC_PAYLOAD,
 };
 
 /// The ways this protocol differs BETWEEN PARTS, gathered in one place.
@@ -35,6 +40,15 @@ pub struct Dialect {
     /// four to a part that wants five is refused as an invalid message** -- an error that names nothing
     /// about argument counts, so it is not discoverable from the failure.
     pub flash_begin_takes_fifth_word: bool,
+    /// Where this target's RTC watchdog has its registers, with the super watchdog's behind them. A job that uses the flash
+    /// over the chip's own USB serial port stops both first, because the reset over that port reaches neither. `None`
+    /// leaves them as they are, for a caller that does not know which chip it speaks to.
+    pub rtc_watchdog: Option<u32>,
+    /// Where this target keeps its revision, which says whether its flash needs what `flash_supply` gives.
+    pub revision: RevisionField,
+    /// How this target's flash gets its supply, where its ROM can leave it off: a job that uses the flash switches it on
+    /// first.
+    pub flash_supply: Option<FlashSupply>,
 }
 
 impl Dialect {
@@ -45,15 +59,21 @@ impl Dialect {
     /// [`NoDialect`] for a chip whose row does not say how its ROM speaks the protocol.
     pub const fn of(chip: &EspChip) -> Result<Dialect, NoDialect> {
         match chip.rom_serial {
-            Some(row) => Ok(Dialect::from_row(row)),
+            Some(row) => Ok(Dialect::from_row(chip, row)),
             None => Err(NoDialect { chip: chip.name }),
         }
     }
 
-    /// The dialect a chip table row's serial facts state.
+    /// The dialect that `chip`'s row states, with `row` as its serial facts.
     #[must_use]
-    pub const fn from_row(row: RomSerial) -> Dialect {
-        Dialect { status_len: StatusLen(row.status_bytes as usize), flash_begin_takes_fifth_word: row.flash_begin_takes_fifth_word }
+    pub const fn from_row(chip: &EspChip, row: RomSerial) -> Dialect {
+        Dialect {
+            status_len: StatusLen(row.status_bytes as usize),
+            flash_begin_takes_fifth_word: row.flash_begin_takes_fifth_word,
+            rtc_watchdog: Some(chip.watchdogs.rtc),
+            revision: chip.revision,
+            flash_supply: row.flash_supply,
+        }
     }
 
     /// The ESP32-C6.
@@ -135,6 +155,11 @@ const SYNC_ATTEMPTS: u32 = 10;
 /// digest's, whose wait [`DIGEST_WAIT_MS_PER_MIB`] lengthens.
 const ANSWER_WAIT_MS: u32 = 3_000;
 
+/// How long the answer to a READ_FLASH may take before the session makes another request behind it, in milliseconds. Over the chip's own USB port
+/// the ROM sends what it has behind every newline byte, and it does not end an answer whose last packet is full. A USB host hands on such a packet
+/// only once a shorter one has followed it, so the rest of that answer comes with the answer to the next request.
+const READ_WAIT_MS: u32 = 100;
+
 /// How much longer the digest's answer may take for each MiB of the image, in milliseconds. The ROM
 /// reads the whole image back from its flash to hash it before it answers, so the wait grows with the
 /// image; this is about twice the slowest rate a ROM was measured to hash at.
@@ -146,8 +171,20 @@ const DIGEST_WAIT_MS_PER_MIB: u32 = 4_000;
 /// erase one such block, by its own description.
 const ERASE_WAIT_MS_PER_BLOCK: u32 = 2_000;
 
+/// How long the answer to a compressed packet may take for each megabyte that the packet inflates to, in milliseconds, where that is
+/// longer than [`ANSWER_WAIT_MS`]: the ROM erases and writes those bytes before it answers. It is what Espressif's own tools allow.
+const WRITE_WAIT_MS_PER_MB: u64 = 40_000;
+
 /// The size of the erase block [`ERASE_WAIT_MS_PER_BLOCK`] is counted in: 64 KiB.
 const ERASE_BLOCK_BYTES: u64 = 64 * 1024;
+
+/// How many bytes from the flash's start a session has the ROM hash [`TIMES_COMPARED`] times before it relies on what the
+/// ROM says of the flash, or fewer on a smaller flash.
+const COMPARED_BYTES: u32 = 64 * 1024;
+
+/// How often the ROM hashes the same bytes before a session relies on it. A ROM answers every request for a flash that it
+/// does not reach with success: it reads noise there, an erase does nothing, and one answer alone does not show it.
+const TIMES_COMPARED: usize = 3;
 
 /// What the host should do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,15 +211,63 @@ pub enum Step {
     },
     /// The write failed, with the reason.
     Failed(Error),
-    /// An identification ([`Session::identify`]) read the chip's identity eFuses. Nothing was
-    /// erased or written, and the chip is still in download mode.
+    /// An identification ([`Session::identify`]) asked the ROM which chip it is in and read the chip's
+    /// identity eFuses. Nothing was erased or written, and the chip is still in download mode.
     Identified {
         /// The MAC address, most significant byte first, as the controller's USB serial number gives
         /// it.
         mac: [u8; 6],
         /// The chip revision vM.X, as (M, X).
         revision: (u8, u8),
+        /// What the ROM answered when it was asked which chip it is in.
+        security: SecurityInfo,
     },
+    /// The flash's bytes, from a session that reads them ([`Session::read_flash`]).
+    Read(Vec<u8>),
+    /// The MD5 of the flash's bytes, from a session that asks for it ([`Session::digest_of`]).
+    Hashed([u8; crate::digest::DIGEST_LEN]),
+}
+
+/// What a chip's ROM answers when it is asked which chip it is in ([`Command::GetSecurityInfo`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityInfo {
+    /// Its flags, one bit for each feature: [`secure_boot`](Self::secure_boot) and
+    /// [`secure_download`](Self::secure_download) read two of them.
+    pub flags: u32,
+    /// The eFuse field that turns flash encryption on and off, one more bit burned each time.
+    pub flash_crypt_count: u8,
+    /// The chip's number, the one an image's header names its chip by.
+    pub chip_id: u32,
+}
+
+impl SecurityInfo {
+    /// How many bytes the answer has.
+    const LEN: usize = 20;
+
+    /// The answer `data` holds, or `None` where it is too short for one.
+    fn read(data: &[u8]) -> Option<SecurityInfo> {
+        let word = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        (data.len() >= SecurityInfo::LEN).then(|| SecurityInfo { flags: word(0), flash_crypt_count: data[4], chip_id: word(12) })
+    }
+
+    /// Whether secure boot is on: the chip starts only an image signed for it.
+    #[must_use]
+    pub const fn secure_boot(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// Whether the chip allows only the secure download mode, in which its ROM reads no register and no flash.
+    #[must_use]
+    pub const fn secure_download(&self) -> bool {
+        self.flags & 1 << 2 != 0
+    }
+
+    /// Whether flash encryption is on, as it is while an odd number of the count's bits are burned: the chip
+    /// decrypts what it reads from its flash.
+    #[must_use]
+    pub const fn flash_encryption(&self) -> bool {
+        self.flash_crypt_count.count_ones() % 2 == 1
+    }
 }
 
 /// How many words an identification reads: the MAC address's low and high words, then the revision.
@@ -194,6 +279,12 @@ pub enum Error {
     /// The target never answered the establishing command. Almost always a board not in download
     /// mode, or a connector whose control signals do not reach its reset -- not a protocol fault.
     NoResponse,
+    /// The target answered the establishing command, and then a later one did not come back: the chip stopped or
+    /// was reset, or its cable came out.
+    WentQuiet {
+        /// The command that was not answered.
+        command: u8,
+    },
     /// The target answered a command with a failure status.
     Rejected {
         /// Which command.
@@ -211,6 +302,28 @@ pub enum Error {
         expected: u8,
         /// What answered.
         got: u8,
+    },
+    /// The chip is another one than the caller named. Nothing but its ROM's own answer was read.
+    AnotherChip {
+        /// The name of the chip the caller named.
+        expected: &'static str,
+        /// The number of the chip that answered.
+        found: u32,
+    },
+    /// The chip allows only the secure download mode, so nothing can be read from it.
+    SecureDownloadOnly,
+    /// The target gave different digests of the same bytes of its flash, one after the other, so it does not read what the
+    /// flash holds. Nothing was erased or written before it was asked.
+    ReadsDiffer {
+        /// How many bytes from the flash's start each digest covers.
+        len: u32,
+    },
+    /// The target answered a command with fewer bytes than the command's answer has, or other ones.
+    Unexpected {
+        /// Which command.
+        command: u8,
+        /// How many bytes it answered.
+        len: usize,
     },
     /// The image does not fit the chip as described.
     DoesNotFit {
@@ -241,6 +354,12 @@ impl core::fmt::Display for Error {
                 "the chip did not answer the ROM's SYNC, so it is not in its download mode: the reset into \
                  it did not take, or this port does not reach the chip's ROM",
             ),
+            Error::WentQuiet { command } => write!(
+                f,
+                "the chip's ROM did not answer {}, though it had answered before it: the chip stopped or was reset, \
+                 or its cable came out",
+                Opcode(*command)
+            ),
             Error::Rejected { command, error } => write!(
                 f,
                 "the ROM refused {} with error {error:#04x}: {}",
@@ -254,6 +373,27 @@ impl core::fmt::Display for Error {
                 Opcode(*got),
                 Opcode(*expected)
             ),
+            Error::AnotherChip { expected, found } => {
+                write!(f, "the chip that answers is ")?;
+                match u16::try_from(*found).ok().and_then(lamella_esp_chip::chip_by_number) {
+                    Some(chip) => write!(f, "an {}", chip.name)?,
+                    None => write!(f, "one that this build does not know, number {found}")?,
+                }
+                write!(f, ", and not an {expected}")
+            }
+            Error::SecureDownloadOnly => f.write_str(
+                "the chip's eFuses allow only its secure download mode, in which the ROM reads back neither a \
+                 register nor the flash, so nothing written could be checked",
+            ),
+            Error::ReadsDiffer { len } => write!(
+                f,
+                "the ROM read the same {len} bytes of the flash several times and worked out different MD5s, so what it \
+                 reads there cannot be relied on, and a write could not be checked. Take the board off its power for \
+                 some seconds, then try again"
+            ),
+            Error::Unexpected { command, len } => {
+                write!(f, "the ROM answered {} with {len} bytes, which is not that command's answer", Opcode(*command))
+            }
             Error::DoesNotFit { end, capacity } => write!(
                 f,
                 "the image would end at flash offset {end:#x}, past the end of the {capacity} B flash"
@@ -308,27 +448,61 @@ enum Phase {
     Resetting,
     /// Establishing the byte stream, with attempts remaining.
     Syncing(u32),
+    /// Asking the ROM which chip it is in.
+    AskingWhichChip,
     /// Reading the chip's identity eFuses: which of the [`IDENTITY_WORDS`] is outstanding.
     ReadingIdentity(usize),
+    /// Stopping the watchdogs that the reset into the loader did not reach.
+    StoppingWatchdogs,
+    /// Asking for the chip's revision, which says whether its ROM leaves the flash without its supply.
+    AskingRevision,
+    /// Asking for the eFuse that has the ROM switch the supply on itself.
+    AskingSupplyFuse,
+    /// Making the changes that give the flash its supply, which is ready so many milliseconds after them.
+    Supplying(&'static [RegisterChange], u32),
     /// Attaching the flash chip to the loader's controller.
     Attaching,
     /// Describing the chip's geometry.
     DescribingChip,
+    /// Asking for the digest of the same bytes again and again: how many of the answers agree so far.
+    Comparing(usize),
     /// Declaring the write.
     Beginning,
     /// Sending block `n` of the image.
     Sending(usize),
     /// Asking for the digest, the write's last request.
     Verifying,
+    /// Reading the flash, a piece at a time.
+    ReadingFlash,
+    /// Making another request behind a READ_FLASH whose answer has not come whole, and awaiting that answer still.
+    FetchingPiece,
+    /// Awaiting the answer to that other request, now that the piece has come.
+    PieceFetched,
+    /// Asking for a digest of the flash, for a caller that compares it.
+    Hashing,
     /// Emitting the final reset; nothing is outstanding.
     Finishing,
     /// Nothing more to do.
     Complete,
 }
 
-/// One flash write, driven by the caller.
+/// What a session does in the loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Job {
+    /// Writes its image and checks it by the target's digest.
+    Write,
+    /// Asks the ROM which chip it is in, and reads the identity eFuses where this chip's row has them.
+    Identify(EspChip),
+    /// Reads this many bytes of the flash.
+    Read(u32),
+    /// Asks for the digest of this many bytes of the flash.
+    Digest(u32),
+}
+
+/// One job in the loader, driven by the caller.
 #[derive(Debug)]
 pub struct Session {
+    job: Job,
     dialect: Dialect,
     params: FlashParams,
     offset: u32,
@@ -340,23 +514,33 @@ pub struct Session {
     queue: VecDeque<Action>,
     /// The reset sequence to emit once the write is done.
     finish_with: Vec<Action>,
+    /// Where the RTC watchdog has its registers, where the reset into the loader did not reach it: a job that uses the
+    /// flash stops it first, and the super watchdog with it.
+    left_running: Option<u32>,
     /// The image compressed, when this session drives the compressed path -- **and the fact that it
     /// is the compressed path.**
     ///
     /// One field rather than a payload plus a flag, so the two cannot disagree about which commands
     /// the session is speaking, and so a plain write does not carry a second copy of its image.
     deflated: Option<Vec<u8>>,
+    /// How many bytes of the image the target has inflated once it has the first data packet, the first two, and so on.
+    inflated: Vec<usize>,
     /// The digest the device reported, once it has -- and once it has MATCHED.
     digest: Vec<u8>,
     /// Which encoding that digest arrived in; set with `digest`.
     encoding: Option<DigestEncoding>,
     /// Set when the session has decided it is over.
     failure: Option<Error>,
-    /// The chip an identification names, whose row says where its identity eFuses are; `None` for a
-    /// write.
-    identifying: Option<EspChip>,
+    /// What the ROM answered when it was asked which chip it is in.
+    security: Option<SecurityInfo>,
     /// The identity words read so far, in [`identity_register`]'s order.
     identity: Vec<u32>,
+    /// The flash's bytes read so far.
+    read: Vec<u8>,
+    /// The digest of the flash that a [`Job::Digest`] asked for.
+    hashed: Option<[u8; crate::digest::DIGEST_LEN]>,
+    /// The digest that each of the [`TIMES_COMPARED`] has to give, once the first of them came.
+    compared: Option<[u8; crate::digest::DIGEST_LEN]>,
     /// How many answers the session has accepted: each moved it on by one step.
     accepted: usize,
 }
@@ -395,7 +579,7 @@ impl Session {
         offset: u32,
         image: Vec<u8>,
     ) -> Session {
-        Session::new(connector, dialect, params, offset, whole_words(image), None)
+        Session::new(connector, dialect, params, offset, whole_words(image), None, Job::Write)
     }
 
     /// Begins a COMPRESSED write of `image` at `offset`: the same image, padded to a whole number of
@@ -426,11 +610,11 @@ impl Session {
         method: deflate::Method,
     ) -> Session {
         let image = whole_words(image);
-        let deflated = deflate::zlib(&image, method);
-        Session::new(connector, dialect, params, offset, image, Some(deflated))
+        let (deflated, inflated) = deflate::zlib_in_packets(&image, method, BLOCK);
+        Session { inflated, ..Session::new(connector, dialect, params, offset, image, Some(deflated), Job::Write) }
     }
 
-    /// The two constructors' common body.
+    /// The constructors' common body.
     fn new(
         connector: Connector,
         dialect: Dialect,
@@ -438,11 +622,17 @@ impl Session {
         offset: u32,
         image: Vec<u8>,
         deflated: Option<Vec<u8>>,
+        job: Job,
     ) -> Session {
-        let end = u64::from(offset) + image.len() as u64;
+        let extent = match job {
+            Job::Read(len) | Job::Digest(len) => u64::from(len),
+            Job::Write | Job::Identify(_) => image.len() as u64,
+        };
+        let end = u64::from(offset) + extent;
         let failure = (end > u64::from(params.total_size))
             .then_some(Error::DoesNotFit { end, capacity: params.total_size });
         Session {
+            job,
             dialect,
             params,
             offset,
@@ -451,13 +641,99 @@ impl Session {
             reader: FrameReader::new(),
             queue: crate::reset_sequence(connector, ResetInto::DownloadMode).into(),
             finish_with: crate::reset_sequence(connector, ResetInto::Flash),
+            left_running: match connector {
+                Connector::ChipUsbSerial => dialect.rtc_watchdog,
+                Connector::UartBridge => None,
+            },
             deflated,
+            inflated: Vec::new(),
             digest: Vec::new(),
             encoding: None,
             failure,
-            identifying: None,
+            security: None,
             identity: Vec::new(),
+            read: Vec::new(),
+            hashed: None,
+            compared: None,
             accepted: 0,
+        }
+    }
+
+    /// Begins reading `len` bytes of the flash from `offset`, [`READ_FLASH_MOST`] at a time: [`Step::Read`] ends it.
+    ///
+    /// The ROM reads the flash itself, with no part of this crate in the chip's RAM. A request takes a fraction of
+    /// a millisecond over the chip's own USB port, so this is for a header or a table. A whole image is compared by
+    /// its digest, which the ROM works out in one request ([`Session::digest_of`]).
+    #[must_use]
+    pub fn read_flash(connector: Connector, dialect: Dialect, params: FlashParams, offset: u32, len: u32) -> Session {
+        Session::new(connector, dialect, params, offset, Vec::new(), None, Job::Read(len))
+    }
+
+    /// Begins asking for the MD5 of `len` bytes of the flash from `offset`, which the ROM reads to work it out:
+    /// [`Step::Hashed`] ends it.
+    #[must_use]
+    pub fn digest_of(connector: Connector, dialect: Dialect, params: FlashParams, offset: u32, len: u32) -> Session {
+        Session::new(connector, dialect, params, offset, Vec::new(), None, Job::Digest(len))
+    }
+
+    /// The same session for a chip that an earlier one left in its loader ([`Session::staying`]): it neither resets
+    /// the chip nor sends SYNC before its first request. Where the earlier one had `attached` the flash, this one
+    /// does not attach and describe it again, nor see again whether the ROM reads it.
+    #[must_use]
+    pub fn from_the_loader(mut self, attached: bool) -> Session {
+        if self.failure.is_none() {
+            self.queue.clear();
+            self.enter(if attached { self.once_the_flash_is_read() } else { self.first() });
+        }
+        self
+    }
+
+    /// The same session, leaving the chip in its loader at the end, where a write resets it into its flash.
+    #[must_use]
+    pub fn staying(mut self) -> Session {
+        self.finish_with.clear();
+        self
+    }
+
+    /// Whether the session attaches the flash, so that a session after it need not.
+    #[must_use]
+    pub fn uses_the_flash(&self) -> bool {
+        !matches!(self.job, Job::Identify(_))
+    }
+
+    /// The first step in the loader, once it answers.
+    fn first(&self) -> Phase {
+        match self.job {
+            Job::Identify(_) => Phase::AskingWhichChip,
+            Job::Write | Job::Read(_) | Job::Digest(_) if self.left_running.is_some() => Phase::StoppingWatchdogs,
+            Job::Write | Job::Read(_) | Job::Digest(_) => self.towards_the_flash(),
+        }
+    }
+
+    /// The first step towards the flash itself: on a target whose ROM can leave it without its supply, whether it does.
+    fn towards_the_flash(&self) -> Phase {
+        if self.dialect.flash_supply.is_some() { Phase::AskingRevision } else { Phase::Attaching }
+    }
+
+    /// The step that a chip of the revision vM.X, given as (M, X), needs before its flash can be attached.
+    fn supplying(&self, (major, minor): (u8, u8)) -> Phase {
+        let revision = u16::from(major) * 100 + u16::from(minor);
+        match self.dialect.flash_supply {
+            Some(supply) if revision < supply.off_from => Phase::Attaching,
+            Some(supply) if revision < supply.by_the_rom.from => Phase::Supplying(supply.on, supply.ready_after_ms),
+            Some(_) => Phase::AskingSupplyFuse,
+            None => Phase::Attaching,
+        }
+    }
+
+    /// The job's own first step, once the flash is attached and described and the ROM was seen to read it.
+    fn once_the_flash_is_read(&self) -> Phase {
+        match self.job {
+            Job::Write => Phase::Beginning,
+            Job::Read(0) => Phase::Finishing,
+            Job::Read(_) => Phase::ReadingFlash,
+            Job::Digest(_) => Phase::Hashing,
+            Job::Identify(_) => Phase::AskingWhichChip,
         }
     }
 
@@ -466,14 +742,20 @@ impl Session {
     /// over.
     #[must_use]
     pub fn outstanding(&self) -> Option<Command> {
+        if self.queue.iter().any(|action| matches!(action, Action::Write(_))) {
+            return None;
+        }
         match self.phase {
             Phase::Syncing(_) => Some(Command::Sync),
-            Phase::ReadingIdentity(_) => Some(Command::ReadReg),
+            Phase::AskingWhichChip | Phase::PieceFetched => Some(Command::GetSecurityInfo),
+            Phase::ReadingIdentity(_) | Phase::AskingRevision | Phase::AskingSupplyFuse => Some(Command::ReadReg),
+            Phase::StoppingWatchdogs | Phase::Supplying(..) => Some(Command::WriteReg),
             Phase::Attaching => Some(Command::SpiAttach),
             Phase::DescribingChip => Some(Command::SpiSetParams),
             Phase::Beginning => Some(self.begin_command()),
             Phase::Sending(_) => Some(self.data_command()),
-            Phase::Verifying => Some(Command::SpiFlashMd5),
+            Phase::Comparing(_) | Phase::Verifying | Phase::Hashing => Some(Command::SpiFlashMd5),
+            Phase::ReadingFlash | Phase::FetchingPiece => Some(Command::ReadFlash),
             Phase::Resetting | Phase::Finishing | Phase::Complete => None,
         }
     }
@@ -486,16 +768,18 @@ impl Session {
     }
 
     /// Begins asking the ROM which chip it is, in `dialect`: the reset into download mode, the sync,
-    /// then a register read of each of `chip`'s identity eFuses, which [`Step::Identified`] reports.
+    /// the ROM's own answer to which chip it is in, and then a register read of each of `chip`'s identity
+    /// eFuses, which [`Step::Identified`] reports.
+    ///
+    /// **A chip other than `chip` is refused by the ROM's answer, before a register is read**
+    /// ([`Error::AnotherChip`]): the eFuses are at other addresses there, and a ROM that is asked for an address
+    /// where its chip has nothing stops answering. So is a chip that allows only the secure download mode.
     ///
     /// **Nothing is erased or written, and the chip is left in download mode**, so a caller can check
     /// the identity against the board it meant before a write session's declaration erases anything.
     #[must_use]
     pub fn identify(connector: Connector, chip: &EspChip, dialect: Dialect) -> Session {
-        let mut session = Session::new(connector, dialect, FlashParams::serial_nor(0), 0, Vec::new(), None);
-        session.finish_with = Vec::new();
-        session.identifying = Some(*chip);
-        session
+        Session::new(connector, dialect, FlashParams::serial_nor(0), 0, Vec::new(), None, Job::Identify(*chip)).staying()
     }
 
     /// The bytes the data commands carry: the compressed form when there is one, else the image.
@@ -533,8 +817,9 @@ impl Session {
     pub fn blocks_sent(&self) -> usize {
         match self.phase {
             Phase::Sending(n) => n,
-            Phase::Resetting | Phase::Syncing(_) | Phase::Attaching | Phase::DescribingChip
-            | Phase::Beginning => 0,
+            Phase::Resetting | Phase::Syncing(_) | Phase::AskingWhichChip | Phase::StoppingWatchdogs
+            | Phase::AskingRevision | Phase::AskingSupplyFuse | Phase::Supplying(..) | Phase::Attaching
+            | Phase::DescribingChip | Phase::Comparing(_) | Phase::Beginning => 0,
             _ => self.total_blocks(),
         }
     }
@@ -544,7 +829,8 @@ impl Session {
     /// This is a distinct call rather than an empty [`Session::feed`], because silence MEANS something
     /// and what it means depends on which command is outstanding. While establishing the stream it is
     /// ordinary -- the part may still be booting -- and costs one of a bounded number of attempts.
-    /// After that it is a fault: a target that has answered once and then goes quiet is not going to
+    /// While a piece of the flash is read, the answer may lie in the chip's USB port, and one other request
+    /// fetches it. Otherwise it is a fault: a target that has answered once and then goes quiet is not going to
     /// be coaxed by repetition, and retrying forever would turn a broken board into a hang.
     pub fn timeout(&mut self) {
         match self.phase {
@@ -555,8 +841,9 @@ impl Session {
                     self.queue.push_back(Action::Write(request(Command::Sync, &SYNC_PAYLOAD)));
                 }
             }
+            Phase::ReadingFlash => self.enter(Phase::FetchingPiece),
             Phase::Resetting | Phase::Finishing | Phase::Complete => {}
-            _ => self.failure = Some(Error::NoResponse),
+            _ => self.failure = self.outstanding().map(|command| Error::WentQuiet { command: command as u8 }),
         }
     }
 
@@ -589,12 +876,15 @@ impl Session {
             }
             Phase::Syncing(0) => Step::Failed(Error::NoResponse),
             Phase::Syncing(_) => Step::Await { timeout_ms: 500 },
-            Phase::Complete => match (self.identifying, self.encoding) {
-                (Some(chip), _) if self.identity.len() == IDENTITY_WORDS => Step::Identified {
+            Phase::Complete => match (self.job, self.security, self.encoding, self.hashed) {
+                (Job::Identify(chip), Some(security), ..) if self.identity.len() == IDENTITY_WORDS => Step::Identified {
                     mac: chip.mac(self.identity[0], self.identity[1]),
                     revision: chip.revision.decode(self.identity[2]),
+                    security,
                 },
-                (_, Some(encoding)) => Step::Done { device_digest: self.digest.clone(), encoding },
+                (Job::Write, _, Some(encoding), _) => Step::Done { device_digest: self.digest.clone(), encoding },
+                (Job::Read(len), ..) if self.read.len() == len as usize => Step::Read(self.read.clone()),
+                (Job::Digest(_), _, _, Some(digest)) => Step::Hashed(digest),
                 _ => Step::Failed(self.failure.clone().unwrap_or(Error::NoResponse)),
             },
             Phase::Finishing => {
@@ -607,8 +897,9 @@ impl Session {
     }
 
     /// How long to wait for the answer to the outstanding request: [`ANSWER_WAIT_MS`]; for the
-    /// declaration longer, by the time the ROM may take to erase the region it declares; and for the
-    /// digest longer, by the time the ROM may take to hash an image of this length.
+    /// declaration longer, by the time the ROM may take to erase the region it declares; for a compressed
+    /// packet as long as what it inflates to may take; for the digest longer, by the time the ROM may
+    /// take to hash an image of this length; and for a piece of the flash [`READ_WAIT_MS`], and then the usual time.
     fn answer_wait_ms(&self) -> u32 {
         match self.phase {
             Phase::Beginning => {
@@ -618,11 +909,26 @@ impl Session {
                 let erasing = blocks * u64::from(ERASE_WAIT_MS_PER_BLOCK);
                 ANSWER_WAIT_MS.saturating_add(u32::try_from(erasing).unwrap_or(u32::MAX))
             }
-            Phase::Verifying => {
-                let hashing = (self.image.len() as u64 * u64::from(DIGEST_WAIT_MS_PER_MIB)).div_ceil(1024 * 1024);
+            Phase::Sending(n) => {
+                let before = if n == 0 { 0 } else { self.inflated.get(n - 1).copied().unwrap_or_default() };
+                let bytes = self.inflated.get(n).map_or(0, |all| all - before) as u64;
+                ANSWER_WAIT_MS.max(u32::try_from(bytes * WRITE_WAIT_MS_PER_MB / 1_000_000).unwrap_or(u32::MAX))
+            }
+            Phase::Comparing(_) | Phase::Verifying | Phase::Hashing => {
+                let hashing = (u64::from(self.digested().1) * u64::from(DIGEST_WAIT_MS_PER_MIB)).div_ceil(1024 * 1024);
                 ANSWER_WAIT_MS.saturating_add(u32::try_from(hashing).unwrap_or(u32::MAX))
             }
+            Phase::ReadingFlash => READ_WAIT_MS,
             _ => ANSWER_WAIT_MS,
+        }
+    }
+
+    /// What the digest request covers: where in the flash it begins, and how many bytes.
+    fn digested(&self) -> (u32, u32) {
+        match (self.phase, self.job) {
+            (Phase::Comparing(_), _) => (0, self.params.total_size.min(COMPARED_BYTES)),
+            (_, Job::Digest(len)) => (self.offset, len),
+            _ => (self.offset, self.image.len() as u32),
         }
     }
 
@@ -677,15 +983,44 @@ impl Session {
     /// Moves to the next phase after a successful answer.
     fn advance(&mut self, answer: Response) {
         self.accepted += 1;
-        self.phase = match self.phase {
-            Phase::Syncing(_) if self.identifying.is_some() => Phase::ReadingIdentity(0),
-            Phase::Syncing(_) => Phase::Attaching,
+        let next = match self.phase {
+            Phase::Syncing(_) => self.first(),
+            Phase::AskingWhichChip => {
+                if let Err(problem) = self.check_which_chip(&answer) {
+                    self.failure = Some(problem);
+                    return;
+                }
+                Phase::ReadingIdentity(0)
+            }
+            Phase::StoppingWatchdogs => self.towards_the_flash(),
+            Phase::AskingRevision => self.supplying(self.dialect.revision.decode(answer.value)),
+            Phase::AskingSupplyFuse => match self.dialect.flash_supply {
+                Some(supply) if supply.by_the_rom.efuse.is_set(answer.value) => Phase::Supplying(supply.by_the_rom.before, 0),
+                Some(supply) => Phase::Supplying(supply.on, supply.ready_after_ms),
+                None => Phase::Attaching,
+            },
+            Phase::Supplying(_, ready_after_ms) => {
+                if ready_after_ms != 0 {
+                    self.queue.push_back(Action::Delay(ready_after_ms));
+                }
+                Phase::Attaching
+            }
             Phase::ReadingIdentity(n) => {
                 self.identity.push(answer.value);
-                if n + 1 < IDENTITY_WORDS { Phase::ReadingIdentity(n + 1) } else { Phase::Complete }
+                if n + 1 < IDENTITY_WORDS { Phase::ReadingIdentity(n + 1) } else { Phase::Finishing }
             }
             Phase::Attaching => Phase::DescribingChip,
-            Phase::DescribingChip => Phase::Beginning,
+            Phase::DescribingChip => Phase::Comparing(0),
+            Phase::Comparing(agree) => {
+                let Some((digest, _)) = read_digest(&answer.data) else {
+                    return self.unexpected(&answer);
+                };
+                if *self.compared.get_or_insert(digest) != digest {
+                    self.failure = Some(Error::ReadsDiffer { len: self.digested().1 });
+                    return;
+                }
+                if agree + 1 < TIMES_COMPARED { Phase::Comparing(agree + 1) } else { self.once_the_flash_is_read() }
+            }
             Phase::Beginning => Phase::Sending(0),
             Phase::Sending(n) if n + 1 < self.total_blocks() => Phase::Sending(n + 1),
             Phase::Sending(_) => Phase::Verifying,
@@ -705,10 +1040,77 @@ impl Session {
                     }
                 }
             }
-            other => other,
+            Phase::ReadingFlash | Phase::FetchingPiece => {
+                let (_, len) = self.next_piece();
+                match answer.data.get(..len as usize) {
+                    Some(piece) => self.read.extend_from_slice(piece),
+                    None => return self.unexpected(&answer),
+                }
+                if self.phase == Phase::FetchingPiece { Phase::PieceFetched } else { self.behind_a_piece() }
+            }
+            Phase::PieceFetched => self.behind_a_piece(),
+            Phase::Hashing => match read_digest(&answer.data) {
+                Some((digest, _)) => {
+                    self.hashed = Some(digest);
+                    Phase::Finishing
+                }
+                None => return self.unexpected(&answer),
+            },
+            other @ (Phase::Resetting | Phase::Finishing | Phase::Complete) => other,
         };
-        let next = match self.phase {
-            Phase::ReadingIdentity(n) => self.identifying.map(|chip| (Command::ReadReg, words(&[identity_register(&chip, n)]))),
+        self.enter(next);
+    }
+
+    /// Stops the session at an answer that is not one to its command.
+    fn unexpected(&mut self, answer: &Response) {
+        self.failure = Some(Error::Unexpected { command: answer.command, len: answer.data.len() });
+    }
+
+    /// Takes the ROM's answer to which chip it is in, which has to be the chip that the caller named, with a
+    /// download mode in which it can be read.
+    fn check_which_chip(&mut self, answer: &Response) -> Result<(), Error> {
+        let Some(security) = SecurityInfo::read(&answer.data) else {
+            return Err(Error::Unexpected { command: answer.command, len: answer.data.len() });
+        };
+        self.security = Some(security);
+        if let Job::Identify(chip) = self.job
+            && let Some(boot) = chip.boot
+            && u32::from(boot.chip_id) != security.chip_id
+        {
+            return Err(Error::AnotherChip { expected: chip.name, found: security.chip_id });
+        }
+        if security.secure_download() { Err(Error::SecureDownloadOnly) } else { Ok(()) }
+    }
+
+    /// The next piece of the flash to read: where it begins, and how many bytes, none once all are read.
+    fn next_piece(&self) -> (u32, u32) {
+        let read = self.read.len() as u32;
+        let len = if let Job::Read(len) = self.job { len } else { 0 };
+        (self.offset + read, (len - read).min(READ_FLASH_MOST))
+    }
+
+    /// The phase behind a piece of the flash that was read: the next piece's, or the end.
+    fn behind_a_piece(&self) -> Phase {
+        if self.next_piece().1 == 0 { Phase::Finishing } else { Phase::ReadingFlash }
+    }
+
+    /// Makes `phase` the one the session is in, and queues the request that it begins with, so the caller's next poll hands it out.
+    fn enter(&mut self, phase: Phase) {
+        self.phase = phase;
+        let next = match phase {
+            Phase::AskingWhichChip | Phase::FetchingPiece => Some((Command::GetSecurityInfo, Vec::new())),
+            Phase::ReadingIdentity(n) => match self.job {
+                Job::Identify(chip) => Some((Command::ReadReg, words(&[identity_register(&chip, n)]))),
+                _ => None,
+            },
+            Phase::StoppingWatchdogs => {
+                self.left_running.map(|rtc| (Command::WriteReg, words(&crate::watchdog::stopped(rtc).concat())))
+            }
+            Phase::AskingRevision => Some((Command::ReadReg, words(&[self.dialect.revision.register]))),
+            Phase::AskingSupplyFuse => {
+                self.dialect.flash_supply.map(|supply| (Command::ReadReg, words(&[supply.by_the_rom.efuse.register])))
+            }
+            Phase::Supplying(changes, _) => Some((Command::WriteReg, entries(changes))),
             // The ROM loader's attach request is 8 bytes: the connection word, zero for the chip's
             // own SPI flash, then the legacy flash mode flag, normally zero (the Serial Protocol
             // document, "SPI Attach Command").
@@ -726,16 +1128,20 @@ impl Session {
             )),
             Phase::Beginning => Some((self.begin_command(), self.flash_begin_args())),
             Phase::Sending(_) => None,
-            Phase::Verifying => Some((
-                Command::SpiFlashMd5,
-                words(&[self.offset, self.image.len() as u32, 0, 0]),
-            )),
-            _ => None,
+            Phase::Comparing(_) | Phase::Verifying | Phase::Hashing => {
+                let (offset, len) = self.digested();
+                Some((Command::SpiFlashMd5, words(&[offset, len, 0, 0])))
+            }
+            Phase::ReadingFlash => {
+                let (offset, len) = self.next_piece();
+                Some((Command::ReadFlash, words(&[offset, len])))
+            }
+            Phase::Resetting | Phase::Syncing(_) | Phase::PieceFetched | Phase::Finishing | Phase::Complete => None,
         };
         if let Some((command, data)) = next {
             self.queue.push_back(Action::Write(request(command, &data)));
         }
-        if let Phase::Sending(n) = self.phase {
+        if let Phase::Sending(n) = phase {
             let (header, block) = self.block_parts(n);
             self.queue.push_back(Action::Write(crate::data_request(
                 self.data_command(),
@@ -813,17 +1219,7 @@ impl Session {
     /// chip precisely because such things differ. Deciding by LENGTH is safe: the two forms are 32 and
     /// 16 bytes, so a reply cannot be read as the wrong one.
     fn check_digest(&self, reported: &[u8]) -> Option<DigestEncoding> {
-        if reported.len() == crate::digest::DIGEST_LEN * 2
-            && reported == crate::digest::md5_hex(&self.image).as_slice()
-        {
-            return Some(DigestEncoding::AsciiHex);
-        }
-        if reported.len() == crate::digest::DIGEST_LEN
-            && reported == crate::digest::md5(&self.image).as_slice()
-        {
-            return Some(DigestEncoding::Raw);
-        }
-        None
+        read_digest(reported).filter(|(digest, _)| *digest == crate::digest::md5(&self.image)).map(|(_, encoding)| encoding)
     }
 
     /// Block `n` of the image, as its four descriptive words and the bytes themselves -- **kept apart
@@ -846,6 +1242,28 @@ impl Session {
         let chunk = &payload[start..(start + BLOCK).min(payload.len())];
         (words(&[chunk.len() as u32, n as u32, 0, 0]), chunk)
     }
+}
+
+/// The digest that `reported` holds, in either of the forms it arrives in ([`DigestEncoding`]), which their
+/// lengths tell apart; `None` for bytes of another length, or of the longer one that are no hexadecimal digits.
+fn read_digest(reported: &[u8]) -> Option<([u8; crate::digest::DIGEST_LEN], DigestEncoding)> {
+    if let Ok(raw) = reported.try_into() {
+        return Some((raw, DigestEncoding::Raw));
+    }
+    if reported.len() != crate::digest::DIGEST_LEN * 2 {
+        return None;
+    }
+    let mut digest = [0; crate::digest::DIGEST_LEN];
+    for (byte, pair) in digest.iter_mut().zip(reported.chunks_exact(2)) {
+        let digit = |at: usize| char::from(pair[at]).to_digit(16);
+        *byte = u8::try_from(digit(0)? << 4 | digit(1)?).ok()?;
+    }
+    Some((digest, DigestEncoding::AsciiHex))
+}
+
+/// `changes` as the entries of one [`Command::WriteReg`] request, which the ROM takes in order.
+fn entries(changes: &[RegisterChange]) -> Vec<u8> {
+    changes.iter().flat_map(|change| words(&[change.register, change.set, change.set | change.clear, change.wait_us])).collect()
 }
 
 /// Little-endian words, which is how every argument in this protocol is carried.
@@ -879,6 +1297,9 @@ fn ok_response(command: u8, data: &[u8], status_len: StatusLen) -> Vec<u8> {
     packet.extend_from_slice(&alloc::vec![0u8; status_len.0]);
     crate::frame(&packet)
 }
+
+#[cfg(test)]
+mod visit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -958,9 +1379,15 @@ mod tests {
             .collect()
     }
 
-    /// Drives an identification against a ROM that answers a register read with the word `memory`
-    /// holds at its address, and every other request with success; returns each request's opcode
-    /// and argument words.
+    /// What the ROM of the chip numbered `chip_id` answers when it is asked which chip it is in.
+    fn security_of(chip_id: u32) -> [u8; 20] {
+        let mut answer = [0; 20];
+        answer[12..16].copy_from_slice(&chip_id.to_le_bytes());
+        answer
+    }
+
+    /// Drives an identification against an ESP32-C6's ROM that answers a register read with the word
+    /// `memory` holds at its address; returns each request's opcode and argument words.
     fn run_identify(session: &mut Session, memory: &[(u32, u32)]) -> (Vec<(u8, Vec<u32>)>, Step) {
         let mut sent = Vec::new();
         for _ in 0..10_000 {
@@ -970,7 +1397,11 @@ mod tests {
                     let (command, data) = (body[1], args(&body[8..]));
                     let word = memory.iter().find(|(address, _)| data.first() == Some(address)).map_or(0, |(_, word)| *word);
                     let value = if command == Command::ReadReg as u8 { word } else { 0 };
-                    session.feed(&value_response(command, value, StatusLen::FOUR));
+                    if command == Command::GetSecurityInfo as u8 {
+                        session.feed(&ok_response(command, &security_of(13), StatusLen::FOUR));
+                    } else {
+                        session.feed(&value_response(command, value, StatusLen::FOUR));
+                    }
                     sent.push((command, data));
                 }
                 Step::Do(_) | Step::Await { .. } => {}
@@ -980,8 +1411,8 @@ mod tests {
         panic!("session did not finish");
     }
 
-    /// **AN IDENTIFICATION ASKS THE ROM FOR THE CHIP's IDENTITY eFUSES, AND NAMES THE CHIP**: after
-    /// the sync, one register read for each of the MAC address's two words and for the revision, at
+    /// **AN IDENTIFICATION ASKS THE ROM WHICH CHIP IT IS IN, THEN FOR THE CHIP's IDENTITY eFUSES**: after the
+    /// sync, one register read for each of the MAC address's two words and for the revision, at
     /// the addresses the chip table's row gives, and nothing that attaches, erases or writes the
     /// flash. The chip is left in download mode, so no reset out of it follows.
     #[test]
@@ -992,10 +1423,11 @@ mod tests {
         let (sent, outcome) = run_identify(&mut session, &memory);
         let opcodes: Vec<u8> = sent.iter().map(|(command, _)| *command).collect();
         let read = Command::ReadReg as u8;
-        assert_eq!(opcodes, [Command::Sync as u8, read, read, read]);
-        let addresses: Vec<u32> = sent[1..].iter().map(|(_, data)| data[0]).collect();
+        assert_eq!(opcodes, [Command::Sync as u8, Command::GetSecurityInfo as u8, read, read, read]);
+        let addresses: Vec<u32> = sent[2..].iter().map(|(_, data)| data[0]).collect();
         assert_eq!(addresses, [0x600B_0844, 0x600B_0848, 0x600B_0850]);
-        assert_eq!(outcome, Step::Identified { mac: [0x9C, 0xCC, 0x01, 0x43, 0xDD, 0xC8], revision: (0, 2) });
+        let security = SecurityInfo { flags: 0, flash_crypt_count: 0, chip_id: 13 };
+        assert_eq!(outcome, Step::Identified { mac: [0x9C, 0xCC, 0x01, 0x43, 0xDD, 0xC8], revision: (0, 2), security });
         assert_eq!(session.poll(), outcome, "nothing follows the answer, a reset least of all");
     }
 
@@ -1012,7 +1444,11 @@ mod tests {
                         answer[8] = 1;
                         answer[9] = 0x05;
                     }
-                    session.feed(&crate::frame(&answer));
+                    if body[1] == Command::GetSecurityInfo as u8 {
+                        session.feed(&ok_response(body[1], &security_of(13), StatusLen::FOUR));
+                    } else {
+                        session.feed(&crate::frame(&answer));
+                    }
                 }
                 Step::Do(_) | Step::Await { .. } => {}
                 done => break done,
@@ -1037,6 +1473,9 @@ mod tests {
                 Command::Sync as u8,
                 Command::SpiAttach as u8,
                 Command::SpiSetParams as u8,
+                Command::SpiFlashMd5 as u8,
+                Command::SpiFlashMd5 as u8,
+                Command::SpiFlashMd5 as u8,
                 Command::FlashDeflBegin as u8,
                 Command::FlashDeflData as u8,
                 Command::SpiFlashMd5 as u8,
@@ -1105,7 +1544,7 @@ mod tests {
         let compressed_len = session.transfer_len();
         let (sent, _) = run_recording(&mut session, &crate::digest::md5_hex(&image));
         let (_, request) =
-            sent.iter().find(|(command, _)| *command == Command::SpiFlashMd5 as u8).expect("sent");
+            sent.iter().rfind(|(command, _)| *command == Command::SpiFlashMd5 as u8).expect("sent");
         let words = args(request);
         assert_eq!(words[0], OFFSET);
         assert_eq!(words[1], image.len() as u32);
@@ -1147,7 +1586,8 @@ mod tests {
         assert!(matches!(done, Step::Done { .. }));
     }
 
-    /// The command order is the protocol's, and every command appears exactly where it should.
+    /// The command order is the protocol's, and every command appears exactly where it should. The three digests
+    /// before the declaration are of the same bytes, and see that the target reads its flash at all.
     #[test]
     fn a_write_issues_the_commands_in_order() {
         let image = alloc::vec![0xAB; 100];
@@ -1160,6 +1600,9 @@ mod tests {
                 Command::Sync as u8,
                 Command::SpiAttach as u8,
                 Command::SpiSetParams as u8,
+                Command::SpiFlashMd5 as u8,
+                Command::SpiFlashMd5 as u8,
+                Command::SpiFlashMd5 as u8,
                 Command::FlashBegin as u8,
                 Command::FlashData as u8,
                 Command::SpiFlashMd5 as u8,
@@ -1249,18 +1692,17 @@ mod tests {
     /// A digest of the right VALUE but the wrong LENGTH is not accepted -- which is what stops the
     /// two-encoding tolerance from becoming a way for a mis-sliced response to slip through. The
     /// hexadecimal form with two stray status bytes still attached is the concrete case, and it is the
-    /// exact damage a wrong [`StatusLen`] does.
+    /// exact damage a wrong [`StatusLen`] does. The first digest that a session asks for shows it, before the write is
+    /// declared.
     #[test]
-    fn a_digest_with_status_bytes_still_attached_does_not_verify() {
+    fn a_digest_with_status_bytes_still_attached_stops_the_session() {
         let image = alloc::vec![0x5A; 3];
         let mut mis_sliced = crate::digest::md5_hex(&image);
         mis_sliced.extend_from_slice(&[0x00, 0x00]);
         let mut session = session_for(image);
-        let (_, outcome) = run(&mut session, &mis_sliced);
-        assert!(
-            matches!(outcome, Step::Failed(Error::NotVerified { .. })),
-            "a digest that is right except for its length must not verify: {outcome:?}"
-        );
+        let (sent, outcome) = run(&mut session, &mis_sliced);
+        assert_eq!(outcome, Step::Failed(Error::Unexpected { command: Command::SpiFlashMd5 as u8, len: 34 }));
+        assert!(!sent.contains(&(Command::FlashBegin as u8)), "nothing is erased: {sent:02x?}");
     }
 
     /// An image spanning several blocks sends one data command per block, and the LAST one is short
@@ -1395,7 +1837,7 @@ mod tests {
         for (takes_fifth, expected_words) in [(true, 5), (false, 4)] {
             let session = Session::write_flash(
                 Connector::UartBridge,
-                Dialect { status_len: StatusLen::FOUR, flash_begin_takes_fifth_word: takes_fifth },
+                Dialect { flash_begin_takes_fifth_word: takes_fifth, ..Dialect::ESP32C6 },
                 FlashParams::serial_nor(8 * 1024 * 1024),
                 0x20_0000,
                 image.clone(),
@@ -1463,8 +1905,8 @@ mod tests {
                 Step::Failed(problem) => {
                     panic!("surplus sync replies must not stop the session: {problem:?}")
                 }
-                Step::Identified { .. } => panic!("a write session identified the chip"),
                 Step::Do(_) | Step::Await { .. } => {}
+                other => panic!("a write session ended as another job: {other:?}"),
             }
         }
         panic!("session did not finish");
@@ -1507,7 +1949,7 @@ mod tests {
         let mut signals_before_sync = 0;
         let mut saw_sync = false;
         let mut signals_after_end = 0;
-        let mut saw_end = false;
+        let (mut wrote, mut saw_end) = (false, false);
         for _ in 0..10_000 {
             match session.poll() {
                 Step::Do(Action::SetDtr(_) | Action::SetRts(_)) => {
@@ -1523,9 +1965,8 @@ mod tests {
                     if command == Command::Sync as u8 {
                         saw_sync = true;
                     }
-                    if command == Command::SpiFlashMd5 as u8 {
-                        saw_end = true;
-                    }
+                    wrote |= command == Command::FlashData as u8;
+                    saw_end |= wrote && command == Command::SpiFlashMd5 as u8;
                     let payload: &[u8] =
                         if command == Command::SpiFlashMd5 as u8 { &truthful } else { &[] };
                     let mut packet = alloc::vec![0x01, command];
@@ -1538,7 +1979,7 @@ mod tests {
                 Step::Do(_) | Step::Await { .. } => {}
                 Step::Done { .. } => break,
                 Step::Failed(problem) => panic!("unexpected failure: {problem:?}"),
-                Step::Identified { .. } => panic!("a write session identified the chip"),
+                other => panic!("a write session ended as another job: {other:?}"),
             }
         }
         assert!(signals_before_sync >= 4, "a reset into download mode precedes the first command");
@@ -1554,7 +1995,7 @@ mod tests {
         for (digest, verifies) in [(crate::digest::md5_hex(&image), true), (crate::digest::md5_hex(b"other"), false)] {
             let mut session = compressed_session_for(image.clone(), deflate::Method::Fixed);
             let mut during_reset = Vec::new();
-            let (mut answered, mut ended) = (false, false);
+            let (mut wrote, mut answered, mut ended) = (false, false, false);
             let outcome = loop {
                 assert!(!session.verified() || verifies, "a digest that does not match never verifies");
                 assert!(answered || !session.verified(), "nothing is verified before the ROM's digest arrives");
@@ -1562,10 +2003,11 @@ mod tests {
                     Step::Do(Action::Write(bytes)) => {
                         let body = crate::unescape(&bytes[1..bytes.len() - 1]);
                         let command = body[1];
-                        ended |= command == Command::SpiFlashMd5 as u8;
+                        wrote |= command == Command::FlashDeflData as u8;
+                        ended |= wrote && command == Command::SpiFlashMd5 as u8;
                         let payload: &[u8] = if command == Command::SpiFlashMd5 as u8 { &digest } else { &[] };
                         session.feed(&ok_response(command, payload, StatusLen::FOUR));
-                        answered |= command == Command::SpiFlashMd5 as u8;
+                        answered |= wrote && command == Command::SpiFlashMd5 as u8;
                     }
                     Step::Do(_) if ended => during_reset.push(session.verified()),
                     Step::Do(_) | Step::Await { .. } => {}
@@ -1602,6 +2044,8 @@ mod tests {
         let fit = said(Error::DoesNotFit { end: 0x80_0100, capacity: 8 * 1024 * 1024 });
         assert!(fit.contains("0x800100") && fit.contains("8388608 B"), "{fit}");
         assert!(said(Error::NoResponse).contains("download mode"));
+        let differ = said(Error::ReadsDiffer { len: 65536 });
+        assert!(differ.contains("65536 bytes") && differ.contains("off its power"), "{differ}");
         assert!(said(Error::Malformed(ResponseError::LengthMismatch)).contains("declares"));
     }
 
@@ -1617,7 +2061,14 @@ mod tests {
             refused.to_string(),
             "the chip table does not say how the ESP32-S31's ROM speaks the serial download protocol"
         );
-        assert_eq!(Dialect::of(&lamella_esp_chip::ESP32_C6), Ok(Dialect { status_len: StatusLen(4), flash_begin_takes_fifth_word: true }));
+        let c6 = Dialect {
+            status_len: StatusLen(4),
+            flash_begin_takes_fifth_word: true,
+            rtc_watchdog: Some(0x600B_1C00),
+            revision: lamella_esp_chip::ESP32_C6.revision,
+            flash_supply: None,
+        };
+        assert_eq!(Dialect::of(&lamella_esp_chip::ESP32_C6), Ok(c6));
     }
 
     /// A framed success response to `command` that carries `value` in its value word and `data` after
@@ -1672,7 +2123,7 @@ mod tests {
             assert!(matches!(done, Step::Done { .. }), "{len} bytes: {done:?}");
             let digest_wait = waits
                 .iter()
-                .find(|(command, _)| *command == Command::SpiFlashMd5 as u8)
+                .rfind(|(command, _)| *command == Command::SpiFlashMd5 as u8)
                 .map(|(_, wait)| *wait)
                 .expect("the digest was asked for");
             let measured_ms = len as u64 * 1_930 / (1024 * 1024);
@@ -1775,7 +2226,12 @@ mod tests {
                             stale = word;
                             session.feed(&answer_with(command, word, &[]));
                         } else {
-                            let payload: &[u8] = if command == Command::SpiFlashMd5 as u8 { digest } else { &[] };
+                            let security = security_of(32);
+                            let payload: &[u8] = match Command::from_opcode(command) {
+                                Some(Command::SpiFlashMd5) => digest,
+                                Some(Command::GetSecurityInfo) => &security,
+                                _ => &[],
+                            };
                             session.feed(&answer_with(command, stale, payload));
                         }
                     }
@@ -1789,11 +2245,15 @@ mod tests {
         let digest = crate::digest::md5_hex(&image);
         let done = drive(&mut session_for(image), &digest);
         assert!(matches!(done, Step::Done { .. }), "the write: {done:?}");
-        let dialect = Dialect { status_len: StatusLen(4), flash_begin_takes_fifth_word: true };
+        let dialect = Dialect::of(&lamella_esp_chip::ESP32_S31).unwrap();
         let mut identify = Session::identify(Connector::ChipUsbSerial, &lamella_esp_chip::ESP32_S31, dialect);
         assert_eq!(
             drive(&mut identify, &[]),
-            Step::Identified { mac: [0x1C, 0x29, 0x04, 0xD0, 0xC4, 0x58], revision: (0, 0) },
+            Step::Identified {
+                mac: [0x1C, 0x29, 0x04, 0xD0, 0xC4, 0x58],
+                revision: (0, 0),
+                security: SecurityInfo { flags: 0, flash_crypt_count: 0, chip_id: 32 },
+            },
             "the identification"
         );
     }
@@ -1844,6 +2304,8 @@ mod tests {
                 self.compressed = command == Command::FlashDeflBegin as u8;
             } else if command == Command::FlashData as u8 || command == Command::FlashDeflData as u8 {
                 self.received.extend_from_slice(&body[24..]);
+            } else if command == Command::SpiFlashMd5 as u8 && self.begun.is_none() {
+                return ok_response(command, &crate::digest::md5_hex(b"the flash's start"), StatusLen::FOUR);
             } else if command == Command::SpiFlashMd5 as u8 {
                 self.program();
                 let start = WordRom::at(words[0]);
@@ -1936,7 +2398,7 @@ mod tests {
                 .flat_map(|(_, body)| body[16..].to_vec())
                 .collect();
             assert_eq!(data, whole, "{} B: the data", image.len());
-            let digest = sent.iter().find(|(command, _)| *command == Command::SpiFlashMd5 as u8).expect("a digest request");
+            let digest = sent.iter().rfind(|(command, _)| *command == Command::SpiFlashMd5 as u8).expect("a digest request");
             assert_eq!(args(&digest.1)[..2], [OFFSET, padded as u32], "{} B: the range hashed", image.len());
         }
     }

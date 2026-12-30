@@ -377,13 +377,12 @@ pub enum InterpolatedPart {
 /// A `{ expression [, alignment] [: format] }` hole in an interpolated string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterpolatedHole {
-    /// The expression's tokens, trivia included, ending WITHOUT an end-of-file marker. Spans are
-    /// offsets into the original file.
+    /// The tokens of the expression and of the alignment behind it, trivia and the comma between
+    /// them included, ending WITHOUT an end-of-file marker. Spans are offsets into the original file.
     pub tokens: Vec<Token>,
-    /// The alignment expression's tokens, when a `,` was present; empty otherwise. It is an
-    /// expression rather than a number because csc binds it as one -- `$"{n,99999999999}"` draws
-    /// `CS0266`/`CS0150`, the ordinary constant-conversion pair, measured.
-    pub alignment: Vec<Token>,
+    /// The `:` that ends the tokens, also where no format stands behind it. Without one they end at
+    /// the closing brace.
+    pub colon: Option<Span>,
     /// The format specifier's text after a `:`, taken literally. `None` when there was no `:`;
     /// never `Some("")`, which is `CS8089`.
     pub format: Option<Box<str>>,

@@ -499,7 +499,7 @@ fn emit_prologue(
         out.push(Instruction::new(Opcode::Initobj, Operand::Token(ty)));
         return Ok(());
     }
-    crate::expr::open_sequence(&prologue.spilled, frame, tokens, out)?;
+    crate::expr::open_sequence(&prologue.spilled, None, frame, tokens, out)?;
     out.push(Instruction::new(Opcode::Ldarg, Operand::Variable(0)));
     let result = prologue.arguments.iter().try_for_each(|argument| {
         crate::expr::emit_argument(argument, frame, tokens, out)
@@ -1668,7 +1668,7 @@ pub(crate) fn emit_statement_expression(
             return emit_compound(operand, step_operator(increment), None, user_step, None, *checked, frame, tokens, out, Leave::Discard);
         }
         BoundExprKind::Sequence { spilled, value } => {
-            crate::expr::open_sequence(spilled, frame, tokens, out)?;
+            crate::expr::open_sequence(spilled, Some(value), frame, tokens, out)?;
             let result = emit_statement_expression(value, frame, tokens, out);
             frame.close_temp_scope();
             return result;

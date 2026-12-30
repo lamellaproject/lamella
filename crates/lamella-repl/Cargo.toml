@@ -24,6 +24,8 @@ lamella-wire-host = { path = "../lamella-wire-host", default-features = false, f
 # The reference-assembly search as a TEST build makes it: it also looks at this source tree's test
 # corlib, first, so these tests bind that corlib wherever they run. Nothing built for use looks there.
 lamella-wire-host = { path = "../lamella-wire-host", default-features = false, features = ["fixture-corlib"] }
+# The C# version that a test compiles its submissions for.
+lamella-syntax = { path = "../lamella-syntax" }
 
 [lints]
 workspace = true

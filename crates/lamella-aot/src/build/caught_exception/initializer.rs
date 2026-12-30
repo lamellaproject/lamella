@@ -1,4 +1,6 @@
-//! A failed type initializer keeps its cause even when the first handler ignores it.
+//! What an access does when the initializer of its class has not ended well. It waits while
+//! another thread runs the initializer, and it raises a failure, whose cause is kept even
+//! when the first handler ignores it.
 
 use super::*;
 
@@ -31,21 +33,26 @@ fn address(mb: &mut MirBuilder, head: StaticOwner) -> ValueId {
     )
 }
 
-/// The first call arrives with the original exception in flight. The flag
-/// marks each later access, even when the heap had no room for the record.
-/// No path here needs the constructor or the text of an exception message.
-pub(super) fn record(head: StaticOwner) -> Function {
+/// The thunk that ran the initializer calls this with the original exception
+/// in flight and a flag that says the initializer has ended. Every other
+/// call comes from an access to the class. The flag marks a failure even
+/// when the heap had no room for the record. No path here needs the
+/// constructor or the text of an exception message.
+pub(super) fn unfinished(head: StaticOwner) -> Function {
     let object = MirType::ObjectRef;
     let (mut mb, args) = MirBuilder::new(&[MirType::ManagedPtr, object]);
     let flag = args[0];
-    let state = mb.emit(
-        MirType::I32,
-        Inst::Load {
-            address: flag,
-            width: 4,
-            signed: false,
-        },
-    );
+    let read = Inst::Load {
+        address: flag,
+        width: 4,
+        signed: false,
+    };
+    let runs = |mb: &mut MirBuilder, state| {
+        let rhs = word(mb, UNRECORDED);
+        let op = CmpOp::UnsignedGt;
+        mb.emit(MirType::I32, Inst::Compare { op, lhs: state, rhs })
+    };
+    let state = mb.emit(MirType::I32, read.clone());
     let key = mb.emit(
         object,
         Inst::Convert {
@@ -53,12 +60,42 @@ pub(super) fn record(head: StaticOwner) -> Function {
             value: flag,
         },
     );
+    let running = mb.block();
+    let ended = mb.block();
+    let done = mb.block();
+    let entered = mb.block();
+    let waited = mb.block();
+    let check = mb.block();
     let missing = mb.block();
     let first = mb.block();
     let retry = mb.block();
     let save = mb.block();
     let failed = mb.block();
     let raise = mb.block();
+    let unended = runs(&mut mb, state);
+    mb.branch(unended, running, entered);
+    mb.at(entered);
+    mb.jump(check, vec![state]);
+
+    // Where it still runs behind this call, it runs on this thread, or
+    // waiting for it would be a deadlock.
+    mb.at(running);
+    mb.side(Inst::PInvoke {
+        import: RUNNING_INITIALIZER.into(),
+        args: vec![flag],
+    });
+    let state = mb.emit(MirType::I32, read);
+    let unended = runs(&mut mb, state);
+    mb.branch(unended, done, ended);
+    mb.at(ended);
+    let well = matches_tag(&mut mb, state, TYPE_INIT_RAN as u32);
+    mb.branch(well, done, waited);
+    mb.at(waited);
+    mb.jump(check, vec![state]);
+    mb.at(done);
+    mb.ret_void();
+
+    let state = mb.enter(check, &[MirType::I32])[0];
     let recorded = matches_tag(&mut mb, state, TYPE_INIT_POISONED as u32);
     mb.branch(recorded, raise, missing);
 
@@ -83,6 +120,14 @@ pub(super) fn record(head: StaticOwner) -> Function {
     let cause = mb.enter(save, &[MirType::I32, object]);
     let clear = word(&mut mb, 0);
     mb.store_own_static(cil::G_EXCEPTION_TAG_OFFSET, clear);
+    // The allocation can let other threads run while finalizers make room.
+    // They wait until the flag says how the initializer has ended.
+    let recording = mb.frame_address();
+    mb.side(Inst::Store {
+        address: flag,
+        width: 4,
+        value: recording,
+    });
     // Row zero cannot name a declared type. Only the program allocates
     // these records, and a handler never receives one as its exception.
     let node = allocate(

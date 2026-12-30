@@ -4,7 +4,7 @@ use crate::builtins::arg;
 use crate::interpreter::{Completion, Interpreter};
 use crate::object::{
     Combinator, CombinatorKind, Object, PromiseCapability, PromiseReaction, PromiseState,
-    PromiseStatus, PropertyKey, Resolver,
+    PromiseStatus, Property, PropertyKey, Resolver,
 };
 use crate::value::{JsValue, ObjectId};
 use crate::Vec;
@@ -113,7 +113,9 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
             }
             Err(abrupt) => return abrupt,
         };
+        let mark = interpreter.roots_mark();
         loop {
+            interpreter.cut_back(mark);
             let stepped = match crate::iterator::iterator_step(interpreter, &mut record) {
                 Ok(stepped) => stepped,
                 Err(Completion::Throw(error)) => {
@@ -245,7 +247,9 @@ fn combine(
         Err(abrupt) => return abrupt,
     };
     let mut index = 0u32;
+    let mark = interpreter.roots_mark();
     loop {
+        interpreter.cut_back(mark);
         let stepped = match crate::iterator::iterator_step(interpreter, &mut record) {
             Ok(stepped) => stepped,
             Err(Completion::Throw(error)) => {
@@ -602,11 +606,9 @@ fn release_one(interpreter: &mut Interpreter, state: ObjectId) -> Completion {
             let errors = interpreter.new_array(values);
             let error = interpreter.make_error("AggregateError", "every promise was rejected");
             if let JsValue::Object(id) = &error {
-                interpreter.set_record_field(
-                    *id,
-                    PropertyKey::from_str("errors"),
-                    JsValue::Object(errors),
-                );
+                interpreter
+                    .object_mut(*id)
+                    .set_own(PropertyKey::from_str("errors"), Property::builtin(JsValue::Object(errors)));
             }
             let reject = capability.reject.clone();
             interpreter.call_value(&reject, JsValue::Undefined, crate::vec![error])

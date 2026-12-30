@@ -13,6 +13,7 @@ mod factory;
 mod members;
 mod methods;
 mod records;
+mod types;
 
 pub(crate) use records::Records;
 mod values;
@@ -165,7 +166,11 @@ impl Definition {
 struct Images<'a> {
     images: Vec<&'a Assembly<'a>>,
     core: usize,
-    closed: BTreeMap<Definition, BTreeSet<TypeHandle>>,
+    // Includes partially open types returned by reflection. This records
+    // common declarations and never establishes a layout for allocation.
+    constructions: BTreeMap<Definition, BTreeSet<TypeHandle>>,
+    // Only parameters exposed by the program's type queries have descriptors.
+    parameters: BTreeSet<TypeHandle>,
 }
 
 impl<'a> Images<'a> {
@@ -173,13 +178,14 @@ impl<'a> Images<'a> {
         Self {
             images,
             core,
-            closed: BTreeMap::new(),
+            constructions: BTreeMap::new(),
+            parameters: BTreeSet::new(),
         }
     }
 
     /// A definition and its constructed types share declarations and an enclosing type.
     fn handles(&self, owner: Definition) -> Option<impl Iterator<Item = TypeHandle> + '_> {
-        let instances = self.closed.get(&owner).into_iter().flatten().copied();
+        let instances = self.constructions.get(&owner).into_iter().flatten().copied();
         Some(core::iter::once(owner.handle()?).chain(instances))
     }
 
@@ -195,7 +201,7 @@ impl<'a> Images<'a> {
 
     fn instance(&self, root: Definition, ty: &crate::generics::TypeArg) -> Option<TypeHandle> {
         let handle = crate::generics::instantiation_handle(&ty.name());
-        self.closed.get(&root)?.get(&handle).copied()
+        self.constructions.get(&root)?.get(&handle).copied()
     }
 
     fn closed_type(&self, image: usize, sig: &SigType) -> Option<TypeHandle> {
@@ -451,10 +457,6 @@ fn index_images<'a>(images: &Images<'a>) -> Result<Index<'a>, BuildError> {
     for (image, source) in images.images.iter().enumerate() {
         let methods = source.method_owners();
         for (token, row) in source.all_custom_attributes() {
-            if token.table() != table::TYPE_DEF {
-                continue;
-            }
-            let owner = Definition { image, token };
             let incomplete = || {
                 BuildError::UnmetDemand(alloc::format!(
                     "cannot resolve the custom attribute constructor {:?} on type {:?} in {}",
@@ -463,9 +465,25 @@ fn index_images<'a>(images: &Images<'a>) -> Result<Index<'a>, BuildError> {
                     source.assembly_name().unwrap_or("the input image"),
                 ))
             };
-            let handles = images.handles(owner).ok_or_else(incomplete)?;
+            let handles = match token.table() {
+                table::TYPE_DEF => images
+                    .handles(Definition { image, token })
+                    .ok_or_else(incomplete)?
+                    .collect(),
+                table::GENERIC_PARAM => {
+                    // A parameter owns its attributes independently of the
+                    // declaring type and of every argument substituted for it.
+                    let Some(handle) = types::parameter_handle(image, token.row())
+                        .filter(|h| images.parameters.contains(h))
+                    else {
+                        continue;
+                    };
+                    vec![handle]
+                }
+                _ => continue,
+            };
             index
-                .add(images, image, &methods, row, handles.collect())
+                .add(images, image, &methods, row, handles)
                 .ok_or_else(incomplete)?;
         }
     }
@@ -476,10 +494,36 @@ fn index_images<'a>(images: &Images<'a>) -> Result<Index<'a>, BuildError> {
 pub(super) struct Readers {
     pub(super) names: Vec<String>,
     pub(super) records: Records,
+    identities: Vec<TypeMeta>,
     slots: Vec<(TypeHandle, usize, u32)>,
+    static_range: Option<core::ops::Range<u32>>,
 }
 
 impl Readers {
+    /// Reflected types can point only to the image and to one another.
+    /// These words never hold references to managed heap objects.
+    fn storage(&mut self, resolver: &MetadataResolver<'_>, bytes: u32) -> Option<u32> {
+        let start = resolver::non_generic_region_words(resolver.assembly(), resolver.references())
+            .checked_mul(4)?;
+        let range = self.static_range.get_or_insert(start..start);
+        let offset = range.end;
+        range.end = offset.checked_add(bytes)?;
+        Some(offset)
+    }
+
+    pub(super) fn reserve_statics(
+        &self,
+        statics: &mut crate::stackmaps::AssemblyStatics,
+    ) -> Result<(), BuildError> {
+        if let Some(range) = &self.static_range {
+            if statics.region_bytes != range.start {
+                return Err(BuildError::UnmetDemand("overlapping reflection statics".into()));
+            }
+            statics.region_bytes = range.end;
+        }
+        Ok(())
+    }
+
     pub(super) fn descriptors(
         &self,
         resolver: &MetadataResolver<'_>,
@@ -487,8 +531,13 @@ impl Readers {
     ) -> Result<(), BuildError> {
         let missing =
             |h| BuildError::UnmetDemand(alloc::format!("cannot describe reflection type {h:?}"));
+        for descriptor in &self.identities {
+            if !descriptors.iter().any(|d| d.handle == descriptor.handle) {
+                descriptors.push(descriptor.clone());
+            }
+        }
         for &handle in &self.records.handles {
-            if !self.records.vectors.contains_key(&handle)
+            if !self.records.arrays.contains_key(&handle)
                 && !descriptors.iter().any(|d| d.handle == handle)
             {
                 descriptors.push(
@@ -498,31 +547,46 @@ impl Readers {
                 );
             }
         }
-        // A signature can be the only use of a vector. Supply the same header
-        // and dispatch tables as an allocation, even when there is no newarr.
-        if !self.records.vectors.is_empty() {
+        // A signature or MakeArrayType can be the only use of an array.
+        // Resolve its name from the inside out regardless of handle order.
+        let arrays = &self.records.arrays;
+        if !arrays.is_empty() {
             let base = resolver.system_array_meta().ok_or_else(|| {
-                BuildError::UnmetDemand("a reflected vector needs System.Array".into())
+                BuildError::UnmetDemand("a reflected array needs System.Array".into())
             })?;
-            for (&handle, array) in &self.records.vectors {
-                let ty = array.element.ok_or_else(|| missing(handle))?;
+            for (&handle, array) in arrays {
+                let mut ty = handle;
+                let mut suffix = String::new();
+                let mut depth = 0;
+                while let Some(layer) = arrays.get(&ty) {
+                    if depth == arrays.len() {
+                        return Err(missing(handle));
+                    }
+                    suffix = alloc::format!("[{}]{suffix}", ",".repeat((layer.rank - 1) as usize));
+                    ty = layer.element;
+                    depth += 1;
+                }
                 let element = descriptors
                     .iter()
                     .find(|d| d.handle == ty)
                     .ok_or_else(|| missing(ty))?;
+                let (kind, cast) = array.layout.unwrap_or((
+                    resolver::ELEMENT_KIND_OPAQUE,
+                    resolver::ARRAY_CAST_CLASS_NONE,
+                ));
                 let mut vector = array_dispatch(handle, &base);
                 vector.full_name = element
                     .full_name
                     .as_ref()
-                    .map(|name| alloc::format!("{name}[]").into());
+                    .map(|name| alloc::format!("{name}{suffix}").into());
                 vector.words = Some(
                     vec![
-                        resolver::ARRAY_DESC_MARK | 1,
-                        array.element_kind,
-                        element.type_tag,
+                        resolver::ARRAY_DESC_MARK | array.rank,
+                        kind,
+                        if ty == array.element { element.type_tag } else { 0 },
                         0,
                         0,
-                        array.element_cast_class,
+                        cast,
                     ]
                     .into_boxed_slice(),
                 );
@@ -563,16 +627,18 @@ pub(super) fn append<'a>(
         return Ok(readers);
     };
     let mut images = Images::new(images, core);
+    let mut arguments = BTreeMap::new();
     if descriptors
         .iter()
         .any(|meta| meta.handle.0 >> 24 == crate::generics::INSTANTIATION_HANDLE_TABLE)
     {
-        for (handle, owner, token) in resolver.instantiation_owners() {
+        for (handle, owner, token, args) in resolver.instantiation_owners() {
             if descriptors.iter().any(|meta| meta.handle == handle)
                 && let Some(image) = images.images.iter().position(|a| core::ptr::eq(*a, owner))
             {
+                arguments.insert(handle, (0, args));
                 images
-                    .closed
+                    .constructions
                     .entry(Definition { image, token })
                     .or_default()
                     .insert(handle);
@@ -600,6 +666,14 @@ pub(super) fn append<'a>(
             }
         }
     }
+    let serialized = if presence || values {
+        arguments::constructions(&images).ok_or_else(|| {
+            BuildError::UnmetDemand("conflicting type identities in custom attributes".into())
+        })?
+    } else {
+        BTreeMap::new()
+    };
+    types::append(resolver, &mut images, arguments, serialized, funcs, &mut readers)?;
     let mut index = (presence || values)
         .then(|| index_images(&images))
         .transpose()?;

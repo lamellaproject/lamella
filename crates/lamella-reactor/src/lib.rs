@@ -93,14 +93,55 @@ pub fn block_point_into(
     env: &mut dyn ReactorEnv,
     woken: &mut [u32],
 ) -> Option<usize> {
+    let over = wait(parks.iter().map(|&(_, reason)| reason), env)?;
+    let mut count = 0;
+    for &(id, reason) in parks {
+        if !over.ends(reason) {
+            continue;
+        }
+        if let WaitReason::Io(socket) = reason {
+            env.net_deregister(socket);
+        }
+        if let Some(slot) = woken.get_mut(count) {
+            *slot = id;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+/// What had come when a [`wait`] ended: the time, and the sockets that were ready.
+pub struct Waited {
+    now: u64,
+    ready: [u32; READY_BATCH],
+    count: usize,
+}
+
+impl Waited {
+    /// Whether a thread that is parked for `reason` goes on now.
+    #[must_use]
+    pub fn ends(&self, reason: WaitReason) -> bool {
+        match reason {
+            WaitReason::Sleep(deadline) => deadline <= self.now,
+            WaitReason::Io(socket) => self.ready[..self.count].contains(&socket),
+        }
+    }
+}
+
+/// The blocking wait of [`block_point`] alone, for a scheduler that keeps no list of its parked threads: `parks` names
+/// what each of them waits for, and is gone through more than once. The scheduler then asks the answer about each
+/// thread ([`Waited::ends`]), and drops a socket from the poll-set when its last waiter goes on. Nothing here asks for
+/// memory, so a program whose heap is full can sleep. `None` where there is nothing external to wait for.
+#[must_use]
+pub fn wait(parks: impl Iterator<Item = WaitReason> + Clone, env: &mut dyn ReactorEnv) -> Option<Waited> {
     let nearest_deadline = parks
-        .iter()
-        .filter_map(|(_, reason)| match reason {
-            WaitReason::Sleep(deadline) => Some(*deadline),
+        .clone()
+        .filter_map(|reason| match reason {
+            WaitReason::Sleep(deadline) => Some(deadline),
             WaitReason::Io(_) => None,
         })
         .min();
-    let any_io = parks.iter().any(|(_, reason)| matches!(reason, WaitReason::Io(_)));
+    let any_io = parks.clone().any(|reason| matches!(reason, WaitReason::Io(_)));
     if nearest_deadline.is_none() && !any_io {
         return None;
     }
@@ -109,37 +150,14 @@ pub fn block_point_into(
         (Some(_), None) => Some(0),
         (None, _) => None,
     };
-    let mut ready_buf = [0u32; READY_BATCH];
-    let ready = if any_io {
-        let n = env.net_poll_into(timeout, &mut ready_buf);
-        &ready_buf[..n]
-    } else {
-        if let Some(ms) = timeout {
-            env.sleep_millis(ms);
-        }
-        &ready_buf[..0]
-    };
-    let now = env.now_millis().unwrap_or(u64::MAX);
+    let mut ready = [0u32; READY_BATCH];
     let mut count = 0;
-    for (id, reason) in parks {
-        let wake = match reason {
-            WaitReason::Sleep(deadline) => *deadline <= now,
-            WaitReason::Io(socket) => {
-                let hit = ready.contains(socket);
-                if hit {
-                    env.net_deregister(*socket);
-                }
-                hit
-            }
-        };
-        if wake {
-            if let Some(slot) = woken.get_mut(count) {
-                *slot = *id;
-                count += 1;
-            }
-        }
+    if any_io {
+        count = env.net_poll_into(timeout, &mut ready);
+    } else if let Some(ms) = timeout {
+        env.sleep_millis(ms);
     }
-    Some(count)
+    Some(Waited { now: env.now_millis().unwrap_or(u64::MAX), ready, count })
 }
 
 /// The most ready sockets [`block_point_into`] drains in one call (its fixed stack poll buffer).
@@ -147,8 +165,8 @@ pub fn block_point_into(
 pub const READY_BATCH: usize = 64;
 
 /// A stateful park store over [`block_point`], for a scheduler (e.g. the AOT native scheduler) that
-/// would rather `park`/`unpark` than rebuild the park slice each idle. The C# interpreter derives
-/// its slice from its own thread table and calls [`block_point`] directly, so it does not use this.
+/// would rather `park`/`unpark` than rebuild the park slice each idle. The C# interpreter reads what
+/// its threads wait for from its own thread table and calls [`wait`], so it does not use this.
 #[derive(Default)]
 pub struct Reactor {
     parks: Vec<(u32, WaitReason)>,

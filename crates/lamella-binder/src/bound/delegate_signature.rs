@@ -1,6 +1,11 @@
 //! Identity and reference conversions for delegate-value signatures (edition 4, 14.5.10.3).
 
-use super::{Binder, LanguageVersion, TypeKind, TypeSymbol};
+use super::{
+    Binder, BoundExpr, BoundExprKind, LanguageVersion, MethodReference, SpecialType, TypeKind,
+    TypeSymbol, non_null_delegate,
+};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 impl Binder {
     /// Edition 2, 22.1, requires identical signatures. Edition 4, 14.5.10.3, also permits
@@ -71,5 +76,85 @@ impl Binder {
             }
         }
         self.satisfies_reference_type_constraint(to) && self.satisfies_named_constraint(from, to)
+    }
+
+    /// A nonvariant copy of the same delegate type can share the immutable list.
+    pub(super) fn clone_delegate(argument: &BoundExpr) -> BoundExpr {
+        let object_ty = TypeSymbol::Special(SpecialType::Object);
+        let cloned = BoundExpr {
+            kind: BoundExprKind::Call {
+                callee: Box::new(BoundExpr {
+                    kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
+                        receiver: Box::new(non_null_delegate(argument.clone())),
+                        name: "Clone".into(),
+                    },
+                    ty: TypeSymbol::Error,
+                }),
+                arguments: Vec::new(),
+                method: Some(MethodReference {
+                    declaring_instantiation: None,
+                    declaring_type: TypeSymbol::Named(
+                        [Box::from("System"), Box::from("Delegate")].into(),
+                    ),
+                    name: "Clone".into(),
+                    parameters: Vec::new(),
+                    return_type: object_ty.clone(),
+                    is_static: false,
+                    is_vararg: false,
+                    instantiation: None,
+                }),
+            },
+            ty: object_ty,
+        };
+        BoundExpr {
+            kind: BoundExprKind::Cast {
+                operand: Box::new(cloned),
+                checked: false,
+            },
+            ty: argument.ty.clone(),
+        }
+    }
+
+    /// The wrapper records both the destination type and the evaluated source.
+    /// The generated method returns a fresh list whose entries have that type.
+    pub(super) fn copy_delegate_entries(&mut self, wrapper: BoundExpr) -> BoundExpr {
+        self.model.require_delegate_copy();
+        let result = wrapper.ty.clone();
+        let delegate = TypeSymbol::Named([Box::from("System"), Box::from("Delegate")].into());
+        let owner = TypeSymbol::Named([Box::from(lamella_metadata::DELEGATE_COPY_TYPE)].into());
+        let method = MethodReference {
+            declaring_type: owner.clone(),
+            name: "Copy".into(),
+            parameters: alloc::vec![delegate.clone()],
+            return_type: delegate.clone(),
+            is_static: true,
+            is_vararg: false,
+            instantiation: None,
+            declaring_instantiation: None,
+        };
+        let receiver = BoundExpr {
+            kind: BoundExprKind::TypeReference(owner.clone()),
+            ty: owner,
+        };
+        let call = BoundExpr {
+            kind: BoundExprKind::Call {
+                callee: Box::new(BoundExpr {
+                    kind: BoundExprKind::MethodGroup {
+                        receiver_is_explicit: false,
+                        receiver: Box::new(receiver),
+                        name: method.name.clone(),
+                    },
+                    ty: TypeSymbol::Error,
+                }),
+                arguments: alloc::vec![wrapper],
+                method: Some(method),
+            },
+            ty: delegate,
+        };
+        BoundExpr {
+            kind: BoundExprKind::Cast { operand: Box::new(call), checked: false },
+            ty: result,
+        }
     }
 }

@@ -38,10 +38,11 @@ macro_rules! intrinsic {
         )
     };
 }
+use lamella_cil_runtime::intrinsics::array_element_type;
 use lamella_cil_runtime::intrinsics::{
     app_domain_friendly_name,
-    array_clear_range, array_clone, array_clone_range, array_copy_range, array_create_instance, array_empty,
-    array_get_value, array_rank, array_set_value,
+    array_can_write_as, array_clear_range, array_clone, array_clone_range, array_copy_range,
+    array_create_instance, array_empty, array_get_value, array_rank, array_set_value,
     boolean_to_string,
     buffer_block_copy, buffer_byte_length, char_to_string, console_write,
     decimal_add, decimal_compare, decimal_divide, decimal_multiply, decimal_remainder,
@@ -52,7 +53,7 @@ use lamella_cil_runtime::intrinsics::{
     console_write_line_int32, console_write_line_int64, console_write_line_object,
     console_write_line_uint32, console_write_line_uint64, debug_write,
     clock_is_set, clock_monotonic_millis, clock_set_ticks, clock_wall_changed,
-    datetime_now_ticks, delegate_clone, delegate_combine, delegate_entries, delegate_equals,
+    datetime_now_ticks, delegate_clone, delegate_combine, delegate_copy_entries, delegate_entries, delegate_equals,
     delegate_equals_object, delegate_get_hash_code, delegate_not_equals, delegate_remove, delegate_target,
     environment_get_variable, environment_processor_count, environment_tick_count,
     enum_format, enum_get_name,
@@ -188,6 +189,8 @@ use lamella_cil_runtime::intrinsics::{
     math_pow_f64, math_sin_f64, math_sinh_f64, math_sqrt_f64, math_tan_f64, math_tanh_f64,
 };
 use lamella_cil_runtime::intrinsic_registry::MemberLookups;
+#[cfg(feature = "runtime-async")]
+use lamella_cil_runtime::intrinsics::{async_resume, async_suspend};
 use lamella_cil_runtime::module::{
     AttrValue, BoxedPrimitive, IntrinsicType, LoadedAttribute, NamedMember, RawCil, SlotKind, VarargSite, asm_key,
 };
@@ -201,6 +204,7 @@ use lamella_cil_runtime::{
 };
 
 pub mod monomorphize;
+mod runtime_async;
 mod settle;
 mod variance;
 #[cfg(feature = "generics")]
@@ -293,6 +297,8 @@ pub enum LoadError {
     /// another assembly refers to the name, or the type is an exception, which a `catch` matches by
     /// name. The message names the type and the assemblies, and says what to do.
     SameNamedTypes(alloc::string::String),
+    /// A marked method or a suspension helper violates the runtime async contract.
+    InvalidAsync(String),
 }
 
 impl fmt::Display for LoadError {
@@ -300,7 +306,7 @@ impl fmt::Display for LoadError {
         formatter.write_str(match self {
             LoadError::NoEntryPoint => "assembly has no entry point",
             LoadError::EntryHasNoBody => "entry point has no IL body",
-            LoadError::UnmetDemand(message) | LoadError::SameNamedTypes(message) => {
+            LoadError::UnmetDemand(message) | LoadError::SameNamedTypes(message) | LoadError::InvalidAsync(message) => {
                 return formatter.write_str(message);
             }
             LoadError::CircularLibraryReferences => {
@@ -433,6 +439,8 @@ const EXCEPTION_MESSAGE_FIELD: &str = "System.Exception._message";
 /// program gave it, so their slots are recorded as [`EXCEPTION_MESSAGE_FIELD`]'s is.
 const THREAD_ID_FIELD: &str = "System.Threading.Thread._id";
 const THREAD_NAME_FIELD: &str = "System.Threading.Thread._name";
+/// The one it keeps its `IsBackground` in, which the scheduler reads.
+const THREAD_BACKGROUND_FIELD: &str = "System.Threading.Thread._isBackground";
 
 /// Records the slot of an instance field the RUNTIME reads by itself, where `key` names one.
 fn bind_runtime_field(module: &mut Module, key: &str, slot: u32) {
@@ -440,6 +448,7 @@ fn bind_runtime_field(module: &mut Module, key: &str, slot: u32) {
         EXCEPTION_MESSAGE_FIELD => module.bind_exception_message_slot(slot),
         THREAD_ID_FIELD => module.bind_thread_id_slot(slot),
         THREAD_NAME_FIELD => module.bind_thread_name_slot(slot),
+        THREAD_BACKGROUND_FIELD => module.bind_thread_background_slot(slot),
         _ => {}
     }
 }
@@ -877,6 +886,7 @@ fn refuse_unmet_demands(assemblies: &[&Assembly<'_>]) -> Result<(), LoadError> {
 /// [`LoadError::NoEntryPoint`] if the assembly names no entry point, or
 /// [`LoadError::EntryHasNoBody`] if that token has no loadable body.
 pub fn load<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Program, LoadError> {
+    runtime_async::check_all(None, &[assembly])?;
     refuse_unmet_demands(&[assembly])?;
     if assembly.image().entry_point_token() == 0 {
         return Err(LoadError::NoEntryPoint);
@@ -914,6 +924,7 @@ fn settle_alone(module: &mut Module, assembly: &Assembly<'_>) {
 /// # Errors
 /// As [`load`].
 pub fn load_unfrozen<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Program, LoadError> {
+    runtime_async::check_all(None, &[assembly])?;
     refuse_unmet_demands(&[assembly])?;
     if assembly.image().entry_point_token() == 0 {
         return Err(LoadError::NoEntryPoint);
@@ -948,6 +959,7 @@ pub fn load_unfrozen<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Program, Loa
 /// program. One whose definition lives in an assembly this load was not given stays unlowered, and
 /// its call sites keep the mark `Module::validate_profile` refuses by name.
 pub fn load_library<'pe>(assembly: &SourceAssembly<'pe>) -> Result<Module, LoadError> {
+    runtime_async::check_library(assembly)?;
     let mut module = Module::new();
     let mut index = NameIndex::new();
     let mut type_index = TypeNameIndex::new();
@@ -1600,6 +1612,8 @@ pub enum DeltaError {
     UnresolvedMember(String),
     /// One spelling of an exception type that the delta names means two types, as [`LoadError::SameNamedTypes`].
     SameNamedTypes(String),
+    /// A submission contains an invalid marked method or suspension call.
+    InvalidAsync(String),
 }
 
 impl fmt::Display for DeltaError {
@@ -1614,7 +1628,7 @@ impl fmt::Display for DeltaError {
                 formatter,
                 "cannot resolve {name} -- no such member in the resident corlib, and no intrinsic provides it"
             ),
-            DeltaError::SameNamedTypes(message) => formatter.write_str(message),
+            DeltaError::SameNamedTypes(message) | DeltaError::InvalidAsync(message) => formatter.write_str(message),
         }
     }
 }
@@ -1657,6 +1671,7 @@ pub fn load_delta<'pe>(
     context: &mut DeltaContext,
     delta: &Assembly<'pe>,
 ) -> Result<DeltaInfo, DeltaError> {
+    runtime_async::check(delta, None, &[]).map_err(DeltaError::InvalidAsync)?;
     context.instantiations.forget_redeclared(delta);
     let first_type = Some(module.type_count() as TypeId);
     with_held_submissions(context, |context, held| {
@@ -2245,7 +2260,7 @@ fn bind_delta_field_refs(
     let mut new_field_defaults: Vec<Value> = Vec::new();
     for type_def in delta.type_defs() {
         for method in type_def.methods() {
-            let Some(body) = method.body() else {
+            let Some(body) = delta.body_that_runs(type_def.name(), &method) else {
                 continue;
             };
             for instruction in body.code.iter() {
@@ -2684,6 +2699,7 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         all.push(corlib);
         all.extend(assemblies);
         all.push(program);
+        runtime_async::check_all(Some(corlib), &all)?;
         refuse_same_named_types(&all)?;
     }
     let library_asm = |position: usize| LAZY_PROGRAM_ASM + position as u8;
@@ -2716,6 +2732,10 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         materialize_corlib_refs(&mut module, &mut resolution, library, corlib, &Seeds::default(), None);
     }
     materialize_corlib_refs(&mut module, &mut resolution, program, corlib, &seeds, None);
+    #[cfg(feature = "runtime-async")]
+    if let Some(rows) = runtime_async::required_rows(corlib, libraries, program) {
+        materialize_corlib_rows(&mut module, &mut resolution, corlib, rows);
+    }
     #[cfg(feature = "generics")]
     let plans: Vec<monomorphize::Instantiation> = {
         loop {
@@ -2818,6 +2838,8 @@ pub fn load_program_lazy_corlib_with_libraries_unfrozen<'c, 'l, 'p>(
         relink_generic_base_heirs(&mut module, &heirs, &lowering);
         rebind_relinked_field_refs(&mut module, &heirs, &sources, &mut resolution.field_index);
         monomorphize::name_unlowered_sites(&mut module, &sources, &lowering);
+        #[cfg(feature = "runtime-async")]
+        runtime_async::install(&mut module, &sources, &lowering)?;
         (lowering.constructed, lowering.member_sites)
     };
     #[cfg(not(feature = "generics"))]
@@ -2854,6 +2876,7 @@ pub fn load_delta_with_corlib<'d, 'c>(
     delta: &Assembly<'d>,
     corlib: &SourceAssembly<'c>,
 ) -> Result<DeltaInfo, DeltaError> {
+    runtime_async::check(delta, Some(corlib), &[corlib]).map_err(DeltaError::InvalidAsync)?;
     context.instantiations.forget_redeclared(delta);
     with_held_submissions(context, |context, held| load_lazily(module, context, delta, corlib, held))
 }
@@ -2903,6 +2926,7 @@ pub fn load_delta_over_corlib<'d, 'c>(
     delta: &Assembly<'d>,
     corlib: &Assembly<'c>,
 ) -> Result<DeltaInfo, DeltaError> {
+    runtime_async::check(delta, Some(corlib), &[corlib]).map_err(DeltaError::InvalidAsync)?;
     context.instantiations.forget_redeclared(delta);
     let first_type = Some(module.type_count() as TypeId);
     with_held_submissions(context, |context, held| {
@@ -2976,7 +3000,7 @@ fn first_unresolved_call(
 ) -> Option<String> {
     for type_def in assembly.type_defs() {
         for method in type_def.methods() {
-            let Some(body) = method.body() else {
+            let Some(body) = assembly.body_that_runs(type_def.name(), &method) else {
                 continue;
             };
             for instruction in body.code.iter() {
@@ -3005,6 +3029,7 @@ fn first_unresolved_call(
                     || declares_abstract(corlib, assembly, *token)
                     || libraries.iter().any(|library| declares_abstract(library, assembly, *token))
                     || session.is_some_and(|types| names_a_declared_type(types, corlib, assembly, *token))
+                    || lamella_metadata::runtime_async::helper_reference(assembly, Some(corlib), *token).is_some()
                 {
                     continue;
                 }
@@ -3094,7 +3119,7 @@ fn materialize_corlib_refs<'c>(
         #[cfg(feature = "reflection")]
         resolution.reflected.add_declared(&mut library_rows, &type_def, submission);
         for method in type_def.methods() {
-            let Some(body) = method.body() else {
+            let Some(body) = assembly.body_that_runs(type_def.name(), &method) else {
                 continue;
             };
             #[cfg(feature = "reflection")]
@@ -3958,10 +3983,25 @@ fn materialize_corlib_method_row<'c>(
             if is_interlocked_type(&type_def) {
                 module.mark_uninterrupted(id);
             }
+            if initializes_its_class(&type_def, &method) {
+                module.mark_initializes_class(id);
+            }
             let types = TypeSource { assembly: corlib, asm: LAZY_CORLIB_ASM, type_offset: None, type_index: None, references: &[] };
             record_slot_kinds(module, id, LAZY_CORLIB_ASM, &method, this_is_managed_pointer(&type_def), SlotGenerics::default(), Some(types));
             module.bind_token(LAZY_CORLIB_ASM, token, id);
             module.set_method_type(id, type_id);
+            if is_finalizer_reset(&type_def, &method) {
+                module.bind_finalizer_reset(id);
+            }
+            if is_task_dispatch(&type_def, &method) {
+                module.bind_task_dispatch(id);
+            }
+            if is_task_invoke(&type_def, &method) {
+                module.bind_task_invoke(id);
+            }
+            if is_task_run_put_off(&type_def, &method) {
+                module.bind_task_run_put_off(id);
+            }
             resolution.index.insert(key, id);
 
             if let Some(body) = method.body() {
@@ -4730,6 +4770,7 @@ fn refuse_together(
     all.push(corlib);
     all.extend(libraries.iter());
     all.push(last);
+    runtime_async::check_all(Some(corlib), &all)?;
     refuse_unmet_demands(&all)?;
     refuse_same_named_types(&all)
 }
@@ -4763,6 +4804,7 @@ pub fn load_with_corlib_monomorphized<'c, 'p>(
     program: &SourceAssembly<'p>,
     instantiations: &[monomorphize::Instantiation],
 ) -> Result<(Program, monomorphize::Lowering), LoadError> {
+    runtime_async::check_all(Some(corlib), &[corlib, program])?;
     load_with_corlib_and_libraries_lowered(corlib, &[], program, Some(instantiations))
 }
 
@@ -5016,6 +5058,8 @@ fn load_assemblies_lowered<'c, 'l, 'p>(
     relink_generic_base_heirs(&mut module, &heirs, &lowering);
     rebind_relinked_field_refs(&mut module, &heirs, sources, &mut field_index);
     monomorphize::name_unlowered_sites(&mut module, sources, &lowering);
+    #[cfg(feature = "runtime-async")]
+    runtime_async::install(&mut module, sources, &lowering)?;
     let _ = settle::settle(&mut module, &every_source, &lowering.constructed, &lowering.member_sites, None, None);
     #[cfg(feature = "generics")]
     zeros::fill(&mut module, &every_source, &lowering.constructed);
@@ -5364,14 +5408,15 @@ fn load_assembly_collecting<'pe>(
             let runtime_supplied = method.is_runtime_impl()
                 || has_runtime_provided_attribute(assembly, token)
                 || string_ctor;
-            let intrinsic = runtime_supplied
-                .then(|| {
-                    let signature = method.signature();
-                    type_def.name().and_then(|declaring| {
-                        bcl_intrinsic(declaring.namespace, declaring.name, &name, signature.as_ref())
-                    })
+            let intrinsic = if assembly.is_delegate_copy(type_name, &method, method_sig.as_ref()) {
+                Some(intrinsic!(delegate_copy_entries))
+            } else if runtime_supplied {
+                type_name.and_then(|declaring| {
+                    bcl_intrinsic(declaring.namespace, declaring.name, &name, method_sig.as_ref())
                 })
-                .flatten();
+            } else {
+                None
+            };
             if let Some((func, intr_id)) = intrinsic {
                 let id = module.add_intrinsic(asm, func, intr_id, arg_count(&method));
                 if !method.is_static() {
@@ -5496,6 +5541,10 @@ fn load_assembly_collecting<'pe>(
                     } else if let Some(signature @ lamella_metadata::SigType::GenericInst { .. }) =
                         assembly.type_spec_signature(catch_token)
                     {
+                        // A constructed catch type takes its identity from its arguments
+                        // (ECMA-335 II.9.4). Specialization binds the tag and clears the
+                        // marker. A closed type can also occur only in the catch clause,
+                        // so record its name here even if no copy will be emitted.
                         module.mark_unlowered_generic(asm, catch_token);
                         if let Some(spelled) = monomorphize::spell_site(assembly, &signature) {
                             module.bind_catch_type_tag(
@@ -5521,10 +5570,25 @@ fn load_assembly_collecting<'pe>(
             if is_interlocked_type(&type_def) {
                 module.mark_uninterrupted(id);
             }
+            if initializes_its_class(&type_def, &method) {
+                module.mark_initializes_class(id);
+            }
             let types = TypeSource { assembly, asm, type_offset: Some(type_offset), type_index: Some(&*type_index), references };
             record_slot_kinds(module, id, asm, &method, this_is_managed_pointer(&type_def), SlotGenerics::default(), Some(types));
             module.bind_token(asm, token, id);
             module.set_method_type(id, type_id);
+            if asm == LAZY_CORLIB_ASM && is_finalizer_reset(&type_def, &method) {
+                module.bind_finalizer_reset(id);
+            }
+            if asm == LAZY_CORLIB_ASM && is_task_dispatch(&type_def, &method) {
+                module.bind_task_dispatch(id);
+            }
+            if asm == LAZY_CORLIB_ASM && is_task_invoke(&type_def, &method) {
+                module.bind_task_invoke(id);
+            }
+            if asm == LAZY_CORLIB_ASM && is_task_run_put_off(&type_def, &method) {
+                module.bind_task_run_put_off(id);
+            }
             if let Some((ns, tn)) = key_type_name(assembly, &type_def) {
                 index.insert(
                     name_key(assembly, &ns, &tn, &name, generic_arity, &params, return_type.as_ref()),
@@ -6519,6 +6583,14 @@ fn bcl_intrinsic(
     method: &str,
     signature: Option<&MethodSig>,
 ) -> Option<(IntrinsicFn, u32)> {
+    #[cfg(feature = "runtime-async")]
+    if namespace == "System.Runtime.CompilerServices" && type_name == "AsyncWait" {
+        return match method {
+            "Suspend" => Some(intrinsic!(async_suspend)),
+            "Resume" => Some(intrinsic!(async_resume)),
+            _ => None,
+        };
+    }
     #[cfg(feature = "NETMFv4_4")]
     if namespace == "System.Text" {
         return extended::text_intrinsic(type_name, method, signature);
@@ -6733,6 +6805,12 @@ fn bcl_intrinsic(
             return None;
         }
         return match (method, sig.parameters.as_slice(), &sig.return_type) {
+            ("ElementType", [SigType::Class(_)], SigType::Class(_)) => {
+                Some(intrinsic!(array_element_type))
+            }
+            ("CanWriteAs", [SigType::Class(_), SigType::Class(_)], SigType::Boolean) => {
+                Some(intrinsic!(array_can_write_as))
+            }
             ("GetFlatValue", [SigType::Class(_), SigType::I4], SigType::Object) => {
                 Some(intrinsic!(array_get_value))
             }
@@ -9606,12 +9684,53 @@ fn is_wall_clock_type(type_def: &TypeDef<'_>) -> bool {
         .is_some_and(|name| name.namespace == "Lamella.Runtime" && name.name == "Clock")
 }
 
+// The two-argument dispatcher accepts a list taken from another thread.
+// Earlier libraries have a single argument and own their queues exclusively.
+fn is_task_dispatch(type_def: &TypeDef<'_>, method: &Method<'_>) -> bool {
+    method.name() == Some("Dispatch")
+        && type_def.name().is_some_and(|name| name.namespace == "System.Threading.Tasks" && name.name == "Task")
+        && method.is_static()
+        && arg_count(method) == 2
+}
+
+// Before a wait. It takes the limit that the interpreter can change.
+fn is_task_run_put_off(type_def: &TypeDef<'_>, method: &Method<'_>) -> bool {
+    method.name() == Some("RunPutOff")
+        && type_def.name().is_some_and(|name| name.namespace == "System.Threading.Tasks" && name.name == "Task")
+        && method.is_static()
+        && arg_count(method) == 1
+}
+
+// It takes the list of tasks and the state of its thread by reference.
+fn is_task_invoke(type_def: &TypeDef<'_>, method: &Method<'_>) -> bool {
+    method.name() == Some("Invoke")
+        && type_def.name().is_some_and(|name| name.namespace == "System.Threading.Tasks" && name.name == "Task")
+        && method.is_static()
+        && arg_count(method) == 3
+}
+
+/// The runtime passes the existing Thread object back to the class library.
+fn is_finalizer_reset(type_def: &TypeDef<'_>, method: &Method<'_>) -> bool {
+    method.name() == Some("ResetFinalizerThread")
+        && type_def.name().is_some_and(|name| name.namespace == "System.Threading" && name.name == "Thread")
+        && method.is_static()
+        && arg_count(method) == 1
+}
+
 /// Whether `type_def` is `System.Threading.Interlocked`, whose members are one step to every other thread
 /// ([`lamella_cil_runtime::Module::mark_uninterrupted`]).
 fn is_interlocked_type(type_def: &TypeDef<'_>) -> bool {
     type_def
         .name()
         .is_some_and(|name| name.namespace == "System.Threading" && name.name == "Interlocked")
+}
+
+/// Whether the static constructor of `type_def` ends before its method `method` begins (ECMA-335 6th ed II.10.5.3.1,
+/// [`lamella_cil_runtime::Module::mark_initializes_class`]).
+pub(crate) fn initializes_its_class(type_def: &TypeDef<'_>, method: &Method<'_>) -> bool {
+    !type_def.is_before_field_init()
+        && method.name() != Some(".cctor")
+        && (method.is_static() || method.name() == Some(".ctor") || type_def.is_value_type())
 }
 
 /// Whether `type_def` is `Lamella.Hardware.PinEvents`. Matched on the FULL name, exactly as the

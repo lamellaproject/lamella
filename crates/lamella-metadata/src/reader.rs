@@ -1386,6 +1386,13 @@ impl<'a> Assembly<'a> {
         MethodOwners::new(*self)
     }
 
+    /// The constructors that this assembly's attributes name, for a caller that reads many attributes: each is
+    /// resolved once, however many attributes it has.
+    #[must_use]
+    pub fn attribute_constructors(&self) -> AttributeConstructors<'a> {
+        AttributeConstructors { owners: self.method_owners(), resolved: BTreeMap::new() }
+    }
+
     /// [`Assembly::resolve_method`], with the owning type of a `MethodDef` answered by `owner`.
     ///
     /// The one resolution both forms share: a caller with a single token asks
@@ -1524,8 +1531,11 @@ impl<'a> Assembly<'a> {
     /// from `owners`: the identity of an attribute in metadata, since a `CustomAttribute` row
     /// (II.22.10) names its constructor and never its type.
     fn attribute_type(&self, constructor: Token, owners: &MethodOwners<'a>) -> Option<TypeName<'a>> {
-        self.resolve_method_owned_by(constructor, |method_index| owners.owner(method_index))
-            .and_then(|ctor| ctor.declaring_type)
+        match constructor.table() {
+            table::METHOD_DEF => owners.owner(constructor.row())?.name(),
+            table::MEMBER_REF => self.type_token_name(self.member_ref(constructor.row())?.parent()),
+            _ => None,
+        }
     }
 
     /// The namespace and name of a type token -- a `TypeRef` or `TypeDef` (the two
@@ -2035,7 +2045,7 @@ impl<'a> Assembly<'a> {
     /// then take its list column to the next map row's (or the child table end).
     fn mapped_range(&self, map: u8, type_index: u32, child: u8) -> (u32, u32) {
         let map_rows = self.tables.row_count(map);
-        for map_index in 1..=map_rows {
+        for map_index in self.tables.rows_that_may_belong_to(map, type_index) {
             let Some(row) = self.tables.row(map, map_index) else {
                 break;
             };
@@ -2135,6 +2145,23 @@ impl<'a> MethodOwners<'a> {
             }),
             None => self.assembly.method_owner(method_index),
         }
+    }
+}
+
+/// The constructors that an assembly's attributes name, from [`Assembly::attribute_constructors`]. A large
+/// class library has a hundred attributes for each constructor of one, and to resolve a constructor is to decode
+/// its signature.
+#[derive(Debug, Clone)]
+pub struct AttributeConstructors<'a> {
+    owners: MethodOwners<'a>,
+    resolved: BTreeMap<Token, Option<ResolvedMethod<'a>>>,
+}
+
+impl<'a> AttributeConstructors<'a> {
+    /// What [`MethodOwners::resolve_method`] answers for the constructor of an attribute.
+    pub fn resolve(&mut self, constructor: Token) -> Option<&ResolvedMethod<'a>> {
+        let Self { owners, resolved } = self;
+        resolved.entry(constructor).or_insert_with(|| owners.resolve_method(constructor)).as_ref()
     }
 }
 
@@ -2380,8 +2407,8 @@ impl<'a> TypeDef<'a> {
     }
 
     /// The interfaces this type implements, as `TypeDefOrRef` tokens (II.22.23).
-    /// `InterfaceImpl` is a side table keyed by the implementing type, so this
-    /// scans it for rows whose `Class` is this type.
+    /// `InterfaceImpl` is a side table keyed by the implementing type: these are the
+    /// rows whose `Class` is this type.
     pub fn interfaces(&self) -> impl Iterator<Item = Token> + '_ {
         self.interface_impls().map(|(_, interface)| interface)
     }
@@ -2390,7 +2417,7 @@ impl<'a> TypeDef<'a> {
     /// interface is attached to.
     pub fn interface_impls(&self) -> impl Iterator<Item = (Token, Token)> + '_ {
         let index = self.index;
-        (1..=self.assembly.tables.row_count(table::INTERFACE_IMPL)).filter_map(move |row_index| {
+        self.assembly.tables.rows_that_may_belong_to(table::INTERFACE_IMPL, index).filter_map(move |row_index| {
             let row = self.assembly.tables.row(table::INTERFACE_IMPL, row_index)?;
             (row.raw(0) == index).then(|| (Token::new(table::INTERFACE_IMPL, row_index), row.token(1)))
         })
@@ -2400,12 +2427,12 @@ impl<'a> TypeDef<'a> {
     /// `(body, declaration)` pair of `MethodDefOrRef` tokens: `body` is the method
     /// in this type that implements `declaration` (the overridden virtual/interface
     /// method). `MethodImpl` is a side table keyed by the implementing type's `Class`
-    /// column, so this scans it for rows whose `Class` is this type -- the wiring an
+    /// column: these are the rows whose `Class` is this type -- the wiring an
     /// explicit interface member implementation (`int IA.Value()`) needs, since it is
     /// reachable only through the interface slot, never by its own (mangled) name.
     pub fn method_impls(&self) -> impl Iterator<Item = (Token, Token)> + '_ {
         let index = self.index;
-        (1..=self.assembly.tables.row_count(table::METHOD_IMPL)).filter_map(move |row_index| {
+        self.assembly.tables.rows_that_may_belong_to(table::METHOD_IMPL, index).filter_map(move |row_index| {
             let row = self.assembly.tables.row(table::METHOD_IMPL, row_index)?;
             (row.raw(0) == index).then(|| (row.token(1), row.token(2)))
         })
@@ -2442,7 +2469,7 @@ impl<'a> TypeDef<'a> {
     /// The type this type is nested in, if any (II.22.32).
     #[must_use]
     pub fn enclosing_type(&self) -> Option<TypeDef<'a>> {
-        for index in 1..=self.assembly.tables.row_count(table::NESTED_CLASS) {
+        for index in self.assembly.tables.rows_that_may_belong_to(table::NESTED_CLASS, self.index) {
             let row = self.assembly.tables.row(table::NESTED_CLASS, index)?;
             if row.raw(0) == self.index {
                 return self.assembly.type_def(row.raw(1));

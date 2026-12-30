@@ -217,6 +217,24 @@ namespace System
             return new ReadOnlySpan<T>(array);
         }
 
+        /// <summary>Tests whether two spans cover the same range of the same array.</summary>
+        /// <param name="left">The first span.</param>
+        /// <param name="right">The second span.</param>
+        /// <returns>True if the starting locations and lengths match, including two default spans.</returns>
+        public static bool operator ==(ReadOnlySpan<T> left, ReadOnlySpan<T> right)
+        {
+            return left._items == right._items && left._start == right._start && left._length == right._length;
+        }
+
+        /// <summary>Tests whether two spans differ in starting location or length.</summary>
+        /// <param name="left">The first span.</param>
+        /// <param name="right">The second span.</param>
+        /// <returns>True if the spans have different backing arrays, offsets or lengths.</returns>
+        public static bool operator !=(ReadOnlySpan<T> left, ReadOnlySpan<T> right)
+        {
+            return !(left == right);
+        }
+
         /// <summary>The number of elements in this span.</summary>
         public int Length { get { return _length; } }
 

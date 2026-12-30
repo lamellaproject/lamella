@@ -18,14 +18,20 @@ namespace System.Runtime.CompilerServices
             get { return _task; }
         }
 
+        /// <summary>Completes the task once the method returns.</summary>
         public void SetResult()
         {
             _task.SetResult();
         }
 
+        /// <summary>Records the exception that escaped the async method.
+        /// An <see cref="OperationCanceledException"/> cancels the task.</summary>
+        /// <param name="exception">The exception the method threw.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="exception"/> is null.</exception>
+        /// <exception cref="InvalidOperationException">The task has already finished.</exception>
         public void SetException(Exception exception)
         {
-            _task.SetException(exception);
+            _task.SetAsyncException(exception);
         }
 
         /// <summary>Runs the state machine to its first suspension or to its end. Compiler-generated code calls it.</summary>

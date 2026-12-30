@@ -85,6 +85,21 @@ pub fn image_format(program: &[u8]) -> Option<u16> {
     this_engines.then_some(IMAGE_FORMAT)
 }
 
+/// Whether this build of the engine is the collector's stress build, a test instrument: in it, a place
+/// the object table frees is never given to another object, so no place's generation comes round
+/// again and an id kept past its object reaches no object at any use ([`value::ObjectId`] says why
+/// an ordinary build's check can miss one).
+///
+/// True only with the test-only feature `gc-stress`. A build for a target without an operating system
+/// refuses that feature at compile time, and a host program that ships, such as the CLI, asserts at
+/// compile time that this is false, so a stress build never reaches a user.
+pub const IS_STRESS_BUILD: bool = cfg!(feature = "gc-stress");
+
+#[cfg(all(feature = "gc-stress", not(any(windows, target_os = "linux", target_os = "macos"))))]
+compile_error!(
+    "the JavaScript engine's `gc-stress` feature is for tests on a desktop host only, never for a board or another target that ships"
+);
+
 pub mod absence;
 pub(crate) mod abstract_ops;
 pub mod ast;

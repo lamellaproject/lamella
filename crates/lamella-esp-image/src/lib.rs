@@ -15,6 +15,9 @@
 //!   each segment with its load address and length, the checksum, and an appended SHA-256. Every
 //!   segment must run where it is loaded, in the chip's RAM.
 //!
+//! [`read`](mod@read) goes the other way: it reads an image that is made already, and says which chip it is for
+//! and whether the chip's ROM starts it or a bootloader does.
+//!
 //! The format is the one the "Firmware Image Format" document and the "App Image Format" reference
 //! describe for each chip. The chip's facts (its image chip ID, the flash window, its RAM, where
 //! direct boot enters, and the code its header gives each flash clock) come from its row of the chip
@@ -32,6 +35,7 @@ use lamella_elf::{ElfError, LoadSegment};
 use lamella_esp_chip::{Boot, EspChip, FirstStage, FlashFrequency, Revisions};
 
 mod first_stage;
+pub mod read;
 
 /// The image format's magic, its header's first byte.
 const MAGIC: u8 = 0xE9;
@@ -293,10 +297,9 @@ impl fmt::Display for BuildError {
             BuildError::SegmentsOverlap { first, second } => {
                 write!(f, "the segments at {first:#010x} and {second:#010x} claim the same bytes")
             }
-            BuildError::NoInPlaceStart { chip } => write!(
-                f,
-                "the chip table does not say how the {chip} starts a program in place: its row holds neither a direct boot nor a first stage"
-            ),
+            BuildError::NoInPlaceStart { chip } => {
+                write!(f, "this build cannot yet start a linked program in place from the {chip}'s flash")
+            }
             BuildError::EntryNotWhereTheFirstStageEnters { entry, expected } => write!(
                 f,
                 "its entry is {entry:#010x}, and the first stage enters the program at {expected:#010x}, after its two words: link its start there"

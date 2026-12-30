@@ -27,15 +27,14 @@ pub enum IteratorState {
     String { text: JsString, index: usize, done: bool },
     /// A `Map` or `Set` iterator.
     ///
-    /// IT HOLDS AN INDEX INTO THE ENTRY LIST AND RE-READS THAT LIST EVERY STEP, which is what
+    /// IT HOLDS THE NUMBER OF THE ENTRY IT GOES ON FROM AND RE-READS THE LIST EVERY STEP, which is what
     /// makes the specified live behaviour fall out: an entry ADDED during iteration is visited, and
     /// one DELETED before the walk reaches it is not. Snapshotting the entries at creation would be
     /// simpler and would be a different, quieter language.
     ///
-    /// That is also why a deleted entry is tombstoned rather than removed -- see
-    /// [`crate::object::Collection`]. Compacting would shift every later index under a live
-    /// iterator's feet.
-    Collection { target: Option<ObjectId>, index: usize, kind: IterationKind },
+    /// An entry's number is its index in the standard's list, which keeps the places of removed entries;
+    /// this engine's list does not (see [`crate::object::Collection`]).
+    Collection { target: Option<ObjectId>, index: u64, kind: IterationKind },
     /// `matchAll`'s walk over a subject.
     ///
     /// It holds a CLONE of the pattern rather than the caller's, so iterating does not move a
@@ -252,8 +251,17 @@ pub(crate) fn iterate_to_list(
     interpreter: &mut Interpreter,
     value: &JsValue,
 ) -> Result<Vec<JsValue>, Completion> {
-    let mut record = get_iterator(interpreter, value)?;
+    let record = get_iterator(interpreter, value)?;
+    iterator_to_list(interpreter, record)
+}
+
+/// [`iterate_to_list`] for an iterator already got: `IteratorToList` (ECMA-262 17th ed, 7.4.18).
+pub(crate) fn iterator_to_list(
+    interpreter: &mut Interpreter,
+    mut record: IteratorRecord,
+) -> Result<Vec<JsValue>, Completion> {
     let mut values = Vec::new();
+    let mut mark = interpreter.roots_mark();
     loop {
         match iterator_step(interpreter, &mut record) {
             Ok(None) => return Ok(values),
@@ -262,6 +270,8 @@ pub(crate) fn iterate_to_list(
                     if let Err(abrupt) = interpreter.grow(&mut values, 1) {
                         return Err(iterator_close(interpreter, &record, abrupt));
                     }
+                    interpreter.cut_back_keeping_value(mark, &value);
+                    mark = interpreter.roots_mark();
                     values.push(value);
                 }
                 Err(abrupt) => return Err(abrupt),
@@ -353,6 +363,7 @@ fn group_by(
     let mut record = get_iterator(interpreter, items)?;
     let mut groups: Vec<(JsValue, Vec<JsValue>)> = Vec::new();
     let mut index = 0.0f64;
+    let mut mark = interpreter.roots_mark();
     loop {
         let result = match iterator_step(interpreter, &mut record)? {
             None => return Ok(groups),
@@ -383,12 +394,18 @@ fn group_by(
         } else {
             key
         };
+        interpreter.cut_back(mark);
+        interpreter.root_value(&value);
         match groups.iter_mut().find(|(existing, _)| {
             crate::abstract_ops::same_value_zero(existing, &key)
         }) {
             Some((_, elements)) => elements.push(value),
-            None => groups.push((key, crate::vec![value])),
+            None => {
+                interpreter.root_value(&key);
+                groups.push((key, crate::vec![value]));
+            }
         }
+        mark = interpreter.roots_mark();
         index += 1.0;
     }
 }
@@ -406,13 +423,12 @@ pub(crate) fn object_group_by(
         Err(abrupt) => return abrupt,
     };
     let result = interpreter.allocate(crate::object::Object::new(None));
+    let mark = interpreter.roots_mark();
     for (key, elements) in groups {
-        let key = match key {
-            JsValue::Symbol(id) => PropertyKey::Symbol(id),
-            other => PropertyKey::from_str(&interpreter.to_string_value(&other).map_or_else(
-                |_| crate::String::new(),
-                |text| text.to_lossy_string(),
-            )),
+        interpreter.cut_back(mark);
+        let key = match interpreter.to_property_key_value(&key) {
+            Ok(key) => key,
+            Err(abrupt) => return abrupt,
         };
         let array = interpreter.new_array(elements);
         if let Err(abrupt) = crate::builtins::create_data_property_or_throw(
@@ -439,19 +455,17 @@ pub(crate) fn map_group_by(
         Ok(groups) => groups,
         Err(abrupt) => return abrupt,
     };
-    let mut entries = Vec::new();
+    let mut entries = crate::object::Collection::new(crate::object::CollectionKind::Map);
+    let mut mark = interpreter.roots_mark();
     for (key, elements) in groups {
-        let array = interpreter.new_array(elements);
-        entries.push(Some((key, JsValue::Object(array))));
+        let array = JsValue::Object(interpreter.new_array(elements));
+        interpreter.cut_back_keeping_value(mark, &array);
+        mark = interpreter.roots_mark();
+        entries.push(key, array);
     }
-    let live = entries.len();
     let prototype = interpreter.intrinsics.map_prototype;
     let mut object = crate::object::Object::new(Some(prototype));
-    object.collection = Some(crate::Box::new(crate::object::Collection {
-        entries,
-        live,
-        kind: crate::object::CollectionKind::Map,
-    }));
+    object.collection = Some(crate::Box::new(entries));
     Completion::Normal(JsValue::Object(interpreter.allocate(object)))
 }
 
@@ -540,28 +554,21 @@ pub(crate) fn collection_iterator_next(
         return Completion::Normal(iter_result(interpreter, JsValue::Undefined, true));
     };
 
-    let mut at = index;
-    loop {
-        let entry = match &interpreter.object(target).collection {
-            Some(collection) => collection.entries.get(at).cloned(),
-            None => return interpreter.type_error("next() requires a Map or Set Iterator"),
-        };
-        let Some(slot) = entry else {
-            set_collection_target(interpreter, id, None);
-            return Completion::Normal(iter_result(interpreter, JsValue::Undefined, true));
-        };
-        at += 1;
-        let Some((key, value)) = slot else { continue };
-        set_collection_index(interpreter, id, at);
-        let yielded = match kind {
-            IterationKind::Key => key,
-            IterationKind::Value => value,
-            IterationKind::KeyAndValue => {
-                JsValue::Object(interpreter.new_array(crate::vec![key, value]))
-            }
-        };
-        return Completion::Normal(iter_result(interpreter, yielded, false));
-    }
+    let Some(collection) = &interpreter.object(target).collection else {
+        return interpreter.type_error("next() requires a Map or Set Iterator");
+    };
+    let Some((next, entry)) = collection.step(index) else {
+        set_collection_target(interpreter, id, None);
+        return Completion::Normal(iter_result(interpreter, JsValue::Undefined, true));
+    };
+    let (key, value) = (entry.key.clone(), entry.value.clone());
+    set_collection_index(interpreter, id, next);
+    let yielded = match kind {
+        IterationKind::Key => key,
+        IterationKind::Value => value,
+        IterationKind::KeyAndValue => JsValue::Object(interpreter.new_array(crate::vec![key, value])),
+    };
+    Completion::Normal(iter_result(interpreter, yielded, false))
 }
 
 fn set_collection_target(interpreter: &mut Interpreter, id: ObjectId, target: Option<ObjectId>) {
@@ -572,7 +579,7 @@ fn set_collection_target(interpreter: &mut Interpreter, id: ObjectId, target: Op
     }
 }
 
-fn set_collection_index(interpreter: &mut Interpreter, id: ObjectId, next: usize) {
+fn set_collection_index(interpreter: &mut Interpreter, id: ObjectId, next: u64) {
     if let Some(IteratorState::Collection { index, .. }) =
         interpreter.object_mut(id).iterator_state.as_deref_mut()
     {
@@ -621,6 +628,7 @@ fn array_iterator_next(
     let Some(target) = target else {
         return Completion::Normal(iter_result(interpreter, JsValue::Undefined, true));
     };
+    interpreter.root_object(target);
 
     let length = if interpreter.typed_array_view(target).is_some() {
         match crate::typed_array::validated_view(interpreter, &JsValue::Object(target)) {
@@ -756,7 +764,6 @@ pub(crate) fn array_from(
         Err(abrupt) => return abrupt,
     };
 
-    let mut values = Vec::new();
     if let Some(using_iterator) = using_iterator {
         let target = match construct_result(interpreter, &this, None) {
             Ok(target) => target,
@@ -767,7 +774,9 @@ pub(crate) fn array_from(
             Err(abrupt) => return abrupt,
         };
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         loop {
+            interpreter.cut_back(mark);
             let result = match iterator_step(interpreter, &mut record) {
                 Ok(None) => break,
                 Ok(Some(result)) => result,
@@ -799,35 +808,42 @@ pub(crate) fn array_from(
         }
         return Completion::Normal(JsValue::Object(target));
     }
-    {
-        let target = match interpreter.to_object(&items) {
-            Ok(id) => id,
+    let source = match interpreter.to_object(&items) {
+        Ok(id) => JsValue::Object(id),
+        Err(abrupt) => return abrupt,
+    };
+    let length = match array_length(interpreter, &source) {
+        Ok(length) => length,
+        Err(abrupt) => return abrupt,
+    };
+    let target = match construct_result(interpreter, &this, Some(length)) {
+        Ok(target) => target,
+        Err(abrupt) => return abrupt,
+    };
+    let mut index = 0.0f64;
+    let mark = interpreter.roots_mark();
+    while index < length {
+        interpreter.cut_back(mark);
+        let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index));
+        let value = match interpreter.get_member(&source, &key) {
+            Completion::Normal(value) => value,
+            abrupt => return abrupt,
+        };
+        let value = match map_one(interpreter, &mapper, &this_arg, value, index) {
+            Ok(value) => value,
             Err(abrupt) => return abrupt,
         };
-        let length = match array_length(interpreter, &JsValue::Object(target)) {
-            Ok(length) => length,
-            Err(abrupt) => return abrupt,
-        };
-        let mut index = 0.0f64;
-        while index < length {
-            let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index));
-            let value = match interpreter.get_member(&JsValue::Object(target), &key) {
-                Completion::Normal(value) => value,
-                abrupt => return abrupt,
-            };
-            match map_one(interpreter, &mapper, &this_arg, value, index) {
-                Ok(value) => {
-                    if let Err(abrupt) = interpreter.grow(&mut values, 1) {
-                        return abrupt;
-                    }
-                    values.push(value);
-                }
-                Err(abrupt) => return abrupt,
-            }
-            index += 1.0;
+        if let Err(abrupt) = crate::builtins::create_data_property_or_throw(interpreter, target, key, value) {
+            return abrupt;
         }
+        index += 1.0;
     }
-    collect_into(interpreter, &this, values)
+    let completion =
+        interpreter.set_property_or_throw(target, PropertyKey::from_str("length"), JsValue::Number(length));
+    if completion.is_abrupt() {
+        return completion;
+    }
+    Completion::Normal(JsValue::Object(target))
 }
 
 fn map_one(
@@ -900,6 +916,9 @@ fn construct_result(
                 abrupt => Err(abrupt),
             }
         }
+        _ if length.is_some_and(|length| length > f64::from(u32::MAX)) => {
+            Err(interpreter.throw("RangeError", "invalid array length"))
+        }
         _ => Ok(interpreter.new_array(Vec::new())),
     }
 }
@@ -910,7 +929,9 @@ fn collect_into(interpreter: &mut Interpreter, receiver: &JsValue, values: Vec<J
         Ok(target) => target,
         Err(abrupt) => return abrupt,
     };
+    let mark = interpreter.roots_mark();
     for (index, value) in values.into_iter().enumerate() {
+        interpreter.cut_back(mark);
         let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index as f64));
         if let Err(abrupt) = crate::builtins::create_data_property_or_throw(
             interpreter, target, key, value,

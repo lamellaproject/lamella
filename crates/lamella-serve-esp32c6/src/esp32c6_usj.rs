@@ -132,9 +132,11 @@ impl Console {
     }
 }
 
-/// The console the functions below write through: a byte waits for room for up to a million reads
-/// of the status word.
-static CONSOLE: Console = Console::new(1_000_000);
+/// How many reads of the status word a wait makes in a millisecond, with the processor at its 160 MHz.
+pub const READS_IN_A_MILLISECOND: u32 = 8_000;
+
+/// The console the functions below write through: a byte waits for room for up to 0.3 seconds.
+static CONSOLE: Console = Console::new(300 * READS_IN_A_MILLISECOND);
 
 /// One byte into the TX FIFO.
 pub fn tx(byte: u8) {

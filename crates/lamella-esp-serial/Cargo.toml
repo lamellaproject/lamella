@@ -12,5 +12,10 @@ publish = false
 # Each chip's serial dialect, in the row the JTAG route reads too.
 lamella-esp-chip = { path = "../lamella-esp-chip" }
 
+[features]
+# A model of a chip's ROM in its loader (`model`), for the tests of what speaks to one. Off by default, and no
+# build that writes a board turns it on.
+rom-model = []
+
 [lints]
 workspace = true

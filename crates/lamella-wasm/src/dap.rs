@@ -153,31 +153,3 @@ pub extern "C" fn lamella_dap_dispose(handle: u32) {
     dispose(handle);
 }
 
-/// Drives a scripted debug session over an embedded fixture and returns 1 if it
-/// produced the expected output and terminated, else 0 -- so a wasm host validates
-/// the whole DAP-in-wasm path (incl. JSON) with one `--invoke`. Behind `selftest`.
-#[cfg(feature = "selftest")]
-#[unsafe(no_mangle)]
-pub extern "C" fn lamella_dap_selftest() -> i32 {
-    let handle = create(
-        include_bytes!("../../lamella-load/tests/fixtures/hello.dll"),
-        None,
-        None,
-    );
-    if handle == 0 {
-        return 0;
-    }
-    request(
-        handle,
-        br#"{"type":"request","seq":1,"command":"initialize"}"#,
-    );
-    request(handle, br#"{"type":"request","seq":2,"command":"launch"}"#);
-    let reply = String::from_utf8(request(
-        handle,
-        br#"{"type":"request","seq":3,"command":"continue"}"#,
-    ))
-    .unwrap_or_default();
-    dispose(handle);
-    i32::from(reply.contains("Hello, World!") && reply.contains(r#""event":"terminated""#))
-}
-

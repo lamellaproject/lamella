@@ -1411,6 +1411,7 @@ dependencies = [
  "lamella-clock-host",
  "lamella-load",
  "lamella-metadata",
+ "lamella-syntax",
  "lamella-wire-host",
 ]
 
@@ -1436,6 +1437,7 @@ dependencies = [
  "lamella-load",
  "lamella-metadata",
  "lamella-mmio",
+ "lamella-syntax",
  "lamella-wire",
 ]
 

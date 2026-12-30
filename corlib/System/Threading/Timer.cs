@@ -4,20 +4,34 @@ namespace System.Threading
 {
     public sealed class Timer : MarshalByRefObject, IDisposable
     {
-        private const int SliceMilliseconds = 50;
+        private const uint SliceMilliseconds = 50;
+
+        // Timer reserves the all-ones delay for Timeout.Infinite. Every smaller
+        // unsigned millisecond count is a finite delay, including those above Int32.MaxValue.
+        private const uint Infinite = uint.MaxValue;
 
         private TimerCallback _callback;
         private object _state;
         private object _lock;
-        private int _dueTime;
-        private int _period;
+        private uint _dueTime;
+        private uint _period;
         private int _changes;
         private bool _disposed;
 
         public Timer(TimerCallback callback, object state, int dueTime, int period)
         {
-            if (callback == null) throw new ArgumentNullException("callback");
             CheckTimes(dueTime, period);
+            Initialize(callback, state, unchecked((uint)dueTime), unchecked((uint)period));
+        }
+
+        public Timer(TimerCallback callback, object state, TimeSpan dueTime, TimeSpan period)
+        {
+            Initialize(callback, state, Milliseconds(dueTime, "dueTime"), Milliseconds(period, "period"));
+        }
+
+        private void Initialize(TimerCallback callback, object state, uint dueTime, uint period)
+        {
+            if (callback == null) throw new ArgumentNullException("callback");
             _callback = callback;
             _state = state;
             _lock = new object();
@@ -28,19 +42,27 @@ namespace System.Threading
             thread.Start();
         }
 
-        public Timer(TimerCallback callback, object state, TimeSpan dueTime, TimeSpan period)
-            : this(
-                callback,
-                state,
-                (int)(dueTime.Ticks / TimeSpan.TicksPerMillisecond),
-                (int)(period.Ticks / TimeSpan.TicksPerMillisecond))
+        // Integer division truncates toward zero even without floating-point support.
+        // Validate the full Int64 count before mapping -1 to Infinite.
+        private static uint Milliseconds(TimeSpan time, string name)
         {
+            long millis = time.Ticks / TimeSpan.TicksPerMillisecond;
+            if (millis < Timeout.Infinite || millis >= Infinite)
+            {
+                string bound = millis < Timeout.Infinite
+                    ? "') must be greater than or equal to '-1'."
+                    : "') must be less than or equal to '4294967294'.";
+                throw new ArgumentOutOfRangeException(name, millis, name + " ('" + millis.ToString() + bound);
+            }
+            return unchecked((uint)millis);
         }
 
         private static void CheckTimes(int dueTime, int period)
         {
-            if (dueTime < Timeout.Infinite) throw new ArgumentOutOfRangeException("dueTime");
-            if (period < Timeout.Infinite) throw new ArgumentOutOfRangeException("period");
+            if (dueTime < Timeout.Infinite) throw new ArgumentOutOfRangeException("dueTime", dueTime,
+                "dueTime ('" + Int32.Decimal(dueTime) + "') must be greater than or equal to '-1'.");
+            if (period < Timeout.Infinite) throw new ArgumentOutOfRangeException("period", period,
+                "period ('" + Int32.Decimal(period) + "') must be greater than or equal to '-1'.");
         }
 
         private void RunLoop()
@@ -50,13 +72,13 @@ namespace System.Threading
             {
                 while (!_disposed)
                 {
-                    if (_dueTime == Timeout.Infinite)
+                    if (_dueTime == Infinite)
                     {
                         Monitor.Wait(_lock);
                         continue;
                     }
                     if (!WaitDue()) continue;
-                    _dueTime = (_period == Timeout.Infinite || _period == 0) ? Timeout.Infinite : _period;
+                    _dueTime = _period == 0 ? Infinite : _period;
                     Monitor.Exit(_lock);
                     try
                     {
@@ -74,23 +96,29 @@ namespace System.Threading
             }
         }
 
+        // Return true if the delay expires before Change or Dispose. Use the clock to
+        // count late wakeups. Where TickCount stays at zero, count the requested sleeps.
         private bool WaitDue()
         {
             int changes = _changes;
-            int due = _dueTime;
+            uint due = _dueTime;
             int start = Environment.TickCount;
-            int slept = 0;
+            uint slept = 0;
+            uint previous = 0;
             while (true)
             {
-                int byClock = unchecked(Environment.TickCount - start);
-                int elapsed = byClock > slept ? byClock : slept;
+                // A wrap of the elapsed count exceeds every finite timer delay.
+                uint byClock = unchecked((uint)(Environment.TickCount - start));
+                if (byClock < previous) return true;
+                previous = byClock;
+                uint elapsed = byClock > slept ? byClock : slept;
                 if (elapsed >= due) return true;
-                int slice = due - elapsed;
+                uint slice = due - elapsed;
                 if (slice > SliceMilliseconds) slice = SliceMilliseconds;
                 Monitor.Exit(_lock);
                 try
                 {
-                    Thread.Sleep(slice);
+                    Thread.Sleep((int)slice);
                 }
                 finally
                 {
@@ -104,6 +132,16 @@ namespace System.Threading
         public bool Change(int dueTime, int period)
         {
             CheckTimes(dueTime, period);
+            return ChangeMilliseconds(unchecked((uint)dueTime), unchecked((uint)period));
+        }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            return ChangeMilliseconds(Milliseconds(dueTime, "dueTime"), Milliseconds(period, "period"));
+        }
+
+        private bool ChangeMilliseconds(uint dueTime, uint period)
+        {
             Monitor.Enter(_lock);
             try
             {
@@ -117,13 +155,6 @@ namespace System.Threading
                 Monitor.Exit(_lock);
             }
             return true;
-        }
-
-        public bool Change(TimeSpan dueTime, TimeSpan period)
-        {
-            return Change(
-                (int)(dueTime.Ticks / TimeSpan.TicksPerMillisecond),
-                (int)(period.Ticks / TimeSpan.TicksPerMillisecond));
         }
 
         public void Dispose()

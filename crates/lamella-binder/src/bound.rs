@@ -30615,7 +30615,8 @@ impl Binder {
                         .all(|(operand, target)| self.delegate_signature_conversion(target, operand))
                 {
                     let operand_ty = argument.ty.clone();
-                    if self.language_version.delegate_value_copies_invocation_list() {
+                    let copy = self.language_version.delegate_value_copies_invocation_list();
+                    if copy {
                         // Clone keeps the operand's runtime type. A referenced delegate may
                         // declare variant parameters (ECMA-335 3rd ed II.9.5, Generics variance).
                         // Source delegates can declare them from C# 4. An invariant parameter
@@ -30635,55 +30636,11 @@ impl Binder {
                                     !invariant && !value_type
                                 })
                         });
-                        if operand_ty != *delegate_ty || may_vary {
-                            let mut diagnostic = Diagnostic::new(
-                                DiagnosticKind::FeatureNotInThisBuild {
-                                    feature: "delegate invocation-list copying that requires runtime retyping".into(),
-                                    permitted_by: self.language_version,
-                                    instead: None,
-                                },
-                                span,
-                            );
-                            diagnostic.phase = crate::diagnostic::DiagnosticPhase::Emission;
-                            self.report(diagnostic);
-                            return bound;
+                        if operand_ty == *delegate_ty && !may_vary {
+                            return Self::clone_delegate(argument);
                         }
-                        let object_ty = TypeSymbol::Special(SpecialType::Object);
-                        let cloned = BoundExpr {
-                            kind: BoundExprKind::Call {
-                                callee: Box::new(BoundExpr {
-                                    kind: BoundExprKind::MethodGroup {
-                                        receiver_is_explicit: false,
-                                        receiver: Box::new(non_null_delegate(argument.clone())),
-                                        name: "Clone".into(),
-                                    },
-                                    ty: TypeSymbol::Error,
-                                }),
-                                arguments: Vec::new(),
-                                method: Some(MethodReference {
-                                    declaring_instantiation: None,
-                                    declaring_type: TypeSymbol::Named(
-                                        [Box::from("System"), Box::from("Delegate")].into(),
-                                    ),
-                                    name: "Clone".into(),
-                                    parameters: Vec::new(),
-                                    return_type: object_ty.clone(),
-                                    is_static: false,
-                                    is_vararg: false,
-                                    instantiation: None,
-                                }),
-                            },
-                            ty: object_ty,
-                        };
-                        return BoundExpr {
-                            kind: BoundExprKind::Cast {
-                                operand: Box::new(cloned),
-                                checked: false,
-                            },
-                            ty: delegate_ty.clone(),
-                        };
                     }
-                    return BoundExpr {
+                    let wrapper = BoundExpr {
                         kind: BoundExprKind::DelegateCreation {
                             delegate_type: delegate_ty.clone(),
                             target: MethodReference {
@@ -30707,6 +30664,7 @@ impl Binder {
                         },
                         ty: delegate_ty.clone(),
                     };
+                    return if copy { self.copy_delegate_entries(wrapper) } else { wrapper };
                 }
                 self.report(Diagnostic::new(
                     DiagnosticKind::NoOverloadMatchesDelegate {

@@ -306,7 +306,7 @@ fn the_c6_row_holds_every_group_with_the_values_it_had() {
     assert_eq!(ESP32_C6.flash, Some(ESP32_C6_JTAG_FLASH));
     assert_eq!(ESP32_C6_JTAG_FLASH, JtagFlash { pins: ESP32_C6_FLASH_PINS, routine_ram: Span { base: 0x4086_0000, len: 0x1_0000 } });
     assert_eq!(ESP32_C6.boot, Some(ESP32_C6_BOOT));
-    assert_eq!(ESP32_C6.rom_serial, Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }));
+    assert_eq!(ESP32_C6.rom_serial, Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true, flash_supply: None }));
 }
 
 /// **A REVISION's FIELDS LIE INSIDE THEIR REGISTER, APART FROM EACH OTHER**: each at least one bit wide, no
@@ -399,8 +399,52 @@ fn the_p4_is_named_where_its_documents_put_its_facts() {
 fn the_p4_row_holds_the_boot_and_serial_groups_and_no_flash_pins() {
     assert_eq!(
         (ESP32_P4.flash, ESP32_P4.boot, ESP32_P4.rom_serial),
-        (None, Some(ESP32_P4_BOOT), Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true }))
+        (
+            None,
+            Some(ESP32_P4_BOOT),
+            Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true, flash_supply: Some(ESP32_P4_FLASH_SUPPLY) })
+        )
     );
+}
+
+/// **THE ESP32-P4's FLASH GETS ITS SUPPLY FROM REVISION v3.1 ON IN THE ORDER THAT ESPRESSIF GIVES**: the pads first, and 10 ms
+/// later the regulator, whose current is limited for the first millisecond; then the counter's target at 0 for 2 ms and back at its
+/// reset value, the mode back with the eFuses, and 2 ms for the flash. Where the eFuse has the ROM do it, from revision v3.2 on, only
+/// the two bits that hold the supply on are cleared.
+#[test]
+fn the_p4s_flash_gets_its_supply_in_the_order_that_espressif_gives() {
+    let supply = ESP32_P4_FLASH_SUPPLY;
+    let (pads, mode, limit, switch) = (0x5011_0000 + 0x10C, 0x5011_5000 + 0x1B8, 0x5011_5000 + 0x1BC, 0x5011_5000 + 0x3FC);
+    let changes: Vec<(u32, u32, u32)> = supply.on.iter().map(|change| (change.register, change.set, change.clear)).collect();
+    assert_eq!(
+        changes,
+        [
+            (pads, 0x1, 0),
+            (limit, 0x0800_0000, 0),
+            (mode, 0x80, 0),
+            (switch, 0x3, 0),
+            (limit, 0, 0x0800_0000),
+            (mode, 0, 0x7F80_0000),
+            (mode, 0x4000_0000, 0x3F80_0000),
+            (mode, 0, 0x80),
+        ]
+    );
+    let waits: Vec<u32> = supply.on.iter().map(|change| change.wait_us).collect();
+    assert_eq!(waits, [0, 10_000, 0, 0, 1_000, 0, 2_000, 0]);
+    assert_eq!((supply.off_from, supply.ready_after_ms, supply.by_the_rom.from), (301, 2, 302));
+    assert_eq!(supply.by_the_rom.efuse, RegisterBit { register: 0x5012_D000 + 0x34, bit: 16 });
+    assert_eq!(supply.by_the_rom.before, [RegisterChange { register: switch, set: 0, clear: 0x3, wait_us: 0 }]);
+}
+
+/// **NO CHANGE OF A FLASH's SUPPLY SETS AND CLEARS THE SAME BIT**, on any chip of the table, so that each says what the bit is after it.
+#[test]
+fn no_change_of_a_flashs_supply_sets_and_clears_the_same_bit() {
+    for supply in CHIPS.iter().filter_map(|chip| chip.rom_serial?.flash_supply) {
+        for change in supply.on.iter().chain(supply.by_the_rom.before) {
+            assert_eq!(change.set & change.clear, 0, "{change:x?}");
+            assert_ne!(change.set | change.clear, 0, "{change:x?}");
+        }
+    }
 }
 
 /// **THE ESP32-P4 BOOTS AS ITS DOCUMENTS SAY**: the image at offset `0x2000`, its chip ID 18, the window at
@@ -525,7 +569,7 @@ fn the_s31_row_holds_the_jtag_flash_boot_and_serial_groups() {
         (
             Some(ESP32_S31_JTAG_FLASH),
             Some(ESP32_S31_BOOT),
-            Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true })
+            Some(RomSerial { status_bytes: 4, flash_begin_takes_fifth_word: true, flash_supply: None })
         )
     );
 }
@@ -754,4 +798,18 @@ fn each_rows_extensions_agree_with_the_misa_its_hart_answered() {
         assert_eq!(extensions.zba && extensions.zbb && extensions.zbs, misa & letter(b'B') != 0, "{name}: B");
         assert!(!(extensions.zcmp || extensions.zcmt) || misa & letter(b'D') == 0, "{name}: Zcmp or Zcmt with D");
     }
+}
+
+/// **A CHIP IS FOUND BY THE NUMBER AN IMAGE's HEADER GIVES IT**: 13 is the ESP32-C6, 32 the ESP32-S31 and 18
+/// the ESP32-P4. No two rows share a number, and a number that no row has names no chip.
+#[test]
+fn a_chip_is_found_by_the_number_an_images_header_gives_it() {
+    for (number, name) in [(13, "ESP32-C6"), (32, "ESP32-S31"), (18, "ESP32-P4")] {
+        assert_eq!(chip_by_number(number).map(|chip| chip.name), Some(name));
+    }
+    for chip in CHIPS {
+        let boot = chip.boot.expect("every chip the tools name says how it boots");
+        assert_eq!(chip_by_number(boot.chip_id), Some(chip), "{}: another row has its number", chip.name);
+    }
+    assert_eq!(chip_by_number(0), None);
 }

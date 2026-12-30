@@ -12,9 +12,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 #[cfg(all(not(feature = "code-preload"), not(feature = "code-in-place")))]
 use core::cell::OnceCell;
-use lamella_cil::{Instruction, MethodBodyImage};
+use lamella_cil::{EhClause, Instruction, MethodBodyImage};
 #[cfg(feature = "code-in-place")]
-use lamella_cil::{EhClause, read_body_layout, write_method_body};
+use lamella_cil::{read_body_layout, write_method_body};
 #[cfg(not(feature = "code-in-place"))]
 use lamella_cil::read_method_body;
 use lamella_token::Token;
@@ -1196,6 +1196,8 @@ pub enum Method {
         takes_this: bool,
         /// Whether a thread's turn goes on until the method has returned ([`Module::mark_uninterrupted`]).
         uninterrupted: bool,
+        /// Whether the static constructor of its class ends before it begins ([`Module::mark_initializes_class`]).
+        initializes_class: bool,
     },
     /// A native intrinsic implemented in Rust.
     Intrinsic {
@@ -1233,6 +1235,13 @@ impl Method {
     #[must_use]
     pub fn uninterrupted(&self) -> bool {
         matches!(self, Method::Managed { uninterrupted: true, .. })
+    }
+
+    /// Whether the static constructor of this method's class ends before the method begins. An intrinsic uses no static
+    /// field of its class, and needs no mark.
+    #[must_use]
+    pub fn initializes_class(&self) -> bool {
+        matches!(self, Method::Managed { initializes_class: true, .. })
     }
 }
 
@@ -1614,8 +1623,7 @@ pub struct Module {
     /// program references but no loaded assembly defines (e.g. `System.DivideByZeroException`,
     /// absent from corlib) -- the handler search ([`crate::interp`]) tests this tag for
     /// membership in the thrown exception's base-chain vector, so a `catch` matches ONLY a
-    /// subtype of its declared type. A typeless `catch {}` whose token names no type records
-    /// nothing and is treated as catch-all.
+    /// subtype of its declared type. A C# `catch {}` names System.Object.
     catch_type_tags: BTreeMap<u64, u32>,
     /// The [`BoxedPrimitive`] display kind of a `box` operand type token, keyed by the operand's
     /// asm-folded token -- the same handle a resulting [`Object::Boxed`](crate::Object::Boxed)
@@ -2611,12 +2619,18 @@ const RECORD_TAKES_THIS: u32 = 1 << 31;
 #[cfg(feature = "code-in-place")]
 const RECORD_UNINTERRUPTED: u32 = 1 << 30;
 
+/// In the argument word of a baked method record: the static constructor of its class ends before it begins
+/// ([`Module::mark_initializes_class`]).
+#[cfg(feature = "code-in-place")]
+const RECORD_INITIALIZES_CLASS: u32 = 1 << 29;
+
 /// The argument word of `method`'s baked record.
 #[cfg(feature = "code-in-place")]
 fn record_arguments(method: &Method) -> u32 {
     u32::from(method.arg_count())
         | if method.takes_this() { RECORD_TAKES_THIS } else { 0 }
         | if method.uninterrupted() { RECORD_UNINTERRUPTED } else { 0 }
+        | if method.initializes_class() { RECORD_INITIALIZES_CLASS } else { 0 }
 }
 
 /// Word `index` (0 to 5) of a baked method record, little-endian. The record is a fixed-size array,
@@ -2916,6 +2930,10 @@ const RUNTIME_SLOT_THREAD_ID: u64 = 2;
 /// [`Module::runtime_field_slots`]. Never reused, as [`RUNTIME_SLOT_EXCEPTION_MESSAGE`].
 const RUNTIME_SLOT_THREAD_NAME: u64 = 3;
 
+/// The well-known id of `System.Threading.Thread`'s field for `Thread.IsBackground` in
+/// [`Module::runtime_field_slots`]. Never reused, as [`RUNTIME_SLOT_EXCEPTION_MESSAGE`].
+const RUNTIME_SLOT_THREAD_BACKGROUND: u64 = 4;
+
 /// `Lamella.Runtime.Clock::SetTicks(long)` in [`Module::runtime_methods`] -- and the first of the
 /// four well-known ids of the methods the RUNTIME calls, whose shared reasoning is here.
 ///
@@ -2941,6 +2959,14 @@ const RUNTIME_METHOD_WALL_CLOCK_SOURCE: u64 = 2;
 const RUNTIME_METHOD_PIN_EVENT_DISPATCH: u64 = 3;
 /// `Lamella.Hardware.PinEvents::ReportLost()`. See [`RUNTIME_METHOD_WALL_CLOCK_SETTER`].
 const RUNTIME_METHOD_PIN_EVENT_LOST: u64 = 4;
+/// The class library restores a finalizer's Thread before the next callback.
+const RUNTIME_METHOD_FINALIZER_RESET: u64 = 5;
+/// System.Threading.Tasks.Task.Dispatch(Task, int), while reachable.
+const RUNTIME_METHOD_TASK_DISPATCH: u64 = 6;
+/// `System.Threading.Tasks.Task.Invoke`, whose first argument is the list of callbacks that a thread has still to run.
+const RUNTIME_METHOD_TASK_INVOKE: u64 = 7;
+/// `System.Threading.Tasks.Task.RunPutOff`, which a thread calls before it waits for a task.
+const RUNTIME_METHOD_TASK_RUN_PUT_OFF: u64 = 8;
 
 /// Packs a by-name index key: the member/type handle in the high 40 bits, the name id in the low
 /// 24. `None` if either exceeds its field (the entry then stays in the builder map).
@@ -3386,6 +3412,7 @@ impl Module {
                 arg_count,
                 takes_this: false,
                 uninterrupted: false,
+                initializes_class: false,
             },
         )
     }
@@ -3408,6 +3435,7 @@ impl Module {
                 arg_count,
                 takes_this: slot.takes_this(),
                 uninterrupted: slot.uninterrupted(),
+                initializes_class: slot.initializes_class(),
             };
         }
     }
@@ -3452,6 +3480,28 @@ impl Module {
         self.methods.get(id as usize).is_some_and(Method::uninterrupted)
     }
 
+    /// Records that the static constructor of its class ends before the managed method `id` begins, also where another
+    /// thread runs it. That holds in a class that is not marked `beforefieldinit`, for its static methods, its constructors
+    /// and, in a structure, its instance methods (ECMA-335 6th ed II.10.5.3.1). In a class that is marked, the first use of
+    /// a static field runs the constructor, or waits for it.
+    pub fn mark_initializes_class(&mut self, id: MethodId) {
+        if let Some(Method::Managed { initializes_class, .. }) = self.methods.get_mut(id as usize) {
+            *initializes_class = true;
+        }
+    }
+
+    /// Whether the static constructor of its class ends before the method `id` begins
+    /// ([`Module::mark_initializes_class`]). An image that was baked before the loader recorded it says so of no method,
+    /// or of the entry method alone.
+    #[must_use]
+    pub fn initializes_class(&self, id: MethodId) -> bool {
+        #[cfg(feature = "code-in-place")]
+        if self.baked.is_some() {
+            return self.baked_method_record(id).is_some_and(|record| record_word(record, 1) & RECORD_INITIALIZES_CLASS != 0);
+        }
+        self.methods.get(id as usize).is_some_and(Method::initializes_class)
+    }
+
     /// Adds a managed method from an already-DECODED body, pre-populating the lazy cache -- a
     /// convenience for callers (and tests) that build a [`MethodBodyImage`] directly rather than
     /// holding the method's raw bytes. The body runs as-is, with no encode/decode round-trip.
@@ -3463,6 +3513,7 @@ impl Module {
                 arg_count,
                 takes_this: false,
                 uninterrupted: false,
+                initializes_class: false,
             },
         )
     }
@@ -4885,8 +4936,8 @@ impl Module {
     /// module is baked and has one. Its six words are `[kind, argument count, code offset, code
     /// length, exception-clause offset, exception-clause count]`; an intrinsic's record (kind not 0)
     /// holds its registry id and registry-index hint in the code words. The argument count is the low
-    /// half of its word, and [`RECORD_TAKES_THIS`] and [`RECORD_UNINTERRUPTED`] are bits of the high half. Each
-    /// accessor reads only the words it uses, through [`record_word`].
+    /// half of its word, and [`RECORD_TAKES_THIS`], [`RECORD_UNINTERRUPTED`] and [`RECORD_INITIALIZES_CLASS`] are
+    /// bits of the high half. Each accessor reads only the words it uses, through [`record_word`].
     #[cfg(feature = "code-in-place")]
     fn baked_method_record(&self, id: MethodId) -> Option<&'static [u8; 24]> {
         let baked = self.baked.as_ref()?;
@@ -5050,6 +5101,14 @@ impl Module {
             Method::Managed { body, .. } => body.static_code(),
             Method::Intrinsic { .. } => None,
         }
+    }
+
+    /// Exception clause `index` in file order. Regions in a decoded body use
+    /// instruction indices. The in-place reader uses byte offsets instead.
+    #[must_use]
+    #[cfg(not(feature = "code-in-place"))]
+    pub fn method_eh_clause(&self, id: MethodId, index: usize) -> Option<EhClause> {
+        self.method_body(id)?.handlers.get(index).cloned()
     }
 
     /// Exception clause `index` of a managed method, in file order, with BYTE-OFFSET regions (directly
@@ -6128,6 +6187,17 @@ impl Module {
         keep_type: &[bool],
         strings: &BTreeSet<u64>,
     ) {
+        if let Some(id) = self.task_dispatch()
+            && !keep_method.get(id as usize).copied().unwrap_or(false)
+        {
+            self.runtime_methods.remove(&RUNTIME_METHOD_TASK_DISPATCH);
+            self.runtime_methods.remove(&RUNTIME_METHOD_TASK_INVOKE);
+        }
+        if let Some(id) = self.task_run_put_off()
+            && !keep_method.get(id as usize).copied().unwrap_or(false)
+        {
+            self.runtime_methods.remove(&RUNTIME_METHOD_TASK_RUN_PUT_OFF);
+        }
         let type_kept = |type_id: &TypeId| keep_type.get(*type_id as usize).copied().unwrap_or(false);
         let mut lookups = MemberLookups::NONE;
         let mut makes_instances = false;
@@ -6169,6 +6239,12 @@ impl Module {
             if keep_method.get(id).copied().unwrap_or(false) {
                 continue;
             }
+            // Only a call frame reads the argument and local layout. With
+            // the body gone, freeze_slot_kinds can omit both the slot codes
+            // and the value types at positions in this run.
+            if let Some(start) = self.slot_kinds.starts.get_mut(id) {
+                *start = u32::MAX;
+            }
             match method {
                 Method::Managed { body, .. } => *body = ManagedBody::from_raw(empty_raw.clone()),
                 Method::Intrinsic { arg_count, takes_this, .. } => {
@@ -6177,6 +6253,7 @@ impl Module {
                         arg_count: *arg_count,
                         takes_this: *takes_this,
                         uninterrupted: false,
+                        initializes_class: false,
                     };
                 }
             }
@@ -8427,8 +8504,7 @@ impl Module {
     }
 
     /// The exception TAG recorded for a `catch` clause's declared type token in assembly `asm`,
-    /// if one was bound. `None` for a typeless `catch {}` (whose token names no type), which the
-    /// handler search treats as a catch-all.
+    /// if one was bound. The handler search reports an unbound token as an error.
     #[cfg(feature = "exceptions")]
     #[must_use]
     pub fn catch_type_tag(&self, asm: u8, token: Token) -> Option<u32> {
@@ -8585,6 +8661,46 @@ impl Module {
         self.runtime_method(RUNTIME_METHOD_PIN_EVENT_LOST)
     }
 
+    /// Records System.Threading.Thread.ResetFinalizerThread.
+    pub fn bind_finalizer_reset(&mut self, method: MethodId) {
+        self.bind_runtime_method(RUNTIME_METHOD_FINALIZER_RESET, method);
+    }
+
+    /// The settings reset, when supplied by the class library.
+    pub(crate) fn finalizer_reset(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_FINALIZER_RESET)
+    }
+
+    /// Records the class library's dispatcher for a deferred batch of task callbacks.
+    pub fn bind_task_dispatch(&mut self, method: MethodId) {
+        self.bind_runtime_method(RUNTIME_METHOD_TASK_DISPATCH, method);
+    }
+
+    #[cfg(any(feature = "bcl", feature = "code-in-place"))]
+    pub(crate) fn task_dispatch(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_TASK_DISPATCH)
+    }
+
+    /// Records the method of the class library that runs the callbacks of a thread's list one after the other.
+    pub fn bind_task_invoke(&mut self, method: MethodId) {
+        self.bind_runtime_method(RUNTIME_METHOD_TASK_INVOKE, method);
+    }
+
+    #[cfg(feature = "bcl")]
+    pub(crate) fn task_invoke(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_TASK_INVOKE)
+    }
+
+    /// Records the method of the class library that runs what a callback has put off before the callback waits.
+    pub fn bind_task_run_put_off(&mut self, method: MethodId) {
+        self.bind_runtime_method(RUNTIME_METHOD_TASK_RUN_PUT_OFF, method);
+    }
+
+    #[cfg(any(feature = "bcl", feature = "code-in-place"))]
+    pub(crate) fn task_run_put_off(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_TASK_RUN_PUT_OFF)
+    }
+
     /// Records one of the methods the RUNTIME calls, under its well-known id.
     fn bind_runtime_method(&mut self, which: u64, method: MethodId) {
         self.runtime_methods.insert(which, method);
@@ -8613,7 +8729,12 @@ impl Module {
     /// -- a failure quieter still than losing the id, because the door is present and answers.
     #[cfg(feature = "code-in-place")]
     fn runtime_method_roots(&self) -> impl Iterator<Item = MethodId> + '_ {
-        self.runtime_methods.values().copied()
+        // A task can defer a callback only inside an ordinary managed
+        // call to Dispatch. Its caller already keeps the method alive,
+        // and Dispatch keeps Invoke. A wait keeps RunPutOff.
+        const CALLED: [u64; 3] =
+            [RUNTIME_METHOD_TASK_DISPATCH, RUNTIME_METHOD_TASK_INVOKE, RUNTIME_METHOD_TASK_RUN_PUT_OFF];
+        self.runtime_methods.iter().filter_map(|(key, &method)| (!CALLED.contains(key)).then_some(method))
     }
 
     /// Records the instance slot that holds a managed `System.Exception`'s message.
@@ -8650,6 +8771,18 @@ impl Module {
     /// See [`Module::bind_thread_id_slot`].
     pub fn bind_thread_name_slot(&mut self, slot: u32) {
         self.runtime_field_slots.insert(RUNTIME_SLOT_THREAD_NAME, slot);
+    }
+
+    /// Records the instance slot that holds whether a `System.Threading.Thread` is a background thread, which the
+    /// scheduler reads to find out whether the program goes on. See [`Module::bind_thread_id_slot`].
+    pub fn bind_thread_background_slot(&mut self, slot: u32) {
+        self.runtime_field_slots.insert(RUNTIME_SLOT_THREAD_BACKGROUND, slot);
+    }
+
+    /// The instance slot of [`Module::bind_thread_background_slot`], or `None` where no corlib defining it was loaded,
+    /// or where the image was baked before it was recorded.
+    pub(crate) fn thread_background_slot(&self) -> Option<u32> {
+        self.runtime_field_slot(RUNTIME_SLOT_THREAD_BACKGROUND)
     }
 
     /// The instance slots of a `System.Threading.Thread`'s id and name, or `None` where no corlib
@@ -9671,6 +9804,32 @@ mod tests {
         assert_eq!(baked.type_field_storage(owner, 0), Some(FieldStorage::Primitive(PrimKind::I4)));
         assert_eq!(baked.type_field_offsets(owner).unwrap().end(), 4);
         assert_eq!(Module::from_baked(Box::leak(older.into_boxed_slice())).err(), Some(BakeError::NotAnImage));
+    }
+
+    #[cfg(feature = "code-in-place")]
+    #[test]
+    fn trimming_a_body_also_removes_its_argument_and_local_layout() {
+        let bake = |record_unused: bool| {
+            let mut module = Module::new();
+            let owner = module.add_type(alloc::vec![Value::Int32(0)]);
+            let unused = module.add_method(0, one_ret_raw(), 1);
+            let entry = module.add_method(0, one_ret_raw(), 0);
+            if record_unused {
+                module.set_method_slot_kinds(unused, &[SlotKind::Struct], &[SlotKind::Native]);
+                module.set_method_slot_struct_type(unused, true, 0, owner);
+            }
+            module.set_method_slot_kinds(entry, &[], &[SlotKind::Struct]);
+            module.set_method_slot_struct_type(entry, false, 0, owner);
+            module.retain_reachable(&[false, true], &[true], &BTreeSet::new());
+            let image = module.write_baked(Some(entry)).unwrap();
+            let size = image.len();
+            let (baked, _) = Module::from_baked(Box::leak(image.into_boxed_slice())).unwrap();
+            assert_eq!(baked.method_local_struct_type(entry, 0), Some(owner));
+            assert_eq!(baked.method_slot_kinds(unused), None);
+            assert_eq!(baked.method_arg_struct_type(unused, 0), None);
+            size
+        };
+        assert_eq!(bake(true), bake(false));
     }
 
     #[cfg(feature = "code-in-place")]

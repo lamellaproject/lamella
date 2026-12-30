@@ -12,11 +12,15 @@ use alloc::vec::Vec;
 pub mod deflate;
 /// The digest the protocol's verification command answers with, computed host-side for comparison.
 pub mod digest;
-/// Driving one flash write from start to finish -- the command ORDER, over the primitives below.
+/// A chip's ROM in its loader, for the tests of what speaks to one.
+#[cfg(any(test, feature = "rom-model"))]
+pub mod model;
+/// Driving one job from start to finish -- the command ORDER, over the primitives below.
 pub mod session;
+mod watchdog;
 
 pub use digest::{md5, md5_hex};
-pub use session::{Error, FlashParams, Session, Step};
+pub use session::{Error, FlashParams, SecurityInfo, Session, Step};
 
 /// The byte that begins and ends a frame on the wire.
 const FRAME_DELIMITER: u8 = 0xC0;
@@ -329,12 +333,18 @@ pub enum Command {
     FlashEnd = 0x04,
     /// Establish the byte stream. The only command whose payload is a fixed pattern.
     Sync = 0x08,
+    /// Change bits of registers, in four words for each: the register's address, the value, the mask of the bits that take
+    /// it, and how many microseconds the ROM waits before it.
+    WriteReg = 0x09,
     /// Read the 32-bit word at an address. The answer's value word holds it.
     ReadReg = 0x0A,
     /// Describe the attached flash chip's geometry to the loader.
     SpiSetParams = 0x0B,
     /// Attach the flash chip to the loader's SPI controller.
     SpiAttach = 0x0D,
+    /// Read up to [`READ_FLASH_MOST`] bytes of flash: the offset, then how many. The ROM loader's own command.
+    /// The loader that a tool can put into the chip's RAM has another one of this name.
+    ReadFlash = 0x0E,
     /// Change the line's baud rate. The line must be reopened afterwards.
     ChangeBaudRate = 0x0F,
     /// Begin a COMPRESSED flash write.
@@ -346,7 +356,12 @@ pub enum Command {
     FlashDeflEnd = 0x12,
     /// Ask the target for a digest of a flash range, to verify what was written.
     SpiFlashMd5 = 0x13,
+    /// Ask the target which chip it is, and which of its security features are on.
+    GetSecurityInfo = 0x14,
 }
+
+/// The most bytes that one [`Command::ReadFlash`] reads.
+pub const READ_FLASH_MOST: u32 = 64;
 
 impl Command {
     /// Whether this command's checksum field is meaningful. For every other command the field may be
@@ -365,14 +380,17 @@ impl Command {
             0x03 => Command::FlashData,
             0x04 => Command::FlashEnd,
             0x08 => Command::Sync,
+            0x09 => Command::WriteReg,
             0x0A => Command::ReadReg,
             0x0B => Command::SpiSetParams,
             0x0D => Command::SpiAttach,
+            0x0E => Command::ReadFlash,
             0x0F => Command::ChangeBaudRate,
             0x10 => Command::FlashDeflBegin,
             0x11 => Command::FlashDeflData,
             0x12 => Command::FlashDeflEnd,
             0x13 => Command::SpiFlashMd5,
+            0x14 => Command::GetSecurityInfo,
             _ => return None,
         })
     }
@@ -385,14 +403,17 @@ impl Command {
             Command::FlashData => "FLASH_DATA",
             Command::FlashEnd => "FLASH_END",
             Command::Sync => "SYNC",
+            Command::WriteReg => "WRITE_REG",
             Command::ReadReg => "READ_REG",
             Command::SpiSetParams => "SPI_SET_PARAMS",
             Command::SpiAttach => "SPI_ATTACH",
+            Command::ReadFlash => "READ_FLASH",
             Command::ChangeBaudRate => "CHANGE_BAUDRATE",
             Command::FlashDeflBegin => "FLASH_DEFL_BEGIN",
             Command::FlashDeflData => "FLASH_DEFL_DATA",
             Command::FlashDeflEnd => "FLASH_DEFL_END",
             Command::SpiFlashMd5 => "SPI_FLASH_MD5",
+            Command::GetSecurityInfo => "GET_SECURITY_INFO",
         }
     }
 }

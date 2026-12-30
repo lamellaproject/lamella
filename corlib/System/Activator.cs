@@ -37,6 +37,10 @@ namespace System
         /// <exception cref="ArgumentException"><typeparamref name="T"/> is a delegate type.</exception>
         /// <exception cref="System.Reflection.TargetInvocationException">The constructor threw an exception. It is
         /// the inner exception of this one.</exception>
+        // This body is a placeholder. Running it would return null for a class. The interpreter and
+        // the ahead-of-time compiler supply a body for each T. They substitute T's constructor in
+        // Construct, return the zero of a value type without a constructor, or use one of the
+        // exception templates below.
         [Lamella.Runtime.RuntimeProvided] public static T CreateInstance<T>() { return default(T); }
 
         private static object Construct()

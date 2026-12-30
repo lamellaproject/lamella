@@ -21,8 +21,9 @@ fn may_need_selection(units: &[CompilationUnit]) -> bool {
             NamespaceMember::Namespace(ns) => ns.members.iter().any(visit),
             NamespaceMember::Type(ty) => ty.members.iter().any(|member| match member {
                 Member::NestedType(nested) => visit(nested),
-                Member::Method { name, modifiers, return_type, body: Some(_), .. } => {
+                Member::Method { name, modifiers, return_type, body, .. } => {
                     &**name == "Main" && modifiers.contains(&Modifier::Static)
+                        && (body.is_some() || modifiers.contains(&Modifier::Extern))
                         && (modifiers.contains(&Modifier::Async)
                             || !matches!(return_type.kind, TypeRefKind::Predefined(_)))
                 }
@@ -55,7 +56,6 @@ struct Candidates {
     async_void: Vec<Main>,
     invalid_tasks: Vec<(Main, DiagnosticKind)>,
     invalid: Vec<(Main, DiagnosticKind)>,
-    has_task_result: bool,
 }
 
 fn candidates(model: &Model, units: &[CompilationUnit]) -> Candidates {
@@ -116,7 +116,7 @@ impl Candidates {
             // Each declaration consumes its own signature, even if the method
             // is ineligible. A later overload must keep its own resolved types.
             let Some((method, partial)) = methods.next() else { continue };
-            let has_body = partial.map_or(body.is_some(), |body| body.present);
+            let has_body = partial.map_or(body.is_some() || modifiers.contains(&Modifier::Extern), |body| body.present);
             let is_async = partial.map_or_else(|| modifiers.contains(&Modifier::Async), |body| body.asynchronous);
             if !method.is_static || !has_body {
                 continue;
@@ -130,7 +130,6 @@ impl Candidates {
             };
             let generic = generic_owner || !method.type_parameters.is_empty();
             let task = entry_point_task(&method.return_type);
-            self.has_task_result |= task || resembles_task(&method.return_type);
             let synchronous = entry_point_signature(&method.return_type, &method.parameters);
             let matches = !method.is_vararg
                 && (synchronous || (task && entry_point_parameters(&method.parameters)))
@@ -156,15 +155,10 @@ impl Candidates {
     }
 }
 
-// This test only decides whether to diagnose an invalid task signature.
-// Eligibility always uses the qualified return type.
-fn resembles_task(result: &TypeSymbol) -> bool {
-    match result {
-        TypeSymbol::Named(parts) | TypeSymbol::Instantiation { definition: parts, .. } => {
-            matches!(parts.last().map(Box::as_ref), Some("Task" | "ValueTask"))
-        }
-        _ => false,
-    }
+/// Several methods qualify: the report stands at the name of the one that the sources declare first.
+fn ambiguous(methods: &[Main]) -> Option<(usize, Diagnostic)> {
+    let first = methods.iter().min_by_key(|main| (main.unit, main.name.start))?;
+    Some(first.report(DiagnosticKind::MultipleEntryPoints))
 }
 
 fn signature(owner: &str, method: &MethodSymbol) -> Box<str> {
@@ -228,19 +222,21 @@ pub fn task_entry(
     Some(TaskEntry { unit: main.unit, name: main.name, returns_int: main.returns_int })
 }
 
+/// What is wrong with the methods that could start the program, each report with the index of its source file. `None`
+/// for a library, which has no entry point, and where top-level statements are the entry point.
+///
+/// Two methods that qualify are ambiguous wherever an executable is made. A missing one is an error where the target
+/// asks for an executable. Where it is inferred, a program without an entry point is a library.
 pub(super) fn entry_reports(
     model: &Model,
     units: &[CompilationUnit],
     target: OutputKind,
 ) -> Option<Vec<(usize, Diagnostic)>> {
     let selected = model.entry_request();
-    if target == OutputKind::Library || !may_need_selection(units) || implicit_entry(model, units) {
+    if target == OutputKind::Library || implicit_entry(model, units) {
         return None;
     }
     let found = candidates(model, units);
-    if !found.has_task_result && found.async_void.is_empty() {
-        return None;
-    }
     let mut reports = selected.map(|name| selected_entry_reports(model, units, name)).unwrap_or_default();
     for main in &found.async_void {
         reports.push(main.report(DiagnosticKind::AsyncVoidEntryPoint));
@@ -248,7 +244,7 @@ pub(super) fn entry_reports(
     let version = model.language_version;
     if let Some(first) = found.synchronous.first() {
         if selected.is_none() && found.synchronous.len() > 1 {
-            reports.push(first.report(DiagnosticKind::MultipleEntryPoints));
+            reports.extend(ambiguous(&found.synchronous));
         }
         if version.supports(Feature::AsyncMain) {
             for main in found.tasks.iter().chain(found.invalid_tasks.iter().map(|(main, _)| main)) {
@@ -265,7 +261,7 @@ pub(super) fn entry_reports(
     }
     let eligible = version.supports(Feature::AsyncMain) && !found.tasks.is_empty();
     if eligible && found.tasks.len() > 1 {
-        reports.push(found.tasks[0].report(DiagnosticKind::MultipleEntryPoints));
+        reports.extend(ambiguous(&found.tasks));
     } else if let Some(gate) = Feature::AsyncMain.gate_against(version) {
         for main in &found.tasks {
             let kind = match gate {

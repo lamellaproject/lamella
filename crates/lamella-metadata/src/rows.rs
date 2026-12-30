@@ -100,48 +100,87 @@ pub fn columns(table_number: u8) -> Option<&'static [Col]> {
     })
 }
 
-/// The byte width of one column given the header's heap and row sizes.
-fn column_width(column: Col, header: &TablesHeader) -> usize {
-    match column {
-        Col::U16 => 2,
-        Col::U32 => 4,
-        Col::Str => header.string_index_size(),
-        Col::Guid => header.guid_index_size(),
-        Col::Blob => header.blob_index_size(),
-        Col::Idx(target) => {
-            if header.sizing_row_count(target) < (1 << 16) {
-                2
-            } else {
-                4
+/// Which index columns of a file take four bytes and not two. The header's heap sizes and row counts decide it
+/// (ECMA-335 6th ed II.24.2.6), so it is one answer for every row of the file.
+#[derive(Debug, Clone, Copy)]
+struct Widths {
+    /// A bit for each table that has too many rows for a simple index of two bytes.
+    tables: [u32; 2],
+    /// A bit for each kind of coded index, by its place in [`CodedIndex::ALL`].
+    coded: u16,
+    strings: u8,
+    guids: u8,
+    blobs: u8,
+}
+
+impl Widths {
+    fn of(header: &TablesHeader) -> Self {
+        let mut tables = [0u32; 2];
+        for table_number in 0u8..64 {
+            if header.sizing_row_count(table_number) >= 1 << 16 {
+                tables[usize::from(table_number / 32)] |= 1 << (table_number % 32);
             }
         }
-        Col::Coded(kind) => kind.size(header),
+        let mut coded = 0;
+        for (place, kind) in CodedIndex::ALL.into_iter().enumerate() {
+            if kind.size(header) == 4 {
+                coded |= 1 << place;
+            }
+        }
+        Self {
+            tables,
+            coded,
+            strings: header.string_index_size() as u8,
+            guids: header.guid_index_size() as u8,
+            blobs: header.blob_index_size() as u8,
+        }
+    }
+
+    /// The byte width of one column.
+    fn column(&self, column: Col) -> usize {
+        let wide = match column {
+            Col::U16 => false,
+            Col::U32 => true,
+            Col::Str => return usize::from(self.strings),
+            Col::Guid => return usize::from(self.guids),
+            Col::Blob => return usize::from(self.blobs),
+            Col::Idx(target) => {
+                self.tables.get(usize::from(target / 32)).is_some_and(|bits| (bits >> (target % 32)) & 1 != 0)
+            }
+            Col::Coded(kind) => (self.coded >> (kind as u8)) & 1 != 0,
+        };
+        if wide { 4 } else { 2 }
+    }
+
+    /// The byte size of one row of `table_number`.
+    fn row(&self, table_number: u8) -> Option<usize> {
+        Some(columns(table_number)?.iter().map(|&column| self.column(column)).sum())
     }
 }
 
-/// The byte size of one row of `table_number`.
-fn row_size(table_number: u8, header: &TablesHeader) -> Option<usize> {
-    Some(
-        columns(table_number)?
-            .iter()
-            .map(|&column| column_width(column, header))
-            .sum(),
-    )
-}
-
-/// Navigable access to the metadata tables: each present table's row size and
-/// the offset where its rows begin.
+/// Navigable access to the metadata tables: how many rows each has, the size of
+/// one and the offset where they begin.
 #[derive(Debug, Clone, Copy)]
 pub struct Tables<'a> {
-    header: TablesHeader<'a>,
+    rows: [u32; 64],
+    rows_data: &'a [u8],
     starts: [u32; 64],
     sizes: [u8; 64],
+    widths: Widths,
+    /// A bit for each of [`OWNED`] whose rows are in the order of their first column.
+    in_order: [u32; 2],
 }
+
+/// The tables whose first column is the `TypeDef` row that a row belongs to. ECMA-335 has the first three in
+/// that column's order (6th ed II.22.23, II.22.27 and II.22.32); a compiler writes the other two in it because
+/// it writes one type after the other.
+const OWNED: [u8; 5] = [table::INTERFACE_IMPL, table::METHOD_IMPL, table::NESTED_CLASS, table::PROPERTY_MAP, table::EVENT_MAP];
 
 impl<'a> Tables<'a> {
     /// Computes the row size and start offset of every present table. Errors if a
     /// present table has no known layout.
     pub fn new(header: TablesHeader<'a>) -> Result<Tables<'a>, TableError> {
+        let widths = Widths::of(&header);
         let mut sizes = [0u8; 64];
         let mut starts = [0u32; 64];
         let mut offset = 0u32;
@@ -150,45 +189,72 @@ impl<'a> Tables<'a> {
             if count == 0 {
                 continue;
             }
-            let size = row_size(table_number, &header).ok_or(TableError::Truncated)?;
+            let size = widths.row(table_number).ok_or(TableError::Truncated)?;
             let size = u8::try_from(size).map_err(|_| TableError::Truncated)?;
             sizes[table_number as usize] = size;
             starts[table_number as usize] = offset;
             let end = count.checked_mul(u32::from(size)).and_then(|taken| offset.checked_add(taken));
             offset = end.ok_or(TableError::Truncated)?;
         }
-        Ok(Tables {
-            header,
+        let mut tables = Tables {
+            rows: core::array::from_fn(|table_number| header.row_count(table_number as u8)),
+            rows_data: header.rows_data(),
             starts,
             sizes,
-        })
+            widths,
+            in_order: [0; 2],
+        };
+        for table_number in OWNED {
+            let owner = |index| tables.row(table_number, index).map_or(0, |row| row.raw(0));
+            if (2..=tables.row_count(table_number)).all(|index| owner(index - 1) <= owner(index)) {
+                tables.in_order[usize::from(table_number / 32)] |= 1 << (table_number % 32);
+            }
+        }
+        Ok(tables)
     }
 
-    /// The header these tables were built from.
+    /// The rows of a table of [`OWNED`] among which are all that belong to the `TypeDef` row `owner`: exactly those
+    /// where the table is in its owners' order, found by halves, and every row where it is not.
     #[must_use]
-    pub fn header(&self) -> &TablesHeader<'a> {
-        &self.header
+    pub fn rows_that_may_belong_to(&self, table_number: u8, owner: u32) -> core::ops::RangeInclusive<u32> {
+        let count = self.row_count(table_number);
+        if self.in_order.get(usize::from(table_number / 32)).is_none_or(|bits| (bits >> (table_number % 32)) & 1 == 0) {
+            return 1..=count;
+        }
+        let first_not_below = |owner: u32| {
+            let (mut low, mut high) = (1, count + 1);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if self.row(table_number, middle).is_some_and(|row| row.raw(0) < owner) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        first_not_below(owner)..=first_not_below(owner.saturating_add(1)) - 1
     }
 
     /// The number of rows in `table_number`.
     #[must_use]
     pub fn row_count(&self, table_number: u8) -> u32 {
-        self.header.row_count(table_number)
+        self.rows.get(usize::from(table_number)).copied().unwrap_or(0)
     }
 
     /// The 1-based `index`-th row of `table_number`, or `None` if out of range.
     #[must_use]
-    pub fn row(&self, table_number: u8, index: u32) -> Option<Row<'a>> {
-        if index == 0 || index > self.header.row_count(table_number) {
+    pub fn row(&self, table_number: u8, index: u32) -> Option<Row<'_>> {
+        if index == 0 || index > self.row_count(table_number) {
             return None;
         }
         let size = usize::from(self.sizes[table_number as usize]);
         let start = self.starts[table_number as usize] as usize + (index as usize - 1) * size;
-        let bytes = self.header.rows_data().get(start..start + size)?;
+        let bytes = self.rows_data.get(start..start + size)?;
         Some(Row {
             bytes,
             table_number,
-            header: self.header,
+            widths: &self.widths,
         })
     }
 }
@@ -198,7 +264,7 @@ impl<'a> Tables<'a> {
 pub struct Row<'a> {
     bytes: &'a [u8],
     table_number: u8,
-    header: TablesHeader<'a>,
+    widths: &'a Widths,
 }
 
 impl Row<'_> {
@@ -206,10 +272,7 @@ impl Row<'_> {
     fn locate(&self, index: usize) -> Option<(usize, Col)> {
         let layout = columns(self.table_number)?;
         let column = *layout.get(index)?;
-        let offset = layout[..index]
-            .iter()
-            .map(|&c| column_width(c, &self.header))
-            .sum();
+        let offset = layout[..index].iter().map(|&before| self.widths.column(before)).sum();
         Some((offset, column))
     }
 
@@ -219,14 +282,11 @@ impl Row<'_> {
         let Some((offset, column)) = self.locate(index) else {
             return 0;
         };
-        let width = column_width(column, &self.header);
-        let mut value = 0u32;
-        for byte in 0..width {
-            if let Some(&b) = self.bytes.get(offset + byte) {
-                value |= u32::from(b) << (8 * byte);
-            }
+        match self.bytes.get(offset..offset + self.widths.column(column)) {
+            Some(&[a, b]) => u32::from(u16::from_le_bytes([a, b])),
+            Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+            _ => 0,
         }
-        value
     }
 
     /// Column `index` decoded as a coded-index [`Token`]. The column must be a
@@ -283,6 +343,44 @@ mod tests {
         assert_eq!(extends.row(), 3);
     }
 
+    /// A row is read for every name, every signature and every flag, so it carries no copy of the header.
+    #[test]
+    fn a_row_is_a_few_words() {
+        assert!(size_of::<Row<'_>>() <= 4 * size_of::<usize>(), "{} bytes", size_of::<Row<'_>>());
+    }
+
+    /// A stream whose only table is `NestedClass`, with these pairs of a nested type and its enclosing one.
+    fn nested_classes(rows: &[(u16, u16)]) -> Vec<u8> {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&0u32.to_le_bytes());
+        stream.extend_from_slice(&[2, 0, 0, 0]);
+        stream.extend_from_slice(&(1u64 << table::NESTED_CLASS).to_le_bytes());
+        stream.extend_from_slice(&0u64.to_le_bytes());
+        stream.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for (nested, enclosing) in rows {
+            stream.extend_from_slice(&nested.to_le_bytes());
+            stream.extend_from_slice(&enclosing.to_le_bytes());
+        }
+        stream
+    }
+
+    #[test]
+    fn the_rows_of_an_owner_are_found_whether_or_not_the_table_is_in_order() {
+        let in_order: &[(u16, u16)] = &[(2, 1), (3, 1), (3, 9), (7, 1), (8, 7), (8, 8), (8, 9)];
+        let mut out_of_order = in_order.to_vec();
+        out_of_order.swap(0, 5);
+        for (rows, ordered) in [(in_order, true), (&out_of_order[..], false), (&[][..], true), (&[(5, 1)][..], true)] {
+            let stream = nested_classes(rows);
+            let tables = Tables::new(TablesHeader::parse(&stream).unwrap()).unwrap();
+            for owner in 0..=9u16 {
+                let candidates: Vec<u32> = tables.rows_that_may_belong_to(table::NESTED_CLASS, u32::from(owner)).collect();
+                let own: Vec<u32> = (1..).zip(rows).filter(|(_, row)| row.0 == owner).map(|(index, _)| index).collect();
+                let expected = if ordered { own } else { (1..=rows.len() as u32).collect() };
+                assert_eq!(candidates, expected, "owner {owner} of {rows:?}");
+            }
+        }
+    }
+
     #[test]
     fn out_of_range_rows_are_none() {
         let stream = synthetic();
@@ -307,8 +405,9 @@ mod tests {
         stream.extend_from_slice(&1u32.to_le_bytes());
         stream.extend_from_slice(&1u32.to_le_bytes());
         let header = TablesHeader::parse(&stream).unwrap();
-        assert!(row_size(table::GENERIC_PARAM, &header).is_some());
-        assert!(row_size(table::METHOD_SPEC, &header).is_some());
-        assert!(row_size(table::GENERIC_PARAM_CONSTRAINT, &header).is_some());
+        let widths = Widths::of(&header);
+        assert!(widths.row(table::GENERIC_PARAM).is_some());
+        assert!(widths.row(table::METHOD_SPEC).is_some());
+        assert!(widths.row(table::GENERIC_PARAM_CONSTRAINT).is_some());
     }
 }

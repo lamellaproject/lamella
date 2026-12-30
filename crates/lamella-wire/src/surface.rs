@@ -70,6 +70,10 @@ pub const NET_5_0: u64 = 1 << 24;
 pub const NETFX_3_5: u64 = 1 << 25;
 /// The .NET 7 members: the rung above [`NET_5_0`], which it requires.
 pub const NET_7_0: u64 = 1 << 26;
+/// Enables the next set of library members, including the buffer count reset. Requires [`NET_7_0`].
+pub const NET_8_0: u64 = 1 << 27;
+/// The class library implements task suspension (runtime async draft I.8.4.5).
+pub const RUNTIME_ASYNC: u64 = 1 << 28;
 
 /// Masks the bits that identify the .NET Framework generation.
 ///
@@ -112,6 +116,8 @@ pub const NAMED: &[(u64, &str)] = &[
     (NET_5_0, "LAMELLA_SURFACE_NET_5_0"),
     (NETFX_3_5, "LAMELLA_SURFACE_NETFX_3_5"),
     (NET_7_0, "LAMELLA_SURFACE_NET_7_0"),
+    (NET_8_0, "LAMELLA_SURFACE_NET_8_0"),
+    (RUNTIME_ASYNC, "LAMELLA_SURFACE_RUNTIME_ASYNC"),
 ];
 
 /// The bit a compilation symbol stands for, or `None` when this build does not name it.

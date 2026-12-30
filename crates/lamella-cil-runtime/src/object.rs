@@ -2680,6 +2680,8 @@ impl Heap {
         });
         self.images.relocate(|index| remap.get(index as usize));
         tables.relocate(&|reference| remap.get(reference.0 as usize).map(ObjectRef));
+        #[cfg(feature = "runtime-async")]
+        tables.held_values(&mut |_, value| remap_value(value, &remap));
         self.gc_threshold = self
             .objects
             .len()
@@ -2718,6 +2720,10 @@ impl Heap {
 /// each entry moves with its key, or goes with it. A key alone keeps nothing alive.
 #[cfg(feature = "gc")]
 pub(crate) trait SideTables {
+    /// Visit the slots of a call owned by a callback. A slot may itself
+    /// contain references inside a value type (ECMA-335 I.8.2.1).
+    #[cfg(feature = "runtime-async")]
+    fn held_values(&mut self, _visit: &mut dyn FnMut(ObjectRef, &mut Value)) {}
     /// Calls `held` with the key of each entry that holds an object, and that object.
     fn held(&self, held: &mut dyn FnMut(ObjectRef, ObjectRef));
     /// Moves each entry's key, and the object it holds, to the place `moved` gives the object after the collection,
@@ -2738,20 +2744,23 @@ impl SideTables for () {
 /// of its own message: so the collector traces and calls this again until it answers `false`.
 #[cfg(feature = "gc")]
 fn mark_held(
-    tables: &dyn SideTables,
+    tables: &mut dyn SideTables,
     count: usize,
     marks: &mut [u64],
     stack: &mut Vec<u32>,
     overflowed: &mut bool,
 ) -> bool {
     let mut more = false;
-    tables.held(&mut |key, held| {
+    let mut edge = |key: ObjectRef, held: ObjectRef| {
         let index = held.0 as usize;
         if is_marked(marks, key.0 as usize) && index < count && !is_marked(marks, index) {
             mark(marks, stack, overflowed, index, count);
             more = true;
         }
-    });
+    };
+    tables.held(&mut edge);
+    #[cfg(feature = "runtime-async")]
+    tables.held_values(&mut |key, value| collect_refs(value, &mut |held| edge(key, held)));
     more
 }
 

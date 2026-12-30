@@ -2,10 +2,7 @@
 
 use lamella_js_bytecode::{Artifact, Node, Tag};
 
-use super::{
-    new_scope, new_with_scope, Binding, Completion, Interpreter, Mutability, Scope, StackExhausted,
-    StackGuard,
-};
+use super::{Binding, Completion, Interpreter, Mutability, Scope, StackExhausted, StackGuard};
 use crate::abstract_ops as ops;
 use crate::bytecode::decode;
 use crate::value::JsValue;
@@ -167,8 +164,10 @@ impl Interpreter {
         coverage: &mut Coverage,
     ) -> Completion {
         if self.take_stack_base() {
+            self.cut_back(super::roots::RootMark::EMPTY);
             let completion = self.run_program(program.into(), coverage);
             self.stack_base = None;
+            self.cut_back(super::roots::RootMark::EMPTY);
             return completion;
         }
         self.run_program(program.into(), coverage)
@@ -234,6 +233,9 @@ impl Interpreter {
         }
         self.strict = caller_strict;
         if self.terminating {
+            if outermost {
+                self.job_error = None;
+            }
             return Completion::Throw(JsValue::Undefined);
         }
         if outermost {
@@ -330,7 +332,7 @@ impl Interpreter {
         };
         self.strict = strict;
         let outer = caller.map_or_else(|| Rc::clone(&self.global), Rc::clone);
-        let lexical_scope = new_scope(Some(Rc::clone(&outer)));
+        let lexical_scope = self.new_scope(Some(Rc::clone(&outer)));
         let var_scope = if strict {
             lexical_scope.borrow_mut().kind = super::EnvironmentKind::Variable;
             Rc::clone(&lexical_scope)
@@ -537,6 +539,7 @@ impl Interpreter {
         coverage: &mut Coverage,
     ) -> Completion {
         let mut last = JsValue::Undefined;
+        let mark = self.roots_mark();
         for node in body {
             if self.terminating {
                 return Completion::Throw(JsValue::Undefined);
@@ -549,11 +552,30 @@ impl Interpreter {
                 }
                 abrupt => return abrupt,
             }
+            self.cut_back_keeping_value(mark, &last);
         }
         Completion::Normal(last)
     }
 
+    /// Runs one statement. The root stack goes back to where it stood when the statement began, and
+    /// then takes the statement's completion value: a value on its way out through a `finally` or a
+    /// loop's exit (ECMA-262 17th ed, 14.15.3; 14.7.1.1) stays reached, and nothing else the
+    /// statement made is kept by the stack.
+    #[inline(always)]
     fn statement_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        node: &Node<'_>,
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Completion {
+        let mark = self.roots_mark();
+        let completion = self.statement_node_unrooted(artifact, node, scope, coverage);
+        self.cut_back_keeping(mark, &completion);
+        completion
+    }
+
+    fn statement_node_unrooted(
         &mut self,
         artifact: &Artifact<'_>,
         node: &Node<'_>,
@@ -585,11 +607,7 @@ impl Interpreter {
                 let Ok(body) = collect_body(&mut f) else {
                     return self.host_error("unreadable block body");
                 };
-                let inner = new_scope(Some(Rc::clone(scope)));
-                if let Err(abrupt) = self.hoist_nodes(artifact, &body, &inner) {
-                    return abrupt;
-                }
-                self.statement_nodes(artifact, &body, &inner, coverage)
+                self.block_nodes(artifact, &body, scope, coverage)
             }
             Tag::StmtDeclaration => {
                 coverage.walked += 1;
@@ -624,7 +642,7 @@ impl Interpreter {
                     Ok(id) => id,
                     Err(abrupt) => return abrupt,
                 };
-                let inner = new_with_scope(bound, Rc::clone(scope));
+                let inner = self.new_with_scope(bound, Rc::clone(scope));
                 self.statement_node(artifact, &body, &inner, coverage)
             }
             Tag::StmtThrow => {
@@ -642,14 +660,14 @@ impl Interpreter {
                 if f.span().is_err() {
                     return self.host_error("unreadable try");
                 }
-                let Ok(block) = collect_body(&mut f) else {
-                    return self.host_error("unreadable try block");
+                let mark = self.roots_mark();
+                let mut completion = {
+                    let Ok(block) = collect_body(&mut f) else {
+                        return self.host_error("unreadable try block");
+                    };
+                    self.block_nodes(artifact, &block, scope, coverage)
                 };
-                let inner = new_scope(Some(Rc::clone(scope)));
-                let mut completion = match self.hoist_nodes(artifact, &block, &inner) {
-                    Ok(()) => self.statement_nodes(artifact, &block, &inner, coverage),
-                    Err(abrupt) => abrupt,
-                };
+                self.cut_back_keeping(mark, &completion);
 
                 let handler = match f.option_child() {
                     Ok(handler) => handler,
@@ -660,30 +678,8 @@ impl Interpreter {
                 }
                 if let (Completion::Throw(thrown), Some(handler)) = (&completion, &handler) {
                     let thrown = thrown.clone();
-                    let mut h = handler.fields();
-                    if h.span().is_err() {
-                        return self.host_error("unreadable catch clause");
-                    }
-                    let catch_scope = new_scope(Some(Rc::clone(scope)));
-                    match h.option_child() {
-                        Ok(Some(param)) => {
-                            if let Err(abrupt) = self
-                                .declare_pattern_node(artifact, &param, thrown, &catch_scope, coverage)
-                            {
-                                return abrupt;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) => return self.host_error("unreadable catch parameter"),
-                    }
-                    let Ok(body) = collect_body(&mut h) else {
-                        return self.host_error("unreadable catch body");
-                    };
-                    let block_scope = new_scope(Some(Rc::clone(&catch_scope)));
-                    completion = match self.hoist_nodes(artifact, &body, &block_scope) {
-                        Ok(()) => self.statement_nodes(artifact, &body, &block_scope, coverage),
-                        Err(abrupt) => abrupt,
-                    };
+                    completion = self.catch_clause_node(artifact, handler, thrown, scope, coverage);
+                    self.cut_back_keeping(mark, &completion);
                 }
 
                 if self.terminating {
@@ -694,17 +690,7 @@ impl Interpreter {
                         let Ok(finalizer) = collect_body(&mut f) else {
                             return self.host_error("unreadable finally block");
                         };
-                        let finally_scope = new_scope(Some(Rc::clone(scope)));
-                        let finally_completion =
-                            match self.hoist_nodes(artifact, &finalizer, &finally_scope) {
-                                Ok(()) => self.statement_nodes(
-                                    artifact,
-                                    &finalizer,
-                                    &finally_scope,
-                                    coverage,
-                                ),
-                                Err(abrupt) => abrupt,
-                            };
+                        let finally_completion = self.block_nodes(artifact, &finalizer, scope, coverage);
                         if finally_completion.is_abrupt() {
                             return finally_completion;
                         }
@@ -799,7 +785,7 @@ impl Interpreter {
                 let Ok(cases) = collect_body(&mut f) else {
                     return self.host_error("unreadable switch cases");
                 };
-                let inner = new_scope(Some(Rc::clone(scope)));
+                let inner = self.new_scope(Some(Rc::clone(scope)));
                 let mut bodies = Vec::with_capacity(cases.len());
                 for case in &cases {
                     let mut c = case.fields();
@@ -843,6 +829,57 @@ impl Interpreter {
             }
             _ => self.refuse_statement(node, coverage),
         }
+    }
+
+    /// Evaluates a Block (ECMA-262 17th ed, 14.2.2): its declarations and then its statements, in an
+    /// environment of its own, which the walk lets go of as the block ends.
+    #[inline(always)]
+    fn block_nodes(
+        &mut self,
+        artifact: &Artifact<'_>,
+        body: &[Node<'_>],
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Completion {
+        let inner = self.new_scope(Some(Rc::clone(scope)));
+        match self.hoist_nodes(artifact, body, &inner) {
+            Ok(()) => self.statement_nodes(artifact, body, &inner, coverage),
+            Err(abrupt) => abrupt,
+        }
+    }
+
+    /// Evaluates a `catch` clause (ECMA-262 17th ed, 14.15.2): binds its parameter to `thrown`, where it
+    /// has one, and evaluates its block. A binding that throws is the clause's completion, so a
+    /// `finally` after it still runs (14.15.3).
+    #[inline(always)]
+    fn catch_clause_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        clause: &Node<'_>,
+        thrown: JsValue,
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Completion {
+        let mut f = clause.fields();
+        if f.span().is_err() {
+            return self.host_error("unreadable catch clause");
+        }
+        let catch_scope = self.new_scope(Some(Rc::clone(scope)));
+        match f.option_child() {
+            Ok(Some(param)) => {
+                if let Err(abrupt) =
+                    self.declare_pattern_node(artifact, &param, thrown, &catch_scope, coverage)
+                {
+                    return abrupt;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return self.host_error("unreadable catch parameter"),
+        }
+        let Ok(body) = collect_body(&mut f) else {
+            return self.host_error("unreadable catch body");
+        };
+        self.block_nodes(artifact, &body, &catch_scope, coverage)
     }
 
     /// Every loop in the language, carrying the label it was written with -- or `None`.
@@ -903,7 +940,7 @@ impl Interpreter {
                 if f.span().is_err() {
                     return self.host_error("unreadable for");
                 }
-                let outer = new_scope(Some(Rc::clone(scope)));
+                let outer = self.new_scope(Some(Rc::clone(scope)));
                 let mut per_iteration: Vec<String> = Vec::new();
                 match f.option_child() {
                     Ok(Some(init)) => match init.tag() {
@@ -990,12 +1027,18 @@ impl Interpreter {
                     Vec::new();
                 let mut seen: Vec<crate::object::PropertyKey> = Vec::new();
                 let mut current = Some(id);
+                let mut mark = self.roots_mark();
                 while let Some(object_id) = current {
+                    self.cut_back(mark);
+                    self.root_object(object_id);
+                    let level = self.roots_mark();
+                    let keys_before = keys.len();
                     let step = match self.own_string_keys_of(object_id) {
                         Ok(keys) => keys,
                         Err(abrupt) => return abrupt,
                     };
                     for key in step {
+                        self.cut_back(level);
                         if seen.contains(&key) {
                             continue;
                         }
@@ -1008,14 +1051,20 @@ impl Interpreter {
                             keys.push((object_id, key));
                         }
                     }
+                    if keys.len() > keys_before {
+                        mark = level;
+                    }
                     current = match self.get_prototype_of(object_id) {
                         Ok(next) => next,
                         Err(abrupt) => return abrupt,
                     };
                 }
+                self.cut_back(mark);
                 let mut remaining = keys.into_iter();
                 self.loop_body(label, scope, &[], |me, inner| {
+                    let passing = me.roots_mark();
                     let key = loop {
+                        me.cut_back(passing);
                         let Some((holder, key)) = remaining.next() else {
                             return Completion::Break(None);
                         };
@@ -1027,9 +1076,11 @@ impl Interpreter {
                             break key;
                         }
                     };
-                    let value = JsValue::String(crate::string_value::JsString::from(
-                        key.to_display().as_str(),
-                    ));
+                    me.cut_back(passing);
+                    let crate::object::PropertyKey::String(text) = key else {
+                        return me.internal_defect("a for-in loop was given a symbol");
+                    };
+                    let value = JsValue::String(ok_or_abrupt!(me.key_text_into_value(text)));
                     if let Some(abrupt) =
                         me.bind_iteration_head_node(artifact, &left, value, inner, coverage)
                     {
@@ -1162,7 +1213,23 @@ impl Interpreter {
         Completion::Normal(value)
     }
 
+    /// Evaluates one expression, and puts the object it completes with, a thrown one included, on
+    /// the root stack: an operand stays reached while the other is evaluated, an argument while the
+    /// next one is (ECMA-262 17th ed, 13.15.4 steps 1 to 4; 13.3.8.1).
+    #[inline(always)]
     fn expression_node(
+        &mut self,
+        artifact: &Artifact<'_>,
+        node: &Node<'_>,
+        scope: &Scope,
+        coverage: &mut Coverage,
+    ) -> Completion {
+        let completion = self.expression_node_unrooted(artifact, node, scope, coverage);
+        self.root_completion(&completion);
+        completion
+    }
+
+    fn expression_node_unrooted(
         &mut self,
         artifact: &Artifact<'_>,
         node: &Node<'_>,
@@ -1535,6 +1602,7 @@ impl Interpreter {
                             assigned
                         } else {
                             let current = ok_or_abrupt!(self.binding_value_of(&base, &name));
+                            self.root_value(&current);
                             let right =
                                 normal!(self.expression_node(artifact, &value, scope, coverage));
                             let Some(binary) = super::compound_operator(operator) else {
@@ -1645,7 +1713,7 @@ impl Interpreter {
             }
             Tag::ExprTagged => {
                 coverage.walked += 1;
-                let (Ok(span), Ok(tag), Ok(quasi)) = (f.span(), f.child(), f.child()) else {
+                let (Ok(_span), Ok(tag), Ok(quasi)) = (f.span(), f.child(), f.child()) else {
                     return self.host_error("unreadable tagged template");
                 };
                 let bare_tag = strip_parenthesized(&tag, coverage);
@@ -1670,14 +1738,14 @@ impl Interpreter {
                         JsValue::Undefined,
                     )
                 };
-                let span = crate::source::Span::new(span.start as usize, span.end as usize);
-                let strings = match self.template_objects.get(&(span.start, span.end)) {
+                let site = super::CodeRef { program: self.current_program, at: node.offset() as u32 };
+                let strings = match self.template_objects.get(&site) {
                     Some(cached) => *cached,
                     None => {
                         let Ok(elements) = decode::template_elements(artifact, &quasi) else {
                             return self.host_error("undecodable template elements");
                         };
-                        self.template_object(span, &elements)
+                        self.template_object(site, &elements)
                     }
                 };
                 let mut values = crate::vec![JsValue::Object(strings)];
@@ -1723,7 +1791,7 @@ impl Interpreter {
                         Err(abrupt) => abrupt,
                     };
                 };
-                let inner = new_scope(Some(Rc::clone(scope)));
+                let inner = self.new_scope(Some(Rc::clone(scope)));
                 let value = match self.make_closure_node(artifact, &function, &inner) {
                     Ok(value) => value,
                     Err(abrupt) => return abrupt,
@@ -1787,21 +1855,10 @@ impl Interpreter {
                                 }
                                 continue;
                             }
-                            let name = match &key {
-                                crate::object::PropertyKey::String(text) => {
-                                    text.to_lossy_string()
-                                }
-                                crate::object::PropertyKey::Symbol(symbol) => {
-                                    match self.symbol_description(*symbol) {
-                                        Some(description) => alloc::format!(
-                                            "[{}]",
-                                            description.to_lossy_string()
-                                        ),
-                                        None => alloc::string::String::new(),
-                                    }
-                                }
-                            };
-                            self.name_if_anonymous(&value_node, &value, &name);
+                            if let Some(function) = self.anonymous_function_to_name(&value_node, &value) {
+                                let name = self.name_from_key("", &key);
+                                self.name_function(function, name);
+                            }
                             if let Err(abrupt) = self.create_data_property(id, key, value) {
                                 return abrupt;
                             }
@@ -1962,6 +2019,7 @@ impl Interpreter {
                 let name = String::from(name);
                 let base = ok_or_abrupt!(self.resolve_binding(scope, &name));
                 let current = ok_or_abrupt!(self.binding_value_of(&base, &name));
+                self.root_value(&current);
                 let old = match self.to_number_value(&current) {
                     Ok(old) => old,
                     Err(abrupt) => return abrupt,
@@ -2075,7 +2133,7 @@ impl Interpreter {
             return self.host_error("unreadable class members");
         };
 
-        let inner = new_scope(Some(Rc::clone(scope)));
+        let inner = self.new_scope(Some(Rc::clone(scope)));
         if let Some(name) = &name {
             inner.borrow_mut().bindings.insert(
                 name.clone(),
@@ -2147,7 +2205,7 @@ impl Interpreter {
             }
             None => (0, false, None),
         };
-        self.closures.push(super::Closure {
+        let pushed = self.closures.push(super::Closure {
             code_at,
             needs_arguments,
             scope: Rc::clone(&inner),
@@ -2167,7 +2225,7 @@ impl Interpreter {
             },
             captured_new_target: None,
         });
-        let closure_index = (self.closures.len() - 1) as u32;
+        let closure_index = pushed;
         let mut object = crate::object::Object::new(Some(match parent {
             Some(parent) => parent,
             None => self.intrinsics.function_prototype,
@@ -2407,7 +2465,7 @@ impl Interpreter {
         if left.tag() != Tag::ForInitDeclaration {
             return Ok(Rc::clone(scope));
         }
-        let dead_zone = new_scope(Some(Rc::clone(scope)));
+        let dead_zone = self.new_scope(Some(Rc::clone(scope)));
         self.hoist_declaration_node(artifact, left, &dead_zone)?;
         let empty = dead_zone.borrow().bindings.is_empty();
         if empty {
@@ -2500,27 +2558,35 @@ impl Interpreter {
         value: &JsValue,
         name: &str,
     ) {
+        if let Some(function) = self.anonymous_function_to_name(source, value) {
+            self.name_function(function, crate::string_value::JsString::from(name));
+        }
+    }
+
+    /// The function `source` made, where it is an anonymous one that takes the name of what it is given
+    /// to: see [`Self::name_if_anonymous`], which says why the question is asked of the node.
+    fn anonymous_function_to_name(&self, source: &Node<'_>, value: &JsValue) -> Option<crate::value::ObjectId> {
         if !is_anonymous_function_definition(source) {
-            return;
+            return None;
         }
-        let JsValue::Object(id) = value else { return };
-        if self.object(*id).callable.is_none() {
-            return;
-        }
+        let JsValue::Object(id) = value else { return None };
+        self.object(*id).callable?;
         let body_named_it = self
             .object(*id)
             .own(&crate::object::PropertyKey::from_str("name"))
             .is_some_and(|property| {
                 !matches!(property.data_value(), Some(JsValue::String(text)) if text.is_empty())
             });
-        if body_named_it {
-            return;
-        }
-        self.object_mut(*id).set_own(
+        (!body_named_it).then_some(*id)
+    }
+
+    /// Gives a function its name.
+    fn name_function(&mut self, function: crate::value::ObjectId, name: crate::string_value::JsString) {
+        self.object_mut(function).set_own(
             crate::object::PropertyKey::from_str("name"),
             crate::object::Property {
                 kind: crate::object::PropertyKind::Data {
-                    value: JsValue::string(name),
+                    value: JsValue::String(name),
                     writable: false,
                 },
                 enumerable: false,
@@ -2751,11 +2817,16 @@ impl Interpreter {
         if let Some(rest) = rest {
             let target = self.resolve_target_node(artifact, &rest, scope, binds, coverage)?;
             let mut values = Vec::new();
+            let mut mark = self.roots_mark();
             while !record.done {
                 match crate::iterator::iterator_step(self, record)? {
                     None => break,
                     Some(result) => match crate::iterator::iterator_value(self, result) {
-                        Ok(item) => values.push(item),
+                        Ok(item) => {
+                            self.cut_back_keeping_value(mark, &item);
+                            mark = self.roots_mark();
+                            values.push(item);
+                        }
                         Err(abrupt) => {
                             record.done = true;
                             return Err(abrupt);
@@ -2981,7 +3052,7 @@ impl Interpreter {
         #[cfg(feature = "eval")]
         if !simple && !self.strict {
             let mut parameters = scope.borrow_mut();
-            let own = super::new_scope_of(parameters.parent.take(), parameters.kind.and_variable());
+            let own = self.new_scope_of(parameters.parent.take(), parameters.kind.and_variable());
             parameters.parent = Some(own);
             parameters.kind = super::EnvironmentKind::Declarative;
         }
@@ -3372,10 +3443,13 @@ impl Interpreter {
             };
             coverage.walked += 1;
             return match self.lookup_reference(scope, name) {
-                Ok((value, base)) => Ok(Callee::Reference(
-                    value,
-                    base.with_base_object().map_or(JsValue::Undefined, JsValue::Object),
-                )),
+                Ok((value, base)) => {
+                    self.root_value(&value);
+                    Ok(Callee::Reference(
+                        value,
+                        base.with_base_object().map_or(JsValue::Undefined, JsValue::Object),
+                    ))
+                }
                 Err(abrupt) => Err(abrupt),
             };
         }
@@ -3719,7 +3793,7 @@ impl Interpreter {
                     };
                     let body_scope = match self.pending_generator_body_scope.take() {
                         Some(existing) => existing,
-                        None => body_environment(scope, simple),
+                        None => self.body_environment(scope, simple),
                     };
                     if let Err(abrupt) =
                         self.hoist_vars_nodes(&artifact, &body, &body_scope, simple, scope)
@@ -3753,7 +3827,7 @@ impl Interpreter {
                                 break 'body self.host_error("unreadable arrow expression body");
                             };
                             #[cfg(feature = "eval")]
-                            let body_scope = &body_environment(scope, simple);
+                            let body_scope = &self.body_environment(scope, simple);
                             #[cfg(not(feature = "eval"))]
                             let body_scope = scope;
                             self.expression_node(&artifact, &inner, body_scope, &mut coverage)
@@ -3762,7 +3836,7 @@ impl Interpreter {
                             let Ok(statements) = collect_body(&mut b) else {
                                 break 'body self.host_error("unreadable arrow block body");
                             };
-                            let body_scope = body_environment(scope, simple);
+                            let body_scope = self.body_environment(scope, simple);
                             if let Err(abrupt) = self.hoist_vars_nodes(
                                 &artifact,
                                 &statements,
@@ -4071,35 +4145,35 @@ impl Interpreter {
         }
         Ok(())
     }
-}
 
-/// The environment a function BODY declares into, which is the parameter scope only when the
-/// parameter list is simple.
-///
-/// # A CLOSURE MADE IN A PARAMETER DEFAULT MUST NOT SEE THE BODY'S `var`s
-///
-/// `(function(_ = probe = function () { return x; }) { var x = 'inside'; }())` with an outer
-/// `var x = 'outside'` -- `probe()` is **`'outside'`**. The default runs before the body declares
-/// anything, and the standard keeps them apart with a second environment rather than by ordering:
-/// step 27 of FunctionDeclarationInstantiation makes one exactly when the parameter list contains
-/// an expression. One environment for both gives the closure the body's binding, which is a scope
-/// the program never wrote.
-///
-/// THE CONDITION HERE IS "NOT SIMPLE" WHERE THE STANDARD'S IS "CONTAINS AN EXPRESSION", and the
-/// two differ only for a list that is non-simple with nothing evaluable in it -- `(a, ...rest)`,
-/// `({x})`. Those have no closures in the parameter list to see anything, and a `var` sharing a
-/// parameter's name is seeded from it either way, so the extra environment is not observable. It
-/// is stated rather than left to be rediscovered.
-///
-/// Either way the environment returned is the function's VARIABLE environment (10.2.11 steps 29.d
-/// and 30.b), and is marked so: a direct eval in the body declares its sloppy `var`s there.
-pub(crate) fn body_environment(parameters: &Scope, simple: bool) -> Scope {
-    if simple {
-        let kind = parameters.borrow().kind.and_variable();
-        parameters.borrow_mut().kind = kind;
-        Rc::clone(parameters)
-    } else {
-        super::new_scope_of(Some(Rc::clone(parameters)), super::EnvironmentKind::Variable)
+    /// The environment a function BODY declares into, which is the parameter scope only when the
+    /// parameter list is simple.
+    ///
+    /// # A CLOSURE MADE IN A PARAMETER DEFAULT MUST NOT SEE THE BODY'S `var`s
+    ///
+    /// `(function(_ = probe = function () { return x; }) { var x = 'inside'; }())` with an outer
+    /// `var x = 'outside'` -- `probe()` is **`'outside'`**. The default runs before the body
+    /// declares anything, and the standard keeps them apart with a second environment rather than
+    /// by ordering: step 30 of FunctionDeclarationInstantiation (ECMA-262 17th ed, 10.2.11) makes
+    /// one exactly when the parameter list contains an expression. One environment for both gives
+    /// the closure the body's binding, which is a scope the program never wrote.
+    ///
+    /// THE CONDITION HERE IS "NOT SIMPLE" WHERE THE STANDARD'S IS "CONTAINS AN EXPRESSION", and the
+    /// two differ only for a list that is non-simple with nothing evaluable in it -- `(a, ...rest)`,
+    /// `({x})`. Those have no closures in the parameter list to see anything, and a `var` sharing a
+    /// parameter's name is seeded from it either way, so the extra environment is not observable. It
+    /// is stated rather than left to be rediscovered.
+    ///
+    /// Either way the environment returned is the function's VARIABLE environment (10.2.11 steps 29.d
+    /// and 30.b), and is marked so: a direct eval in the body declares its sloppy `var`s there.
+    pub(crate) fn body_environment(&mut self, parameters: &Scope, simple: bool) -> Scope {
+        if simple {
+            let kind = parameters.borrow().kind.and_variable();
+            parameters.borrow_mut().kind = kind;
+            Rc::clone(parameters)
+        } else {
+            self.new_scope_of(Some(Rc::clone(parameters)), super::EnvironmentKind::Variable)
+        }
     }
 }
 

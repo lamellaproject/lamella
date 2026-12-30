@@ -40,10 +40,9 @@ fn first_statement(part: &TypeDecl) -> Span {
     Span::empty_at(part.span.start)
 }
 
-/// `CS8802`: only one compilation unit may have top-level statements. The first unit that has
-/// them keeps them; every later one is reported at its first statement and loses them, so its
-/// statements are not bound at all -- as csc binds none of them (measured: a type error among a
-/// second unit's statements draws `CS8802` alone).
+/// `CS8802`: only one compilation unit may have top-level statements. Every unit that has them is
+/// reported at its first statement. The first unit keeps them and the later ones lose them, so that
+/// their statements do not meet as two methods of one name.
 ///
 /// `None` when at most one unit has top-level statements, which is every program that compiles.
 /// Otherwise the units with the later parts removed, and each report with the index of the unit
@@ -52,29 +51,19 @@ fn first_statement(part: &TypeDecl) -> Span {
 pub fn without_later_top_level_statements(
     units: &[CompilationUnit],
 ) -> Option<(Vec<CompilationUnit>, Vec<(usize, Diagnostic)>)> {
-    let mut with_statements = units
+    let reports: Vec<_> = units
         .iter()
         .enumerate()
-        .filter(|(_, unit)| top_level_part(unit).is_some())
-        .map(|(index, _)| index);
-    with_statements.next()?;
-    let later: Vec<usize> = with_statements.collect();
+        .filter_map(|(index, unit)| Some((index, first_statement(top_level_part(unit)?))))
+        .map(|(index, at)| (index, Diagnostic::new(DiagnosticKind::TopLevelStatementsInSeveralUnits, at)))
+        .collect();
+    let [_, later @ ..] = reports.as_slice() else { return None };
     if later.is_empty() {
         return None;
     }
     let mut kept = units.to_vec();
-    let mut reports = Vec::new();
-    for index in later {
-        if let Some(part) = top_level_part(&kept[index]) {
-            reports.push((
-                index,
-                Diagnostic::new(
-                    DiagnosticKind::TopLevelStatementsInSeveralUnits,
-                    first_statement(part),
-                ),
-            ));
-        }
-        kept[index].members.remove(0);
+    for (index, _) in later {
+        kept[*index].members.remove(0);
     }
     Some((kept, reports))
 }
@@ -84,7 +73,8 @@ pub fn without_later_top_level_statements(
 ///
 /// The statements ARE the entry point (C# 9), so there is no `CS0017` to give and no `CS5001`:
 ///
-/// - `CS8805` when a library is being compiled, at the first statement;
+/// - `CS8805` when a library is being compiled, at the first statement, and nothing else, because no
+///   method of a library is an entry point;
 /// - `CS7022` (a warning) at every method that would otherwise be an entry point, at its name,
 ///   since it is set aside rather than chosen.
 ///
@@ -97,16 +87,11 @@ pub fn top_level_entry_point_diagnostics(
         .iter()
         .enumerate()
         .find_map(|(index, unit)| top_level_part(unit).map(|part| (index, part)))?;
-    let mut reports = Vec::new();
     if target == OutputKind::Library {
-        reports.push((
-            index,
-            Diagnostic::new(
-                DiagnosticKind::TopLevelStatementsNeedExecutable,
-                first_statement(part),
-            ),
-        ));
+        let kind = DiagnosticKind::TopLevelStatementsNeedExecutable;
+        return Some(alloc::vec![(index, Diagnostic::new(kind, first_statement(part)))]);
     }
+    let mut reports = Vec::new();
     for (unit_index, unit) in units.iter().enumerate() {
         for member in &unit.members {
             if let NamespaceMember::Namespace(namespace) = member {

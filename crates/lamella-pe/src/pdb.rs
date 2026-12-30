@@ -24,7 +24,8 @@ const LOCAL_VARIABLE: u8 = 0x33;
 const LOCAL_CONSTANT: u8 = 0x34;
 /// `ImportScope` table (the `using` scope a `LocalScope` sits in).
 const IMPORT_SCOPE: u8 = 0x35;
-/// The metadata-root version string (matches the PE's).
+/// The version string of the metadata root. The Portable PDB format gives it no meaning, so it is the same for
+/// every runtime that the image can be built for.
 const RUNTIME_VERSION: &str = "v4.0.30319";
 /// The C# language GUID, in the .NET `Guid` byte layout (Data1/2/3 little-endian).
 const CSHARP_LANGUAGE_GUID: [u8; 16] = [

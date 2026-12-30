@@ -310,8 +310,9 @@ fn plan(image: &Path, regions: &[PathBuf], time_limit: Option<&str>) -> Result<I
     let route = probe_route(row)?;
     let reach = Reach::of(route, row.board)?;
     let ring = ring_of(&manifest, image, &shipped)?;
-    let placement = placement_for(row, route, BootloaderChoice::Keep)?;
+    let placement = placement_for(row, route, BootloaderChoice::Keep)?.stating(manifest.base);
     if let Some(base) = manifest.base
+        && placement.stated().is_none()
         && base != placement.base()
     {
         return Err(format!(
@@ -683,7 +684,8 @@ fn run_planned(
         }
     }
     let written = writer.write(plan, &chosen.serial, &mut |line| {
-        if let Some(line) = lamella_flash_backend::progress::for_run(line) { say(err, line); }
+        let replaces = line.starts_with(lamella_flash_backend::progress::REPLACES).then_some(line);
+        if let Some(line) = lamella_flash_backend::progress::for_run(line).or(replaces) { say(err, line); }
     });
     match written {
         Ok(lines) => lines.iter().for_each(|line| say(err, line)),
@@ -1167,7 +1169,8 @@ mod tests {
     /// **A RUN WRITES EVERY BOARD BY THE ROUTE `lamella flash --probe <serial-number>` TAKES**, so the
     /// image a run writes is the image that command would write: for every board, the run's own
     /// choice of its route over a probe and the route a named probe chooses are the same route, or
-    /// both are refused.
+    /// both are refused. An Espressif chip that only its ROM writes is the exception: the serial number names
+    /// the controller that the write goes through, and no run follows a program through the ROM.
     #[test]
     fn a_runs_route_over_a_probe_is_the_one_a_named_probe_chooses_on_every_board() {
         for row in lamella_flash_routes::PROGRAMMING {
@@ -1175,6 +1178,7 @@ mod tests {
             match (probe_route(row), named) {
                 (Ok(run), Ok(named)) => assert_eq!(run, named, "{}", row.board),
                 (Err(_), Err(_)) => {}
+                (Err(_), Ok(Programmer::EspRomSerial { .. })) if row.alternate.is_none() => {}
                 (run, named) => panic!("{}: the run chose {run:?} and a named probe {named:?}", row.board),
             }
         }
@@ -1549,6 +1553,36 @@ mod tests {
         );
         let err = String::from_utf8(err).expect("text");
         assert_eq!(err, format!("Erasing the program area of flash...\nWriting flash: 512 of 512 bytes.\nFlash complete\n\nLamella v{}, RP2350 (AOT)\n", env!("CARGO_PKG_VERSION")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **A RUN SAYS WHAT ITS WRITE TAKES THE PLACE OF**, such as the bootloader that an Espressif board came with, before the first erase. The rest of
+    /// what a writer says of itself stays out of a run's output.
+    #[test]
+    fn a_run_says_what_its_write_takes_the_place_of() {
+        struct Replacing;
+        impl Writer for Replacing {
+            fn write(&mut self, _: &ImagePlan, _: &str, say: &mut dyn FnMut(&str)) -> Result<Vec<String>, String> {
+                say("writing over the chip's own JTAG...");
+                say("This replaces the bootloader of ESP-IDF v5.5.2 at 0x0 in the flash.\nTo have one back, flash its project again.");
+                say("  Erasing the program area of flash...");
+                Err("the port went away".to_owned())
+            }
+        }
+        let dir = scratch("run-replaces");
+        let planned = planned_pico(&dir, "");
+        let chosen = choose_probe(Some("E6610000000000B2"), None, "raspberrypi-pico-2", planned.route, &bench()).expect("chosen");
+        let mut attach = FakeAttach { steps: Steps::default(), console: None };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_planned(&planned, &chosen, &mut Replacing, &mut attach, &mut out, &mut err, &clock(), &mut || true, &|| false);
+        let err = String::from_utf8(err).expect("text");
+        assert!(
+            err.starts_with(
+                "This replaces the bootloader of ESP-IDF v5.5.2 at 0x0 in the flash.\nTo have one back, flash its project again.\n\
+                 Erasing the program area of flash...\n"
+            ),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

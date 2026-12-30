@@ -589,22 +589,6 @@ impl PartialMethods {
             .enumerate()
             .filter(move |(i, _)| !partial.is_some_and(|methods| methods.contains_key(i)))
     }
-
-    pub(crate) fn entry_methods<'a>(
-        &self,
-        info: &'a TypeInfo,
-    ) -> impl Iterator<Item = &'a MethodSymbol> {
-        let partial = self.for_type(info);
-        info.methods
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, method)| {
-                let eligible = partial
-                    .and_then(|p| p.get(&i))
-                    .is_none_or(|m| !m.omitted && !m.asynchronous);
-                eligible.then_some(method)
-            })
-    }
 }
 
 impl Model {

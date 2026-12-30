@@ -60,6 +60,7 @@ $DefaultSurface = @(
     'LAMELLA_SURFACE_NETFX_3_5',
     'LAMELLA_SURFACE_NETFX_4_0',
     'LAMELLA_SURFACE_NETFX_4_5',
+    'LAMELLA_SURFACE_RUNTIME_ASYNC',
     # The rung above 4.5: members .NET Core 2.0 introduced, each gated where it was introduced, like
     # the .NET Framework eras below it. It takes no language version of its own. It requires
     # LAMELLA_SURFACE_STRING_COMPARISON as well: OSPlatform compares names through StringComparison.
@@ -75,6 +76,7 @@ $DefaultSurface = @(
     # And what .NET 7 introduced, such as GCCollectionMode.Aggressive. It stands on .NET 5.0, the rung
     # below it.
     'LAMELLA_SURFACE_NET_7_0',
+    'LAMELLA_SURFACE_NET_8_0',
     'LAMELLA_SURFACE_FILE_IO',
     'LAMELLA_SURFACE_SERIAL',
     'LAMELLA_SURFACE_STRING_COMPARISON',
@@ -133,6 +135,7 @@ $SurfaceRequires = [ordered]@{
     'LAMELLA_SURFACE_NETFX_3_5' = @('LAMELLA_SURFACE_NETFX_2_0')
     'LAMELLA_SURFACE_NETFX_4_0' = @('LAMELLA_SURFACE_NETFX_3_5')
     'LAMELLA_SURFACE_NETFX_4_5' = @('LAMELLA_SURFACE_NETFX_4_0')
+    'LAMELLA_SURFACE_RUNTIME_ASYNC' = @('LAMELLA_SURFACE_NETFX_4_5')
     'LAMELLA_SURFACE_SERIAL'    = @('LAMELLA_SURFACE_NETFX_2_0')
     'LAMELLA_SURFACE_SPAN'      = @('LAMELLA_SURFACE_GENERICS')
     'LAMELLA_SURFACE_TUPLES'    = @('LAMELLA_SURFACE_GENERICS')
@@ -147,6 +150,7 @@ $SurfaceRequires = [ordered]@{
     'LAMELLA_SURFACE_NET_5_0' = @('LAMELLA_SURFACE_NETCORE_3_0')
     # And .NET 7 without .NET 5.0 describes none.
     'LAMELLA_SURFACE_NET_7_0' = @('LAMELLA_SURFACE_NET_5_0')
+    'LAMELLA_SURFACE_NET_8_0' = @('LAMELLA_SURFACE_NET_7_0')
 }
 foreach ($symbol in $SurfaceRequires.Keys) {
     if ($Define -notcontains $symbol) { continue }
@@ -190,6 +194,7 @@ $Assemblies = @(
     # assembly of this same name. All three agree it does not belong in a core library, which is why
     # it moved here. References only corlib -- these sources carry no `using` directives.
     @{ name = 'System.IO.Ports';                       references = @() },
+    @{ name = 'System.Text.Json';                      references = @(); langVersion = '8' },
     @{ name = 'Lamella.Net.Time';                      references = @() },
     @{ name = 'Lamella.Net.Time.Nts';                  references = @('Lamella.Net.Time') },
     # The board's Wi-Fi radio. It references System.Net.NetworkInformation because the addresses a

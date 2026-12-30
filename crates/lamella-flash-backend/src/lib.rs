@@ -143,13 +143,15 @@ Nothing was erased.",
 
 /// Whether the bytes on the part were checked against the image, and how.
 ///
-/// **THREE STATES, NOT TWO, AND THE THIRD IS THE POINT.** A route that cannot read back is not a
-/// route that failed to verify: collapsing them makes a tool claim a check it never ran, which is
-/// the failure this type exists to prevent.
+/// **A ROUTE THAT CANNOT READ BACK IS NOT A ROUTE THAT FAILED TO VERIFY**: collapsing the two makes a tool
+/// claim a check it never ran, which is the failure this type exists to prevent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
     /// Every byte was read back and matched.
     ReadBack,
+    /// The part read back what its flash holds and worked out a digest of it, which is the image's. The words
+    /// name what in the part did so.
+    Digest(&'static str),
     /// This MECHANISM cannot read the part back. What the write got instead, in words a person can
     /// act on -- a bootloader's own admission check, say.
     NotPossible(&'static str),
@@ -286,6 +288,15 @@ pub trait FlashBackend {
     /// When the read-back itself fails.
     fn read_back(&mut self, image: &Image<'_>) -> Option<Result<Vec<u8>, FlashError>>;
 
+    /// What in the part worked out a digest of the flash that it wrote, which [`program`](Self::program)
+    /// compared with the image's; `None` for a mechanism that compares no digest.
+    ///
+    /// Asked where [`read_back`](Self::read_back) answers `None`: a mechanism that has the part read its own
+    /// flash back has checked every byte, though it hands none of them over.
+    fn compared_digest(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Whether [`program`](Self::program) found the part holding the image already, and so erased and
     /// programmed nothing.
     ///
@@ -333,7 +344,7 @@ pub fn flash(
     let verification = match policy {
         VerifyPolicy::Skip => Verification::Skipped,
         VerifyPolicy::ReadBack => match backend.read_back(image) {
-            None => Verification::NotPossible(instead_of_read_back(backend)),
+            None => without_a_read_back(backend),
             Some(read) => {
                 let read = read?;
                 compare(image, &read)?;
@@ -456,7 +467,7 @@ pub fn flash_set<B: FlashBackend + WindowSteps>(
         VerifyPolicy::Skip => (Verification::Skipped, Verification::Skipped),
         VerifyPolicy::ReadBack => {
             let boot_check = match backend.read_back(boot) {
-                None => Verification::NotPossible(instead_of_read_back(backend)),
+                None => without_a_read_back(backend),
                 Some(read) => {
                     compare(boot, &read?)?;
                     Verification::ReadBack
@@ -512,10 +523,14 @@ fn commit_order<'a>(image: &Image<'a>, points: &[u32]) -> Vec<Image<'a>> {
     pieces
 }
 
-/// What a mechanism that cannot read back offers instead.
+/// How a write was checked by a mechanism that hands back no bytes: by a digest that the part worked out, or
+/// not at all.
 ///
-fn instead_of_read_back(backend: &impl FlashBackend) -> &'static str {
-    backend.mechanism()
+fn without_a_read_back(backend: &impl FlashBackend) -> Verification {
+    match backend.compared_digest() {
+        Some(what) => Verification::Digest(what),
+        None => Verification::NotPossible(backend.mechanism()),
+    }
 }
 
 /// Compare a read-back against the image, reporting the FIRST byte that differs.

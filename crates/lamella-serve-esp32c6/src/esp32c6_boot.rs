@@ -17,19 +17,26 @@
 //!    (Register 1.9): an exception enters at the base and interrupt `i` at base + 4i. The table
 //!    sends all 32 entries to one handler, since this image enables no interrupt and anything that
 //!    arrives there is a fault to report.
-//! 4. **The watchdogs.** A flash boot starts two of them; [`watchdogs::stop`] stops every one that
+//! 4. **The stack's guard.** The addresses below the stack are closed with the processor's memory
+//!    protection (`esp32c6_memory.rs`), before the first call.
+//! 5. **The watchdogs.** A flash boot starts two of them; [`watchdogs::stop`] stops every one that
 //!    would reset an image that never feeds one.
-//! 5. **RAM.** `.data`'s initial values are copied from flash, and `.bss` is zeroed. Then a word in
+//! 6. **RAM.** `.data`'s initial values are copied from flash, and `.bss` is zeroed. Then a word in
 //!    `.data` that only the copy can have set, [`LAMELLA_ESP32C6_DATA_CANARY`], is compared with its
 //!    initial value; a mismatch stops at an `ebreak`, which the trap vector reports as a breakpoint
 //!    (`mcause` 3) inside `_start`.
+//! 7. **The clock.** The ROM leaves the processor at 40 MHz, and `esp32c6_clock.rs` puts it at 160.
 //!
 //! Then it jumps to `rust_start`, with every static valid.
 //!
-//! Callers include this by `#[path]` and must supply two things the preamble deliberately does NOT
-//! define, because both need a console the including binary owns:
+//! Callers include this by `#[path]`, beside `esp32c6_memory.rs` and `esp32c6_clock.rs` at the crate root, and
+//! must supply two things the preamble deliberately does NOT define, because both need a console the including binary
+//! owns:
 //! - `rust_start` -- where [`_start`] jumps once the above is done.
-//! - `trap_handler` -- where every entry of the trap vector lands, on a fresh stack.
+//! - `trap_handler` -- where every entry of the trap vector lands, on a fresh stack. [`fault`] tells it
+//!   what the processor holds of the fault.
+
+use crate::esp32c6_memory::{Fault, GUARD_PMPADDR, GUARD_PMPCFG};
 
 #[path = "../../lamella-serve-core/src/esp32c6_watchdogs.rs"]
 mod watchdogs;
@@ -47,6 +54,10 @@ core::arch::global_asm!(
     "  la t0, _vector_table",
     "  ori t0, t0, 1",
     "  csrw mtvec, t0",
+    "  li t0, {guard_address}",
+    "  csrw pmpaddr0, t0",
+    "  li t0, {guard_config}",
+    "  csrw pmpcfg0, t0",
     "  call lamella_esp32c6_stop_watchdogs",
     "  la t0, _sidata",
     "  la t1, _sdata",
@@ -73,8 +84,11 @@ core::arch::global_asm!(
     "  beq t1, t2, 5f",
     "  ebreak",
     "5:",
+    "  call lamella_esp32c6_raise_clock",
     "  tail rust_start",
     canary = const DATA_CANARY,
+    guard_address = const GUARD_PMPADDR,
+    guard_config = const GUARD_PMPCFG,
 );
 
 /// The value [`LAMELLA_ESP32C6_DATA_CANARY`] starts with.
@@ -101,6 +115,7 @@ core::arch::global_asm!(
     "  .option pop",
     ".global _trap",
     "_trap:",
+    "  csrw mscratch, sp",
     "  la sp, _stack_top",
     "  tail trap_handler",
 );
@@ -126,4 +141,18 @@ impl watchdogs::Registers for Mmio {
 #[unsafe(no_mangle)]
 extern "C" fn lamella_esp32c6_stop_watchdogs() {
     watchdogs::stop(&mut Mmio);
+}
+
+/// What the processor holds of the fault that brought it to `trap_handler`.
+pub fn fault() -> Fault {
+    let (sp, mcause, mepc, mtval): (u32, u32, u32, u32);
+    // SAFETY: four reads of the processor's own registers, which change nothing. `_trap` left the stack
+    // pointer of the fault in `mscratch`.
+    unsafe {
+        core::arch::asm!("csrr {}, mscratch", out(reg) sp, options(nomem, nostack));
+        core::arch::asm!("csrr {}, mcause", out(reg) mcause, options(nomem, nostack));
+        core::arch::asm!("csrr {}, mepc", out(reg) mepc, options(nomem, nostack));
+        core::arch::asm!("csrr {}, mtval", out(reg) mtval, options(nomem, nostack));
+    }
+    Fault { sp, mcause, mepc, mtval }
 }

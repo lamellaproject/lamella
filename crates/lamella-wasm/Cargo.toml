@@ -67,9 +67,6 @@ lamella-assemble = { path = "../lamella-assemble" }
 lamella-elf = { path = "../lamella-elf" }
 
 [features]
-# Adds the lamella_selftest export so a wasm host can validate the module end to end
-# with a single --invoke. Off by default.
-selftest = []
 # Adds the in-page DAP agent (lamella_dap_create/request/dispose) for browser
 # debugging. Off by default so the run-only .wasm stays lean (no serde).
 dap = ["dep:lamella-dap", "lamella-dap/interpreter", "dep:serde_json"]

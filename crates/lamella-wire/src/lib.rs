@@ -3516,6 +3516,20 @@ mod tests {
     }
 
     #[test]
+    fn resetting_a_buffer_count_requires_the_next_library_version() {
+        let board = surface::NETFX_MASK
+            | surface::GENERICS
+            | surface::SPAN
+            | surface::NETCORE_2_0
+            | surface::NETCORE_2_1
+            | surface::NETCORE_3_0
+            | surface::NET_5_0
+            | surface::NET_7_0;
+        assert_eq!(surface::NET_8_0, 1 << 27);
+        refused_by_the_rung(board, surface::NET_8_0, "LAMELLA_SURFACE_NET_8_0");
+    }
+
+    #[test]
     fn version_ranges_negotiate_to_the_highest_common() {
         assert_eq!(negotiate(ProtocolRange { min: 1, max: 3 }, ProtocolRange { min: 2, max: 5 }), Some(3));
         assert_eq!(negotiate(ProtocolRange::single(1), ProtocolRange::single(1)), Some(1));

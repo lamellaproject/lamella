@@ -317,6 +317,8 @@ struct Parser {
     misplaced_with_block: Option<u32>,
     /// In an expression body a misplaced brace cannot start a statement block.
     in_expression_body: bool,
+    /// Whether the tokens are those of an interpolation and end at the `:` of its format.
+    format_follows: bool,
     query: query::Context,
 }
 
@@ -422,6 +424,7 @@ impl Parser {
             in_member_initializer: false,
             misplaced_with_block: None,
             in_expression_body: false,
+            format_follows: false,
             query: query::Context::Outside,
         }
     }
@@ -2268,7 +2271,6 @@ impl Parser {
                         for part in &string.parts {
                             if let crate::token::InterpolatedPart::Hole(hole) = part {
                                 collect_token_spans(&hole.tokens, spans, operators);
-                                collect_token_spans(&hole.alignment, spans, operators);
                             }
                         }
                     }
@@ -5511,11 +5513,20 @@ impl Parser {
     /// The conditional `a ? b : c` (14.13). Its branches are full expressions, so
     /// they may themselves be assignments or further conditionals.
     fn parse_conditional(&mut self) -> Expr {
+        let mark = self.diagnostics.len();
         let condition = self.parse_null_coalescing();
         if !self.eat(Punctuator::Question) {
             return condition;
         }
         let when_true = self.parse_choice_arm(None);
+        // The first colon outside brackets begins the format of an interpolation, so a conditional
+        // expression in front of it needs parentheses to keep its own colon (ECMA-334 7th ed 12.8.3,
+        // Interpolated string expressions).
+        if self.format_follows && matches!(self.current().kind, TokenKind::EndOfFile) {
+            let span = Span::new(condition.span.start, when_true.span.end);
+            self.diagnostics.insert(mark, Diagnostic::new(DiagnosticKind::ConditionalInInterpolation, span));
+            return Expr::new(ExprKind::Error, span);
+        }
         self.expect(
             Punctuator::Colon,
             DiagnosticKind::TokenExpected { expected: ":" },
@@ -6350,39 +6361,33 @@ impl Parser {
                 crate::token::InterpolatedPart::Literal(units) => {
                     InterpolationPart::Literal(units.clone())
                 }
-                crate::token::InterpolatedPart::Hole(hole) => InterpolationPart::Hole {
-                    expression: Box::new(self.parse_interpolation_operand(&hole.tokens, hole.span)),
-                    alignment: if hole.alignment.is_empty() {
-                        None
-                    } else {
-                        Some(Box::new(
-                            self.parse_interpolation_operand(&hole.alignment, hole.span),
-                        ))
-                    },
-                    format: hole.format.clone(),
-                },
+                crate::token::InterpolatedPart::Hole(hole) => {
+                    let (expression, alignment) = self.parse_interpolation(hole);
+                    InterpolationPart::Hole {
+                        expression: Box::new(expression),
+                        alignment: alignment.map(Box::new),
+                        format: hole.format.clone(),
+                    }
+                }
             })
             .collect()
     }
 
-    /// Parses one hole's (or alignment's) tokens as a single expression.
+    /// Parses one hole's tokens: an expression, and an alignment when a comma follows it.
     ///
     /// **THE TOKENS ARRIVE ALREADY SCANNED, WITH THEIR ORIGINAL FILE SPANS**, so a diagnostic
     /// raised in here points at the source the reader wrote. An `EndOfFile` is appended because
     /// every path in this parser expects one and none of them may run off the end.
-    ///
-    fn parse_interpolation_operand(&mut self, tokens: &[Token], hole: Span) -> Expr {
-        if !tokens.iter().any(|token| !token.is_trivia()) {
-            return Expr::new(ExprKind::Error, hole);
-        }
+    fn parse_interpolation(&mut self, hole: &crate::token::InterpolatedHole) -> (Expr, Option<Expr>) {
+        let end = hole.colon.map_or(hole.span.end.saturating_sub(1), |colon| colon.start);
         let mut inner = Parser {
-            tokens: tokens
+            tokens: hole.tokens
                 .iter()
                 .filter(|token| !token.is_trivia())
                 .cloned()
                 .chain(core::iter::once(Token::new(
                     TokenKind::EndOfFile,
-                    Span::empty_at(hole.end),
+                    Span::empty_at(end),
                 )))
                 .collect(),
             position: 0,
@@ -6399,9 +6404,11 @@ impl Parser {
             in_member_initializer: self.in_member_initializer,
             misplaced_with_block: None,
             in_expression_body: false,
+            format_follows: hole.colon.is_some(),
             query: self.query,
         };
-        let expression = inner.parse_expression();
+        let expression = inner.parse_interpolation_operand();
+        let alignment = inner.eat(Punctuator::Comma).then(|| inner.parse_interpolation_operand());
         self.top_level = inner.top_level;
         self.unsafe_blocks.append(&mut inner.unsafe_blocks);
         if !matches!(inner.current().kind, TokenKind::EndOfFile) {
@@ -6412,7 +6419,17 @@ impl Parser {
             ));
         }
         self.diagnostics.append(&mut inner.diagnostics);
-        expression
+        (expression, alignment)
+    }
+
+    /// The expression or the alignment of a hole.
+    fn parse_interpolation_operand(&mut self) -> Expr {
+        if !matches!(self.current().kind, TokenKind::EndOfFile) {
+            return self.parse_expression();
+        }
+        let end = self.current().span;
+        self.diagnostics.push(Diagnostic::new(DiagnosticKind::ExpectedExpression, end));
+        Expr::new(ExprKind::Error, end)
     }
 
     fn parse_primary(&mut self) -> Expr {
@@ -8355,8 +8372,10 @@ fn without_binding_errors_beside_a_syntax_error(diagnostics: Vec<Diagnostic>) ->
     if !syntax_error {
         return diagnostics;
     }
+    let conditional = diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::ConditionalInInterpolation));
     diagnostics
         .into_iter()
+        .filter(|diagnostic| !conditional || !matches!(diagnostic.kind, DiagnosticKind::FeatureRequiresLaterVersion { .. }))
         .filter(|diagnostic| !matches!(diagnostic.kind, DiagnosticKind::RecordAsTypeName))
         .filter(|diagnostic| !diagnostic.kind.is_reported_when_binding())
         .collect()

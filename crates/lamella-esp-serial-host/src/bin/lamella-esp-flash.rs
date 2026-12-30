@@ -193,8 +193,11 @@ impl Options {
     /// the field a user is most likely to be told by a datasheet. A part whose write declaration takes a
     /// different argument count needs its own measured constant rather than a command-line switch --
     /// a flag there would invite guessing at exactly the fact that must not be guessed.
+    ///
+    /// Nobody tells this tool which part it speaks to, so it leaves the part's watchdogs alone: another part has
+    /// something else, or nothing, where the ESP32-C6 has them.
     fn dialect(&self) -> Dialect {
-        Dialect { status_len: self.status_len, ..Dialect::ESP32C6 }
+        Dialect { status_len: self.status_len, rtc_watchdog: None, ..Dialect::ESP32C6 }
     }
 }
 
@@ -477,7 +480,7 @@ fn sync(options: &Options) -> Result<bool, PortError> {
                     session.feed(&buffer[..got]);
                 }
             },
-            Step::Done { .. } | Step::Identified { .. } => break,
+            Step::Done { .. } | Step::Identified { .. } | Step::Read(_) | Step::Hashed(_) => break,
             Step::Failed(why) => {
                 report(&Outcome::Refused(why), options);
                 break;
@@ -497,6 +500,7 @@ fn name_of(opcode: u8) -> String {
         o if o == Command::Sync as u8 => "byte stream established",
         o if o == Command::SpiAttach as u8 => "flash chip attached",
         o if o == Command::SpiSetParams as u8 => "flash geometry accepted",
+        o if o == Command::SpiFlashMd5 as u8 => "flash read",
         o if o == Command::FlashBegin as u8 => "write declared",
         o if o == Command::FlashDeflBegin as u8 => "compressed write declared",
         o if o == Command::FlashDeflData as u8 => "compressed data accepted",
@@ -646,9 +650,14 @@ fn report(outcome: &Outcome, options: &Options) {
             );
         }
         Outcome::Refused(why) => println!("REFUSED -- {why}"),
-        Outcome::Identified { mac, revision } => {
-            println!("IDENTIFIED -- MAC {mac:02X?}, revision v{}.{}; the part is still in download mode", revision.0, revision.1);
+        Outcome::Identified { mac, revision, security } => {
+            println!(
+                "IDENTIFIED -- chip number {}, MAC {mac:02X?}, revision v{}.{}; the part is still in download mode",
+                security.chip_id, revision.0, revision.1
+            );
         }
+        Outcome::Read(bytes) => println!("READ -- {} bytes of flash", bytes.len()),
+        Outcome::Hashed(digest) => println!("HASHED -- the MD5 of the flash is {digest:02x?}"),
         Outcome::Transport(problem) => println!("TRANSPORT FAILURE -- {problem}"),
     }
 }

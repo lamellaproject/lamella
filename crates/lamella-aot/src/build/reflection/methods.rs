@@ -53,11 +53,11 @@ enum Kind {
     Accessors,
 }
 
-fn binary(mb: &mut MirBuilder, op: BinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+pub(super) fn binary(mb: &mut MirBuilder, op: BinOp, lhs: ValueId, rhs: ValueId) -> ValueId {
     mb.emit(WORD, Inst::Binary { op, lhs, rhs })
 }
 
-fn plus(mb: &mut MirBuilder, address: ValueId, offset: u32) -> ValueId {
+pub(super) fn plus(mb: &mut MirBuilder, address: ValueId, offset: u32) -> ValueId {
     if offset == 0 {
         return address;
     }
@@ -65,7 +65,7 @@ fn plus(mb: &mut MirBuilder, address: ValueId, offset: u32) -> ValueId {
     binary(mb, BinOp::Add, address, n)
 }
 
-fn word(mb: &mut MirBuilder, base: ValueId, offset: u32) -> ValueId {
+pub(super) fn word(mb: &mut MirBuilder, base: ValueId, offset: u32) -> ValueId {
     let address = plus(mb, base, offset);
     mb.emit(
         WORD,
@@ -92,7 +92,7 @@ fn object(mb: &mut MirBuilder, value: ValueId) -> ValueId {
     )
 }
 
-fn compare(mb: &mut MirBuilder, op: CmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
+pub(super) fn compare(mb: &mut MirBuilder, op: CmpOp, lhs: ValueId, rhs: ValueId) -> ValueId {
     mb.emit(WORD, Inst::Compare { op, lhs, rhs })
 }
 
@@ -108,7 +108,7 @@ pub(super) fn instance(mb: &mut MirBuilder, receiver: ValueId, handle: TypeHandl
     compare(mb, CmpOp::Eq, actual, expected)
 }
 
-fn return_null(mb: &mut MirBuilder) {
+pub(super) fn return_null(mb: &mut MirBuilder) {
     let value = mb.emit(OBJECT, cil::zero_inst(OBJECT));
     mb.ret(value);
 }
@@ -970,7 +970,7 @@ fn candidates(classes: &BTreeMap<Definition, Class<'_>>, reflected: Definition) 
     Some(visible)
 }
 
-fn signature_type(
+pub(super) fn signature_type(
     images: &Images<'_>,
     factories: &Factories<'_, '_>,
     records: &mut Records,
@@ -990,13 +990,8 @@ fn signature_type(
             // the declaring image before sharing one handle across signatures.
             let ty = definition(element)?;
             let element = ty.handle()?;
-            let handle = lamella_ir::array_handle(element);
-            if let alloc::collections::btree_map::Entry::Vacant(slot) =
-                records.vectors.entry(handle)
-            {
-                slot.insert(factories.array(ty)?);
-                records.handles.insert(element);
-            }
+            let handle = factories.vector_type(element)?;
+            records.array(handle, 1, element, Some(&factories.array(ty)?))?;
             Some(handle)
         }
         other => definition(other)?.handle(),

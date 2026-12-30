@@ -219,3 +219,65 @@ pub(super) fn clone_delegate() -> Function {
     mb.ret(clone);
     mb.finish(Some(ObjectRef))
 }
+
+/// C# 1 through 4 delegate construction from a compatible delegate value. The
+/// compiler passes a prototype of the requested type bound to source.Invoke.
+/// Transfer the binding of each entry, including a null target's thunk, so
+/// equality, removal and GetInvocationList see the same entries as a list
+/// constructed directly with the destination type.
+pub(super) fn copy_entries() -> Function {
+    let (mut mb, args) = MirBuilder::new(&[ObjectRef]);
+    let prototype = args[0];
+    let source = mb.field(prototype, DELEGATE_TARGET_OFFSET, ObjectRef);
+    let list = mb.field(source, DELEGATE_INVOCATION_LIST_OFFSET, ObjectRef);
+    let single = mb.block();
+    let multiple = mb.block();
+    let head = mb.block();
+    let more = mb.block();
+    let done = mb.block();
+    let is_single = mb.is_null(list);
+    mb.branch(is_single, single, multiple);
+
+    mb.at(single);
+    let result = copy_entry(&mut mb, prototype, source);
+    mb.ret(result);
+
+    mb.at(multiple);
+    let length = mb.field(list, 0, I32);
+    let array = mb.emit(ObjectRef, Inst::AllocArray {
+        handle: lamella_ir::synthetic_array_handle(super::ELEMENT_KIND_REFERENCE),
+        element: None,
+        length,
+        element_size: 4,
+        element_kind: super::ELEMENT_KIND_REFERENCE,
+        element_cast_class: crate::resolver::ARRAY_CAST_CLASS_NONE,
+    });
+    let zero = mb.int32(0);
+    mb.jump(head, vec![zero]);
+    let index = mb.enter(head, &[I32])[0];
+    let entry = mb.entry(list, index);
+    let value = copy_entry(&mut mb, prototype, entry);
+    mb.side(Inst::ArrayStore { array, index, value, element_size: 4 });
+    let one = mb.int32(1);
+    let next = mb.binary_i32(BinOp::Add, index, one);
+    let end = mb.equal(next, length);
+    mb.branch(end, done, more);
+    mb.at(more);
+    mb.jump(head, vec![next]);
+
+    mb.at(done);
+    let result = mb.emit(ObjectRef, Inst::AllocLike { proto: prototype, payload_size: DELEGATE_SIZE });
+    mb.side(Inst::FieldStore { base: result, offset: DELEGATE_INVOCATION_LIST_OFFSET, value: array });
+    mb.ret(result);
+    mb.finish(Some(ObjectRef))
+}
+
+fn copy_entry(mb: &mut MirBuilder, proto: ValueId, entry: ValueId) -> ValueId {
+    // Keep the whole entry live across allocation. Read its fields afterwards.
+    let result = mb.emit(ObjectRef, Inst::AllocLike { proto, payload_size: DELEGATE_SIZE });
+    for (offset, ty) in [(DELEGATE_TARGET_OFFSET, ObjectRef), (DELEGATE_METHODPTR_OFFSET, I32)] {
+        let value = mb.field(entry, offset, ty);
+        mb.side(Inst::FieldStore { base: result, offset, value });
+    }
+    result
+}

@@ -9,6 +9,7 @@ extern crate alloc;
 mod answers;
 mod endless;
 mod methods;
+pub mod vectors;
 
 pub use answers::{Answer, RowAt, TypeAt};
 pub use methods::{CYCLE_DEPTH, Callee, Closed, MethodInstantiation, Roots, Seam, Unanswered};
@@ -2825,6 +2826,8 @@ fn expressed(arguments: &[TypeArg], tokens: &BTreeMap<String, Token>) -> Option<
 #[derive(Default)]
 struct MethodAxis {
     method_bodies: Vec<MonoMethodBody>,
+    /// The class library's runtime-provided generic constructor helper.
+    activator: Option<(usize, u32)>,
     /// The body of each call that a caller may bind DIRECTLY.
     method_sites: BTreeMap<CallSite, u32>,
     /// The base's body, when it has one, for each call that must DISPATCH.
@@ -2874,6 +2877,20 @@ impl MethodAxis {
         for method in &closed.methods {
             axis.plan(program, method, tokens, next);
         }
+        // A constructor call needs a distinct body for each T. Number it like
+        // a direct generic call so both the eager and reachability builds see it.
+        if closed.seams.iter().any(|(seam, _)| *seam == Seam::CreateInstance)
+            && let Some((owner, rid)) = Self::activator_definition(program)
+        {
+            axis.activator = Some((owner, rid));
+            let (declaring, name, _) = Seam::CreateInstance.method();
+            for (seam, arguments) in &closed.seams {
+                if *seam == Seam::CreateInstance && arguments.len() == 1 {
+                    let helper = MethodInstantiation::new(owner, rid, declaring, name, Vec::new(), arguments.clone());
+                    axis.plan(program, &helper, tokens, next);
+                }
+            }
+        }
         let Some(module) = program.assemblies.first() else {
             return axis;
         };
@@ -2919,6 +2936,20 @@ impl MethodAxis {
             }
         }
         axis
+    }
+
+    /// Only the core library's runtime-provided declaration supplies templates.
+    fn activator_definition(program: &Program<'_>) -> Option<(usize, u32)> {
+        let (declaring, name, _) = Seam::CreateInstance.method();
+        let (namespace, ty) = declaring.rsplit_once('.')?;
+        let (owner, core) = program.assemblies.iter().enumerate().find(|(_, a)| a.is_core_library())?;
+        let helper = core.find_type(namespace, ty)?.methods().find(|m| {
+            m.name() == Some(name) && m.is_static() && core.is_runtime_provided(m.token())
+                && m.signature().is_some_and(|s| {
+                    s.generic_param_count == 1 && s.parameters.is_empty() && s.return_type == SigType::MVar(0)
+                })
+        })?;
+        Some((owner, helper.rid()))
     }
 
     /// Plans the body of `method`, once, when the module can spell its arguments.
@@ -2994,6 +3025,14 @@ impl MethodAxis {
         let (method, dispatched) = match callee {
             Ok(Callee::Method(method)) => (method, false),
             Ok(Callee::Dispatched(method)) => (method, true),
+            Ok(Callee::Seam(Seam::CreateInstance, arguments)) => {
+                if let Some((owner, rid)) = self.activator
+                    && let Some(&index) = self.planned.get(&(owner, rid, Vec::new(), arguments))
+                {
+                    self.method_sites.insert(site, index);
+                }
+                return;
+            }
             Ok(Callee::Seam(..)) | Err(_) => return,
         };
         match closed.why_unanswered(&method) {
@@ -3105,13 +3144,13 @@ fn has_virtual_generic_methods(assembly: &Assembly<'_>) -> bool {
     of_a_method.into_iter().any(|rid| assembly.method(rid).is_some_and(|method| method.is_virtual()))
 }
 
-/// The places in `references` of the assemblies that the build of the one at `position` is given: the class library, and what that assembly
+/// The places in `references` of the assemblies that the build of `library` is given: the class library, and what that assembly
 /// references, in the order of the list. Its plan is made with those and no other. A class of another library that overrides a method of it brings
 /// bodies into a plan, and those behind them would have other numbers than in the object.
-fn references_of_its_own_build(references: &[&Assembly<'_>], position: usize) -> Vec<usize> {
+pub fn references_of_its_own_build(references: &[&Assembly<'_>], library: &Assembly<'_>) -> Vec<usize> {
     let available: Vec<Assembly<'_>> = references.iter().map(|reference| **reference).collect();
-    let referenced = Assembly::referenced_assemblies(references[position], &available);
-    let is_given = |at: &usize| *at != position && (references[*at].is_core_library() || referenced.contains(at));
+    let referenced = Assembly::referenced_assemblies(library, &available);
+    let is_given = |at: &usize| !core::ptr::eq(references[*at], library) && (references[*at].is_core_library() || referenced.contains(at));
     (0..references.len()).filter(is_given).collect()
 }
 
@@ -3266,7 +3305,7 @@ impl MonoPlan {
             return;
         }
         made[position] = Some(None);
-        let own = references_of_its_own_build(references, position);
+        let own = references_of_its_own_build(references, references[position]);
         for &at in &own {
             Self::of_library(at, references, made);
         }
@@ -3394,7 +3433,26 @@ impl MonoPlan {
         }
         let called = Self::called_by_libraries(&program, &libraries)?;
         let declarations: Vec<MethodInstantiation> = called.iter().map(|(method, _)| method.clone()).collect();
-        let closed = program.closed_beside(&declarations)?;
+        let vector_helpers = |found: &Instantiation| {
+            vectors::INTERFACES.iter().filter_map(|&(interface, server)| {
+                if found.definition.as_ref() != interface || found.arguments.len() != 1 {
+                    return None;
+                }
+                // Restrict the special behavior to interfaces and helpers of the
+                // core library. An application can declare the same simple names.
+                let &(owner, _) = program.definitions.get(interface)?;
+                let library = &assemblies[owner];
+                if !library.is_core_library() {
+                    return None;
+                }
+                // Internal types carry their defining assembly's qualifier in a linked build.
+                let (namespace, name) = server.rsplit_once('.')?;
+                let helper = library.find_type(namespace, name)?;
+                let qualified = type_def_full_name(library, helper.token())?;
+                Some(vectors::server(found, &qualified))
+            }).collect()
+        };
+        let closed = program.closed_with(Roots::Program, &declarations, &vector_helpers)?;
         refuse_collisions(&closed.types)?;
         let tokens = Self::named_tokens(&program);
         let first_of_the_set = next;
@@ -3431,7 +3489,9 @@ impl MonoPlan {
         refuse_two_bodies_for_one_slot(&program, &axis.virtual_pairs)?;
         let mut only_for_a_library = BTreeSet::new();
         if !closed.answers_beside.is_empty() {
-            let own = program.closed(Roots::Program)?;
+            // A vector helper used by the program must have a body even when
+            // a library also calls a virtual generic method on one of its types.
+            let own = program.closed_deriving(Roots::Program, &vector_helpers)?;
             let types: BTreeSet<&str> = own.types.iter().map(|ty| &*ty.name).collect();
             let of_a_type = bodies.iter().filter(|body| body.index >= first_of_the_set && !types.contains(&*body.instantiation));
             only_for_a_library.extend(of_a_type.map(|body| body.index));

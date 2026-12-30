@@ -314,6 +314,12 @@ impl TableStream {
     /// with column widths chosen from `heaps` and the row counts.
     #[must_use]
     pub fn serialize(&self, heaps: HeapSizes) -> Vec<u8> {
+        self.serialize_with_schema(heaps, 2)
+    }
+
+    /// [`serialize`](Self::serialize) with the major version of the table schemata that the header names.
+    #[must_use]
+    pub fn serialize_with_schema(&self, heaps: HeapSizes, schema: u8) -> Vec<u8> {
         let mut valid = 0u64;
         for (&table, rows) in &self.rows {
             if !rows.is_empty() {
@@ -323,7 +329,7 @@ impl TableStream {
 
         let mut out = Vec::new();
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.push(2);
+        out.push(schema);
         out.push(0);
         out.push(heaps.flags());
         out.push(1);

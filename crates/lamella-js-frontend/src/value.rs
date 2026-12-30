@@ -4,8 +4,49 @@
 use crate::string_value::JsString;
 
 /// A handle to an object. Opaque here; the interpreter owns what it points at.
+///
+/// Its low bits name a place in the object table, and its high bits that place's generation, which
+/// moves on each time the place is freed. So an id kept after its object was freed names a place
+/// whose generation has moved on, and reaches no object, neither while the place is empty nor once
+/// another object is made in it, until the generation comes round again. A place's first generation
+/// never comes round; each later one does, `u8::MAX` objects later: the object made in the place that
+/// many times after the freed one gets the freed one's id, and a kept copy of that id reaches it. So
+/// the check is a net for an object freed while an id of it was still kept, not the proof that none
+/// is. The engine's stress build, which never gives a freed place out again, so that no generation
+/// comes round, is where that is tested.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(pub u32);
+
+impl ObjectId {
+    /// How many low bits name the place.
+    pub(crate) const PLACE_BITS: u32 = 24;
+
+    /// How many places the object table can name: its index range.
+    pub(crate) const PLACES: usize = 1 << Self::PLACE_BITS;
+
+    /// The id of the object at `place`, of the place's `generation`.
+    ///
+    /// # Panics
+    ///
+    /// Where `place` is past the object table's index range, [`Self::PLACES`].
+    #[must_use]
+    pub(crate) const fn at(place: usize, generation: u8) -> Self {
+        assert!(place < Self::PLACES, "a place past the object table's index range has no id");
+        ObjectId(((generation as u32) << Self::PLACE_BITS) | place as u32)
+    }
+
+    /// The place this id names.
+    #[must_use]
+    pub(crate) const fn place(self) -> usize {
+        (self.0 & (Self::PLACES as u32 - 1)) as usize
+    }
+
+    /// The generation of its place this id was given in.
+    #[must_use]
+    pub(crate) const fn generation(self) -> u8 {
+        (self.0 >> Self::PLACE_BITS) as u8
+    }
+}
 
 /// A handle to a Symbol. Opaque here; the interpreter owns the description behind it.
 ///

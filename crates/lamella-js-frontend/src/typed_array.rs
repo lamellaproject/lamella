@@ -1,10 +1,11 @@
 //! TypedArrays: the nine element types, and the exotic indexing that makes them arrays.
 
 use crate::builtins::arg;
-use crate::interpreter::{Completion, Interpreter};
+use crate::interpreter::{ok_or_abrupt, Completion, Interpreter};
 use crate::object::{BinaryData, Element, Object, Property, PropertyKey, PropertyKind};
+use crate::string_value::{JsString, JsStringBuilder};
 use crate::value::{JsValue, ObjectId};
-use crate::{String, Vec};
+use crate::Vec;
 
 /// What a TypedArray is, read out of its slot: everything the exotic methods need.
 #[derive(Debug, Clone, Copy)]
@@ -286,7 +287,9 @@ fn of(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> Co
         Ok(target) => target,
         Err(abrupt) => return abrupt,
     };
+    let mark = interpreter.roots_mark();
     for (index, value) in arguments.iter().enumerate() {
+        interpreter.cut_back(mark);
         let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index as f64));
         let written = interpreter.set_property_or_throw(target, key, value.clone());
         if written.is_abrupt() {
@@ -334,6 +337,7 @@ fn from(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> 
                 Err(abrupt) => return abrupt,
             };
         let mut values = Vec::new();
+        let mut mark = interpreter.roots_mark();
         loop {
             let result = match crate::iterator::iterator_step(interpreter, &mut record) {
                 Ok(None) => break,
@@ -341,7 +345,11 @@ fn from(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> 
                 Err(abrupt) => return abrupt,
             };
             match crate::iterator::iterator_value(interpreter, result) {
-                Ok(value) => values.push(value),
+                Ok(value) => {
+                    interpreter.cut_back_keeping_value(mark, &value);
+                    mark = interpreter.roots_mark();
+                    values.push(value);
+                }
                 Err(abrupt) => return abrupt,
             }
         }
@@ -364,7 +372,9 @@ fn from(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> 
         Err(abrupt) => return abrupt,
     };
     let mut index = 0.0f64;
+    let mark = interpreter.roots_mark();
     while index < length {
+        interpreter.cut_back(mark);
         let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index));
         let value = match array_like {
             Some(object) => match interpreter.get_member(&JsValue::Object(object), &key) {
@@ -456,17 +466,19 @@ fn construct_typed_array(
                 if interpreter.buffer_is_detached(source_view.buffer) {
                     return interpreter.type_error("this ArrayBuffer is detached");
                 }
+                let mut values = ok_or_abrupt!(interpreter.vector_with_room(source_view.length));
+                values.extend((0..source_view.length).map(|index| get_element(interpreter, &source_view, index as f64)));
+                return from_values(interpreter, element, &values);
             }
             let key = PropertyKey::Symbol(interpreter.well_known_symbol("iterator"));
             match crate::iterator::get_method(interpreter, &JsValue::Object(source), &key) {
-                Ok(Some(_)) => {
-                    let values = match crate::iterator::iterate_to_list(
+                Ok(Some(method)) => {
+                    let record = ok_or_abrupt!(crate::iterator::get_iterator_from_method(
                         interpreter,
                         &JsValue::Object(source),
-                    ) {
-                        Ok(values) => values,
-                        Err(abrupt) => return abrupt,
-                    };
+                        &method
+                    ));
+                    let values = ok_or_abrupt!(crate::iterator::iterator_to_list(interpreter, record));
                     from_values(interpreter, element, &values)
                 }
                 Ok(None) => from_list(interpreter, element, &JsValue::Object(source)),
@@ -558,7 +570,9 @@ fn from_values(interpreter: &mut Interpreter, element: Element, values: &[JsValu
     let Some(view) = interpreter.typed_array_view(id) else {
         return interpreter.internal_defect("a fresh typed array with no view");
     };
+    let mark = interpreter.roots_mark();
     for (index, value) in values.iter().enumerate() {
+        interpreter.cut_back(mark);
         if let Err(abrupt) = set_element(interpreter, &view, index as f64, value) {
             return abrupt;
         }
@@ -827,7 +841,9 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
             return interpreter.throw("RangeError", "the source is longer than the target");
         }
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&crate::abstract_ops::number_to_string(index));
             let value = match interpreter.get_member(&source, &key) {
                 Completion::Normal(value) => value,
@@ -920,22 +936,20 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
             Err(abrupt) => return abrupt,
         };
         let separator = match arg(arguments, 0) {
-            JsValue::Undefined => String::from(","),
-            value => match interpreter.to_string_value(&value) {
-                Ok(text) => text.to_lossy_string(),
-                Err(abrupt) => return abrupt,
-            },
+            JsValue::Undefined => JsString::from(","),
+            value => ok_or_abrupt!(interpreter.to_string_value(&value)),
         };
-        let mut out = String::new();
+        let mut out = JsStringBuilder::new();
         for index in 0..view.length {
             if index > 0 {
-                out.push_str(&separator);
+                ok_or_abrupt!(interpreter.append_units(&mut out, separator.units()));
             }
             if let JsValue::Number(number) = get_element(interpreter, &view, index as f64) {
-                out.push_str(&crate::abstract_ops::number_to_string(number));
+                let text = JsString::from(crate::abstract_ops::number_to_string(number));
+                ok_or_abrupt!(interpreter.append_units(&mut out, text.units()));
             }
         }
-        Completion::Normal(JsValue::string(&out))
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     interpreter.define_method(prototype, "reverse", 0, |interpreter, this, _| {
@@ -1056,10 +1070,12 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
             Ok(view) => view,
             Err(abrupt) => return abrupt,
         };
-        let mut out = String::new();
+        let mut out = JsStringBuilder::new();
+        let mark = interpreter.roots_mark();
         for index in 0..view.length {
+            interpreter.cut_back(mark);
             if index > 0 {
-                out.push_str(",");
+                ok_or_abrupt!(interpreter.append_units(&mut out, &[u16::from(b',')]));
             }
             let element = get_element(interpreter, &view, index as f64);
             if matches!(element, JsValue::Undefined | JsValue::Null) {
@@ -1069,12 +1085,10 @@ fn install_prototype_methods(interpreter: &mut Interpreter, prototype: ObjectId)
                 Completion::Normal(value) => value,
                 abrupt => return abrupt,
             };
-            match interpreter.to_string_value(&rendered) {
-                Ok(text) => out.push_str(&text.to_lossy_string()),
-                Err(abrupt) => return abrupt,
-            }
+            let text = ok_or_abrupt!(interpreter.to_string_value(&rendered));
+            ok_or_abrupt!(interpreter.append_units(&mut out, text.units()));
         }
-        Completion::Normal(JsValue::string(&out))
+        Completion::Normal(JsValue::String(out.finish()))
     });
 
     let array_join = interpreter.intrinsics.array_prototype;
@@ -1157,7 +1171,9 @@ fn walk(
     };
     let backwards = matches!(kind, Walk::FindLast | Walk::FindLastIndex);
     let mut kept: Vec<JsValue> = Vec::new();
+    let mark = interpreter.roots_mark();
     for step in 0..length {
+        interpreter.cut_back(mark);
         let index = if backwards { length - 1 - step } else { step };
         let element = get_element(interpreter, &view, index as f64);
         let result = match interpreter.call_value(
@@ -1259,7 +1275,9 @@ fn reduce(
         index += step;
         first
     };
+    let mark = interpreter.roots_mark();
     while index >= 0 && index < length {
+        interpreter.cut_back_keeping_value(mark, &accumulator);
         let element = get_element(interpreter, &view, index as f64);
         accumulator = match interpreter.call_value(
             &callback,
@@ -1454,9 +1472,11 @@ fn sort_with(
     values: &mut [JsValue],
     comparator: &JsValue,
 ) -> Result<(), Completion> {
+    let mark = interpreter.roots_mark();
     for i in 1..values.len() {
         let mut j = i;
         while j > 0 {
+            interpreter.cut_back(mark);
             let ordering = match interpreter.call_value(
                 comparator,
                 JsValue::Undefined,

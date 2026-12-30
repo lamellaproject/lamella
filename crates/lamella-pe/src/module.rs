@@ -16,7 +16,8 @@ use lamella_metadata::CodedIndex;
 use lamella_metadata::tables::table;
 use lamella_token::Token;
 
-/// The runtime version string written into the metadata root.
+/// The runtime version string of an image that is built for no runtime by name. The reference assemblies of
+/// each .NET since the .NET Framework 4 have the same one.
 const RUNTIME_VERSION: &str = "v4.0.30319";
 
 /// `MethodAttributes.HideBySig` (II.23.1.10): the method hides by name AND signature, which is what
@@ -175,6 +176,10 @@ pub struct ImageBuilder {
     /// The place of each `CustomAttribute` row among its parent's rows, by the order the rows
     /// were added: see [`ImageBuilder::add_custom_attribute_at`].
     custom_attribute_places: Vec<u8>,
+    /// The version string of the metadata root, and whether the runtime that it names reads the first table
+    /// schemata alone; see [`ImageBuilder::set_target_runtime`].
+    target_runtime: String,
+    first_table_schema: bool,
 }
 
 impl ImageBuilder {
@@ -201,6 +206,8 @@ impl ImageBuilder {
             mvid: 0,
             deferred_bodies: Vec::new(),
             custom_attribute_places: Vec::new(),
+            target_runtime: RUNTIME_VERSION.to_string(),
+            first_table_schema: false,
         };
 
         let mvid = builder.guids.add([0; 16]);
@@ -1275,6 +1282,19 @@ impl ImageBuilder {
         self.method_debug[index] = debug;
     }
 
+    /// Names the runtime that the image is built for, as the core library that a program references names its
+    /// own: `version` is the version string of its metadata root, for example `v2.0.50727`, and `schema` the
+    /// major version of its table schemata.
+    ///
+    /// The .NET Framework loads an image into the runtime that the string names, or into a later one. Its
+    /// versions 1.0 and 1.1 read the first table schemata alone, beside version 2.0 in the CLI header (ECMA-335
+    /// 1st ed II.23.2.6, #~ stream, and II.24.3.3, CLI Header). Those have no tables for generics, so an image
+    /// that needs one keeps the second schemata.
+    pub fn set_target_runtime(&mut self, version: &str, schema: u8) {
+        self.target_runtime = version.to_string();
+        self.first_table_schema = schema == 1;
+    }
+
     /// The 20-byte debug id, so the PE debug directory can point at the matching PDB.
     #[must_use]
     pub fn pdb_id(&self) -> [u8; 20] {
@@ -1371,14 +1391,17 @@ impl ImageBuilder {
         let strings = self.strings.into_bytes();
         let guids = self.guids.into_bytes();
         let blobs = self.blobs.into_bytes();
-        let tables = self
-            .tables
-            .serialize(HeapSizes::for_heaps(&strings, &guids, &blobs));
+        let generic = [table::GENERIC_PARAM, table::METHOD_SPEC, table::GENERIC_PARAM_CONSTRAINT];
+        let first_schema = self.first_table_schema && generic.iter().all(|&table| self.tables.row_count(table) == 0);
+        let tables = self.tables.serialize_with_schema(
+            HeapSizes::for_heaps(&strings, &guids, &blobs),
+            if first_schema { 1 } else { 2 },
+        );
         let user_strings = self.user_strings.into_bytes();
         let user_strings = (user_strings.len() > 1).then_some(user_strings.as_slice());
 
         let metadata = metadata_root(
-            RUNTIME_VERSION,
+            &self.target_runtime,
             &tables,
             &strings,
             user_strings,
@@ -1387,12 +1410,15 @@ impl ImageBuilder {
         );
 
         let metadata_rva = TEXT_RVA + CLI_HEADER_SIZE + self.bodies.len() as u32;
-        let cli = cli_header(
+        let mut cli = cli_header(
             metadata_rva,
             metadata.len() as u32,
             COMIMAGE_FLAGS_ILONLY,
             entry_point.0,
         );
+        if first_schema {
+            cli[6..8].copy_from_slice(&0u16.to_le_bytes());
+        }
 
         let mut text = Vec::with_capacity(cli.len() + self.bodies.len() + metadata.len());
         text.extend_from_slice(&cli);

@@ -1,4 +1,4 @@
-//! Reserve and write classes discovered while binding anonymous objects.
+//! Reserve and write classes discovered while binding expressions.
 
 use super::*;
 use crate::EmitError;
@@ -21,6 +21,9 @@ pub(super) fn submission_definitions<'a>(
                 image.set_type_assembly(&anonymous_name(shape), owner);
             }
             GeneratedDefinition::Delegate(shape) => image.set_type_assembly(&shape.metadata_name(), owner),
+            GeneratedDefinition::DelegateCopy => {
+                image.set_type_assembly(lamella_metadata::DELEGATE_COPY_TYPE, owner);
+            }
         }
     }
     new
@@ -40,6 +43,7 @@ pub(super) fn reserve_generated_types(
                 reserve_anonymous_type(model, shape, tokens, next_type, next_field, next_method);
             }
             GeneratedDefinition::Delegate(shape) => natural_delegates::reserve(shape, tokens, next_type, next_method),
+            GeneratedDefinition::DelegateCopy => delegate_copy::reserve(tokens, next_type, next_method),
         }
     }
 }
@@ -89,6 +93,7 @@ pub(super) fn emit_generated_types(
         match definition {
             GeneratedDefinition::Anonymous(shape) => emit_anonymous_type(shape, image, tokens, object)?,
             GeneratedDefinition::Delegate(shape) => natural_delegates::emit(shape, image, tokens)?,
+            GeneratedDefinition::DelegateCopy => delegate_copy::emit(image, tokens, object)?,
         }
     }
     Ok(())

@@ -29,7 +29,8 @@ lamella-mmio = { path = "../lamella-mmio" }
 
 [features]
 # Source-level debugger names (forwarded to the loader). Default on; a constrained device build drops it.
-default = ["profile-full", "debug-names"]
+default = ["profile-full", "debug-names", "runtime-async"]
+runtime-async = ["generics", "lamella-load/runtime-async"]
 debug-names = ["lamella-load/debug-names"]
 # The BCL surface tier (pick ONE). profile-full = the desktop / roomy-device NETMF surface (the host
 # reference runner, and every serve firmware whose part feature selects it). profile-minimal = the
@@ -105,6 +106,8 @@ lamella-fs-fat = { path = "../lamella-fs-fat", features = ["format"] }
 # The allocator a board's C# interpreter firmware runs the interpreter on, so a test can run a program on
 # a heap of a board's size and kind.
 lamella-heap = { path = "../lamella-heap" }
+# The C# version that a test compiles its program for.
+lamella-syntax = { path = "../lamella-syntax" }
 
 # Measures how many images a repeatedly-served board retains, so it needs the path that serves
 # them. Declared rather than left to auto-discovery: without this, a build that does not select

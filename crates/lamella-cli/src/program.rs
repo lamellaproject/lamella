@@ -15,6 +15,13 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
+// The JavaScript engine's stress build never gives a place its object table frees to another object:
+// a test instrument, which this tool never ships.
+const _: () = assert!(
+    !lamella_js_frontend::IS_STRESS_BUILD,
+    "the CLI is never built with the JavaScript engine's test-only `gc-stress` feature"
+);
+
 /// A language this tool can be handed a file in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Language {

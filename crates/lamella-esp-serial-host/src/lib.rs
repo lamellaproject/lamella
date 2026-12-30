@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use lamella_esp_serial::{Action, Command, Session, Step};
+use lamella_esp_serial::{reset_sequence, Action, Command, Connector, ResetInto, Session, Step};
 use lamella_serial_port::{Buffer, Settings};
 
 /// The operating system's serial port, which every host reaches a real port through.
@@ -113,7 +113,13 @@ pub enum Outcome {
         mac: [u8; 6],
         /// The chip revision vM.X, as (M, X).
         revision: (u8, u8),
+        /// What the ROM answered when it was asked which chip it is in.
+        security: lamella_esp_serial::SecurityInfo,
     },
+    /// A read of the flash gave these bytes, and left the chip where its session leaves it.
+    Read(Vec<u8>),
+    /// The MD5 that the target worked out of a span of its flash.
+    Hashed([u8; 16]),
     /// The protocol session stopped, with its reason.
     Refused(lamella_esp_serial::Error),
     /// The port itself failed.
@@ -187,10 +193,33 @@ pub fn drive_timed(
             Step::Done { device_digest, encoding } => {
                 return Outcome::Verified { device_digest, encoding }
             }
-            Step::Identified { mac, revision } => return Outcome::Identified { mac, revision },
+            Step::Identified { mac, revision, security } => return Outcome::Identified { mac, revision, security },
+            Step::Read(bytes) => return Outcome::Read(bytes),
+            Step::Hashed(digest) => return Outcome::Hashed(digest),
             Step::Failed(why) => return Outcome::Refused(why),
         }
     }
+}
+
+/// Resets the chip behind `port` into its ROM's loader or into what its flash holds, by the signals that
+/// `connector` carries.
+///
+/// Over the chip's own USB port the chip starts what its flash holds before the sequence ends. A program that sets
+/// the chip's USB up anew takes the port away with that, so a port that fails then is no failure of the reset.
+///
+/// # Errors
+/// [`PortError`] for a signal that the port does not take, up to the one that resets the chip.
+pub fn reset(port: &mut dyn Port, connector: Connector, into: ResetInto, trace: Trace<'_>) -> Result<(), PortError> {
+    let sequence = reset_sequence(connector, into);
+    let started = sequence.iter().rposition(|action| matches!(action, Action::Delay(_)));
+    for (at, action) in sequence.iter().enumerate() {
+        let done = perform(action, port, trace);
+        let runs = (connector, into) == (Connector::ChipUsbSerial, ResetInto::Flash) && Some(at) > started;
+        if let Err(problem) = done {
+            return if runs { Ok(()) } else { Err(problem) };
+        }
+    }
+    Ok(())
 }
 
 /// Performs one emitted action.
@@ -308,8 +337,8 @@ mod tests {
     }
 
     /// **THE TIMED LOOP REPORTS EACH ANSWER ONCE, IN THE ORDER OF THE REQUESTS, WITH THE TIME IT TOOK**:
-    /// the sync, the attach, the geometry, the declaration, each block and the digest, and the write
-    /// still reaches its verified finish.
+    /// the sync, the attach, the geometry, the digests that see the flash read, the declaration, each block and
+    /// the digest, and the write still reaches its verified finish.
     #[test]
     fn the_timed_loop_reports_each_answer_once_in_order() {
         let image = vec![0x5D; 9000];
@@ -321,7 +350,9 @@ mod tests {
         });
         assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
         let blocks = image.len().div_ceil(4096);
-        let mut wanted = vec![Command::Sync as u8, Command::SpiAttach as u8, Command::SpiSetParams as u8, Command::FlashBegin as u8];
+        let mut wanted = vec![Command::Sync as u8, Command::SpiAttach as u8, Command::SpiSetParams as u8];
+        wanted.extend([Command::SpiFlashMd5 as u8; 3]);
+        wanted.push(Command::FlashBegin as u8);
         wanted.extend(std::iter::repeat_n(Command::FlashData as u8, blocks));
         wanted.push(Command::SpiFlashMd5 as u8);
         let commands: Vec<u8> = answered.iter().map(|(command, _)| *command).collect();

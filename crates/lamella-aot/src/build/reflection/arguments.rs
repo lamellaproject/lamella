@@ -2,11 +2,13 @@
 //! each carry the descriptor the caller expects.
 
 use super::*;
-use alloc::borrow::Cow;
+use crate::generics::{TypeArg, instantiation_handle, type_def_full_name};
+use alloc::boxed::Box;
 use lamella_metadata::{
     Reader,
     signature::{element as el, element_byte, payload_free_sig},
 };
+use types::TypeArgument;
 
 const TYPE: u8 = 0x50;
 const OBJECT: u8 = 0x51;
@@ -29,16 +31,16 @@ pub(super) struct Shape {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Argument<'a> {
+pub(super) enum Argument {
     Null,
-    Text(Cow<'a, str>),
-    Type(Definition),
+    Text(Box<[u16]>),
+    Type(TypeHandle),
     Number {
         element: Element,
         bits: i64,
         boxed: bool,
     },
-    Vector(Element, Vec<Argument<'a>>),
+    Vector(Element, Vec<Argument>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,13 +48,38 @@ pub(super) struct Named<'a> {
     pub field: bool,
     pub name: &'a str,
     pub shape: Shape,
-    pub value: Argument<'a>,
+    pub value: Argument,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Arguments<'a> {
-    pub fixed: Vec<Argument<'a>>,
+    pub fixed: Vec<Argument>,
     pub named: Vec<Named<'a>>,
+    constructions: Constructions,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Construction {
+    pub root: Definition,
+    pub name: String,
+    pub arguments: Vec<TypeArgument>,
+}
+
+pub(super) type Constructions = BTreeMap<TypeHandle, Construction>;
+
+/// Both a list of arguments and an assembly qualification use commas.
+/// In either case only the first comma outside brackets separates this item.
+fn split_name(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    for (i, c) in text.bytes().enumerate() {
+        match c {
+            b'[' => depth += 1,
+            b']' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => return Some((text[..i].trim(), Some(text[i + 1..].trim()))),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((text.trim(), None))
 }
 
 impl Images<'_> {
@@ -67,9 +94,12 @@ impl Images<'_> {
     /// An unqualified type name in a blob refers first to the image that contains
     /// the attribute application and then to the core library. A nested type needs
     /// its complete enclosing name (ECMA-335 1st ed II.22.3, Custom Attributes).
-    fn serialized_type(&self, image: usize, name: &str) -> Option<Definition> {
-        let mut parts = name.split(',');
-        let full = parts.next()?.trim();
+    fn serialized_definition(
+        &self,
+        image: usize,
+        full: &str,
+        assembly: Option<&str>,
+    ) -> Option<Definition> {
         let simple = full.rsplit(['.', '+']).next()?;
         let lookup = |image: usize| {
             let source = self.images[image];
@@ -83,10 +113,81 @@ impl Images<'_> {
                 .is_none()
                 .then_some(Definition { image, token })
         };
-        match parts.next() {
-            Some(assembly) => lookup(self.assembly_index(assembly.trim())?),
+        match assembly {
+            Some(name) if name.contains(['[', ']']) => None,
+            Some(name) => lookup(self.assembly_index(name.split(',').next()?.trim())?),
             None => lookup(image).or_else(|| lookup(self.core)),
         }
+    }
+
+    /// An argument enclosed in an extra pair of brackets may itself carry
+    /// an assembly name. Resolve unqualified arguments in the image of the
+    /// attribute application, even when the generic definition is elsewhere.
+    fn serialized_type(
+        &self,
+        image: usize,
+        name: &str,
+        depth: usize,
+        types: &mut Constructions,
+    ) -> Option<TypeArgument> {
+        if depth > 64 {
+            return None;
+        }
+        let (full, assembly) = split_name(name)?;
+        let (base, list) = match full.split_once('[') {
+            Some((base, args)) => (base, Some(args.strip_suffix(']')?)),
+            None => (full, None),
+        };
+        let root = self.serialized_definition(image, base, assembly)?;
+        let source = self.images[root.image];
+        let name = type_def_full_name(source, root.token)?.into_boxed_str();
+        let value_type = source.type_def(root.token.row())?.is_value_type();
+        let arity = || {
+            source
+                .generic_params()
+                .filter(|&(_, _, owner, _)| owner == root.token.row() << 1)
+                .count()
+        };
+        let Some(list) = list else {
+            if depth != 0 && arity() != 0 {
+                return None;
+            }
+            return Some(TypeArgument {
+                handle: root.handle()?,
+                ty: TypeArg::Named { name, value_type },
+            });
+        };
+        let mut arguments = Vec::new();
+        let mut rest = Some(list);
+        while let Some(text) = rest {
+            let (item, next) = split_name(text)?;
+            let inner = match item.strip_prefix('[') {
+                Some(bracketed) => bracketed.strip_suffix(']')?,
+                None => item,
+            };
+            arguments.push(self.serialized_type(image, inner, depth + 1, types)?);
+            rest = next;
+        }
+        if arguments.len() != arity() {
+            return None;
+        }
+        let ty = TypeArg::Instance {
+            definition: name,
+            value_type,
+            arguments: arguments.iter().map(|a| a.ty.clone()).collect(),
+        };
+        let name = ty.name();
+        let handle = instantiation_handle(&name);
+        let entry = Construction {
+            root,
+            name,
+            arguments,
+        };
+        if types.get(&handle).is_some_and(|old| old != &entry) {
+            return None;
+        }
+        types.insert(handle, entry);
+        Some(TypeArgument { handle, ty })
     }
 
     fn enum_element(&self, definition: Definition) -> Option<Element> {
@@ -139,28 +240,27 @@ struct Blob<'a, 'b, 'c> {
     reader: Reader<'a>,
     images: &'b Images<'c>,
     image: usize,
+    constructions: Constructions,
 }
 
-/// A string argument can contain an isolated surrogate. Whether retrieval
-/// preserves the original string is implementation-defined (ECMA-334 7th ed
-/// 22.4.2, Compilation of an attribute). Each encoded surrogate yields two
-/// replacement characters. Metadata names still require valid UTF-8.
-fn string_value(mut bytes: &[u8]) -> Option<Cow<'_, str>> {
-    let mut text = String::new();
+/// Preserve the UTF-16 units of a string argument, including the three-byte
+/// encoding of an isolated surrogate (ECMA-334 7th ed 22.4.2). Reject other
+/// malformed sequences. Metadata names still require valid UTF-8.
+fn string_value(mut bytes: &[u8]) -> Option<Box<[u16]>> {
+    let mut units = Vec::new();
     loop {
         match core::str::from_utf8(bytes) {
-            Ok(valid) if text.is_empty() => return Some(Cow::Borrowed(valid)),
             Ok(rest) => {
-                text.push_str(rest);
-                return Some(Cow::Owned(text));
+                units.extend(rest.encode_utf16());
+                return Some(units.into_boxed_slice());
             }
             Err(error) => {
                 let (prefix, invalid) = bytes.split_at(error.valid_up_to());
-                let [0xed, 0xa0..=0xbf, 0x80..=0xbf, rest @ ..] = invalid else {
+                let [0xed, b @ 0xa0..=0xbf, c @ 0x80..=0xbf, rest @ ..] = invalid else {
                     return None;
                 };
-                text.push_str(core::str::from_utf8(prefix).ok()?);
-                text.push_str("\u{fffd}\u{fffd}");
+                units.extend(core::str::from_utf8(prefix).ok()?.encode_utf16());
+                units.push(0xd800 | (u16::from(b & 0x1f) << 6) | u16::from(c & 0x3f));
                 bytes = rest;
             }
         }
@@ -193,16 +293,18 @@ impl<'a> Blob<'a, '_, '_> {
             tag
         };
         let element = if code == ENUM {
-            let name = self.string()??;
-            self.images
-                .enum_element(self.images.serialized_type(self.image, name)?)?
+            let (name, assembly) = split_name(self.string()??)?;
+            self.images.enum_element(
+                self.images
+                    .serialized_definition(self.image, name, assembly)?,
+            )?
         } else {
             self.images.simple_element(code)?
         };
         Some(Shape { element, vector })
     }
 
-    fn value(&mut self, shape: Shape, boxed: bool, depth: usize) -> Option<Argument<'a>> {
+    fn value(&mut self, shape: Shape, boxed: bool, depth: usize) -> Option<Argument> {
         // An object array can contain another object array. Bound the recursion
         // before following any further tags in an untrusted image.
         if depth > 64 {
@@ -240,7 +342,11 @@ impl<'a> Blob<'a, '_, '_> {
             TYPE => {
                 return Some(match self.string()? {
                     None => Argument::Null,
-                    Some(name) => Argument::Type(self.images.serialized_type(self.image, name)?),
+                    Some(name) => Argument::Type(
+                        self.images
+                            .serialized_type(self.image, name, 0, &mut self.constructions)?
+                            .handle,
+                    ),
                 });
             }
             OBJECT if !boxed => {
@@ -280,6 +386,7 @@ pub(super) fn decode_arguments<'a>(
         reader: Reader::new(bytes),
         images,
         image,
+        constructions: BTreeMap::new(),
     };
     if blob.reader.read_u16().ok()? != 1 {
         return None;
@@ -306,6 +413,44 @@ pub(super) fn decode_arguments<'a>(
             value,
         });
     }
-    blob.reader.is_empty().then_some(Arguments { fixed, named })
+    blob.reader.is_empty().then_some(Arguments {
+        fixed,
+        named,
+        constructions: blob.constructions,
+    })
+}
+
+/// Discover the types that a factory can return before the program's type
+/// queries are emitted. Skip ordinary blobs. Only a decoded System.Type
+/// value counts, including in named fields, boxed arguments and vectors.
+pub(super) fn constructions(images: &Images<'_>) -> Option<Constructions> {
+    let mut types = BTreeMap::new();
+    for (image, source) in images.images.iter().enumerate() {
+        for (_, row) in source.all_custom_attributes() {
+            if !row.value.contains(&b'[') {
+                continue;
+            }
+            let decode = || {
+                let sig = source.resolve_method(row.constructor)?.signature?;
+                let params = sig
+                    .parameters
+                    .iter()
+                    .map(|sig| images.shape(image, sig))
+                    .collect::<Option<Vec<_>>>()?;
+                decode_arguments(images, image, row.value, &params)
+            };
+            // The factory reports failures for requested attributes. Other
+            // declarations in the linked images need not be constructible.
+            if let Some(values) = decode() {
+                for (handle, entry) in values.constructions {
+                    if types.get(&handle).is_some_and(|old| old != &entry) {
+                        return None;
+                    }
+                    types.insert(handle, entry);
+                }
+            }
+        }
+    }
+    Some(types)
 }
 

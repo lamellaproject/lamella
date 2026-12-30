@@ -7,6 +7,7 @@ use crate::module::{
     asm_key,
 };
 use crate::object::{INVOKE_OF_TARGET, Heap, ObjectRef, PrimKind, Refused};
+use crate::reactor::WaitReason;
 #[cfg(feature = "gc")]
 use crate::object::SideTables;
 use crate::pointer_image::{FrameStorage, Storage};
@@ -22,6 +23,13 @@ use lamella_cil::{
 };
 use lamella_pin_events::PinEvent;
 use lamella_token::Token;
+
+mod cleanup;
+use cleanup::{Cleanups, finallys_covering, finallys_exited, finallys_inside};
+#[cfg(feature = "runtime-async")]
+mod runtime_async;
+#[cfg(feature = "bcl")]
+mod task_callbacks;
 
 /// The maximum depth of the call stack before [`Trap::CallStackOverflow`]. Bounds
 /// runaway recursion in the absence of a configured stack size.
@@ -82,6 +90,8 @@ pub struct Vm {
     /// recycling EVERY managed call costs permanent arena (~200-300 B measured). Owned by
     /// the `Vm` so every session and green thread shares one pool.
     frame_pool: FramePool,
+    #[cfg(feature = "runtime-async")]
+    waiting: Vec<runtime_async::Wait>,
     /// The console-output bound ([`Vm::set_output_cap`]): `None` = unbounded (host).
     output_cap: Option<usize>,
     /// Whether the cap clipped a write since last taken ([`Vm::take_output_clipped`]).
@@ -97,8 +107,13 @@ pub struct Vm {
     /// The types whose `.cctor` has run (or is running) in this VM -- the lazy-initialization
     /// state of II.10.5.3. Marked BEFORE the cctor's frame is pushed, so a recursive trigger
     /// inside the cctor sees the type as initialized (partial state, as the spec allows)
-    /// instead of re-running it.
+    /// instead of re-running it. Another thread waits until the cctor has ended ([`running_cctors`](Self::running_cctors)).
     cctors_run: BTreeSet<TypeId>,
+    /// The `.cctor`s that have begun and not ended.
+    running_cctors: RunningCctors,
+    /// Whether the code that runs now can wait for another thread. A thread in its own turn can. A run that one of the
+    /// runtime's own methods makes inside that turn cannot, because no other thread runs before it has ended.
+    can_wait: bool,
     /// The types whose `.cctor` THREW, and the `TypeInitializationException` raised for each.
     ///
     /// [`cctors_run`](Self::cctors_run) alone cannot answer II.10.5.3.1 guarantee 3: it records
@@ -133,10 +148,14 @@ pub struct Vm {
     ///
     #[cfg(feature = "exceptions")]
     exception_faults: Vec<(ObjectRef, FaultIdentity)>,
-    /// Whether a finalizer is currently running: the collector is paused (a GC triggered
-    /// from within a finalizer is a no-op) so the in-flight f-reachable list stays valid.
+    /// The finalizer owns monitors under the same id across collections (ECMA-335 IV.5.3).
     #[cfg(feature = "finalizers")]
-    finalizing: bool,
+    finalizer_id: Option<u32>,
+    #[cfg(feature = "finalizers")]
+    finalizer_thread: Option<ObjectRef>,
+    /// Root these objects until the finalizer's own frames take them over.
+    #[cfg(feature = "finalizers")]
+    pending_finalizers: alloc::collections::VecDeque<ObjectRef>,
     /// Set by `GC.Collect`: the next safepoint collects regardless of the heap threshold.
     #[cfg(feature = "gc")]
     force_collect: bool,
@@ -212,7 +231,7 @@ pub struct Vm {
     /// ([`Vm::next_pin_call`]).
     pin_events_given: usize,
     /// The id of the thread that the pin-change callbacks run on, once the program has registered its first one
-    /// ([`Vm::make_callback_thread`]). It is the runtime's own: no `System.Threading.Thread` stands for it.
+    /// ([`Vm::make_callback_thread`]). Its slot can outlive many callbacks.
     callback_thread: Option<u32>,
     /// Every thread's slot while one of them has its turn, that one's without its session: where a collection finds
     /// the frames of the threads that rest ([`Threads::turn`]). Empty between two turns.
@@ -249,7 +268,7 @@ pub struct Vm {
     /// preempted inside its critical section, with only CONTENDERS blocking) and therefore GCs, so
     /// the compactor remaps these keys at every collection ([`run_collection`]) just as it does the
     /// exception-message table.
-    locks: BTreeMap<u32, LockState>,
+    locks: Locks,
     /// Reflection references live as metadata handles rather than heap objects. Each handle
     /// used as a monitor gets one private heap object, shared by all monitor operations.
     /// These objects remain rooted for the VM's lifetime, including while their locks are idle.
@@ -257,20 +276,10 @@ pub struct Vm {
     /// One representative metadata handle per resolved Type identity. Returning the same
     /// handle makes raw object-reference comparisons agree with reflection equality.
     reflection_type_handles: BTreeMap<CastElem, i64>,
-    /// Threads whose most recent timed `Monitor.Wait` ended by its DEADLINE rather than by a pulse.
-    ///
-    /// The outcome cannot be the parking intrinsic's return value: that call returns BEFORE the
-    /// thread parks, and which way the wait ends is not known until it is woken. So the wait is two
-    /// calls -- park, then read this -- the same shape a socket op uses when it re-polls after its
-    /// park. An id is inserted only on a timeout and REMOVED when read, so a later untimed wait
-    /// cannot inherit an older wait's verdict.
-    wait_timeouts: BTreeSet<u32>,
     /// Threads the scheduler has run to completion, so a managed `Thread.IsAlive` can answer.
     ///
-    /// The SAME shape as `wait_timeouts` above and for the same reason: the scheduler's per-thread
-    /// state lives in the run loop's slots, which a seam cannot reach, so the run loop publishes the
-    /// one fact a seam needs. Unlike a verdict, this is not consumed on read -- a thread stays
-    /// finished, and `IsAlive` may be asked any number of times.
+    /// Unlike the verdict of a timed wait ([`ThreadSlot::timed_out`]), this is not consumed on read --
+    /// a thread stays finished, and `IsAlive` may be asked any number of times.
     ///
     finished_threads: BTreeSet<u32>,
     /// The host clock seam for timed waits (`Thread.Sleep`, the scheduler's idle-block). `now_millis`
@@ -340,6 +349,9 @@ pub struct Vm {
     /// instead. `None` (the host, where the heap is effectively unbounded) never refuses, so host
     /// behaviour is unchanged.
     heap_headroom_fn: Option<fn() -> usize>,
+    /// A host running with a board allocator can select the same stack bound.
+    #[cfg(all(feature = "bcl", not(target_os = "none")))]
+    board_task_limit: bool,
     mmio_write_fn: Option<fn(u32, u32)>,
     mmio_read_fn: Option<fn(u32) -> u32>,
     /// The SUB-WORD volatile MMIO seam (`Mmio` Read8/Write8/Read16/Write16). A driver needs these
@@ -406,15 +418,11 @@ impl Vm {
     /// `OutOfMemoryException`. The first time, a collection is requested for the safepoint before the
     /// instruction runs again, and this answers true. When it is refused again with no more than that
     /// collection between, this answers false and the instruction throws. So does a refusal while no
-    /// collection can run: suspended, or inside a finalizer.
+    /// collection can run because it is suspended.
     #[cfg(feature = "gc")]
     fn collect_before_refusing(&mut self) -> bool {
         let collections = self.heap.collections();
         if self.refused_at.take().is_some_and(|at| collections.wrapping_sub(at) <= 1) {
-            return false;
-        }
-        #[cfg(feature = "finalizers")]
-        if self.finalizing {
             return false;
         }
         if self.collection_suspended() {
@@ -427,13 +435,9 @@ impl Vm {
 
     /// Whether a call of one of the runtime's own methods that found the memory for what it makes
     /// could not be had is made again after a collection run at the call ([`call_intrinsic`]): while a
-    /// collection can run, so not while collection is suspended or inside a finalizer.
+    /// collection can run.
     #[cfg(feature = "gc")]
     fn may_collect_for_a_call(&self) -> bool {
-        #[cfg(feature = "finalizers")]
-        if self.finalizing {
-            return false;
-        }
         !self.collection_suspended()
     }
 
@@ -499,10 +503,16 @@ impl Vm {
         self.heap.set_move_every_survivor(move_every_survivor);
     }
 
-    /// Reserves the next green-thread id (`Thread.Start`). Ids start at 1; thread 0 is main.
+    // Thread.cs uses this target for threads that stay alive between callbacks.
+    const RUNTIME_THREAD_JOIN: u32 = i32::MAX as u32;
+
+    /// Reserves the next green-thread id (`Thread.Start`). Ids start at 1. Thread 0 is Main.
     pub fn alloc_thread_id(&mut self) -> u32 {
         if self.next_thread_id == 0 {
             self.next_thread_id = 1;
+        }
+        if self.next_thread_id == Self::RUNTIME_THREAD_JOIN {
+            self.next_thread_id += 1;
         }
         let id = self.next_thread_id;
         self.next_thread_id += 1;
@@ -526,9 +536,30 @@ impl Vm {
         self.thread_op = Some(ThreadOp::Spawn { id, invocations, background, owner });
     }
 
-    /// During a turn, all slots including the running thread's are in `resting`.
-    pub(crate) fn current_thread_object(&self) -> Option<ObjectRef> {
-        self.resting.iter().find(|slot| slot.id == self.current_thread_id)?.owner
+    /// Return the running Thread, installing the object supplied by the
+    /// library on first use by a runtime thread (ECMA-335 IV.5.3).
+    pub(crate) fn current_thread_object(
+        &mut self,
+        main: ObjectRef,
+        created: Option<ObjectRef>,
+        _initialize_finalizer: bool,
+    ) -> Option<ObjectRef> {
+        #[cfg(feature = "finalizers")]
+        if self.finalizer_id == Some(self.current_thread_id) {
+            let previous = self.finalizer_thread;
+            self.finalizer_thread = previous.or(created);
+            // Returning the previous owner on installation asks the library
+            // to initialize the finalizer's settings. Older libraries expect
+            // to receive the object they just supplied.
+            return if _initialize_finalizer { previous } else { self.finalizer_thread };
+        }
+        if self.current_thread_id == 0 {
+            return Some(main);
+        }
+        // During a turn, all slots including the running thread's are in `resting`.
+        let slot = self.resting.iter_mut().find(|slot| slot.id == self.current_thread_id)?;
+        slot.owner = slot.owner.or(created);
+        slot.owner
     }
 
     /// Requests a cooperative yield to the scheduler (`Thread.Yield` / `Thread.Sleep`).
@@ -541,13 +572,43 @@ impl Vm {
         self.thread_op = Some(ThreadOp::Join { target, deadline });
     }
 
-    /// Records that `thread`'s current timed park ran out of time, for the managed side to read back
-    /// through [`take_wait_timed_out`](Self::take_wait_timed_out) once it runs again.
-    ///
-    /// Separate from [`resolve_lock_deadline`](Self::resolve_lock_deadline), which records the same
-    /// verdict as one outcome of a decision it also has to make; a join has no such decision.
-    pub fn record_park_timeout(&mut self, thread: u32) {
-        self.wait_timeouts.insert(thread);
+    /// Wait for the current batch. A finalizer cannot wait for itself.
+    #[cfg(feature = "finalizers")]
+    pub(crate) fn wait_for_finalizers(&mut self) {
+        if let Some(id) = self.finalizer_id
+            && id != self.current_thread_id
+            && (!self.pending_finalizers.is_empty()
+                || self.resting.iter().any(|s| s.id == id && s.state != ThreadState::Done))
+        {
+            self.request_join(id, None);
+        }
+    }
+
+    #[cfg(feature = "finalizers")]
+    fn reset_finalizer_thread(&mut self, module: &Module) -> Result<(), Trap> {
+        if let Some(thread) = self.finalizer_thread
+            && let Some(reset) = module.finalizer_reset()
+        {
+            Session::new(module, reset, alloc::vec![Value::Object(thread)])?.run(module, self)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "finalizers")]
+    fn next_finalizer(&mut self, module: &Module) -> Option<Session> {
+        while let Some(object) = self.pending_finalizers.pop_front() {
+            if let Some(ty) = self.heap.type_of(object)
+                && let Some(method) = module.finalizer_of(ty)
+                && let Ok(mut session) = Session::new(module, method, alloc::vec![Value::Object(object)])
+            {
+                // A finalizer can complete a task and run its callbacks on this stack
+                // (runtime async draft I.8.4.5). Reserve space before the finalizer
+                // runs. As in push_frame, keep the existing stack if space is scarce.
+                let _ = session.frames.try_reserve_exact(self.task_headroom());
+                return Some(session);
+            }
+        }
+        None
     }
 
     /// The id of the green thread currently running.
@@ -558,6 +619,15 @@ impl Vm {
 
     fn set_current_thread(&mut self, id: u32) {
         self.current_thread_id = id;
+    }
+
+    /// A runtime thread can finish a batch of calls and later resume.
+    fn is_runtime_thread(&self, id: u32) -> bool {
+        #[cfg(feature = "finalizers")]
+        if self.finalizer_id == Some(id) {
+            return true;
+        }
+        self.callback_thread == Some(id)
     }
 
     fn take_thread_op(&mut self) -> Option<ThreadOp> {
@@ -604,7 +674,7 @@ impl Vm {
         if self.lock_try(obj, thread) {
             return true;
         }
-        if let Some(state) = self.locks.get_mut(&obj) {
+        if let Some(state) = self.locks.get_mut(obj) {
             if !state.waiters.iter().any(|waiter| waiter.thread == thread) {
                 state.waiters.push(LockWaiter { thread, depth: 1, abandonable: false });
             }
@@ -619,7 +689,7 @@ impl Vm {
     /// it falls idle (the entry is dropped unless `Monitor.Wait`-ers keep it alive), or when `thread`
     /// is not the owner.
     pub fn lock_release(&mut self, obj: u32, thread: u32) -> Option<u32> {
-        let state = self.locks.get_mut(&obj)?;
+        let state = self.locks.get_mut(obj)?;
         if state.owner != Some(thread) {
             return None;
         }
@@ -631,9 +701,36 @@ impl Vm {
             return Some(next);
         }
         if state.waiting.is_empty() {
-            self.locks.remove(&obj);
+            self.locks.remove(obj);
         }
         None
+    }
+
+    /// Makes room for what a member of `Monitor` is about to record of the lock on `obj`: the lock itself, or the
+    /// running thread among those that wait for it, and those that a pulse may move there. So a program that has
+    /// filled the heap gets the exception of the member that it called.
+    ///
+    /// # Errors
+    /// [`Trap::OutOfMemory`] where there is no memory for it. Nothing has changed then.
+    pub(crate) fn reserve_for_lock(&mut self, obj: u32) -> Result<(), Trap> {
+        let thread = self.current_thread_id;
+        let room = match self.locks.get_mut(obj) {
+            None => reserve_room(&mut self.locks.0, 1),
+            Some(state) if state.owner == Some(thread) => true,
+            Some(state) => reserve_room(&mut state.waiters, state.waiting.len() + 1),
+        };
+        if room { Ok(()) } else { Err(Trap::OutOfMemory) }
+    }
+
+    /// [`Self::reserve_for_lock`] for `Monitor.Wait`.
+    ///
+    /// # Errors
+    /// As [`Self::reserve_for_lock`].
+    pub(crate) fn reserve_for_wait(&mut self, obj: u32) -> Result<(), Trap> {
+        let Some(state) = self.locks.get_mut(obj) else { return Ok(()) };
+        let more = state.waiting.len() + 1;
+        let room = reserve_room(&mut state.waiting, 1) && reserve_room(&mut state.waiters, more);
+        if room { Ok(()) } else { Err(Trap::OutOfMemory) }
     }
 
     /// Tries to acquire the `Monitor` lock on `obj` for `thread` WITHOUT blocking (`Monitor.TryEnter`
@@ -641,7 +738,7 @@ impl Vm {
     /// left unowned by a `Monitor.Wait`) or a recursive acquire (the depth bumps); `false` on
     /// contention, with NO enqueue.
     pub fn lock_try(&mut self, obj: u32, thread: u32) -> bool {
-        match self.locks.get_mut(&obj) {
+        match self.locks.get_mut(obj) {
             None => {
                 self.locks.insert(obj, LockState::owned_by(thread));
                 true
@@ -663,7 +760,32 @@ impl Vm {
     /// `Pulse` / `PulseAll` (which raise `SynchronizationLockException` otherwise).
     #[must_use]
     pub fn lock_is_owner(&self, obj: u32, thread: u32) -> bool {
-        matches!(self.locks.get(&obj), Some(state) if state.owner == Some(thread))
+        matches!(self.locks.get(obj), Some(state) if state.owner == Some(thread))
+    }
+
+    // Task.Wait and Result park on the task itself. Look at the monitor's
+    // condition queue (ECMA-335 I.12.6.5), since an unrelated suspended
+    // method says nothing about what the main thread is waiting for.
+    #[cfg(feature = "bcl")]
+    fn waiting_for_task(&self, module: &Module, thread: u32) -> bool {
+        self.locks.0.iter().any(|&(obj, ref lock)| {
+            if !lock.waiting.iter().any(|w| w.thread == thread) {
+                return false;
+            }
+            let Some(crate::object::Object::Instance { type_id, .. }) = self.heap.get(obj) else {
+                return false;
+            };
+            // Task<TResult> inherits the same monitor and publication rule.
+            let mut id = *type_id;
+            for _ in 0..module.type_count() {
+                if module.type_full_name(id) == Some("System.Threading.Tasks.Task") {
+                    return true;
+                }
+                let Some(base) = module.type_base(id) else { break };
+                id = base;
+            }
+            false
+        })
     }
 
     /// `Monitor.Wait`: the owning `thread` parks in the lock's condition wait-set (at its current
@@ -671,7 +793,7 @@ impl Vm {
     /// acquire-waiter handed the lock by this release (to wake), or `None`. The caller must have
     /// verified ownership ([`Vm::lock_is_owner`]) and then blocks the thread.
     pub fn lock_wait(&mut self, obj: u32, thread: u32) -> Option<u32> {
-        let state = self.locks.get_mut(&obj)?;
+        let state = self.locks.get_mut(obj)?;
         let depth = state.count;
         state.waiting.push(LockWaiter { thread, depth, abandonable: false });
         state.grant_to_next_waiter()
@@ -682,7 +804,7 @@ impl Vm {
     /// run yet -- the first is handed the lock when the (still-owning) pulser later releases it. The
     /// caller must have verified ownership.
     pub fn lock_pulse(&mut self, obj: u32, one: bool) {
-        let Some(state) = self.locks.get_mut(&obj) else {
+        let Some(state) = self.locks.get_mut(obj) else {
             return;
         };
         if one {
@@ -724,7 +846,7 @@ impl Vm {
         if self.lock_try(obj, thread) {
             return false;
         }
-        if let Some(state) = self.locks.get_mut(&obj) {
+        if let Some(state) = self.locks.get_mut(obj) {
             if !state.waiters.iter().any(|waiter| waiter.thread == thread) {
                 state.waiters.push(LockWaiter { thread, depth: 1, abandonable: true });
             }
@@ -733,8 +855,8 @@ impl Vm {
     }
 
     /// A deadline fired on a thread parked against a lock: decide what actually happened and leave
-    /// it correctly queued. Returns `true` when the thread may run now, `false` when it must stay
-    /// blocked for a hand-off.
+    /// it correctly queued. Answers whether the thread may run now, or must stay blocked for a
+    /// hand-off, and whether its time ran out.
     ///
     /// THE RACE THIS EXISTS TO GET RIGHT: a hand-off and the deadline can land in the same block
     /// point, and the two live in the SAME acquire-queue with opposite obligations. So the answer
@@ -751,41 +873,42 @@ impl Vm {
     ///   owed the lock. NOT a timeout; waking it here would return it without the lock.
     /// * in neither -- it already holds the lock (a hand-off got there first). Runnable, and not a
     ///   timeout.
-    pub fn resolve_lock_deadline(&mut self, thread: u32) -> bool {
-        for (_, state) in self.locks.iter_mut() {
+    fn resolve_lock_deadline(&mut self, thread: u32) -> LockDeadline {
+        for (_, state) in &mut self.locks.0 {
             if let Some(index) = state.waiting.iter().position(|w| w.thread == thread) {
                 let waiter = state.waiting.remove(index);
-                self.wait_timeouts.insert(thread);
-                return if state.owner.is_none() {
+                let runs = state.owner.is_none();
+                if runs {
                     state.owner = Some(waiter.thread);
                     state.count = waiter.depth;
-                    true
                 } else {
                     state.waiters.push(waiter);
-                    false
-                };
+                }
+                return LockDeadline { runs, timed_out: true };
             }
             if let Some(index) = state.waiters.iter().position(|w| w.thread == thread) {
                 if !state.waiters[index].abandonable {
-                    return false;
+                    return LockDeadline { runs: false, timed_out: false };
                 }
                 state.waiters.remove(index);
-                self.wait_timeouts.insert(thread);
-                return true;
+                return LockDeadline { runs: true, timed_out: true };
             }
         }
-        true
+        LockDeadline { runs: true, timed_out: false }
     }
 
-    /// Whether `thread`'s most recent TIMED PARK ended by its deadline, CONSUMING the verdict so a
-    /// later park cannot read a stale one.
+    /// Whether the running thread's most recent TIMED PARK ended by its deadline, CONSUMING the verdict
+    /// so a later park cannot read a stale one ([`ThreadSlot::timed_out`]).
     ///
     /// One verdict serves all three timed parks -- `Monitor.Wait(object, int)`, a timed
     /// `Monitor.TryEnter`, and `Thread.Join(int)` -- because they ask one question, "did I get it in
     /// time", and a thread is parked in exactly one of them at a time. A second flag per park would
     /// be a second answer to that question, and the two would drift.
-    pub fn take_wait_timed_out(&mut self, thread: u32) -> bool {
-        self.wait_timeouts.remove(&thread)
+    pub(crate) fn take_wait_timed_out(&mut self) -> bool {
+        let thread = self.current_thread_id;
+        // During a turn, all slots including the running thread's are in `resting`.
+        let slot = self.resting.iter_mut().find(|slot| slot.id == thread);
+        slot.is_some_and(|slot| core::mem::take(&mut slot.timed_out))
     }
 
     /// Records that `thread` has run to completion, for `Thread.IsAlive` to read back.
@@ -1443,39 +1566,75 @@ impl Vm {
         }
     }
 
-    /// The not-yet-run `.cctor` of `type_id`, marking it run (II.10.5.3 lazy
-    /// initialization). `Ok(None)` if the type has no cctor or it already ran in this VM.
-    /// Marking happens HERE -- before the caller pushes the cctor's frame -- so a
-    /// recursive trigger inside the cctor sees the type as initialized (the partial
-    /// state the spec allows) and the replayed trigger instruction does not re-fire.
-    ///
-    /// # Errors
-    /// [`Trap::TypeInitializationFailed`] when the type's initializer already THREW: the type
-    /// stays inaccessible (II.10.5.3.1 guarantee 3) and this access must fail the way the first
-    /// one did.
+    /// What the running thread does before it uses `type_id` (II.10.5.3 lazy initialization): nothing
+    /// if the type has no `.cctor` or it already ran in this VM. A cctor to run is marked as run
+    /// HERE -- before the caller pushes its frame -- so a recursive trigger inside the cctor sees
+    /// the type as initialized (the partial state the spec allows) and the replayed trigger
+    /// instruction does not re-fire.
     ///
     pub(crate) fn take_pending_cctor(
         &mut self,
         module: &Module,
         type_id: TypeId,
-    ) -> Result<Option<MethodId>, TypeId> {
+    ) -> PendingCctor {
         #[cfg(feature = "exceptions")]
         if self.cctors_failed.iter().any(|&(failed, _)| failed == type_id) {
-            return Err(type_id);
+            return PendingCctor::Failed(type_id);
         }
         let Some(cctor) = module.cctor_of_type(type_id) else {
-            return Ok(None);
+            return PendingCctor::None;
         };
-        if self.cctors_run.insert(type_id) {
-            Ok(Some(cctor))
-        } else {
-            Ok(None)
+        if self.cctors_run.contains(&type_id) {
+            let waits = !self.running_cctors.0.is_empty() && self.can_wait && self.has_to_wait_for(cctor);
+            return if waits { PendingCctor::Await(cctor) } else { PendingCctor::None };
+        }
+        if self.frame_pool.prepare_call(module, cctor).is_err() || self.running_cctors.0.try_reserve(1).is_err() {
+            return PendingCctor::NoMemory;
+        }
+        self.running_cctors.0.push((cctor, self.current_thread_id));
+        self.cctors_run.insert(type_id);
+        PendingCctor::Run(cctor)
+    }
+
+    /// Whether the running thread waits until `cctor`, which has begun, has ended. It does where another thread runs it,
+    /// unless that one waits, itself or behind others, for a cctor that this thread runs. None of them would ever go on
+    /// then, so this one goes on with the type as it is (ECMA-335 6th ed II.10.5.3.3).
+    fn has_to_wait_for(&self, cctor: MethodId) -> bool {
+        let mut awaited = cctor;
+        // No thread is met twice: the last of a ring of them would not have waited.
+        for _ in &self.resting {
+            let Some(&(_, thread)) = self.running_cctors.0.iter().find(|&&(running, _)| running == awaited) else {
+                return false;
+            };
+            if thread == self.current_thread_id {
+                return false;
+            }
+            // A run of this machine that was stopped inside a cctor leaves its entry behind, and no thread runs that cctor.
+            let runs = |slot: &&ThreadSlot| slot.id == thread && slot.session.frames.iter().any(|frame| frame.method == awaited);
+            match self.resting.iter().find(runs).map(|slot| &slot.state) {
+                Some(&ThreadState::AwaitingCctor(next)) => awaited = next,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The running thread's call of `method` has ended. Where that is a cctor, the threads that wait for it go on.
+    fn note_call_ended(&mut self, method: MethodId) {
+        let ended = (method, self.current_thread_id);
+        let Some(at) = self.running_cctors.0.iter().position(|&running| running == ended) else { return };
+        self.running_cctors.0.swap_remove(at);
+        for slot in &mut self.resting {
+            if slot.state == ThreadState::AwaitingCctor(method) {
+                slot.state = ThreadState::Ready;
+            }
         }
     }
 
     /// The `TypeInitializationException` a failed `.cctor` left behind for `type_id`, if its
     /// initializer threw. A trigger site learns of the failure from
-    /// [`take_pending_cctor`](Self::take_pending_cctor), which answers `Err` for a failed type --
+    /// [`take_pending_cctor`](Self::take_pending_cctor), which says so of a failed type --
     /// a failed type is also a RUN type, and a check of "has it run" alone would let the second
     /// access sail past into unassigned statics. The trap that follows takes the wrapper from here,
     /// so every later access raises the same exception object.
@@ -1488,11 +1647,12 @@ impl Vm {
             .map(|&(_, exception)| exception)
     }
 
-    /// Records that `type_id`'s initializer threw, and the exception to raise at every later
+    /// Records that `cctor`, `type_id`'s initializer, threw, and the exception to raise at every later
     /// access. Called as the cctor's frame unwinds, so the wrapper is minted once.
     #[cfg(feature = "exceptions")]
-    fn note_cctor_failed(&mut self, type_id: TypeId, exception: ObjectRef) {
+    fn note_cctor_failed(&mut self, type_id: TypeId, cctor: MethodId, exception: ObjectRef) {
         self.cctors_failed.push((type_id, exception));
+        self.note_call_ended(cctor);
     }
 
     /// The type whose failed initializer produced `exception`, if it is such a wrapper -- the
@@ -1615,13 +1775,24 @@ impl Vm {
         self.pin_events_given = 0;
     }
 
+    // A thread started after a suspension can still complete the task
+    // and run its continuation (runtime async draft I.8.4.5).
+    fn task_headroom(&self) -> usize {
+        #[cfg(feature = "runtime-async")]
+        if !self.waiting.is_empty() {
+            return runtime_async::stack_headroom(self.waiting.len());
+        }
+        0
+    }
+
     /// Makes the thread that the pin-change callbacks run on, when a program registers its first one, and
     /// answers whether there was memory for it. What the thread keeps between two callbacks is allocated here, so
     /// a program without the memory hears of it at the registration, and not later, when the pin changes.
     pub(crate) fn make_callback_thread(&mut self) -> bool {
         if self.callback_thread.is_none() {
             let id = self.alloc_thread_id();
-            if !add_callback_thread(&mut self.resting, id) {
+            let extra = self.task_headroom();
+            if !add_callback_thread(&mut self.resting, id, extra) {
                 return false;
             }
             self.callback_thread = Some(id);
@@ -2136,10 +2307,49 @@ impl FramePool {
 
     /// Returns a `Vec<Value>` buffer to the pool (cleared here; capacity kept).
     fn give_values(&mut self, mut buffer: Vec<Value>) {
-        if self.values.len() < Self::VALUES_CAP && self.values.try_reserve(1).is_ok() {
+        if buffer.capacity() > 0 && self.values.len() < Self::VALUES_CAP && self.values.try_reserve(1).is_ok() {
             buffer.clear();
             self.values.push(buffer);
         }
+    }
+
+    /// Exchanges `buffer` for one with room for `count` values, and answers whether there was
+    /// one. On a full heap a call that a program made before finds the memory it had then, with
+    /// the spare buffers or in a frame that has ended.
+    fn find_values(&mut self, buffer: &mut Vec<Value>, count: usize) -> bool {
+        let spare = self.values.iter_mut().chain(self.shells.iter_mut().map(|frame| &mut frame.args));
+        for other in spare {
+            if other.capacity() >= count {
+                core::mem::swap(other, buffer);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reserve local and handler storage on the next frame, and the first of its evaluation stack,
+    /// while the call instruction still has its operands. A refusal is a fault in the caller
+    /// (ECMA-335 I.12.4.1).
+    fn prepare_call(&mut self, module: &Module, method: MethodId) -> Result<(), Trap> {
+        let clauses = eh_clause_count(module, method);
+        let locals = module.method_slot_kinds(method).map_or(0, |(_, locals)| locals.len());
+        if clauses == 0 && locals == 0 && self.shells.last().is_some_and(|frame| frame.stack.capacity() >= FIRST_PUSHES) {
+            return Ok(());
+        }
+        if self.shells.is_empty() {
+            self.shells.try_reserve(1).map_err(|_| Trap::OutOfMemory)?;
+            self.shells.push(Frame::new(method, MethodContext::NONE, Vec::new()));
+        }
+        let frame = self.shells.last_mut().ok_or(Trap::StackUnderflow)?;
+        if frame.reserve_locals(locals).is_err() || !reserve_room(&mut frame.stack, FIRST_PUSHES) {
+            // On a full heap, take the frame of an ended call that has the room.
+            let last = self.shells.len() - 1;
+            let has_room = |frame: &Frame| frame.locals.capacity() >= locals && frame.stack.capacity() >= FIRST_PUSHES;
+            let other = self.shells.iter().rposition(has_room);
+            self.shells.swap(other.ok_or(Trap::OutOfMemory)?, last);
+        }
+        let frame = self.shells.last_mut().ok_or(Trap::StackUnderflow)?;
+        frame.prepare_for_handlers(module, method, clauses)
     }
 
     /// A frame for `method` taking ownership of `args` -- a revived shell when one is
@@ -2191,6 +2401,51 @@ impl core::fmt::Debug for FramePool {
     }
 }
 
+/// What a thread does before it uses a type ([`Vm::take_pending_cctor`]).
+#[derive(Clone, Copy)]
+pub(crate) enum PendingCctor {
+    /// Nothing.
+    None,
+    /// It runs the type's `.cctor`.
+    Run(MethodId),
+    /// It waits until the type's `.cctor`, which another thread runs, has ended.
+    Await(MethodId),
+    /// It cannot use the type, because its initializer already THREW: the type stays inaccessible (II.10.5.3.1 guarantee
+    /// 3), and this access must fail the way the first one did.
+    #[cfg_attr(not(feature = "exceptions"), allow(dead_code))]
+    Failed(TypeId),
+    /// It cannot use the type, because the memory for the call of its `.cctor` cannot be had. The cctor has not begun, and
+    /// a later use of the type starts it.
+    NoMemory,
+}
+
+impl PendingCctor {
+    /// The same, with the fault of an access that cannot be made.
+    ///
+    /// # Errors
+    /// [`Trap::TypeInitializationFailed`] for [`Self::Failed`], and [`Trap::OutOfMemory`] for [`Self::NoMemory`].
+    #[cold]
+    pub(crate) fn or_fault(self) -> Result<PendingCctor, Trap> {
+        match self {
+            PendingCctor::Failed(type_id) => Err(Trap::TypeInitializationFailed(type_id)),
+            PendingCctor::NoMemory => Err(Trap::OutOfMemory),
+            pending => Ok(pending),
+        }
+    }
+}
+
+/// The `.cctor`s that have begun and not ended, each with the id of the thread that runs it. Nearly always there is none.
+#[derive(Debug)]
+struct RunningCctors(Vec<(MethodId, u32)>);
+
+impl Default for RunningCctors {
+    /// With room for one that uses the type of another, and so on, so that a program can use such a type for the first time
+    /// when its heap is full.
+    fn default() -> RunningCctors {
+        RunningCctors(Vec::with_capacity(4))
+    }
+}
+
 /// Activation frames PARKED on the [`Vm`] for the duration of a nested interpreter run.
 ///
 /// A [`Session`]'s root walk reaches that session's own frames and no others, so a collection
@@ -2206,10 +2461,18 @@ impl core::fmt::Debug for FramePool {
 /// its `&mut Vm` -- the property the `Vm` doc calls out. The pool's shells are still not roots
 /// (they are cleared on retirement); these are live frames temporarily housed elsewhere.
 #[cfg(feature = "gc")]
-#[derive(Default)]
 struct ParkedFrames {
     /// One entry per suspended activation, innermost last.
     activations: Vec<Vec<Frame>>,
+}
+
+#[cfg(feature = "gc")]
+impl Default for ParkedFrames {
+    /// With room for a call of one of the runtime's own methods and for one inside it, so that a program can make its
+    /// first such call when its heap is full.
+    fn default() -> ParkedFrames {
+        ParkedFrames { activations: Vec::with_capacity(2) }
+    }
 }
 
 #[cfg(feature = "gc")]
@@ -2297,11 +2560,10 @@ enum Flow {
         /// The constructor arguments (without `this`), from the caller's stack.
         args: Vec<Value>,
     },
-    /// A type's first static access / method entry found a not-yet-run `.cctor`
-    /// (II.10.5.3): the driver rewinds the triggering instruction and pushes the cctor's
-    /// frame, so the cctor runs to completion and the instruction replays initialized.
-    /// The type was already marked run (see [`Vm::take_pending_cctor`]).
-    EnsureCctor(MethodId),
+    /// A static access found a type that is not initialized yet (II.10.5.3): the driver rewinds the
+    /// triggering instruction, and pushes the frame of the type's `.cctor` or makes the thread wait
+    /// for the one that runs it. The instruction replays once the cctor has ended.
+    EnsureCctor(PendingCctor),
     /// An allocating instruction found that the memory for what it allocates could not be had, and
     /// runs again after a collection ([`Vm::collect_before_refusing`]): its operands are back on the
     /// stack, so the driver rewinds it, and the safepoint before it collects.
@@ -2432,7 +2694,7 @@ struct PendingFinally {
     /// The `finally` or `fault` handler this chain is running. An exception caught outside it
     /// leaves it for good, which is how [`abandon_finallys_for`] knows the chain is over.
     running: InstructionRange,
-    finallys: Vec<InstructionRange>,
+    finallys: Cleanups,
     then: AfterFinally,
 }
 
@@ -2529,6 +2791,9 @@ enum ThreadOp {
     Spawn { id: u32, invocations: Vec<Invocation>, background: bool, owner: Option<ObjectRef> },
     /// Cooperatively yield the running thread.
     Yield,
+    /// A collection can interrupt the dispatcher while it updates the queue.
+    #[cfg(feature = "finalizers")]
+    Finalizers,
     /// Block the running thread until thread `target` completes, or -- with a `deadline` (monotonic
     /// ms, a timed `Thread.Join`) -- until that passes, whichever is first. `None` waits however
     /// long it takes, which is the untimed `Join()`.
@@ -2557,6 +2822,9 @@ enum ThreadOp {
         interest: crate::net::Interest,
         deadline: Option<u64>,
     },
+    /// Block the running thread until `cctor`, which another thread runs, has ended. What needs the type is done once more
+    /// then: the instruction that uses its static field or, where `entering`, the call whose frame is on top.
+    AwaitCctor { cctor: MethodId, entering: bool },
 }
 
 /// The state of one entered `Monitor` lock. Lives in [`Vm::locks`], keyed by the lock object's heap
@@ -2576,6 +2844,47 @@ struct LockState {
     waiters: Vec<LockWaiter>,
     /// Threads blocked in `Monitor.Wait` until a `Pulse`/`PulseAll` moves them into `waiters`.
     waiting: Vec<LockWaiter>,
+}
+
+/// The entered monitors, each by the heap index of its object, sorted by that index.
+///
+/// A program can hold a monitor, or wait on one, while the heap is full. So a collection, which moves the objects and
+/// keeps them in order, rewrites each key where it is and asks for no memory, as in the exception tables.
+#[derive(Debug, Default)]
+struct Locks(Vec<(ObjectRef, LockState)>);
+
+impl Locks {
+    fn at(&self, object: u32) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&object, |(key, _)| key.0)
+    }
+
+    fn get(&self, object: u32) -> Option<&LockState> {
+        self.at(object).ok().map(|at| &self.0[at].1)
+    }
+
+    fn get_mut(&mut self, object: u32) -> Option<&mut LockState> {
+        self.at(object).ok().map(|at| &mut self.0[at].1)
+    }
+
+    fn insert(&mut self, object: u32, state: LockState) {
+        if let Err(at) = self.at(object) {
+            self.0.insert(at, (ObjectRef(object), state));
+        }
+    }
+
+    fn remove(&mut self, object: u32) {
+        if let Ok(at) = self.at(object) {
+            self.0.remove(at);
+        }
+    }
+}
+
+/// How the wait of a thread for a lock stands at its deadline ([`Vm::resolve_lock_deadline`]).
+struct LockDeadline {
+    /// Whether the thread runs now, or stays blocked until the lock is handed to it.
+    runs: bool,
+    /// Whether its time ran out before it got what it waited for.
+    timed_out: bool,
 }
 
 /// A thread queued on a lock, with the recursion depth to restore when it is granted the lock -- 1
@@ -2623,15 +2932,44 @@ impl LockState {
 /// and (once finished) its result.
 struct ThreadSlot {
     id: u32,
-    /// The managed Thread object supplied by Start (ECMA-335 IV.5.3, Thread.CurrentThread).
+    /// A task dispatcher can run another batch once the current one has returned.
+    task_worker: bool,
+    /// The managed Thread object supplied by Start or by the first pin callback that asks for it.
     owner: Option<ObjectRef>,
     session: Session,
     state: ThreadState,
+    /// Whether its most recent timed park ended by its DEADLINE.
+    ///
+    /// The outcome cannot be the parking intrinsic's return value: that call returns BEFORE the
+    /// thread parks, and which way the wait ends is not known until it is woken. So the wait is two
+    /// calls -- park, then read this -- the same shape a socket op uses when it re-polls after its
+    /// park. Set only on a timeout and CLEARED when read ([`Vm::take_wait_timed_out`]), so a later
+    /// untimed wait cannot inherit an older wait's verdict.
+    timed_out: bool,
     result: Option<Option<Value>>,
-    /// A background (daemon) thread -- a `Timer`'s, or the one the pin-change callbacks run on. The scheduler
-    /// abandons it once every foreground thread has finished, rather than waiting for it (.NET's
-    /// background-thread semantics).
+    /// Whether it started as a background (daemon) thread, as a `Timer`'s does and the one the pin-change callbacks run
+    /// on. The scheduler abandons a background thread once every foreground thread has finished, rather than waiting for
+    /// it (.NET's background-thread semantics). [`Self::is_background`] says what it is now.
     background: bool,
+}
+
+impl ThreadSlot {
+    /// Whether it is a background thread now. `Thread.IsBackground` can change while a thread runs (ECMA-335 6th ed
+    /// IV.5.3), so its `Thread` object is asked. What it started as stands where it has no such object, or where the
+    /// class library or the image is older than the record of that field.
+    ///
+    /// A thread for the callbacks of tasks also runs for as long as the thread that completed them is waited for.
+    fn is_background(&self, module: &Module, heap: &Heap) -> bool {
+        let now = self
+            .owner
+            .zip(module.thread_background_slot())
+            .and_then(|(thread, slot)| heap.instance_field(thread, slot));
+        match now {
+            Some(Value::Int32(flag)) if self.task_worker => self.background && flag != 0,
+            Some(Value::Int32(flag)) => flag != 0,
+            _ => self.background,
+        }
+    }
 }
 
 impl core::fmt::Debug for ThreadSlot {
@@ -2645,12 +2983,14 @@ const CALLBACK_FRAMES: usize = 4;
 
 /// Puts the thread `id`, which the pin-change callbacks run on one after the other, among the threads `slots`, and answers
 /// whether there was memory for it. It is [`ThreadState::Done`] while it has no callback to run, and so no live thread.
-fn add_callback_thread(slots: &mut Vec<ThreadSlot>, id: u32) -> bool {
+fn add_callback_thread(slots: &mut Vec<ThreadSlot>, id: u32, extra: usize) -> bool {
     let mut session = Session::ended();
-    if slots.try_reserve_exact(1).is_err() || session.frames.try_reserve_exact(CALLBACK_FRAMES).is_err() {
+    if slots.try_reserve_exact(1).is_err() || session.frames.try_reserve_exact(CALLBACK_FRAMES + extra).is_err() {
         return false;
     }
-    slots.push(ThreadSlot { id, owner: None, session, state: ThreadState::Done, result: None, background: true });
+    slots.push(ThreadSlot {
+        id, task_worker: false, owner: None, session, state: ThreadState::Done, timed_out: false, result: None, background: true,
+    });
     true
 }
 
@@ -2690,6 +3030,9 @@ enum ThreadState {
     /// woken when a poll reports the socket ready or the deadline hits, as a sleeping thread is
     /// (the managed op then re-polls and decides whether expiry is an error).
     IoWait(u32, Option<u64>),
+    /// Blocked until this `.cctor`, which another thread runs, has ended, by its return or by an exception that leaves it
+    /// ([`Vm::note_call_ended`]).
+    AwaitingCctor(MethodId),
     /// Finished (its `result` is set).
     Done,
 }
@@ -2715,11 +3058,12 @@ fn wake(threads: &mut [ThreadSlot], index: usize, vm: &mut Vm) {
     let id = threads[index].id;
     match threads[index].state {
         ThreadState::BlockedUntil(_) => {
-            threads[index].state =
-                if vm.resolve_lock_deadline(id) { ThreadState::Ready } else { ThreadState::Blocked };
+            let LockDeadline { runs, timed_out } = vm.resolve_lock_deadline(id);
+            threads[index].state = if runs { ThreadState::Ready } else { ThreadState::Blocked };
+            threads[index].timed_out |= timed_out;
         }
         ThreadState::Joining(..) => {
-            vm.record_park_timeout(id);
+            threads[index].timed_out = true;
             threads[index].state = ThreadState::Ready;
         }
         ThreadState::IoWait(socket, _) => {
@@ -2750,8 +3094,15 @@ fn wake_due(threads: &mut [ThreadSlot], vm: &mut Vm, now: u64) {
     }
 }
 
-/// The park a bounded idle wait adds for its bound ([`idle_wait`]): an id no thread has.
-const BOUNDED_WAIT: u32 = u32::MAX;
+/// What the reactor can wait for so that a thread in `state` goes on: its deadline, its socket, or both where a time
+/// bounds the wait for the socket. Nothing for a thread that only another one can wake.
+fn parked_for(state: &ThreadState) -> impl Iterator<Item = WaitReason> + Clone + use<> {
+    let socket = match *state {
+        ThreadState::IoWait(socket, _) => Some(WaitReason::Io(socket)),
+        _ => None,
+    };
+    socket.into_iter().chain(deadline_of(state).map(WaitReason::Sleep))
+}
 
 /// The next runnable thread at or after `start` (round-robin, wrapping); `None` once every thread is
 /// finished or blocked.
@@ -2790,39 +3141,20 @@ impl crate::reactor::ReactorEnv for Vm {
 /// `until` bounds the wait at that machine-clock time, for a debug run that must come back to its
 /// debugger ([`Threads::debug_run`]): the wait then ends there whether or not a thread woke. A bound
 /// never makes something waitable, so a program with nothing to wait for still answers `false`.
+///
+/// It asks for no memory: the program may have filled the heap, and nobody could be told of a refusal here.
 fn idle_wait(threads: &mut [ThreadSlot], vm: &mut Vm, until: Option<u64>) -> bool {
-    use crate::reactor::WaitReason;
-    let mut parks: alloc::vec::Vec<(u32, WaitReason)> = alloc::vec::Vec::new();
-    for slot in threads.iter() {
-        match slot.state {
-            ThreadState::Sleeping(deadline) => parks.push((slot.id, WaitReason::Sleep(deadline))),
-            ThreadState::BlockedUntil(deadline) => parks.push((slot.id, WaitReason::Sleep(deadline))),
-            ThreadState::Joining(_, Some(deadline)) => {
-                parks.push((slot.id, WaitReason::Sleep(deadline)));
-            }
-            ThreadState::IoWait(handle, deadline) => {
-                parks.push((slot.id, WaitReason::Io(handle)));
-                if let Some(deadline) = deadline {
-                    parks.push((slot.id, WaitReason::Sleep(deadline)));
-                }
-            }
-            _ => {}
+    let parks = threads.iter().flat_map(|slot| parked_for(&slot.state));
+    let bound = until.filter(|_| parks.clone().next().is_some()).map(WaitReason::Sleep);
+    let Some(over) = crate::reactor::wait(parks.chain(bound), vm) else {
+        return false;
+    };
+    for index in 0..threads.len() {
+        if parked_for(&threads[index].state).any(|reason| over.ends(reason)) {
+            wake(threads, index, vm);
         }
     }
-    if let Some(until) = until.filter(|_| !parks.is_empty()) {
-        parks.push((BOUNDED_WAIT, crate::reactor::WaitReason::Sleep(until)));
-    }
-    match crate::reactor::block_point(&parks, vm) {
-        None => false,
-        Some(woken) => {
-            for index in 0..threads.len() {
-                if woken.contains(&threads[index].id) {
-                    wake(threads, index, vm);
-                }
-            }
-            true
-        }
-    }
+    true
 }
 
 /// Why [`Session::run_until_yield`] stopped: the thread finished (with its result), or it hit a
@@ -3033,7 +3365,7 @@ pub fn boot_baked(module: &Module, vm: &mut Vm, entry: MethodId) -> Result<Metho
 /// `args` traps.
 #[must_use]
 pub fn entry_args(module: &Module, vm: &mut Vm, entry: MethodId) -> Vec<Value> {
-    if module.method(entry).map_or(0, crate::module::Method::arg_count) == 0 {
+    if module.method_arg_count(entry).unwrap_or(0) == 0 {
         return Vec::new();
     }
     let program_args = vm.program_args.clone();
@@ -3114,8 +3446,11 @@ pub fn run_interruptible(
     {
         return Err(Trap::StaticCtorsNotRun);
     }
-    let mut threads = Threads::with_main(Session::new(module, entry, args)?);
-    threads.schedule::<false>(module, vm, service, &mut Watching::default())
+    let mut threads = Threads::new(module, entry, args)?;
+    let turn = (vm.current_thread_id, vm.live_thread_count);
+    let ran = threads.schedule::<false>(module, vm, service, &mut Watching::default());
+    (vm.current_thread_id, vm.live_thread_count) = turn;
+    ran
 }
 
 /// [`run`] for a method that the runtime itself calls on an embedder's behalf, the wall clock's setter for one: no
@@ -3160,6 +3495,13 @@ pub struct Threads {
     called_back: bool,
     /// Where the scheduler goes on in its order after a turn that the callbacks' thread had out of it.
     after_callback: Option<usize>,
+    /// Since task callbacks of a blocked thread have waited for a thread of their own: when they get one more, by the
+    /// machine's clock ([`Threads::run_kept`]).
+    #[cfg(feature = "bcl")]
+    kept_until: Option<u64>,
+    /// Whether they get it now, beyond the number that a board has for them.
+    #[cfg(feature = "bcl")]
+    one_more_worker: bool,
 }
 
 /// What a debug run of the threads stops for, besides the program's end ([`Threads::debug_run`]).
@@ -3201,7 +3543,9 @@ impl Threads {
     /// # Errors
     /// Returns [`Trap::NoSuchMethod`] if `entry` is not a managed method.
     pub fn new(module: &Module, entry: MethodId, args: Vec<Value>) -> Result<Threads, Trap> {
-        Ok(Threads::with_main(Session::new(module, entry, args)?))
+        let mut session = Session::new(module, entry, args)?;
+        session.starting = module.initializes_class(entry);
+        Ok(Threads::with_main(session))
     }
 
     /// The threads of a program whose main thread is `session`, the only one, about to run.
@@ -3209,9 +3553,11 @@ impl Threads {
         Threads {
             slots: alloc::vec![ThreadSlot {
                 id: 0,
+                task_worker: false,
                 owner: None,
                 session,
                 state: ThreadState::Ready,
+                timed_out: false,
                 result: None,
                 background: false,
             }],
@@ -3222,6 +3568,10 @@ impl Threads {
             looked_at: None,
             called_back: false,
             after_callback: None,
+            #[cfg(feature = "bcl")]
+            kept_until: None,
+            #[cfg(feature = "bcl")]
+            one_more_worker: false,
         }
     }
 
@@ -3289,12 +3639,16 @@ impl Threads {
     }
 
     /// Whether thread `id` is waiting inside a call -- asleep, joining another thread, blocked on a
-    /// lock or a socket -- rather than about to run its next instruction. Its innermost frame is then
-    /// past the call it waits in.
+    /// lock or a socket, or at a method whose class another thread still initializes -- rather than
+    /// about to run its next instruction. Its innermost frame is then past the call it waits in. A
+    /// thread that waits for such a class at a static field is about to run that instruction.
     #[must_use]
     pub fn is_waiting(&self, id: u32) -> bool {
-        self.live_slot(id)
-            .is_some_and(|slot| slot.state != ThreadState::Ready)
+        self.live_slot(id).is_some_and(|slot| match slot.state {
+            ThreadState::Ready => false,
+            ThreadState::AwaitingCctor(_) => slot.session.starting,
+            _ => true,
+        })
     }
 
     /// The thread the scheduler gave the last turn to, while it has not finished; otherwise the
@@ -3393,7 +3747,7 @@ impl Threads {
             Some(index) => index,
             None => {
                 let id = vm.alloc_thread_id();
-                if !add_callback_thread(&mut self.slots, id) {
+                if !add_callback_thread(&mut self.slots, id, vm.task_headroom()) {
                     return Err(Trap::OutOfMemory);
                 }
                 vm.callback_thread = Some(id);
@@ -3415,6 +3769,46 @@ impl Threads {
         Ok(())
     }
 
+    /// Run finalizers in order on one background thread. Its slot is idle between
+    /// batches. Only the last return wakes callers of WaitForPendingFinalizers.
+    #[cfg(feature = "finalizers")]
+    fn schedule_finalizer<const DEBUG: bool>(
+        &mut self,
+        module: &Module,
+        vm: &mut Vm,
+        id: u32,
+        status: Result<ThreadStatus, Trap>,
+    ) -> Result<ThreadStatus, Trap> {
+        let Some(worker) = vm.finalizer_id else { return status };
+        // A fault ends just that finalizer, as in a stand-alone session.
+        let status = if id == worker { status.unwrap_or(ThreadStatus::Done(None)) } else { status? };
+        if vm.pending_finalizers.is_empty() {
+            return Ok(status);
+        }
+        let finished = id == worker && matches!(status, ThreadStatus::Done(_));
+        let index = self.slots.iter().position(|s| s.id == worker);
+        if !finished && index.is_some_and(|i| self.slots[i].state != ThreadState::Done) {
+            return Ok(status);
+        }
+        let Some(mut session) = vm.next_finalizer(module) else { return Ok(status) };
+        if DEBUG {
+            session.breakpoints = self.slots[0].session.breakpoints.clone();
+        }
+        let ready = ThreadSlot {
+            id: worker, task_worker: false, owner: None, session, state: ThreadState::Ready, timed_out: false, result: None, background: true,
+        };
+        if let Some(i) = index {
+            self.slots[i] = ready;
+        } else {
+            self.slots.push(ready);
+        }
+        if finished {
+            return Ok(ThreadStatus::Yielded);
+        }
+        self.live += 1;
+        Ok(status)
+    }
+
     /// Gives the thread at `index` its turn ([`Session::run_until_yield`]). Meanwhile the slots are the [`Vm`]'s, so
     /// that a collection in the turn, which begins at the running thread's frames, finds those of the threads that
     /// rest as well.
@@ -3429,9 +3823,25 @@ impl Threads {
     ) -> Result<ThreadStatus, Trap> {
         let mut session = core::mem::replace(&mut self.slots[index].session, Session::ended());
         let outer = core::mem::replace(&mut vm.resting, core::mem::take(&mut self.slots));
+        let could_wait = core::mem::replace(&mut vm.can_wait, true);
         let status = session.run_until_yield::<DEBUG>(module, vm, service, quantum, watching);
+        vm.can_wait = could_wait;
+        // Restore the settings after each callback, while other threads'
+        // frames are still visible to the collector and before waking waiters.
+        #[cfg(feature = "finalizers")]
+        let reset = if vm.finalizer_id == Some(vm.resting[index].id)
+            && matches!(status, Ok(ThreadStatus::Done(_)) | Err(_))
+        {
+            vm.reset_finalizer_thread(module)
+        } else {
+            Ok(())
+        };
         self.slots = core::mem::replace(&mut vm.resting, outer);
         self.slots[index].session = session;
+        #[cfg(feature = "finalizers")]
+        reset?;
+        #[cfg(feature = "finalizers")]
+        let status = self.schedule_finalizer::<DEBUG>(module, vm, self.slots[index].id, status);
         status
     }
 
@@ -3458,12 +3868,16 @@ impl Threads {
                 if self
                     .slots
                     .iter()
-                    .all(|slot| slot.background || slot.state == ThreadState::Done)
+                    .all(|slot| slot.state == ThreadState::Done || slot.is_background(module, vm.heap()))
                 {
                     break;
                 }
                 self.call_back::<DEBUG>(module, vm)?;
                 self.wake_waiting(vm);
+                #[cfg(feature = "bcl")]
+                if self.kept_is_due(vm) {
+                    self.run_kept::<DEBUG>(true, module, vm)?;
+                }
                 let Some(index) = next_ready_thread(&self.slots, self.cursor) else {
                     if !service(vm) {
                         return Ok(Ran::Interrupted);
@@ -3475,6 +3889,10 @@ impl Threads {
                         let look = now.saturating_add(FOREVER_IDLE_SLICE_MS);
                         until = Some(until.map_or(look, |until| until.min(look)));
                     }
+                    #[cfg(feature = "bcl")]
+                    if let Some(kept) = self.kept_until {
+                        until = Some(until.map_or(kept, |until| until.min(kept)));
+                    }
                     if idle_wait(&mut self.slots, vm, until) {
                         if !service(vm) {
                             return Ok(Ran::Interrupted);
@@ -3482,6 +3900,11 @@ impl Threads {
                         if DEBUG && (!watching.timed(vm) || watching.past(vm)) {
                             return Ok(watching.end(Ended::Running));
                         }
+                        continue;
+                    }
+                    // No time helps the threads that are left, but a callback that waits for a thread may.
+                    #[cfg(feature = "bcl")]
+                    if self.kept_until.is_some() && self.run_kept::<DEBUG>(true, module, vm)? {
                         continue;
                     }
                     if vm.hears_pins()
@@ -3496,8 +3919,24 @@ impl Threads {
                         vm.sleep_millis(FOREVER_IDLE_SLICE_MS);
                         continue;
                     }
+                    // A debugger can still inspect the blocked calls. A normal run
+                    // can report Main's return value only after Main has returned.
                     if DEBUG {
                         return Ok(watching.end(Ended::Waiting));
+                    }
+                    if let Some(main) = self.slots.first()
+                        && !main.background && main.state != ThreadState::Done
+                    {
+                        // A callback may be waiting on a different monitor or
+                        // joining a worker while its producer is still on the stack.
+                        #[cfg(feature = "bcl")]
+                        if vm.waiting_for_task(module, main.id) || main.session.frames.iter().any(|frame| {
+                            frame.context.asm == 0 && module.method_type(frame.method)
+                                .and_then(|ty| module.type_full_name(ty)) == Some("System.Threading.Tasks.Task")
+                        }) {
+                            return Err(Trap::TaskWait);
+                        }
+                        return Err(Trap::ThreadWait);
                     }
                     break;
                 };
@@ -3531,41 +3970,60 @@ impl Threads {
                 ThreadStatus::Done(value) => {
                     let finished = self.slots[index].id;
                     self.slots[index].result = Some(value);
-                    self.slots[index].owner = None;
                     self.slots[index].state = ThreadState::Done;
-                    if !self.called_back {
-                        vm.mark_thread_finished(finished);
-                    }
                     self.live -= 1;
-                    for slot in &mut self.slots {
-                        if matches!(slot.state, ThreadState::Joining(target, _) if target == finished) {
-                            slot.state = ThreadState::Ready;
+                    // Main stays alive while the runtime waits for foreground workers.
+                    // A runtime thread can finish a batch and wake its waiters
+                    // without ending the thread itself (ECMA-335 IV.5.3, Thread.Join).
+                    if finished != 0 {
+                        if !vm.is_runtime_thread(finished) && !self.slots[index].task_worker {
+                            self.slots[index].owner = None;
+                            vm.mark_thread_finished(finished);
+                        } else if let (Some(thread), Some(slot)) = (self.slots[index].owner, module.thread_background_slot()) {
+                            vm.heap_mut().set_instance_field(thread, slot, Value::Int32(1));
+                        }
+                        for slot in &mut self.slots {
+                            if matches!(slot.state, ThreadState::Joining(target, _) if target == finished) {
+                                slot.state = ThreadState::Ready;
+                            }
                         }
                     }
                     self.cursor = index + 1;
+                    #[cfg(feature = "bcl")]
+                    if self.slots[index].task_worker {
+                        self.run_kept::<DEBUG>(false, module, vm)?;
+                    }
                 }
                 ThreadStatus::Yielded => match vm.take_thread_op() {
                     Some(ThreadOp::Spawn { id, invocations, background, owner }) => {
                         let mut session = Session::of_delegate(module, vm, invocations)?;
+                        #[cfg(feature = "runtime-async")]
+                        session.frames.try_reserve_exact(vm.task_headroom()).map_err(|_| Trap::OutOfMemory)?;
                         if DEBUG {
                             session.breakpoints = self.slots[index].session.breakpoints.clone();
                         }
                         self.slots.push(ThreadSlot {
                             id,
+                            task_worker: false,
                             owner,
                             session,
                             state: ThreadState::Ready,
+                            timed_out: false,
                             result: None,
                             background,
                         });
                         self.live += 1;
                     }
-                    Some(ThreadOp::Yield) => self.cursor = index + 1,
+                    Some(ThreadOp::Yield) => {
+                        self.cursor = index + 1;
+                        #[cfg(feature = "bcl")]
+                        self.run_deferred::<DEBUG>(index, module, vm)?;
+                    }
+                    #[cfg(feature = "finalizers")]
+                    Some(ThreadOp::Finalizers) => self.cursor = index + 1,
                     Some(ThreadOp::Join { target, deadline }) => {
-                        let pending = self
-                            .slots
-                            .iter()
-                            .any(|slot| slot.id == target && slot.state != ThreadState::Done);
+                        // WaitForPendingFinalizers uses the actual slot id for the batch.
+                        let pending = target == 0 || target == Vm::RUNTIME_THREAD_JOIN || self.live_slot(target).is_some();
                         if pending {
                             self.slots[index].state = ThreadState::Joining(target, deadline);
                         }
@@ -3609,8 +4067,20 @@ impl Threads {
                         self.slots[index].state = ThreadState::IoWait(socket, deadline);
                         self.cursor = index + 1;
                     }
+                    Some(ThreadOp::AwaitCctor { cctor, entering }) => {
+                        self.slots[index].state = ThreadState::AwaitingCctor(cctor);
+                        self.slots[index].session.starting = entering;
+                        self.slots[index].session.repeating = !entering;
+                        self.cursor = index + 1;
+                    }
                     None => self.cursor = index + 1,
                 },
+            }
+            // A monitor waiter must already be in the wait set before a
+            // deferred callback can pulse it (ECMA-335 IV.5.3, Monitor.Wait).
+            #[cfg(feature = "bcl")]
+            if !matches!(self.slots[index].state, ThreadState::Ready | ThreadState::Done) {
+                self.run_deferred::<DEBUG>(index, module, vm)?;
             }
             if let Some(cursor) = self.after_callback.take() {
                 self.cursor = cursor;
@@ -3650,6 +4120,12 @@ pub struct Session {
     /// enable/disable need not re-send the address.
     breakpoints: BTreeMap<(MethodId, u32), bool>,
     result: Option<Option<Value>>,
+    /// Whether the method on top has still to be entered ([`Session::enter_top_method`]): the first one of a thread, or one
+    /// that waits for the static constructor of its class, which another thread runs.
+    starting: bool,
+    /// Whether the next instruction was tried before and waited for such a constructor. A debug run does not stop at a
+    /// breakpoint on it a second time.
+    repeating: bool,
     /// When set, an exception that unwinds off the bottom of the call stack pauses the
     /// session ([`StopReason::Exception`]) with the thrown object reported, rather than
     /// ending the run with [`Trap::UnhandledException`]. Off by default, so
@@ -3811,7 +4287,9 @@ impl Session {
     /// bound method in turn, as the delegate's `Invoke` would, and ends when the last returns.
     fn of_delegate(module: &Module, vm: &mut Vm, mut invocations: Vec<Invocation>) -> Result<Session, Trap> {
         let &(_, method) = invocations.first().ok_or(Trap::TypeMismatch(Opcode::Call))?;
-        let entry = match module.method_kind(method) {
+        let kind = module.method_kind(method);
+        let starting = matches!(kind, Some(MethodKind::Managed));
+        let entry = match kind {
             Some(MethodKind::Managed) => {
                 let (target, _) = invocations.remove(0);
                 let mut frame = new_frame_cold(module, method, delegate_receiver_args(module, vm, method, &target, &[]))?;
@@ -3821,7 +4299,18 @@ impl Session {
             Some(MethodKind::Intrinsic(_)) => waiting_frame(vm, method, (invocations, Vec::new())),
             None => return Err(Trap::NoSuchMethod(method)),
         };
-        Ok(Session::with_entry(entry))
+        Ok(Session { starting, ..Session::with_entry(entry) })
+    }
+
+    /// Calls the method on top as every other method is called: the static constructor of its class runs before it, where
+    /// it has not run yet (ECMA-335 6th ed II.10.5.3.1), or the thread waits for the one that runs it. An exception of the
+    /// constructor does not start inside the method, so no handler there sees it.
+    ///
+    /// A thread's first method is entered in its first turn and not when the thread is started. Until then the class is
+    /// not initialized, and the thread that goes on first runs the constructor itself.
+    fn enter_top_method(&mut self, module: &Module, vm: &mut Vm) -> Result<(), Trap> {
+        let Some(frame) = self.frames.pop() else { return Ok(()) };
+        enter_managed(&mut self.frames, module, vm, frame).map(|_| ())
     }
 
     /// A session about to run `entry`, its one frame.
@@ -3835,7 +4324,8 @@ impl Session {
         self.frames.clear();
         self.frames.push(frame);
         self.result = None;
-        push_pending_cctor(&mut self.frames, module, vm, method).map(|_| ())
+        self.starting = true;
+        Ok(())
     }
 
     /// A session that has nothing left to run. It owns no memory.
@@ -3844,6 +4334,8 @@ impl Session {
             frames: Vec::new(),
             breakpoints: BTreeMap::new(),
             result: Some(None),
+            starting: false,
+            repeating: false,
             #[cfg(feature = "exceptions")]
             pause_on_exception: false,
             #[cfg(feature = "exceptions")]
@@ -3949,12 +4441,17 @@ impl Session {
     /// # Errors
     /// Returns a [`Trap`] if an instruction faults.
     pub fn run(&mut self, module: &Module, vm: &mut Vm) -> Result<Option<Value>, Trap> {
-        loop {
+        let could_wait = core::mem::take(&mut vm.can_wait);
+        let ended = loop {
             if let Some(result) = &self.result {
-                return Ok(result.clone());
+                break Ok(result.clone());
             }
-            self.advance(module, vm)?;
-        }
+            if let Err(trap) = self.advance(module, vm) {
+                break Err(trap);
+            }
+        };
+        vm.can_wait = could_wait;
+        ended
     }
 
     /// Runs to completion OR until a threading intrinsic raises a scheduler request (the cooperative
@@ -3977,6 +4474,17 @@ impl Session {
         quantum: &mut u32,
         watching: &mut Watching,
     ) -> Result<ThreadStatus, Trap> {
+        if core::mem::take(&mut self.starting) {
+            let waited = self.frames.len() > 1;
+            self.enter_top_method(module, vm)?;
+            if vm.has_thread_op() {
+                return Ok(ThreadStatus::Yielded);
+            }
+            if DEBUG && waited && core::mem::take(&mut watching.watched) {
+                watching.stepped = true;
+                return Ok(watching.suspend(Suspension::Stepped));
+            }
+        }
         loop {
             if let Some(result) = &self.result {
                 return Ok(ThreadStatus::Done(result.clone()));
@@ -3985,15 +4493,16 @@ impl Session {
                 if watching.budget == 0 {
                     return Ok(watching.suspend(Suspension::Spent));
                 }
-                if !watching.watched && !watching.stepping_off && self.at_breakpoint() {
+                if !watching.watched && !watching.stepping_off && !self.repeating && self.at_breakpoint() {
                     return Ok(watching.suspend(Suspension::Breakpoint));
                 }
+                self.repeating = false;
                 watching.budget -= 1;
             }
             self.advance(module, vm)?;
             if DEBUG {
                 watching.stepping_off = false;
-                if watching.watched {
+                if watching.watched && !matches!(vm.thread_op, Some(ThreadOp::AwaitCctor { .. })) {
                     watching.watched = false;
                     watching.stepped = true;
                 }
@@ -4034,14 +4543,23 @@ impl Session {
     /// The number of frames on the call stack (0 once finished).
     #[must_use]
     pub fn depth(&self) -> usize {
-        self.frames.len()
+        self.begun_frames().len()
+    }
+
+    /// The call stack as a debugger shows it: without a method on top that waits for the static constructor of its class,
+    /// which another thread runs. The thread is still at the call.
+    fn begun_frames(&self) -> &[Frame] {
+        match self.frames.split_last() {
+            Some((_, callers)) if self.starting && !callers.is_empty() => callers,
+            _ => &self.frames,
+        }
     }
 
     /// A view of frame `index`, with 0 the outermost (entry) frame and the last
     /// the innermost (currently executing).
     #[must_use]
     pub fn frame(&self, index: usize) -> Option<FrameView<'_>> {
-        let frame = self.frames.get(index)?;
+        let frame = self.begun_frames().get(index)?;
         Some(FrameView {
             method: frame.method,
             ip: frame.ip as u32,
@@ -4097,7 +4615,7 @@ impl Session {
     /// [`Stop`] reports, exposed on its own so a driver can read "where am I" without a step.
     #[must_use]
     pub fn location(&self) -> Option<CodeLocation> {
-        self.frames.last().map(|frame| CodeLocation {
+        self.begun_frames().last().map(|frame| CodeLocation {
             method: frame.method,
             instruction: frame.ip as u32,
         })
@@ -4109,7 +4627,7 @@ impl Session {
     /// distinctly from the other arguments.
     #[must_use]
     pub fn this(&self, module: &Module) -> Option<Value> {
-        let frame = self.frames.last()?;
+        let frame = self.begun_frames().last()?;
         module
             .arg_name(frame.method, 0)
             .filter(|name| *name == "this")
@@ -4404,6 +4922,9 @@ impl Session {
             Flow::Next => Ok(Status::Running),
             Flow::Return(value) => {
                 let mut returned = frames.pop();
+                if !vm.running_cctors.0.is_empty() && let Some(frame) = &returned {
+                    vm.note_call_ended(frame.method);
+                }
                 if let Some(chain) = returned.as_mut().and_then(|f| f.multicast.take()) {
                     if let Some(finished) = returned {
                         vm.frame_pool.retire(finished);
@@ -4437,6 +4958,7 @@ impl Session {
             }
             Flow::Jmp(target) => {
                 let mut replaced = frames.pop().ok_or(Trap::StackUnderflow)?;
+                vm.note_call_ended(replaced.method);
                 let args = core::mem::take(&mut replaced.args);
                 vm.frame_pool.retire(replaced);
                 let frame = new_frame(vm, module, target, args)?;
@@ -4447,12 +4969,20 @@ impl Session {
                     if frames.len() >= MAX_CALL_DEPTH {
                         return Err(Trap::CallStackOverflow);
                     }
-                    let frame = new_frame(vm, module, method, args)?;
+                    #[cfg(feature = "bcl")]
+                    let args = task_callbacks::limit_nesting(frames, module, vm, method, args);
+                    let frame = prepared_frame(vm, module, method, args);
                     enter_managed(frames, module, vm, frame)
                 }
                 Some(MethodKind::Intrinsic(func)) => match call_intrinsic(frames, module, vm, method, func, args)? {
                     Called::Returned => Ok(Status::Running),
-                    Called::Raised(status) => Ok(status),
+                    Called::Transferred(status) => {
+                        #[cfg(feature = "runtime-async")]
+                        if let Status::Done(value) = &status {
+                            *result = Some(value.clone());
+                        }
+                        Ok(status)
+                    }
                 },
                 None => Err(Trap::NoSuchMethod(method)),
             },
@@ -4465,7 +4995,7 @@ impl Session {
                 if frames.len() >= MAX_CALL_DEPTH {
                     return Err(Trap::CallStackOverflow);
                 }
-                let mut frame = new_frame(vm, module, method, args)?;
+                let mut frame = prepared_frame(vm, module, method, args);
                 frame.varargs = Some(VarargFrame {
                     start: vararg_start,
                     types: var_types,
@@ -4482,7 +5012,7 @@ impl Session {
                     full_args.push(Value::Object(object));
                     full_args.append(&mut args);
                     vm.frame_pool.give_values(args);
-                    let mut frame = new_frame(vm, module, ctor, full_args)?;
+                    let mut frame = prepared_frame(vm, module, ctor, full_args);
                     frame.new_object = Some(object);
                     enter_managed(frames, module, vm, frame)
                 }
@@ -4524,7 +5054,7 @@ impl Session {
                     full_args.push(Value::ByRef(location.clone()));
                     full_args.append(&mut args);
                     vm.frame_pool.give_values(args);
-                    let mut frame = new_frame(vm, module, ctor, full_args)?;
+                    let mut frame = prepared_frame(vm, module, ctor, full_args);
                     frame.new_value = Some(location);
                     enter_managed(frames, module, vm, frame)
                 }
@@ -4569,15 +5099,15 @@ impl Session {
                 #[cfg(not(feature = "exceptions"))]
                 Err(trap) => Err(trap),
             },
-            Flow::EnsureCctor(cctor) => {
+            Flow::EnsureCctor(pending) => {
                 if let Some(top) = frames.last_mut() {
                     top.ip = instruction_ip;
                 }
-                if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(Trap::CallStackOverflow);
+                match pending {
+                    PendingCctor::Run(cctor) => push_cctor(frames, module, vm, cctor)?,
+                    PendingCctor::Await(cctor) => vm.thread_op = Some(ThreadOp::AwaitCctor { cctor, entering: false }),
+                    PendingCctor::None | PendingCctor::Failed(_) | PendingCctor::NoMemory => {}
                 }
-                let frame = new_frame(vm, module, cctor, Vec::new())?;
-                push_frame(frames, frame);
                 Ok(Status::Running)
             }
             Flow::RetryAfterCollection => {
@@ -4627,12 +5157,13 @@ impl Session {
                     && array_element_index(vm, array, index, byte_offset).is_none()
                 {
                     return Err(Trap::Unsupported(Opcode::Ldfld));
-                } else if moved_off_a_whole_value(vm, &location)
-                    && !matches!(read_location_value(frames, vm, location.clone()), Some(Value::Struct(_)))
-                {
-                    return Err(Trap::Unsupported(Opcode::Ldfld));
                 } else {
-                    read_field_at(frames, vm, location, slot)
+                    let fields = struct_fields_at(frames, vm, &location);
+                    if fields.is_none() && moved_off_a_whole_value(vm, &location) {
+                        return Err(Trap::Unsupported(Opcode::Ldfld));
+                    }
+                    // An unwritten local still holds the zero from initlocals.
+                    fields.and_then(|values| values.get(slot as usize)).cloned().unwrap_or(Value::Int32(0))
                 };
                 frames
                     .get_mut(current)
@@ -4779,9 +5310,9 @@ impl Session {
 enum Called {
     /// It returned, and what it returned, if anything, is on the top frame's evaluation stack.
     Returned,
-    /// It raised an exception, which has gone to the frame that handles it.
+    /// An exception or suspension transferred control to another frame.
     #[cfg_attr(not(feature = "exceptions"), allow(dead_code))]
-    Raised(Status),
+    Transferred(Status),
 }
 
 /// Calls `method`, which the runtime implements itself as `func`, with `args`. It gets no frame: what it
@@ -4798,7 +5329,13 @@ fn call_intrinsic(
         vm.frame_pool.give_values(args);
         return finish_intrinsic(frames, module, vm, method, Err(trap));
     }
-    if reads_a_native_int(module, method) {
+    #[cfg(feature = "bcl")]
+    let intrinsic = module.intrinsic_id(method);
+    #[cfg(feature = "bcl")]
+    let reads_a_native_int = intrinsic == Some(intrinsic_ids::INTPTR_TO_RAW_VALUE);
+    #[cfg(not(feature = "bcl"))]
+    let reads_a_native_int = false;
+    if reads_a_native_int {
         // An `IntPtr` can hold a pointer no instruction converted ([`pop_address`]), and its number is the
         // pointer's image. The argument is the value itself, so nothing is read through it.
         if let Some(Value::ByRef(location)) = args.first()
@@ -4808,7 +5345,7 @@ fn call_intrinsic(
         }
     } else {
         #[cfg(feature = "bcl")]
-        if module.intrinsic_id(method) == Some(intrinsic_ids::INTERLOCKED_COMPARE_EXCHANGE) {
+        if intrinsic == Some(intrinsic_ids::INTERLOCKED_COMPARE_EXCHANGE) {
             let original = compare_exchange(frames, vm, &args)?;
             vm.frame_pool.give_values(args);
             frames.last_mut().ok_or(Trap::CallStackOverflow)?.stack.push(original);
@@ -4816,6 +5353,12 @@ fn call_intrinsic(
         }
         read_builtin_receiver(frames, vm, module, method, &mut args)?;
         deref_byref_args_in_place(frames, vm, &mut args)?;
+    }
+    #[cfg(feature = "runtime-async")]
+    if let Some(id @ (runtime_async::SUSPEND | runtime_async::RESUME)) = intrinsic {
+        let outcome = runtime_async::transfer(frames, module, vm, id, &args);
+        vm.frame_pool.give_values(args);
+        return outcome.map(Called::Transferred);
     }
     #[cfg(feature = "gc")]
     vm.park_frames(core::mem::take(frames));
@@ -4869,7 +5412,7 @@ fn finish_intrinsic(
             match catchable_fault(&trap, module, vm, frames.last().map(|frame| frame.method)) {
                 Some(exception) => {
                     vm.note_unhandled(exception);
-                    raise(frames, module, vm, exception).map(Called::Raised)
+                    raise(frames, module, vm, exception).map(Called::Transferred)
                 }
                 None => Err(trap),
             }
@@ -4907,7 +5450,7 @@ fn call_bound_methods(frames: &mut Vec<Frame>, module: &Module, vm: &mut Vm, cha
             let waiting = waiting_frame(vm, method, (invocations, params));
             push_frame(frames, waiting);
         }
-        if let Called::Raised(status) = call_intrinsic(frames, module, vm, method, func, args)? {
+        if let Called::Transferred(status) = call_intrinsic(frames, module, vm, method, func, args)? {
             return Ok(status);
         }
         if last || vm.has_thread_op() {
@@ -5132,16 +5675,39 @@ fn moved_off_a_whole_value(vm: &Vm, location: &Location) -> bool {
     }
 }
 
-/// Reads field `slot` of the value-type instance at `location` (zero if the slot has
-/// not been materialized into a struct yet -- an `init_locals` zero).
-fn read_field_at(frames: &[Frame], vm: &Vm, location: Location, slot: u32) -> Value {
-    match read_location_value(frames, vm, location) {
-        Some(Value::Struct(fields)) => fields
-            .get(slot as usize)
-            .cloned()
-            .unwrap_or(Value::Int32(0)),
-        _ => Value::Int32(0),
-    }
+/// `ldfld` copies the selected field (ECMA-335 6th ed III.4.10). Borrow the enclosing
+/// values so reading a reference, such as an awaiter's task, needs no heap space.
+fn struct_fields_at<'a>(frames: &'a [Frame], vm: &'a Vm, location: &Location) -> Option<&'a [Value]> {
+    use crate::object::{ArrayStorage, Object};
+
+    let value = match *location {
+        Location::Local { frame, slot } | Location::LocalBytes { frame, slot, byte_offset: 0 } => {
+            frames.get(frame)?.locals.get(slot)?
+        }
+        Location::Arg { frame, slot } | Location::ArgBytes { frame, slot, byte_offset: 0 } => {
+            frames.get(frame)?.args.get(slot)?
+        }
+        Location::Static { slot } | Location::StaticBytes { slot, byte_offset: 0 } => vm.statics.get(slot)?,
+        Location::Nested { ref base, slot } => struct_fields_at(frames, vm, base)?.get(slot as usize)?,
+        Location::Field { object, slot } => {
+            let Object::Instance { fields, .. } = vm.heap().get(object)? else { return None };
+            fields.get(slot as usize)?
+        }
+        Location::Boxed { object } => {
+            let Object::Boxed { value, .. } = vm.heap().get(object)? else { return None };
+            value
+        }
+        Location::Element { array, index, byte_offset } => {
+            let index = array_element_index(vm, array, index, byte_offset)?;
+            let (Object::Array { store, .. } | Object::MdArray { store, .. }) = vm.heap().get(array)? else {
+                return None;
+            };
+            let ArrayStorage::Values(values) = store else { return None };
+            values.get(index)?
+        }
+        _ => return None,
+    };
+    if let Value::Struct(fields) = value { Some(fields) } else { None }
 }
 
 fn stack_field_address(
@@ -6317,6 +6883,18 @@ fn load_from_object_fields(vm: &Vm, module: &Module, location: &Location, reques
     if !object_reach(module, &pointer, width) {
         return Err(Trap::Unsupported(requested));
     }
+    // A direct field holds the whole scalar. Read it without copying the
+    // surrounding object or building a byte range (ECMA-335 III.3.42).
+    if matches!(location, Location::Field { .. } | Location::Static { .. }) {
+        if pointer.at == crate::module::FieldStorage::Reference {
+            return Ok(None);
+        }
+        if let Some((_, store)) = stack_field_opcodes(pointer.at) {
+            let value = read_byref(&[], vm, location.clone(), requested)?;
+            let Ok(raw) = stack_stored_bytes(store, value) else { return Ok(None) };
+            return stack_loaded_value_at(opcode, raw, native).map(Some);
+        }
+    }
     let Some(bytes) = object_bytes(module, vm, &pointer, width) else {
         return Ok(None);
     };
@@ -6346,6 +6924,16 @@ fn store_into_object_fields(vm: &mut Vm, module: &Module, location: &Location, r
     let Ok(stored) = stack_stored_bytes(opcode, value.clone()) else {
         return Ok(false);
     };
+    // A full-width scalar store replaces exactly one slot. Decode it at
+    // the field's declared type, including its sign (ECMA-335 III.3.62).
+    if matches!(location, Location::Field { .. } | Location::Static { .. })
+        && field_width(module, pointer.at) == Some(width)
+        && let Some((load, _)) = stack_field_opcodes(pointer.at)
+    {
+        let replacement = stack_loaded_value(load, stored).map_err(|_| Trap::Unsupported(requested))?;
+        write_location_value(&mut [], vm, location.clone(), replacement)?;
+        return Ok(true);
+    }
     match write_object_bytes(module, vm, &pointer, &stored[..width]) {
         Some(()) => Ok(true),
         None if pointer.region.is_some() => Err(Trap::Unsupported(requested)),
@@ -7228,18 +7816,6 @@ fn compare_exchange(frames: &mut [Frame], vm: &mut Vm, args: &[Value]) -> Result
     Ok(original)
 }
 
-/// Whether `method` is the class library's bridge from an `IntPtr` or a `UIntPtr` to its number, which takes
-/// the value and not a pointer to it. Always `false` without the `bcl` intrinsics.
-#[cfg(feature = "bcl")]
-fn reads_a_native_int(module: &Module, method: MethodId) -> bool {
-    module.intrinsic_id(method) == Some(intrinsic_ids::INTPTR_TO_RAW_VALUE)
-}
-
-#[cfg(not(feature = "bcl"))]
-fn reads_a_native_int(_module: &Module, _method: MethodId) -> bool {
-    false
-}
-
 /// Which String char*-constructor `method` is bound to, if either: `Some(false)` for the
 /// terminator-scanning `String(char*)`, `Some(true)` for `String(char*, int, int)`. The
 /// two intrinsics are identity anchors -- the loader binds them so `newobj` resolves, and
@@ -7520,6 +8096,10 @@ fn pinvoke_call(
 /// Enter a managed call only if its type can be initialized (ECMA-335 II.10.5.3.1).
 /// An earlier failure belongs at the caller's instruction. No part of the new
 /// method, including its handlers, runs in that case.
+///
+/// Where another thread still runs the type's `.cctor`, a method that begins only when it has ended
+/// ([`Module::initializes_class`]) stays on top, and is entered again behind the wait
+/// ([`Session::enter_top_method`]).
 fn enter_managed(
     frames: &mut Vec<Frame>,
     module: &Module,
@@ -7529,14 +8109,21 @@ fn enter_managed(
     let method = frame.method;
     push_frame(frames, frame);
     match push_pending_cctor(frames, module, vm, method) {
-        Ok(()) => Ok(Status::Running),
+        Ok(running) => {
+            if let Some(cctor) = running && module.initializes_class(method) {
+                vm.thread_op = Some(ThreadOp::AwaitCctor { cctor, entering: true });
+            }
+            Ok(Status::Running)
+        }
         #[cfg(feature = "exceptions")]
-        Err(Trap::TypeInitializationFailed(id)) => {
+        Err(trap) => {
             drop_top_frame(frames, vm);
-            let exception = vm.cctor_failure(id).ok_or(Trap::TypeInitializationFailed(id))?;
+            let caller = frames.last().map(|frame| frame.method);
+            let Some(exception) = catchable_fault(&trap, module, vm, caller) else { return Err(trap) };
             vm.note_unhandled(exception);
             raise(frames, module, vm, exception)
         }
+        #[cfg(not(feature = "exceptions"))]
         Err(trap) => Err(trap),
     }
 }
@@ -7544,19 +8131,26 @@ fn enter_managed(
 /// Pushes the not-yet-run `.cctor` frame of `method`'s declaring type, if any, on top of
 /// the just-pushed callee frame -- the initializer runs to completion first, returns
 /// void, and the callee proceeds (II.10.5.3: first method entry triggers initialization).
+/// Answers the `.cctor` where another thread runs it.
 fn push_pending_cctor(
     frames: &mut Vec<Frame>,
     module: &Module,
     vm: &mut Vm,
     method: MethodId,
-) -> Result<(), Trap> {
+) -> Result<Option<MethodId>, Trap> {
     let Some(type_id) = module.method_type(method) else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(cctor) = vm.take_pending_cctor(module, type_id)
-                    .map_err(Trap::TypeInitializationFailed)? else {
-        return Ok(());
-    };
+    match vm.take_pending_cctor(module, type_id) {
+        PendingCctor::None => Ok(None),
+        PendingCctor::Run(cctor) => push_cctor(frames, module, vm, cctor).map(|()| None),
+        PendingCctor::Await(cctor) => Ok(Some(cctor)),
+        fault => fault.or_fault().map(|_| None),
+    }
+}
+
+/// Pushes the frame of `cctor`, which [`Vm::take_pending_cctor`] answered.
+fn push_cctor(frames: &mut Vec<Frame>, module: &Module, vm: &mut Vm, cctor: MethodId) -> Result<(), Trap> {
     if frames.len() >= MAX_CALL_DEPTH {
         return Err(Trap::CallStackOverflow);
     }
@@ -7572,7 +8166,8 @@ fn push_pending_cctor(
 /// The caller's `frames` are parked for the run, and the call's `args`, which the call has
 /// already taken off the caller's stack, go back onto it until the run ends: a collection inside
 /// the constructor marks and relocates both, and `args` come back holding the new positions.
-/// Nothing is parked when no constructor runs.
+/// Nothing is parked when no constructor runs, and nobody waits for one that another thread runs: none of
+/// the runtime's own methods reads a static field of its class.
 fn run_pending_cctor_nested(
     module: &Module,
     vm: &mut Vm,
@@ -7583,8 +8178,7 @@ fn run_pending_cctor_nested(
     let Some(type_id) = module.method_type(method) else {
         return Ok(());
     };
-    let Some(cctor) = vm.take_pending_cctor(module, type_id)
-                    .map_err(Trap::TypeInitializationFailed)? else {
+    let PendingCctor::Run(cctor) = vm.take_pending_cctor(module, type_id).or_fault()? else {
         return Ok(());
     };
     #[cfg(feature = "gc")]
@@ -7598,7 +8192,7 @@ fn run_pending_cctor_nested(
     }
     #[cfg(not(feature = "gc"))]
     let _ = (frames, args);
-    let ran = Session::new(module, cctor, Vec::new()).and_then(|mut session| session.run(module, vm));
+    let ran = new_frame(vm, module, cctor, Vec::new()).and_then(|entry| Session::with_entry(entry).run(module, vm));
     #[cfg(feature = "gc")]
     {
         *frames = vm.unpark_frames();
@@ -7616,13 +8210,18 @@ fn run_pending_cctor_nested(
     ran.map(|_| ())
 }
 
+/// The instruction reserves the shell before it transfers the arguments.
+fn prepared_frame(vm: &mut Vm, module: &Module, id: MethodId, args: Vec<Value>) -> Frame {
+    let mut frame = vm.frame_pool.revive(id, MethodContext::of(module, id), args);
+    declare_frame(&mut frame, module, id);
+    frame
+}
+
 fn new_frame(vm: &mut Vm, module: &Module, id: MethodId, args: Vec<Value>) -> Result<Frame, Trap> {
     match module.method_kind(id) {
         Some(MethodKind::Managed) => {
-            let mut frame = vm.frame_pool.revive(id, MethodContext::of(module, id), args);
-            frame.prepare_for_handlers(eh_clause_count(module, id));
-            declare_frame(&mut frame, module, id);
-            Ok(frame)
+            vm.frame_pool.prepare_call(module, id)?;
+            Ok(prepared_frame(vm, module, id, args))
         }
         _ => Err(Trap::NoSuchMethod(id)),
     }
@@ -7634,7 +8233,13 @@ fn new_frame_cold(module: &Module, id: MethodId, args: Vec<Value>) -> Result<Fra
     match module.method_kind(id) {
         Some(MethodKind::Managed) => {
             let mut frame = Frame::new(id, MethodContext::of(module, id), args);
-            frame.prepare_for_handlers(eh_clause_count(module, id));
+            if let Some((_, locals)) = module.method_slot_kinds(id) {
+                frame.reserve_locals(locals.len())?;
+            }
+            if !reserve_room(&mut frame.stack, FIRST_PUSHES) {
+                return Err(Trap::OutOfMemory);
+            }
+            frame.prepare_for_handlers(module, id, eh_clause_count(module, id))?;
             declare_frame(&mut frame, module, id);
             Ok(frame)
         }
@@ -7651,6 +8256,10 @@ const OUTPUT_HEADROOM: usize = 256;
 fn reserve_room<T>(buffer: &mut Vec<T>, more: usize) -> bool {
     buffer.capacity() - buffer.len() >= more || buffer.try_reserve(more).is_ok() || buffer.try_reserve_exact(more).is_ok()
 }
+
+/// The values that a frame has room for on its evaluation stack from the start. Its first push takes that much anyway, and
+/// a push cannot be refused memory. The call that makes the frame can.
+const FIRST_PUSHES: usize = 4;
 
 /// The entries an exception side table keeps free past its last one, where the memory for them can be
 /// had ([`keep_headroom`]).
@@ -7698,6 +8307,12 @@ fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
     }
 }
 
+/// Select the virtual target without removing the receiver (ECMA-335 III.4.2).
+fn call_receiver(frame: &Frame, count: u16) -> Result<&Value, Trap> {
+    let at = frame.stack.len().checked_sub(usize::from(count)).ok_or(Trap::StackUnderflow)?;
+    frame.stack.get(at).ok_or(Trap::StackUnderflow)
+}
+
 /// [`Frame::take_args`] into a POOLED buffer: the top `count` stack values move (in
 /// declaration order) into a recycled `Vec`, so a warm call site allocates nothing.
 fn take_args_pooled(frame: &mut Frame, vm: &mut Vm, count: u16) -> Result<Vec<Value>, Trap> {
@@ -7707,6 +8322,12 @@ fn take_args_pooled(frame: &mut Frame, vm: &mut Vm, count: u16) -> Result<Vec<Va
         .checked_sub(count as usize)
         .ok_or(Trap::StackUnderflow)?;
     let mut args = vm.frame_pool.take_values();
+    // The operands still belong to the caller if it cannot pass them
+    // to the new method state (ECMA-335 I.12.4.1).
+    if !reserve_room(&mut args, usize::from(count)) && !vm.frame_pool.find_values(&mut args, usize::from(count)) {
+        vm.frame_pool.give_values(args);
+        return Err(Trap::OutOfMemory);
+    }
     args.extend(frame.stack.drain(split..));
     Ok(args)
 }
@@ -7757,7 +8378,7 @@ struct Handlers<'m> {
 
 impl<'m> Handlers<'m> {
     fn iter(self) -> impl Iterator<Item = EhClause> + 'm {
-        (0..eh_clause_count(self.module, self.method)).filter_map(move |index| eh_clause(self.module, self.method, index))
+        (0..eh_clause_count(self.module, self.method)).filter_map(move |index| self.module.method_eh_clause(self.method, index))
     }
 }
 
@@ -7770,16 +8391,6 @@ fn eh_clause_count(module: &Module, id: MethodId) -> usize {
 #[cfg(feature = "code-in-place")]
 fn eh_clause_count(module: &Module, id: MethodId) -> usize {
     module.method_eh_count(id)
-}
-
-/// Exception clause `index` of a managed method.
-#[cfg(not(feature = "code-in-place"))]
-fn eh_clause(module: &Module, id: MethodId, index: usize) -> Option<EhClause> {
-    module.method_body(id)?.handlers.get(index).cloned()
-}
-#[cfg(feature = "code-in-place")]
-fn eh_clause(module: &Module, id: MethodId, index: usize) -> Option<EhClause> {
-    module.method_eh_clause(id, index)
 }
 
 /// A reserved type id for objects whose type is external to this module: a runtime-fault
@@ -7919,7 +8530,7 @@ fn poison_failed_type(
     let type_handle = chain.first().and_then(|leaf| module.type_handle_by_name(leaf));
     vm.set_exception_identity(wrapper, FaultIdentity { chain, type_handle, raised_in: None });
     vm.set_exception_inner(wrapper, exception);
-    vm.note_cctor_failed(type_id, wrapper);
+    vm.note_cctor_failed(type_id, method, wrapper);
     wrapper
 }
 
@@ -8020,13 +8631,13 @@ fn search_handlers(
         }
         let method = frame.method;
         for index in from..eh_clause_count(module, method) {
-            let Some(clause) = eh_clause(module, method, index) else { continue };
+            let Some(clause) = module.method_eh_clause(method, index) else { continue };
             if !covers(clause.try_range, frame.fault_ip) {
                 continue;
             }
             match clause.kind {
                 EhKind::Catch(token) => {
-                    if catch_matches(module, frame.context.asm, vm, token, exception) {
+                    if catch_matches(module, frame.context.asm, vm, token, exception)? {
                         let target = UnwindTarget { depth, then: AfterUnwind::Enter(index) };
                         return unwind_to(frames, module, vm, exception, target);
                     }
@@ -8106,7 +8717,7 @@ fn unwind_to(
         AfterUnwind::Raise => return raise(frames, module, vm, exception),
     };
     let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
-    let clause = eh_clause(module, frame.method, index).ok_or(Trap::StackUnderflow)?;
+    let clause = module.method_eh_clause(frame.method, index).ok_or(Trap::StackUnderflow)?;
     let handler = clause.handler_range.start as usize;
     let handlers = Handlers { module, method: frame.method };
     frame.stack.clear();
@@ -8141,22 +8752,21 @@ fn begin_finallys(
     frames: &mut Vec<Frame>,
     module: &Module,
     vm: &mut Vm,
-    mut finallys: Vec<InstructionRange>,
+    mut finallys: Cleanups,
     then: AfterFinally,
 ) -> Result<Status, Trap> {
-    match finallys.pop() {
-        Some(next) => {
-            let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
-            frame.ip = next.start as usize;
-            frame.pending.push(PendingFinally {
-                running: next,
-                finallys,
-                then,
-            });
-            Ok(Status::Running)
-        }
-        None => complete_finally(frames, module, vm, then),
+    if finallys.is_empty() {
+        return complete_finally(frames, module, vm, then);
     }
+    let frame = frames.last_mut().ok_or(Trap::StackUnderflow)?;
+    let next = finallys.pop(Handlers { module, method: frame.method }).ok_or(Trap::StackUnderflow)?;
+    frame.ip = next.start as usize;
+    frame.pending.push(PendingFinally {
+        running: next,
+        finallys,
+        then,
+    });
+    Ok(Status::Running)
 }
 
 /// Ends the frame's pending `finally` chains that an exception leaves by being caught at `handler`:
@@ -8212,91 +8822,23 @@ fn covers(range: InstructionRange, ip: usize) -> bool {
     (range.start as usize) <= ip && ip < (range.end as usize)
 }
 
-/// The finally handlers a `leave` from `from_ip` to `target` exits: those whose try
-/// covers `from_ip` but not `target`. Ordered so `pop` yields innermost first.
-fn finallys_exited(handlers: Handlers<'_>, from_ip: usize, target: usize) -> Vec<InstructionRange> {
-    finally_handlers(handlers, false, &|clause| {
-        covers(clause.try_range, from_ip) && !covers(clause.try_range, target)
-    })
-}
-
-/// The finally handlers in this frame covering `fault_ip` (run as the frame unwinds
-/// when it has no matching catch).
-fn finallys_covering(handlers: Handlers<'_>, fault_ip: usize) -> Vec<InstructionRange> {
-    finally_handlers(handlers, true, &|clause| covers(clause.try_range, fault_ip))
-}
-
-/// The finally handlers nested between `fault_ip` and a catch -- covering the fault
-/// and lying within the catch's try region -- run before entering the catch.
-fn finallys_inside(
-    handlers: Handlers<'_>,
-    fault_ip: usize,
-    catch_try: InstructionRange,
-) -> Vec<InstructionRange> {
-    finally_handlers(handlers, true, &|clause| {
-        covers(clause.try_range, fault_ip)
-            && clause.try_range.start >= catch_try.start
-            && clause.try_range.end <= catch_try.end
-    })
-}
-
-/// The handler ranges of the finally clauses -- and, when `include_fault` (an exception
-/// unwind, not a `leave`), the fault clauses -- kept by `keep`, ordered outermost-first so
-/// that `pop` runs them innermost-first. A fault handler runs like a finally during unwind
-/// and ends with `endfault` (the same opcode as `endfinally`).
-///
-/// `keep` is a `dyn` so this is compiled once. Taken as a generic, each of its three callers got
-/// a copy of its own, and every copy carried a copy of the sort below.
-fn finally_handlers(
-    handlers: Handlers<'_>,
-    include_fault: bool,
-    keep: &dyn Fn(&EhClause) -> bool,
-) -> Vec<InstructionRange> {
-    let mut clauses: Vec<EhClause> = handlers
-        .iter()
-        .filter(|clause| {
-            let runs = matches!(clause.kind, EhKind::Finally)
-                || (include_fault && matches!(clause.kind, EhKind::Fault));
-            runs && keep(clause)
-        })
-        .collect();
-    // When nested try regions start together, the longer one is outermost.
-    clauses.sort_by_key(|clause| {
-        (clause.try_range.start, core::cmp::Reverse(clause.try_range.end))
-    });
-    clauses
-        .into_iter()
-        .map(|clause| clause.handler_range)
-        .collect()
-}
-
-/// Whether a `catch` of `type_token` catches `exception` -- a TYPE test: the catch matches
-/// only when the thrown exception's runtime type IS-A the catch's declared type. It compares
-/// the catch type's exception TAG against the thrown exception's base-chain tag VECTOR
-/// (`exception::tag_is_subtype`, the membership the AOT tag contract relies on): a managed
-/// exception's vector is its live base chain ([`Module::exception_base_chain`]); a runtime-fault
-/// exception's types were recorded when the fault was raised ([`Vm::exception_chain`]).
-///
-/// Two cases stay catch-all (matching any in-flight exception), exactly as before: a typeless
-/// `catch {}` whose clause carries no catch-type tag, and an exception whose runtime type cannot
-/// be identified (no base-chain vector -- e.g. a legacy intrinsic-seam `new Exception()` with no
-/// live type), which there is no way to discriminate by type.
+/// Match the catch type against the exception's base types. Every typed
+/// clause carries a class token (ECMA-335 II.25.4.6). Even a C# `catch {}`
+/// names System.Object, so an unbound token is an error.
 fn catch_matches(
     module: &Module,
     asm: u8,
     vm: &Vm,
     type_token: Token,
     exception: ObjectRef,
-) -> bool {
+) -> Result<bool, Trap> {
     #[cfg(feature = "exceptions")]
     {
-        let Some(catch_tag) = module.catch_type_tag(asm, type_token) else {
-            return true;
-        };
+        let catch_tag = module.catch_type_tag(asm, type_token).ok_or(Trap::UnresolvedCatch(type_token))?;
         if crate::exception::is_universal_catch(catch_tag) {
-            return true;
+            return Ok(true);
         }
-        match vm.heap().type_of(exception) {
+        Ok(match vm.heap().type_of(exception) {
             Some(EXTERNAL_TYPE_ID) | None => vm
                 .exception_chain(exception)
                 .is_none_or(|chain| crate::exception::tag_names_one_of(catch_tag, chain)),
@@ -8304,12 +8846,12 @@ fn catch_matches(
                 let chain = module.exception_base_chain(type_id);
                 chain.is_empty() || crate::exception::tag_is_subtype(catch_tag, &chain)
             }
-        }
+        })
     }
     #[cfg(not(feature = "exceptions"))]
     {
         let _ = (module, asm, vm, type_token, exception);
-        true
+        Ok(true)
     }
 }
 
@@ -8455,6 +8997,14 @@ fn refused_allocation(vm: &mut Vm) -> Result<Flow, Trap> {
     }
     vm.heap_mut().open_reserved_slots();
     Err(Trap::OutOfMemory)
+}
+
+/// What the running thread does before it uses the static field in storage slot `slot`.
+fn pending_cctor_of_static(vm: &mut Vm, module: &Module, slot: usize) -> PendingCctor {
+    match module.type_of_static_slot(slot) {
+        Some(type_id) => vm.take_pending_cctor(module, type_id),
+        None => PendingCctor::None,
+    }
 }
 
 fn step(
@@ -8804,6 +9354,7 @@ fn step(
                 }
                 return Err(unresolved_call(module, asm, token));
             };
+            vm.frame_pool.prepare_call(module, method)?;
             if let Some(site) = module.vararg_site(asm, token) {
                 let total = site.total_args;
                 let vararg_start = site.vararg_start;
@@ -8827,17 +9378,32 @@ fn step(
             let module = module.ok_or(Trap::Unsupported(Opcode::Callvirt))?;
             let token = token_operand(instruction)?;
             if let Some(param_count) = module.delegate_invoke(asm, token) {
-                let args = take_args_pooled(frame, vm, param_count + 1)?;
-                let delegate = object_ref(
-                    args.first().ok_or(Trap::StackUnderflow)?.clone(),
-                    Opcode::Callvirt,
-                )?;
-                let params = args.get(1..).unwrap_or_default();
+                let count = param_count.checked_add(1).ok_or(Trap::StackUnderflow)?;
+                let delegate = object_ref(call_receiver(frame, count)?.clone(), Opcode::Callvirt)?;
                 let mut called = delegate;
                 while let Some((&Value::Object(inner), INVOKE_OF_TARGET)) = vm.heap().delegate_method(called) {
                     called = inner;
                 }
+                if let Some((target, method)) = vm.heap.delegate_method(called) {
+                    vm.frame_pool.prepare_call(module, method)?;
+                    // A parameterless static method takes no part of the
+                    // delegate call's argument list (ECMA-335 II.14.6).
+                    // A null extension receiver still takes one slot.
+                    if param_count == 0 && matches!(target, Value::Null) && module.method_arg_count(method) == Some(0) {
+                        frame.stack.pop();
+                        return Ok(Flow::Call { method, args: Vec::new() });
+                    }
+                }
+                let mut args = take_args_pooled(frame, vm, count)?;
+                let params = args.get(1..).unwrap_or_default();
                 if let Some((target, method)) = vm.heap().delegate_method(called) {
+                    // A closed instance delegate can pass its argument buffer
+                    // straight on. A fault callback may run on a full heap
+                    // (ECMA-335 II.14.6). Boxed receivers need unboxing below.
+                    if matches!(target, Value::Object(_)) && !module.method_declares_value_type(method) {
+                        args[0] = target.clone();
+                        return Ok(Flow::Call { method, args });
+                    }
                     let bound_args = delegate_receiver_args(module, vm, method, target, params);
                     vm.frame_pool.give_values(args);
                     return Ok(Flow::Call { method, args: bound_args });
@@ -8864,35 +9430,26 @@ fn step(
                         .ok_or(Trap::NoSuchMethod(method))?
                 }
             };
-            let mut args = take_args_pooled(frame, vm, arg_count)?;
             let sig_key = target_info.map(|(key, _)| key);
             let constraint = frame.pending_constraint.take();
+            let receiver = call_receiver(frame, arg_count)?;
             // ECMA-335 III.2.1: a reference-type constraint dereferences `this` before
             // callvirt, including its null check and dispatch on the object's runtime type.
             // Only value-type constraints keep the managed pointer and constraint dispatch.
-            let constraint = match constraint {
+            let (constraint, dereferenced) = match constraint {
                 Some(token) if is_value_type_operand(module, asm, token) == Some(false) => {
-                    let receiver = args.first_mut().ok_or(Trap::StackUnderflow)?;
                     let Value::ByRef(location) = receiver else {
                         return Err(Trap::TypeMismatch(Opcode::Callvirt));
                     };
-                    *receiver = read_constrained_receiver(frame, frame_index, callers, vm, location)
+                    let value = read_constrained_receiver(frame, frame_index, callers, vm, location)
                         .ok_or(Trap::Unsupported(Opcode::Callvirt))?;
-                    None
+                    (None, Some(value))
                 }
-                other => other,
+                other => (other, None),
             };
-            // A value-type constraint's receiver is a pointer to a value of that type (ECMA-335 6th ed III.2.1),
-            // which names the struct of the type at its address, as a field access through it does: a struct
-            // starts where the struct holding it starts (II.10.1.2), and a pointer an integer gave back names the
-            // outermost value there.
-            if let (Some(token), Some(Value::ByRef(location))) = (constraint, args.first_mut()) {
-                let wanted = module.type_id_of(asm, token);
-                *location = struct_place_in(module, vm, frame.method, frame_index, callers, location.clone(), wanted);
-            }
             let runtime_type = match constraint {
                 Some(constraint) => module.type_id_of(asm, constraint),
-                None => match args.first().ok_or(Trap::StackUnderflow)? {
+                None => match dereferenced.as_ref().unwrap_or(receiver) {
                     Value::Object(this) => receiver_type_id(module, vm, *this),
                     Value::Null => return Err(Trap::NullReference),
                     Value::NativeInt(handle) => reflection_class_of(module, *handle as u64),
@@ -8904,6 +9461,17 @@ fn step(
             let method =
                 resolve_callvirt(module, static_method, sig_key, runtime_type, explicit_override)
                     .ok_or_else(|| unresolved_call(module, asm, token))?;
+            vm.frame_pool.prepare_call(module, method)?;
+            let mut args = take_args_pooled(frame, vm, arg_count)?;
+            if let Some(value) = dereferenced {
+                args[0] = value;
+            }
+            // A value-type constraint names the struct at the receiver's address,
+            // including one at the start of an outer struct (ECMA-335 III.2.1, II.10.1.2).
+            if let (Some(token), Some(Value::ByRef(location))) = (constraint, args.first_mut()) {
+                let wanted = module.type_id_of(asm, token);
+                *location = struct_place_in(module, vm, frame.method, frame_index, callers, location.clone(), wanted);
+            }
             #[cfg(feature = "bcl")]
             if let Some(constraint) = constraint {
                 if is_object_to_string(module, method) {
@@ -8973,10 +9541,12 @@ fn step(
 
         Opcode::Calli => {
             let module = module.ok_or(Trap::Unsupported(Opcode::Calli))?;
-            let pointer = function_pointer(frame.pop()?)?;
+            let pointer = function_pointer(frame.stack.last().ok_or(Trap::StackUnderflow)?.clone())?;
             let arg_count = module
                 .method_arg_count(pointer)
                 .ok_or(Trap::NoSuchMethod(pointer))?;
+            vm.frame_pool.prepare_call(module, pointer)?;
+            frame.pop()?;
             let args = take_args_pooled(frame, vm, arg_count)?;
             return Ok(Flow::Call {
                 method: pointer,
@@ -9175,6 +9745,7 @@ fn step(
                 .method_arg_count(ctor)
                 .ok_or(Trap::NoSuchMethod(ctor))?
                 .saturating_sub(1);
+            vm.frame_pool.prepare_call(module, ctor)?;
             let args = take_args_pooled(frame, vm, param_count)?;
             if module.is_value_type_ctor(asm, token) {
                 // A type with no instance fields is either a built-in value type, whose zero is the
@@ -9300,11 +9871,9 @@ fn step(
             let slot = module
                 .static_field_slot(asm, token)
                 .ok_or_else(|| unresolved_field(module, asm, token))?;
-            if let Some(type_id) = module.type_of_static_slot(slot) {
-                if let Some(cctor) = vm.take_pending_cctor(module, type_id)
-                    .map_err(Trap::TypeInitializationFailed)? {
-                    return Ok(Flow::EnsureCctor(cctor));
-                }
+            match pending_cctor_of_static(vm, module, slot) {
+                PendingCctor::None => {}
+                pending => return pending.or_fault().map(Flow::EnsureCctor),
             }
             if vm.statics_len() < module.static_field_count() {
                 vm.init_statics(&module.decode_static_defaults());
@@ -9322,12 +9891,8 @@ fn step(
             if !readonly {
                 if let (Some(module), Some(element)) = (module, vm.heap().array_element_type(array)) {
                     let token = token_operand(instruction)?;
-                    if element != 0 && !array_element_is(module, element, asm, token) {
-                        let held = classify_elem_handle(module, element);
-                        let wanted = classify_elem_handle(module, asm_key(asm, token.0));
-                        if !elem_compatible(module, &held, &wanted, ElemRule::Address) {
-                            return Err(Trap::ArrayTypeMismatch);
-                        }
+                    if !array_writable_as(module, element, asm_key(asm, token.0)) {
+                        return Err(Trap::ArrayTypeMismatch);
                     }
                 }
             }
@@ -9529,11 +10094,9 @@ fn step(
             let slot = module
                 .static_field_slot(asm, token)
                 .ok_or_else(|| unresolved_field(module, asm, token))?;
-            if let Some(type_id) = module.type_of_static_slot(slot) {
-                if let Some(cctor) = vm.take_pending_cctor(module, type_id)
-                    .map_err(Trap::TypeInitializationFailed)? {
-                    return Ok(Flow::EnsureCctor(cctor));
-                }
+            match pending_cctor_of_static(vm, module, slot) {
+                PendingCctor::None => {}
+                pending => return pending.or_fault().map(Flow::EnsureCctor),
             }
             if vm.statics_len() < module.static_field_count() {
                 vm.init_statics(&module.decode_static_defaults());
@@ -9547,11 +10110,9 @@ fn step(
             let slot = module
                 .static_field_slot(asm, token)
                 .ok_or_else(|| unresolved_field(module, asm, token))?;
-            if let Some(type_id) = module.type_of_static_slot(slot) {
-                if let Some(cctor) = vm.take_pending_cctor(module, type_id)
-                    .map_err(Trap::TypeInitializationFailed)? {
-                    return Ok(Flow::EnsureCctor(cctor));
-                }
+            match pending_cctor_of_static(vm, module, slot) {
+                PendingCctor::None => {}
+                pending => return pending.or_fault().map(Flow::EnsureCctor),
             }
             let value = frame.pop()?;
             let value = if depends_on_slot_kind(&value) { stored_at_storage(module.static_storage(slot), value) } else { value };
@@ -10013,17 +10574,35 @@ fn step(
 }
 
 impl Frame {
+    /// A cleared frame needs one slot per local before initialization
+    /// writes the declared zeros (ECMA-335 I.12.3.2.2, II.13.2).
+    fn reserve_locals(&mut self, count: usize) -> Result<(), Trap> {
+        if !reserve_room(&mut self.locals, count) {
+            return Err(Trap::OutOfMemory);
+        }
+        Ok(())
+    }
+
     /// Sizes the frame for its method's `clauses` exception clauses when it is set up, so that a
     /// CATCH only writes: an entry per handler in [`Frame::caught_exceptions`], and room on the
     /// evaluation stack for the exception the handler starts with. A catch is where a program
     /// meets an `OutOfMemoryException`, raised at the object budget with only the headroom below
     /// capacity left, so it must need no memory of its own. A method with no clauses is untouched,
     /// and a pooled shell that already has the room is not grown.
-    fn prepare_for_handlers(&mut self, clauses: usize) {
+    fn prepare_for_handlers(&mut self, module: &Module, method: MethodId, clauses: usize) -> Result<(), Trap> {
         if clauses > 0 {
-            self.caught_exceptions.reserve(clauses);
-            self.stack.reserve(1);
+            if !reserve_room(&mut self.caught_exceptions, clauses) || !reserve_room(&mut self.stack, 1) {
+                return Err(Trap::OutOfMemory);
+            }
+            // A nested cleanup can itself leave a protected region. Give each
+            // possible chain its slot before a throw (ECMA-335 I.12.4.2.5).
+            if self.pending.capacity() < clauses {
+                let handlers = Handlers { module, method };
+                let count = handlers.iter().filter(|c| matches!(c.kind, EhKind::Finally | EhKind::Fault)).count();
+                self.pending.try_reserve_exact(count).map_err(|_| Trap::OutOfMemory)?;
+            }
         }
+        Ok(())
     }
 
     fn new(method: MethodId, context: MethodContext, args: Vec<Value>) -> Frame {
@@ -12446,6 +13025,18 @@ pub(crate) fn holds_references(module: &Module, element: u64) -> bool {
     is_value_type_operand(module, (element >> 32) as u8, Token(element as u32)) == Some(false)
 }
 
+/// A writable view has the same element constraints as a writable address, even for an
+/// empty range. An untracked array carries no element handle to compare.
+pub(crate) fn array_writable_as(module: &Module, element: u64, wanted: u64) -> bool {
+    let asm = (wanted >> 32) as u8;
+    if element == 0 || array_element_is(module, element, asm, Token(wanted as u32)) {
+        return true;
+    }
+    let held = classify_elem_handle(module, element);
+    let wanted = classify_elem_handle(module, wanted);
+    elem_compatible(module, &held, &wanted, ElemRule::Address)
+}
+
 /// Whether an array whose `newarr` element handle is `element` (asm-folded) holds exactly the type
 /// `token` names in assembly `asm`: the same handle, the same resolved type, or -- where neither
 /// side resolves to a type, as for an array, `object` or `string` type argument on a tier with no
@@ -12967,8 +13558,7 @@ fn visit_frames(frames: &mut [Frame], visit: &mut dyn FnMut(&mut Value)) {
 ///
 /// The lock table is the subtle one: a `Monitor` lock now spans scheduler switches (the holder can
 /// be preempted inside its critical section) and therefore GCs, and its keys are heap indices the
-/// compactor renumbers. So each key is mirrored as a `Value::Object` root -- marked and remapped in
-/// place -- and the table is rebuilt from the new indices.
+/// compactor renumbers. So each key is a root, marked and remapped in place ([`Locks`]).
 /// The lock objects are independently reachable (the owner's and every waiter's frame holds the
 /// `lock(obj)` reference, walked by `roots`), so this never resurrects a dead lock.
 ///
@@ -12978,10 +13568,6 @@ fn visit_frames(frames: &mut [Frame], visit: &mut dyn FnMut(&mut Value)) {
 /// rebuild in every copy carried a sort of its own.
 #[cfg(feature = "gc")]
 fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn FnMut(&mut Value))) {
-    #[cfg(feature = "finalizers")]
-    if vm.finalizing {
-        return;
-    }
     #[cfg(not(feature = "finalizers"))]
     let _ = module;
     let Some(space) = vm.heap.collection_space() else {
@@ -12989,19 +13575,17 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     };
 
 
-    let mut lock_states: Vec<LockState> = Vec::with_capacity(vm.locks.len());
-    let mut lock_keys: Vec<Value> = Vec::with_capacity(vm.locks.len());
-    for (key, state) in core::mem::take(&mut vm.locks) {
-        lock_keys.push(Value::Object(ObjectRef(key)));
-        lock_states.push(state);
-    }
-
     let Vm {
         heap,
         statics,
         parked,
         resting,
         thread_op,
+        #[cfg(feature = "finalizers")]
+        finalizer_thread,
+        #[cfg(feature = "finalizers")]
+        pending_finalizers,
+        locks,
         reflection_monitors,
         exception_messages,
         exception_inners,
@@ -13016,11 +13600,19 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     let mut tables = ExceptionTables {
         messages: exception_messages,
         inners: exception_inners,
+        #[cfg(feature = "runtime-async")]
+        waiting: &mut vm.waiting,
         #[cfg(feature = "exceptions")]
         faults: exception_faults,
     };
     let finalizable = heap.collect_in(space, |visit| {
         roots(&mut *visit);
+        #[cfg(feature = "finalizers")]
+        visit_optional_ref(finalizer_thread, visit);
+        #[cfg(feature = "finalizers")]
+        for pending in pending_finalizers.iter_mut() {
+            visit_ref(pending, visit);
+        }
         #[cfg(feature = "exceptions")]
         if let Some(exception) = raised_in_nested_run {
             visit_ref(exception, visit);
@@ -13048,21 +13640,14 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
         for (_, exception) in cctors_failed.iter_mut() {
             visit_ref(exception, visit);
         }
-        for value in lock_keys.iter_mut() {
-            visit(value);
+        for (object, _) in &mut locks.0 {
+            visit_ref(object, visit);
         }
         for object in reflection_monitors.values_mut() {
             visit_ref(object, visit);
         }
     }, &mut tables);
 
-    let mut locks = BTreeMap::new();
-    for (key, state) in lock_keys.into_iter().zip(lock_states) {
-        if let Value::Object(reference) = key {
-            locks.insert(reference.0, state);
-        }
-    }
-    vm.locks = locks;
     keep_headroom(&mut vm.exception_messages);
     keep_headroom(&mut vm.exception_inners);
     #[cfg(feature = "exceptions")]
@@ -13072,21 +13657,32 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     let _ = finalizable;
     #[cfg(feature = "finalizers")]
     if !finalizable.is_empty() {
-        vm.finalizing = true;
-        for object in finalizable {
-            let Some(type_id) = vm.heap().type_of(object) else {
-                continue;
-            };
-            let Some(finalize) = module.finalizer_of(type_id) else {
-                continue;
-            };
-            if let Ok(mut session) =
-                Session::new(module, finalize, alloc::vec![Value::Object(object)])
-            {
-                let _ = session.run(module, vm);
-            }
+        let id = vm.finalizer_id.unwrap_or_else(|| vm.alloc_thread_id());
+        vm.finalizer_id = Some(id);
+        if vm.pending_finalizers.is_empty() {
+            vm.pending_finalizers = finalizable.into();
+        } else {
+            vm.pending_finalizers.extend(finalizable);
         }
-        vm.finalizing = false;
+        if !vm.resting.is_empty() {
+            // Return to the scheduler even in a program with just Main. Preserve
+            // any other operation that already ends this turn.
+            vm.thread_op.get_or_insert(ThreadOp::Finalizers);
+            return;
+        }
+        // A stand-alone Session has no scheduler. Preserve its synchronous
+        // cleanup and protect the caller's frames while they are off the stack.
+        let caller = vm.current_thread_id;
+        let op = vm.take_thread_op();
+        vm.set_current_thread(id);
+        vm.suspend_collection();
+        while let Some(mut session) = vm.next_finalizer(module) {
+            let _ = session.run(module, vm);
+            let _ = vm.reset_finalizer_thread(module);
+        }
+        vm.resume_collection();
+        vm.set_current_thread(caller);
+        vm.thread_op = op;
     }
 }
 
@@ -13097,6 +13693,8 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
 /// else holds that one.
 #[cfg(feature = "gc")]
 struct ExceptionTables<'a> {
+    #[cfg(feature = "runtime-async")]
+    waiting: &'a mut Vec<runtime_async::Wait>,
     messages: &'a mut Vec<(ObjectRef, ObjectRef)>,
     inners: &'a mut Vec<(ObjectRef, ObjectRef)>,
     #[cfg(feature = "exceptions")]
@@ -13105,6 +13703,13 @@ struct ExceptionTables<'a> {
 
 #[cfg(feature = "gc")]
 impl SideTables for ExceptionTables<'_> {
+    #[cfg(feature = "runtime-async")]
+    fn held_values(&mut self, visit: &mut dyn FnMut(ObjectRef, &mut Value)) {
+        for wait in self.waiting.iter_mut() {
+            visit_frames(&mut wait.frames, &mut |value| visit(wait.owner, value));
+        }
+    }
+
     fn held(&self, held: &mut dyn FnMut(ObjectRef, ObjectRef)) {
         for &(exception, object) in self.messages.iter().chain(self.inners.iter()) {
             held(exception, object);
@@ -13112,6 +13717,14 @@ impl SideTables for ExceptionTables<'_> {
     }
 
     fn relocate(&mut self, moved: &dyn Fn(ObjectRef) -> Option<ObjectRef>) {
+        #[cfg(feature = "runtime-async")]
+        self.waiting.retain_mut(|wait| match moved(wait.owner) {
+            Some(owner) => {
+                wait.owner = owner;
+                true
+            }
+            None => false,
+        });
         for pairs in [&mut *self.messages, &mut *self.inners] {
             pairs.retain_mut(|(exception, object)| match (moved(*exception), moved(*object)) {
                 (Some(new_exception), Some(new_object)) => {
@@ -13178,6 +13791,20 @@ fn visit_optional_location(slot: &mut Option<Location>, visit: &mut dyn FnMut(&m
 mod tests {
     use super::*;
     use lamella_cil::{EhClause, Instruction, Operand};
+
+    #[test]
+    fn main_blocked_on_a_monitor_or_a_join_cannot_return_success() {
+        for state in [ThreadState::Blocked, ThreadState::Joining(0, None)] {
+            let mut threads = Threads::with_main(Session::ended());
+            threads.slots[0].state = state;
+            let mut vm = Vm::new();
+            let module = Module::new();
+            let mut watch = Watching::default();
+            let result = threads.schedule::<false>(&module, &mut vm, &mut |_| true, &mut watch);
+            let Err(error) = result else { panic!("Main is still waiting") };
+            assert_ne!(error.exit_code(), 0);
+        }
+    }
 
     fn monitor_type_handles() -> (Module, [Value; 3]) {
         let mut module = Module::new();
@@ -13307,7 +13934,7 @@ mod tests {
             vm.set_current_thread(1);
             assert_eq!(monitor_try_enter_timeout(&mut vm, &module, &[alias.clone(), Value::Int32(5)]), Ok(None));
             assert!(matches!(vm.thread_op.take(), Some(ThreadOp::BlockOnLock { deadline: Some(_), .. })));
-            assert!(vm.resolve_lock_deadline(1));
+            assert!(vm.resolve_lock_deadline(1).runs);
             assert_eq!(monitor_exit(&mut vm, &module, &[alias.clone()]), Err(Trap::SynchronizationLock));
             vm.set_current_thread(0);
             let wait = if timed {
@@ -13416,6 +14043,7 @@ mod tests {
         ]
         .into_boxed_slice();
         let mut module = Module::new();
+        module.bind_catch_type_tag(0, Token(0x0100_00a1), crate::exception_tag("System.Object"));
         let main = module.add_method_image(0, body, 0);
         let mut vm = Vm::new();
         let mut session = Session::new(&module, main, Vec::new()).unwrap();
@@ -13763,6 +14391,30 @@ mod tests {
 
     #[cfg(feature = "exceptions")]
     #[test]
+    fn an_unbound_catch_type_stops_the_search_with_the_token() {
+        let mut module = Module::new();
+        let mut body = method(vec![
+            Instruction::simple(Opcode::Ldnull),
+            Instruction::simple(Opcode::Throw),
+            Instruction::simple(Opcode::Pop),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Ret),
+        ]);
+        body.handlers = vec![EhClause {
+            try_range: InstructionRange { start: 0, end: 2 },
+            handler_range: InstructionRange { start: 2, end: 5 },
+            kind: EhKind::Catch(Token(0x1b00_0001)),
+        }]
+        .into_boxed_slice();
+        let main = module.add_method_image(0, body, 0);
+        let err = super::run(&module, &mut Vm::new(), main, Vec::new())
+            .expect_err("a catch must have a bound type");
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(alloc::format!("{err}"), "catch token 0x1B000001 resolved to no type");
+    }
+
+    #[cfg(feature = "exceptions")]
+    #[test]
     fn allocation_over_budget_raises_a_catchable_out_of_memory_exception() {
         use lamella_cil::{EhClause, EhKind, InstructionRange};
         let elem = Token(0x0100_0001);
@@ -13791,6 +14443,7 @@ mod tests {
             kind: EhKind::Catch(Token(0x0100_00FF)),
         }]
         .into_boxed_slice();
+        module.bind_catch_type_tag(0, Token(0x0100_00FF), crate::exception_tag("System.OutOfMemoryException"));
         let main = module.add_method_image(0, body, 0);
 
         let mut vm = Vm::new();
@@ -19930,6 +20583,7 @@ mod tests {
             let e_ctor = Token(0x0600_00C1);
             let catch_type = Token(0x0100_00C2);
             let mut module = Module::new();
+            module.bind_catch_type_tag(0, catch_type, crate::exception_tag("System.Object"));
             let e = module.add_type(vec![]);
             let ctor = module.add_method_image(0, method(vec![ret()]), 1);
             module.set_method_type(ctor, e);
@@ -19963,6 +20617,7 @@ mod tests {
             use lamella_cil::{EhClause, EhKind, InstructionRange};
             let catch_type = Token(0x0100_00C2);
             let mut module = Module::new();
+            module.bind_catch_type_tag(0, catch_type, crate::exception_tag("System.Object"));
             let mut body = method(vec![
                 Instruction::simple(Opcode::Nop),
                 Instruction::simple(Opcode::Nop),
@@ -20023,6 +20678,7 @@ mod tests {
             let e_ctor = Token(0x0600_00C1);
             let catch_type = Token(0x0100_00C2);
             let mut module = Module::new();
+            module.bind_catch_type_tag(0, catch_type, crate::exception_tag("System.Object"));
             let e = module.add_type(vec![]);
             let ctor = module.add_method_image(0, method(vec![ret()]), 1);
             module.set_method_type(ctor, e);
@@ -20091,6 +20747,14 @@ mod tests {
             assert_ne!(id, 0, "0 is the managed `never started` sentinel, not an id");
             assert!(seen.insert(id), "id {id} was handed out twice");
         }
+    }
+
+    #[test]
+    fn scheduler_slots_skip_the_join_target_for_runtime_threads() {
+        let mut vm = Vm::default();
+        vm.next_thread_id = i32::MAX as u32 - 1;
+        assert_eq!(vm.alloc_thread_id(), i32::MAX as u32 - 1);
+        assert_eq!(vm.alloc_thread_id(), i32::MAX as u32 + 1);
     }
 
     /// The finished bit is KEYED and is NOT consumed on read -- both halves of what

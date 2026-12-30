@@ -37,6 +37,27 @@ namespace System
             return vector[index];
         }
 
+        internal static void set_Item(T[] array, int index, T value)
+        {
+            T[] vector = Vector(array);
+            if ((uint)index >= (uint)vector.Length)
+            {
+                throw new ArgumentOutOfRangeException("index", "Index was out of range. Must be non-negative and less than the size of the collection.");
+            }
+            // The vector still checks its actual element type on a covariant store.
+            vector[index] = value;
+        }
+
+        internal static void Insert(T[] array, int index, T item)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
+        internal static void RemoveAt(T[] array, int index)
+        {
+            throw new NotSupportedException("Collection was of a fixed size.");
+        }
+
         internal static void Add(T[] array, T item)
         {
             throw new NotSupportedException("Collection was of a fixed size.");
@@ -49,16 +70,21 @@ namespace System
 
         internal static bool Contains(T[] array, T item)
         {
+            return IndexOf(array, item) >= 0;
+        }
+
+        internal static int IndexOf(T[] array, T item)
+        {
             T[] vector = Vector(array);
             System.Collections.Generic.EqualityComparer<T> comparer = System.Collections.Generic.EqualityComparer<T>.Default;
             for (int i = 0; i < vector.Length; i++)
             {
                 if (comparer.Equals(vector[i], item))
                 {
-                    return true;
+                    return i;
                 }
             }
-            return false;
+            return -1;
         }
 
         internal static void CopyTo(T[] array, T[] destination, int arrayIndex)

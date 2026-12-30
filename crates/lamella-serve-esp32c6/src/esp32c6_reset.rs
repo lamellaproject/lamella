@@ -1,6 +1,7 @@
-//! The ESP32-C6 firmware's reset of its own chip, by which it starts the program stored on the board
-//! when a host asks for that: the chip boots the firmware from its flash again, and every boot runs the
-//! stored program.
+//! The ESP32-C6 firmware's reset of its own chip: the chip boots the firmware from its flash again, and a
+//! boot runs the program stored on the board. The firmware resets the chip when a host asks for the stored
+//! program, and after a panic or a fault, which leave a word for the boots that follow ([`at_start`],
+//! [`at_stop`]).
 //!
 //! The reset is the chip's software system reset, which a write to `LP_AON_SYS_CFG_REG` triggers
 //! (ESP32-C6 Technical Reference Manual, version 1.2, Register 12.61). It resets the CPU, the
@@ -45,4 +46,47 @@ impl Chip for LpAon {
 pub fn reset_to_run(console: &Console, controller: &mut impl Controller, chip: &mut impl Chip) {
     console.drain(controller);
     chip.write_sys_cfg(HPSYS_SW_RESET);
+}
+
+/// The word that a reset keeps, once a panic or a fault has stopped the firmware and no boot has read it yet.
+pub const STOPPED: u32 = 0xB007_5E11;
+/// The same word during the boot that follows such a stop, until a host has asked for something.
+pub const AFTER_A_STOP: u32 = 0xB007_5E12;
+/// The word when there is nothing to know. RAM that has just got its power almost never holds one of the two
+/// others by chance, and whatever else it holds counts as this one.
+pub const NOTHING: u32 = 0;
+
+/// What a boot does with the word that it finds: whether it serves the host in place of running the stored
+/// program, which most likely stopped the firmware, and the word that it leaves.
+///
+/// The boot after that runs the stored program again, so a board without a host is not lost to it: a reset by
+/// hand is all it needs.
+pub fn at_start(kept: u32) -> (bool, u32) {
+    if kept == STOPPED { (true, AFTER_A_STOP) } else { (false, NOTHING) }
+}
+
+/// What the firmware does when a panic or a fault stops it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// It tells the host why, and resets the chip.
+    ReportAndReset,
+    /// It tells the host why, and stands still until somebody resets the board.
+    ReportAndStay,
+    /// It stands still at once.
+    Stay,
+}
+
+/// What to do at a stop with the word that is kept. The word is [`STOPPED`] from then on.
+///
+/// The firmware restarts by itself once, and then not again before a host has asked for something. So a fault
+/// that comes back at every boot ends in a board that stands still, whose USB port stays where it is for the
+/// tool that writes a better firmware, and never in one that starts over and over. A stop that finds
+/// [`STOPPED`] comes from a boot that did not get as far as reading the word, or from the report itself, and the
+/// host has been told already.
+pub fn at_stop(kept: u32) -> Stop {
+    match kept {
+        STOPPED => Stop::Stay,
+        AFTER_A_STOP => Stop::ReportAndStay,
+        _ => Stop::ReportAndReset,
+    }
 }

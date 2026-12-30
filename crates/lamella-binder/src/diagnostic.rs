@@ -1250,8 +1250,8 @@ pub enum DiagnosticKind {
         /// The local's name.
         name: Box<str>,
     },
-    /// `CS8802`: a second compilation unit has top-level statements; only one may (C# 9).
-    /// Reported at its first statement.
+    /// `CS8802`: several compilation units have top-level statements; only one may (C# 9).
+    /// Reported in each of them, at its first statement.
     TopLevelStatementsInSeveralUnits,
     /// `CS8805`: a library is compiled from a program with top-level statements, which are an
     /// entry point and need an executable (C# 9). Reported at the first statement.

@@ -94,7 +94,9 @@ pub(crate) fn install(interpreter: &mut Interpreter) {
                     Err(abrupt) => return abrupt,
                 };
                 let mut index = 0.0f64;
+                let mark = interpreter.roots_mark();
                 while index < length {
+                    interpreter.cut_back(mark);
                     let element = PropertyKey::from_str(&ops::number_to_string(index));
                     index += 1.0;
                     let item = match interpreter.get_property(*id, &element) {
@@ -273,7 +275,9 @@ impl Reader<'_> {
         if self.eat(b'}') {
             return Ok(JsValue::Object(id));
         }
+        let mark = interpreter.roots_mark();
         loop {
+            interpreter.cut_back(mark);
             self.skip_whitespace();
             if self.peek() != Some(0x22) {
                 return Err(String::from("a JSON property name must be a double-quoted string"));
@@ -310,8 +314,11 @@ impl Reader<'_> {
         if self.eat(b']') {
             return Ok(JsValue::Object(interpreter.new_array(items)));
         }
+        let mut mark = interpreter.roots_mark();
         loop {
             let value = self.value(interpreter)?;
+            interpreter.cut_back_keeping_value(mark, &value);
+            mark = interpreter.roots_mark();
             items.push(value);
             self.skip_whitespace();
             if self.eat(b',') {
@@ -481,20 +488,24 @@ fn internalize(
                 Err(abrupt) => return Err(abrupt),
             };
             let mut index = 0.0f64;
+            let mark = interpreter.roots_mark();
             while index < length {
+                interpreter.cut_back(mark);
                 let element = PropertyKey::from_str(&ops::number_to_string(index));
                 index += 1.0;
                 let revived = internalize(interpreter, id, &element, reviver)?;
                 store_revived(interpreter, id, element, revived)?;
             }
         } else {
+            let mark = interpreter.roots_mark();
             for own in interpreter.enumerable_keys_of(id)? {
+                interpreter.cut_back(mark);
                 let revived = internalize(interpreter, id, &own, reviver)?;
                 store_revived(interpreter, id, own, revived)?;
             }
         }
     }
-    let name = JsValue::String(JsString::from(key.to_display().as_str()));
+    let name = JsValue::String(name_of(interpreter, key)?);
     match interpreter.call_value(reviver, JsValue::Object(holder), crate::vec![name, value]) {
         Completion::Normal(value) => Ok(value),
         abrupt => Err(abrupt),
@@ -524,7 +535,7 @@ impl Writer {
             Completion::Normal(value) => value,
             abrupt => return Err(abrupt),
         };
-        let name = JsValue::String(JsString::from(key.to_display().as_str()));
+        let name = JsValue::String(name_of(interpreter, key)?);
 
         if let JsValue::Object(id) = value {
             let to_json = match interpreter.get_property(id, &PropertyKey::from_str("toJSON")) {
@@ -659,7 +670,9 @@ impl Writer {
         let length = array_length(interpreter, &JsValue::Object(id))?;
         let mut parts: Vec<JsString> = Vec::new();
         let mut index = 0.0f64;
+        let mark = interpreter.roots_mark();
         while index < length {
+            interpreter.cut_back(mark);
             let key = PropertyKey::from_str(&ops::number_to_string(index));
             index += 1.0;
             let part = self.property(interpreter, id, &key)?;
@@ -685,9 +698,11 @@ impl Writer {
             None => interpreter.enumerable_keys_of(id)?,
         };
         let mut parts: Vec<JsString> = Vec::new();
+        let mark = interpreter.roots_mark();
         for key in keys {
+            interpreter.cut_back(mark);
             if let Some(text) = self.property(interpreter, id, &key)? {
-                let mut part = quote(&JsString::from(key.to_display().as_str()));
+                let mut part = quote(&name_of(interpreter, &key)?);
                 part.push_str(":");
                 if !self.gap.is_empty() {
                     part.push_str(" ");
@@ -699,6 +714,15 @@ impl Writer {
         let text = self.wrap(&parts, "{", "}", &stepped, &outer);
         self.indent = outer;
         Ok(text)
+    }
+}
+
+/// A property's name as the String a reviver, a replacer and a `toJSON` are handed and a text is quoted
+/// from: the key's own units, a lone surrogate among them. No symbol is ever a member of a JSON text.
+fn name_of(interpreter: &mut Interpreter, key: &PropertyKey) -> Result<JsString, Completion> {
+    match key {
+        PropertyKey::String(text) => interpreter.key_text_value(text),
+        PropertyKey::Symbol(_) => Err(interpreter.internal_defect("a JSON text's member is named by a symbol")),
     }
 }
 

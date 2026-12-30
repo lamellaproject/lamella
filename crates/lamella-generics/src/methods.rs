@@ -53,7 +53,7 @@ pub struct MethodInstantiation {
 impl MethodInstantiation {
     /// The method `method` that `declaring` declares at `MethodDef` row `rid` of assembly `owner`, at these
     /// arguments.
-    pub(crate) fn new(
+    pub(super) fn new(
         owner: usize,
         rid: u32,
         declaring: &str,
@@ -341,7 +341,7 @@ impl<'a> Program<'a> {
         self.closed_with(roots, &[], derive)
     }
 
-    fn closed_with(
+    pub(super) fn closed_with(
         &self,
         roots: Roots<'_>,
         called: &[MethodInstantiation],

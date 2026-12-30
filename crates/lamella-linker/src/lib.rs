@@ -20,9 +20,16 @@ mod slots;
 use slots::{Slots, TableEntry};
 
 const MANAGED_ENTRY: &str = "f0";
+const THREAD_START: &str = "lamella_thread_start";
+const THREAD_MAIN: &str = "lamella_thread_main";
 const START_FINALIZERS: &str = "lamella_start_finalizers";
 const REGISTER_ALLOCATION: &str = "lamella_gc_new";
 const SERVICE_PREFIX: &str = "__finalizing_";
+const WORKER_SWITCH: &str = "__lamella_worker_switch";
+const FILTER_SWITCH: &str = "__lamella_filter_switch";
+const WORKER_DOUBLE: &str = "__lamella_worker_double";
+const RUNNING_INITIALIZER: &str = "__lamella_running_initializer";
+const INITIALIZER_WAIT: &str = "lamella_initializer_wait";
 
 /// A reason linking failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +52,7 @@ pub enum LinkError {
     MixedExceptionPayloads,
     /// The allocations of a type must agree on a finalizer in its vtable.
     InvalidFinalizer(String),
-    /// The native entry has no direct call that can start the finalizer service.
+    /// The native entry has no direct call to Main for the scheduler startup.
     MissingFinalizerStartup(String),
     /// An absolute relocation (`R_ARM_ABS32`, `R_RISCV_32`) was found, but the link is base-agnostic
     /// (use [`link_at_base`], which knows the load address an absolute reference needs).
@@ -178,7 +185,7 @@ impl core::fmt::Display for LinkError {
             ),
             LinkError::MissingFinalizerStartup(entry) => write!(
                 f,
-                "entry `{entry}` must call `{MANAGED_ENTRY}` directly to start the finalizer service"
+                "entry `{entry}` must call `{MANAGED_ENTRY}` directly for the finalizer service or foreground workers"
             ),
             LinkError::AbsoluteNeedsBase => write!(
                 f,
@@ -229,6 +236,23 @@ pub struct LinkedImage {
     /// bytes are NOT part of [`Self::text`]: they occupy no target memory and are never loaded --
     /// they belong in the debug artifact a host-side debugger opens, alongside the flashed image.
     pub debug_sections: Vec<(String, Vec<u8>)>,
+}
+
+impl LinkedImage {
+    /// Set the lower limit for calls that use Main's stack while Main waits.
+    /// The runtime stores the end of its worker stacks in a read-only word.
+    /// Startup can reserve more space below Main for the heap or other data.
+    /// Both schedulers use the same memory plan. A program that needs neither
+    /// scheduler has no word to fill.
+    pub fn reserve_main_stack_above(&mut self, floor: u32) -> Result<(), LinkError> {
+        for (name, site) in &self.symbols {
+            if name.strip_prefix(SERVICE_PREFIX).unwrap_or(name) == "__lamella_main_stack_floor" {
+                let workers = rd32(&self.text, *site as usize).ok_or(LinkError::RelocationOutOfRange(*site))?;
+                encode_abs32_at(&mut self.text, *site, i64::from(floor.max(workers)))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Links `objects` into one image, with `entry` naming the start symbol. Each object's `.text` is
@@ -421,8 +445,11 @@ fn live_objects<'a>(
         let replacements = service_exports(&objects);
         if !replacements.is_empty() {
             select_scheduler(objects.to_mut(), &replacements);
-            keep = reachable_from(&objects, entry, optional_roots, entries);
         }
+    }
+    if keep.contains(MANAGED_ENTRY) && (keep.contains(THREAD_START) || keep.contains(START_FINALIZERS)) {
+        bind_worker_calls(objects.to_mut());
+        keep = reachable_from(&objects, entry, optional_roots, entries);
     }
     (objects, keep)
 }
@@ -836,6 +863,22 @@ fn reachable_from(
     }) {
         if !reachable.insert(name.clone()) {
             continue;
+        }
+        // The native caller of Main waits for foreground workers. Keep it
+        // with Thread.Start even when the link also trims the archive.
+        if name == THREAD_START
+            && defs.contains_key(MANAGED_ENTRY)
+            && defs.contains_key(THREAD_MAIN)
+        {
+            stack.push(String::from(THREAD_MAIN));
+        }
+        // The managed objects can be trimmed before pulling the scheduler
+        // from the archive. The program supplies this wrapper only when a
+        // handler can have a filter. A finalizer also has its own stack.
+        if matches!(name.as_str(), THREAD_START | START_FINALIZERS)
+            && defs.contains_key(FILTER_SWITCH)
+        {
+            stack.push(String::from(FILTER_SWITCH));
         }
         let mut finalizers = slots.finalizers_of(&name).peekable();
         if finalizers.peek().is_some() && defs.contains_key(MANAGED_ENTRY) {
@@ -1390,19 +1433,39 @@ fn link_with_base_ram(
     let selected = descriptor_copies::select(objects);
     let objects = selected.as_ref();
     let table = finalizer_table_object(objects)?;
-    let register = table.is_some() && objects.iter().any(|o| defines(o, MANAGED_ENTRY));
+    let has_main = objects.iter().any(|o| defines(o, MANAGED_ENTRY));
+    let register = has_main && table.is_some();
+    // An untrimmed archive member can contain other scheduler helpers too.
+    // Require a caller of Thread.Start as well as the runtime's wrapper.
+    let threaded = has_main
+        && objects.iter().any(|o| defines(o, THREAD_MAIN))
+        && objects
+            .iter()
+            .flat_map(|o| &o.symbols)
+            .any(|s| !s.defined && s.name == THREAD_START);
     let synthetic: Vec<Object> = stackmap_table_object(objects)
         .into_iter()
         .chain(gcmap_blob_object(objects))
         .chain(table)
         .collect();
-    if !synthetic.is_empty() {
+    if !synthetic.is_empty() || threaded {
         let mut with_synthetic: Vec<Object> = objects.to_vec();
+        // The finalizer service must install its scheduler before Main.
+        // Its initializer becomes the caller that waits for the workers.
         let entry = if register {
-            bind_finalizers(&mut with_synthetic, entry)?
+            bind_finalizers(&mut with_synthetic)?;
+            if threaded {
+                bind_main(&mut with_synthetic, START_FINALIZERS, THREAD_MAIN)?;
+            }
+            bind_main(&mut with_synthetic, entry, START_FINALIZERS)?
+        } else if threaded {
+            bind_main(&mut with_synthetic, entry, THREAD_MAIN)?
         } else {
             entry
         };
+        if threaded || register {
+            bind_worker_calls(&mut with_synthetic);
+        }
         with_synthetic.extend(synthetic);
         return link_with_base_inner(&with_synthetic, entry, text_base, residents, ram, data_init);
     }
@@ -1602,7 +1665,7 @@ fn service_exports(objects: &[Object]) -> BTreeSet<String> {
         .flat_map(|o| &o.symbols)
         .filter(|s| s.defined && s.binding != Binding::Local && s.kind == SymbolType::Func)
         .filter_map(|s| s.name.strip_prefix(SERVICE_PREFIX))
-        .filter(|name| name.starts_with("lamella_"))
+        .filter(|name| name.starts_with("lamella_") || matches!(*name, WORKER_SWITCH | WORKER_DOUBLE))
         .map(String::from)
         .collect()
 }
@@ -1625,10 +1688,8 @@ fn select_scheduler(objects: &mut [Object], replacements: &BTreeSet<String>) {
     }
 }
 
-/// Install the registry before the managed entry runs any initializer.
-/// Boot code either calls the linked entry directly or imports it from
-/// a native startup object. The runtime must still call the managed body.
-fn bind_finalizers<'a>(objects: &mut [Object], entry: &'a str) -> Result<&'a str, LinkError> {
+/// Use the private scheduler and register finalizable allocations.
+fn bind_finalizers(objects: &mut [Object]) -> Result<(), LinkError> {
     // An untrimmed link reaches this point without a reachability walk.
     let replacements = service_exports(objects);
     if !replacements.is_empty() {
@@ -1639,16 +1700,7 @@ fn bind_finalizers<'a>(objects: &mut [Object], entry: &'a str) -> Result<&'a str
             return Err(LinkError::UndefinedSymbol(String::from(name)));
         }
     }
-    let mut redirected = false;
-    for obj in objects.iter_mut() {
-        if entry != MANAGED_ENTRY && defines(obj, entry) {
-            redirected |= redirect_calls(
-                obj,
-                &BTreeSet::from([String::from(entry)]),
-                MANAGED_ENTRY,
-                START_FINALIZERS,
-            );
-        }
+    for obj in objects {
         let callers: BTreeSet<_> = obj
             .symbols
             .iter()
@@ -1660,14 +1712,65 @@ fn bind_finalizers<'a>(objects: &mut [Object], entry: &'a str) -> Result<&'a str
             redirect_calls(obj, &callers, "lamella_gc_alloc", REGISTER_ALLOCATION);
         }
     }
+    Ok(())
+}
+
+/// Boot code either calls the linked entry directly or imports Main from
+/// a native startup object. Only that call goes through the wrapper. The
+/// runtime and any managed callers must still reach the original body.
+fn bind_main<'a>(
+    objects: &mut [Object],
+    entry: &'a str,
+    wrapper: &'static str,
+) -> Result<&'a str, LinkError> {
     if entry == MANAGED_ENTRY {
-        Ok(START_FINALIZERS)
-    } else if redirected {
+        return Ok(wrapper);
+    }
+    let callers = BTreeSet::from([String::from(entry)]);
+    let mut found = false;
+    let mut redirected = false;
+    for obj in objects.iter_mut().filter(|o| defines(o, entry)) {
+        found = true;
+        redirected |= redirect_calls(obj, &callers, MANAGED_ENTRY, wrapper);
+    }
+    if redirected {
         Ok(entry)
-    } else if objects.iter().any(|o| defines(o, entry)) {
+    } else if found {
         Err(LinkError::MissingFinalizerStartup(String::from(entry)))
     } else {
         Err(LinkError::MissingEntry(String::from(entry)))
+    }
+}
+
+/// A single-threaded image can contain the switch and the formatter in
+/// the same archive member as the allocator. Only the worker scheduler
+/// needs the stack check and the call to the formatter on Main's stack.
+/// Each wrapper must still be able to call the original function.
+/// A second thread also has to wait for a type initializer that runs on
+/// the first one. The program's own function for that case returns at once.
+fn bind_worker_calls(objects: &mut [Object]) {
+    // The filter wrapper saves the search on the outgoing thread's stack
+    // and calls the checked switch. Only the latter calls the native switch.
+    let filtered = objects.iter().any(|o| defines(o, FILTER_SWITCH));
+    for (original, wrapper) in [
+        ("lamella_thread_switch", WORKER_SWITCH),
+        ("lamella_thread_switch_riscv", WORKER_SWITCH),
+        ("lamella_double_to_string_impl", WORKER_DOUBLE),
+        (RUNNING_INITIALIZER, INITIALIZER_WAIT),
+    ] {
+        if !objects.iter().any(|o| defines(o, wrapper)) {
+            continue;
+        }
+        let target = if filtered && wrapper == WORKER_SWITCH { FILTER_SWITCH } else { wrapper };
+        for obj in objects.iter_mut() {
+            let body = obj.symbols.iter().find(|s| s.defined && s.name == wrapper).map(|s| {
+                let start = symbol_offset(obj, s);
+                start..start.saturating_add(s.size)
+            });
+            redirect_references(obj, original, target, |offset, _| {
+                body.as_ref().is_none_or(|range| !range.contains(&offset))
+            });
+        }
     }
 }
 
@@ -1691,30 +1794,44 @@ fn redirect_calls(
             })
             .collect(),
     );
-    let mut import = None;
+    redirect_references(obj, original, replacement, |offset, defined| {
+        let i = ranges.partition_point(|&(_, end)| end <= offset);
+        !defined && i < ranges.len() && ranges[i].0 <= offset
+    })
+}
+
+/// A native call and its target can be in the same object. In that case
+/// the replacement needs an import, not a copy of the original definition.
+fn redirect_references(
+    obj: &mut Object,
+    original: &str,
+    replacement: &str,
+    select: impl Fn(u32, bool) -> bool,
+) -> bool {
+    let mut redirected = false;
     for r in &mut obj.relocations {
         let Some(target) = obj.symbols.get(r.symbol as usize) else {
             continue;
         };
-        if target.defined || target.name != original {
-            continue;
-        }
-        let i = ranges.partition_point(|&(_, end)| end <= r.offset);
-        if i < ranges.len() && ranges[i].0 <= r.offset {
-            import.get_or_insert_with(|| {
-                let mut symbol = target.clone();
-                symbol.name = String::from(replacement);
-                symbol
-            });
+        if target.name == original && select(r.offset, target.defined) {
             r.symbol = obj.symbols.len() as u32;
+            redirected = true;
         }
     }
-    if let Some(symbol) = import {
-        obj.symbols.push(symbol);
-        true
-    } else {
-        false
+    if redirected {
+        obj.symbols.push(lamella_elf::ParsedSymbol {
+            name: String::from(replacement),
+            value: 0,
+            size: 0,
+            binding: Binding::Global,
+            kind: SymbolType::NoType,
+            defined: false,
+            section: None,
+            bss: false,
+            data: false,
+        });
     }
+    redirected
 }
 
 /// Each surviving allocation names the method to run for its exact type.
@@ -4891,6 +5008,216 @@ mod tests {
             let plain = garbage_collect(direct, "plain");
             let image = link_with_archives(&plain, archives, "plain", Some(base)).unwrap();
             assert!(!image.symbols.iter().any(|(n, _)| n == START || n == NEW));
+        }
+    }
+
+    #[test]
+    fn only_worker_images_redirect_the_switch_and_the_double_formatter() {
+        const DOUBLE: &str = "lamella_double_to_string_impl";
+        let base = 0x8000;
+        for (machine, switch) in [
+            (Machine::Arm, "lamella_thread_switch"),
+            (Machine::RiscV, "lamella_thread_switch_riscv"),
+        ] {
+            // A switch can be defined in the caller's own archive member.
+            // The formatter here is imported from another one.
+            let scheduler = Managed::new(machine)
+                .function("calls", &[switch, DOUBLE])
+                .function(switch, &[])
+                .function(THREAD_MAIN, &["f0"])
+                .function(THREAD_START, &[])
+                .function(WORKER_SWITCH, &[switch])
+                .function(WORKER_DOUBLE, &[DOUBLE])
+                .build();
+            let format = Managed::new(machine).function(DOUBLE, &[]).build();
+            for threaded in [false, true] {
+                let app = Managed::new(machine)
+                    .function("f0", if threaded { &["calls", THREAD_START] } else { &["calls"] })
+                    .build();
+                let objects = [app, scheduler.clone(), format.clone()];
+                for image in [
+                    link_at_base(&objects, "f0", base).unwrap(),
+                    link_gc_with_archives(&objects, &[], "f0", Some(base)).unwrap(),
+                    link_icf_with_archives(&objects, &[], "f0", Some(base)).unwrap(),
+                ] {
+                    let at = |name: &str| image.symbols.iter().find(|(s, _)| s == name).unwrap().1;
+                    let call = |caller: &str, offset| {
+                        let word = rd32(&image.text, (at(caller) + offset) as usize).unwrap();
+                        (word - base) & !1
+                    };
+                    for (i, native, wrapper) in [(4, switch, WORKER_SWITCH), (8, DOUBLE, WORKER_DOUBLE)] {
+                        if threaded {
+                            assert_eq!(call("calls", i), at(wrapper));
+                            assert_eq!(call(wrapper, 4), at(native));
+                        } else {
+                            assert_eq!(call("calls", i), at(native));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_image_with_a_second_thread_waits_for_a_type_initializer() {
+        const RUNNING: &str = "__lamella_running_initializer";
+        const WAIT: &str = "lamella_initializer_wait";
+        let base = 0x8000;
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let scheduler = Managed::new(machine)
+                .function(THREAD_MAIN, &["f0"])
+                .function(THREAD_START, &[])
+                .function(WAIT, &["turn"])
+                .function("turn", &[])
+                .build();
+            for threaded in [false, true] {
+                let app = Managed::new(machine)
+                    .function("f0", if threaded { &["access", THREAD_START] } else { &["access"] })
+                    .function("access", &[RUNNING])
+                    .function(RUNNING, &[])
+                    .build();
+                let objects = [app, scheduler.clone()];
+                for (trimmed, image) in [
+                    (false, link_at_base(&objects, "f0", base).unwrap()),
+                    (true, link_gc_with_archives(&objects, &[], "f0", Some(base)).unwrap()),
+                    (true, link_icf_with_archives(&objects, &[], "f0", Some(base)).unwrap()),
+                ] {
+                    let at = |name: &str| image.symbols.iter().find(|(s, _)| s == name).map(|(_, at)| *at);
+                    let called = rd32(&image.text, (at("access").unwrap() + 4) as usize).unwrap();
+                    let answers = if threaded { WAIT } else { RUNNING };
+                    assert_eq!(Some((called - base) & !1), at(answers), "{machine:?}, threads: {threaded}");
+                    if trimmed {
+                        assert_eq!(at("turn").is_some(), threaded, "a program with one thread does not carry the wait");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_filter_search_moves_with_a_worker_or_finalizer() {
+        const DESC: &str = "__lamella_typedesc_ticket";
+        let base = 0x8000;
+        for (machine, switch) in [
+            (Machine::Arm, "lamella_thread_switch"),
+            (Machine::RiscV, "lamella_thread_switch_riscv"),
+        ] {
+            let scheduler = Managed::new(machine)
+                .function(THREAD_MAIN, &["f0"])
+                .function(THREAD_START, &[switch])
+                .function(START_FINALIZERS, &["f0", switch])
+                .function(REGISTER_ALLOCATION, &[])
+                .function(WORKER_SWITCH, &[switch])
+                .function(switch, &[])
+                .build();
+            for start in [None, Some(THREAD_START), Some(START_FINALIZERS)] {
+                let mut app = Managed::new(machine).function(FILTER_SWITCH, &[WORKER_SWITCH]);
+                if start == Some(START_FINALIZERS) {
+                    app = app.function("f0", &[DESC]).function("finish", &[]).descriptor(DESC, &["finish"], &[]);
+                    app.records.push(lamella_elf::dispatch::finalizer_record_name(
+                        DESC, "finish", "f0",
+                    ));
+                } else {
+                    app = app.function("f0", start.as_slice());
+                }
+                // A program and its libraries can be trimmed before the
+                // link sees the archive that supplies the actual switch.
+                let mut objects = garbage_collect(&[app.build()], "f0");
+                assert_eq!(defines(&objects[0], FILTER_SWITCH), start.is_some());
+                let Some(start) = start else { continue };
+                objects.push(scheduler.clone());
+                for image in [
+                    link_at_base(&objects, "f0", base).unwrap(),
+                    link_gc_with_archives(&objects, &[], "f0", Some(base)).unwrap(),
+                    link_icf_with_archives(&objects, &[], "f0", Some(base)).unwrap(),
+                ] {
+                    let at = |name: &str| image.symbols.iter().find(|(s, _)| s == name).unwrap().1;
+                    let call = |caller: &str, offset| {
+                        let word = rd32(&image.text, (at(caller) + offset) as usize).unwrap();
+                        (word - base) & !1
+                    };
+                    assert_eq!(call(start, if start == THREAD_START { 4 } else { 8 }), at(FILTER_SWITCH));
+                    assert_eq!(call(FILTER_SWITCH, 4), at(WORKER_SWITCH));
+                    assert_eq!(call(WORKER_SWITCH, 4), at(switch));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn main_waits_only_when_the_program_starts_workers() {
+        const DESC: &str = "__lamella_typedesc_ticket";
+        let base = 0x8000;
+        for machine in [Machine::Arm, Machine::RiscV] {
+            let boot = Managed::new(machine).function("_start", &["f0"]).build();
+            let workers = Managed::new(machine)
+                .function(THREAD_MAIN, &["f0", "join"])
+                .function(THREAD_START, &[])
+                .function("join", &[])
+                .build();
+            let service = Managed::new(machine)
+                .function(START_FINALIZERS, &["f0"])
+                .function(REGISTER_ALLOCATION, &[])
+                .function("__finalizing_lamella_thread_main", &["f0", "private_join"])
+                .function("__finalizing_lamella_thread_start", &[])
+                .function("private_join", &[])
+                .build();
+            // A whole archive member can also supply an unrelated helper.
+            let plain = Managed::new(machine).function("f0", &["join"]).build();
+            let image = link_at_base(&[plain, workers.clone()], "f0", base).unwrap();
+            assert_eq!(image.entry_offset, 0);
+
+            for finalize in [false, true] {
+                let mut app = Managed::new(machine).function(
+                    "f0",
+                    if finalize { &[THREAD_START, DESC] } else { &[THREAD_START] },
+                );
+                if finalize {
+                    app = app.function("finish", &[]).descriptor(DESC, &["finish"], &[]);
+                    app.records.push(lamella_elf::dispatch::finalizer_record_name(
+                        DESC, "finish", "f0",
+                    ));
+                }
+                let mut direct = vec![app.build(), workers.clone()];
+                if finalize {
+                    direct.push(service.clone());
+                }
+                let mut embedded = direct.clone();
+                embedded.push(boot.clone());
+                for image in [
+                    link_at_base(&direct, "f0", base).unwrap(),
+                    link_at_base(&embedded, "_start", base).unwrap(),
+                    link_gc_with_archives(&embedded, &[], "_start", Some(base)).unwrap(),
+                    link_icf_with_archives(&embedded, &[], "_start", Some(base)).unwrap(),
+                ] {
+                    let at = |name: &str| {
+                        image
+                            .symbols
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .unwrap_or_else(|| panic!("missing {name}"))
+                            .1
+                    };
+                    let call = |caller: &str, offset| {
+                        let word = rd32(&image.text, (at(caller) + offset) as usize).unwrap();
+                        (word - base) & !1
+                    };
+                    let first = if finalize { START_FINALIZERS } else { THREAD_MAIN };
+                    if symbol_names(&image).contains(&"_start") {
+                        assert_eq!(image.entry_offset, at("_start"));
+                        assert_eq!(call("_start", 4), at(first));
+                    } else {
+                        assert_eq!(image.entry_offset, at(first));
+                    }
+                    if finalize {
+                        assert_eq!(call(START_FINALIZERS, 4), at(THREAD_MAIN));
+                    }
+                    assert_eq!(call(THREAD_MAIN, 4), at("f0"));
+                    let join = if finalize { "private_join" } else { "join" };
+                    assert_eq!(call(THREAD_MAIN, 8), at(join));
+                    assert_eq!(call("f0", 4), at(THREAD_START));
+                }
+            }
         }
     }
 

@@ -17,6 +17,7 @@ use lamella_token::Token;
 
 mod deconstruction;
 pub(crate) mod conditional_reference;
+pub(crate) mod receiver;
 
 /// Why an expression could not be lowered to CIL yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,7 +233,7 @@ pub fn emit_expression(
         BoundExprKind::Literal(literal) => emit_literal(literal, &expr.ty, tokens, out),
         BoundExprKind::Local(name) => emit_local(name, frame, tokens, out),
         BoundExprKind::Sequence { spilled, value } => {
-            open_sequence(spilled, frame, tokens, out)?;
+            open_sequence(spilled, Some(value), frame, tokens, out)?;
             let result = emit_expression(value, frame, tokens, out);
             frame.close_temp_scope();
             result
@@ -904,12 +905,18 @@ fn emit_conditional(
     Ok(())
 }
 
-/// Lowers `left ?? right` (14.13) as csc does: the left value is evaluated ONCE, duplicated, and
-/// kept when it is not null.
+/// Evaluate the left operand of `??` once and keep it when it is non-null
+/// (ECMA-334 4th ed 14.12, The null coalescing operator).
+///
+/// The left operand can be an unconstrained type parameter (C# 8 proposal,
+/// Null coalescing assignment, Detailed design). Box only the copy used for
+/// the test so that zero survives and an empty nullable selects the fallback
+/// (ECMA-334 4th ed 11.3.1, Boxing conversions).
 ///
 /// ```text
 /// <left>          the value under test
 /// dup             a copy for the test, so the value survives it
+/// box T           only for a type parameter from C# 8 on
 /// brtrue  end     not null: the copy on the stack IS the result
 /// pop             null: drop it
 /// <right>
@@ -930,6 +937,7 @@ fn emit_null_coalescing(
 ) -> Result<(), EmitError> {
     emit_expression(left, frame, tokens, out)?;
     out.push(Instruction::simple(Opcode::Dup));
+    if tokens.language_version >= lamella_syntax::version::LanguageVersion::CSharp8 { box_type_parameter(&left.ty, tokens, out)?; }
     let to_end = out.len();
     out.push(Instruction::new(Opcode::Brtrue, Operand::Target(0)));
     out.push(Instruction::simple(Opcode::Pop));
@@ -1834,7 +1842,7 @@ fn emit_call(
         match &callee.kind {
             BoundExprKind::MethodGroup { receiver, .. } => {
                 if type_parameter_receiver.is_some() {
-                    emit_value_type_receiver(receiver, frame, tokens, out)?;
+                    receiver::emit_receiver(receiver, arguments, frame, tokens, out)?;
                     constrained_token = Some(tokens.instruction_type_token(&receiver.ty).ok_or(
                         EmitError::Unsupported(
                             "a call on a type parameter with no metadata token",
@@ -2647,6 +2655,7 @@ fn emit_cast(
 /// temporaries and never its own sequence's.
 pub(crate) fn open_sequence(
     spilled: &[BoundExpr],
+    value: Option<&BoundExpr>,
     frame: &Frame,
     tokens: &Tokens,
     out: &mut Vec<Instruction>,
@@ -2654,7 +2663,11 @@ pub(crate) fn open_sequence(
     let mut slots = Vec::with_capacity(spilled.len());
     for operand in spilled {
         if deconstruction::emit_holder(operand, frame, tokens, out)? { continue; }
-        emit_argument(operand, frame, tokens, out)?;
+        if slots.is_empty() && let Some(place) = receiver::saved_receiver(operand, value) {
+            receiver::emit_receiver(place, &spilled[1..], frame, tokens, out)?;
+        } else {
+            emit_argument(operand, frame, tokens, out)?;
+        }
         // A setter runs in order with the other operands but supplies no temporary.
         if operand.ty.is_void() {
             continue;
@@ -3185,7 +3198,7 @@ fn emit_variable_storage(
         // A receiver that is saved for this use alone lies in a temporary of its own already, so
         // the call runs on that one and takes no second copy.
         BoundExprKind::Sequence { spilled, value } if matches!(value.kind, BoundExprKind::Temp(_)) => {
-            open_sequence(spilled, frame, tokens, out)?;
+            open_sequence(spilled, Some(value), frame, tokens, out)?;
             emit_variable_storage(value, frame, tokens, out)?;
             frame.close_temp_scope();
             Ok(ReceiverStorage::FreshTemporary)
@@ -3361,6 +3374,11 @@ pub(crate) fn emit_step(
     let step_ty = tokens
         .enum_underlying(operand_ty)
         .map_or_else(|| operand_ty.clone(), TypeSymbol::Special);
+    if !matches!(&step_ty, TypeSymbol::Pointer(_))
+        && !matches!(&step_ty, TypeSymbol::Special(s) if s.is_numeric() && *s != SpecialType::Decimal)
+    {
+        return Err(EmitError::Unsupported("a step operator with no metadata token"));
+    }
     match &step_ty {
         TypeSymbol::Pointer(element) => emit_sizeof(element, tokens, out)?,
         TypeSymbol::Special(SpecialType::Single) => {

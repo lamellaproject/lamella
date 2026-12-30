@@ -9,7 +9,8 @@
 //! ROM maps the flash at 0x42000000 and jumps to `_start`, which stops the watchdogs, copies .data,
 //! zeroes .bss and calls `rust_start`, so the firmware comes back by itself after any reset. It then
 //! runs the stored program, if the window holds one, and serves the host. Code and constants
-//! execute in place from flash, and only .data, .bss and the stack occupy SRAM.
+//! execute in place from flash, so the RAM holds the statics, the stack and, in all that they leave,
+//! the programs' heap (esp32c6_memory.rs).
 //!
 //! Wire: the USB Serial/JTAG controller is a hardware CDC, so the firmware carries no USB device
 //! stack: a byte FIFO at 0x6000F000 (EP1 data) and a configuration and status word at 0x6000F004
@@ -38,6 +39,16 @@
 #[cfg(target_os = "none")]
 #[path = "../esp32c6_boot.rs"]
 mod esp32c6_boot;
+
+/// The RAM: the stack with its guard, and the heap.
+#[cfg(target_os = "none")]
+#[path = "../esp32c6_memory.rs"]
+mod esp32c6_memory;
+
+/// The clock: the processor at 160 MHz.
+#[cfg(target_os = "none")]
+#[path = "../esp32c6_clock.rs"]
+mod esp32c6_clock;
 
 /// The monotonic millisecond clock this board gives the interpreter, read from the chip's SYSTIMER.
 /// One module, included by `#[path]`, serves every firmware on this chip: what goes wrong in a clock
@@ -82,52 +93,58 @@ mod serve {
     use lamella_wire::{Frame, FrameReader, Transport, TransportError, encode_frame};
 
     pub(crate) use crate::systimer_clock as clock;
+    use crate::esp32c6_reset::{NOTHING, STOPPED, Stop, at_start, at_stop};
 
     /// The interpreter's working memory, a reclaiming heap (lamella-heap), so a program's dropped
-    /// allocations return to it and a loop that allocates on every pass runs unbounded. The rest of
-    /// SRAM holds the statics and the stack.
-    const ARENA_BYTES: usize = 320 * 1024;
-    #[allow(dead_code)]
-    #[repr(align(16))]
-    struct Arena([u8; ARENA_BYTES]);
-    static mut ARENA: Arena = Arena([0; ARENA_BYTES]);
-
+    /// allocations return to it and a loop that allocates on every pass runs unbounded. It has all the
+    /// RAM that the statics and the stack leave (esp32c6_memory.rs).
     #[global_allocator]
     static ALLOCATOR: lamella_heap::LockedHeap = lamella_heap::LockedHeap::empty();
 
-    /// A panic writes one line over the wire -- `!PANIC`, where, why, and how much of the heap was in
-    /// use -- and then stops, as a trap does. The serve is flash-persistent, so any reset (power
-    /// cycle, host DTR/RTS toggle) boots a fresh serve, with no re-flash needed to recover. It first
-    /// sets the boot flag, so that a reset that keeps the RAM boots into the serve rather than into
-    /// the stored program again.
+    /// A panic tells the host why the firmware stopped, how much of the heap was in use, and then starts
+    /// the firmware again ([`stop`]).
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
-        leave_fault_flag();
         let location = info.location().map(|at| (at.file(), at.line(), at.column()));
         let heap = crate::panic_report::HeapUse {
             live: ALLOCATOR.live_lockfree(),
             carved: ALLOCATOR.carved_lockfree(),
-            arena: ARENA_BYTES,
+            arena: crate::esp32c6_memory::len(),
         };
-        let _ = crate::panic_report::write_panic_line(
-            &mut WireText,
-            location,
-            &info.message(),
-            Some(heap),
-        );
-        loop {
-            core::hint::spin_loop();
-        }
+        let mut why = crate::esp32c6_memory::Text::new();
+        let _ = crate::panic_report::write_panic_line(&mut why, location, &info.message(), Some(heap));
+        stop(why.as_str(), lamella_cil_runtime::exit_code::FATAL_STOP)
     }
 
-    /// The wire as a `core::fmt` sink for the panic line: each piece goes out as it is formatted,
-    /// with no buffer, so a panic about the heap needs no heap to report itself.
-    struct WireText;
-
-    impl core::fmt::Write for WireText {
-        fn write_str(&mut self, text: &str) -> core::fmt::Result {
-            usj_send(text.as_bytes());
-            Ok(())
+    /// Ends the firmware after a panic or a fault: the host reads `why` on the program's error stream and the
+    /// end of the program with the code `exit`, and the chip starts again, unless it has just done so
+    /// ([`at_stop`]).
+    ///
+    /// Nothing here uses the heap, whose lack of room is the likeliest reason to be here, or a static that
+    /// `_start` has to set up first. The console is one of its own: [`WIRE`] may have given up on a host that
+    /// reads again by now, and would drop the report.
+    fn stop(why: &str, exit: i32) -> ! {
+        use crate::esp32c6_usj::{Console, Controller, PACKET, Usj};
+        let then = at_stop(boot_word());
+        keep_boot_word(STOPPED);
+        if then != Stop::Stay {
+            let console = Console::new(WIRE_BOUND);
+            let mut in_packet = 0;
+            lamella_runner::report_abort(why, exit, &mut |byte| {
+                console.byte(&mut Usj, byte);
+                in_packet += 1;
+                if in_packet == PACKET {
+                    Usj.flush();
+                    in_packet = 0;
+                }
+            });
+            Usj.flush();
+            if then == Stop::ReportAndReset {
+                reset(&console);
+            }
+        }
+        loop {
+            core::hint::spin_loop();
         }
     }
 
@@ -143,10 +160,12 @@ mod serve {
 
     /// The wire's send. The wait for room is bounded, so a host that has closed its port cannot hold
     /// the firmware forever; a send follows a request, so a host is normally there to drain the FIFO,
-    /// and a byte waits for room for up to ten million reads of the controller's status word. Once a
-    /// byte has waited that long, the send stops waiting until the FIFO takes a byte again, so a
-    /// stored program that prints with no host reading runs at its own pace.
-    static WIRE: crate::esp32c6_usj::Console = crate::esp32c6_usj::Console::new(10_000_000);
+    /// and a byte waits for room for up to three seconds. Once a byte has waited that long, the send
+    /// stops waiting until the FIFO takes a byte again, so a stored program that prints with no host
+    /// reading runs at its own pace.
+    static WIRE: crate::esp32c6_usj::Console = crate::esp32c6_usj::Console::new(WIRE_BOUND);
+    /// How many reads of the controller's status word a byte waits for room.
+    const WIRE_BOUND: u32 = 3_000 * crate::esp32c6_usj::READS_IN_A_MILLISECOND;
 
     /// Send a byte stream, flushing each <=64-byte FIFO-load (a frame longer than the FIFO must be
     /// flushed in pieces or IN_EP_DATA_FREE never clears).
@@ -154,7 +173,8 @@ mod serve {
         WIRE.send(&mut crate::esp32c6_usj::Usj, bytes);
     }
 
-    /// Print a u32 as 8 hex digits over the wire, for the fault report below.
+    /// Print a u32 as 8 hex digits over the wire, for the clock's self-check below.
+    #[cfg(feature = "clock-selfcheck")]
     fn usj_hex(mut value: u32) {
         let mut out = [0u8; 8];
         let mut i = 8;
@@ -166,30 +186,14 @@ mod serve {
         usj_send(&out);
     }
 
-    /// Where every entry of the trap vector lands (esp32c6_boot.rs): report the fault's `mcause`,
-    /// `mepc` and `mtval` over the wire and stop, so an exception (a misaligned access, an illegal
-    /// instruction) is reported rather than hanging the board without a word. `mcause`'s top bit set
-    /// would mean an interrupt, which this image never enables. Like a panic, it first sets the boot
-    /// flag.
+    /// Where every entry of the trap vector lands (esp32c6_boot.rs): a processor fault, such as a stack that
+    /// has no room left, tells the host what it was and starts the firmware again ([`stop`]). No interrupt
+    /// arrives here, because this image enables none.
     #[unsafe(no_mangle)]
     extern "C" fn trap_handler() -> ! {
-        leave_fault_flag();
-        let (mcause, mepc, mtval): (u32, u32, u32);
-        unsafe {
-            core::arch::asm!("csrr {}, mcause", out(reg) mcause);
-            core::arch::asm!("csrr {}, mepc", out(reg) mepc);
-            core::arch::asm!("csrr {}, mtval", out(reg) mtval);
-        }
-        usj_send(b"\r\n!TRAP mcause=0x");
-        usj_hex(mcause);
-        usj_send(b" mepc=0x");
-        usj_hex(mepc);
-        usj_send(b" mtval=0x");
-        usj_hex(mtval);
-        usj_send(b"\r\n");
-        loop {
-            core::hint::spin_loop();
-        }
+        let mut why = crate::esp32c6_memory::Text::new();
+        let _ = crate::esp32c6_memory::describe_fault(&mut why, &crate::esp32c6_boot::fault());
+        stop(why.as_str(), lamella_cil_runtime::exit_code::PROCESSOR_FAULT)
     }
 
     #[cfg(feature = "resident-corlib")]
@@ -391,30 +395,22 @@ mod serve {
     }
 
     /// Kept across a reset that keeps the chip's RAM -- one over the USB serial lines, or this
-    /// firmware's own -- because `_start` neither copies nor zeroes `.noinit`. The panic and trap
-    /// handlers set it to [`FAULT_MAGIC`], and the next boot then serves instead of running the
-    /// stored program that stopped the firmware. RAM after a power cycle almost never holds the magic
-    /// by chance.
+    /// firmware's own -- because `_start` neither copies nor zeroes `.noinit`. A panic or a fault leaves a word
+    /// here for the boots that follow, by the rules of esp32c6_reset.rs.
     #[unsafe(link_section = ".noinit")]
-    static mut BOOT_FLAG: u32 = 0;
-    const FAULT_MAGIC: u32 = 0xB007_5E11;
+    static mut BOOT_WORD: u32 = 0;
 
-    /// Sets the boot flag for the next boot, before a panic or a trap stops the firmware.
-    fn leave_fault_flag() {
-        // SAFETY: a word of `.noinit` that only the boot reads, and nothing runs beside the handler
-        // that calls this.
-        unsafe { core::ptr::write_volatile(&raw mut BOOT_FLAG, FAULT_MAGIC) };
+    /// The word that is kept.
+    fn boot_word() -> u32 {
+        // SAFETY: a word of `.noinit`, which only this function and `keep_boot_word` name, and nothing runs
+        // beside them.
+        unsafe { core::ptr::read_volatile(&raw const BOOT_WORD) }
     }
 
-    /// Reads and clears the boot flag: whether a panic or a trap stopped the firmware before this
-    /// boot.
-    fn fault_flag_was_left() -> bool {
-        // SAFETY: as for `leave_fault_flag`; this runs once per boot, before anything can set it.
-        unsafe {
-            let flag = core::ptr::read_volatile(&raw const BOOT_FLAG);
-            core::ptr::write_volatile(&raw mut BOOT_FLAG, 0);
-            flag == FAULT_MAGIC
-        }
+    /// Keeps `word`.
+    fn keep_boot_word(word: u32) {
+        // SAFETY: as for `boot_word`.
+        unsafe { core::ptr::write_volatile(&raw mut BOOT_WORD, word) };
     }
 
     /// Runs the program stored on this board, if the store holds one, as every boot does: under the
@@ -449,11 +445,11 @@ mod serve {
         let _ = transport.send(debug::EVT_STOPPED, 0, &stopped);
     }
 
-    /// Resets the chip (esp32c6_reset.rs), so that the boot that follows runs the stored program. The
-    /// host has read the acknowledgment of its request by then, unless it has stopped reading.
-    fn reset_to_run() -> ! {
+    /// Resets the chip (esp32c6_reset.rs), once the host has read what was sent last through `console`, unless
+    /// it has stopped reading. The boot that follows runs the stored program, or serves the host after a stop.
+    fn reset(console: &crate::esp32c6_usj::Console) -> ! {
         crate::esp32c6_reset::reset_to_run(
-            &WIRE,
+            console,
             &mut crate::esp32c6_usj::Usj,
             &mut crate::esp32c6_reset::LpAon,
         );
@@ -555,15 +551,12 @@ mod serve {
     }
 
     /// The image entry: `_start` has stopped the watchdogs, copied .data and zeroed .bss, so every
-    /// static is valid here. Hand the heap its arena, install the clock, then serve.
+    /// static is valid here. Give the heap its RAM, install the clock, then serve.
     #[cfg_attr(feature = "clock-selfcheck", allow(unreachable_code))]
     #[unsafe(no_mangle)]
     extern "C" fn rust_start() -> ! {
-        // SAFETY: ARENA is a static, 16-aligned region of ARENA_BYTES writable bytes that nothing
-        // else names, given to the heap once, here.
-        unsafe {
-            ALLOCATOR.init(core::ptr::addr_of_mut!(ARENA).cast::<u8>(), ARENA_BYTES);
-        }
+        // SAFETY: nothing before this line allocates, and it runs once.
+        unsafe { crate::esp32c6_memory::give_to(&ALLOCATOR) };
 
         lamella_runner::note_monotonic_clock(clock::install());
 
@@ -574,7 +567,9 @@ mod serve {
 
         let mut flash = store();
         let mut transport = UsjTransport::new();
-        if fault_flag_was_left() {
+        let (serve, word) = at_start(boot_word());
+        keep_boot_word(word);
+        if serve {
             report(
                 &mut transport,
                 "The firmware stopped the last time it ran, so this boot serves the host instead of \
@@ -596,9 +591,10 @@ mod serve {
                 &mut loaded,
                 &mut load,
             ) {
-                Ok(Served::RunRequested) => reset_to_run(),
+                Ok(Served::RunRequested) => reset(&WIRE),
                 Ok(Served::ResetRequested) => {}
-                Ok(Served::Handled | Served::Nothing) | Err(_) => {}
+                Ok(Served::Handled) => keep_boot_word(NOTHING),
+                Ok(Served::Nothing) | Err(_) => {}
             }
         }
     }

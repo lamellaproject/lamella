@@ -335,6 +335,8 @@ pub struct Tokens {
     pub(crate) partial_method: Option<crate::compile::partial_methods::Names>,
     /// The interface or delegate whose generic parameter rows are being written.
     pub(crate) variance: Option<(Token, Vec<lamella_binder::symbols::Variance>)>,
+    /// These static methods only read the values passed by reference.
+    pub(crate) read_only_helpers: BTreeSet<Token>,
 }
 
 impl Tokens {

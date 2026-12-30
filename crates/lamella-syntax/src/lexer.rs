@@ -1686,18 +1686,17 @@ impl<'a> Lexer<'a> {
     /// [`Self::next_token`], so a string literal, a comment or a nested interpolation inside a
     /// hole is scanned by the code that already knows how -- and its braces, commas and colons
     /// cannot be mistaken for this hole's delimiters, because they never reach this loop as bare
-    /// punctuators.
+    /// punctuators. A comma can also separate two type arguments, so the parser finds the one that
+    /// begins the alignment.
     ///
     fn scan_interpolation_hole(&mut self, verbatim: bool) -> ScannedHole {
         let hole_start = self.position;
         let mark = self.diagnostics.len();
         self.bump();
         let mut tokens: Vec<Token> = Vec::new();
-        let mut alignment: Vec<Token> = Vec::new();
         let mut format: Option<Box<str>> = None;
+        let mut colon: Option<Span> = None;
         let mut depth: u32 = 0;
-        let mut open_conditionals: u32 = 0;
-        let mut in_alignment = false;
         let mut unterminated = false;
         loop {
             let token = self.next_token();
@@ -1727,18 +1726,8 @@ impl<'a> Lexer<'a> {
                         depth -= 1;
                     }
                 }
-                TokenKind::Punctuator(Punctuator::Comma) if depth == 0 && !in_alignment => {
-                    in_alignment = true;
-                    continue;
-                }
-                TokenKind::Punctuator(Punctuator::Question) if depth == 0 => open_conditionals += 1,
                 TokenKind::Punctuator(Punctuator::Colon) if depth == 0 => {
-                    if open_conditionals > 0 {
-                        self.report(
-                            DiagnosticKind::ConditionalInInterpolation,
-                            token.span.start as usize,
-                        );
-                    }
+                    colon = Some(token.span);
                     let scanned = self.scan_interpolation_format(hole_start, verbatim);
                     format = scanned.text;
                     unterminated = scanned.unterminated;
@@ -1749,22 +1738,12 @@ impl<'a> Lexer<'a> {
             if ended {
                 break;
             }
-            if in_alignment {
-                alignment.push(token);
-            } else {
-                tokens.push(token);
-            }
-        }
-        if !tokens.iter().any(|token| !token.is_trivia()) {
-            self.report(DiagnosticKind::ExpectedExpression, hole_start);
-        }
-        if in_alignment && !alignment.iter().any(|token| !token.is_trivia()) {
-            self.report(DiagnosticKind::ExpectedExpression, hole_start);
+            tokens.push(token);
         }
         ScannedHole {
             hole: InterpolatedHole {
                 tokens,
-                alignment,
+                colon,
                 format,
                 span: Span::new(hole_start as u32, self.position as u32),
             },
@@ -2525,16 +2504,6 @@ mod tests {
                             out.push_str(&source[token.span.start as usize..token.span.end as usize]);
                         }
                     }
-                    if !hole.alignment.is_empty() {
-                        out.push(',');
-                        for token in &hole.alignment {
-                            if !token.is_trivia() {
-                                out.push_str(
-                                    &source[token.span.start as usize..token.span.end as usize],
-                                );
-                            }
-                        }
-                    }
                     if let Some(format) = &hole.format {
                         out.push(':');
                         out.push_str(format);
@@ -2605,12 +2574,8 @@ mod tests {
         };
         assert!(codes("$\"a{b\"").contains(&8076), "unclosed hole is CS8076");
         assert!(codes("$\"a}b\"").contains(&8086), "a lone `}}` is CS8086");
-        assert!(codes("$\"{}\"").contains(&1733), "an empty hole is CS1733");
-        assert!(codes("$\"{n,}\"").contains(&1733), "an empty alignment is CS1733");
         assert!(codes("$\"{n:}\"").contains(&8089), "an empty specifier is CS8089");
-        assert!(codes("$\"{c ? a : b}\"").contains(&8361), "a bare conditional is CS8361");
         assert!(codes("$\"{n:0;{0}}\"").contains(&1056), "a `{{` in a specifier is CS1056");
-        assert!(!codes("$\"{(c ? a : b)}\"").contains(&8361));
     }
 
     #[test]

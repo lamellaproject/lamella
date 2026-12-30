@@ -6,7 +6,6 @@ use crate::interpreter::{Completion, Interpreter};
 use crate::iterator::{create_collection_iterator, collection_iterator_next, IterationKind};
 use crate::object::{Collection, CollectionKind, Object, Property, PropertyKey, PropertyKind};
 use crate::value::{JsValue, ObjectId};
-use crate::Vec;
 
 pub(crate) fn install(interpreter: &mut Interpreter) {
     install_one(interpreter, CollectionKind::Map, construct_map);
@@ -131,17 +130,11 @@ fn weak_lookup(
     match lookup {
         Lookup::Has => Completion::Normal(JsValue::Boolean(true)),
         Lookup::Get => {
-            let value = interpreter
-                .object(id)
-                .collection
-                .as_ref()
-                .and_then(|c| c.entries[at].as_ref().map(|(_, value)| value.clone()));
-            Completion::Normal(value.unwrap_or(JsValue::Undefined))
+            Completion::Normal(value_at(interpreter, id, at))
         }
         Lookup::Delete => {
             if let Some(collection) = &mut interpreter.object_mut(id).collection {
-                collection.entries[at] = None;
-                collection.live = collection.live.saturating_sub(1);
+                collection.remove(at);
             }
             Completion::Normal(JsValue::Boolean(true))
         }
@@ -157,8 +150,10 @@ fn weak_map_set(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsVal
     if !can_be_held_weakly(&key) {
         return interpreter.type_error("a WeakMap key must be an object");
     }
-    insert(interpreter, id, key, arg(arguments, 1));
-    Completion::Normal(this)
+    match insert(interpreter, id, key, arg(arguments, 1)) {
+        Ok(()) => Completion::Normal(this),
+        Err(abrupt) => abrupt,
+    }
 }
 
 fn weak_set_add(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> Completion {
@@ -170,8 +165,10 @@ fn weak_set_add(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsVal
     if !can_be_held_weakly(&value) {
         return interpreter.type_error("a WeakSet value must be an object");
     }
-    insert(interpreter, id, value.clone(), value);
-    Completion::Normal(this)
+    match insert(interpreter, id, value.clone(), value) {
+        Ok(()) => Completion::Normal(this),
+        Err(abrupt) => abrupt,
+    }
 }
 
 /// `CanBeHeldWeakly`: an object, and nothing else in this profile.
@@ -283,8 +280,8 @@ fn set_for_each(i: &mut Interpreter, t: JsValue, a: &[JsValue]) -> Completion { 
 fn size(interpreter: &mut Interpreter, this: JsValue, kind: CollectionKind) -> Completion {
     match entries_of(interpreter, &this, kind) {
         Ok(id) => {
-            let live = interpreter.object(id).collection.as_ref().map_or(0, |c| c.live);
-            Completion::Normal(JsValue::Number(live as f64))
+            let size = interpreter.object(id).collection.as_ref().map_or(0, |c| c.entries().len());
+            Completion::Normal(JsValue::Number(size as f64))
         }
         Err(abrupt) => abrupt,
     }
@@ -317,8 +314,7 @@ fn remove(
         return Completion::Normal(JsValue::Boolean(false));
     };
     if let Some(collection) = &mut interpreter.object_mut(id).collection {
-        collection.entries[at] = None;
-        collection.live -= 1;
+        collection.remove(at);
     }
     Completion::Normal(JsValue::Boolean(true))
 }
@@ -329,10 +325,7 @@ fn clear(interpreter: &mut Interpreter, this: JsValue, kind: CollectionKind) -> 
         Err(abrupt) => return abrupt,
     };
     if let Some(collection) = &mut interpreter.object_mut(id).collection {
-        for slot in &mut collection.entries {
-            *slot = None;
-        }
-        collection.live = 0;
+        collection.clear();
     }
     Completion::Normal(JsValue::Undefined)
 }
@@ -352,17 +345,14 @@ fn for_each(
         return interpreter.type_error("the callback is not a function");
     }
     let this_arg = arg(arguments, 1);
-    let mut at = 0;
+    let mut from = 0;
+    let mark = interpreter.roots_mark();
     loop {
-        let slot = match &interpreter.object(id).collection {
-            Some(collection) => match collection.entries.get(at) {
-                Some(slot) => slot.clone(),
-                None => break,
-            },
-            None => break,
-        };
-        at += 1;
-        let Some((key, value)) = slot else { continue };
+        interpreter.cut_back(mark);
+        let step = interpreter.object(id).collection.as_ref().and_then(|collection| collection.step(from));
+        let Some((next, entry)) = step else { break };
+        let (key, value) = (entry.key.clone(), entry.value.clone());
+        from = next;
         let completion = interpreter.call_value(
             &callback,
             this_arg.clone(),
@@ -380,12 +370,10 @@ fn map_get(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) 
         Ok(id) => id,
         Err(abrupt) => return abrupt,
     };
-    let found = find(interpreter, id, &arg(arguments, 0)).and_then(|at| {
-        interpreter.object(id).collection.as_ref().and_then(|c| {
-            c.entries[at].as_ref().map(|(_, value)| value.clone())
-        })
-    });
-    Completion::Normal(found.unwrap_or(JsValue::Undefined))
+    Completion::Normal(match find(interpreter, id, &arg(arguments, 0)) {
+        Some(at) => value_at(interpreter, id, at),
+        None => JsValue::Undefined,
+    })
 }
 
 fn map_set(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> Completion {
@@ -393,8 +381,10 @@ fn map_set(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) 
         Ok(id) => id,
         Err(abrupt) => return abrupt,
     };
-    insert(interpreter, id, arg(arguments, 0), arg(arguments, 1));
-    Completion::Normal(this)
+    match insert(interpreter, id, arg(arguments, 0), arg(arguments, 1)) {
+        Ok(()) => Completion::Normal(this),
+        Err(abrupt) => abrupt,
+    }
 }
 
 fn set_add(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) -> Completion {
@@ -403,8 +393,10 @@ fn set_add(interpreter: &mut Interpreter, this: JsValue, arguments: &[JsValue]) 
         Err(abrupt) => return abrupt,
     };
     let value = arg(arguments, 0);
-    insert(interpreter, id, value.clone(), value);
-    Completion::Normal(this)
+    match insert(interpreter, id, value.clone(), value) {
+        Ok(()) => Completion::Normal(this),
+        Err(abrupt) => abrupt,
+    }
 }
 
 /// `keys`, `values`, `entries`, and the `Symbol.iterator` that must be the SAME function object as
@@ -499,7 +491,7 @@ fn construct_of_kind(
     };
     let prototype = interpreter.instance_prototype(intrinsic);
     let mut object = Object::new(Some(prototype));
-    object.collection = Some(crate::Box::new(Collection { entries: Vec::new(), live: 0, kind }));
+    object.collection = Some(crate::Box::new(Collection::new(kind)));
     let id = interpreter.allocate(object);
 
     let source = arg(arguments, 0);
@@ -518,7 +510,9 @@ fn construct_of_kind(
         Ok(record) => record,
         Err(abrupt) => return abrupt,
     };
+    let mark = interpreter.roots_mark();
     loop {
+        interpreter.cut_back(mark);
         let step = match crate::iterator::iterator_step(interpreter, &mut record) {
             Ok(Some(result)) => result,
             Ok(None) => break,
@@ -594,17 +588,24 @@ fn entries_of(
     Err(interpreter.type_error(&crate::format!("this method requires {name}")))
 }
 
-/// The index of a live entry with this key, by `SameValueZero`.
+/// Where the entry with this key stands, by `SameValueZero`. The next change to the collection moves it.
 fn find(interpreter: &Interpreter, id: ObjectId, key: &JsValue) -> Option<usize> {
     let collection = interpreter.object(id).collection.as_ref()?;
-    collection.entries.iter().position(|slot| {
-        slot.as_ref().is_some_and(|(existing, _)| same_value_zero(existing, key))
-    })
+    collection.entries().iter().position(|entry| same_value_zero(&entry.key, key))
+}
+
+/// The value of the entry [`find`] found at `at`.
+fn value_at(interpreter: &Interpreter, id: ObjectId, at: usize) -> JsValue {
+    let entry = interpreter.object(id).collection.as_ref().and_then(|collection| collection.entries().get(at));
+    entry.map_or(JsValue::Undefined, |entry| entry.value.clone())
 }
 
 /// SETTING AN EXISTING KEY REPLACES ITS VALUE AND KEEPS ITS POSITION. Appending instead would
 /// reorder the collection on an ordinary overwrite, which `forEach` would then report.
-fn insert(interpreter: &mut Interpreter, id: ObjectId, key: JsValue, value: JsValue) {
+///
+/// A new entry's room is asked for before the entry is added, so a heap that cannot give it is the
+/// program's `RangeError`, and the collection is left as it was.
+fn insert(interpreter: &mut Interpreter, id: ObjectId, key: JsValue, value: JsValue) -> Result<(), Completion> {
     let key = match key {
         JsValue::Number(number) if number == 0.0 => JsValue::Number(0.0),
         other => other,
@@ -614,14 +615,20 @@ fn insert(interpreter: &mut Interpreter, id: ObjectId, key: JsValue, value: JsVa
     let value = if is_set { key.clone() } else { value };
     if let Some(at) = find(interpreter, id, &key) {
         if let Some(collection) = &mut interpreter.object_mut(id).collection {
-            collection.entries[at] = Some((key, value));
+            collection.set_value(at, value);
         }
-        return;
+        return Ok(());
     }
-    if let Some(collection) = &mut interpreter.object_mut(id).collection {
-        collection.entries.push(Some((key, value)));
-        collection.live += 1;
+    let request = interpreter.object(id).collection.as_ref().map_or(0, |collection| collection.growth_for_one_more());
+    if request > 0 {
+        interpreter.make_room(request)?;
     }
+    let Some(collection) = &mut interpreter.object_mut(id).collection else { return Ok(()) };
+    if !collection.reserve_one_more() {
+        return Err(interpreter.out_of_memory());
+    }
+    collection.push(key, value);
+    Ok(())
 }
 
 fn to_string_tag(interpreter: &mut Interpreter, target: ObjectId, tag: &str) {

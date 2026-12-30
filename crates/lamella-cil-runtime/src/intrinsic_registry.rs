@@ -29,11 +29,13 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(app_domain_friendly_name),
     #[cfg(feature = "reflection")]
     entry!(app_domain_assemblies),
+    entry!(array_can_write_as),
     entry!(array_clear_range),
     entry!(array_copy_range),
     entry!(array_clone),
     entry!(array_clone_range),
     entry!(array_create_instance),
+    entry!(array_element_type),
     entry!(array_empty),
     entry!(array_get_value),
     entry!(array_rank),
@@ -136,6 +138,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(decimal_to_double),
     entry!(delegate_clone),
     entry!(delegate_combine),
+    entry!(delegate_copy_entries),
     entry!(delegate_entries),
     entry!(delegate_equals),
     entry!(delegate_equals_object),
@@ -604,6 +607,10 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(wifi_record_write),
     #[cfg(feature = "wifi")]
     entry!(wifi_state),
+    #[cfg(feature = "runtime-async")]
+    entry!(async_suspend),
+    #[cfg(feature = "runtime-async")]
+    entry!(async_resume),
 ];
 
 /// The intrinsic-ABI LEVEL a target advertises in its Lamella Link profile identity. Bump it ONLY

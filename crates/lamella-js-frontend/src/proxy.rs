@@ -51,7 +51,11 @@ fn parts(
         .as_ref()
         .map(|data| (data.target, data.handler));
     match data {
-        Some((Some(target), Some(handler))) => Ok((target, handler)),
+        Some((Some(target), Some(handler))) => {
+            interpreter.root_object(target);
+            interpreter.root_object(handler);
+            Ok((target, handler))
+        }
         Some(_) => Err(interpreter
             .type_error("this proxy has been revoked and can no longer be used")),
         None => Err(interpreter.type_error("not a proxy")),
@@ -557,7 +561,9 @@ pub(crate) fn own_keys(
     let target_keys = interpreter.own_keys_of(target)?;
     let mut non_configurable = Vec::new();
     let mut configurable = Vec::new();
+    let mark = interpreter.roots_mark();
     for key in target_keys {
+        interpreter.cut_back(mark);
         match interpreter.own_property(target, &key)? {
             Some(property) if !property.configurable => non_configurable.push(key),
             _ => configurable.push(key),

@@ -957,6 +957,8 @@ fn lower_module_inner(
         None,
         None,
         &Default::default(),
+        None,
+        &[],
     )
         .map(|(bytes, ..)| bytes)
 }
@@ -1151,6 +1153,8 @@ fn lower_module_to_image(
     string_handle: Option<u32>,
     type_handle: Option<u32>,
     records: &crate::build::reflection::Records,
+    task_dispatch: Option<usize>,
+    async_steps: &[usize],
 ) -> Result<LoweredModule, LowerError> {
     let mut program = funcs.to_vec();
     if !relocate {
@@ -1187,6 +1191,10 @@ fn lower_module_to_image(
         enc.bind_label(func_labels[index]);
         let mut frame = FrameFacts::default();
         offsets.push(enc.position());
+        let share_slots = debug.is_none() && async_steps.contains(&index);
+        if task_dispatch == Some(index) {
+            crate::task_callbacks::riscv(&mut enc);
+        }
         let source_map = debug
             .and_then(|d| d.source_maps.get(index))
             .map(|m| m.rows.as_slice())
@@ -1220,6 +1228,7 @@ fn lower_module_to_image(
                     &mut LiteralPool::new(),
                     &mut Vec::new(),
                     relocate,
+                    share_slots,
                     source_map,
                     &mut Vec::new(),
                     &mut FrameFacts::default(),
@@ -1247,6 +1256,7 @@ fn lower_module_to_image(
                         &mut literals,
                         &mut literal_layout.sites,
                         relocate,
+                        share_slots,
                         source_map,
                         &mut lines,
                         &mut frame,
@@ -1270,6 +1280,7 @@ fn lower_module_to_image(
                 &mut literals,
                 &mut literal_layout.sites,
                 relocate,
+                share_slots,
                 source_map,
                 &mut lines,
                 &mut frame,
@@ -1410,14 +1421,15 @@ fn lower_module_to_image(
     let mut arrayi = 0;
     while arrayi < type_descs.len() {
         if type_descs[arrayi].element.is_none() {
-            type_descs[arrayi].element = records.vector_element(type_desc_labels[arrayi].0);
+            type_descs[arrayi].element = records.array_element(type_desc_labels[arrayi].0);
         }
         let Some(element) = type_descs[arrayi].element else {
             arrayi += 1;
             continue;
         };
-        let elements_are_references =
-            type_descs[arrayi].words.get(1) == Some(&crate::resolver::ELEMENT_KIND_REFERENCE);
+        // The element of a reflected array is never used for its stride.
+        let needs_layout = !crate::resolver::is_reflected_array(type_desc_labels[arrayi].0)
+            && type_descs[arrayi].words.get(1) != Some(&crate::resolver::ELEMENT_KIND_REFERENCE);
         let laid = |labels: &[(TypeHandle, Label)]| labels.iter().position(|(h, _)| *h == element);
         if laid(&type_desc_labels).is_none()
             && crate::resolver::reference_handle_parts(element).is_none()
@@ -1436,7 +1448,7 @@ fn lower_module_to_image(
                     });
                     type_desc_labels.push((element, label));
                 }
-                None if elements_are_references => {
+                None if !needs_layout => {
                     let label = enc.new_label();
                     type_descs.push(DescEmit {
                         label,
@@ -1451,7 +1463,7 @@ fn lower_module_to_image(
                 None => type_descs[arrayi].element = None,
             }
         }
-        if !elements_are_references {
+        if needs_layout {
             if let Some(pos) = laid(&type_desc_labels) {
                 if type_descs[pos].words.first().copied().unwrap_or(0) == 0 {
                     type_descs[arrayi].element = None;
@@ -1878,6 +1890,8 @@ pub(crate) fn lower_object_with_records(
         qualifiers.string,
         qualifiers.type_object_class,
         records,
+        resolver.and_then(crate::task_callbacks::dispatch),
+        &resolver.map(crate::task_callbacks::async_steps).unwrap_or_default(),
     )?;
     let method_records: Vec<(usize, MethodRecordInfo)> = method_records
         .into_iter()
@@ -2373,6 +2387,7 @@ fn lower_function(
     literals: &mut LiteralPool<Label>,
     literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
+    share_slots: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
     frame_facts: &mut FrameFacts,
@@ -2393,6 +2408,7 @@ fn lower_function(
         literals,
         literal_sites,
         relocate,
+        share_slots,
         source_map,
         line_table,
         frame_facts,
@@ -2424,6 +2440,7 @@ fn lower_function_body(
     literals: &mut LiteralPool<Label>,
     literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
+    share_slots: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
     frame_facts: &mut FrameFacts,
@@ -2519,6 +2536,7 @@ fn lower_function_body(
             literals,
             literal_sites,
             relocate,
+            share_slots,
             source_map,
             line_table,
             frame_facts,
@@ -3024,8 +3042,8 @@ fn spilled_slot_offsets(func: &Function, out_args_bytes: i32) -> (Vec<i32>, i32)
 }
 
 /// The METHOD_SLOTS root list for one all-spilled riscv frame: EVERY ref-typed value's slot
-/// (each value owns a slot on this path, so the enumeration is complete by construction --
-/// liveness-free, made sound by the prologue's ref-slot zero-init). `offsets` are the frame's
+/// (values sharing a slot have the same root kind and the prologue clears each
+/// non-parameter root before the first call). `offsets` are the frame's
 /// value-slot byte offsets from SP, the SAME computation the emitted loads/stores use, so a
 /// record's rows can never drift from the slots the code writes. Kinds mirror the ARM builder:
 /// an `ObjectRef` a `RefToInt` derives a raw pointer from in an anchor-seam-calling function is
@@ -3052,10 +3070,8 @@ fn method_record_roots(
 /// frame: every value gets a 4-byte stack slot, each instruction loads its operands into the
 /// `t0`-`t2` scratch registers, computes, and stores the result back. Nothing live sits in a
 /// register across a call, so the caller's values survive with no callee-saved bookkeeping (only
-/// `ra` is saved). This lifts the register-only path's value-count cap. The frame's slot offsets
-/// must fit the 12-bit `lw`/`sw` immediate, so a function past ~500 values is rejected (deferred).
-/// Block parameters move slot-to-slot through `t0`: every value has a distinct slot, so the
-/// sequential move is sound (the register path's no-alias assumption).
+/// `ra` is saved). Block parameters move slot-to-slot through `t0`. Each
+/// argument and its destination overlap at the edge in [`crate::regalloc::slot_spans`].
 #[allow(clippy::too_many_arguments)]
 fn lower_function_spilled(
     enc: &mut Encoder,
@@ -3072,6 +3088,7 @@ fn lower_function_spilled(
     literals: &mut LiteralPool<Label>,
     literal_sites: &mut Vec<(u32, usize)>,
     relocate: bool,
+    share_slots: bool,
     source_map: &[Vec<u32>],
     line_table: &mut Vec<(u32, u32)>,
     frame_facts: &mut FrameFacts,
@@ -3127,6 +3144,18 @@ fn lower_function_spilled(
         .unwrap_or(0);
     let out_args_bytes = out_args_words as i32 * 4;
     let (offsets, used) = spilled_slot_offsets(func, out_args_bytes);
+    // A large async method can have hundreds of short-lived values. A
+    // callback that completes the next task keeps this frame for every
+    // nested completion. When offsets would exceed a signed immediate,
+    // use the same disjoint live ranges and root kinds as ARM. Keep the
+    // RV32E and flat layouts and the existing upper bound on frame size.
+    let share = share_slots && relocate && !saves_scratch && (FRAME_IMM_MAX + 1..=32768).contains(&used);
+    let (offsets, used) = if share {
+        let slots = crate::spill_slots::layout(func, true, out_args_bytes as u16);
+        (slots.offsets.into_iter().map(i32::from).collect(), i32::from(slots.used))
+    } else {
+        (offsets, used)
+    };
     let local_head = used;
     let ra_off = used + i32::from(local_memory.is_some()) * 4;
     let release_local_memory = |enc: &mut Encoder, relocs: &mut Vec<(u32, u32)>| {
@@ -3243,7 +3272,9 @@ fn lower_function_spilled(
 
     if relocate && has_safepoint {
         for (v, ty) in func.value_types.iter().enumerate() {
-            if entry.params.contains(&ValueId(v as u32)) {
+            // A later reference may reuse an argument's slot. Its initial
+            // value is the argument just stored by the prologue.
+            if entry.params.iter().any(|p| offsets[p.index()] == offsets[v]) {
                 continue;
             }
             for (offset, _) in crate::stackmaps::slot_roots(*ty, false) {
@@ -3257,11 +3288,21 @@ fn lower_function_spilled(
         enc.j(block_labels[func.entry.index()]);
     }
 
+    let mut collection_sites = None;
     for (index, block) in func.blocks.iter().enumerate() {
         enc.bind_label(block_labels[index]);
         for (inst_pos, (result, inst)) in block.insts.iter().enumerate() {
             if let Some(&cil) = source_map.get(index).and_then(|b| b.get(inst_pos)) {
                 line_table.push((enc.position(), cil));
+            }
+            if let Some(args) = crate::stackmaps::collection_args(inst, externs) {
+                let sites = collection_sites.get_or_insert_with(|| {
+                    crate::regalloc::safepoint_roots(func, &func.value_types)
+                });
+                let live = sites[index][inst_pos].as_deref().expect("call safepoint");
+                for off in crate::stackmaps::dead_object_slots(func, externs, &offsets, live, args) {
+                    slot_store(enc, Reg::ZERO, off);
+                }
             }
             if let Inst::LocalAlloc { size } = inst {
                 let (alloc, _) = local_memory.ok_or(LowerError::ControlFlowUnsupported)?;
@@ -4807,6 +4848,14 @@ fn lower_inst_spilled(
             let (_, _, _) = crate::resolver::array_header(words).ok_or(LowerError::Unsupported)?;
             let handle = TypeHandle(*handle);
             let element = element.map(TypeHandle);
+            // A pointer named only by an array literal still needs its
+            // entire pointee chain. Stage it before lay_base_chains runs.
+            if crate::resolver::is_reflected_array(handle)
+                && let Some(ty) = element
+                && descriptors.iter().any(|m| m.handle == ty && m.pointee.is_some())
+            {
+                descriptor_label(enc, ty, descriptors, 0, &[], type_descs, type_desc_labels, externs);
+            }
             let label = descriptor_label(
                 enc, handle, descriptors, 0, &[], type_descs, type_desc_labels, externs,
             );
@@ -9486,6 +9535,35 @@ mod tests {
             lower_object(&[func], &["wide"], &[], &[]).is_ok(),
             "a frame past the immediate lowers via the far-access path"
         );
+    }
+
+    #[test]
+    fn a_large_async_step_keeps_its_argument_until_the_first_call() {
+        // The last call can reuse the slot of the first call's argument.
+        // The collector reads both as one root. Clearing the slot in the
+        // prologue would turn the argument into null.
+        let mut func = wide_frame_func(600);
+        func.params = vec![MirType::ObjectRef];
+        func.ret = Some(MirType::ObjectRef);
+        func.value_types[0] = MirType::ObjectRef;
+        func.value_types[599] = MirType::ObjectRef;
+        let body = &mut func.blocks[0];
+        body.params.push(ValueId(0));
+        body.insts.remove(0);
+        body.insts[0].1 = Inst::CallNative { symbol: 0, args: vec![ValueId(0)] };
+        body.insts[598].1 = Inst::CallNative { symbol: 1, args: Vec::new() };
+        let module = lower_module_to_image(
+            &[func], AllocSite::None, &[], &mut vec!["first".into(), "last".into()],
+            RiscvProfile::Rv32im, true, false, None, None, None, &Default::default(), None, &[0],
+        ).unwrap();
+        let record = module.7[0].as_ref().unwrap();
+        assert_eq!(record.roots, vec![STACKMAP_KIND_OBJECT_REF << 14]);
+        assert_eq!(record.frame_words, 4);
+        let mut expected = Encoder::new();
+        slot_store(&mut expected, Reg::A0, 0);
+        slot_load(&mut expected, Reg::A0, 0);
+        let save_then_read = expected.finish().unwrap().bytes;
+        assert!(module.0.windows(save_then_read.len()).any(|w| w == save_then_read));
     }
 
     #[test]

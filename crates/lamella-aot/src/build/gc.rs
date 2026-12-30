@@ -1,5 +1,4 @@
-//! Native images bind the four collector operations even when the class
-//! library allows an empty implementation on a tier without a collector.
+//! Native images bind the collector controls and weak reference cells.
 
 use super::*;
 use cil::CallResolver;
@@ -11,7 +10,16 @@ pub(super) fn required(
     method: &Method,
     signature: Option<&MethodSig>,
 ) -> bool {
-    if (owner.namespace, owner.name) != ("System", "GC") || !core.is_core_library() {
+    if owner.namespace != "System" || !core.is_core_library() {
+        return false;
+    }
+    if owner.name == "WeakReference" {
+        return matches!(
+            method.name(),
+            Some("MakeWeakCell" | "ReadWeakCell" | "WriteWeakCell")
+        );
+    }
+    if owner.name != "GC" {
         return false;
     }
     match method.name() {
@@ -33,8 +41,14 @@ pub(super) fn required_body<'a>(
     signature: &Option<MethodSig>,
 ) -> Result<Function, BuildError> {
     if assembly.is_runtime_provided(method.token())
-        && let SeamEmission::Synthesized(body) =
-            synthesized_seam_body(assembly, references, owner, method, signature, SeamTarget::Library)
+        && let SeamEmission::Synthesized(body) = synthesized_seam_body(
+            assembly,
+            references,
+            owner,
+            method,
+            signature,
+            SeamTarget::Library,
+        )
     {
         return Ok(body);
     }
@@ -53,12 +67,23 @@ pub(super) fn body(core: &Assembly, method: &Method, sig: &MethodSig) -> Option<
         || sig.is_vararg
         || sig.generic_param_count != 0
         || !sig.required_modifiers.is_empty()
-        || sig.return_type != SigType::Void
         || !core.is_runtime_provided(method.token())
     {
         return None;
     }
-    let (import, can_fail) = match (method.name()?, sig.parameters.as_slice()) {
+    let name = method.name()?;
+    if matches!(name, "MakeWeakCell" | "ReadWeakCell" | "WriteWeakCell") {
+        // Only the class library can construct the opaque cell. Reject a
+        // mismatched signature before it can be used as a field address.
+        if method.flags() & 7 != 1 {
+            return None;
+        }
+        return weak_cell(name, &sig.parameters, &sig.return_type);
+    }
+    if sig.return_type != SigType::Void {
+        return None;
+    }
+    let (import, can_fail) = match (name, sig.parameters.as_slice()) {
         // GC.Collect returns normally even if the collector declines the
         // request because it cannot track all the pinned objects.
         ("Collect", []) => ("lamella_gc_force", false),
@@ -121,6 +146,89 @@ pub(super) fn body(core: &Assembly, method: &Method, sig: &MethodSig) -> Option<
     Some(b.finish(None))
 }
 
+fn weak_cell(name: &str, params: &[SigType], result: &SigType) -> Option<Function> {
+    let object = MirType::ObjectRef;
+    match (name, params, result) {
+        ("MakeWeakCell", [SigType::Object], SigType::Object) => {
+            let (mut b, args) = MirBuilder::new(&[object]);
+            let descriptor = b.emit(
+                MirType::I32,
+                Inst::PInvoke {
+                    import: "lamella_gc_weak_cell_type".into(),
+                    args: Vec::new(),
+                },
+            );
+            let size = b.emit(
+                MirType::I32,
+                Inst::ConstInt {
+                    ty: MirType::I32,
+                    value: 4,
+                },
+            );
+            // The target remains a managed argument across allocation.
+            // A collection can move it before the store into the cell.
+            let cell = b.emit(
+                object,
+                Inst::PInvoke {
+                    import: "lamella_gc_alloc".into(),
+                    args: vec![size, descriptor],
+                },
+            );
+            let address = b.emit(
+                MirType::I32,
+                Inst::Convert {
+                    value: cell,
+                    kind: ConvKind::RefToInt,
+                },
+            );
+            let ready = b.block();
+            let exhausted = b.block();
+            b.branch(address, ready, exhausted);
+            b.at(exhausted);
+            let tag = b.emit(
+                MirType::I32,
+                Inst::ConstInt {
+                    ty: MirType::I32,
+                    value: i64::from(cil::ImplicitFault::HEAP.tag()),
+                },
+            );
+            b.publish_exception(tag, None);
+            b.ret(cell);
+            b.at(ready);
+            b.side(Inst::FieldStore {
+                base: cell,
+                offset: 0,
+                value: args[0],
+            });
+            b.ret(cell);
+            Some(b.finish(Some(object)))
+        }
+        ("ReadWeakCell", [SigType::Object], SigType::Object) => {
+            let (mut b, args) = MirBuilder::new(&[object]);
+            let target = b.emit(
+                object,
+                Inst::FieldLoad {
+                    base: args[0],
+                    offset: 0,
+                },
+            );
+            b.ret(target);
+            Some(b.finish(Some(object)))
+        }
+        ("WriteWeakCell", [SigType::Object, SigType::Object], SigType::Void) => {
+            let (mut b, args) = MirBuilder::new(&[object, object]);
+            b.side(Inst::FieldStore {
+                base: args[0],
+                offset: 0,
+                value: args[1],
+            });
+            b.ret_void();
+            Some(b.finish(None))
+        }
+        _ => None,
+    }
+}
+
 fn argument_null(b: &mut MirBuilder, core: &Assembly, failed: usize) -> Option<()> {
     let ty = core.find_type("System", "ArgumentNullException")?;
     let layout = MetadataResolver::new(core)
@@ -163,4 +271,63 @@ fn argument_null(b: &mut MirBuilder, core: &Assembly, failed: usize) -> Option<(
     b.publish_exception(tag, Some(instance));
     b.ret_void();
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_cell_helpers_accept_only_the_three_private_signatures() {
+        use SigType::{Object, Void};
+        for (name, params, ret) in [
+            ("MakeWeakCell", &[Object][..], Object),
+            ("ReadWeakCell", &[Object][..], Object),
+            ("WriteWeakCell", &[Object, Object][..], Void),
+        ] {
+            let body = weak_cell(name, params, &ret).unwrap();
+            lamella_ir::verify(&body).expect("valid weak cell helper");
+            assert!(weak_cell(name, &[], &ret).is_none());
+            assert!(weak_cell(name, params, &SigType::I4).is_none());
+            assert!(weak_cell(name, &[SigType::I4], &ret).is_none());
+        }
+        assert!(weak_cell("Unknown", &[Object], &Object).is_none());
+    }
+
+    #[test]
+    fn weak_cell_target_stays_a_reference_until_after_allocation() {
+        let body = weak_cell("MakeWeakCell", &[SigType::Object], &SigType::Object).unwrap();
+        let entry = &body.blocks[0];
+        let target = entry.params[0];
+        assert_eq!(body.value_types[target.0 as usize], MirType::ObjectRef);
+        let cell = entry
+            .insts
+            .iter()
+            .find_map(|(id, inst)| match inst {
+                Inst::PInvoke { import, args } if &**import == "lamella_gc_alloc" => {
+                    assert!(!args.contains(&target));
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let stores: Vec<_> = body
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|(_, i)| {
+                if let Inst::FieldStore {
+                    base,
+                    offset,
+                    value,
+                } = i
+                {
+                    Some((*base, *offset, *value))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stores, [(cell, 0, target)]);
+    }
 }

@@ -36,7 +36,13 @@ mod parallel_moves;
 mod struct_storage;
 
 #[cfg(any(feature = "arm32", feature = "riscv32"))]
+mod spill_slots;
+
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
 mod dispatch;
+
+#[cfg(any(feature = "arm32", feature = "riscv32"))]
+mod task_callbacks;
 
 #[cfg(any(feature = "arm32", feature = "riscv32", feature = "wasm"))]
 mod stringgen;

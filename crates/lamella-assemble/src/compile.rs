@@ -56,6 +56,8 @@ mod async_entry;
 mod task_machine;
 mod records;
 mod reference_delegates;
+mod locals_init;
+mod delegate_copy;
 
 const TYPE_REF: u8 = 0x01;
 const TYPE_DEF: u8 = 0x02;
@@ -398,6 +400,11 @@ pub fn compile_source(
 #[cfg(any(unix, windows))]
 pub(crate) fn on_compile_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     const COMPILE_STACK_BYTES: usize = 64 * 1024 * 1024;
+    let shared = crate::shared::take();
+    let work = move || {
+        crate::shared::give(shared);
+        work()
+    };
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name(alloc::string::String::from("lamella-compile"))
@@ -413,6 +420,19 @@ pub(crate) fn on_compile_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn on_compile_stack<T>(work: impl FnOnce() -> T) -> T {
     work()
+}
+
+/// The types of `references` for the program `assembly_name`: what [`crate::shared`] was given for this
+/// compile, or else what the binder reads now.
+#[cfg(any(unix, windows))]
+fn imported_references(references: &[Assembly], assembly_name: &str) -> Model {
+    crate::shared::given().unwrap_or_else(|| load_references(references, assembly_name))
+}
+
+/// The types of `references` for the program `assembly_name`.
+#[cfg(not(any(unix, windows)))]
+fn imported_references(references: &[Assembly], assembly_name: &str) -> Model {
+    load_references(references, assembly_name)
 }
 
 /// Like [`compile_source`], but scans `source` under `options` (9.4.2): how identifiers are
@@ -586,7 +606,7 @@ fn compile_with_target(
     language_version: LanguageVersion,
     target: OutputKind,
 ) -> Compilation {
-    let imported = load_references(references, assembly_name);
+    let imported = imported_references(references, assembly_name);
     // The members of the records come first. The search for an entry point reads the declarations.
     let unit = &*lamella_binder::records::prepare_unit(unit, &imported, language_version);
     let unit: &CompilationUnit = &async_entry::prepare_unit(unit, &imported, language_version, target);
@@ -977,7 +997,7 @@ fn selected_reference_model(
             references, assembly_name, selection.reference_aliases, units,
         )
     } else {
-        load_references(references, assembly_name)
+        imported_references(references, assembly_name)
     };
     model.set_entry_request(selection.entry_type);
     model
@@ -1319,6 +1339,11 @@ fn emit_source_types(
     }
     register_external_type_scopes(binder.model(), &mut image);
     register_assembly_identities(references, &mut image);
+    // A program names the runtime of the core library that it is compiled against. Without such a reference it
+    // is a core library itself and names the usual one.
+    if let Some(core) = references.iter().find(|reference| reference.is_core_library()) {
+        image.set_target_runtime(core.image().version(), core.image().table_schema().unwrap_or(2));
+    }
     let object =
         declared_system_type(&tokens, "Object").unwrap_or_else(|| image.object_type());
     let mut entry_point = None;
@@ -1967,6 +1992,27 @@ fn primitive_element_code(special: SpecialType) -> Option<u8> {
     })
 }
 
+/// Whether `member` is a method that can start the program: a static `Main` with one of the signatures of an
+/// entry point, so that an overload like `Main(int)` is passed over in favor of `Main()` or `Main(string[])`.
+/// The code of an `extern` one lies elsewhere. A generic method, a method in a generic type and an abstract one
+/// are passed over. `type_parameters` are those of the declaring type and of the types around it.
+fn is_entry_point(
+    binder: &Binder,
+    enclosing: &TypeSymbol,
+    type_parameters: &[Box<str>],
+    member: &Member,
+) -> bool {
+    let Member::Method { modifiers, return_type, name, type_parameters: own, parameters, is_vararg, .. } = member else {
+        return false;
+    };
+    &**name == "Main"
+        && modifiers.contains(&Modifier::Static)
+        && !modifiers.contains(&Modifier::Abstract)
+        && type_parameters.is_empty()
+        && own.is_empty()
+        && is_entry_point_signature(binder, enclosing, parameters, return_type, *is_vararg)
+}
+
 /// Resolve aliases in the declaring file before choosing the token for Main
 /// (ECMA-334 2nd ed 10.1, Application startup).
 fn is_entry_point_signature(
@@ -2321,7 +2367,7 @@ pub(crate) fn build_submission_delta(
     };
     let body_image = MethodBodyImage {
         max_stack,
-        init_locals: local_var_sig.is_some(),
+        init_locals: locals_init::needs_initialization(local_var_sig, &emitted.code),
         local_var_sig,
         code: emitted.code.into_boxed_slice(),
         handlers: emitted.handlers.into_boxed_slice(),
@@ -4205,12 +4251,7 @@ fn emit_type_inner(
                 {
                     tokens.top_level_entry_point = Some(token);
                 }
-                if entry_point.is_none()
-                    && &**name == "Main"
-                    && modifiers.contains(&Modifier::Static)
-                    && own_parameters.is_empty()
-                    && type_parameters.is_empty()
-                    && is_entry_point_signature(binder, &enclosing, parameters, return_type, *is_vararg)
+                if entry_point.is_none() && is_entry_point(binder, &enclosing, &own_parameters, member)
                 {
                     *entry_point = Some(token);
                 }
@@ -4225,10 +4266,13 @@ fn emit_type_inner(
                 attributes,
                 ..
             } if find_dll_import(name, attributes).is_some() => {
-                emit_pinvoke_method(
+                let token = emit_pinvoke_method(
                     image, binder, tokens, &enclosing, modifiers, name, return_type, parameters,
                     attributes,
                 )?;
+                if entry_point.is_none() && is_entry_point(binder, &enclosing, &own_parameters, member) {
+                    *entry_point = Some(token);
+                }
             }
             Member::Method {
                 modifiers,
@@ -4252,6 +4296,9 @@ fn emit_type_inner(
                 )?;
                 emit_attributes(image, binder, tokens, &enclosing, token, attributes);
                 records::emit_record_method_markers(image, binder, tokens, &enclosing, declaration, member, token)?;
+                if entry_point.is_none() && is_entry_point(binder, &enclosing, &own_parameters, member) {
+                    *entry_point = Some(token);
+                }
             }
             Member::Operator {
                 modifiers,
@@ -6833,7 +6880,7 @@ fn emit_pinvoke_method(
     return_type: &TypeRef,
     parameters: &[Parameter],
     attributes: &[AttributeSection],
-) -> Result<(), crate::EmitError> {
+) -> Result<Token, crate::EmitError> {
     let Some(dll_import) = find_dll_import(name, attributes) else {
         return Err(crate::EmitError::Unsupported(
             "an extern method without a [DllImport] is not lowered",
@@ -6865,7 +6912,7 @@ fn emit_pinvoke_method(
     );
     let module_ref = image.add_module_ref(&dll_import.library);
     image.add_impl_map(method, dll_import.mapping_flags, &dll_import.entry_point, module_ref);
-    Ok(())
+    Ok(method)
 }
 
 /// Emits an explicit constructor as an instance `.ctor`. A class constructor chains to
@@ -8170,7 +8217,7 @@ fn emit_bound_body_in_scope(
     };
     let body_image = MethodBodyImage {
         max_stack,
-        init_locals: local_var_sig.is_some(),
+        init_locals: locals_init::needs_initialization(local_var_sig, &code),
         local_var_sig,
         code: code.into_boxed_slice(),
         handlers: handlers.into_boxed_slice(),
@@ -8215,6 +8262,7 @@ fn emit_bound_body_in_scope(
         IL_MANAGED | impl_flags,
         &partial_methods::parameter_rows(tokens, parameter_names),
     );
+    if is_static && !byref_params.is_empty() { crate::expr::receiver::record_helper(tokens, method, bound); }
     if readonly_return {
         mark_readonly_return(image, tokens, method);
     }
@@ -11621,6 +11669,7 @@ fn mint_generic_call_site(
         return;
     };
     let spec = image.method_spec(definition, &method_spec_signature(&arguments));
+    if tokens.read_only_helpers.contains(&definition) { tokens.read_only_helpers.insert(spec); }
     tokens.insert_method(&method.declaring_type, &method.name, &site_key, spec);
 }
 
@@ -12596,7 +12645,7 @@ fn mint_nullable_step(
     tokens: &mut Tokens,
 ) {
     let Some(underlying) = lamella_binder::nullable_underlying(ty) else {
-        return;
+        return mint_step_operator(ty, increment, image, tokens);
     };
     let Some(nullable) = tokens.constant_model.get("System", "Nullable`1") else { return };
     let [slot] = nullable.type_parameters.as_slice() else { return };
@@ -12628,10 +12677,20 @@ fn mint_nullable_step(
             })),
         }, image, tokens);
     }
+    mint_step_operator(underlying, increment, image, tokens);
+}
+
+/// Mints the operator that a step of `underlying` calls, unless this module declares it on a type that is not generic.
+fn mint_step_operator(
+    underlying: &TypeSymbol,
+    increment: bool,
+    image: &mut ImageBuilder,
+    tokens: &mut Tokens,
+) {
     let name = if increment { "op_Increment" } else { "op_Decrement" };
     if *underlying == TypeSymbol::Special(SpecialType::Decimal) {
         mint_decimal_step(name, image, tokens);
-    } else if !matches!(underlying, TypeSymbol::Special(_))
+    } else if matches!(underlying, TypeSymbol::Named(_) | TypeSymbol::Instantiation { .. })
         && !tokens.is_enum(underlying)
         && tokens.method(underlying, name, core::slice::from_ref(underlying)).is_none()
     {

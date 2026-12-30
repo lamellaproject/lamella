@@ -1894,6 +1894,8 @@ pub enum GeneratedDefinition {
     Anonymous(AnonymousShape),
     /// The open signature of a function that requires its own delegate.
     Delegate(NaturalDelegate),
+    /// The shared method that copies a delegate into a different runtime type.
+    DelegateCopy,
 }
 
 /// The definition uses a slot for each property. Each creation supplies the types
@@ -1981,9 +1983,17 @@ impl Model {
             match definition {
                 GeneratedDefinition::Anonymous(shape) => self.insert(anonymous_type_info(shape)),
                 GeneratedDefinition::Delegate(shape) => self.insert(shape.type_info()),
+                // This class has no source-visible members.
+                GeneratedDefinition::DelegateCopy => {}
             }
         }
         self.generated = definitions.to_vec();
+    }
+
+    pub(crate) fn require_delegate_copy(&mut self) {
+        if !self.generated.contains(&GeneratedDefinition::DelegateCopy) {
+            self.generated.push(GeneratedDefinition::DelegateCopy);
+        }
     }
 
     pub(crate) fn intern_anonymous_type(
@@ -2418,20 +2428,6 @@ impl Model {
             (range.start..).zip(methods).filter(|(_, method)| &*method.name == "Main")
                 .map(|(index, method)| (method, self.partial_methods.body(info, index)))
         })
-    }
-
-    /// Counts the source methods that qualify without a named selection
-    /// (ECMA-334 2nd ed 10.1, Application startup). The type parameter list
-    /// includes the parameters of enclosing types (ECMA-334 4th ed 10.1,
-    /// Application startup).
-    #[must_use]
-    pub fn entry_point_count(&self) -> usize {
-        self.types
-            .values()
-            .filter(|info| !info.is_external && info.type_parameters.is_empty())
-            .flat_map(|info| self.partial_methods.entry_methods(info))
-            .filter(|method| is_entry_point_method(method))
-            .count()
     }
 
     /// The type a [`TypeSymbol`] refers to, if present. A predefined type resolves
@@ -3006,6 +3002,27 @@ impl Model {
             table.insert_generic(namespace, name, names);
         }
         table
+    }
+
+    /// Finds the constraints of a source parameter after its scope closes.
+    /// A method and its declaring type can each have a parameter named T.
+    /// Match the declaration and position (ECMA-334 4th ed 25.1.1, Type parameters).
+    #[must_use]
+    pub fn source_parameter_constraints(
+        &self, parameter: &TypeParameterSymbol,
+    ) -> Option<&TypeParameterConstraints> {
+        let index = parameter.position as usize;
+        self.source_parts.keys().find_map(|key| {
+            let ty = self.types.get(key)?;
+            if parameter.owner.is_method() {
+                ty.methods.iter().find(|m| m.type_parameters.get(index) == Some(parameter))?
+                    .constraints_on(index)
+            } else if ty.type_parameters.get(index) == Some(parameter) {
+                ty.constraints_on(index)
+            } else {
+                None
+            }
+        })
     }
 
     /// Every declared type's simple name (with duplicates across namespaces), for

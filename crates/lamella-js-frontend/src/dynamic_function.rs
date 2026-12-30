@@ -76,7 +76,9 @@ fn create_dynamic_function(
         None => (&[][..], None),
     };
     let mut parameters = JsString::new();
+    let mark = interpreter.roots_mark();
     for (index, argument) in parameter_args.iter().enumerate() {
+        interpreter.cut_back(mark);
         let text = match interpreter.to_string_value(argument) {
             Ok(text) => text,
             Err(abrupt) => return abrupt,

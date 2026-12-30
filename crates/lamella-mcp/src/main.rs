@@ -1008,7 +1008,7 @@ That is set when the server starts.",
             chosen,
             lamella_flash_routes::placement::BootloaderChoice::Keep,
         ) {
-            Ok(placement) => placement,
+            Ok(placement) => placement.stating(manifest.as_ref().and_then(|manifest| manifest.base)),
             Err(error) => return text_result(error, true),
         };
         let prepared = match lamella_flash_routes::prepare_image(path, row, chosen, &placement) {
@@ -1047,16 +1047,23 @@ Verification: every byte of both was read back and compared.",
             };
         }
 
-        match lamella_flash_routes::write_scoped(
+        let mut found = Vec::new();
+        let written = lamella_flash_routes::write_scoped(
             chosen,
             &placement,
             &prepared.bytes,
             selector.as_deref(),
             &self.scope.identities(),
-            &mut |line| eprintln!("lamella-mcp: {line}"),
-        ) {
-            Ok(report) => text_result(written_answer(&board, &report), false),
-            Err(error) => text_result(error, true),
+            &mut |line| {
+                eprintln!("lamella-mcp: {line}");
+                if chosen.esp_chip().is_some() && lamella_flash_backend::progress::for_run(line).is_none() {
+                    found.push(line.to_owned());
+                }
+            },
+        );
+        match written {
+            Ok(report) => text_result(written_answer(&board, &report, &found), false),
+            Err(error) => text_result(failed_answer(&error, &found), true),
         }
     }
 
@@ -2276,21 +2283,35 @@ fn main() {
     }
 }
 
-/// What a write of one image answers: what went to `board` and how, which part answered, and what was checked.
-fn written_answer(board: &str, report: &lamella_flash_backend::Report) -> String {
+/// What a write that failed answers: the `error`, and what the write `found` in the board's flash before it.
+fn failed_answer(error: &str, found: &[String]) -> String {
+    if found.is_empty() { error.to_owned() } else { format!("{}\n\n{error}", found.join("\n")) }
+}
+
+/// What a write of one image answers: what went to `board` and how, what the write `found` in the board's flash, a line at
+/// a time, which part answered, and what was checked.
+fn written_answer(board: &str, report: &lamella_flash_backend::Report, found: &[String]) -> String {
     let written = if report.held {
-        format!("Nothing was written: {board} already held these {} B, as read back over {}.", report.bytes, report.mechanism)
+        let known = match report.verification {
+            lamella_flash_backend::Verification::Digest(what) => format!("by a digest that {what} worked out of the flash"),
+            _ => format!("as read back over {}", report.mechanism),
+        };
+        format!("Nothing was written: {board} already held these {} B, {known}.", report.bytes)
     } else {
         format!("Wrote {} B to {board} over {}.", report.bytes, report.mechanism)
     };
+    let found: String = found.iter().map(|line| format!("{line}\n")).collect();
     format!(
         "{written}\n\
+{found}\
 The part answered {:#x} -- {}.\n\
 Verification: {}.",
         report.identity.value,
         report.identity.what,
         match report.verification {
             lamella_flash_backend::Verification::ReadBack => "every byte was read back and compared".to_owned(),
+            lamella_flash_backend::Verification::Digest(what) =>
+                format!("{what} read the flash back and worked out a digest of it, which is the image's"),
             lamella_flash_backend::Verification::NotPossible(what) =>
                 format!("NONE -- {what} cannot read the flash back"),
             lamella_flash_backend::Verification::Skipped => "SKIPPED at the caller's request".to_owned(),
@@ -2312,18 +2333,39 @@ mod tests {
             verification: lamella_flash_backend::Verification::ReadBack,
         };
         assert_eq!(
-            written_answer("raspberrypi-pico-2", &report),
+            written_answer("raspberrypi-pico-2", &report, &[]),
             "Wrote 65536 B to raspberrypi-pico-2 over an SWD probe.\n\
 The part answered 0x1234 -- an RP2350.\n\
 Verification: every byte was read back and compared."
         );
         report.held = true;
         assert_eq!(
-            written_answer("raspberrypi-pico-2", &report),
+            written_answer("raspberrypi-pico-2", &report, &[]),
             "Nothing was written: raspberrypi-pico-2 already held these 65536 B, as read back over an SWD probe.\n\
 The part answered 0x1234 -- an RP2350.\n\
 Verification: every byte was read back and compared."
         );
+        report.verification = lamella_flash_backend::Verification::Digest("the chip's ROM");
+        let found = [String::from("Keeping the bootloader of ESP-IDF v5.5.2 at 0x0 and the partition table at 0x8000.")];
+        assert_eq!(
+            written_answer("espressif-esp32-c6-devkitc-1", &report, &found),
+            "Nothing was written: espressif-esp32-c6-devkitc-1 already held these 65536 B, by a digest that the chip's ROM \
+worked out of the flash.\n\
+Keeping the bootloader of ESP-IDF v5.5.2 at 0x0 and the partition table at 0x8000.\n\
+The part answered 0x1234 -- an RP2350.\n\
+Verification: the chip's ROM read the flash back and worked out a digest of it, which is the image's."
+        );
+    }
+
+    /// **A WRITE THAT FAILED SAYS WHAT IT REPLACED TOO**: a bootloader may be gone by then, and the next try finds nothing to name.
+    #[test]
+    fn the_answer_to_a_write_that_failed_says_what_it_replaced() {
+        let found = [String::from("This replaces the bootloader of ESP-IDF v5.5.2 at 0x0 in the flash.")];
+        assert_eq!(
+            failed_answer("the port went away", &found),
+            "This replaces the bootloader of ESP-IDF v5.5.2 at 0x0 in the flash.\n\nthe port went away"
+        );
+        assert_eq!(failed_answer("no board is attached", &[]), "no board is attached");
     }
 
     /// **A SILENT BOARD ON LAMELLA LINK's OWN USB IDENTITY IS NOT SAID TO LACK FIRMWARE** by a device

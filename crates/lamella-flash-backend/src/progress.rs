@@ -62,6 +62,9 @@ pub fn written(bytes: usize, total: usize) -> String {
     format!("{WRITING}{bytes} of {total} bytes.")
 }
 
+/// How a line begins that names what a write takes the place of for good, such as the bootloader of an Espressif board.
+pub const REPLACES: &str = "This replaces ";
+
 /// Select the run's progress from a backend's more detailed, possibly indented diagnostic lines.
 #[must_use]
 pub fn for_run(line: &str) -> Option<&str> {

@@ -723,21 +723,89 @@ impl Element {
     }
 }
 
-/// The backing store of a `Map` or a `Set`.
+/// The entries of a `Map`, a `Set`, a `WeakMap` or a `WeakSet`, in the order they were added.
 ///
-/// **INSERTION ORDER IS OBSERVABLE AND DELETION MUST NOT DISTURB IT.** `forEach`, the three
-/// iterators and `JSON`-style dumps all walk in insertion order, so this is a sequence and not a
-/// hash table -- and a deleted entry is TOMBSTONED rather than removed, because an iterator may be
-/// mid-walk and swapping the last element into the hole would make it skip a live entry or repeat
-/// one.
+/// **A REMOVED ENTRY IS TAKEN OUT, AND A WALK UNDER WAY DOES NOT NOTICE.** The standard's list keeps a
+/// place for a removed entry, empty, since an iterator may be suspended midway through the list
+/// (ECMA-262 17th ed, 24.1.3.1, its note, and 24.1.3.3): an index into that list names the same entry for
+/// ever. Here an entry carries its index in that list, its number, and a walk holds a number: it is
+/// handed the first entry with that number or a later one. So a removed entry's room is given back
+/// whatever walks are under way, and no later entry has a number that a walk has passed.
 #[derive(Debug, Clone, Default)]
 pub struct Collection {
-    /// A `Set` stores each value as both halves, which is what makes `entries()` yield `[v, v]`
-    /// there without a second code path.
-    pub entries: Vec<Option<(JsValue, JsValue)>>,
-    /// Live entries, so `size` is O(1) rather than a scan past the tombstones.
-    pub live: usize,
+    entries: Vec<CollectionEntry>,
+    /// The number the next entry added gets.
+    next: u64,
     pub kind: CollectionKind,
+}
+
+/// One entry of a [`Collection`]. A set holds each value as both halves, which is what makes a `Set`'s
+/// `entries()` yield `[v, v]` without a second code path.
+#[derive(Debug, Clone)]
+pub struct CollectionEntry {
+    number: u64,
+    pub key: JsValue,
+    pub value: JsValue,
+}
+
+impl Collection {
+    /// A collection with no entries.
+    pub(crate) fn new(kind: CollectionKind) -> Self {
+        Self { entries: Vec::new(), next: 0, kind }
+    }
+
+    /// The entries, in the order they were added.
+    pub(crate) fn entries(&self) -> &[CollectionEntry] {
+        &self.entries
+    }
+
+    /// The entry a walk that has come to the number `from` is handed next, and the number it goes on
+    /// from; `None` at the end of the list, where entries may still be added.
+    pub(crate) fn step(&self, from: u64) -> Option<(u64, &CollectionEntry)> {
+        let at = self.entries.partition_point(|entry| entry.number < from);
+        self.entries.get(at).map(|entry| (entry.number + 1, entry))
+    }
+
+    /// The bytes another entry asks the heap for: 0 where the list has room for it.
+    pub(crate) fn growth_for_one_more(&self) -> usize {
+        growth_bytes(self.entries.len(), self.entries.capacity(), 1, core::mem::size_of::<CollectionEntry>())
+    }
+
+    /// Makes room for another entry in a way the heap can refuse, and answers whether it gave it.
+    pub(crate) fn reserve_one_more(&mut self) -> bool {
+        self.entries.try_reserve(1).is_ok()
+    }
+
+    /// Adds an entry after every other. Its key is no other entry's.
+    pub(crate) fn push(&mut self, key: JsValue, value: JsValue) {
+        self.entries.push(CollectionEntry { number: self.next, key, value });
+        self.next += 1;
+    }
+
+    /// Gives the entry at `at` another value. It keeps its place in the order.
+    pub(crate) fn set_value(&mut self, at: usize, value: JsValue) {
+        self.entries[at].value = value;
+    }
+
+    /// Takes the entry at `at` out, and gives back the room of a list left with few entries: a heap that
+    /// cannot give the smaller block they move to leaves them where they are.
+    pub(crate) fn remove(&mut self, at: usize) {
+        const FEW: usize = 32;
+        self.entries.remove(at);
+        let (held, room) = (self.entries.len(), self.entries.capacity());
+        if room > FEW && held < room / 4 {
+            let mut smaller = Vec::new();
+            if smaller.try_reserve_exact(2 * held).is_ok() {
+                smaller.append(&mut self.entries);
+                self.entries = smaller;
+            }
+        }
+    }
+
+    /// Takes every entry out and gives back their room. The numbers go on from the last entry's.
+    pub(crate) fn clear(&mut self) {
+        self.entries = Vec::new();
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1159,6 +1227,13 @@ impl Object {
     #[must_use]
     pub(crate) fn named_entries(&self) -> &[(PropertyKey, Property)] {
         self.named.as_slice()
+    }
+
+    /// Calls `visit` with every property this object holds, in both stores: what the collector traces
+    /// from it, beside its other slots.
+    pub(crate) fn each_property(&self, mut visit: impl FnMut(&Property)) {
+        self.elements.as_slice().iter().flatten().for_each(&mut visit);
+        self.named.as_slice().iter().for_each(|(_, property)| visit(property));
     }
 
     /// The dense store as it is stored, holes included.

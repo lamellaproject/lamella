@@ -67,6 +67,8 @@ lamella-esp-usb-jtag = { path = "../lamella-esp-usb-jtag", features = ["usbbulk"
 lamella-riscv-debug = { path = "../lamella-riscv-debug" }
 
 [dev-dependencies]
+# The model of an Espressif chip's ROM in its serial loader, which the route through the ROM is tested against.
+lamella-esp-serial = { path = "../lamella-esp-serial", features = ["rom-model"] }
 # An example opens a HID interface by its id, sending it nothing.
 lamella-usbhid = { path = "../lamella-usbhid" }
 # The stored network's plain values, for the tests that store one through a probe route.

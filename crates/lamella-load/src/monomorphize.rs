@@ -246,11 +246,7 @@ fn collect<'pe>(
         servers
             .iter()
             .filter(|&&(interface, _)| found.definition.as_ref() == interface)
-            .map(|&(_, server)| lamella_generics::TypeArg::Instance {
-                definition: server.into(),
-                value_type: false,
-                arguments: found.arguments.clone(),
-            })
+            .map(|&(_, server)| lamella_generics::vectors::server(found, server))
             .collect()
     };
     let walked = match roots {
@@ -452,34 +448,11 @@ impl<'a, 'pe> Worlds<'a, 'pe> {
     }
 }
 
-/// The generic interfaces a vector implements at its element type (ECMA-335 I.8.9.1) that the
-/// loader routes, and the corlib types whose statics serve their members.
-pub(crate) const VECTOR_ENUMERABLE: &str = "System.Collections.Generic.IEnumerable`1";
-pub(crate) const VECTOR_COLLECTION: &str = "System.Collections.Generic.ICollection`1";
-pub(crate) const VECTOR_READ_ONLY_COLLECTION: &str = "System.Collections.Generic.IReadOnlyCollection`1";
-pub(crate) const VECTOR_READ_ONLY_LIST: &str = "System.Collections.Generic.IReadOnlyList`1";
-pub(crate) const VECTOR_ENUMERATOR: &str = "System.SZGenericArrayEnumerator`1";
-pub(crate) const VECTOR_HELPER: &str = "System.SZArrayHelper`1";
-
-/// Each routed vector interface, with the corlib type that serves its members at the same element
-/// type: the enumerator for `IEnumerable<X>`, whose `Of` hands one out, and the helper for the
-/// collection interfaces, whose statics are named after the members they serve.
-pub(crate) const VECTOR_INTERFACES: &[(&str, &str)] = &[
-    (VECTOR_ENUMERABLE, VECTOR_ENUMERATOR),
-    (VECTOR_COLLECTION, VECTOR_HELPER),
-    (VECTOR_READ_ONLY_COLLECTION, VECTOR_HELPER),
-    (VECTOR_READ_ONLY_LIST, VECTOR_HELPER),
-];
+use lamella_generics::vectors::{INTERFACES as VECTOR_INTERFACES, serving_static};
 
 /// Whether `definition` is a vector interface of [`VECTOR_INTERFACES`].
 pub(crate) fn is_vector_interface(definition: &str) -> bool {
     VECTOR_INTERFACES.iter().any(|&(interface, _)| interface == definition)
-}
-
-/// The static of `server` that serves the interface member `member`: the enumerator serves its one
-/// member, `GetEnumerator`, with `Of`; the helper's statics carry the members' own names.
-fn serving_static<'a>(server: &str, member: &'a str) -> &'a str {
-    if server == VECTOR_ENUMERATOR { "Of" } else { member }
 }
 
 /// Whether a reference assembly defines the type named `name`.
@@ -1386,6 +1359,8 @@ fn marked_site_label(_assembly: &Assembly<'_>, _token: Token) -> Option<String> 
 
 /// What one run of the pass produced.
 pub struct Lowering {
+    #[cfg(feature = "runtime-async")]
+    pub(crate) marked: Vec<super::runtime_async::CopyOfBody>,
     /// Each instantiation that was lowered, and the type identity it was lowered to. A loader that
     /// lowers its references' plans beside the set it was handed reports this for that set alone;
     /// the plans' identities are in [`reference_types`](Self::reference_types).
@@ -1709,6 +1684,8 @@ pub(crate) fn monomorphize<'pe>(
         refusals: Vec::new(),
         copied_definitions: Vec::new(),
         copied_methods: Vec::new(),
+        #[cfg(feature = "runtime-async")]
+        marked: Vec::new(),
         same_named_bases: Vec::new(),
         #[cfg(feature = "generics")]
         generic_answers: Vec::new(),
@@ -2081,9 +2058,20 @@ pub(crate) fn monomorphize<'pe>(
                     type_asm: sources.get(want.world).map_or(asm, |source| source.asm),
                     ..super::SlotGenerics::default()
                 };
-                let this_by_ref = assembly.type_def(def_row).is_some_and(|type_def| super::this_is_managed_pointer(&type_def));
+                let declaring = assembly.type_def(def_row);
+                let this_by_ref = declaring.as_ref().is_some_and(super::this_is_managed_pointer);
+                if declaring.is_some_and(|type_def| super::initializes_its_class(&type_def, &definition)) {
+                    module.mark_initializes_class(id);
+                }
                 let types = super::TypeSource { assembly, asm, type_offset: None, type_index: None, references: &[] };
                 super::record_slot_kinds(module, id, asm, &definition, this_by_ref, generics, Some(types));
+                #[cfg(feature = "runtime-async")]
+                if definition.impl_flags() & lamella_metadata::runtime_async::ASYNC != 0 {
+                    lowering.marked.push(super::runtime_async::CopyOfBody {
+                        id, asm, token: definition.token(), world: want.world,
+                        types: want.arguments.clone(), methods: Vec::new(),
+                    });
+                }
             }
             module.set_method_type(id, type_id);
             if method.name == ".cctor" {
@@ -5268,12 +5256,12 @@ pub(crate) fn refused_body(marked: Token) -> Vec<u8> {
 /// of outliving it. Only bodies with NO open token stay flash-borrowed -- and this pass leaves those
 /// to the loader's own materializer, so the residence decision stays in one place.
 #[cfg(not(feature = "flash-image"))]
-fn owned_cil(bytes: Vec<u8>) -> RawCil {
+pub(crate) fn owned_cil(bytes: Vec<u8>) -> RawCil {
     bytes.into_boxed_slice()
 }
 
 /// See the non-XIP form above.
 #[cfg(feature = "flash-image")]
-fn owned_cil(bytes: Vec<u8>) -> RawCil {
+pub(crate) fn owned_cil(bytes: Vec<u8>) -> RawCil {
     RawCil::Ram(bytes.into_boxed_slice())
 }

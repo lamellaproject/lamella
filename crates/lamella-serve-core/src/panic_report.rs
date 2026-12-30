@@ -1,9 +1,8 @@
-//! The line a serve firmware sends when it panics: where, why, and how much of its heap was in use,
-//! written raw over its wire before it stops, so the host reading the port learns the reason
-//! rather than a silence.
+//! The line a serve firmware reports when it panics: where, why, and how much of its heap was in use, so
+//! the host learns the reason rather than a silence.
 //!
 //! A firmware binary includes this file with `#[path]`, as it includes `one_loaded_image.rs`, and
-//! calls [`write_panic_line`] from its `#[panic_handler]` with a `core::fmt::Write` over its wire.
+//! calls [`write_panic_line`] from its `#[panic_handler]` with a `core::fmt::Write` that needs no heap.
 //! Nothing here allocates: the panic it reports is often the heap refusing a request, so the line
 //! is written piece by piece as it is formatted, and the heap's figures are read without its lock.
 

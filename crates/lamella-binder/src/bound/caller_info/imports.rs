@@ -6,8 +6,8 @@ use super::Kind;
 use crate::symbols::ParameterInfo;
 use alloc::{boxed::Box, collections::BTreeMap};
 use lamella_metadata::{
-    Assembly, AttrArg, Method, SigType, TypeName, decode_custom_attribute, signature::element,
-    tables::table,
+    Assembly, AttrArg, AttributeConstructors, Method, SigType, TypeName, decode_custom_attribute,
+    signature::element, tables::table,
 };
 use lamella_token::Token;
 
@@ -17,14 +17,13 @@ impl ImportedCallers {
     // The constructor identifies the attribute class and supplies the
     // types of the fixed arguments (ECMA-335 1st ed II.21.10, CustomAttribute
     // : 0x0C, and II.22.3, Custom Attributes).
-    pub(crate) fn read(assembly: &Assembly) -> Self {
-        let owners = assembly.method_owners();
+    pub(crate) fn read(assembly: &Assembly, constructors: &mut AttributeConstructors) -> Self {
         let mut markers = BTreeMap::new();
         for (parent, attribute) in assembly.all_custom_attributes() {
             if parent.table() != table::PARAM {
                 continue;
             }
-            let Some(ctor) = owners.resolve_method(attribute.constructor) else {
+            let Some(ctor) = constructors.resolve(attribute.constructor) else {
                 continue;
             };
             let Some(TypeName {
@@ -34,7 +33,7 @@ impl ImportedCallers {
             else {
                 continue;
             };
-            let Some(signature) = ctor.signature else {
+            let Some(signature) = &ctor.signature else {
                 continue;
             };
             if ctor.name != Some(".ctor")

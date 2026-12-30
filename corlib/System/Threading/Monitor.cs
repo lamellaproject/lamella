@@ -17,7 +17,23 @@ namespace System.Threading
             if (obj == null) throw new ArgumentNullException("obj");
         }
 
-        public static void Enter(object obj) { RequireObject(obj); EnterLock(obj); }
+        public static void Enter(object obj)
+        {
+            RequireObject(obj);
+            if (!TryEnterLock(obj)) WaitForLock(obj);
+        }
+
+        private static void WaitForLock(object obj)
+        {
+#if LAMELLA_SURFACE_NETFX_4_5
+            Action call = WaitHelper.Call;
+            if (call != null) call();
+            EnterLock(obj);
+            if (call != null) WaitHelper.EndWait();
+#else
+            EnterLock(obj);
+#endif
+        }
 
         // The lock statement starts with a clear flag (ECMA-334 §13.13).
         // Check it before the object and leave it unchanged if entry fails.
@@ -25,7 +41,7 @@ namespace System.Threading
         {
             if (lockTaken) throw new ArgumentException("Argument must be initialized to false", "lockTaken");
             RequireObject(obj);
-            EnterLock(obj);
+            if (!TryEnterLock(obj)) WaitForLock(obj);
             lockTaken = true;
         }
 
@@ -40,26 +56,48 @@ namespace System.Threading
         public static bool TryEnter(object obj, int millisecondsTimeout)
         {
             RequireObject(obj);
-            if (millisecondsTimeout == Timeout.Infinite) { EnterLock(obj); return true; }
+            if (millisecondsTimeout == Timeout.Infinite) { Enter(obj); return true; }
             if (millisecondsTimeout < 0) throw new ArgumentOutOfRangeException("millisecondsTimeout");
             if (TryEnterLock(obj)) return true;
             if (millisecondsTimeout == 0) return false;
+#if LAMELLA_SURFACE_NETFX_4_5
+            Action call = WaitHelper.Call;
+            if (call != null) call();
             TryEnterLockTimeout(obj, millisecondsTimeout);
+            if (call != null) WaitHelper.EndWait();
+#else
+            TryEnterLockTimeout(obj, millisecondsTimeout);
+#endif
             return !WaitTimedOut();
         }
 
-        public static bool Wait(object obj) { RequireObject(obj); WaitLock(obj); return true; }
+        public static bool Wait(object obj)
+        {
+            RequireObject(obj);
+#if LAMELLA_SURFACE_NETFX_4_5
+            Action call = WaitHelper.Call;
+            if (call != null) call();
+            WaitLock(obj);
+            if (call != null) WaitHelper.EndWait();
+#else
+            WaitLock(obj);
+#endif
+            return true;
+        }
 
         public static bool Wait(object obj, int millisecondsTimeout)
         {
             RequireObject(obj);
-            if (millisecondsTimeout == Timeout.Infinite)
-            {
-                WaitLock(obj);
-                return true;
-            }
+            if (millisecondsTimeout == Timeout.Infinite) return Wait(obj);
             if (millisecondsTimeout < 0) throw new ArgumentOutOfRangeException("millisecondsTimeout");
+#if LAMELLA_SURFACE_NETFX_4_5
+            Action call = WaitHelper.Call;
+            if (call != null) call();
             WaitLockTimeout(obj, millisecondsTimeout);
+            if (call != null) WaitHelper.EndWait();
+#else
+            WaitLockTimeout(obj, millisecondsTimeout);
+#endif
             return !WaitTimedOut();
         }
 

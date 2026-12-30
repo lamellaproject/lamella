@@ -679,9 +679,20 @@ impl<'pe> MethodAxis<'_, 'pe> {
         bind_arguments(module, self.sources, self.type_index, pair.arguments.world, &pair.type_arguments);
         bind_arguments(module, self.sources, self.type_index, pair.arguments.world, &pair.arguments.types);
         let holder = self.holder(pair.method);
-        let this_by_ref = holder.and_then(|row| assembly.type_def(row)).is_some_and(|holder| this_is_managed_pointer(&holder));
+        let class = holder.and_then(|row| assembly.type_def(row));
+        let this_by_ref = class.as_ref().is_some_and(this_is_managed_pointer);
+        if class.is_some_and(|class| crate::initializes_its_class(&class, &method)) {
+            module.mark_initializes_class(id);
+        }
         let types = TypeSource { assembly, asm, type_offset: None, type_index: Some(self.type_index), references: &[] };
         record_slot_kinds(module, id, asm, &method, this_by_ref, generics, Some(types));
+        #[cfg(feature = "runtime-async")]
+        if method.impl_flags() & lamella_metadata::runtime_async::ASYNC != 0 {
+            lowering.marked.push(crate::runtime_async::CopyOfBody {
+                id, asm, token: method.token(), world: pair.arguments.world,
+                types: pair.type_arguments.clone(), methods: pair.arguments.types.clone(),
+            });
+        }
         let declaring = owner.map(|entry| entry.type_id).or_else(|| type_of(module, source, holder?));
         if let Some(type_id) = declaring {
             module.set_method_type(id, type_id);

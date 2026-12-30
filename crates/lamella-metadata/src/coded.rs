@@ -43,6 +43,24 @@ pub enum CodedIndex {
 }
 
 impl CodedIndex {
+    /// Every kind, each at the place that its number names (`kind as usize`).
+    pub(crate) const ALL: [CodedIndex; 14] = [
+        CodedIndex::TypeDefOrRef,
+        CodedIndex::HasConstant,
+        CodedIndex::HasCustomAttribute,
+        CodedIndex::HasCustomDebugInformation,
+        CodedIndex::HasFieldMarshal,
+        CodedIndex::HasDeclSecurity,
+        CodedIndex::MemberRefParent,
+        CodedIndex::HasSemantics,
+        CodedIndex::MethodDefOrRef,
+        CodedIndex::MemberForwarded,
+        CodedIndex::Implementation,
+        CodedIndex::CustomAttributeType,
+        CodedIndex::ResolutionScope,
+        CodedIndex::TypeOrMethodDef,
+    ];
+
     /// The tables this coded index selects, indexed by tag value. `NONE` marks an
     /// unused tag.
     fn variants(self) -> &'static [u8] {
@@ -212,6 +230,14 @@ mod tests {
             }
         }
         stream
+    }
+
+    #[test]
+    fn every_kind_stands_at_the_place_of_its_number() {
+        for (place, kind) in CodedIndex::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, place, "{kind:?}");
+        }
+        assert_eq!(CodedIndex::ALL.len(), CodedIndex::TypeOrMethodDef as usize + 1);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Runtime-native intrinsics: the Rust implementations a few BCL methods bind to.
 
+#[cfg(feature = "reflection")]
+use crate::interp::PendingCctor;
 use crate::interp::{Session, Vm};
 use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, LoadedAttribute, Module, NamedMember, TypeId};
 #[cfg(feature = "reflection")]
@@ -3952,6 +3954,40 @@ pub fn delegate_entries(
     Ok(Some(Value::Int32(length as i32)))
 }
 
+/// Copy the individual bindings of the source into the prototype's delegate
+/// type. An entry that is itself bound to Invoke stays a single entry.
+///
+/// # Errors
+/// Reject a malformed prototype or an allocation the heap cannot satisfy.
+pub fn delegate_copy_entries(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let invalid = || Trap::TypeMismatch(Opcode::Call);
+    let prototype = delegate_operand(vm, args.first()).ok_or_else(invalid)?;
+    let type_id = vm.heap().delegate_type_id(prototype);
+    let Some((&Value::Object(source), crate::object::INVOKE_OF_TARGET)) = vm.heap().delegate_method(prototype)
+    else {
+        return Err(invalid());
+    };
+    let length = vm.heap().delegate_length(source).ok_or_else(invalid)?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(length).map_err(|_| Trap::OutOfMemory)?;
+    for index in 0..length {
+        let entry = vm.heap().delegate_entry(source, index).ok_or_else(invalid)?;
+        let (target, method) = vm.heap().delegate_method(entry).ok_or_else(invalid)?;
+        let target = target.clone();
+        let copy = vm.heap_mut().try_alloc_delegate(target, method, type_id).ok_or(Trap::OutOfMemory)?;
+        if length == 1 {
+            return Ok(Some(Value::Object(copy)));
+        }
+        entries.push(copy);
+    }
+    let copy = vm.heap_mut().try_alloc_delegate_list(entries, type_id).ok_or(Trap::OutOfMemory)?;
+    Ok(Some(Value::Object(copy)))
+}
+
 /// `System.Delegate.Clone()`: .NET's shallow copy -- a NEW delegate of the receiver's type over
 /// the same invocation list, so it is `Equals` to the receiver and is not the same object.
 ///
@@ -3979,6 +4015,24 @@ pub fn interlocked_compare_exchange(
     _module: &Module,
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
+    Err(Trap::TypeMismatch(Opcode::Call))
+}
+
+/// Detaches the call at a suspension point (runtime async draft I.8.4.5).
+///
+/// # Errors
+/// A call outside the interpreter has no stack to detach.
+#[cfg(feature = "runtime-async")]
+pub fn async_suspend(_vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
+    Err(Trap::TypeMismatch(Opcode::Call))
+}
+
+/// Restores the call that owns a notification (runtime async draft I.8.4.5).
+///
+/// # Errors
+/// A call outside the interpreter has no stack to resume on.
+#[cfg(feature = "runtime-async")]
+pub fn async_resume(_vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
     Err(Trap::TypeMismatch(Opcode::Call))
 }
 
@@ -4113,13 +4167,29 @@ pub fn thread_start(
         _ => return Err(Trap::TypeMismatch(Opcode::Call)),
     };
     let id = vm.alloc_thread_id();
+    // Thread.Start needs a positive Int32 and treats a negative result as failure.
+    let Ok(managed_id) = i32::try_from(id) else {
+        return Ok(Some(Value::Int32(-1)));
+    };
     vm.request_thread_spawn(id, invocations, background, owner);
-    Ok(Some(Value::Int32(id as i32)))
+    Ok(Some(Value::Int32(managed_id)))
 }
 
-/// The object that started this thread. Main supplies its own in the class library.
-pub fn thread_current(vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
-    Ok(Some(vm.current_thread_object().map_or(Value::Null, Value::Object)))
+/// The library supplies Main and, on a second call, a new Thread for a runtime thread.
+///
+/// # Errors
+/// [`Trap::TypeMismatch`] if Main is missing or the new object is neither a reference nor null.
+pub fn thread_current(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Option<Value>, Trap> {
+    let [Value::Object(main), created] = args else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let created = match created {
+        Value::Null => None,
+        Value::Object(thread) => Some(*thread),
+        _ => return Err(Trap::TypeMismatch(Opcode::Call)),
+    };
+    let owner = vm.current_thread_object(*main, created, module.finalizer_reset().is_some());
+    Ok(Some(owner.map_or(Value::Null, Value::Object)))
 }
 
 /// `Lamella.Hardware.PinEvents.StartThread()`: makes the thread that the pin-change callbacks run on, unless the
@@ -6443,6 +6513,7 @@ pub fn monitor_enter(
 ) -> Result<Option<Value>, Trap> {
     let obj = monitor_object(vm, module, args.first())?;
     let thread = vm.current_thread_id();
+    vm.reserve_for_lock(obj.0)?;
     if !vm.lock_acquire(obj.0, thread) {
         vm.request_block_on_lock(None);
     }
@@ -6488,6 +6559,7 @@ pub fn monitor_try_enter(
 ) -> Result<Option<Value>, Trap> {
     let obj = monitor_object(vm, module, args.first())?;
     let thread = vm.current_thread_id();
+    vm.reserve_for_lock(obj.0)?;
     Ok(Some(Value::Int32(i32::from(vm.lock_try(obj.0, thread)))))
 }
 
@@ -6523,6 +6595,7 @@ pub fn monitor_wait(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opti
     if !vm.lock_is_owner(obj.0, thread) {
         return Err(Trap::SynchronizationLock);
     }
+    vm.reserve_for_wait(obj.0)?;
     let woken = vm.lock_wait(obj.0, thread);
     vm.request_block_on_lock(woken);
     Ok(None)
@@ -6552,6 +6625,7 @@ pub fn monitor_try_enter_timeout(
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
     let thread = vm.current_thread_id();
+    vm.reserve_for_lock(obj.0)?;
     if !vm.lock_queue_timed_acquire(obj.0, thread) {
         return Ok(None);
     }
@@ -6587,6 +6661,7 @@ pub fn monitor_wait_timeout(vm: &mut Vm, module: &Module, args: &[Value]) -> Res
         return Err(Trap::SynchronizationLock);
     }
     let deadline = vm.now_millis().map_or(0, |now| now.saturating_add(millis.max(0) as u64));
+    vm.reserve_for_wait(obj.0)?;
     let woken = vm.lock_wait(obj.0, thread);
     vm.request_block_on_lock_until(woken, deadline);
     Ok(None)
@@ -6601,8 +6676,7 @@ pub fn monitor_wait_timeout(vm: &mut Vm, module: &Module, args: &[Value]) -> Res
 /// # Errors
 /// None; a thread with no recorded timeout reports `false`.
 pub fn monitor_wait_timed_out(vm: &mut Vm, _module: &Module, _args: &[Value]) -> Result<Option<Value>, Trap> {
-    let thread = vm.current_thread_id();
-    let timed_out = vm.take_wait_timed_out(thread);
+    let timed_out = vm.take_wait_timed_out();
     Ok(Some(Value::Int32(i32::from(timed_out))))
 }
 
@@ -6644,17 +6718,17 @@ pub fn monitor_pulse_all(
     Ok(None)
 }
 
-/// `System.GC.WaitForPendingFinalizers()`: a no-op -- finalizers run inline during the
-/// collection, so there is nothing to wait for. Present only with the `finalizers` feature.
+/// `System.GC.WaitForPendingFinalizers()` waits until the finalizer drains the queue.
 ///
 /// # Errors
 /// Never errors.
 #[cfg(feature = "finalizers")]
 pub fn wait_for_pending_finalizers(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     _module: &Module,
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
+    vm.wait_for_finalizers();
     Ok(None)
 }
 
@@ -7013,6 +7087,47 @@ fn type_handle_token(arg: Option<&Value>) -> u64 {
         Some(Value::NativeInt(handle)) => *handle as u64,
         _ => 0,
     }
+}
+
+fn vector_element_handle(vm: &Vm, args: &[Value]) -> Result<u64, Trap> {
+    let Some(&Value::Object(array)) = args.first() else {
+        return Err(Trap::NullReference);
+    };
+    vm.heap()
+        .array_element_type(array)
+        .ok_or(Trap::TypeMismatch(Opcode::Call))
+}
+
+/// Returns the type recorded when the vector was created, or null for an untyped vector.
+///
+/// # Errors
+/// Returns a trap if the supplied reference does not denote a vector.
+pub fn array_element_type(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let element = vector_element_handle(vm, args)?;
+    Ok(Some(if element == 0 {
+        Value::Null
+    } else {
+        type_reference(vm, module, element)
+    }))
+}
+
+/// Checks the declared element type of a vector without taking an element address.
+///
+/// # Errors
+/// Returns a trap if the supplied reference does not denote an array.
+pub fn array_can_write_as(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let element = vector_element_handle(vm, args)?;
+    let wanted = type_handle_token(args.get(1));
+    let writable = crate::interp::array_writable_as(module, element, wanted);
+    Ok(Some(Value::Int32(i32::from(writable))))
 }
 
 /// `System.Array.Empty<T>()`: a fresh empty array -- what `params T[]` lowers a no-argument
@@ -9118,15 +9233,16 @@ pub fn field_get_value(
 }
 
 /// Runs the static constructor of the type that owns the static storage slot `slot`, where it has not run
-/// yet, as `ldsfld` and `stsfld` do before they reach the field.
+/// yet, as `ldsfld` and `stsfld` do before they reach the field. Where another thread runs it, this one does not
+/// wait, as those do, and finds the field as it is.
 #[cfg(feature = "reflection")]
 fn initialize_static(vm: &mut Vm, module: &Module, slot: usize) -> Result<(), Trap> {
     let Some(type_id) = module.type_of_static_slot(slot) else {
         return Ok(());
     };
-    match vm.take_pending_cctor(module, type_id).map_err(Trap::TypeInitializationFailed)? {
-        Some(constructor) => run_nested(vm, module, constructor, Vec::new()).map(|_| ()),
-        None => Ok(()),
+    match vm.take_pending_cctor(module, type_id).or_fault()? {
+        PendingCctor::Run(constructor) => run_nested(vm, module, constructor, Vec::new()).map(|_| ()),
+        _ => Ok(()),
     }
 }
 
@@ -11125,6 +11241,32 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_vector_preserves_the_declared_type_across_assemblies() {
+        let mut module = Module::new();
+        let class = module.add_type(vec![]);
+        module.bind_type_token(0, Token(0x0200_0001), class);
+        module.bind_type_token(1, Token(0x0100_0001), class);
+        let mut vm = Vm::new();
+        let alias = crate::module::asm_key(1, 0x0100_0001);
+        let typed = Value::Object(vm.heap_mut().alloc_typed_array(vec![], alias));
+        let declared = Value::NativeInt(0x0200_0001);
+        assert_eq!(
+            array_element_type(&mut vm, &module, &[typed]),
+            type_from_handle(&mut vm, &module, core::slice::from_ref(&declared))
+        );
+
+        let untyped = Value::Object(vm.heap_mut().alloc_array(vec![]));
+        assert_eq!(
+            array_element_type(&mut vm, &module, core::slice::from_ref(&untyped)),
+            Ok(Some(Value::Null))
+        );
+        assert_eq!(
+            array_can_write_as(&mut vm, &module, &[untyped, declared]),
+            Ok(Some(Value::Int32(1)))
+        );
+    }
+
+    #[test]
     fn reference_equals_recognizes_type_handle_identity() {
         let mut module = Module::new();
         let first = module.add_type(vec![]);
@@ -11264,6 +11406,31 @@ mod tests {
         // Its entries are the two delegates themselves.
         let entries = [0, 1, 2].map(|index| vm.heap().delegate_entry(result, index));
         assert_eq!(entries, [Some(left), Some(right), None]);
+    }
+
+    #[test]
+    fn copying_delegate_entries_preserves_a_bound_invoke_as_one_entry() {
+        use crate::object::INVOKE_OF_TARGET;
+        let module = Module::new();
+        let mut vm = Vm::new();
+        let heap = vm.heap_mut();
+        let inner = heap.alloc_multicast(vec![(Value::Null, 7), (Value::Null, 8)], Some(1));
+        let source = heap.alloc_multicast(
+            vec![(Value::Object(inner), INVOKE_OF_TARGET), (Value::Null, 9)],
+            Some(2),
+        );
+        let prototype = heap.alloc_delegate(Value::Object(source), INVOKE_OF_TARGET, Some(3));
+        let copied = delegate_copy_entries(&mut vm, &module, &[Value::Object(prototype)]);
+        let Ok(Some(Value::Object(result))) = copied else { panic!("expected a delegate") };
+        assert_eq!(vm.heap().delegate_length(result), Some(2));
+        assert_eq!(vm.heap().delegate_type_id(result), Some(3));
+        for i in 0..2 {
+            let before = vm.heap().delegate_entry(source, i).unwrap();
+            let after = vm.heap().delegate_entry(result, i).unwrap();
+            assert_eq!(vm.heap().delegate_type_id(before), Some(2));
+            assert_eq!(vm.heap().delegate_type_id(after), Some(3));
+            assert_eq!(vm.heap().delegate_method(before), vm.heap().delegate_method(after));
+        }
     }
 
     /// A delegate made from another one holds that one, so it equals no delegate over the same method, and stands for the

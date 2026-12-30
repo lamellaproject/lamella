@@ -459,7 +459,8 @@ fn print_diagnostics(path: &str, text: &str, options: &LexOptions, diagnostics: 
         })
         .collect();
     for diagnostic in diagnostics {
-        if diagnostic.namespace == lamella_assemble::CodeNamespace::Cs && matches!(diagnostic.code, 1555 | 1704) {
+        // These say something about the whole program, so they name no place in it.
+        if diagnostic.namespace == lamella_assemble::CodeNamespace::Cs && matches!(diagnostic.code, 1555 | 1704 | 5001) {
             println!("error CS{:04}: {}", diagnostic.code, diagnostic.message);
             continue;
         }

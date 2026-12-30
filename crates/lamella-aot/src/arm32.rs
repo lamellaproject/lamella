@@ -3286,170 +3286,18 @@ fn spilled_slot_offsets(func: &Function, share: bool) -> (Vec<u16>, u16) {
     (layout.offsets, layout.used)
 }
 
-/// Where the fully-spilled path lays a function's values.
-struct SlotLayout {
-    /// Each value's frame-slot byte offset.
-    offsets: Vec<u16>,
-    /// The bytes the slots take.
-    used: u16,
-    /// Where values take turns in slots, when each value holds its slot; `None` without sharing.
-    held: Option<SlotsHeld>,
-}
+use crate::spill_slots::{SlotLayout, SlotsHeld};
 
-/// When each value that takes turns in a slot holds it: over its span, from the point that makes it to
-/// the last point that reads it ([`crate::regalloc::slot_spans`]). Another value can be in the slot
-/// before that span or after it, never during it.
-#[derive(Clone)]
-struct SlotsHeld {
-    /// Per value, its span, or `None` for a value that keeps a slot of its own for the whole function.
-    spans: Vec<Option<crate::regalloc::Interval>>,
-    /// Per block, its entry point and its terminator's point, in the numbering of `spans`.
-    blocks: Vec<(u32, u32)>,
-}
-
-/// Each value's frame-slot byte offset on the fully-spilled path, plus the total slot bytes, and
-/// when each value holds its slot. ONE home computation shared by the lowering
-/// ([`lower_spilled_into`]) and the per-method stack-map record builder ([`method_record_roots`]),
-/// so a record's root offsets can never drift from the offsets the emitted stores actually use.
-///
-/// **With `share`, values take turns in slots.** Two values whose spans do not meet
-/// ([`crate::regalloc::slot_spans`]) take one slot when they are of one size and the collector
-/// reads them alike ([`crate::stackmaps::slot_roots`]), so a slot that holds a reference holds
-/// only references, of one kind, and the method's record stays right for every value in it. A
-/// frame then holds what is live at once, not every value the method makes, which a `Main` of
-/// many statements needs on a part with a few kilobytes of stack. Some values keep a slot of their
-/// own for the whole method, as without `share`: a struct, whose bytes a pointer can reach after
-/// its last use as a value; a member of a storage class that stays one slot; a reference turned
-/// into a raw address, which may still be in use when the reference is not; and a value of no
-/// bytes. Without `share`, which a Debug build asks for, every value keeps its own slot, so a
-/// debugger finds each local where its location says, at every point of the method. With it, a
-/// value's location holds only over its span ([`SlotLayout::held`]).
 fn spilled_slot_layout(func: &Function, share: bool) -> SlotLayout {
-    let mut offsets: Vec<u16> = Vec::with_capacity(func.value_types.len());
     let out = out_args_bytes(func);
     let sret_bytes: u16 =
         if matches!(func.ret, Some(MirType::ValueType { size, .. }) if size > 4) { 4 } else { 0 };
-    let mut used = out.saturating_add(sret_bytes);
-    let storage = crate::struct_storage::StorageClasses::of(func);
-    let mut placeholder = alloc::vec![false; func.value_types.len()];
-    for block in &func.blocks {
-        for (result, inst) in &block.insts {
-            if matches!(inst, Inst::Nop) {
-                if let Some(flag) = placeholder.get_mut(result.index()) {
-                    *flag = true;
-                }
-            }
-        }
-    }
-    let entry_params: Vec<usize> = func
-        .blocks
-        .get(func.entry.index())
-        .map(|block| block.params.iter().map(|param| param.index()).collect())
-        .unwrap_or_default();
-    let mut laid: Vec<Option<u16>> = alloc::vec![None; func.value_types.len()];
-    let mut own = alloc::vec![!share; func.value_types.len()];
-    if share {
-        for (value, ty) in func.value_types.iter().enumerate() {
-            own[value] = matches!(ty, MirType::ValueType { .. })
-                || ty.stack_slot_bytes() == 0
-                || placeholder[value]
-                || storage.slot_owner(ValueId(value as u32)).is_some();
-        }
-        for block in &func.blocks {
-            for (_, inst) in &block.insts {
-                if let Inst::Convert { value, kind: lamella_ir::ConvKind::ToNativeInt | lamella_ir::ConvKind::RefToInt } = inst {
-                    if let Some(flag) = own.get_mut(value.index()) {
-                        *flag = true;
-                    }
-                }
-            }
-        }
-    }
-    type SlotKind = (u16, Vec<(u32, u16)>);
-    let kind_of = |value: usize| -> SlotKind {
-        let ty = func.value_types[value];
-        (ty.stack_slot_bytes() as u16, crate::stackmaps::slot_roots(ty, false).collect())
-    };
-    let mut shared: Vec<(SlotKind, Vec<(u16, u32)>)> = Vec::new();
-    let slot_spans = share.then(|| crate::regalloc::slot_spans(func));
-    let spans: &[crate::regalloc::Interval] = slot_spans.as_ref().map_or(&[], |s| &s.values);
-    let order = entry_params
-        .iter()
-        .copied()
-        .chain((0..func.value_types.len()).filter(|value| !entry_params.contains(value)));
-    for value in order {
-        if laid[value].is_some() {
-            continue;
-        }
-        let is_param = entry_params.contains(&value);
-        if !own[value] && !is_param {
-            continue;
-        }
-        let owner = storage
-            .slot_owner(ValueId(value as u32))
-            .map_or(value, |owner| owner.index());
-        if let Some(offset) = laid[owner] {
-            laid[value] = Some(offset);
-            continue;
-        }
-        if placeholder[value] {
-            laid[value] = Some(used);
-            continue;
-        }
-        laid[owner] = Some(used);
-        laid[value] = Some(used);
-        if share && !own[value] {
-            let kind = kind_of(value);
-            let end = spans[value].end;
-            match shared.iter_mut().find(|(k, _)| *k == kind) {
-                Some((_, slots)) => slots.push((used, end)),
-                None => shared.push((kind, alloc::vec![(used, end)])),
-            }
-        }
-        used = used.saturating_add(func.value_types[owner].stack_slot_bytes().max(4) as u16);
-    }
-    if share {
-        let mut waiting: Vec<usize> = (0..func.value_types.len()).filter(|&value| laid[value].is_none()).collect();
-        waiting.sort_by_key(|&value| (spans[value].start, value));
-        for value in waiting {
-            let kind = kind_of(value);
-            let span = spans[value];
-            let slots = match shared.iter().position(|(k, _)| *k == kind) {
-                Some(at) => &mut shared[at].1,
-                None => {
-                    shared.push((kind.clone(), Vec::new()));
-                    &mut shared.last_mut().expect("just pushed").1
-                }
-            };
-            let free = slots.iter_mut().filter(|(_, end)| *end < span.start).min_by_key(|(offset, _)| *offset);
-            match free {
-                Some(slot) => {
-                    laid[value] = Some(slot.0);
-                    slot.1 = span.end;
-                }
-                None => {
-                    laid[value] = Some(used);
-                    slots.push((used, span.end));
-                    used = used.saturating_add(kind.0);
-                }
-            }
-        }
-    }
-    offsets.extend(laid.into_iter().map(|offset| offset.unwrap_or(used)));
-    let held = slot_spans.map(|slot_spans| SlotsHeld {
-        spans: slot_spans
-            .values
-            .iter()
-            .zip(&own)
-            .map(|(&span, &own)| (!own).then_some(span))
-            .collect(),
-        blocks: slot_spans.blocks,
-    });
-    SlotLayout { offsets, used, held }
+    crate::spill_slots::layout(func, share, out.saturating_add(sret_bytes))
 }
 
 #[derive(Clone, Copy, Default)]
-struct RuntimeSymbols {
+struct RuntimeSymbols<'a> {
+    externs: &'a [alloc::string::String],
     console: Option<u32>,
     allocator: Option<u32>,
     local_memory: Option<(u32, u32)>,
@@ -3529,7 +3377,7 @@ fn lower_spilled_into(
     vtables: &[TypeMeta],
     relocate: bool,
     literals: &mut LiteralPool<Label>,
-    runtime: RuntimeSymbols,
+    runtime: RuntimeSymbols<'_>,
     share_slots: bool,
 ) -> Result<(), LowerError> {
     let local_memory = if func.uses_local_memory() {
@@ -3772,6 +3620,16 @@ fn lower_spilled_into(
             }
             if let Some(&cil) = source.rows.get(index).and_then(|b| b.get(inst_pos)) {
                 record_row(enc, line_table, cil);
+            }
+            if let Some(args) = crate::stackmaps::collection_args(inst, runtime.externs) {
+                let live = safepoints[index][inst_pos].as_deref().expect("call safepoint");
+                let clear = crate::stackmaps::dead_object_slots(func, runtime.externs, &offsets, live, args);
+                if !clear.is_empty() {
+                    enc.movs_imm(Reg::R0, 0).map_err(|_| LowerError::TooManyValues)?;
+                    for off in clear {
+                        slot_store(enc, Reg::R0, off, Reg::R2)?;
+                    }
+                }
             }
             if let Inst::LocalAlloc { size } = inst {
                 let (alloc, _) = local_memory.ok_or(LowerError::CallUnsupported)?;
@@ -5971,21 +5829,14 @@ fn intern_extern(externs: &mut Vec<alloc::string::String>, name: &str) -> u32 {
     }
 }
 
-/// A dispatch target as the function-index-or-extern-marker word a descriptor slot relocates
-/// against: a this-module implementation is its function index, a referenced-assembly one is
-/// `EXTERN_SYMBOL_FLAG | <interned extern>`. The extern must ALREADY be interned -- vtable slots
-/// intern during `lower_runtime_calls`, itable entries in `lower_object_inner` -- because the
-/// object pass that resolves them only reads the table.
-fn encoded_impl(impl_: &crate::resolver::VtableEntry, externs: &[alloc::string::String]) -> u32 {
+/// A descriptor slot names a local function by index and a method from another
+/// assembly by its index in the object's table of external symbols.
+fn encoded_impl(impl_: &crate::resolver::VtableEntry, externs: &mut Vec<alloc::string::String>) -> u32 {
     match impl_ {
         crate::resolver::VtableEntry::Func(index) => *index,
         crate::resolver::VtableEntry::Membership => unreachable!("a marker has no dispatch target"),
         crate::resolver::VtableEntry::Extern(symbol) => {
-            let index = externs
-                .iter()
-                .position(|s| s == symbol)
-                .expect("a descriptor's extern implementation is interned before the object pass");
-            EXTERN_SYMBOL_FLAG | index as u32
+            EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol)
         }
     }
 }
@@ -5998,19 +5849,8 @@ fn descriptor_vtable(
     meta: Option<&TypeMeta>,
     externs: &mut Vec<alloc::string::String>,
 ) -> Box<[u32]> {
-    meta.map(|m| {
-        m.vtable
-            .iter()
-            .map(|entry| match entry {
-                crate::resolver::VtableEntry::Func(index) => *index,
-                crate::resolver::VtableEntry::Membership => unreachable!("marker in a vtable"),
-                crate::resolver::VtableEntry::Extern(symbol) => {
-                    EXTERN_SYMBOL_FLAG | intern_extern(externs, symbol)
-                }
-            })
-            .collect()
-    })
-    .unwrap_or_default()
+    meta.map(|m| m.vtable.iter().map(|entry| encoded_impl(entry, externs)).collect())
+        .unwrap_or_default()
 }
 
 /// The `__aeabi_*cmp*` soft-float comparison helper for a float `Compare`, with whether its result
@@ -6741,7 +6581,7 @@ fn lower_one_func(
     func_labels: &[Label],
     stack_maps: &mut Vec<StackMapEntry>,
     literals: &mut LiteralPool<Label>,
-    runtime: RuntimeSymbols,
+    runtime: RuntimeSymbols<'_>,
     source: &crate::cil::CilSourceMap,
     lines: &mut PendingRows,
     spilled_homes: &mut Option<SpilledHomes>,
@@ -6870,46 +6710,13 @@ pub(crate) fn lower_object_with_records(
         intern_extern(&mut externs, "lamella_local_alloc");
         intern_extern(&mut externs, "lamella_local_release");
     }
-    for meta in descriptors {
-        for (_, impl_) in &meta.itable {
-            if let crate::resolver::VtableEntry::Extern(symbol) = impl_ {
-                intern_extern(&mut externs, symbol);
-            }
-        }
-    }
-    let element_handles: Vec<u32> = funcs
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter_map(|(_, inst)| match inst {
-            Inst::TypeDescLiteral {
-                element: Some(element),
-                ..
-            } => Some(*element),
-            _ => None,
-        })
-        .chain(descriptors.iter().filter_map(|meta| meta.pointee.map(|ty| ty.0)))
-        .collect();
-    for meta in descriptors
-        .iter()
-        .filter(|meta| element_handles.contains(&meta.handle.0) || records.handles.contains(&meta.handle))
-    {
-        for entry in &meta.vtable {
-            if let crate::resolver::VtableEntry::Extern(symbol) = entry {
-                intern_extern(&mut externs, symbol);
-            }
-        }
-    }
-    if !mode.emit_entry {
-        for meta in descriptors {
-            for entry in &meta.vtable {
-                if let crate::resolver::VtableEntry::Extern(symbol) = entry {
-                    intern_extern(&mut externs, symbol);
-                }
-            }
-        }
-    }
+    // A base can inherit a virtual method that a derived type overrides
+    // (ECMA-335 6th ed. I.8.10.2, Method inheritance). Only the base's
+    // descriptor then needs the original symbol. Intern each slot as the
+    // descriptor walk reaches it and keep its index fixed across retries.
+    let emit = descriptor_emit_set(funcs, descriptors, &mut externs, mode.emit_entry, records);
     let mut stubbed: alloc::collections::BTreeSet<usize> = alloc::collections::BTreeSet::new();
+    let task_dispatch = resolver.and_then(crate::task_callbacks::dispatch);
     loop {
         match emit_object_pass(
             funcs,
@@ -6917,11 +6724,13 @@ pub(crate) fn lower_object_with_records(
             &dispatch_records,
             &externs,
             descriptors,
+            &emit,
             statics_record,
             &stubbed,
             mode,
             debug,
             records,
+            task_dispatch,
         )? {
             PassOutcome::Object(bytes, mut stub_report, line_tables) => {
                 stub_report.extend(stubbed.iter().map(|&i| (i, LowerError::CodeTooLarge { site: None })));
@@ -6940,7 +6749,7 @@ pub(crate) fn lower_object_with_records(
 fn descriptor_emit_set(
     funcs: &[Function],
     descriptors: &[TypeMeta],
-    externs: &[alloc::string::String],
+    externs: &mut Vec<alloc::string::String>,
     emit_entry: bool,
     records: &crate::build::reflection::Records,
 ) -> Vec<DescLayout> {
@@ -6976,7 +6785,7 @@ fn descriptor_emit_set(
             }
         }
     }
-    let itable_of = |handle: u32| -> Vec<(u32, Option<u32>)> {
+    let itable_of = |handle: u32, externs: &mut Vec<alloc::string::String>| -> Vec<(u32, Option<u32>)> {
         descriptors
             .iter()
             .find(|m| m.handle.0 == handle)
@@ -6997,7 +6806,7 @@ fn descriptor_emit_set(
     let mut emit: Vec<DescLayout> = chosen
         .iter()
         .filter(|(h, ..)| !laid_by_owner(descriptors, *h))
-        .map(|(h, w, v, e)| (*h, w.to_vec(), v.to_vec(), itable_of(*h), *e))
+        .map(|(h, w, v, e)| (*h, w.to_vec(), v.to_vec(), itable_of(*h, externs), *e))
         .collect();
     if !emit_entry {
         for meta in descriptors {
@@ -7008,7 +6817,7 @@ fn descriptor_emit_set(
                 continue;
             }
             let vtable: Vec<u32> = meta.vtable.iter().map(|e| encoded_impl(e, externs)).collect();
-            let itable = itable_of(meta.handle.0);
+            let itable = itable_of(meta.handle.0, externs);
             emit.push((meta.handle.0, words.to_vec(), vtable, itable, None));
         }
     }
@@ -7019,17 +6828,23 @@ fn descriptor_emit_set(
         }
         let words = meta.words.as_deref().unwrap_or(&[0, 0, meta.type_tag, 0]).to_vec();
         let vtable = meta.vtable.iter().map(|e| encoded_impl(e, externs)).collect();
-        let element = records.vector_element(meta.handle).map(|ty| ty.0);
-        emit.push((meta.handle.0, words, vtable, itable_of(meta.handle.0), element));
+        emit.push((meta.handle.0, words, vtable, itable_of(meta.handle.0, externs), None));
     }
     let mut i = 0;
     while i < emit.len() {
         let handle = emit[i].0;
+        // A generic argument reader can name a vector by TypeDescAddr
+        // before the signature pass above. Both paths need its element.
+        if emit[i].4.is_none() {
+            emit[i].4 = records.array_element(lamella_ir::TypeHandle(handle)).map(|ty| ty.0);
+        }
         let pointee = descriptors.iter().find(|meta| meta.handle.0 == handle)
             .and_then(|meta| meta.pointee).map(|ty| ty.0);
         if let Some(element) = emit[i].4.or(pointee) {
-            let elements_are_references =
-                emit[i].1.get(1) == Some(&crate::resolver::ELEMENT_KIND_REFERENCE);
+            // A type literal only follows the element's identity. Even a
+            // pointer with no boxed payload has an element link.
+            let needs_layout = !crate::resolver::is_reflected_array(lamella_ir::TypeHandle(handle))
+                && emit[i].1.get(1) != Some(&crate::resolver::ELEMENT_KIND_REFERENCE);
             let cross_assembly =
                 crate::resolver::reference_handle_parts(lamella_ir::TypeHandle(element))
                     .is_some();
@@ -7043,9 +6858,9 @@ fn descriptor_emit_set(
                         let vtable = meta
                             .map(|m| m.vtable.iter().map(|e| encoded_impl(e, externs)).collect())
                             .unwrap_or_default();
-                        emit.push((element, words.to_vec(), vtable, itable_of(element), None));
+                        emit.push((element, words.to_vec(), vtable, itable_of(element, externs), None));
                     }
-                    None if elements_are_references => {
+                    None if !needs_layout => {
                         let tag = meta.map_or(0, |m| m.type_tag);
                         emit.push((
                             element,
@@ -7058,7 +6873,7 @@ fn descriptor_emit_set(
                     None => emit[i].4 = None,
                 }
             }
-            if !elements_are_references
+            if needs_layout
                 && laid(&emit).is_some_and(|w| w.first().copied().unwrap_or(0) == 0)
             {
                 emit[i].4 = None;
@@ -7081,7 +6896,7 @@ fn descriptor_emit_set(
                         base.0,
                         words.to_vec(),
                         meta.vtable.iter().map(|entry| encoded_impl(entry, externs)).collect(),
-                        itable_of(base.0),
+                        itable_of(base.0, externs),
                         None,
                     )),
                     None => {
@@ -7127,17 +6942,20 @@ fn emit_object_pass(
     dispatch_records: &[alloc::string::String],
     externs: &[alloc::string::String],
     descriptors: &[TypeMeta],
+    emit: &[DescLayout],
     statics_record: Option<&AssemblyStatics>,
     stubbed: &alloc::collections::BTreeSet<usize>,
     mode: &ObjectBuildMode,
     debug: Option<&crate::debugmap::ObjectDebug>,
     records: &crate::build::reflection::Records,
+    task_dispatch: Option<usize>,
 ) -> Result<PassOutcome, LowerError> {
     let (emit_entry, defer_encode, qualifiers) = (mode.emit_entry, mode.defer_encode, mode.qualifiers);
     let mut enc = Encoder::new();
     enc.set_wide_thumb2(mode.wide);
     let symbol = |name: &str| externs.iter().position(|s| s == name).map(|i| i as u32);
     let runtime = RuntimeSymbols {
+        externs,
         console: symbol(crate::stringgen::CONSOLE_WRITE_BYTES),
         allocator: symbol("lamella_gc_alloc"),
         local_memory: symbol("lamella_local_alloc").zip(symbol("lamella_local_release")),
@@ -7145,7 +6963,6 @@ fn emit_object_pass(
     let func_labels: Vec<Label> = funcs.iter().map(|_| enc.new_label()).collect();
     let mut stack_maps: Vec<StackMapEntry> = Vec::new();
     let mut literals = LiteralPool::new();
-    let emit = descriptor_emit_set(funcs, descriptors, externs, emit_entry, records);
     let header_for = |handle: u32| {
         let vtable_bytes = if emit.iter().any(|(h, ..)| *h == handle) {
             0
@@ -7177,6 +6994,9 @@ fn emit_object_pass(
         let mut lines = PendingRows::new();
         let mut spilled_homes: Option<SpilledHomes> = None;
         let debug_body = mode.debug_bodies.contains(&index);
+        if task_dispatch == Some(index) {
+            crate::task_callbacks::arm(&mut enc);
+        }
         if emit_entry && !defer_encode {
             lower_one_func(
                 func,
@@ -7247,7 +7067,7 @@ fn emit_object_pass(
     enc.bind_label(code_end_label);
     let mut desc_syms: Vec<(u32, Label, u32, u32, u32)> = Vec::new();
     {
-        for (handle, words, vtable, itable, element) in &emit {
+        for (handle, words, vtable, itable, element) in emit {
             enc.align_to_word();
             let vtable_label = enc.new_label();
             enc.bind_label(vtable_label);
@@ -12399,6 +12219,53 @@ mod tests {
              against the library object exporting the referenced method"
         );
         assert_eq!(slot_target(-8).name, "f1");
+    }
+
+    #[test]
+    fn a_constructed_base_reached_only_through_a_derived_type_imports_its_virtual() {
+        use lamella_ir::TypeHandle;
+
+        let derived = TypeHandle(0x0200_0001);
+        let base = TypeHandle((crate::generics::INSTANTIATION_HANDLE_TABLE << 24) | 1);
+        let mut address = stub_returning_int();
+        address.blocks[0].insts[0].1 = Inst::TypeDescAddr { handle: derived };
+        let meta = |handle: TypeHandle, base, slot| TypeMeta {
+            handle,
+            type_tag: handle.0,
+            vtable: vec![slot],
+            itable: Vec::new(),
+            base,
+            words: Some(vec![4, 0, handle.0, 0].into_boxed_slice()),
+            pointee: None,
+            reflection_kind: 0,
+            exported: false,
+            finalizer_slot: None,
+            laid_by_owner: false,
+            full_name: None,
+        };
+        let inherited = "System.Object.ToString.";
+        let unused = "Other.Method.";
+        let descriptors = [
+            meta(derived, Some(base), VtableEntry::Func(1)),
+            meta(base, None, VtableEntry::Extern(inherited.into())),
+            meta(TypeHandle(0x0200_0002), None, VtableEntry::Extern(unused.into())),
+        ];
+        let bytes = lower_object_vtables(
+            &[address, stub_returning_int()],
+            &["address", "override"],
+            &[],
+            &descriptors,
+        )
+        .unwrap();
+        let object = lamella_elf::read_object(&bytes).unwrap();
+        assert!(object.relocations.iter().any(|r| {
+            let symbol = &object.symbols[r.symbol as usize];
+            r.kind == lamella_elf::arm::R_LAMELLA_REL_DESC
+                && r.addend == -4
+                && !symbol.defined
+                && symbol.name == inherited
+        }));
+        assert!(!object.symbols.iter().any(|s| s.name == unused));
     }
 
     #[test]
