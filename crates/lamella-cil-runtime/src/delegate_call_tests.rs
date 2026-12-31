@@ -358,6 +358,89 @@ fn a_thread_started_on_a_delegate_calls_each_of_its_methods() {
     }
 }
 
+#[cfg(all(feature = "exceptions", feature = "csharp-1-and-2-rules"))]
+#[test]
+fn only_the_csharp_1_library_lets_join_return_after_an_unhandled_worker_exception() {
+    const JOIN: Token = Token(0x0A00_0004);
+    for marker in [None, Some(false), Some(true)] {
+        let mut module = Module::new();
+        let start = add_own(&mut module, crate::intrinsics::thread_start, "thread_start", 2);
+        let join = add_own(&mut module, crate::intrinsics::thread_join, "thread_join", 1);
+        let writes = add_own(&mut module, write_body, "test_delegate_write_body", 1);
+        module.bind_token(0, START_THREAD, start);
+        module.bind_token(0, JOIN, join);
+        module.bind_token(0, WRITE_BODY, writes);
+        let main = module.add_method_image(
+            0,
+            body(vec![
+                Instruction::simple(Opcode::Ldarg0),
+                number(0),
+                token(Opcode::Call, START_THREAD),
+                Instruction::simple(Opcode::Dup),
+                token(Opcode::Call, JOIN),
+                Instruction::simple(Opcode::Ret),
+            ]),
+            1,
+        );
+        let worker = module.add_method_image(
+            0,
+            body(vec![
+                number(7),
+                token(Opcode::Call, WRITE_BODY),
+                Instruction::simple(Opcode::Ldnull),
+                Instruction::simple(Opcode::Throw),
+            ]),
+            0,
+        );
+        let invalid = module.add_method_image(0, body(vec![Instruction::simple(Opcode::Pop)]), 0);
+        if let Some(csharp1) = marker {
+            module.set_csharp_1_and_2_rules(main, csharp1);
+        }
+        module.freeze();
+        let mut vm = Vm::new();
+        let list = vec![(Value::Null, worker), (Value::Null, worker)];
+        let delegate = vm.heap_mut().alloc_multicast(list, None);
+        let ran = run(&module, &mut vm, main, vec![Value::Object(delegate)]);
+        assert_eq!(vm.output_string(), "body 7;", "the second method must never run");
+        let fatal = run(&module, &mut Vm::new(), worker, vec![]).unwrap_err();
+        assert!(matches!(fatal, Trap::UnhandledException(_)));
+        if marker == Some(true) && cfg!(feature = "bcl") {
+            assert!(vm.take_worker_exceptions().eq([fatal.clone()]));
+
+            let mut streamed = Vm::new();
+            let delegate = streamed.heap_mut().alloc_multicast(vec![(Value::Null, worker)], None);
+            let mut reports = Vec::new();
+            let result = crate::run_interruptible(&module, &mut streamed, main, vec![Value::Object(delegate)], &mut |vm| {
+                for trap in vm.take_worker_exceptions() {
+                    assert!(!vm.is_thread_finished(1));
+                    reports.push(trap);
+                }
+                true
+            });
+            assert!(matches!(result, Ok(crate::Ran::Finished(Some(Value::Int32(1))))));
+            assert_eq!(reports, [fatal]);
+            assert!(streamed.is_thread_finished(1));
+            assert_eq!(streamed.take_worker_exceptions().next(), None);
+        }
+        assert_eq!(vm.take_worker_exceptions().next(), None);
+        if marker == Some(true) {
+            assert_eq!(ran, Ok(Some(Value::Int32(1))));
+            assert!(vm.is_thread_finished(1));
+            assert!(!vm.hold_raised_in_nested_run());
+        } else {
+            assert!(
+                matches!(&ran, Err(Trap::UnhandledException(e)) if e.type_name.as_deref() == Some("System.NullReferenceException")),
+                "{ran:?}"
+            );
+        }
+
+        let mut vm = Vm::new();
+        let delegate = vm.heap_mut().alloc_multicast(vec![(Value::Null, invalid)], None);
+        assert_eq!(run(&module, &mut vm, main, vec![Value::Object(delegate)]), Err(Trap::StackUnderflow));
+        assert_eq!(vm.take_worker_exceptions().next(), None);
+    }
+}
+
 /// A call of a delegate that was made from another one runs what the other one runs, through as many of them as there are.
 #[test]
 fn a_call_goes_through_every_delegate_that_a_delegate_was_made_from() {

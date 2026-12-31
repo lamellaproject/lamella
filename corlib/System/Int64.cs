@@ -14,7 +14,11 @@ namespace System
             return false;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(long obj) { return this == obj; }
+#else
+        private bool Equals(long obj) { return this == obj; }
+#endif
 
         public override int GetHashCode()
         {
@@ -22,7 +26,11 @@ namespace System
             return (int)value ^ (int)(value >> 32);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(long value)
+#else
+        private int CompareTo(long value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;

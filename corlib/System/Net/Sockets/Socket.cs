@@ -16,11 +16,13 @@ namespace System.Net.Sockets
         private const int WouldBlock = -1;
         private const int SockError = -2;
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int ReceiveTimeout
         {
             get { return _receiveTimeout; }
             set { _receiveTimeout = value < 0 ? 0 : value; }
         }
+#endif
 
         private void ArmReceiveTimeout()
         {

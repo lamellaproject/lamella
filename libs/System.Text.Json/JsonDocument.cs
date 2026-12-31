@@ -56,7 +56,7 @@ namespace System.Text.Json
             {
                 if (_data.Length == 0)
                     throw new ObjectDisposedException("JsonDocument",
-                        "Cannot access a disposed object.\r\nObject name: 'JsonDocument'.");
+                        "Cannot access a disposed object." + Environment.NewLine + "Object name: 'JsonDocument'.");
                 return _data.Span;
             }
         }

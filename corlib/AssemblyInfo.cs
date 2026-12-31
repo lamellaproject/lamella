@@ -54,6 +54,15 @@
 #if LAMELLA_SURFACE_NET_8_0
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_8_0")]
 #endif
+#if LAMELLA_SURFACE_NET_9_0
+[assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_9_0")]
+#endif
+#if LAMELLA_SURFACE_NET_10_0
+[assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_10_0")]
+#endif
+#if LAMELLA_SURFACE_NET_11_0
+[assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_NET_11_0")]
+#endif
 #if LAMELLA_SURFACE_FLOAT
 [assembly: Lamella.Runtime.SurfaceSymbol("LAMELLA_SURFACE_FLOAT")]
 #endif

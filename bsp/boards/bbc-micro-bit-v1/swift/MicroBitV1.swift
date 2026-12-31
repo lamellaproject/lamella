@@ -1,11 +1,11 @@
 // HAND-WRITTEN thin board class for the BBC micro:bit v1 in Swift: constructs pin descriptors
 // from the GENERATED BbcMicroBitV1Bindings constants, and carries the one board fact the strata
-// cannot hold -- the charlieplex map.
+// cannot hold -- which matrix position lights which screen pixel.
 //
 // Embedded-Swift subset: no heap. Descriptors and map entries are produced on demand by `switch`
 // over constants, never stored in arrays, so the whole display driver runs on the stack.
 
-/// The board's 5x5 LED display, driven as a CHARLIEPLEXED 3x9 grid.
+/// The board's 5x5 LED display, driven as a matrix of 3 drive lines and 9 sink lines.
 ///
 /// This is the part that differs fundamentally from the v2, and the reason its driver could not
 /// be shared. On the v2 the grid IS the screen: one pin per row, one per column, and pixel (x,y)
@@ -65,7 +65,7 @@ public struct MicroBitV1Display {
                         activeLow: BbcMicroBitV1Bindings.DISPLAY_COL1_ACTIVE_LOW == 1)
     }
 
-    /// The CHARLIEPLEX MAP: grid position (sink, drive) -> screen pixel, encoded as `y * 5 + x`,
+    /// The MATRIX MAP: grid position (sink, drive) -> screen pixel, encoded as `y * 5 + x`,
     /// or -1 for the two grid positions with no LED wired to them.
     ///
     /// Transcribed from the micro:bit Foundation's own runtime -- lancaster-university/

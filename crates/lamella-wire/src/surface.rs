@@ -74,6 +74,12 @@ pub const NET_7_0: u64 = 1 << 26;
 pub const NET_8_0: u64 = 1 << 27;
 /// The class library implements task suspension (runtime async draft I.8.4.5).
 pub const RUNTIME_ASYNC: u64 = 1 << 28;
+/// The .NET 9 members: the rung above [`NET_8_0`], which it requires.
+pub const NET_9_0: u64 = 1 << 29;
+/// The .NET 10 members: the rung above [`NET_9_0`], which it requires. [`RUNTIME_ASYNC`] requires it.
+pub const NET_10_0: u64 = 1 << 30;
+/// The .NET 11 members: the rung above [`NET_10_0`], which it requires.
+pub const NET_11_0: u64 = 1 << 31;
 
 /// Masks the bits that identify the .NET Framework generation.
 ///
@@ -118,6 +124,9 @@ pub const NAMED: &[(u64, &str)] = &[
     (NET_7_0, "LAMELLA_SURFACE_NET_7_0"),
     (NET_8_0, "LAMELLA_SURFACE_NET_8_0"),
     (RUNTIME_ASYNC, "LAMELLA_SURFACE_RUNTIME_ASYNC"),
+    (NET_9_0, "LAMELLA_SURFACE_NET_9_0"),
+    (NET_10_0, "LAMELLA_SURFACE_NET_10_0"),
+    (NET_11_0, "LAMELLA_SURFACE_NET_11_0"),
 ];
 
 /// The bit a compilation symbol stands for, or `None` when this build does not name it.

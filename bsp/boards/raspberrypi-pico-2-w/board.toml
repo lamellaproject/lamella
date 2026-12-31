@@ -1,9 +1,8 @@
-# BOARD binding: the Raspberry Pi Pico 2 W. The same RP2350A +
-# header wiring as the plain Pico 2, plus the board-soldered CYW43439 wireless chip -- named
-# here the way microchip-sam-w25-xplained-pro names the WINC, as device records: the CYW is board-soldered,
-# not an orderable module, so its wiring stays in this board file. Its gSPI is a
-# BIT-BANGED shared-line wire through the SIO block (no hardware spi instance to bind), so
-# the record is the four control lines; the C# driver story joins with its first consumer.
+# Raspberry Pi Pico 2 W. The RP2350A and header wiring match the Pico 2.
+# The CYW43439 is soldered to this board. The device records below describe
+# its four connections to the RP2350A. Data and interrupts share one wire
+# (schematic RPI-PICO2W rev 2, sheets 1 and 2, WL_D). The driver clocks
+# gSPI with PIO0 state machine 0 (crates/lamella-wifi-cyw4343x/src/rp2350).
 
 [table]
 kind = "board"

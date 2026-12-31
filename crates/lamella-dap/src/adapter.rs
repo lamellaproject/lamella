@@ -1533,6 +1533,12 @@ impl Debugger {
                 Some(json!({ "category": "stdout", "output": text })),
             ));
         }
+        if let Some(text) = self.backend.take_error_output() {
+            events.push((
+                "output",
+                Some(json!({ "category": "stderr", "output": text })),
+            ));
+        }
         if let Some(text) = self.backend.take_debug_output() {
             events.push((
                 "output",

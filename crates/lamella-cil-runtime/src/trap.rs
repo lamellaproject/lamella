@@ -83,10 +83,12 @@ pub enum RefusedWith {
     MissingField,
 }
 
-/// A controlled execution failure.
+/// A stop that crosses managed calls without returning to the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Trap {
+    /// Environment.Exit stops the run without raising a managed exception.
+    ProgramExit(i32),
     /// An instruction needed more values than the evaluation stack held.
     StackUnderflow,
     /// Execution ran off the end of the method without a `ret`.
@@ -239,6 +241,7 @@ impl From<UnencodableChar> for Trap {
 impl fmt::Display for Trap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Trap::ProgramExit(code) => write!(f, "the program exited with code {code}"),
             Trap::StackUnderflow => f.write_str("evaluation stack underflow"),
             Trap::FellThroughEnd => f.write_str("execution fell off the end of the method"),
             Trap::Unsupported(opcode) => write!(f, "unsupported instruction {}", opcode.mnemonic()),
@@ -320,7 +323,7 @@ impl fmt::Display for Trap {
 pub use lamella_exit_codes as exit_code;
 
 impl Trap {
-    /// The code a run that ended in this trap reports: [`exit_code::UNHANDLED_EXCEPTION`] for an
+    /// An explicit exit reports its own code. Other stops report [`exit_code::UNHANDLED_EXCEPTION`] for an
     /// exception that propagated out of the entry method, and [`exit_code::FATAL_STOP`] for every
     /// other trap, each of which is the interpreter stopping the program itself.
     ///
@@ -331,6 +334,7 @@ impl Trap {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
+            Trap::ProgramExit(code) => *code,
             Trap::UnhandledException(_) => exit_code::UNHANDLED_EXCEPTION,
             _ => exit_code::FATAL_STOP,
         }

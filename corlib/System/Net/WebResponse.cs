@@ -17,7 +17,11 @@ namespace System.Net
 
         public virtual void Close() { }
 
+#if LAMELLA_SURFACE_NETFX_4_5
         public void Dispose() { Close(); }
+#else
+        void IDisposable.Dispose() { Close(); }
+#endif
     }
 }
 #endif

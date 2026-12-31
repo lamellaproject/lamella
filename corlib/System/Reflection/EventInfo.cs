@@ -23,6 +23,12 @@ namespace System.Reflection
         public override string Name { get { return _name; } }
         public override Type DeclaringType { get { return _declaringType; } }
 
+        public override string ToString()
+        {
+            MethodInfo accessor = (object)_add != null ? _add : _remove;
+            return accessor.SignatureTypeName(0) + " " + _name;
+        }
+
         public Type EventHandlerType
         {
             get

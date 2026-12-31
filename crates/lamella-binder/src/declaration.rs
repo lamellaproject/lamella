@@ -2811,8 +2811,8 @@ mod tests {
         }
     }
 
-    /// DIAGNOSTIC probe for the const-of-const mis-fold: does the second
-    /// pass actually fold these four shapes into the model, or is the loss downstream of it?
+    /// A constant gets its value when its initializer names another constant: one of another
+    /// class behind a cast, several in a sum, or one of the same class.
     #[test]
     fn resolve_constants_folds_a_const_that_names_another_const() {
         let unit = parse_compilation_unit(

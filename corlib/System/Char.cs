@@ -119,7 +119,11 @@ namespace System
         public static char ToLowerInvariant(char c) { return CaseMapping.ToLower(c); }
 #endif
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(char obj) { return this == obj; }
+#else
+        private bool Equals(char obj) { return this == obj; }
+#endif
 
         public override bool Equals(object obj)
         {
@@ -129,7 +133,11 @@ namespace System
 
         public override int GetHashCode() { int value = this; return value | (value << 16); }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(char value)
+#else
+        private int CompareTo(char value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;

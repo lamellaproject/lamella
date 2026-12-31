@@ -67,6 +67,10 @@ namespace System.Reflection
         [Lamella.Runtime.RuntimeProvided] internal Type GetParameterType(int index) { return null; }
         [Lamella.Runtime.RuntimeProvided] internal string GetParameterName(int index) { return null; }
 
+        // The signature gives the type a name even when it has no Type object.
+        // The return type has position -1, as in ReturnParameter.
+        [Lamella.Runtime.RuntimeProvided] internal string SignatureTypeName(int position) { return null; }
+
         [Lamella.Runtime.RuntimeProvided] internal bool ParametersAre(Type[] types) { return false; }
 
         [Lamella.Runtime.RuntimeProvided] internal MemberInfo GetParameterRow(int position) { return null; }

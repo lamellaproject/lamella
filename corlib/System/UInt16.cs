@@ -30,7 +30,11 @@ namespace System
         public string ToString(IFormatProvider provider) { NumberFormatter.Ask(false, null, provider); return ToString(); }
         public string ToString(string format, IFormatProvider provider) { NumberFormatter.Ask(false, format, provider); return NumberFormatter.Format(this, 4, format); }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(ushort obj) { return this == obj; }
+#else
+        private bool Equals(ushort obj) { return this == obj; }
+#endif
 
         public override bool Equals(object obj)
         {
@@ -40,7 +44,11 @@ namespace System
 
         public override int GetHashCode() { return this; }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(ushort value)
+#else
+        private int CompareTo(ushort value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;

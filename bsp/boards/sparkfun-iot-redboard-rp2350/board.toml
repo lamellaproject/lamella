@@ -44,7 +44,7 @@ notes = [
     "The header's positions, by the printed schematic's H1: D0/RX is IO1_RXD (GPIO1) and D1/TX IO0_TXD (GPIO0); D2 to D9 are IO28 to IO35 (GPIO28 to GPIO35); D10 is IO21_~{CS}, D11 IO23_PICO, D12 IO20_POCI and D13 IO22_SCK (GPIO21, GPIO23, GPIO20 and GPIO22); D18/SDA and D19/SCL are IO4_SDA and IO5_SCL (GPIO4 and GPIO5); A0 to A5 are the nets A0 to A5 (GPIO40 to GPIO45); and the position H1 calls NC/LEDO carries RGB_DOUT, the RGB LED's data output. The analog strip J2 numbers its pins in the other order, A5 on pin 1 to A0 on pin 6, so which GPIO a shield's analog position meets depends on which end of J2 the shield's A0 lands on, which the schematic does not draw.",
     "The peripheral rail 3.3V_P is U10's output, an RT9080-3.3 whose enable is the net PERI_POW on GPIO7. R24 (10K) holds PERI_POW at 3.3V through the LP jumper JP5, closed as built, and R25 (1M) pulls it to ground, so the rail is on until a program drives GPIO7 low. 3.3V_P feeds the microSD socket J14, the RGB LED D4, the Qwiic connector J13's 3V3 pin, the I2C pull-ups R5 and R6 (2.2k each, through the I2C jumper JP3) and the card-detect pull-up R33.",
     "The microSD socket J14 is on SPI1's pads: IO8_POCI (GPIO8) on its DAT0/SDO, IO9_~{CS} (GPIO9) on DAT3/~{CS}, IO10_SCK (GPIO10) on CLK/SCK and IO11_PICO (GPIO11) on CMD/SDI; its ~{DET} contact is ~{SD_DET} on GPIO2, which R33 (10k) holds at 3.3V_P. The board's documentation asks that these lines be held LOW while the socket's rail is off.",
-    "GPIO46, the converter's channel 6, reads the barrel-jack input VRAW through R28 (41.2k) over R29 (10k): the schematic's note gives VIN_MEAS = 2.93V at VIN = 15V. It is a plain converter channel, so the row states no line for it.",
+    "On schematic sheet 1, the barrel jack J3 feeds VIN through D1. F1 connects VIN to VRAW. Sheet 4 divides VRAW through R28 (41.2k) over R29 (10k). GPIO46 reads VIN_MEAS on ADC channel 6 (sheet 2), nominally 2.93 V at 15 V on VRAW. The board uses the plain converter channel for this reading.",
     "Y1 is a 12 MHz crystal: the core sheet values it 12MHz (Crystal_12MHz_2.5x2.0mm), and the printed schematic draws it at the RP2350B's XIN and XOUT.",
 ]
 
@@ -99,9 +99,9 @@ function = "F2"
 tx = { pin = "GP0" }
 rx = { pin = "GP1" }
 
-# The labels IO22_SCK, IO23_PICO, IO20_POCI and IO21_~{CS} join GPIO22, GPIO23, GPIO20 and GPIO21 to
-# the header's D13, D11, D12 and D10, and to the side header J8's pins 5 to 8. GPIO21 is SPI0's own
-# chip select (function F1, CSn), so the board's select for the bus is D10.
+# On schematic sheets 1 and 2, J8 pins 5 to 8 carry IO22_SCK, IO20_POCI, IO23_PICO and IO21_~{CS}
+# in that order. These are GPIO22, GPIO20, GPIO23 and GPIO21, or D13, D12, D11 and D10 on H1.
+# GPIO21 is SPI0's chip select (function F1, CSn), so the board's select for the bus is D10.
 [[bindings]]
 role = "spi0"
 kind = "spi"
@@ -335,7 +335,7 @@ exposure = "header"
 fitted = "yes"
 onboard = "none"
 recovery = "mask-rom"
-source = "The hardware overview: 'a dedicated 1mm 3-pin connector tied to the RP2350's debug pins (SWDIO, SWCK & Ground)', and WRL-27708 lists a 3-pin 1mm Vertical Debug Connector; the printed schematic labels the RP2350B's SWCLK (pin 33) and SWDIO (pin 34) SW.CLK and SW.DIO. There is no on-board debug probe. RP2350 datasheet section 4.1: the mask ROM is a physically immutable memory resource, so the recovery path is in silicon and no image written to flash can remove it."
+source = "The hardware overview and WRL-27708 list a 3-pin 1 mm debug connector. On schematic sheets 1 and 2, SW.CLK reaches U1 SWCLK (pin 33) through R11 and SW.DIO reaches SWDIO (pin 34) through R12. Both resistors are 100 ohms. There is no on-board debug probe. RP2350 datasheet section 4.1 describes the immutable mask ROM that provides recovery independently of the flash image."
 
 [csharp_interpreter]
 optimization = "speed"

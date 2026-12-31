@@ -89,12 +89,12 @@ uart_sclk_hz = 40000000     # PCR sclk = XTAL / 1 (SCLK_SEL 3, dividers 0) -- th
                             # verifies this equality under source xtal (state-and-verify)
 
 [debug]
-signals = []
-exposure = "unknown"
-fitted = "unknown"
+signals = ["jtag"]
+exposure = "header"
+fitted = "yes"
 onboard = "chip-usb-jtag"
 recovery = "mask-rom"
-source = "ESP32-C6 datasheet: the chip carries a USB Serial/JTAG controller, and USB_D+/USB_D- are connected to it by default, so a host reaches the debug interface over the board's own USB connector with no probe and no debug pads in the path. Where the chip's separate GPIO JTAG signals reach on this board is not established by a document held here, so the exposure is recorded as unknown rather than guessed. Table 3-3, Chip Boot Mode Control: GPIO9 low at reset selects Joint Download Boot mode, which supports USB-Serial-JTAG, UART and SDIO download. That mode is selected before any flash contents execute, so writing flash cannot remove it. An eFuse, EFUSE_DIS_USB_SERIAL_JTAG, can disable the controller; the default is enabled."
+source = "ESP32-C6-DevKitC-1 schematics V1.2, V1.3 and V1.4, sheet 2, J1 pins 3 to 6 carry GPIO4 to GPIO7. ESP32-C6 esp-dev-kits guide pp. 4, 7, 9-10 and 13 shows the fitted headers and identifies MTMS, MTDI, MTCK and MTDO in that order. The ESP32-C6 Series Datasheet v1.5 p. 36 table 3-7 selects USB Serial/JTAG by default. The J1 signals are an alternative subject to the chip settings and GPIO15. J4 reaches the USB controller on GPIO12 and GPIO13. Table 3-3 on p. 34 requires GPIO8 high and GPIO9 low at reset for Joint Download Boot over USB Serial/JTAG, UART or SDIO. R6 pulls GPIO8 up and SW1 grounds GPIO9. The ROM runs before flash. USB Serial/JTAG can be disabled by EFUSE_DIS_USB_SERIAL_JTAG (p. 36 table 3-6)."
 
 [csharp_interpreter]
 optimization = "speed"

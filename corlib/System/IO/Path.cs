@@ -118,15 +118,18 @@ namespace System.IO
             return path.Length >= 2 && path[1] == ':';
         }
 
+        /// <summary>The temporary directory with its trailing separator.</summary>
         public static string GetTempPath()
         {
-            string temp = Environment.GetEnvironmentVariable("TEMP");
-            if ((object)temp == null) temp = Environment.GetEnvironmentVariable("TMP");
+            string temp = GetTempPathCore();
             if ((object)temp == null) return "\\temp\\";
-            char last = temp[temp.Length - 1];
-            if (last == DirectorySeparatorChar || last == AltDirectorySeparatorChar) return temp;
-            return temp + DirectorySeparatorChar;
+            if (temp.Length == 0) throw new IOException("The system could not determine the temporary directory.");
+            return temp;
         }
+
+        [Lamella.Runtime.RuntimeProvided]
+        [Lamella.Runtime.IntendedDefault]
+        private static string GetTempPathCore() { return null; }
     }
 }
 #endif

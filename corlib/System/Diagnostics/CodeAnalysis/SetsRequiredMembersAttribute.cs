@@ -1,4 +1,5 @@
 // Lamella managed corlib (from scratch). -- System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute
+#if LAMELLA_SURFACE_NET_7_0
 namespace System.Diagnostics.CodeAnalysis
 {
     [System.AttributeUsage(System.AttributeTargets.Constructor, AllowMultiple = false, Inherited = false)]
@@ -7,3 +8,4 @@ namespace System.Diagnostics.CodeAnalysis
         public SetsRequiredMembersAttribute() { }
     }
 }
+#endif

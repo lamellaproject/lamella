@@ -45,7 +45,7 @@ namespace System.Threading
         private static readonly Thread _mainThread = new Thread();
         internal ThreadStart _start;
         private int _id; // Zero for Main or before Start, negative during Start, then the scheduler id.
-#if LAMELLA_SURFACE_NETFX_1_1
+#if LAMELLA_SURFACE_NETFX_2_0
         private static int _lastManagedIndex;
         private readonly int _managedIndex;
 #endif
@@ -182,7 +182,7 @@ namespace System.Threading
         {
             if (start == null) throw new ArgumentNullException("start");
             _start = start;
-#if LAMELLA_SURFACE_NETFX_1_1
+#if LAMELLA_SURFACE_NETFX_2_0
             _managedIndex = Interlocked.Increment(ref _lastManagedIndex);
 #endif
         }
@@ -196,7 +196,7 @@ namespace System.Threading
             // is reserved by the schedulers, separate from Main and workers.
             _id = Int32.MaxValue;
             _isBackground = isBackground;
-#if LAMELLA_SURFACE_NETFX_1_1
+#if LAMELLA_SURFACE_NETFX_2_0
             _managedIndex = Interlocked.Increment(ref _lastManagedIndex);
 #endif
         }
@@ -331,7 +331,7 @@ namespace System.Threading
             }
         }
 
-#if LAMELLA_SURFACE_NETFX_1_1
+#if LAMELLA_SURFACE_NETFX_2_0
         // The managed id belongs to the object for its whole lifetime, including
         // time before Start. Main has index zero. The scheduler assigns its own
         // id only when a worker starts.

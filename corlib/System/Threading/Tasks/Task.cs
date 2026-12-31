@@ -40,8 +40,10 @@ namespace System.Threading.Tasks
         /// <summary>Whether the operation ended with a fault.</summary>
         public bool IsFaulted { get { return _state == Faulted; } }
 
+#if LAMELLA_SURFACE_NETCORE_2_0
         /// <summary>Whether the operation succeeded.</summary>
         public bool IsCompletedSuccessfully { get { return _state == Succeeded; } }
+#endif
 
         internal CancellationToken CancellationToken
         {
@@ -242,14 +244,26 @@ namespace System.Threading.Tasks
                     }
                 }
             }
+#if LAMELLA_SURFACE_THREADS && LAMELLA_SURFACE_NETFX_4_5
+            // The task has completed already. So the callback belongs neither to
+            // the code that completed it nor to the code that adds it here, which
+            // may hold a lock. Another thread runs it, if the runtime has one.
+            if (TakenOver(null, Nested))
+            {
+                Task late = new Task();
+                late._continuations = new TaskContinuation(continuation, null);
+                if (TakenOver(late, Nested)) return;
+            }
+#endif
             continuation();
         }
 
-        // The code that completes a task runs its callbacks, on its own stack
-        // and before it goes on. So a program finds what the callback did as
-        // soon as SetResult returns, on every thread and however many callbacks
-        // are nested. That holds for an async method too, because an awaiter
-        // that the program wrote can resume it from anywhere.
+        // The code that completes a task runs its first callback, on its own
+        // stack and before it goes on. So a program finds what the callback did
+        // as soon as SetResult returns, on every thread and however many
+        // callbacks are nested. That holds for an async method too, because an
+        // awaiter that the program wrote can resume it from anywhere. Another
+        // thread runs the other callbacks of the task (TakenOver).
         //
         // A thread keeps the tasks whose callbacks it has still to run in one
         // list, the newest in front. A callback may only run what stands in
@@ -300,8 +314,36 @@ namespace System.Threading.Tasks
         private static bool HasNext(Thread thread, Task mark)
         {
             if (Thread.Served == thread) Thread.WaitForHelper(thread);
+            while (thread.PendingTasks != mark && PassOn(ref thread.PendingTasks, ref thread.PendingMark)) { }
             return thread.PendingTasks != mark && thread.PendingTasks != null;
         }
+
+        // Asked in front of each callback. If the first one of the task in front
+        // has run, the others can need a lock that this thread holds, or wait
+        // for what it does next. So another thread runs them, and only them: the
+        // list can hold tasks whose first callback has still to run here.
+        private static bool PassOn(ref Task list, ref Task mark)
+        {
+            Task front = list;
+            if (front == null || front._first != null) return false;
+            Task next = front._next;
+            front._next = null;
+            if (!TakenOver(front, Nested))
+            {
+                front._next = next;
+                return false;
+            }
+            list = next;
+            mark = next;
+            return true;
+        }
+
+        // The interpreter passes PutOff if another thread runs the callbacks of
+        // this task from now on. There can be none, without memory for it or on
+        // a board whose threads for callbacks are all busy. Then this one runs
+        // them, as the thread that completed the task does in a compiled program.
+        // Null asks whether any other thread could run callbacks here.
+        private static bool TakenOver(Task others, int limit) { return limit == PutOff; }
 
         // Puts this task into the list of the thread. Returns the thread when
         // its callbacks are to run now.
@@ -398,6 +440,9 @@ namespace System.Threading.Tasks
             Exception failure = null;
             while (list != null)
             {
+#if LAMELLA_SURFACE_THREADS && LAMELLA_SURFACE_NETFX_4_5
+                if (PassOn(ref list, ref mark)) continue;
+#endif
                 Action callback = Take(ref list, ref mark);
                 try { callback(); }
                 catch (Exception error) { if (failure == null) failure = error; }
@@ -430,8 +475,8 @@ namespace System.Threading.Tasks
             }
             Action callback = front._first;
             if (front._continuations != null)
-                front._first = TaskContinuation.Take(ref front._continuations);
-            else
+                callback = TaskContinuation.Take(ref front._first, ref front._continuations);
+            if (front._continuations == null)
             {
                 front._first = null;
                 list = front._next;

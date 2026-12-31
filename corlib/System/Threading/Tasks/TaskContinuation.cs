@@ -15,12 +15,21 @@ namespace System.Threading.Tasks
             if (tail != null) tail._next = this;
         }
 
-        internal static Action Take(ref TaskContinuation tail)
+        // Takes the first callback of a task that has several, and once that is
+        // gone the oldest of the others. A full heap may refuse a call that
+        // goes deeper than those before it, so all of them come out this way.
+        internal static Action Take(ref Action first, ref TaskContinuation tail)
         {
-            TaskContinuation first = tail._next;
-            if (first == tail) tail = null;
-            else tail._next = first._next;
-            return first._callback;
+            Action callback = first;
+            if (callback != null)
+            {
+                first = null;
+                return callback;
+            }
+            TaskContinuation oldest = tail._next;
+            if (oldest == tail) tail = null;
+            else tail._next = oldest._next;
+            return oldest._callback;
         }
     }
 }

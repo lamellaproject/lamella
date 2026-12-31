@@ -62,7 +62,12 @@ namespace System.Text.Json
         }
 
         /// <summary>Gets or sets whether the input may contain zero or more top-level values.</summary>
-        public bool AllowMultipleValues
+#if LAMELLA_SURFACE_NET_9_0
+        public
+#else
+        internal
+#endif
+        bool AllowMultipleValues
         {
 #if JSON_READONLY_ACCESSORS
             readonly

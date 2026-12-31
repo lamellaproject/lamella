@@ -1,4 +1,5 @@
 // Lamella managed corlib (from scratch). -- System.Runtime.CompilerServices.RequiredMemberAttribute
+#if LAMELLA_SURFACE_NET_7_0
 namespace System.Runtime.CompilerServices
 {
     [System.AttributeUsage(System.AttributeTargets.Class | System.AttributeTargets.Struct | System.AttributeTargets.Field | System.AttributeTargets.Property, AllowMultiple = false, Inherited = false)]
@@ -7,3 +8,4 @@ namespace System.Runtime.CompilerServices
         public RequiredMemberAttribute() { }
     }
 }
+#endif

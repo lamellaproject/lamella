@@ -60,6 +60,18 @@ namespace System.Reflection
 
         public Type PropertyType { get { return _propertyType; } }
 
+        public override string ToString()
+        {
+            // A getter returns the property type. A setter takes it after the indices.
+            MethodInfo accessor = CanRead ? _getter : _setter;
+            int indices = accessor.GetParameterCount() - (CanRead ? 0 : 1);
+            string text = accessor.SignatureTypeName(CanRead ? -1 : indices) + " " + _name;
+            if (indices == 0) return text;
+            for (int i = 0; i < indices; i++)
+                text += (i == 0 ? " [" : ", ") + accessor.SignatureTypeName(i);
+            return text + "]";
+        }
+
         public bool CanRead { get { return (object)_getter != null; } }
         public bool CanWrite { get { return (object)_setter != null; } }
 

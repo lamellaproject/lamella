@@ -90,6 +90,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(collection_contains),
     #[cfg(feature = "collections")]
     entry!(collection_push),
+    entry!(console_set_new_line),
     entry!(console_write),
     entry!(console_write_bool),
     entry!(console_write_char),
@@ -170,9 +171,17 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(enum_parse),
     entry!(enum_to_object_core),
     entry!(enum_to_string_format),
+    entry!(environment_exit),
+    entry!(environment_get_command_line),
+    entry!(environment_get_command_line_args),
+    entry!(environment_get_entries),
+    entry!(environment_get_os_version),
     entry!(environment_get_variable),
+    entry!(environment_has_provider),
     entry!(environment_processor_count),
+    entry!(environment_temp_path),
     entry!(environment_tick_count),
+    entry!(environment_uses_line_feed),
     entry!(exception_ctor),
     entry!(exception_get_message),
     entry!(exception_runtime_inner_exception),
@@ -365,6 +374,8 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "reflection")]
     entry!(method_parameter_type),
     #[cfg(feature = "reflection")]
+    entry!(method_signature_type_name),
+    #[cfg(feature = "reflection")]
     entry!(method_parameters_are),
     #[cfg(feature = "reflection")]
     entry!(module_get_assembly),
@@ -538,6 +549,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     entry!(type_get_accessors),
     #[cfg(feature = "reflection")]
     entry!(type_get_assembly),
+    entry!(type_get_array_rank),
     entry!(type_get_base_type),
     #[cfg(feature = "reflection")]
     entry!(type_get_constructor),
@@ -580,6 +592,7 @@ static REGISTRY: &[(u32, IntrinsicFn)] = &[
     #[cfg(feature = "reflection")]
     entry!(type_event_custom_attributes),
     entry!(value_type_equals),
+    entry!(value_type_field_at),
     entry!(value_type_get_hash_code),
     #[cfg(feature = "finalizers")]
     entry!(wait_for_pending_finalizers),
@@ -672,6 +685,16 @@ pub const ASSEMBLY_VALUE_PRODUCERS: [u32; 3] = [
 /// `System.Reflection.Module`, which a program can hold and name nowhere but in a signature, so the class comes
 /// with the intrinsic as `RuntimeAssembly` does with [`ASSEMBLY_VALUE_PRODUCERS`].
 pub const MODULE_VALUE_PRODUCERS: [u32; 1] = [intrinsic_id("type_get_module")];
+
+/// The intrinsics that read custom attributes. An image has the attributes of what it keeps where it keeps one of them.
+pub const ATTRIBUTE_READERS: [u32; 6] = [
+    intrinsic_id("get_custom_attributes"),
+    intrinsic_id("get_custom_attributes_of_type"),
+    intrinsic_id("is_custom_attribute_defined"),
+    intrinsic_id("type_property_custom_attributes"),
+    intrinsic_id("type_event_custom_attributes"),
+    intrinsic_id("method_parameter_custom_attributes"),
+];
 
 /// The kinds of members that a type's lookups hand to managed code. Each intrinsic that looks members up finds
 /// one kind of them, so a module that holds none of these intrinsics hands out no member, and in one that holds

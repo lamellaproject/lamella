@@ -53,6 +53,8 @@ namespace System
 
         [Lamella.Runtime.RuntimeProvided] public override Type GetElementType() { return null; }
 
+        // The interpreter reads the array signature. Compiled array calls read
+        // the descriptor and use this body for the exception on other types.
         public override int GetArrayRank()
         {
             if (!IsArray) throw new ArgumentException("The current Type is not an array.");

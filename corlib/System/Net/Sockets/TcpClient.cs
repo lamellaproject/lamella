@@ -14,10 +14,12 @@ namespace System.Net.Sockets
 
         internal TcpClient(Socket acceptedSocket) { _socket = acceptedSocket; }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public Socket Client
         {
             get { return _socket; }
         }
+#endif
 
         public void Connect(IPAddress address, int port)
         {

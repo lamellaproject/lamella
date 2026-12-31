@@ -6,7 +6,9 @@ namespace System
         private string _objectName;
 
         public ObjectDisposedException(string message) : base(message) { }
+#if LAMELLA_SURFACE_NETFX_2_0
         public ObjectDisposedException(string message, Exception innerException) : base(message, innerException) { }
+#endif
 
         public ObjectDisposedException(string objectName, string message) : base(message) { _objectName = objectName; }
 

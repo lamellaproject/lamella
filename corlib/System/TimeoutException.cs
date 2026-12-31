@@ -1,4 +1,5 @@
 // Lamella managed corlib (from scratch). -- System.TimeoutException
+#if LAMELLA_SURFACE_NETFX_2_0
 namespace System
 {
     public class TimeoutException : SystemException
@@ -8,3 +9,4 @@ namespace System
         public TimeoutException(string message, Exception innerException) : base(message, innerException) { }
     }
 }
+#endif

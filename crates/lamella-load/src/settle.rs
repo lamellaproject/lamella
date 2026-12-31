@@ -27,6 +27,8 @@ use super::monomorphize::DefinitionSource;
 use super::variance::{self, Related, Variance};
 use super::{MEMBER_REF, METHOD_DEF, METHOD_NEWSLOT, TYPE_DEF, TYPE_SPEC, generic_definition_rows, sig_encode};
 
+mod value_fields;
+
 /// A constructed type that the load has made: its definition, what its type parameters stand for, and its methods.
 #[derive(Debug, Clone)]
 pub(crate) struct Constructed {
@@ -150,6 +152,7 @@ pub(crate) fn settle(
 ) -> BTreeSet<u32> {
     let mut missing = BTreeSet::new();
     let declared = declared_types(module, sources, constructed);
+    value_fields::bind(module, sources, &declared, constructed, &mut missing);
     let related = if cfg!(feature = "generics") { variance::relate(module, constructed) } else { Related::new() };
     let is_interface = |of: TypeId| {
         let type_def = declared.get(&of).and_then(|declared| sources[declared.at.0].assembly.type_def(declared.at.1));

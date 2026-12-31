@@ -5,6 +5,8 @@ namespace System
     {
         public UriFormatException() : base() { }
         public UriFormatException(string textString) : base(textString) { }
+#if LAMELLA_SURFACE_NETFX_4_0
         public UriFormatException(string textString, Exception e) : base(textString, e) { }
+#endif
     }
 }

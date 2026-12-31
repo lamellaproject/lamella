@@ -1,4 +1,4 @@
-#if LAMELLA_SURFACE_RUNTIME_ASYNC && LAMELLA_SURFACE_NETFX_4_5
+#if LAMELLA_SURFACE_RUNTIME_ASYNC && LAMELLA_SURFACE_NET_10_0
 using System.Threading.Tasks;
 
 namespace System.Runtime.CompilerServices

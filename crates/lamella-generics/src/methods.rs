@@ -347,7 +347,31 @@ impl<'a> Program<'a> {
         called: &[MethodInstantiation],
         derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
     ) -> Result<Closed, Refusal> {
-        let (edges, calls) = self.rooted(roots);
+        self.close_edges(self.rooted(roots), called, derive)
+    }
+
+    /// The program's closed set, including types named outside its signatures and instructions.
+    /// A custom attribute, for example, can name a constructed type in a string.
+    ///
+    /// # Errors
+    ///
+    /// As for [`closed`](Self::closed).
+    pub fn closed_including(
+        &self,
+        types: Vec<TypeArg>,
+        derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
+    ) -> Result<Closed, Refusal> {
+        let (mut edges, calls) = self.rooted(Roots::Program);
+        edges.types.extend(types);
+        self.close_edges((edges, calls), &[], derive)
+    }
+
+    fn close_edges(
+        &self,
+        (edges, calls): (Edges, Vec<Call>),
+        called: &[MethodInstantiation],
+        derive: &dyn Fn(&Instantiation) -> Vec<TypeArg>,
+    ) -> Result<Closed, Refusal> {
         let mut set = Closing {
             types: Walk::new(self, Rule::LeaveOut),
             methods: Vec::new(),

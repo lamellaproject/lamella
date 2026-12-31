@@ -171,8 +171,8 @@ namespace System.Text
         }
 
 #if LAMELLA_SURFACE_NETFX_2_0
-        public StringBuilder AppendLine() { return Append("\r\n"); }
-        public StringBuilder AppendLine(string value) { return Append(value).Append("\r\n"); }
+        public StringBuilder AppendLine() { return Append(Environment.NewLine); }
+        public StringBuilder AppendLine(string value) { return Append(value).AppendLine(); }
 #endif
 
         /// <summary>Appends <paramref name="format"/> with its format items replaced by the text of the

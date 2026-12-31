@@ -99,6 +99,7 @@ namespace System.IO
             return new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write));
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public static string ReadAllText(string path)
         {
             StreamReader reader = OpenText(path);
@@ -119,6 +120,23 @@ namespace System.IO
             try
             {
                 writer.Write(contents);
+            }
+            finally
+            {
+                writer.Close();
+            }
+        }
+
+        /// <summary>Replaces a file with one line per string. A null element writes an empty line.</summary>
+        public static void WriteAllLines(string path, string[] contents)
+        {
+            if ((object)path == null) throw new ArgumentNullException("path");
+            if (path.Length == 0) throw new ArgumentException("The value cannot be an empty string.", "path");
+            if ((object)contents == null) throw new ArgumentNullException("contents");
+            StreamWriter writer = CreateText(path);
+            try
+            {
+                for (int i = 0; i < contents.Length; i++) writer.WriteLine(contents[i]);
             }
             finally
             {
@@ -175,6 +193,7 @@ namespace System.IO
                 stream.Close();
             }
         }
+#endif
     }
 }
 #endif

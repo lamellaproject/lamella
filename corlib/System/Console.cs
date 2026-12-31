@@ -75,8 +75,23 @@ namespace System
             }
         }
 
+        // The desktop console primitives share the writer's current terminator.
+        [Lamella.Runtime.RuntimeProvided]
+        [Lamella.Runtime.IntendedDefault]
+        private static void SetNewLine(string value) { }
+
         private sealed class ConsoleTextWriter : System.IO.TextWriter
         {
+            public override string NewLine
+            {
+                get { return base.NewLine; }
+                set
+                {
+                    base.NewLine = value;
+                    SetNewLine(value);
+                }
+            }
+
             public override void Write(char value)
             {
                 Console.Write(value);

@@ -299,6 +299,9 @@ namespace System
         {
             if ((object)elementType == null) throw new ArgumentNullException("elementType");
             if (length < 0) throw new ArgumentOutOfRangeException("length");
+#if LAMELLA_SURFACE_NETFX_2_0
+            if (elementType.ContainsGenericParameters) throw new NotSupportedException("Cannot create arrays of open type.");
+#endif
             return CreateInstanceCore(elementType, length);
         }
 

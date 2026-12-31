@@ -33,10 +33,12 @@ namespace System.Reflection
             return name;
         }
 
+#if LAMELLA_SURFACE_NETFX_4_0
         [Lamella.Runtime.RuntimeProvided] private static bool HandleEquals(Assembly left, Assembly right) { return false; }
         public static bool operator ==(Assembly left, Assembly right) { return HandleEquals(left, right); }
 
         public static bool operator !=(Assembly left, Assembly right) { return !HandleEquals(left, right); }
+#endif
     }
 }
 #endif

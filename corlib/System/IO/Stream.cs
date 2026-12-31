@@ -36,7 +36,11 @@ namespace System.IO
             Dispose(true);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public void Dispose()
+#else
+        void IDisposable.Dispose()
+#endif
         {
             Close();
         }

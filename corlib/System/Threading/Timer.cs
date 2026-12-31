@@ -80,6 +80,26 @@ namespace System.Threading
                     if (!WaitDue()) continue;
                     _dueTime = _period == 0 ? Infinite : _period;
                     Monitor.Exit(_lock);
+#if LAMELLA_CSHARP_1_AND_2_RULES && !LAMELLA_SURFACE_NETFX_2_0
+                    // With the class library of C# 1 an exception that a callback does not catch ends this thread
+                    // and not the program. The timer goes on with another thread.
+                    bool returned = false;
+                    try
+                    {
+                        _callback(_state);
+                        returned = true;
+                    }
+                    finally
+                    {
+                        if (!returned)
+                        {
+                            Thread next = new Thread(new ThreadStart(RunLoop));
+                            next.IsBackground = true;
+                            next.Start();
+                        }
+                        Monitor.Enter(_lock);
+                    }
+#else
                     try
                     {
                         _callback(_state);
@@ -88,6 +108,7 @@ namespace System.Threading
                     {
                         Monitor.Enter(_lock);
                     }
+#endif
                 }
             }
             finally

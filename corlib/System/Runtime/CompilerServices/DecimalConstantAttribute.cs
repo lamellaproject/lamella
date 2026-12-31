@@ -12,10 +12,12 @@ namespace System.Runtime.CompilerServices
             _value = new decimal((int)low, (int)mid, (int)hi, sign != 0, scale);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public DecimalConstantAttribute(byte scale, byte sign, int hi, int mid, int low)
         {
             _value = new decimal(low, mid, hi, sign != 0, scale);
         }
+#endif
 
         public decimal Value { get { return _value; } }
     }

@@ -2,10 +2,10 @@
 # bindings, on-board devices, the carrier, and the clock plan. Chip truth lives in
 # csp/nrf52833/.
 #
-# The internal I2C bus (I2C_INT) is SHARED: the LSM303AGR motion sensor and the KL27
-# interface MCU are co-resident (schematic; the KL27 answers 0x70/0x71/0x72), with STRONG
-# 1k board pull-ups (R51/R52) -- which is why the TWI pins run pull-disabled (the twi
-# block's Table-51 PIN_CNF_TWI value).
+# The internal I2C bus (I2C_INT) is SHARED: the motion sensor and the KL27 interface MCU are both on it
+# (V2.0.0_S schematic, sheets 1 to 3), with STRONG 1k board pull-ups (R51 and R52, sheet 3), which is why
+# the TWI pins run pull-disabled. The schematic prints no address for the KL27. The two that it answers,
+# 0x70 and 0x72, are the micro:bit Foundation's, and the interface rows below cite them.
 
 [table]
 kind = "board"
@@ -138,7 +138,8 @@ role = "internal-i2c"
 address = 0x72
 source = "micro:bit Foundation I2C documentation, tech.microbit.org/hardware/i2c/ : the internal bus lists an interface storage endpoint at 7-bit address 0x72, printed there in its 8-bit form as 0xE4/0xE5"
 
-# The 5x5 display, as ten pin-wired device rows. It is a CHARLIEPLEXED-style scanned matrix:
+# The 5x5 display, as ten pin-wired device rows. It is a scanned matrix with a wire of its own for each
+# row and each column (V2.0.0_S schematic, sheet 2, LED matrix):
 # a row line SOURCES current (drive high to light) and a column line SINKS it (drive low to
 # light), so one LED is lit by asserting its row and its column together, and the display is
 # swept row by row fast enough to look continuous.

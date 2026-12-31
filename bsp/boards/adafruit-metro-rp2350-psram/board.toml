@@ -27,9 +27,9 @@
 # pad, GP40, is the microSD socket's card-detect line, and channel 7's, GP47, is the PSRAM's select,
 # so neither is offered as an analog input.
 #
-# Not modeled: the microSD socket's SPI (SPI0 on GP34 to GP39) as a bus a program opens, the 22-pin
-# HSTX connector, the USB host port (its power switch on GP29 and its data lines on GP32 and GP33),
-# and which way the RX/TX switch is set.
+# The board file omits the card bus (SPI0 on GP34-36, GPIO select on GP39), the 22-pin
+# HSTX connector, the USB host port (power on GP29, data on GP32 and GP33),
+# and the RX/TX switch setting. GP37 and GP38 carry DAT1 and DAT2 in SDIO mode.
 
 [table]
 kind = "board"

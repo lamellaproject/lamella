@@ -250,7 +250,13 @@ fn collect<'pe>(
             .collect()
     };
     let walked = match roots {
-        Roots::Program => walk.closed_deriving(lamella_generics::Roots::Program, &derive),
+        Roots::Program => {
+            #[cfg(feature = "reflection")]
+            let types = super::attribute_types::constructed_types(&assemblies);
+            #[cfg(not(feature = "reflection"))]
+            let types = Vec::new();
+            walk.closed_including(types, &derive)
+        }
         Roots::References => walk.closed_deriving(lamella_generics::Roots::From(1), &derive),
         Roots::LaterReferences => walk.closed_deriving(lamella_generics::Roots::From(2), &derive),
         Roots::FirstReferenceRows { methods, types } => {
@@ -407,6 +413,10 @@ impl World {
                 arguments: arguments.into_iter().map(|argument| self.with_own_kinds(argument)).collect(),
             },
             SigType::SzArray(element) => SigType::SzArray(Box::new(self.with_own_kinds(*element))),
+            SigType::Array { element, rank } => SigType::Array {
+                element: Box::new(self.with_own_kinds(*element)),
+                rank,
+            },
             other => other,
         }
     }
@@ -524,66 +534,8 @@ fn expressible_arguments(
 ) -> Option<Vec<SigType>> {
     arguments
         .iter()
-        .map(|argument| expressible_argument(argument, program_tokens))
+        .map(|argument| lamella_generics::type_arg_to_sig(argument, program_tokens))
         .collect()
-}
-
-/// One argument, per [`expressible_arguments`].
-#[cfg(feature = "generics")]
-fn expressible_argument(
-    argument: &lamella_generics::TypeArg,
-    program_tokens: &BTreeMap<String, Token>,
-) -> Option<SigType> {
-    match argument {
-        lamella_generics::TypeArg::Named { name, value_type } => {
-            let token = *program_tokens.get(name.as_ref())?;
-            Some(if *value_type {
-                SigType::ValueType(token)
-            } else {
-                SigType::Class(token)
-            })
-        }
-        lamella_generics::TypeArg::Instance {
-            definition,
-            value_type,
-            arguments,
-        } => {
-            let token = *program_tokens.get(definition.as_ref())?;
-            let inner = arguments
-                .iter()
-                .map(|argument| expressible_argument(argument, program_tokens))
-                .collect::<Option<Vec<_>>>()?;
-            Some(SigType::GenericInst {
-                definition: Box::new(if *value_type {
-                    SigType::ValueType(token)
-                } else {
-                    SigType::Class(token)
-                }),
-                arguments: inner,
-            })
-        }
-        lamella_generics::TypeArg::SzArray(element) => Some(SigType::SzArray(Box::new(
-            expressible_argument(element, program_tokens)?,
-        ))),
-        other => payload_free_argument(other),
-    }
-}
-
-/// One of the walk's decoded arguments as this assembly's signature, when its element type is the
-/// whole type, as for a primitive, `string` or `object`: one byte and no token in a signature
-/// (ECMA-335 6th ed II.23.1.16). `None` when it is not.
-///
-/// The leaf [`expressible_argument`] falls through to, so the element-byte rule has one home rather
-/// than two. A one-dimensional array never reaches it, because [`expressible_argument`] takes that
-/// itself, element and all; a multi-dimensional one does, and is answered `None`.
-#[cfg(feature = "generics")]
-fn payload_free_argument(argument: &lamella_generics::TypeArg) -> Option<SigType> {
-    match argument {
-        lamella_generics::TypeArg::Primitive(byte) => {
-            lamella_metadata::signature::payload_free_sig(*byte)
-        }
-        _ => None,
-    }
 }
 
 /// One closed instantiation to lower.

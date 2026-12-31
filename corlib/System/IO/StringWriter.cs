@@ -1,10 +1,11 @@
 // Lamella managed corlib (from scratch). -- System.IO.StringWriter
 namespace System.IO
 {
+    /// <summary>A writer that appends characters to a string builder.</summary>
     public class StringWriter : TextWriter
     {
         private System.Text.StringBuilder _builder;
-        private string _newLine = "\r\n";
+        private string _newLine = Environment.NewLine;
 
         public StringWriter() : this(new System.Text.StringBuilder()) { }
 
@@ -17,7 +18,7 @@ namespace System.IO
         public override string NewLine
         {
             get { return _newLine; }
-            set { _newLine = (object)value == null ? "\r\n" : value; }
+            set { _newLine = (object)value == null ? Environment.NewLine : value; }
         }
 
         public override void Write(char value)

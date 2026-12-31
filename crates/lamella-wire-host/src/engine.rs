@@ -6,6 +6,9 @@
 use crate::{ArtifactLoad, OutputChunk, RunCollector, RunResult, send_program};
 use lamella_wire::{Frame, MemTransport, Transport, TransportError};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use lamella_environment_host::program_path;
+
 #[cfg(feature = "serial")]
 use crate::{SerialTransport, eval_blocking};
 #[cfg(feature = "serial")]
@@ -56,6 +59,8 @@ pub struct LoopbackLink {
     driver: MemTransport,
     runner: MemTransport,
     configure: fn(&mut lamella_cil_runtime::Vm),
+    #[cfg(not(target_arch = "wasm32"))]
+    program_path: Option<String>,
     /// The arguments every program this link runs starts with ([`LoopbackLink::with_program_args`]).
     program_args: Vec<String>,
     /// The most bytes of a run's output this link keeps ([`LoopbackLink::with_output_limit`]).
@@ -67,7 +72,7 @@ impl LoopbackLink {
     /// bytes), calling `configure` on the machine of every program it runs.
     ///
     /// `configure` is where a program's clock comes from, and it is the embedder's to choose because
-    /// the interpreter keeps no clock of its own. A host passes [`install_host_clock`]. A browser
+    /// the interpreter keeps no clock of its own. A desktop passes [`install_host_machine`]. A browser
     /// passes its page's clock: a `wasm32-unknown-unknown` build has no standard-library clock, and
     /// reading one there panics.
     #[must_use]
@@ -77,9 +82,19 @@ impl LoopbackLink {
             driver: MemTransport::new(),
             runner: MemTransport::new(),
             configure,
+            #[cfg(not(target_arch = "wasm32"))]
+            program_path: None,
             program_args: Vec::new(),
             output_limit: None,
         }
+    }
+
+    /// The input program whose path heads Environment.GetCommandLineArgs().
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_program_path(mut self, path: &std::path::Path) -> Self {
+        self.program_path = Some(program_path(path));
+        self
     }
 
     /// This link, whose programs start with `args` as their own arguments: what a
@@ -146,6 +161,10 @@ impl LoopbackLink {
         let program_args = &self.program_args;
         let mut configure = |vm: &mut lamella_cil_runtime::Vm| {
             installed(vm);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = &self.program_path {
+                vm.set_program_path(path.clone());
+            }
             vm.set_program_args(program_args.clone());
         };
         let mut runner = Followed { runner: &mut self.runner, driver: &mut self.driver, run: &mut run, show };
@@ -1614,6 +1633,13 @@ const UNIX_EPOCH_IN_DOTNET_TICKS: i64 = 621_355_968_000_000_000;
 pub fn install_host_clock(vm: &mut lamella_cil_runtime::Vm) {
     vm.set_clock(host_monotonic_millis, host_sleep_millis);
     vm.set_now_ticks(host_now_ticks());
+}
+
+/// Installs the desktop clock and grants the program access to the process environment.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install_host_machine(vm: &mut lamella_cil_runtime::Vm) {
+    install_host_clock(vm);
+    lamella_environment_host::install(vm);
 }
 
 /// Milliseconds since the SYSTEM started, which is what .NET's `Environment.TickCount` reports.

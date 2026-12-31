@@ -26,11 +26,13 @@ namespace System.Net.Sockets
             _socket.Bind(localEP);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public Socket Client
         {
             get { return _socket; }
             set { _socket = value; }
         }
+#endif
 
         public int Send(byte[] dgram, int bytes, IPEndPoint endPoint)
         {

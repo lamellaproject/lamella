@@ -521,14 +521,13 @@ impl InterpreterBackend {
     }
 }
 
-/// This computer's clock, for a program debugged on it: the one `lamella run` gives a program, so
-/// `DateTime.Now` reads the date, `Environment.TickCount` the milliseconds since the computer
-/// started, and `Thread.Sleep` waits. Pass it to [`InterpreterBackend::configure_machine`].
+/// A program debugged on this computer gets the same clock and process environment
+/// as a local run through `lamella run`.
 ///
 /// Not built for `wasm32`, which has no standard-library clock.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_machine(module: &Module, vm: &mut Vm) {
-    lamella_wire_host::engine::install_host_clock(vm);
+    lamella_wire_host::engine::install_host_machine(vm);
     let ticks = vm.now_ticks();
     lamella_cil_runtime::set_wall_clock(module, vm, ticks);
 }
@@ -861,6 +860,11 @@ impl DebugBackend for InterpreterBackend {
         } else {
             None
         }
+    }
+
+    fn take_error_output(&mut self) -> Option<String> {
+        let reports: String = self.vm.take_worker_exceptions().map(|trap| format!("{trap}\n")).collect();
+        (!reports.is_empty()).then_some(reports)
     }
 
     fn take_debug_output(&mut self) -> Option<String> {

@@ -31,7 +31,12 @@ namespace System.Text.Json
         private int _depth;
 
         /// <summary>Gets or sets whether the same name can occur more than once in an object. The default allows it.</summary>
-        public bool AllowDuplicateProperties
+#if LAMELLA_SURFACE_NET_10_0
+        public
+#else
+        internal
+#endif
+        bool AllowDuplicateProperties
         {
             get { return !_rejectDuplicates; }
             set { _rejectDuplicates = !value; }

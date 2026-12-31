@@ -122,6 +122,7 @@ impl IntrinsicType {
     /// Whether the recorded id is the object's EXACT runtime type, so `GetType()` may answer it
     /// -- not merely a base type good enough to DISPATCH through.
     ///
+    /// Arrays dispatch through `System.Array`. Their exact type comes from the allocation.
     #[must_use]
     pub const fn is_exact(self) -> bool {
         match self {
@@ -156,6 +157,8 @@ pub enum AttrValue {
     Str(Box<[u16]>),
     /// A `System.Type` (`typeof(X)`): the resolved asm-folded type handle, or `0` if unresolved.
     Type(u64),
+    /// A scalar passed to an object parameter, with the type of its box.
+    Boxed(CastElem, Box<AttrValue>),
     /// A single-dimension array argument (`new int[]{...}`): its element type and the decoded
     /// elements in order. A NULL array decodes as [`AttrValue::Null`], never as an empty `Array`.
     Array {
@@ -209,6 +212,159 @@ pub struct LoadedAttribute {
     /// replace its value.
     pub named: Vec<(NamedMember, AttrValue)>,
 }
+
+/// The little-endian words of a record, read one after another.
+#[derive(Clone, Copy)]
+pub(crate) struct Words<'m>(&'m [u8]);
+
+impl Words<'_> {
+    /// The next word; `None` behind the last one.
+    pub(crate) fn word(&mut self) -> Option<u32> {
+        let (word, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*word))
+    }
+
+    /// The next two words, the low one first.
+    pub(crate) fn long(&mut self) -> Option<u64> {
+        Some(u64::from(self.word()?) | (u64::from(self.word()?) << 32))
+    }
+}
+
+/// How a value begins in an attribute's record: its kind in the low byte, and above it the number of a string's UTF-16
+/// units or of an array's elements.
+pub(crate) mod attribute_value {
+    /// A null reference. Nothing follows.
+    pub(crate) const NULL: u32 = 0;
+    /// A number of 32 bits or fewer. One word follows.
+    pub(crate) const INT: u32 = 1;
+    /// A number of 64 bits. Two words follow.
+    pub(crate) const LONG: u32 = 2;
+    /// A `float`'s bits. One word follows.
+    pub(crate) const SINGLE: u32 = 3;
+    /// A `double`'s bits. Two words follow.
+    pub(crate) const DOUBLE: u32 = 4;
+    /// A string. Its units follow, two in a word.
+    pub(crate) const TEXT: u32 = 5;
+    /// A type. The two words of its handle follow.
+    pub(crate) const TYPE: u32 = 6;
+    /// A value in a box. The two words of the declared type follow, then the value.
+    pub(crate) const BOXED: u32 = 7;
+    /// An array. The two words of its element type follow, then the elements.
+    pub(crate) const ARRAY: u32 = 8;
+}
+
+/// One custom attribute, as the record of its target has it. The loader wrote it ([`LoadedAttribute::write`]).
+#[derive(Clone, Copy)]
+pub(crate) struct AttributeRecord<'m> {
+    /// The attribute's constructor.
+    pub(crate) ctor: MethodId,
+    /// The attribute's class.
+    pub(crate) type_id: TypeId,
+    /// The number of positional arguments, those arguments, and then each named argument: a word that says which member
+    /// it assigns, twice a field's slot or twice a setter's number and one more, and its value.
+    pub(crate) arguments: Words<'m>,
+}
+
+impl AttrValue {
+    /// Appends this value to a record ([`attribute_value`]). A number in an array is written with 64 bits where a signed
+    /// one of 32 does not hold it, because the array's element type decides there what the number is.
+    fn write(&self, in_array: bool, out: &mut Vec<u8>) {
+        use attribute_value::{ARRAY, BOXED, DOUBLE, INT, LONG, NULL, SINGLE, TEXT, TYPE};
+        let mut words = |words: &[u32]| words.iter().for_each(|word| out.extend_from_slice(&word.to_le_bytes()));
+        let halves = |long: u64| [long as u32, (long >> 32) as u32];
+        let typed = |element: &CastElem| element.frozen_record().unwrap_or((CAST_LEAF_LENIENT << 8, 0));
+        match self {
+            AttrValue::Null | AttrValue::Type(0) => words(&[NULL]),
+            AttrValue::Int { value, wide } if *wide || (in_array && i32::try_from(*value).is_err()) => {
+                words(&[LONG]);
+                words(&halves(*value as u64));
+            }
+            AttrValue::Int { value, .. } => words(&[INT, *value as u32]),
+            AttrValue::R4(value) => words(&[SINGLE, value.to_bits()]),
+            AttrValue::R8(value) => {
+                words(&[DOUBLE]);
+                words(&halves(value.to_bits()));
+            }
+            AttrValue::Str(units) => {
+                words(&[TEXT | (units.len() as u32) << 8]);
+                for pair in units.chunks(2) {
+                    words(&[pair.iter().rev().fold(0, |word, unit| word << 16 | u32::from(*unit))]);
+                }
+            }
+            AttrValue::Type(handle) => {
+                words(&[TYPE]);
+                words(&halves(*handle));
+            }
+            AttrValue::Boxed(declared, value) => {
+                let (shape, token) = typed(declared);
+                words(&[BOXED, shape, token]);
+                value.write(false, out);
+            }
+            AttrValue::Array { element, elements } => {
+                let (shape, token) = typed(element);
+                words(&[ARRAY | (elements.len() as u32) << 8, shape, token]);
+                for value in elements {
+                    value.write(true, out);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl AttrValue {
+    /// The words that a record has for this value.
+    pub(crate) fn recorded<'m>(&self, out: &'m mut Vec<u8>) -> Words<'m> {
+        self.write(false, out);
+        Words(out)
+    }
+}
+
+impl LoadedAttribute {
+    /// Appends this attribute to its target's record: the bytes of the attribute itself, its constructor, its class, and
+    /// its arguments ([`AttributeRecord::arguments`]).
+    fn write(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        let word = |word: u32, out: &mut Vec<u8>| out.extend_from_slice(&word.to_le_bytes());
+        for each in [0, self.ctor, self.type_id, self.positional.len() as u32] {
+            word(each, out);
+        }
+        self.positional.iter().for_each(|value| value.write(false, out));
+        for (member, value) in &self.named {
+            word(match *member {
+                NamedMember::Field(slot) => slot << 1,
+                NamedMember::Property(setter) => setter << 1 | 1,
+            }, out);
+            value.write(false, out);
+        }
+        let length = (out.len() - start - 4) as u32;
+        out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+    }
+}
+
+/// The attributes of a target's record, in the order the program lists them.
+fn attributes_in(record: &[u8]) -> impl Iterator<Item = AttributeRecord<'_>> {
+    let mut rest = Words(record);
+    core::iter::from_fn(move || {
+        let length = rest.word()? as usize;
+        let (own, behind) = rest.0.split_at_checked(length)?;
+        rest = Words(behind);
+        let mut own = Words(own);
+        Some(AttributeRecord { ctor: own.word()?, type_id: own.word()?, arguments: own })
+    })
+}
+
+// The blob table holds more than the initial bytes of fields. Each of these bits stands in no handle, and marks a key
+// for what is recorded of the handle beside it. A runtime that does not know a bit never asks for its keys.
+/// The custom attributes applied to a type, a member, a parameter, an assembly or a module
+/// ([`LoadedAttribute::write`]).
+const ATTRIBUTES_OF: u64 = 1 << 62;
+/// What the `[AttributeUsage]` of an attribute class says: a byte for whether its attributes are inherited, then one
+/// for whether a target may have several.
+const USAGE_OF: u64 = 1 << 61;
+/// The dispatch signature of an abstract method, its interned number in four bytes.
+const ABSTRACT_SIGNATURE_OF: u64 = 1 << 60;
 
 /// The member one named argument of a custom attribute assigns (ECMA-335 6th ed II.23.3: a FIELD
 /// or a PROPERTY of the attribute class).
@@ -390,7 +546,7 @@ impl CastElem {
     /// The shape a [`Self::frozen_record`] record stores, or `None` for a leaf kind or primitive
     /// code this runtime does not know -- a later image's, which is then matched leniently.
     #[must_use]
-    fn from_frozen_record(shape: u32, token: u32) -> Option<CastElem> {
+    pub(crate) fn from_frozen_record(shape: u32, token: u32) -> Option<CastElem> {
         if (shape >> 8) & 0xFF == CAST_LEAF_VECTOR_INTERFACE {
             let inner = (shape & 0xFF) | (((shape >> 16) & 0xFF) << 8) | (((shape >> 24) & 0xFF) << 16);
             if (inner >> 8) & 0xFF == CAST_LEAF_VECTOR_INTERFACE {
@@ -1586,6 +1742,10 @@ pub struct Module {
     /// the field token, for `RuntimeHelpers.InitializeArray` (a `T[] a = {...}` of a
     /// constant primitive array). Sized to the declaring blob; the interpreter slices it
     /// per the array's element width.
+    ///
+    /// Three other facts stand in the same table, each under keys with a bit of its own: custom attributes
+    /// ([`ATTRIBUTES_OF`]), what an attribute class says of its use ([`USAGE_OF`]), and the signatures of abstract
+    /// methods ([`ABSTRACT_SIGNATURE_OF`]).
     field_rva_data: BTreeMap<u64, Box<[u8]>>,
     /// Type tokens (in `castclass` / `isinst` / `box` operands) classified by their external
     /// identity -- `System.Object` (a universal catch-all target) or `System.String` -- so a
@@ -1633,25 +1793,6 @@ pub struct Module {
     /// display path (`Object.ToString` / `WriteLine(object)`, [`crate::intrinsics`]) via the box's
     /// own token, so it needs no corlib loaded in the runtime (the incremental REPL loads none).
     box_primitives: BTreeMap<u64, BoxedPrimitive>,
-    /// The custom attributes applied to a target (a type or a member), keyed by the target's
-    /// asm-folded metadata token -- the `Type` / `MemberInfo` handle a `GetCustomAttributes`
-    /// receiver carries. Each is decoded + resolved at load (its ctor, positional, and named
-    /// field values); the interpreter instantiates them on demand. A target with no recorded
-    /// (instantiable) attributes is absent.
-    custom_attributes: BTreeMap<u64, Vec<LoadedAttribute>>,
-    /// The `[AttributeUsage]` an attribute class declares itself, keyed by the class's asm-folded
-    /// `TypeDef` token: `(inherited, allow_multiple)`, decoded from the applied attribute's blob at
-    /// load. What an inheriting attribute read consults ([`Self::attribute_usage`]). A class that
-    /// declares none is absent and reads as the default, `(true, false)`.
-    attribute_usage: BTreeMap<u64, (bool, bool)>,
-    /// The dispatch signature (its interned id, [`Self::intern_sig`]) of each ABSTRACT method, keyed
-    /// by the method's asm-folded `MethodDef` token: an abstract method has no body and so no
-    /// [`MethodId`] and no vtable entry, and an inheriting attribute read finds the abstract
-    /// definition a method overrides as the one whose signature the method's own type dispatches to
-    /// the method ([`Self::sig_dispatch`]): an override names the method it overrides by name and
-    /// signature (ECMA-335 6th ed II.10.3.1). Recorded for abstract methods alone, which are few. Like
-    /// the attribute records, live only: a baked image carries neither.
-    abstract_method_sigs: BTreeMap<u64, u32>,
     /// Per-field reflection flags, keyed by the field's asm-folded token: `(is_literal,
     /// is_static)` -- `FieldInfo.IsLiteral` / `IsStatic`. Live-tier only (see [`FieldConstant`]).
     field_meta: BTreeMap<u64, (bool, bool)>,
@@ -1754,6 +1895,25 @@ pub fn asm_key(asm: u8, token: u32) -> u64 {
 /// the definition's member is in -- MethodDef, Field, Property or Event (ECMA-335 6th ed II.22.26, II.22.15,
 /// II.22.34, II.22.13) -- with this bit set, which makes a number that no metadata table has.
 pub const CONSTRUCTED_MEMBER: u8 = 0x40;
+
+/// A private table for types named by custom attributes without a TypeSpec row.
+#[cfg(feature = "reflection")]
+pub const ATTRIBUTE_TYPE: u8 = 0x7a;
+
+// The type name table stores a definition's parameter list under the same handle
+// with this bit set. Assembly and token keys occupy only the low forty bits.
+#[cfg(feature = "reflection")]
+const TYPE_PARAMETERS: u64 = 1 << 63;
+
+// A signature can name a type for which the loader has no handle. The name
+// belongs to the member, with the parameter sequence above the assembly id.
+#[cfg(any(feature = "reflection", feature = "code-in-place"))]
+const SIGNATURE_TYPE: u64 = 1 << 62;
+
+#[cfg(feature = "reflection")]
+fn signature_type_key(member: u64, sequence: u16) -> u64 {
+    member | SIGNATURE_TYPE | (u64::from(sequence) << 40)
+}
 
 /// The metadata table that says what kind of member `token` is: the token's own, or for a member of a
 /// constructed type ([`CONSTRUCTED_MEMBER`]) the one its generic definition's member is in.
@@ -2967,6 +3127,20 @@ const RUNTIME_METHOD_TASK_DISPATCH: u64 = 6;
 const RUNTIME_METHOD_TASK_INVOKE: u64 = 7;
 /// `System.Threading.Tasks.Task.RunPutOff`, which a thread calls before it waits for a task.
 const RUNTIME_METHOD_TASK_RUN_PUT_OFF: u64 = 8;
+/// `System.Threading.Tasks.Task.TakenOver`, which asks whether another thread runs the callbacks of a task behind its first.
+const RUNTIME_METHOD_TASK_TAKEN_OVER: u64 = 9;
+
+/// The program entry point under the second or fourth edition of ECMA-334.
+/// Keeping it with the other method bindings preserves the choice in a baked image.
+#[cfg(feature = "csharp-1-and-2-rules")]
+const RUNTIME_METHOD_CSHARP1_ENTRY: u64 = 10;
+#[cfg(feature = "csharp-1-and-2-rules")]
+const RUNTIME_METHOD_CSHARP2_ENTRY: u64 = 11;
+
+/// A field of a struct whose static constructor must run before the access.
+/// An assembly and a token use the low 40 bits of a field key (see [`asm_key`]).
+#[cfg(feature = "csharp-1-and-2-rules")]
+pub(crate) const INITIALIZING_FIELD: u64 = 1 << 63;
 
 /// Packs a by-name index key: the member/type handle in the high 40 bits, the name id in the low
 /// 24. `None` if either exceeds its field (the entry then stays in the builder map).
@@ -4551,6 +4725,7 @@ impl Module {
             return;
         }
         let mut records = self.frozen.field_rva_data.entries_of(&self.arena);
+        records.retain(|(key, ..)| !self.field_rva_data.contains_key(key));
         for (key, blob) in core::mem::take(&mut self.field_rva_data) {
             let payload = self.arena.bytes.len() as u32;
             self.arena.bytes.to_mut().extend_from_slice(&blob);
@@ -5532,17 +5707,14 @@ impl Module {
         for door in self.runtime_method_roots() {
             push(door, &mut keep_method, &mut queue);
         }
-        for attributes in self.custom_attributes.values() {
-            for attribute in attributes {
-                push(attribute.ctor, &mut keep_method, &mut queue);
-            }
-        }
-
-        let mut type_queue: Vec<(TypeId, bool)> = self
-            .custom_attributes
-            .values()
-            .flatten()
-            .map(|attribute| (attribute.type_id, false))
+        let mut type_queue: Vec<(TypeId, bool)> = Vec::new();
+        // The attributes that no reached code can read yet, or whose target is not kept yet, each with its target.
+        let mut reads_attributes = false;
+        let mut attributes: Vec<(u64, AttributeRecord<'_>)> = self
+            .field_rva_data
+            .iter()
+            .filter(|(key, _)| *key & ATTRIBUTES_OF != 0)
+            .flat_map(|(key, bytes)| attributes_in(bytes).map(move |each| (key & !ATTRIBUTES_OF, each)))
             .collect();
 
         let mut overrides_by_site: BTreeMap<u64, Vec<(TypeId, MethodId)>> = BTreeMap::new();
@@ -5601,6 +5773,17 @@ impl Module {
         if let Some(class) = self.intrinsic_type_id(IntrinsicType::Exception) {
             runtime_classes.push(RuntimeClass { class, base: None, producers: &[], caught: true, live: false });
         }
+        const FIELD_AT: [u32; 1] = [crate::intrinsic_registry::intrinsic_id("value_type_field_at")];
+        let numbers: BTreeSet<TypeId> = self
+            .types
+            .iter()
+            .filter(|info| info.value_type)
+            .flat_map(|info| info.field_defaults.iter())
+            .filter_map(|field| self.type_id_by_handle(crate::intrinsics::scalar_box(self, field)?))
+            .collect();
+        for class in numbers {
+            runtime_classes.push(RuntimeClass { class, base: None, producers: &FIELD_AT, caught: false, live: false });
+        }
         let mut records: BTreeSet<TypeId> = BTreeSet::new();
         if let Some(class) = array_type {
             runtime_classes.push(RuntimeClass { class, base: None, producers: &[], caught: false, live: true });
@@ -5636,7 +5819,31 @@ impl Module {
             }
             if queue.is_empty() && type_queue.is_empty() {
                 self.add_signature_types(lookups, boxes, &keep_method, &keep_type, &mut records, &mut type_queue);
-                if type_queue.is_empty() {
+                if reads_attributes {
+                    attributes.retain(|(target, attribute)| {
+                        let kept = self.keeps_attribute_target(*target, &keep_method, |type_id| {
+                            keep_type.get(type_id as usize) == Some(&true) || records.contains(&type_id)
+                        });
+                        if kept {
+                            push(attribute.ctor, &mut keep_method, &mut queue);
+                            type_queue.push((attribute.type_id, false));
+                            let mut arguments = attribute.arguments;
+                            for _ in 0..arguments.word().unwrap_or(0) {
+                                self.types_of_attribute_value(&mut arguments, &mut type_queue);
+                            }
+                            while let Some(member) = arguments.word() {
+                                if member & 1 != 0 {
+                                    push(member >> 1, &mut keep_method, &mut queue);
+                                }
+                                self.types_of_attribute_value(&mut arguments, &mut type_queue);
+                            }
+                            let named = type_queue.iter().filter(|(_, as_reflection_root)| *as_reflection_root);
+                            made.extend(named.filter_map(|(type_id, _)| self.type_ctors.get(self.type_handles.get(type_id)?)));
+                        }
+                        !kept
+                    });
+                }
+                if type_queue.is_empty() && queue.is_empty() {
                     break;
                 }
             }
@@ -5672,8 +5879,8 @@ impl Module {
                 }
                 if let Some(info) = self.types.get(index) {
                     if first_visit {
-                        let slots = self.type_field_offsets(type_id).map_or(0, |layout| layout.slot_count());
-                        for slot in 0..slots {
+                        // A constructed structure can have declared field types without byte offsets.
+                        for slot in 0..info.field_defaults.len() {
                             if let Some(FieldStorage::ValueType(nested)) = self.type_field_storage(type_id, slot) {
                                 type_queue.push((nested, false));
                             }
@@ -5754,6 +5961,7 @@ impl Module {
                         object_queue.extend(kept.filter(|type_id| declared(*type_id)));
                     }
                 }
+                reads_attributes |= crate::intrinsic_registry::ATTRIBUTE_READERS.contains(id);
                 boxes.fields |= FIELD_READERS.contains(id);
                 boxes.results |= *id == METHOD_INVOKE;
                 for runtime in runtime_classes.iter_mut() {
@@ -5974,7 +6182,7 @@ impl Module {
                 let own = self.member_type_handle.get(&member).map(|named| (*named, boxed));
                 let parameters = self.method_params.get(&member).into_iter().flatten();
                 for (named, boxed) in own.into_iter().chain(parameters.map(|each| (each.type_handle, false))) {
-                    let Some(named) = self.type_id_by_handle(named).filter(|named| !kept(*named)) else {
+                    let Some(named) = self.type_behind(named).filter(|named| !kept(*named)) else {
                         continue;
                     };
                     if boxed && self.type_is_value_type(named) {
@@ -5989,6 +6197,62 @@ impl Module {
                 }
             }
         }
+    }
+
+    /// Whether an attribute's target is in the image that the walk makes: a type that is kept, a method that is kept, and
+    /// each other member, assembly or module of the program and its libraries. Of the class library's members only its
+    /// methods are asked for, because a program holds one of them where it keeps it.
+    #[cfg(feature = "code-in-place")]
+    fn keeps_attribute_target(&self, target: u64, keep_method: &[bool], kept: impl Fn(TypeId) -> bool) -> bool {
+        // A parameter's attributes go with its method (`param_attr_key`).
+        let member = target & ((1 << 40) - 1);
+        if let Some(type_id) = self.type_id_by_handle(member) {
+            return kept(type_id);
+        }
+        match self.resolve_by_handle(member) {
+            Some(method) => keep_method.get(method as usize) == Some(&true),
+            None => member >> 32 != 0,
+        }
+    }
+
+    /// The type that a handle names, or for an array or a pointer the type of its innermost elements.
+    #[cfg(feature = "code-in-place")]
+    fn type_behind(&self, handle: u64) -> Option<TypeId> {
+        self.type_id_by_handle(handle).or_else(|| {
+            let shape = crate::intrinsics::type_shape(self, handle)?;
+            self.array_shape_element(&shape).or_else(|| self.shape_leaf_type(&shape))
+        })
+    }
+
+    /// The types that the next value of an attribute's record names. A program can ask one that it gets as a `Type` for
+    /// its members, as one that it names itself.
+    #[cfg(feature = "code-in-place")]
+    fn types_of_attribute_value(&self, words: &mut Words<'_>, out: &mut Vec<(TypeId, bool)>) -> Option<()> {
+        use attribute_value::{ARRAY, BOXED, DOUBLE, INT, LONG, SINGLE, TEXT, TYPE};
+        let head = words.word()?;
+        let (kind, count) = (head & 0xFF, head >> 8);
+        match kind {
+            TYPE => out.extend(self.type_behind(words.long()?).map(|type_id| (type_id, true))),
+            BOXED | ARRAY => {
+                let element = CastElem::from_frozen_record(words.word()?, words.word()?)?;
+                out.extend(crate::intrinsics::element_type(self, &element).map(|type_id| (type_id, false)));
+                for _ in 0..if kind == BOXED { 1 } else { count } {
+                    self.types_of_attribute_value(words, out)?;
+                }
+            }
+            _ => {
+                let behind = match kind {
+                    INT | SINGLE => 1,
+                    LONG | DOUBLE => 2,
+                    TEXT => count.div_ceil(2),
+                    _ => 0,
+                };
+                for _ in 0..behind {
+                    words.word()?;
+                }
+            }
+        }
+        Some(())
     }
 
     /// The handles of the methods and the constructors that are recorded for reflection of the type whose handle
@@ -6198,9 +6462,16 @@ impl Module {
         {
             self.runtime_methods.remove(&RUNTIME_METHOD_TASK_RUN_PUT_OFF);
         }
+        if let Some(id) = self.task_taken_over()
+            && !keep_method.get(id as usize).copied().unwrap_or(false)
+        {
+            self.runtime_methods.remove(&RUNTIME_METHOD_TASK_TAKEN_OVER);
+        }
         let type_kept = |type_id: &TypeId| keep_type.get(*type_id as usize).copied().unwrap_or(false);
         let mut lookups = MemberLookups::NONE;
         let mut makes_instances = false;
+        let mut reads_module = false;
+        let mut reads_attributes = false;
         for (method, _) in self.methods.iter().zip(keep_method).filter(|(_, kept)| **kept) {
             if let Method::Intrinsic { id, .. } = method {
                 lookups = lookups.with(*id);
@@ -6208,6 +6479,8 @@ impl Module {
                     lookups = MemberLookups::ALL;
                 }
                 makes_instances |= *id == crate::intrinsic_registry::intrinsic_id("activator_create_instance");
+                reads_module |= crate::intrinsic_registry::MODULE_VALUE_PRODUCERS.contains(id);
+                reads_attributes |= crate::intrinsic_registry::ATTRIBUTE_READERS.contains(id);
             }
         }
         let names = self.type_names.clone();
@@ -6314,7 +6587,8 @@ impl Module {
             .retain(|(handle, _), _| rows_read && handle_of_kept_type.contains(handle));
         self.type_events_by_name
             .retain(|(handle, _), _| rows_read && handle_of_kept_type.contains(handle));
-        let kept_events: BTreeSet<u64> = self.type_events_by_name.values().copied().collect();
+        let rows = self.type_events_by_name.values().chain(self.type_properties_by_name.values());
+        let kept_rows: BTreeSet<u64> = rows.copied().collect();
         self.reflect_types
             .retain(|handle, _| handle_of_kept_type.contains(handle));
         self.name_to_handle
@@ -6334,8 +6608,6 @@ impl Module {
             .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
         self.method_attrs
             .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
-        self.abstract_method_sigs
-            .retain(|handle, _| read(*handle) && kept_method(&by_token, *handle));
         self.member_type_handle
             .retain(|handle, _| listed.contains(handle) || (read(*handle) && kept_method(&by_token, *handle)));
         let bound = |handle: u64| {
@@ -6344,25 +6616,63 @@ impl Module {
         };
         let mut by_token = by_token;
         by_token.retain(|handle, _| bound(*handle));
-        self.field_slots.retain(|handle, _| bound(*handle));
+        self.field_slots.retain(|&handle, _| {
+            #[cfg(feature = "csharp-1-and-2-rules")]
+            let handle = handle & !INITIALIZING_FIELD;
+            bound(handle)
+        });
         self.field_types.retain(|handle, _| bound(*handle));
         self.static_fields.retain(|handle, _| bound(*handle));
         self.call_targets.retain(|handle, _| bound(*handle));
         self.explicit_overrides
             .retain(|(type_id, site), body| type_kept(type_id) && method_keep(body) && bound(*site));
         self.variants.retain(|(type_id, other)| type_kept(type_id) && type_kept(other));
-        self.custom_attributes.retain(|handle, _| {
-            handle_of_kept_type.contains(handle) || kept_method(&by_token, *handle)
-                || kept_events.contains(handle)
+        self.field_rva_data.retain(|&key, bytes| {
+            let target = key & !(ATTRIBUTES_OF | USAGE_OF | ABSTRACT_SIGNATURE_OF);
+            if key & ABSTRACT_SIGNATURE_OF != 0 {
+                return read(target) && kept_method(&by_token, target);
+            }
+            if key & USAGE_OF != 0 {
+                return reads_attributes && handle_of_kept_type.contains(&target);
+            }
+            if key & ATTRIBUTES_OF == 0 {
+                return true;
+            }
+            // Only a parameter's key has something above the token and its assembly.
+            let member = target & ((1 << 40) - 1);
+            let row = Token(member as u32).table();
+            let kept = handle_of_kept_type.contains(&member) || kept_method(&by_token, member)
+                || kept_rows.contains(&member) || listed.contains(&member)
+                || (member >> 32 != 0 && matches!(row, 0x00 | 0x20));
+            if !(reads_attributes && kept) {
+                return false;
+            }
+            // An attribute whose constructor the walk did not keep was on a target that it did not keep.
+            let mut left = Vec::new();
+            for attribute in attributes_in(bytes).filter(|attribute| method_keep(&attribute.ctor)) {
+                let own = [attribute.ctor.to_le_bytes(), attribute.type_id.to_le_bytes()];
+                left.extend_from_slice(&((attribute.arguments.0.len() + 8) as u32).to_le_bytes());
+                left.extend_from_slice(own.as_flattened());
+                left.extend_from_slice(attribute.arguments.0);
+            }
+            if left.is_empty() {
+                return false;
+            }
+            *bytes = left.into_boxed_slice();
+            true
         });
-        self.attribute_usage.retain(|handle, _| handle_of_kept_type.contains(handle));
         self.by_token = by_token;
         self.strings.retain(|key, _| strings.contains(key));
         self.enum_constants
             .retain(|handle, _| handle_of_kept_type.contains(handle));
         let by_token_after = core::mem::take(&mut self.by_token);
         self.type_names.retain(|handle, _| {
-            handle_of_kept_type.contains(handle) || (read(*handle) && kept_method(&by_token_after, *handle))
+            // A type parameter list or a signature name goes with its owner.
+            let owner = handle & ((1 << 40) - 1);
+            handle_of_kept_type.contains(&owner)
+                || (read(owner) && kept_method(&by_token_after, owner))
+                || (handle & SIGNATURE_TYPE != 0 && listed.contains(&owner))
+                || (reads_module && owner as u32 == 1)
         });
         self.by_token = by_token_after;
         self.type_handles.retain(|id, _| type_kept(id));
@@ -6431,7 +6741,6 @@ impl Module {
             .sum();
         let call_targets = self.call_targets.len() * (16 + 24);
         let strings = self.strings.values().map(|text| text.len() + 24).sum();
-        let custom_attrs = self.custom_attributes.values().map(|attrs| attrs.len() * 32 + 16).sum();
         let type_names = self
             .type_names
             .values()
@@ -6493,8 +6802,6 @@ impl Module {
             ("type_*_by_name indexes", by_name),
             ("call_targets", call_targets),
             ("strings (ldstr UTF-16)", strings),
-            ("custom_attributes", custom_attrs),
-            ("abstract_method_sigs", self.abstract_method_sigs.len() * 48),
             ("type_names+full_names", type_names),
             ("data (asm/static/rva/enum)", data),
             (
@@ -6578,7 +6885,7 @@ impl Module {
             ("string_type_tokens", self.string_type_tokens.len()),
             ("call_targets", self.call_targets.len()),
             ("strings (ldstr)", self.strings.len()),
-            ("custom_attribute targets", self.custom_attributes.len()),
+            ("custom_attribute targets", self.field_rva_data.keys().filter(|key| *key & ATTRIBUTES_OF != 0).count()),
             ("type_names", self.type_names.len()),
             ("type_full_names", self.type_full_names.len()),
             ("name_to_handle", self.name_to_handle.len()),
@@ -6728,6 +7035,15 @@ impl Module {
     /// handle that reflection carries), if it names an instance field.
     #[must_use]
     pub fn field_slot_by_handle(&self, handle: u64) -> Option<u32> {
+        let slot = self.direct_field_slot(handle);
+        #[cfg(feature = "csharp-1-and-2-rules")]
+        let slot = slot.or_else(|| self.direct_field_slot(handle | INITIALIZING_FIELD));
+        slot
+    }
+
+    /// The ordinary lookup also used by the interpreter before it considers
+    /// whether an instance field triggers a static constructor.
+    pub(crate) fn direct_field_slot(&self, handle: u64) -> Option<u32> {
         self.frozen.field_slots.get(&self.arena, handle).or_else(|| self.field_slots.get(&handle).copied())
     }
 
@@ -6935,6 +7251,31 @@ impl Module {
     /// an array operand's element type against an array-typed target.
     pub fn bind_cast_elem(&mut self, asm: u8, token: Token, elem: CastElem) {
         self.cast_elems.insert(asm_key(asm, token.0), elem);
+    }
+
+    /// An array or pointer named by an attribute has the same reflection record
+    /// as any other array or pointer of its shape. A closed generic type has a
+    /// record of its own and a token that names it as an element.
+    #[cfg(feature = "reflection")]
+    pub fn bind_attribute_shape(&mut self, asm: u8, named: Option<(String, CastElem)>) -> Option<Token> {
+        // Each new token adds one shape. Freezing moves shapes into the arena.
+        let row = self.frozen.cast_elems.entries + self.cast_elems.len() + 1;
+        if row > Token::MAX_ROW as usize {
+            return None;
+        }
+        let token = Token::new(ATTRIBUTE_TYPE, row as u32);
+        let handle = asm_key(asm, token.0);
+        let shape = match named {
+            Some((name, shape)) => {
+                if !self.name_to_handle.contains_key(&name) {
+                    self.name_to_handle.insert(name, handle);
+                }
+                shape
+            }
+            None => CastElem::Named(handle),
+        };
+        self.bind_cast_elem(asm, token, shape);
+        Some(token)
     }
 
     /// Records that the cast-test token `token` in assembly `asm` names a type every array is an
@@ -8455,7 +8796,8 @@ impl Module {
     /// handle directly, as the intrinsic holds the folded form.
     #[must_use]
     pub fn field_rva_by_handle(&self, handle: u64) -> Option<&[u8]> {
-        self.frozen.field_rva_data.get(&self.arena, handle).or_else(|| self.field_rva_data.get(&handle).map(AsRef::as_ref))
+        let live = self.field_rva_data.get(&handle).map(AsRef::as_ref);
+        live.or_else(|| self.frozen.field_rva_data.get(&self.arena, handle))
     }
 
     /// Records that a type token in assembly `asm` names `System.Object` (a universal
@@ -8491,6 +8833,38 @@ impl Module {
     /// `System.Type.get_Name`.
     pub fn bind_type_name(&mut self, asm: u8, token: Token, name: String) {
         self.type_names.insert(asm_key(asm, token.0), name);
+    }
+
+    /// Records the spelling of a type without a handle in a reflection signature.
+    /// Sequence zero names the field type or the method's return type.
+    #[cfg(feature = "reflection")]
+    pub fn bind_signature_type(&mut self, member: u64, sequence: u16, name: String) {
+        self.type_names.insert(signature_type_key(member, sequence), name);
+    }
+
+    /// Forgets that name again, for a type that has a handle after all.
+    #[cfg(feature = "reflection")]
+    pub fn forget_signature_type(&mut self, member: u64, sequence: u16) {
+        self.type_names.remove(&signature_type_key(member, sequence));
+    }
+
+    /// The declared type name recorded by [Self::bind_signature_type].
+    #[cfg(feature = "reflection")]
+    pub(crate) fn signature_type(&self, member: u64, sequence: u16) -> Option<&str> {
+        self.type_name_by_handle(signature_type_key(member, sequence))
+    }
+
+    /// Records the type parameter names of a generic type or method in declaration order.
+    #[cfg(feature = "reflection")]
+    pub fn bind_type_parameters(&mut self, definition: u64, names: String) {
+        self.type_names.insert(definition | TYPE_PARAMETERS, names);
+    }
+
+    /// The comma-separated type parameter names of a generic type or method.
+    #[cfg(feature = "reflection")]
+    pub fn type_parameters(&self, handle: u64) -> Option<&str> {
+        let definition = self.canonical_type_handle(handle).unwrap_or(handle);
+        self.type_name_by_handle(definition | TYPE_PARAMETERS)
     }
 
     /// Records the exception TAG of a `catch` clause's declared type, keyed by the catch-type
@@ -8529,10 +8903,10 @@ impl Module {
     /// asm-folded token is `target_handle` -- the `Type` / `MemberInfo` handle a
     /// `GetCustomAttributes` receiver carries. Attributes accumulate in application order.
     pub fn add_custom_attribute(&mut self, target_handle: u64, attribute: LoadedAttribute) {
-        self.custom_attributes
-            .entry(target_handle)
-            .or_default()
-            .push(attribute);
+        let key = target_handle | ATTRIBUTES_OF;
+        let mut record = self.field_rva_by_handle(key).map_or_else(Vec::new, <[u8]>::to_vec);
+        attribute.write(&mut record);
+        self.field_rva_data.insert(key, record.into_boxed_slice());
     }
 
     /// The custom attributes recorded for the target whose asm-folded token is `target_handle`
@@ -8544,20 +8918,22 @@ impl Module {
     /// handle (a `Field` / `MethodDef` / `Property` token) names no type, so it keeps its own
     /// identity -- which is the member identity the attribute store is already keyed by.
     #[must_use]
-    pub fn custom_attributes_of(&self, target_handle: u64) -> &[LoadedAttribute] {
-        if let Some(direct) = self.custom_attributes.get(&target_handle) {
-            return direct.as_slice();
-        }
-        self.canonical_type_handle(target_handle)
-            .and_then(|canonical| self.custom_attributes.get(&canonical))
-            .map_or(&[], Vec::as_slice)
+    pub(crate) fn custom_attributes_of(&self, target_handle: u64) -> impl Iterator<Item = AttributeRecord<'_>> {
+        attributes_in(self.recorded_of(target_handle, ATTRIBUTES_OF).unwrap_or(&[]))
+    }
+
+    /// What the blob table has under a type's or a member's handle with the bit `kind`. A type of another assembly
+    /// carries that assembly's name for it here, and its record stands under the handle of its declaration.
+    fn recorded_of(&self, handle: u64, kind: u64) -> Option<&[u8]> {
+        self.field_rva_by_handle(handle | kind)
+            .or_else(|| self.field_rva_by_handle(self.canonical_type_handle(handle)? | kind))
     }
 
     /// Records the `[AttributeUsage]` the attribute class whose asm-folded `TypeDef` token is
     /// `class_handle` declares: whether its attributes are inherited and whether several may be
     /// applied to one target.
     pub fn bind_attribute_usage(&mut self, class_handle: u64, inherited: bool, allow_multiple: bool) {
-        self.attribute_usage.insert(class_handle, (inherited, allow_multiple));
+        self.field_rva_data.insert(class_handle | USAGE_OF, Box::new([inherited.into(), allow_multiple.into()]));
     }
 
     /// Records the dispatch signature key (the loader's name-and-parameter-types key, the one a
@@ -8565,14 +8941,14 @@ impl Module {
     /// asm-folded `MethodDef` token is `handle`.
     pub fn bind_abstract_method_sig(&mut self, handle: u64, key: &str) {
         let sig = self.intern_sig(key);
-        self.abstract_method_sigs.insert(handle, sig);
+        self.field_rva_data.insert(handle | ABSTRACT_SIGNATURE_OF, Box::new(sig.to_le_bytes()));
     }
 
     /// The interned dispatch signature of the abstract method whose asm-folded `MethodDef` token is
     /// `handle`, if the loader recorded one ([`Self::bind_abstract_method_sig`]).
     #[must_use]
     pub fn abstract_method_sig(&self, handle: u64) -> Option<u32> {
-        self.abstract_method_sigs.get(&handle).copied()
+        self.field_rva_by_handle(handle | ABSTRACT_SIGNATURE_OF)?.try_into().map(u32::from_le_bytes).ok()
     }
 
     /// `(inherited, allow_multiple)` for attributes of the class `attribute_type`: what the class's
@@ -8582,15 +8958,10 @@ impl Module {
     /// constructor; ECMA-334 2nd ed 24.1.1).
     #[must_use]
     pub fn attribute_usage(&self, attribute_type: TypeId) -> (bool, bool) {
-        self.type_handle_of(attribute_type)
-            .and_then(|handle| {
-                self.attribute_usage.get(&handle).or_else(|| {
-                    self.canonical_type_handle(handle)
-                        .and_then(|canonical| self.attribute_usage.get(&canonical))
-                })
-            })
-            .copied()
-            .unwrap_or((true, false))
+        match self.type_handle_of(attribute_type).and_then(|handle| self.recorded_of(handle, USAGE_OF)) {
+            Some(&[inherited, allow_multiple]) => (inherited != 0, allow_multiple != 0),
+            _ => (true, false),
+        }
     }
 
     /// Records the managed wall clock's setter -- `Lamella.Runtime.Clock::SetTicks(long)`.
@@ -8671,6 +9042,41 @@ impl Module {
         self.runtime_method(RUNTIME_METHOD_FINALIZER_RESET)
     }
 
+    /// Records the program entry point for a class library built for C# 1 or 2.
+    #[cfg(feature = "csharp-1-and-2-rules")]
+    #[doc(hidden)]
+    pub fn set_csharp_1_and_2_rules(&mut self, entry: MethodId, csharp1: bool) {
+        let key = if csharp1 { RUNTIME_METHOD_CSHARP1_ENTRY } else { RUNTIME_METHOD_CSHARP2_ENTRY };
+        self.bind_runtime_method(key, entry);
+
+        // ECMA-334, second and fourth editions, 18.3.10, Static constructors.
+        // Move only these bindings out of the ordinary lookup. This includes a
+        // reference from another assembly and a field on a closed generic struct.
+        // The tag survives freezing. Creating a default value needs no trigger.
+        for (handle, slot) in core::mem::take(&mut self.field_slots) {
+            let triggers = self
+                .field_types
+                .get(&handle)
+                .is_some_and(|&owner| self.cctor_types.contains_key(&owner) && self.type_is_value_type(owner));
+            self.field_slots.insert(if triggers { handle | INITIALIZING_FIELD } else { handle }, slot);
+        }
+    }
+
+    /// Whether the core library carries the C# 1 marker.
+    #[cfg(feature = "csharp-1-and-2-rules")]
+    #[inline(never)]
+    pub(crate) fn uses_csharp_1_library(&self) -> bool {
+        self.runtime_method(RUNTIME_METHOD_CSHARP1_ENTRY).is_some()
+    }
+
+    /// Only returning from the application can begin shutdown. The host can also
+    /// run a single method, for example to set the wall clock before entry.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    pub(crate) fn csharp_1_and_2_entry(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_CSHARP1_ENTRY)
+            .or_else(|| self.runtime_method(RUNTIME_METHOD_CSHARP2_ENTRY))
+    }
+
     /// Records the class library's dispatcher for a deferred batch of task callbacks.
     pub fn bind_task_dispatch(&mut self, method: MethodId) {
         self.bind_runtime_method(RUNTIME_METHOD_TASK_DISPATCH, method);
@@ -8699,6 +9105,17 @@ impl Module {
     #[cfg(any(feature = "bcl", feature = "code-in-place"))]
     pub(crate) fn task_run_put_off(&self) -> Option<MethodId> {
         self.runtime_method(RUNTIME_METHOD_TASK_RUN_PUT_OFF)
+    }
+
+    /// Records the method of the class library that asks whether another thread runs the callbacks of a task behind its
+    /// first.
+    pub fn bind_task_taken_over(&mut self, method: MethodId) {
+        self.bind_runtime_method(RUNTIME_METHOD_TASK_TAKEN_OVER, method);
+    }
+
+    #[cfg(any(feature = "bcl", feature = "code-in-place"))]
+    pub(crate) fn task_taken_over(&self) -> Option<MethodId> {
+        self.runtime_method(RUNTIME_METHOD_TASK_TAKEN_OVER)
     }
 
     /// Records one of the methods the RUNTIME calls, under its well-known id.
@@ -8731,9 +9148,14 @@ impl Module {
     fn runtime_method_roots(&self) -> impl Iterator<Item = MethodId> + '_ {
         // A task can defer a callback only inside an ordinary managed
         // call to Dispatch. Its caller already keeps the method alive,
-        // and Dispatch keeps Invoke. A wait keeps RunPutOff.
-        const CALLED: [u64; 3] =
-            [RUNTIME_METHOD_TASK_DISPATCH, RUNTIME_METHOD_TASK_INVOKE, RUNTIME_METHOD_TASK_RUN_PUT_OFF];
+        // and Dispatch keeps Invoke. A wait keeps RunPutOff, and what runs
+        // the callbacks of a task keeps TakenOver.
+        const CALLED: [u64; 4] = [
+            RUNTIME_METHOD_TASK_DISPATCH,
+            RUNTIME_METHOD_TASK_INVOKE,
+            RUNTIME_METHOD_TASK_RUN_PUT_OFF,
+            RUNTIME_METHOD_TASK_TAKEN_OVER,
+        ];
         self.runtime_methods.iter().filter_map(|(key, &method)| (!CALLED.contains(key)).then_some(method))
     }
 
@@ -9590,11 +10012,28 @@ mod tests {
             module.bind_type_methods(asm_key(0, 0x0200_0002), alloc::vec![method(drop_method)]);
             module.bind_abstract_method_sig(keep_method, "R|SzArray(Class(N.Left.Item)),");
             module.bind_abstract_method_sig(drop_method, "R|SzArray(Class(N.Right.Item)),");
-            assert!(module.heap_report().iter().any(|&(name, size)| name == "abstract_method_sigs" && size > 0));
             module.retain_reachable(&[true], &[true, false], &BTreeSet::new());
             assert_eq!(module.abstract_method_sig(keep_method).is_some(), lookup == "type_get_methods", "{lookup}");
             assert_eq!(module.abstract_method_sig(drop_method), None, "{lookup}");
         }
+    }
+
+    #[cfg(all(feature = "code-in-place", feature = "reflection"))]
+    #[test]
+    fn generic_parameter_names_follow_their_definitions_through_trimming() {
+        let mut module = Module::new();
+        let kept = asm_key(1, 0x0200_0001);
+        let dropped = asm_key(1, 0x0200_0002);
+        for handle in [kept, dropped] {
+            let id = module.add_type(Vec::new());
+            module.bind_type_token(1, Token(handle as u32), id);
+            module.bind_type_parameters(handle, "Key,Value".into());
+        }
+        module.retain_reachable(&[], &[true, false], &BTreeSet::new());
+        let image = module.write_baked(None).unwrap();
+        let (baked, _) = Module::from_baked(Box::leak(image.into_boxed_slice())).unwrap();
+        assert_eq!(baked.type_parameters(kept), Some("Key,Value"));
+        assert_eq!(baked.type_parameters(dropped), None);
     }
 
     /// Where no lookup that finds events is kept, the trim drops their names, and the attributes on them.
@@ -9611,7 +10050,7 @@ mod tests {
         module.add_custom_attribute(event, attribute);
         module.retain_reachable(&[true], &[true], &BTreeSet::new());
         assert_eq!(module.type_event_handle(handle, "Signal"), None);
-        assert!(module.custom_attributes_of(event).is_empty());
+        assert_eq!(module.custom_attributes_of(event).count(), 0);
     }
 
     #[cfg(all(feature = "code-in-place", feature = "reflection"))]
@@ -9636,17 +10075,20 @@ mod tests {
                 named: Vec::new(),
             });
         }
-        let lookup = crate::intrinsic_registry::intrinsic_id("type_get_event_row");
-        let func = crate::intrinsic_registry::intrinsic_by_id(lookup).expect("a registered lookup");
-        module.add_intrinsic(0, func, lookup, 2);
-        module.retain_reachable(&[true, true], &[true, false], &BTreeSet::new());
-        assert_eq!(module.custom_attributes_of(keep_event).len(), 1);
-        assert!(module.custom_attributes_of(drop_event).is_empty());
+        for reader in ["type_get_event_row", "get_custom_attributes"] {
+            let id = crate::intrinsic_registry::intrinsic_id(reader);
+            let func = crate::intrinsic_registry::intrinsic_by_id(id).expect("a registered reader");
+            module.add_intrinsic(0, func, id, 2);
+        }
+        module.retain_reachable(&[true, true, true], &[true, false], &BTreeSet::new());
+        assert_eq!(module.custom_attributes_of(keep_event).count(), 1);
+        assert_eq!(module.custom_attributes_of(drop_event).count(), 0);
         assert_eq!(module.type_event_handle(drop_handle, "Signal"), None);
         let image = module.write_baked(None).expect("bake event index");
         let older = image_without_trailing_tables(&image, 2);
         let (baked, _) = Module::from_baked(Box::leak(image.into_boxed_slice())).expect("read event index");
         assert_eq!(baked.type_event_handle(keep_handle, "Signal"), Some(keep_event));
+        assert_eq!(baked.custom_attributes_of(keep_event).count(), 1);
         assert_eq!(baked.type_event_handle(drop_handle, "Signal"), None);
         assert_eq!(baked.type_property_handle(keep_handle, "Signal"), Some(asm_key(0, 0x1700_0001)));
         assert_eq!(Module::from_baked(Box::leak(older.into_boxed_slice())).err(), Some(BakeError::NotAnImage));

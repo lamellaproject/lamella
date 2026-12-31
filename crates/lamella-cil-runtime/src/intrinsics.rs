@@ -3,7 +3,7 @@
 #[cfg(feature = "reflection")]
 use crate::interp::PendingCctor;
 use crate::interp::{Session, Vm};
-use crate::module::{AttrValue, BoxedPrimitive, CastElem, CastPrim, LoadedAttribute, Module, NamedMember, TypeId};
+use crate::module::{AttributeRecord, BoxedPrimitive, CastElem, CastPrim, Module, TypeId, Words};
 #[cfg(feature = "reflection")]
 use crate::module::param_attr_key;
 use crate::net::{Interest, NetResult};
@@ -18,8 +18,41 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use lamella_cil::Opcode;
 
-/// The line terminator the console writes.
-const NEWLINE: u16 = b'\n' as u16;
+/// A desktop console uses its writer's terminator. A board sends a single line feed.
+fn write_console_new_line(vm: &mut Vm) {
+    #[cfg(feature = "host-environment")]
+    if let Some(ending) = vm.console_new_line.take() {
+        vm.write(&ending);
+        vm.console_new_line = Some(ending);
+        return;
+    }
+    if vm.environment_backend().is_some_and(|env| !env.uses_line_feed()) {
+        vm.write(&[13, 10]);
+    } else {
+        vm.write(&[10]);
+    }
+}
+
+/// Shares the terminator set through Console.Out with the static WriteLine overloads.
+///
+/// # Errors
+/// A non-string argument other than null gives a type mismatch.
+pub fn console_set_new_line(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    #[cfg(feature = "host-environment")]
+    if vm.environment_backend().is_some() {
+        vm.console_new_line = match args.first() {
+            Some(Value::Null) => None,
+            value => Some(string_arg_units(vm, value)?.into_owned()),
+        };
+    }
+    #[cfg(not(feature = "host-environment"))]
+    let _ = (vm, args);
+    Ok(None)
+}
 
 /// `System.Console.WriteLine(System.String)`: write the string's characters
 /// followed by a line terminator. `WriteLine(null)` writes just the terminator.
@@ -44,7 +77,7 @@ pub fn console_write_line(
         Some(Value::Null) | None => {}
         Some(_) => return Err(Trap::TypeMismatch(Opcode::Call)),
     }
-    vm.write(&[NEWLINE]);
+    write_console_new_line(vm);
     Ok(None)
 }
 
@@ -57,7 +90,7 @@ fn write_text(vm: &mut Vm, text: &str) {
 /// Writes `text` (UTF-16 encoded) followed by the line terminator.
 fn write_line_text(vm: &mut Vm, text: &str) {
     write_text(vm, text);
-    vm.write(&[NEWLINE]);
+    write_console_new_line(vm);
 }
 
 /// `System.Console.WriteLine()`: write just a line terminator.
@@ -69,7 +102,7 @@ pub fn console_write_line_empty(
     _module: &Module,
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    vm.write(&[NEWLINE]);
+    write_console_new_line(vm);
     Ok(None)
 }
 
@@ -170,7 +203,8 @@ pub fn console_write_line_char(
     let Some(&Value::Int32(value)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Call));
     };
-    vm.write(&[value as u16, NEWLINE]);
+    vm.write(&[value as u16]);
+    write_console_new_line(vm);
     Ok(None)
 }
 
@@ -2865,45 +2899,54 @@ pub fn object_memberwise_clone(vm: &mut Vm, module: &Module, args: &[Value]) -> 
     Ok(Some(Value::Object(clone)))
 }
 
-/// `System.ValueType.Equals(object)`: the VALUE equality every struct and enum inherits
-/// (ECMA-335 Partition IV; .NET's `ValueType.Equals`). True when `obj` is a boxed instance of
-/// the SAME value type carrying an equal value.
-///
-/// Without this, a boxed struct or enum inherits `Object.Equals` -- reference identity -- and two
-/// separately boxed copies of one enum constant are two allocations, so `Hashtable[Level.High]`
-/// cannot read back what it just wrote. Every PRIMITIVE was already right only because `Int32`,
-/// `Char`, `Double` and the rest each override `Equals` individually, which is what made the gap
-/// read as a fact about enums rather than a missing base method.
-///
-/// # The type test is by resolved `TypeId`, not by the box's raw tag
-///
-/// A box carries the asm-folded token of its `box` SITE, so one value type boxed in two assemblies
-/// (a program's enum boxed by the program, then handed to the corlib's `Hashtable`, which reboxes
-/// nothing but may compare against a corlib-side box) carries two handles for one type. Both are
-/// mapped through [`Module::type_id_by_handle`] first, exactly as a cross-assembly cast does; the
-/// raw handles are compared only when neither resolves, so an unloaded type still tests by identity
-/// rather than answering true for everything.
-///
-/// # What a field holding a REFERENCE compares as
-///
-/// .NET walks a value type's fields and calls each field's OWN virtual `Equals`. An intrinsic
-/// cannot re-enter managed dispatch, so [`struct_fields_equal`] answers that walk directly: nested
-/// value types recurse, a field holding a STRING compares by its characters, and any other object
-/// reference compares by reference.
-///
-/// DIVERGES FROM .NET, WHICH THE STANDARD DOES NOT DECIDE EITHER WAY: a field holding an instance
-/// of a CLASS that overrides `Equals` compares equal here only when the two fields are the same
-/// object, where .NET calls that override. ECMA-335 7.2.5.2 asks only that equality be an
-/// equivalence operator, that identity imply equality, and that a boxed operand be unboxed before
-/// comparison -- all of which this satisfies. The field walk itself is described in the standard's
-/// XML library specification rather than in the partition text, so .NET's behavior is the
-/// reference here and the clause is not. A `decimal` field compares by the digits that it is written
-/// with, so that 1.0 and 1.00 differ here and not in .NET. Every other field shape -- the numeric,
-/// `char`, `bool`, `string` and nested-value-type fields a value type is normally made of -- agrees
-/// with .NET.
+/// Supplies one instance field to the managed comparison and hash methods of `ValueType`.
+/// The end marker belongs to the caller, so even a null field has a distinct answer.
 ///
 /// # Errors
-/// Never; the signature matches the intrinsic ABI.
+/// A receiver that is not a boxed structure has no such fields.
+pub fn value_type_field_at(
+    vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    use crate::module::FieldStorage;
+
+    let [Value::Object(reference), Value::Int32(index), end] = args else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let Some(Object::Boxed { type_token, value: Value::Struct(fields) }) = vm.heap().get(*reference) else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    let slot = *index as usize;
+    let Some(field) = fields.get(slot).cloned() else {
+        return Ok(Some(end.clone()));
+    };
+    if matches!(field, Value::Null | Value::Object(_)) {
+        return Ok(Some(field));
+    }
+    let storage = module.type_id_by_handle(*type_token).and_then(|id| module.type_field_storage(id, slot));
+    let handle = match storage {
+        Some(FieldStorage::ValueType(id)) => module.type_handle_of(id),
+        Some(FieldStorage::Reference) => return Ok(Some(field)),
+        _ => scalar_box(module, &field),
+    };
+    Ok(Some(box_as_declared(vm, module, handle.unwrap_or(0), field)))
+}
+
+/// The type of the box in which [`value_type_field_at`] hands out a number.
+pub(crate) fn scalar_box(module: &Module, field: &Value) -> Option<u64> {
+    match field {
+        #[cfg(feature = "float")]
+        Value::Single(_) => element_handle(module, &CastElem::Prim(CastPrim::F4)),
+        _ => module.primitive_type_token(field),
+    }
+}
+
+/// Compares boxes of the same value type. The loader selects this method for enumerations
+/// and structures whose fields can be compared without calling a managed override.
+///
+/// # Errors
+/// Never errors.
 pub fn value_type_equals(
     vm: &mut Vm,
     module: &Module,
@@ -2941,13 +2984,9 @@ fn boxed_values_equal(vm: &Vm, module: &Module, left: ObjectRef, right: ObjectRe
     }
 }
 
-/// .NET's field-wise value-type comparison, expressed against [`Value`]: a nested value type
-/// recurses field by field, a field holding a string compares by its CHARACTERS (what that field's
-/// own `String.Equals` would answer), and everything else falls to `Value`'s `PartialEq` -- exact
-/// for the numeric, `char` and `bool` fields a value type is normally made of.
-///
-/// The reference case tries identity first, so two fields that ARE one object never pay for a
-/// character walk and a non-string reference still answers by identity.
+/// Compares plain values recursively. Libraries without the managed field walk also
+/// reach this code for references. In that case strings compare by their characters
+/// and other references compare by identity.
 fn struct_fields_equal(vm: &Vm, left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Struct(left_fields), Value::Struct(right_fields)) => {
@@ -3578,9 +3617,14 @@ pub fn console_write_line_object(
     Ok(None)
 }
 
-/// Renders an object for `Object.ToString` / `WriteLine(object)`: a string verbatim, a
-/// boxed value type by its representation, an instance or a delegate by its type's full name,
-/// null/absent as empty, else "object".
+#[cfg(feature = "reflection")]
+mod member_text;
+#[cfg(feature = "reflection")]
+pub use member_text::method_signature_type_name;
+
+/// Renders an object for `Object.ToString` and `WriteLine(object)`. Strings and boxes
+/// supply their contents. Instances, delegates and arrays supply their type names.
+/// A null reference renders as an empty string.
 fn object_text(vm: &Vm, module: &Module, value: Option<&Value>) -> String {
     match value {
         Some(Value::Object(reference)) => match vm.heap().get(*reference) {
@@ -3596,11 +3640,18 @@ fn object_text(vm: &Vm, module: &Module, value: Option<&Value>) -> String {
             ) => module
                 .type_full_name(*type_id)
                 .map_or_else(|| String::from("object"), String::from),
+            Some(Object::Array { .. } | Object::MdArray { .. }) => array_type_handle(vm, *reference)
+                .and_then(|handle| type_handle_text(module, handle as i64))
+                .unwrap_or_else(|| String::from("object")),
             _ => String::from("object"),
         },
         Some(Value::Null) | None => String::new(),
-        Some(Value::NativeInt(handle)) if type_handle_text(module, *handle).is_some() => {
-            type_handle_text(module, *handle).unwrap_or_else(|| String::from("object"))
+        Some(value @ Value::NativeInt(handle)) => {
+            #[cfg(feature = "reflection")]
+            if let Some(text) = member_text::display(module, *handle as u64) {
+                return text;
+            }
+            type_handle_text(module, *handle).unwrap_or_else(|| scalar_text(value))
         }
         Some(other) => scalar_text(other),
     }
@@ -3624,10 +3675,16 @@ fn object_text(vm: &Vm, module: &Module, value: Option<&Value>) -> String {
 fn type_handle_text(module: &Module, handle: i64) -> Option<String> {
     let handle = handle as u64;
     if let Some(info) = module.reflect_type(handle) {
+        #[cfg(feature = "reflection")]
+        if info.generic_definition && let Some(names) = module.type_parameters(handle) {
+            return Some(alloc::format!("{}[{names}]", info.full_name));
+        }
         return Some(info.full_name);
     }
-    let type_id = module.type_id_by_handle(handle)?;
-    module.type_full_name(type_id).map(String::from)
+    if let Some(type_id) = module.type_id_by_handle(handle) {
+        return module.type_full_name(type_id).map(String::from);
+    }
+    array_or_pointer_text(module, handle, true)
 }
 
 /// `System.String.Concat(object, object)`: each argument rendered by `ToString` (null as
@@ -4050,6 +4107,7 @@ pub fn suppress_finalize(
 ) -> Result<Option<Value>, Trap> {
     if let Some(&Value::Object(object)) = args.first() {
         vm.heap_mut().suppress_finalizer(object);
+        vm.cancel_pending_finalizer(object);
     }
     Ok(None)
 }
@@ -6762,6 +6820,17 @@ fn type_reference(vm: &mut Vm, module: &Module, handle: u64) -> Value {
     Value::NativeInt(representative)
 }
 
+/// The handle of an array's own type. A vector records the token of its element type. A rectangular array
+/// records the token of its constructor, whose signature has the element type and the rank. `None` for
+/// any other object, and for an array that was made without a record of its element type.
+fn array_type_handle(vm: &Vm, reference: ObjectRef) -> Option<u64> {
+    let recorded = |handle: u64| (handle != 0).then_some(handle);
+    match vm.heap().array_element_type(reference) {
+        Some(element) => recorded(element).and_then(vector_type),
+        None => vm.heap().md_array_type(reference).and_then(|(_, constructor)| recorded(constructor)),
+    }
+}
+
 /// `System.Object.GetType()`: the receiver's runtime `Type`, modeled (like `typeof`) as the
 /// type's asm-folded token so a following `.Name` resolves through the same path. csc lowers
 /// `i.GetType()` on a value type by `box`-ing the receiver first, so the `this` here is a
@@ -6800,6 +6869,7 @@ pub fn object_get_type(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<O
                 .delegate_type_id(reference)
                 .and_then(|id| module.type_handle_of(id))
         })
+        .or_else(|| array_type_handle(vm, reference))
         .or_else(|| {
             vm.heap()
                 .structural_type(reference)
@@ -7383,7 +7453,7 @@ fn copy_element(
         }
         CopyPlan::Cast => {
             if !matches!(value, Value::Null)
-                && !crate::interp::cast_matches(module, asm, vm, &value, token)
+                && !crate::interp::element_takes(module, vm, &value, destination)
             {
                 return Err(cannot_cast());
             }
@@ -7407,7 +7477,7 @@ fn element_prim(module: &Module, handle: u64, enum_as_underlying: bool) -> Optio
 
 /// Whether the element type `handle` names is a value type, or `None` when the module cannot say.
 fn element_is_value_type(module: &Module, handle: u64) -> Option<bool> {
-    match module.cast_elem(handle) {
+    match type_shape(module, handle) {
         Some(CastElem::Prim(_) | CastElem::GenericValueType) => return Some(true),
         Some(
             CastElem::String | CastElem::Object | CastElem::Array(_) | CastElem::MdArray { .. }
@@ -7422,7 +7492,7 @@ fn element_is_value_type(module: &Module, handle: u64) -> Option<bool> {
 
 /// Whether the asm-folded type handle names `System.Object`.
 fn is_object_handle(module: &Module, handle: u64) -> bool {
-    module.is_object_type_token((handle >> 32) as u8, lamella_token::Token(handle as u32))
+    !has_no_token(handle) && module.is_object_type_token((handle >> 32) as u8, lamella_token::Token(handle as u32))
 }
 
 /// Whether the asm-folded type handle names an interface.
@@ -7523,8 +7593,7 @@ pub fn environment_tick_count(
     Ok(Some(Value::Int32(vm.tick_count())))
 }
 
-/// `Environment.get_ProcessorCount()`: the available processor count -- 1 (the device default and the
-/// common embedded core count); a host build may report more once an environment seam is added.
+/// The interpreter runs one thread at a time and reports one processor.
 ///
 /// # Errors
 /// Never errors.
@@ -7536,17 +7605,179 @@ pub fn environment_processor_count(
     Ok(Some(Value::Int32(1)))
 }
 
-/// `Environment.GetEnvironmentVariable(string)`: an environment variable's value, or `null` when
-/// unset. A device has no environment, so this returns `null` (a host build can supply real values).
+/// A fresh array of the original strings. A board uses the managed default.
+///
+/// # Errors
+/// The strings and the array must fit in the managed heap.
+pub fn environment_get_command_line_args(
+    vm: &mut Vm,
+    module: &Module,
+    _args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    #[cfg(feature = "host-environment")]
+    if vm.environment_backend().is_some() {
+        let array = vm.command_line_array(module, true)?;
+        return Ok(Some(Value::Object(array)));
+    }
+    #[cfg(not(feature = "host-environment"))]
+    let _ = (vm, module);
+    Ok(Some(Value::Null))
+}
+
+/// The quoted path and arguments, or null for the managed board default.
+///
+/// # Errors
+/// The string must fit in the managed heap.
+pub fn environment_get_command_line(
+    vm: &mut Vm,
+    module: &Module,
+    _args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    #[cfg(feature = "host-environment")]
+    if vm.environment_backend().is_some() {
+        let line = vm.command_line(module);
+        return alloc_str(vm, &line).map(Some);
+    }
+    #[cfg(not(feature = "host-environment"))]
+    let _ = (vm, module);
+    Ok(Some(Value::Null))
+}
+
+/// Ends the managed program without terminating the interpreter's host.
+///
+/// # Errors
+/// The scheduler receives the requested status through [`Trap::ProgramExit`].
+pub fn environment_exit(
+    _vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(&Value::Int32(code)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    Err(Trap::ProgramExit(code))
+}
+
+/// Whether the desktop uses a single line feed as its line terminator.
 ///
 /// # Errors
 /// Never errors.
-pub fn environment_get_variable(
-    _vm: &mut Vm,
+pub fn environment_uses_line_feed(
+    vm: &mut Vm,
     _module: &Module,
     _args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    Ok(Some(Value::Null))
+    let lf = vm.environment_backend().is_some_and(|env| env.uses_line_feed());
+    Ok(Some(Value::Int32(i32::from(lf))))
+}
+
+/// Supplies PlatformID and four version components. A missing revision is -1.
+/// The return value is the service pack name, or null if the host query failed.
+///
+/// # Errors
+/// The caller supplies five integer slots. The service pack must fit in the heap.
+pub fn environment_get_os_version(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    use crate::environment::OsVersion;
+    let Some(os) = vm.environment_backend().and_then(|env| env.os_version()) else {
+        return Ok(Some(Value::Null));
+    };
+    let Some(&Value::Object(parts)) = args.first() else {
+        return Err(Trap::TypeMismatch(Opcode::Call));
+    };
+    // The platform numbers are the values of PlatformID.Win32NT and PlatformID.Unix.
+    let (numbers, service_pack) = match os {
+        OsVersion::Windows {
+            version: [major, minor, build],
+            service_pack,
+        } => ([2, major, minor, build, 0], service_pack),
+        OsVersion::Linux([major, minor, build, revision]) => {
+            ([4, major, minor, build, revision], Vec::new())
+        }
+        OsVersion::MacOS([major, minor, patch]) => ([4, major, minor, patch, -1], Vec::new()),
+    };
+    for (index, number) in numbers.into_iter().enumerate() {
+        if !vm.heap_mut().array_set(parts, index, Value::Int32(number)) {
+            return Err(Trap::TypeMismatch(Opcode::Call));
+        }
+    }
+    new_string_of(vm, service_pack).map(Some)
+}
+
+/// The managed wrapper validates a null name only on machines with an environment.
+///
+/// # Errors
+/// Never errors.
+pub fn environment_has_provider(
+    vm: &mut Vm,
+    _module: &Module,
+    _args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    Ok(Some(Value::Int32(i32::from(vm.environment_backend().is_some()))))
+}
+
+/// The value of one variable. A machine without a provider always returns null.
+///
+/// # Errors
+/// A non-string argument gives a type mismatch. The result must fit in the
+/// managed heap and its string encoding.
+pub fn environment_get_variable(
+    vm: &mut Vm,
+    _module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(environment) = vm.environment_backend() else {
+        return Ok(Some(Value::Null));
+    };
+    let value = environment.variable(&string_arg_units(vm, args.first())?);
+    Ok(Some(match value {
+        Some(units) => new_string_of(vm, units)?,
+        None => Value::Null,
+    }))
+}
+
+/// Pairs of names and values in one string array. The class library builds the dictionary.
+///
+/// # Errors
+/// The strings and array must fit in the managed heap and its string encoding.
+pub fn environment_get_entries(
+    vm: &mut Vm,
+    _module: &Module,
+    _args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(environment) = vm.environment_backend() else {
+        return Ok(Some(Value::Null));
+    };
+    let entries = environment.variables();
+    let count = entries.len().checked_mul(2).ok_or(Trap::OutOfMemory)?;
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| Trap::OutOfMemory)?;
+    for (name, value) in entries {
+        values.push(new_string_of(vm, name)?);
+        values.push(new_string_of(vm, value)?);
+    }
+    let array = vm.heap_mut().try_alloc_array(values).ok_or(Trap::OutOfMemory)?;
+    Ok(Some(Value::Object(array)))
+}
+
+/// The host's temporary directory. Null selects the board default. An empty
+/// string reports a host failure to the managed caller.
+///
+/// # Errors
+/// The result must fit in the managed heap and its string encoding.
+pub fn environment_temp_path(
+    vm: &mut Vm,
+    _module: &Module,
+    _args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let Some(environment) = vm.environment_backend() else {
+        return Ok(Some(Value::Null));
+    };
+    let path = environment.temp_path().unwrap_or_default();
+    new_string_of(vm, path).map(Some)
 }
 
 /// The handle (a heap array of prebuilt `TypedReference`s) + cursor index an `ArgIteratorNative`
@@ -7628,8 +7859,67 @@ pub fn type_get_name(vm: &mut Vm, module: &Module, args: &[Value]) -> Result<Opt
     let Some(&Value::NativeInt(handle)) = args.first() else {
         return Err(Trap::TypeMismatch(Opcode::Callvirt));
     };
-    let name = member_name(module, handle as u64).ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
-    alloc_str(vm, name).map(Some)
+    if let Some(name) = member_name(module, handle as u64) {
+        return alloc_str(vm, name).map(Some);
+    }
+    let name = array_or_pointer_text(module, handle as u64, false).ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+    alloc_str(vm, &name).map(Some)
+}
+
+/// The name of an array type or a pointer type, or its full name: that of its innermost element type with
+/// the signs behind it ([`array_or_pointer`]).
+fn array_or_pointer_text(module: &Module, handle: u64, full: bool) -> Option<String> {
+    let (element, behind) = array_or_pointer(module, handle)?;
+    let name = if full {
+        type_handle_text(module, element as i64)?
+    } else {
+        String::from(module.type_name_by_handle(module.canonical_type_handle(element).unwrap_or(element))?)
+    };
+    Some(name + &behind)
+}
+
+/// An array type or a pointer type, which no row of the metadata declares, as reflection writes it: the
+/// handle of its innermost element type, and what stands behind that type's name, such as `[,][]` for a
+/// vector of rectangular arrays. `None` for any other type.
+fn array_or_pointer(module: &Module, handle: u64) -> Option<(u64, String)> {
+    let mut shape = type_shape(module, handle)?;
+    let mut behind = String::new();
+    loop {
+        // The signs of the innermost shape stand first.
+        match &shape {
+            CastElem::Pointer(_) => behind.insert_str(0, "*"),
+            CastElem::Array(_) => behind.insert_str(0, "[]"),
+            CastElem::MdArray { rank, .. } => {
+                behind.insert_str(0, if *rank == 1 { "*]" } else { "]" });
+                for _ in 1..*rank {
+                    behind.insert_str(0, ",");
+                }
+                behind.insert_str(0, "[");
+            }
+            _ if behind.is_empty() => return None,
+            element => return Some((element_handle(module, element)?, behind)),
+        }
+        shape = element_of(shape)?;
+    }
+}
+
+/// The reflection record of an array type or a pointer type. Each is a public class. An array type
+/// derives from `System.Array` (ECMA-335 6th ed I.8.9.1), and a pointer type from nothing. Its namespace
+/// is that of the element type.
+fn array_or_pointer_type(module: &Module, handle: u64) -> Option<crate::module::ReflectType> {
+    let (element, _) = array_or_pointer(module, handle)?;
+    Some(crate::module::ReflectType {
+        namespace: module.reflect_type(element)?.namespace,
+        full_name: array_or_pointer_text(module, handle, true)?,
+        is_enum: false,
+        is_value_type: false,
+        is_interface: false,
+        is_abstract: false,
+        is_public: true,
+        base_handle: array_base(module, handle).and_then(|base| module.type_handle_of(base)).unwrap_or(0),
+        generic_definition: false,
+        constructed_generic: false,
+    })
 }
 
 /// The name of a type or a member: as the loader recorded it for the token or, for a field, which a
@@ -7644,6 +7934,7 @@ fn member_name(module: &Module, handle: u64) -> Option<&str> {
 ///
 /// # Errors
 /// [`Trap::TypeMismatch`] if the receiver is not a type handle or names no recorded type.
+#[inline(never)]
 fn reflect_type_of(
     module: &Module,
     args: &[Value],
@@ -7653,15 +7944,17 @@ fn reflect_type_of(
     };
     module
         .reflect_type(handle as u64)
+        .or_else(|| array_or_pointer_type(module, handle as u64))
         .ok_or(Trap::TypeMismatch(Opcode::Callvirt))
 }
 
 /// Reads a boolean kind bit from the receiver `Type`'s recorded reflection metadata (a C# `bool`
 /// is a 0/1 `int32` on the stack).
+#[inline(never)]
 fn type_kind_bit(
     module: &Module,
     args: &[Value],
-    pick: impl Fn(&crate::module::ReflectType) -> bool,
+    pick: fn(&crate::module::ReflectType) -> bool,
 ) -> Result<Option<Value>, Trap> {
     let info = reflect_type_of(module, args)?;
     Ok(Some(Value::Int32(i32::from(pick(&info)))))
@@ -7676,7 +7969,10 @@ pub fn type_get_full_name(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let full = reflect_type_of(module, args)?.full_name.clone();
+    let Some(&Value::NativeInt(handle)) = args.first() else { return Err(Trap::TypeMismatch(Opcode::Callvirt)) };
+    let full = module.reflect_type(handle as u64).map(|info| info.full_name)
+        .or_else(|| array_or_pointer_text(module, handle as u64, true))
+        .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
     alloc_str(vm, &full).map(Some)
 }
 
@@ -7817,25 +8113,102 @@ pub fn type_is_not_public(
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    type_kind_bit(module, args, |info| !info.is_public)
+    // A nested type is neither public nor not public. A sign behind the bracket is that of a type argument.
+    type_kind_bit(module, args, |info| !info.is_public && !info.full_name.bytes().take_while(|&byte| byte != b'[').any(|byte| byte == b'+'))
 }
 
-/// `System.Type.get_IsArray` (`Type.IsArray`): a `TypeDef` handle never names an array type
-/// (array types are `TypeSpec`s), so false.
+// An inner signature of a TypeSpec and a vector created at run time need
+// no metadata rows of their own. Above the assembly and token, the handle
+// counts the layers removed from the signature, then the vectors built
+// around the result. The top bit belongs to parameter keys.
+const ELEMENT_STEP: u64 = 1 << 40;
+const VECTOR_STEP: u64 = 1 << 56;
+
+/// `System.Array` where `handle` names an array type.
+fn array_base(module: &Module, handle: u64) -> Option<TypeId> {
+    match type_shape(module, handle)? {
+        CastElem::Array(_) | CastElem::MdArray { .. } => module.intrinsic_type_id(crate::module::IntrinsicType::Array),
+        _ => None,
+    }
+}
+
+/// Whether `handle` names a type that has no token of its own, only a shape ([`type_shape`]). The low half of
+/// such a handle is the token of another type.
+pub(crate) fn has_no_token(handle: u64) -> bool {
+    handle >= ELEMENT_STEP
+}
+
+/// The handle of the type of a vector, an array of one dimension, whose elements are of the type `element`.
+/// `None` past the depth that a handle can count.
+#[must_use]
+pub fn vector_type(element: u64) -> Option<u64> {
+    element.checked_add(VECTOR_STEP).filter(|&h| h <= i64::MAX as u64)
+}
+
+fn element_of(shape: CastElem) -> Option<CastElem> {
+    match shape {
+        CastElem::Array(element) | CastElem::MdArray { element, .. } | CastElem::Pointer(element) => Some(*element),
+        _ => None,
+    }
+}
+
+/// Reads the same signature from a loaded module or a frozen image.
+pub(crate) fn type_shape(module: &Module, handle: u64) -> Option<CastElem> {
+    if handle > i64::MAX as u64 {
+        return None;
+    }
+    let token = handle & (ELEMENT_STEP - 1);
+    let vectors = handle / VECTOR_STEP;
+    let mut shape = match module.cast_elem(token) {
+        Some(CastElem::VectorInterface(_)) if vectors != 0 => CastElem::Named(token),
+        None if vectors != 0 => CastElem::Named(module.type_handle_of(module.type_id_by_handle(token)?)?),
+        shape => shape?,
+    };
+    for _ in 0..(handle % VECTOR_STEP) / ELEMENT_STEP {
+        shape = element_of(shape)?;
+    }
+    for _ in 0..vectors {
+        shape = CastElem::Array(alloc::boxed::Box::new(shape));
+    }
+    Some(shape)
+}
+
+fn array_type_rank(module: &Module, args: &[Value]) -> Option<u32> {
+    let Some(&Value::NativeInt(handle)) = args.first() else { return None };
+    match type_shape(module, handle as u64)? {
+        CastElem::Array(_) => Some(1),
+        CastElem::MdArray { rank, .. } => Some(rank),
+        _ => None,
+    }
+}
+
+/// `System.Type.IsArray` recognizes vectors and rectangular arrays by their outer signature.
 ///
 /// # Errors
 /// Never errors.
 pub fn type_is_array(
     _vm: &mut Vm,
-    _module: &Module,
-    _args: &[Value],
+    module: &Module,
+    args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    Ok(Some(Value::Int32(0)))
+    Ok(Some(Value::Int32(i32::from(array_type_rank(module, args).is_some()))))
 }
 
-/// `System.Type.get_IsPointer` (`Type.IsPointer`): whether the receiver names an unmanaged pointer
-/// type -- a `TypeSpec` (`typeof(int*)`) whose signature the loader recorded as a pointer shape.
-/// False for any other handle, a `TypeDef` among them.
+/// Returns the number of dimensions of the outer array.
+///
+/// # Errors
+/// A non-array raises `ArgumentException` (ECMA-335, sixth edition, IV.5.3, System.Type.GetArrayRank).
+pub fn type_get_array_rank(
+    _vm: &mut Vm,
+    module: &Module,
+    args: &[Value],
+) -> Result<Option<Value>, Trap> {
+    let rank = array_type_rank(module, args)
+        .ok_or_else(|| Trap::Refused(RefusedWith::Argument, "The current Type is not an array.".into()))?;
+    Ok(Some(Value::Int32(rank as i32)))
+}
+
+/// Whether the outer signature denotes an unmanaged pointer.
 ///
 /// # Errors
 /// Never errors.
@@ -7845,34 +8218,32 @@ pub fn type_is_pointer(
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let pointer = matches!(args.first(), Some(&Value::NativeInt(handle))
-        if matches!(module.cast_elem(handle as u64), Some(CastElem::Pointer(_))));
+        if matches!(type_shape(module, handle as u64), Some(CastElem::Pointer(_))));
     Ok(Some(Value::Int32(i32::from(pointer))))
 }
 
-/// `System.Type.GetElementType()`: the element type of a pointer type (`typeof(int*)`'s is
-/// `typeof(int)`), as the handle of the type the pointer's recorded shape names; null for anything
-/// else. ECMA-335 6th ed IV.5.3 (System.Type.GetElementType) gives the element type when the receiver
-/// represents an array, a pointer or an argument passed by reference, and specifies "Otherwise,
-/// returns null". An array type's element is
-/// not answered here: `Type.IsArray` answers false for every type on this runtime, and the two answer
-/// together. A pointer whose element is itself a constructed type (`int**`, `int[]*`) has no handle
-/// to answer with, and answers null.
+/// Returns the immediate element of an array or pointer, or null for a type without an element
+/// (ECMA-335, sixth edition, IV.5.3, System.Type.GetElementType).
 ///
 /// # Errors
 /// Never errors.
 pub fn type_get_element_type(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
-    let element = match args.first() {
-        Some(&Value::NativeInt(handle)) => match module.cast_elem(handle as u64) {
-            Some(CastElem::Pointer(element)) => element_handle(module, &element),
-            _ => None,
-        },
-        _ => None,
+    let Some(&Value::NativeInt(handle)) = args.first() else { return Ok(Some(Value::Null)) };
+    let handle = handle as u64;
+    let element = if (VECTOR_STEP..=i64::MAX as u64).contains(&handle) {
+        Some(handle - VECTOR_STEP)
+    } else {
+        match type_shape(module, handle).and_then(element_of) {
+            Some(CastElem::Array(_) | CastElem::MdArray { .. } | CastElem::Pointer(_)) => Some(handle + ELEMENT_STEP),
+            Some(leaf) => element_handle(module, &leaf),
+            None => None,
+        }
     };
-    Ok(Some(element.map_or(Value::Null, |handle| Value::NativeInt(handle as i64))))
+    Ok(Some(element.map_or(Value::Null, |h| type_reference(vm, module, h))))
 }
 
 /// The handle of the type a recorded element shape names: a named type's own handle, or the class
@@ -7902,7 +8273,17 @@ pub(crate) fn element_handle(module: &Module, element: &CastElem) -> Option<u64>
         },
         _ => return None,
     };
-    module.type_handle_by_name(name)
+    module.type_handle_by_name(name).or_else(|| {
+        // The base library records type names even without the reflection tables.
+        let id = (0..module.type_count() as u32).find(|&id| module.type_full_name(id) == Some(name))?;
+        module.type_handle_of(id)
+    })
+}
+
+/// The type that [`element_handle`] finds for an element shape.
+#[cfg(feature = "code-in-place")]
+pub(crate) fn element_type(module: &Module, element: &CastElem) -> Option<TypeId> {
+    module.type_id_by_handle(element_handle(module, element)?)
 }
 
 /// `System.Type.IsAssignableFrom(Type)`: whether an instance of the receiver can be assigned from
@@ -7939,14 +8320,25 @@ pub fn type_is_assignable_from(
         Some(&Value::Null) | None => return Ok(Some(Value::Int32(0))),
         Some(_) => return Err(Trap::TypeMismatch(Opcode::Callvirt)),
     };
+    // An array type has no `TypeId`. The rule that a cast of such an array follows decides it.
+    if let Some(assignable) = crate::interp::array_assignable(module, receiver as u64, source) {
+        return Ok(Some(Value::Int32(i32::from(assignable))));
+    }
     let (Some(target_id), Some(source_id)) = (
         module.type_id_by_handle(receiver as u64),
         module.type_id_by_handle(source),
     ) else {
         return Ok(Some(Value::Int32(i32::from(receiver as u64 == source))));
     };
+    // A boxed value of T is also an instance of Nullable<T>.
+    #[cfg(feature = "generics")]
+    if module.nullable_underlying(target_id).and_then(|inner| module.type_id_by_handle(inner)) == Some(source_id) {
+        return Ok(Some(Value::Int32(1)));
+    }
+    // An interface has no base class, and an object of any interface type is an `object` all the same.
     let assignable = module.is_subtype(source_id, target_id)
-        || module.implements_interface(source_id, target_id);
+        || module.implements_interface(source_id, target_id)
+        || module.type_handle_of(target_id).is_some_and(|target| is_object_handle(module, target));
     Ok(Some(Value::Int32(i32::from(assignable))))
 }
 
@@ -8084,6 +8476,15 @@ fn name_matches(wanted: Option<&str>, flags: i32, name: &str) -> bool {
     })
 }
 
+/// The base class of the type `handle`, `System.Array` for an array type.
+#[cfg(feature = "reflection")]
+fn base_class(module: &Module, handle: u64) -> Option<TypeId> {
+    match module.type_id_by_handle(handle) {
+        Some(type_id) => module.type_base(type_id),
+        None => array_base(module, handle),
+    }
+}
+
 /// The types whose members a lookup on the type `handle` reads under `flags`: the type and, unless
 /// `DeclaredOnly` ends the walk there, each of its base classes, nearest first. An interface has no
 /// base class, so a lookup on one finds its own members alone, as on .NET.
@@ -8093,7 +8494,7 @@ fn declaring_types(module: &Module, handle: u64, flags: i32) -> Vec<u64> {
     if flags & binding::DECLARED_ONLY != 0 {
         return types;
     }
-    let mut walk = module.type_id_by_handle(handle).and_then(|type_id| module.type_base(type_id));
+    let mut walk = base_class(module, handle);
     while let Some(base) = walk {
         types.extend(module.type_handle_of(base));
         walk = module.type_base(base);
@@ -8131,7 +8532,8 @@ fn selected_fields(module: &Module, handle: u64, flags: i32, wanted: Option<&str
 #[cfg(feature = "reflection")]
 fn selected_methods(module: &Module, handle: u64, flags: i32, wanted: &dyn Fn(&str) -> bool) -> Vec<u64> {
     let mut selected = Vec::new();
-    let mut overrides = Overrides { of: module.type_id_by_handle(handle), abstract_ones: Vec::new() };
+    let of = module.type_id_by_handle(handle).or_else(|| base_class(module, handle));
+    let mut overrides = Overrides { of, abstract_ones: Vec::new() };
     for (depth, declaring) in declaring_types(module, handle, flags).into_iter().enumerate() {
         let inherited = depth > 0;
         for method in module.type_methods(declaring) {
@@ -8484,6 +8886,10 @@ pub fn method_is_virtual(
 /// type parameter of its own, and nothing says what the parameter is.
 #[cfg(feature = "reflection")]
 pub const METHOD_IS_OPEN: u32 = 1 << 16;
+
+/// A method whose signature permits a variable argument list.
+#[cfg(feature = "reflection")]
+pub const METHOD_IS_VARARG: u32 = 1 << 17;
 
 /// `System.Reflection.MethodBase.get_IsOpen`, the class library's own question: whether the method still has a type
 /// parameter, its own ([`METHOD_IS_OPEN`]) or one of the type that declares it, so that nothing can call it.
@@ -9133,10 +9539,15 @@ fn reflect_operands_equal(module: &Module, left: Option<&Value>, right: Option<&
 /// constructed type has no proven identity. Member and assembly handles keep their own tokens.
 fn canonical_reflect_handle(module: &Module, handle: i64) -> Option<CastElem> {
     let handle = handle as u64;
-    if lamella_token::Token(handle as u32).table() == 0x1b
-        && module.type_id_by_handle(handle).is_none()
-    {
-        return canonical_reflect_shape(module, module.cast_elem(handle)?);
+    // A rectangular array can be named by its constructor and a generic
+    // method can supply a synthetic token for an array or pointer.
+    if handle >> 63 == 0 && module.type_id_by_handle(handle).is_none() {
+        let shape = type_shape(module, handle);
+        if lamella_token::Token(handle as u32).table() == 0x1b
+            || matches!(shape, Some(CastElem::Array(_) | CastElem::MdArray { .. } | CastElem::Pointer(_)))
+        {
+            return canonical_reflect_shape(module, shape?);
+        }
     }
     Some(CastElem::Named(module.canonical_type_handle(handle).unwrap_or(handle)))
 }
@@ -9154,6 +9565,15 @@ fn canonical_reflect_shape(module: &Module, shape: CastElem) -> Option<CastElem>
         CastElem::Named(handle) => {
             match module.cast_elem(handle) {
                 Some(leaf @ (CastElem::Prim(_) | CastElem::String | CastElem::Object | CastElem::Void)) => leaf,
+                // A closed generic type named only by an attribute has a reflection
+                // token even when no instruction needs an executable instance of it.
+                #[cfg(feature = "reflection")]
+                Some(CastElem::Named(leaf))
+                    if leaf == handle
+                        && lamella_token::Token(handle as u32).table() == crate::module::ATTRIBUTE_TYPE =>
+                {
+                    CastElem::Named(module.canonical_type_handle(handle).unwrap_or(handle))
+                }
                 _ => {
                     module.type_id_by_handle(handle)?;
                     CastElem::Named(module.canonical_type_handle(handle).unwrap_or(handle))
@@ -9450,11 +9870,15 @@ fn cannot_convert(vm: &Vm, module: &Module, value: &Value, declared: u64) -> Str
         Value::NativeInt(handle) => crate::interp::reflection_class_of(module, *handle as u64),
         _ => None,
     };
-    let name = |type_id: Option<TypeId>| type_id.and_then(|type_id| module.type_full_name(type_id)).unwrap_or("<unknown>");
+    let given = given.and_then(|type_id| module.type_full_name(type_id)).unwrap_or("<unknown>");
+    let array = match value {
+        Value::Object(reference) => array_type_handle(vm, *reference).and_then(|handle| type_handle_text(module, handle as i64)),
+        _ => None,
+    };
     alloc::format!(
         "Object of type '{}' cannot be converted to type '{}'.",
-        name(given),
-        name(module.type_id_by_handle(declared)),
+        array.as_deref().unwrap_or(given),
+        type_handle_text(module, declared as i64).as_deref().unwrap_or("<unknown>"),
     )
 }
 
@@ -9628,6 +10052,10 @@ pub fn activator_create_instance(
     let type_id = module
         .type_id_by_handle(handle)
         .ok_or(Trap::TypeMismatch(Opcode::Callvirt))?;
+    // The box of a nullable type without a value is a null reference.
+    if module.nullable_underlying(type_id).is_some() {
+        return Ok(Some(Value::Null));
+    }
     if module.type_is_value_type(type_id) {
         let zero = crate::interp::zero_of_type(module, Some(type_id), handle);
         return Ok(Some(Value::Object(vm.heap_mut().alloc_boxed(handle, zero))));
@@ -9722,7 +10150,7 @@ fn parameters_are(module: &Module, member: u64, types: &[u64]) -> bool {
     let parameters = module.method_params(member);
     parameters.len() == types.len()
         && parameters.iter().zip(types).all(|(parameter, &wanted)| match parameter.type_handle {
-            0 => module.type_id_by_handle(wanted).is_none(),
+            0 => module.type_id_by_handle(wanted).is_none() && !matches!(type_shape(module, wanted), Some(CastElem::Array(_))),
             handle => reflect_handles_equal(module, handle as i64, wanted as i64),
         })
 }
@@ -9802,55 +10230,79 @@ pub fn constructor_invoke(
     outcome.map(|_| Some(Value::Object(instance)))
 }
 
-/// Materializes a decoded custom-attribute argument ([`AttrValue`]) into a runtime [`Value`]:
-/// an integer at its width, a heap string, a `Type` handle (the asm-folded token in a native
-/// int, the representation `typeof` yields), or null. The float arms are present only with the
-/// `float` feature; an `R4`/`R8` argument on a no-float build materializes as null (no corpus
-/// uses one).
+/// Makes the next value of an attribute's record. A type is the same reference as `typeof` gives. A box or an array has
+/// the type that the loader recorded. A build without floating point has null for a floating-point number.
 ///
 /// # Errors
 ///
-/// Propagates the string-storage refusal for a `Str` argument: an attribute's string comes
+/// Propagates the string-storage refusal for a string: an attribute's string comes
 /// from metadata the program wrote, so on the well-formed UTF-8 tier it can name a code unit
 /// that tier cannot hold, exactly as a literal can.
-fn materialize_attr_value(vm: &mut Vm, module: &Module, value: &AttrValue) -> Result<Value, Trap> {
-    Ok(match value {
-        AttrValue::Int { value, wide } => {
-            if *wide {
-                Value::Int64(*value)
-            } else {
-                Value::Int32(*value as i32)
-            }
+fn attribute_value(vm: &mut Vm, module: &Module, words: &mut Words<'_>) -> Result<Value, Trap> {
+    use crate::module::attribute_value::{ARRAY, BOXED, DOUBLE, INT, LONG, SINGLE, TEXT, TYPE};
+    // Only a broken image has a record that ends in a value.
+    const BROKEN: Trap = Trap::TypeMismatch(Opcode::Newobj);
+    let head = words.word().ok_or(BROKEN)?;
+    let (kind, count) = (head & 0xFF, (head >> 8) as usize);
+    Ok(match kind {
+        INT => Value::Int32(words.word().ok_or(BROKEN)? as i32),
+        LONG => Value::Int64(words.long().ok_or(BROKEN)? as i64),
+        SINGLE => {
+            let _bits = words.word().ok_or(BROKEN)?;
+            #[cfg(feature = "float")]
+            let value = Value::Single(f32::from_bits(_bits));
+            #[cfg(not(feature = "float"))]
+            let value = Value::Null;
+            value
         }
-        #[cfg(feature = "float")]
-        AttrValue::R4(number) => Value::Single(*number),
-        #[cfg(feature = "float")]
-        AttrValue::R8(number) => Value::Float(*number),
-        #[cfg(not(feature = "float"))]
-        AttrValue::R4(_) | AttrValue::R8(_) => Value::Null,
-        AttrValue::Str(units) => Value::Object(string_ref(vm, units)?),
-        AttrValue::Type(handle) => type_reference(vm, module, *handle),
-        AttrValue::Array { element, elements } => {
+        DOUBLE => {
+            let _bits = words.long().ok_or(BROKEN)?;
+            #[cfg(feature = "float")]
+            let value = Value::Float(f64::from_bits(_bits));
+            #[cfg(not(feature = "float"))]
+            let value = Value::Null;
+            value
+        }
+        TEXT => {
+            let mut units = Vec::with_capacity(count + 1);
+            while units.len() < count {
+                let pair = words.word().ok_or(BROKEN)?;
+                units.push(pair as u16);
+                units.push((pair >> 16) as u16);
+            }
+            units.truncate(count);
+            Value::Object(string_ref(vm, &units)?)
+        }
+        TYPE => type_reference(vm, module, words.long().ok_or(BROKEN)?),
+        BOXED | ARRAY => {
+            let shape = words.long().ok_or(BROKEN)?;
+            let element = CastElem::from_frozen_record(shape as u32, (shape >> 32) as u32).ok_or(BROKEN)?;
+            let element_type = element_handle(module, &element).unwrap_or(0);
+            if kind == BOXED {
+                let value = attribute_value(vm, module, words)?;
+                return Ok(box_as_declared(vm, module, element_type, value));
+            }
             let packed = match element {
-                CastElem::Prim(prim) => Some(*prim),
-                CastElem::Named(handle) => module.enum_underlying_prim_by_handle(*handle),
+                CastElem::Prim(prim) => Some(prim),
+                CastElem::Named(handle) => module.enum_underlying_prim_by_handle(handle),
                 _ => None,
             }
             .and_then(CastPrim::prim_kind)
             .filter(|kind| kind.packable());
-            let whole = packed == Some(crate::object::PrimKind::I8);
-            let values: Vec<Value> = elements
-                .iter()
-                .map(|element| match element {
-                    AttrValue::Int { value, .. } if whole => Ok(Value::Int64(*value)),
-                    element => materialize_attr_value(vm, module, element),
-                })
-                .collect::<Result<Vec<Value>, Trap>>()?;
-            let element_type = element_handle(module, element).unwrap_or(0);
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(attribute_value(vm, module, words)?);
+            }
             Value::Object(match packed {
                 Some(kind) => {
-                    let array = vm.heap_mut().alloc_packed_array(kind, values.len(), element_type);
+                    let array = vm.heap_mut().alloc_packed_array(kind, count, element_type);
                     for (index, value) in values.into_iter().enumerate() {
+                        // The element type decides how wide a number is, not the record.
+                        let value = match value {
+                            Value::Int32(value) if kind == crate::object::PrimKind::I8 => Value::Int64(value.into()),
+                            Value::Int64(value) if kind != crate::object::PrimKind::I8 => Value::Int32(value as i32),
+                            value => value,
+                        };
                         vm.heap_mut().array_set(array, index, value);
                     }
                     array
@@ -9858,7 +10310,7 @@ fn materialize_attr_value(vm: &mut Vm, module: &Module, value: &AttrValue) -> Re
                 None => vm.heap_mut().alloc_typed_array(values, element_type),
             })
         }
-        AttrValue::Null => Value::Null,
+        _ => Value::Null,
     })
 }
 
@@ -9870,26 +10322,28 @@ fn materialize_attr_value(vm: &mut Vm, module: &Module, value: &AttrValue) -> Re
 fn instantiate_attribute(
     vm: &mut Vm,
     module: &Module,
-    attribute: &crate::module::LoadedAttribute,
+    attribute: AttributeRecord<'_>,
 ) -> Result<ObjectRef, Trap> {
     let defaults = module
         .type_field_defaults(attribute.type_id)
         .ok_or(Trap::NoSuchMethod(attribute.ctor))?;
     let instance = vm.heap_mut().alloc_instance(attribute.type_id, defaults);
-    let mut ctor_args = Vec::with_capacity(attribute.positional.len() + 1);
+    let mut arguments = attribute.arguments;
+    let positional = arguments.word().unwrap_or(0);
+    let mut ctor_args = Vec::with_capacity(positional as usize + 1);
     ctor_args.push(Value::Object(instance));
-    for argument in &attribute.positional {
-        ctor_args.push(materialize_attr_value(vm, module, argument)?);
+    for _ in 0..positional {
+        ctor_args.push(attribute_value(vm, module, &mut arguments)?);
     }
     run_nested(vm, module, attribute.ctor, ctor_args)?;
-    for (member, value) in &attribute.named {
-        let materialized = materialize_attr_value(vm, module, value)?;
-        match *member {
-            NamedMember::Field(slot) => {
-                vm.heap_mut().set_instance_field(instance, slot, materialized);
+    while let Some(member) = arguments.word() {
+        let value = attribute_value(vm, module, &mut arguments)?;
+        match member & 1 {
+            0 => {
+                vm.heap_mut().set_instance_field(instance, member >> 1, value);
             }
-            NamedMember::Property(setter) => {
-                run_nested(vm, module, setter, alloc::vec![Value::Object(instance), materialized])?;
+            _ => {
+                run_nested(vm, module, member >> 1, alloc::vec![Value::Object(instance), value])?;
             }
         }
     }
@@ -10097,8 +10551,8 @@ pub fn is_custom_attribute_defined(
 /// the chain: ECMA-335 6th ed IV.5.3, System.AttributeUsageAttribute.Inherited). With a `filter`,
 /// only those whose type the filter type is assignable from
 /// (`Type.IsAssignableFrom`: the filter itself, a class derived from it, or a type implementing it).
-fn selected_attributes(module: &Module, handle: u64, filter: Option<TypeId>, inherit: bool) -> Vec<&LoadedAttribute> {
-    let mut selected: Vec<&LoadedAttribute> = module.custom_attributes_of(handle).iter().collect();
+fn selected_attributes(module: &Module, handle: u64, filter: Option<TypeId>, inherit: bool) -> Vec<AttributeRecord<'_>> {
+    let mut selected: Vec<_> = module.custom_attributes_of(handle).collect();
     if inherit {
         for ancestor in attribute_ancestors(module, handle) {
             for attribute in module.custom_attributes_of(ancestor) {
@@ -10276,14 +10730,14 @@ fn method_handle_of(module: &Module, method: crate::module::MethodId) -> Option<
 fn attribute_instances(
     vm: &mut Vm,
     module: &Module,
-    attributes: &[&LoadedAttribute],
+    attributes: &[AttributeRecord<'_>],
     element_type: u64,
 ) -> Result<Option<Value>, Trap> {
     #[cfg(feature = "gc")]
     vm.suspend_collection();
     let mut elements: Vec<Value> = Vec::with_capacity(attributes.len());
     let mut outcome = Ok(());
-    for attribute in attributes {
+    for &attribute in attributes {
         match instantiate_attribute(vm, module, attribute) {
             Ok(instance) => elements.push(Value::Object(instance)),
             Err(trap) => {
@@ -10788,9 +11242,7 @@ fn store_value(
         return match value {
             Value::Null => Ok(Value::Null),
             value
-                if element == 0
-                    || is_object_handle(module, element)
-                    || crate::interp::cast_matches(module, asm, vm, &value, token) =>
+                if element == 0 || crate::interp::element_takes(module, vm, &value, element) =>
             {
                 Ok(value)
             }
@@ -10908,6 +11360,19 @@ pub fn array_create_instance(
     let length = usize::try_from(length).map_err(|_| Trap::TypeMismatch(Opcode::Call))?;
     crate::interp::check_alloc_budget(vm)?;
     let handle = handle as u64;
+    // An array or a pointer type can have no token of its own. An element of an array type starts as null, and one
+    // of a pointer type as the null pointer.
+    let zero = match type_shape(module, handle) {
+        Some(CastElem::Array(_) | CastElem::MdArray { .. }) => Some(Value::Null),
+        Some(CastElem::Pointer(_)) => Some(Value::NativeInt(0)),
+        _ => None,
+    };
+    if let Some(zero) = zero {
+        vector_type(handle).ok_or(Trap::OutOfMemory)?;
+        let object = vm.heap_mut().try_alloc_array_of(&zero, length, handle, None)
+            .ok_or(Trap::OutOfMemory)?;
+        return Ok(Some(Value::Object(object)));
+    }
     let asm = (handle >> 32) as u8;
     let token = lamella_token::Token(handle as u32);
     let Some(object) = crate::interp::alloc_array_of_element(vm, module, asm, token, length) else {
@@ -11068,6 +11533,16 @@ fn decimal_trap(fault: lamella_decimal::Fault) -> Trap {
     }
 }
 
+/// ECMA-334, second edition, 11.1.6, The decimal type. Clear the sign and
+/// scale of an arithmetic zero after rounding. Conversions keep their own rules.
+fn decimal_result(_module: &Module, words: [u32; 4]) -> Option<Value> {
+    #[cfg(feature = "csharp-1-and-2-rules")]
+    if words[..3] == [0, 0, 0] && _module.uses_csharp_1_library() {
+        return Some(decimal_ops::encode([0; 4]));
+    }
+    Some(decimal_ops::encode(words))
+}
+
 /// `System.Decimal::DecAdd(lo1,mid1,hi1,flags1, lo2,mid2,hi2,flags2)`: the exact sum, returned
 /// as the four `Decimal` words (`Value::Struct`). Backs the managed `op_Addition`. See
 /// [`decimal_ops`] for the algorithm.
@@ -11077,12 +11552,12 @@ fn decimal_trap(fault: lamella_decimal::Fault) -> Trap {
 /// sum is outside the `Decimal` range.
 pub fn decimal_add(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let (a, b) = decimal_ops::two(args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
     lamella_decimal::add(a, b)
-        .map(|words| Some(decimal_ops::encode(words)))
+        .map(|words| decimal_result(module, words))
         .map_err(decimal_trap)
 }
 
@@ -11092,12 +11567,12 @@ pub fn decimal_add(
 /// [`Trap::TypeMismatch`] for non-`Int32` arguments; [`Trap::Overflow`] on range overflow.
 pub fn decimal_subtract(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let (a, b) = decimal_ops::two(args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
     lamella_decimal::subtract(a, b)
-        .map(|words| Some(decimal_ops::encode(words)))
+        .map(|words| decimal_result(module, words))
         .map_err(decimal_trap)
 }
 
@@ -11107,12 +11582,12 @@ pub fn decimal_subtract(
 /// [`Trap::TypeMismatch`] for non-`Int32` arguments; [`Trap::Overflow`] on range overflow.
 pub fn decimal_multiply(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let (a, b) = decimal_ops::two(args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
     lamella_decimal::multiply(a, b)
-        .map(|words| Some(decimal_ops::encode(words)))
+        .map(|words| decimal_result(module, words))
         .map_err(decimal_trap)
 }
 
@@ -11123,12 +11598,12 @@ pub fn decimal_multiply(
 /// zero; [`Trap::Overflow`] on range overflow.
 pub fn decimal_divide(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let (a, b) = decimal_ops::two(args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
     lamella_decimal::divide(a, b)
-        .map(|words| Some(decimal_ops::encode(words)))
+        .map(|words| decimal_result(module, words))
         .map_err(decimal_trap)
 }
 
@@ -11139,12 +11614,12 @@ pub fn decimal_divide(
 /// [`Trap::Overflow`] on range overflow.
 pub fn decimal_remainder(
     _vm: &mut Vm,
-    _module: &Module,
+    module: &Module,
     args: &[Value],
 ) -> Result<Option<Value>, Trap> {
     let (a, b) = decimal_ops::two(args).ok_or(Trap::TypeMismatch(Opcode::Call))?;
     lamella_decimal::remainder(a, b)
-        .map(|words| Some(decimal_ops::encode(words)))
+        .map(|words| decimal_result(module, words))
         .map_err(decimal_trap)
 }
 
@@ -11574,10 +12049,7 @@ mod tests {
         assert!(!ask(&mut vm, 3, Some(1)));
     }
 
-    /// The three members that answer from the runtime's TYPE MODEL rather than from metadata: a
-    /// `Type` here is a `TypeDef` handle, and an array/pointer/byref type is a `TypeSpec`. They are
-    /// asserted together with `type_is_array`, which has always answered this way, because the
-    /// three of them are one claim and the day it stops being true they must move together.
+    /// A type definition has neither an array nor a pointer signature.
     #[test]
     fn the_type_model_answers_array_and_pointer_shapes_consistently() {
         let mut module = Module::new();
@@ -11601,6 +12073,115 @@ mod tests {
             Ok(Some(Value::Null)),
             "so GetElementType takes Partition IV's `otherwise, returns null` arm"
         );
+    }
+
+    #[test]
+    fn array_type_references_keep_the_declared_element_without_a_matching_type_spec() {
+        let mut module = Module::new();
+        let class = module.add_type(vec![]);
+        let def = Token::new(0x02, 1);
+        let alias = Token::new(0x01, 7);
+        let ctor = Token::new(0x0a, 3);
+        let nested = Token::new(0x1b, 4);
+        let element = crate::asm_key(1, alias.0);
+        module.bind_type_token(0, def, class);
+        module.bind_type_token(1, alias, class);
+        module.bind_cast_elem(1, alias, CastElem::Named(element));
+        let vector = CastElem::Array(Box::new(CastElem::Named(element)));
+        module.bind_cast_elem(1, nested, CastElem::Array(Box::new(vector.clone())));
+        module.bind_cast_elem(1, ctor, CastElem::MdArray { element: Box::new(vector), rank: 3 });
+        let int = module.add_type(vec![]);
+        let int_def = Token::new(0x02, 2);
+        module.bind_type_token(0, int_def, int);
+        module.bind_type_full_name(int, "System.Int32".into());
+        let ints = Token::new(0x1b, 5);
+        module.bind_cast_elem(1, ints, CastElem::Array(Box::new(CastElem::Prim(CastPrim::I4))));
+
+        for frozen in [false, true] {
+            if frozen { module.freeze(); }
+            for object_first in [false, true] {
+                let mut vm = Vm::new();
+                let array = Value::Object(vm.heap_mut().alloc_typed_array(vec![], element));
+                let grid = Value::Object(vm.heap_mut().alloc_md_array_typed(vec![1, 0, 1], crate::asm_key(1, ctor.0)));
+                let outer = type_reference(&mut vm, &module, crate::asm_key(1, nested.0));
+                let grid_type = object_get_type(&mut vm, &module, &[grid]).unwrap().unwrap();
+                assert_eq!(type_get_array_rank(&mut vm, &module, core::slice::from_ref(&grid_type)), Ok(Some(Value::Int32(3))));
+                let ints = Value::NativeInt(crate::asm_key(1, ints.0) as i64);
+                assert_eq!(type_get_element_type(&mut vm, &module, &[ints]), Ok(Some(Value::NativeInt(int_def.0.into()))));
+                let from_array = |vm: &mut Vm| object_get_type(vm, &module, core::slice::from_ref(&array));
+                let from_nested = |vm: &mut Vm| type_get_element_type(vm, &module, core::slice::from_ref(&outer));
+                let (first, second) = if object_first {
+                    (from_array(&mut vm), from_nested(&mut vm))
+                } else {
+                    (from_nested(&mut vm), from_array(&mut vm))
+                };
+                let vector = first.unwrap().unwrap();
+                assert_eq!(second, Ok(Some(vector.clone())));
+                assert_eq!(type_get_element_type(&mut vm, &module, &[grid_type]), Ok(Some(vector.clone())));
+                assert_eq!(type_is_array(&mut vm, &module, core::slice::from_ref(&vector)), Ok(Some(Value::Int32(1))));
+                assert_eq!(type_get_array_rank(&mut vm, &module, core::slice::from_ref(&vector)), Ok(Some(Value::Int32(1))));
+                let jagged = array_create_instance(&mut vm, &module, &[vector.clone(), Value::Int32(2)]).unwrap().unwrap();
+                assert_eq!(object_get_type(&mut vm, &module, &[jagged]), Ok(Some(outer)));
+                assert_eq!(type_get_element_type(&mut vm, &module, &[vector]), Ok(Some(Value::NativeInt(def.0.into()))));
+            }
+        }
+    }
+
+    #[test]
+    fn an_array_of_pointers_is_an_array_of_the_same_pointers_alone() {
+        let mut module = Module::new();
+        let vector = |element| CastElem::Array(Box::new(element));
+        let pointer = |element| CastElem::Pointer(Box::new(element));
+        let shapes = [
+            vector(pointer(CastElem::Prim(CastPrim::I4))),
+            vector(pointer(CastElem::Prim(CastPrim::U4))),
+            vector(pointer(CastElem::Void)),
+            vector(CastElem::Prim(CastPrim::I)),
+            vector(CastElem::Object),
+        ];
+        for (row, shape) in shapes.iter().enumerate() {
+            module.bind_cast_elem(1, Token::new(0x1b, row as u32 + 1), shape.clone());
+        }
+        let handle = |row: usize| Value::NativeInt(crate::asm_key(1, Token::new(0x1b, row as u32 + 1).0) as i64);
+        let mut vm = Vm::new();
+        for from in 0..shapes.len() {
+            for to in 0..shapes.len() {
+                let same = Ok(Some(Value::Int32(i32::from(from == to))));
+                assert_eq!(type_is_assignable_from(&mut vm, &module, &[handle(to), handle(from)]), same, "{from} to {to}");
+            }
+        }
+        // The element type of `int*[]` has no token. An array of it holds null pointers, and its type is `int*[]` again.
+        let element = type_get_element_type(&mut vm, &module, &[handle(0)]).unwrap().unwrap();
+        let Some(Value::Object(array)) = array_create_instance(&mut vm, &module, &[element, Value::Int32(2)]).unwrap() else {
+            panic!("no array");
+        };
+        assert_eq!(vm.heap().array_get(array, 1), Some(Value::NativeInt(0)));
+        let of_the_array = object_get_type(&mut vm, &module, &[Value::Object(array)]).unwrap().unwrap();
+        assert_eq!(reflect_handle_equals(&mut vm, &module, &[of_the_array, handle(0)]), Ok(Some(Value::Int32(1))));
+    }
+
+    #[test]
+    fn pointer_arrays_keep_their_outer_type_before_and_after_freezing() {
+        let mut module = Module::new();
+        let pointer = CastElem::Pointer(Box::new(CastElem::Prim(CastPrim::I4)));
+        let spec = |row| Token::new(0x1b, row);
+        module.bind_cast_elem(1, spec(1), pointer.clone());
+        module.bind_cast_elem(1, spec(2), CastElem::Array(Box::new(pointer.clone())));
+        module.bind_cast_elem(1, spec(3), CastElem::MdArray { element: Box::new(pointer), rank: 2 });
+        module.bind_cast_elem(2, spec(2), CastElem::Pointer(Box::new(CastElem::Void)));
+
+        let check = |module: &Module| {
+            let mut vm = Vm::new();
+            for (assembly, row, array, pointer) in [(1, 1, 0, 1), (1, 2, 1, 0), (1, 3, 1, 0), (2, 2, 0, 1)] {
+                let handle = crate::module::asm_key(assembly, spec(row).0);
+                let args = [type_reference(&mut vm, module, handle)];
+                assert_eq!(type_is_array(&mut vm, module, &args), Ok(Some(Value::Int32(array))));
+                assert_eq!(type_is_pointer(&mut vm, module, &args), Ok(Some(Value::Int32(pointer))));
+            }
+        };
+        check(&module);
+        module.freeze();
+        check(&module);
     }
 
     /// .NET notation anchors for the default (no-format) float rendering: fixed-point
@@ -11971,6 +12552,33 @@ mod tests {
         args
     }
 
+    #[cfg(feature = "csharp-1-and-2-rules")]
+    #[test]
+    fn csharp_1_and_2_decimal_zero_loses_its_sign_and_scale_only_in_the_second_edition() {
+        let mut module = Module::new();
+        let mut vm = Vm::new();
+        let unit = (120, 2, false);
+        let negative = (120, 2, true);
+        let zero = (0, 0, false);
+        let difference = two_args(unit, unit);
+        let before = decimal_subtract(&mut vm, &module, &difference).unwrap().unwrap();
+        assert_eq!(dec_parts(&before), (0, 2, false));
+
+        module.set_csharp_1_and_2_rules(0, true);
+        for (operation, left, right) in [
+            (decimal_add as crate::module::IntrinsicFn, unit, negative),
+            (decimal_subtract, unit, unit),
+            (decimal_multiply, negative, zero),
+            (decimal_divide, zero, negative),
+            (decimal_remainder, negative, unit),
+        ] {
+            let result = operation(&mut vm, &module, &two_args(left, right)).unwrap().unwrap();
+            assert_eq!(dec_parts(&result), zero);
+        }
+        let sum = decimal_add(&mut vm, &module, &two_args(unit, unit)).unwrap().unwrap();
+        assert_eq!(dec_parts(&sum), (240, 2, false));
+    }
+
     #[test]
     fn decimal_add_aligns_scales_exactly() {
         let mut vm = Vm::new();
@@ -12204,20 +12812,8 @@ pub fn object_get_hash_code(
     Ok(Some(Value::Int32(hash)))
 }
 
-/// `System.ValueType.GetHashCode()`: the FIELD-WISE hash every struct and enum inherits.
-///
-/// # It has to agree with `ValueType.Equals`, not with `Object`'s
-///
-/// [`value_type_equals`] answers true for two boxes of the same value type carrying equal fields,
-/// so the hash has to be equal for exactly those. An identity hash here would break the contract
-/// outright: two separately boxed copies of one enum constant are two allocations, so a `Hashtable`
-/// keyed by an enum would stop reading back what it just wrote. That is the same defect
-/// [`value_type_equals`] exists to fix, one method along -- and it is why `Object`'s identity hash
-/// could not simply be inherited here.
-///
-/// The walk mirrors [`struct_fields_equal`] case for case: a nested value type recurses, a field
-/// holding a string contributes its CHARACTERS (what that field's own `String.GetHashCode` would),
-/// any other reference contributes its identity hash, and the rest hash by representation.
+/// Hashes the fields compared by [`value_type_equals`]. The loader selects the managed
+/// hash method for a structure that needs to call a field's virtual hash method.
 pub fn value_type_get_hash_code(
     vm: &mut Vm,
     _module: &Module,

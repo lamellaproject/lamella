@@ -14,11 +14,19 @@ namespace System
             return false;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(int obj) { return this == obj; }
+#else
+        private bool Equals(int obj) { return this == obj; }
+#endif
 
         public override int GetHashCode() { return this; }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(int value)
+#else
+        private int CompareTo(int value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;

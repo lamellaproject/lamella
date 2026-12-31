@@ -18,7 +18,11 @@ namespace System.Net
 
         private const int MaxAddresses = 8;
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public static IPAddress[] GetHostAddresses(string hostNameOrAddress)
+#else
+        private static IPAddress[] GetHostAddresses(string hostNameOrAddress)
+#endif
         {
             if ((object)hostNameOrAddress == null) throw new ArgumentNullException("hostNameOrAddress");
             IPAddress[] addresses = TryGetHostAddresses(hostNameOrAddress);
@@ -51,7 +55,11 @@ namespace System.Net
             return result;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public static IPHostEntry GetHostEntry(string hostNameOrAddress)
+#else
+        private static IPHostEntry GetHostEntry(string hostNameOrAddress)
+#endif
         {
             IPAddress[] addresses = GetHostAddresses(hostNameOrAddress);
             IPHostEntry entry = new IPHostEntry();

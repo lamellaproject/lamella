@@ -457,10 +457,12 @@ namespace System
             return new String(str.ToCharArray(), 0, str.Length);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Contains(string value)
         {
             return IndexOf(value) >= 0;
         }
+#endif
 
         public string[] Split(params char[] separator)
         {
@@ -987,12 +989,14 @@ namespace System
             return result.ToString();
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public string Remove(int startIndex)
         {
             int n = this.Length;
             if (startIndex < 0 || startIndex > n) throw new ArgumentOutOfRangeException("startIndex");
             return this.Substring(0, startIndex);
         }
+#endif
 
         public string Remove(int startIndex, int count)
         {

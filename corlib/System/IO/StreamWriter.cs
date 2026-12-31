@@ -71,7 +71,7 @@ namespace System.IO
             _charPos = 0;
             _holdingHigh = false;
             _preamble = stream.CanSeek && stream.Position > 0 ? null : StreamReader.PreambleOf(encoding);
-            _newLine = "\r\n";
+            _newLine = Environment.NewLine;
             _autoFlush = false;
             _isOpen = true;
         }
@@ -162,12 +162,11 @@ namespace System.IO
             get { return _encoding; }
         }
 
-        /// <summary>Gets or sets the text WriteLine writes after a line: "\r\n" for a new writer. Null
-        /// sets "\r\n".</summary>
+        /// <summary>The terminator appended by WriteLine. Assigning null restores Environment.NewLine.</summary>
         public override string NewLine
         {
             get { return _newLine; }
-            set { _newLine = (object)value == null ? "\r\n" : value; }
+            set { _newLine = (object)value == null ? Environment.NewLine : value; }
         }
 
         /// <summary>Gets or sets whether every write hands its text to the stream and flushes the

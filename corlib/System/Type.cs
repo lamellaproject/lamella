@@ -16,6 +16,12 @@ namespace System
 
         public abstract System.Reflection.Module Module { get; }
 
+        // ECMA-335, sixth edition, IV.5.3, System.Type.HasElementType.
+        public bool HasElementType
+        {
+            get { return IsArray || IsPointer; }
+        }
+
         public bool IsAbstract
         {
             [Lamella.Runtime.RuntimeProvided] get { return false; }
@@ -164,7 +170,6 @@ namespace System
 #endif
 
 
-
         public bool IsPointer
         {
             [Lamella.Runtime.RuntimeProvided] get { return false; }
@@ -232,6 +237,7 @@ namespace System
             get { return false; }
         }
 
+        // Arrays and pointers inherit this answer from their element type.
         public virtual bool ContainsGenericParameters
         {
             get
@@ -265,8 +271,10 @@ namespace System
         [Lamella.Runtime.RuntimeProvided] public static Type GetTypeFromHandle(RuntimeTypeHandle handle) { return null; }
 
         [Lamella.Runtime.RuntimeProvided] internal static bool HandleEquals(Type left, Type right) { return false; }
+#if LAMELLA_SURFACE_NETFX_4_0
         public static bool operator ==(Type left, Type right) { return HandleEquals(left, right); }
 
         public static bool operator !=(Type left, Type right) { return !HandleEquals(left, right); }
+#endif
     }
 }

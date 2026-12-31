@@ -97,6 +97,9 @@ pub struct Vm {
     /// Whether the cap clipped a write since last taken ([`Vm::take_output_clipped`]).
     output_clipped: bool,
     output: Vec<u16>,
+    /// Reports for the host's error stream. Each trap owns its exception details.
+    #[cfg(all(feature = "bcl", feature = "exceptions", feature = "csharp-1-and-2-rules"))]
+    worker_exceptions: Vec<Trap>,
     /// The DEBUG channel -- the bytes `System.Diagnostics.Debug`'s `DefaultTraceListener`
     /// emits, kept separate from `output` (the Console). Conceptually the developer's debug
     /// sink: a host renders it to STDERR, distinct from Console.Out's STDOUT, so a bare
@@ -259,9 +262,9 @@ pub struct Vm {
     next_thread_id: u32,
     /// The id of the green thread currently running (for `Thread.CurrentThread`).
     current_thread_id: u32,
-    /// The number of LIVE (not-yet-finished) green threads, maintained by the scheduler: a thread's turn
-    /// ends with its quantum only while another thread is live.
-    live_thread_count: u32,
+    /// Whether the running thread returns to the scheduler at the end of its quantum: where another thread is live, or
+    /// where the scheduler looks at the time of a destructor at the end of the program.
+    yield_after_quantum: bool,
     /// The per-object `Monitor` lock table: each entered lock object, keyed by its heap index, maps
     /// to its [`LockState`] -- the owning thread, the recursion depth, and the FIFO queue of threads
     /// blocked waiting to acquire it. A held lock now spans scheduler switches (the holder can be
@@ -302,6 +305,10 @@ pub struct Vm {
     /// authenticated protocol tier (NTS). `None` until the embedder installs one; the AEAD
     /// intrinsics then report failure rather than encrypt with nothing.
     aead_backend: Option<alloc::boxed::Box<dyn crate::aead::AeadBackend>>,
+    #[cfg(feature = "host-environment")]
+    environment: Option<alloc::boxed::Box<dyn crate::environment::EnvironmentBackend>>,
+    #[cfg(feature = "host-environment")]
+    pub(crate) console_new_line: Option<Vec<u16>>,
     /// The file-system mount table ([`crate::mount::MountTable`]) -- the runtime VFS the `System.IO`
     /// intrinsics route through. Empty until a backend is mounted (a device with no file system
     /// mounts none): every managed file operation then reports [`crate::fs::FsError::Io`] and the
@@ -316,6 +323,11 @@ pub struct Vm {
     /// `Main(string[] args)` as its array. Empty unless the embedder sets them, so such a `Main`
     /// gets an empty array, as .NET gives a program started with no arguments.
     program_args: alloc::vec::Vec<alloc::string::String>,
+    #[cfg(feature = "host-environment")]
+    program_path: Option<String>,
+    // Main and Environment share strings but never the array that holds them.
+    #[cfg(feature = "host-environment")]
+    command_line_args: Vec<Value>,
     /// The embedder's on-demand mount-backend provider ([`crate::mount::StorageProvider`]) -- the FAT
     /// / SD / RAM constructor the managed `Storage.Mount*` routes through. `None` until installed; the
     /// mount calls then report NotSupported.
@@ -594,6 +606,13 @@ impl Vm {
         Ok(())
     }
 
+    /// Takes `object` off the destructors that wait for their turn, for `GC.SuppressFinalize`. The one that runs is no
+    /// longer among them.
+    #[cfg(feature = "finalizers")]
+    pub(crate) fn cancel_pending_finalizer(&mut self, object: ObjectRef) {
+        self.pending_finalizers.retain(|&pending| pending != object);
+    }
+
     #[cfg(feature = "finalizers")]
     fn next_finalizer(&mut self, module: &Module) -> Option<Session> {
         while let Some(object) = self.pending_finalizers.pop_front() {
@@ -636,16 +655,6 @@ impl Vm {
 
     fn has_thread_op(&self) -> bool {
         self.thread_op.is_some()
-    }
-
-    /// The scheduler maintains the LIVE green-thread count, which tells a thread at the end of its quantum
-    /// whether there is another one to switch to.
-    fn set_live_thread_count(&mut self, count: u32) {
-        self.live_thread_count = count;
-    }
-
-    fn live_thread_count(&self) -> u32 {
-        self.live_thread_count
     }
 
     /// Interns a resolved Type reference while retaining a real handle for metadata lookup.
@@ -1019,6 +1028,29 @@ impl Vm {
         self.aead_backend.as_deref_mut()
     }
 
+    /// Gives this machine the embedder's process environment.
+    #[cfg(feature = "host-environment")]
+    pub fn set_environment_backend(
+        &mut self,
+        backend: alloc::boxed::Box<dyn crate::environment::EnvironmentBackend>,
+    ) {
+        self.environment = Some(backend);
+    }
+
+    /// A machine without a provider has no environment variables. Builds without
+    /// the `host-environment` feature reserve no space for the provider.
+    #[must_use]
+    pub fn environment_backend(&self) -> Option<&dyn crate::environment::EnvironmentBackend> {
+        #[cfg(feature = "host-environment")]
+        {
+            self.environment.as_deref()
+        }
+        #[cfg(not(feature = "host-environment"))]
+        {
+            None
+        }
+    }
+
     /// Mounts the embedder's file-system backend ([`crate::fs::FsBackend`]) at the ROOT (`/`) -- the
     /// single-file-system case (the host with `std::fs`; a device with a FAT-over-SD driver; tests
     /// with the in-memory tree). Behavior is identical to holding one backend; [`Vm::mount`] adds
@@ -1081,6 +1113,54 @@ impl Vm {
     /// follows `--` on a `dotnet run` or `lamella run` command line.
     pub fn set_program_args(&mut self, args: alloc::vec::Vec<alloc::string::String>) {
         self.program_args = args;
+        #[cfg(feature = "host-environment")]
+        self.command_line_args.clear();
+    }
+
+    /// The path of the program being interpreted, separate from the arguments to Main.
+    #[cfg(feature = "host-environment")]
+    pub fn set_program_path(&mut self, path: String) {
+        self.program_path = Some(path);
+        self.command_line_args.clear();
+    }
+
+    /// An in-memory program without a path uses its assembly name.
+    #[cfg(feature = "host-environment")]
+    fn program_path<'a>(&'a self, module: &'a Module) -> &'a str {
+        self.program_path.as_deref().unwrap_or_else(|| {
+            let name = module.entry_assembly().and_then(|id| module.assembly_name(id)).unwrap_or("");
+            name.split_once(',').map_or(name, |(simple, _)| simple)
+        })
+    }
+
+    #[cfg(feature = "host-environment")]
+    pub(crate) fn command_line(&self, module: &Module) -> String {
+        crate::environment::command_line(self.program_path(module), &self.program_args, cfg!(windows))
+    }
+
+    #[cfg(feature = "host-environment")]
+    pub(crate) fn command_line_array(&mut self, module: &Module, include_path: bool) -> Result<ObjectRef, Trap> {
+        if self.command_line_args.is_empty() {
+            let path = self.program_path(module).to_string();
+            let mut values = Vec::new();
+            values.try_reserve_exact(self.program_args.len() + 1).map_err(|_| Trap::OutOfMemory)?;
+            for arg in core::iter::once(&path).chain(&self.program_args) {
+                let text = self.heap.try_alloc_text(arg).ok_or(Trap::OutOfMemory)?;
+                values.push(Value::Object(text));
+            }
+            self.command_line_args = values;
+        }
+        let start = usize::from(!include_path);
+        let args = &self.command_line_args[start..];
+        let mut elements = Vec::new();
+        elements.try_reserve_exact(args.len()).map_err(|_| Trap::OutOfMemory)?;
+        elements.extend_from_slice(args);
+        // A store through object[] still checks the element type of the original string[].
+        let string = module.intrinsic_type_id(crate::module::IntrinsicType::String)
+            .and_then(|id| module.type_handle_of(id))
+            .unwrap_or(0);
+        self.heap.object_room().ok_or(Trap::OutOfMemory)?;
+        Ok(self.heap.alloc_typed_array(elements, string))
     }
 
     /// The program's own arguments ([`Vm::set_program_args`]).
@@ -1488,6 +1568,16 @@ impl Vm {
     #[must_use]
     pub fn output(&self) -> &[u16] {
         &self.output
+    }
+
+    /// Drains the unhandled exceptions that ended individual workers under the
+    /// C# 1 library. A trap that ends the program is returned by the run itself.
+    /// The host can report both on the same error stream.
+    pub fn take_worker_exceptions(&mut self) -> impl Iterator<Item = Trap> + use<> {
+        #[cfg(all(feature = "bcl", feature = "exceptions", feature = "csharp-1-and-2-rules"))]
+        return core::mem::take(&mut self.worker_exceptions).into_iter();
+        #[cfg(not(all(feature = "bcl", feature = "exceptions", feature = "csharp-1-and-2-rules")))]
+        core::iter::empty()
     }
 
     /// Forgets the first `units` UTF-16 units of the console output, which the embedder has
@@ -2791,6 +2881,9 @@ enum ThreadOp {
     Spawn { id: u32, invocations: Vec<Invocation>, background: bool, owner: Option<ObjectRef> },
     /// Cooperatively yield the running thread.
     Yield,
+    /// The thread whose slot is `worker` has its next turn: it is ready to run callbacks of a task that this one completed.
+    #[cfg(feature = "bcl")]
+    CallbacksTakenOver { worker: usize },
     /// A collection can interrupt the dispatcher while it updates the queue.
     #[cfg(feature = "finalizers")]
     Finalizers,
@@ -2934,6 +3027,9 @@ struct ThreadSlot {
     id: u32,
     /// A task dispatcher can run another batch once the current one has returned.
     task_worker: bool,
+    /// Whether the callbacks of that batch come behind the first one of their task. They run on a background thread, as those
+    /// that the thread pool of .NET runs, and not for the thread that completed the task.
+    pooled: bool,
     /// The managed Thread object supplied by Start or by the first pin callback that asks for it.
     owner: Option<ObjectRef>,
     session: Session,
@@ -2954,17 +3050,25 @@ struct ThreadSlot {
 }
 
 impl ThreadSlot {
+    /// Whether this slot belongs to a thread created by `Thread.Start`.
+    fn started_by_program(&self, vm: &Vm) -> bool {
+        self.id != 0 && !self.task_worker && !vm.is_runtime_thread(self.id)
+    }
+
     /// Whether it is a background thread now. `Thread.IsBackground` can change while a thread runs (ECMA-335 6th ed
     /// IV.5.3), so its `Thread` object is asked. What it started as stands where it has no such object, or where the
     /// class library or the image is older than the record of that field.
     ///
-    /// A thread for the callbacks of tasks also runs for as long as the thread that completed them is waited for.
+    /// A thread for the callbacks of tasks also runs for as long as the thread that completed them is waited for. If they come
+    /// behind the first one of their task, the program waits for it until it waits itself, and not longer. So short ones end
+    /// also where `Main` returns behind the completion, and one that sleeps in a loop does not hold the program.
     fn is_background(&self, module: &Module, heap: &Heap) -> bool {
         let now = self
             .owner
             .zip(module.thread_background_slot())
             .and_then(|(thread, slot)| heap.instance_field(thread, slot));
         match now {
+            _ if self.pooled && self.state == ThreadState::Ready => false,
             Some(Value::Int32(flag)) if self.task_worker => self.background && flag != 0,
             Some(Value::Int32(flag)) => flag != 0,
             _ => self.background,
@@ -2989,7 +3093,7 @@ fn add_callback_thread(slots: &mut Vec<ThreadSlot>, id: u32, extra: usize) -> bo
         return false;
     }
     slots.push(ThreadSlot {
-        id, task_worker: false, owner: None, session, state: ThreadState::Done, timed_out: false, result: None, background: true,
+        id, task_worker: false, pooled: false, owner: None, session, state: ThreadState::Done, timed_out: false, result: None, background: true,
     });
     true
 }
@@ -3312,8 +3416,15 @@ pub fn wall_clock_source(module: &Module, vm: &mut Vm) -> Option<i32> {
 /// members are specified in its CLILibraryTypes.xml): a started thread becomes ready to run, and
 /// `Sleep` and `Join` block the calling thread. `Thread.Yield` is .NET's, outside that library.
 ///
+/// An exception that escapes a `ThreadStart` delegate ends the worker. Its effect on other
+/// threads is implementation-defined (ECMA-334, second edition, 15.9.5, The throw statement).
+/// With the C# 1 library and the `csharp-1-and-2-rules` feature, other threads continue and
+/// `Join` returns. In this case a console host can report the exception through
+/// [`Vm::take_worker_exceptions`]. In all other cases the exception ends the program.
+/// An exception escaping `Main` always ends the program.
+///
 /// # Errors
-/// Propagates a [`Trap`] from any thread's execution, and returns [`Trap::StaticCtorsNotRun`] for
+/// Returns the [`Trap`] that ends the program, or [`Trap::StaticCtorsNotRun`] for
 /// an image whose static constructors run before its entry point when [`boot_baked`] has not run
 /// them. When a type's initializer may run is ECMA-335 6th ed I.8.9.5.
 pub fn run(
@@ -3368,6 +3479,10 @@ pub fn entry_args(module: &Module, vm: &mut Vm, entry: MethodId) -> Vec<Value> {
     if module.method_arg_count(entry).unwrap_or(0) == 0 {
         return Vec::new();
     }
+    #[cfg(feature = "host-environment")]
+    if vm.environment_backend().is_some() && let Ok(arguments) = vm.command_line_array(module, false) {
+        return alloc::vec![Value::Object(arguments)];
+    }
     let program_args = vm.program_args.clone();
     let elements = program_args
         .iter()
@@ -3388,7 +3503,7 @@ pub fn entry_args(module: &Module, vm: &mut Vm, entry: MethodId) -> Vec<Value> {
 /// had nothing to put on it: the output existed, the poll happened, and the two could not meet.
 ///
 /// # Errors
-/// Propagates a [`Trap`] from any thread's execution.
+/// Returns the same traps as [`run`].
 pub fn run_serviced(
     module: &Module,
     vm: &mut Vm,
@@ -3429,9 +3544,11 @@ pub enum Ran {
 /// has sent ([`Vm::discard_output`]) -- the one thing that keeps a program that prints for as long as
 /// it runs from holding a copy of everything it printed. It runs between instructions, where no
 /// session is part-way through one.
+/// A worker exception that leaves the program running also invokes the service, so
+/// it can deliver [`Vm::take_worker_exceptions`] before another thread resumes.
 ///
 /// # Errors
-/// Propagates a [`Trap`] from any thread's execution.
+/// Returns the same traps as [`run`].
 pub fn run_interruptible(
     module: &Module,
     vm: &mut Vm,
@@ -3447,9 +3564,9 @@ pub fn run_interruptible(
         return Err(Trap::StaticCtorsNotRun);
     }
     let mut threads = Threads::new(module, entry, args)?;
-    let turn = (vm.current_thread_id, vm.live_thread_count);
+    let turn = (vm.current_thread_id, vm.yield_after_quantum);
     let ran = threads.schedule::<false>(module, vm, service, &mut Watching::default());
-    (vm.current_thread_id, vm.live_thread_count) = turn;
+    (vm.current_thread_id, vm.yield_after_quantum) = turn;
     ran
 }
 
@@ -3460,6 +3577,48 @@ fn run_alone(module: &Module, vm: &mut Vm, method: MethodId, args: Vec<Value>) -
     let outcome = run(module, vm, method, args);
     vm.pin_events = source;
     outcome
+}
+
+/// The destructors at the end of a program for C# 1 or 2 (ECMA-334, second and fourth editions, 10.2, Application
+/// termination). A debugger can look at the program between them.
+#[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+enum ExitFinalizers {
+    /// The program's class library is not one of those, or the run is not the program's.
+    Off,
+    /// They run once the last foreground thread has ended.
+    Requested,
+    /// They run one after the other on the thread `worker`, and the other threads stand still.
+    Running { worker: u32, limit: ExitLimit },
+}
+
+/// How long the destructors at the end of a program may still take, so that one that never ends does not hold the program.
+/// As on .NET Framework, each of them has two seconds, and all of them together have forty.
+///
+/// Where a destructor waits, the machine's clock says for how long. Where it computes, each of its turns counts the same,
+/// however long it took: a machine that other programs keep busy cuts no destructor off, and one without a clock still
+/// ends a loop.
+#[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+struct ExitLimit {
+    /// The microseconds that are left to the one that runs.
+    one: u64,
+    /// Those that are left to all of them.
+    all: u64,
+}
+
+#[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+impl ExitLimit {
+    const ONE: u64 = 2_000_000;
+    const ALL: u64 = 40_000_000;
+    const TURN: u64 = 16;
+
+    fn spend(&mut self, micros: u64) {
+        self.one = self.one.saturating_sub(micros);
+        self.all = self.all.saturating_sub(micros);
+    }
+
+    fn left(&self) -> u64 {
+        self.one.min(self.all)
+    }
 }
 
 /// The program's threads under the cooperative scheduler, kept between calls: what
@@ -3476,6 +3635,8 @@ fn run_alone(module: &Module, vm: &mut Vm, method: MethodId, args: Vec<Value>) -
 /// A debug run stops a thread part-way through its turn and, when called again, goes on with that
 /// same turn, so a program's threads interleave under the debugger exactly as they do without it.
 pub struct Threads {
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    exit_finalizers: ExitFinalizers,
     slots: Vec<ThreadSlot>,
     /// Where the scheduler looks for the next runnable thread: the one taking a turn, while it does.
     cursor: usize,
@@ -3545,15 +3706,23 @@ impl Threads {
     pub fn new(module: &Module, entry: MethodId, args: Vec<Value>) -> Result<Threads, Trap> {
         let mut session = Session::new(module, entry, args)?;
         session.starting = module.initializes_class(entry);
-        Ok(Threads::with_main(session))
+        let threads = Threads::with_main(session);
+        #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+        if module.csharp_1_and_2_entry() == Some(entry) {
+            return Ok(Threads { exit_finalizers: ExitFinalizers::Requested, ..threads });
+        }
+        Ok(threads)
     }
 
     /// The threads of a program whose main thread is `session`, the only one, about to run.
     fn with_main(session: Session) -> Threads {
         Threads {
+            #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+            exit_finalizers: ExitFinalizers::Off,
             slots: alloc::vec![ThreadSlot {
                 id: 0,
                 task_worker: false,
+                pooled: false,
                 owner: None,
                 session,
                 state: ThreadState::Ready,
@@ -3689,7 +3858,7 @@ impl Threads {
     /// again.
     ///
     /// # Errors
-    /// Propagates a [`Trap`] from any thread's execution, which ends the program.
+    /// Returns the [`Trap`] that ends the program under the thread policy of [`run`].
     pub fn debug_run(&mut self, module: &Module, vm: &mut Vm, watch: &Watch) -> Result<Slice, Trap> {
         let mut watching = Watching {
             step: watch.step,
@@ -3769,6 +3938,52 @@ impl Threads {
         Ok(())
     }
 
+    /// Begins with the destructors at the end of a program for C# 1 or 2, once its foreground threads have ended, and
+    /// answers whether one has still to run. Every object that has a destructor gets it called, also one that the program
+    /// can reach, unless `GC.SuppressFinalize` was called for it (ECMA-334, second and fourth editions, 10.2,
+    /// Application termination).
+    ///
+    /// Until the program has ended no other thread runs, as on .NET Framework: the destructors close what a background
+    /// thread may still use. A lock that such a thread holds stays held.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    fn finalize_at_exit<const DEBUG: bool>(&mut self, module: &Module, vm: &mut Vm) -> Result<bool, Trap> {
+        match self.exit_finalizers {
+            ExitFinalizers::Off => return Ok(false),
+            ExitFinalizers::Running { .. } => return Ok(true),
+            ExitFinalizers::Requested => {}
+        }
+        vm.heap.queue_exit_finalizers(&mut vm.pending_finalizers);
+        if !vm.pending_finalizers.is_empty() {
+            if vm.finalizer_id.is_none() {
+                vm.finalizer_id = Some(vm.alloc_thread_id());
+            }
+            self.schedule_finalizer::<DEBUG>(module, vm, 0, Ok(ThreadStatus::Yielded))?;
+        }
+        let Some(worker) = vm.finalizer_id.filter(|&id| self.live_slot(id).is_some()) else {
+            return Ok(false);
+        };
+        for slot in self.slots.iter_mut().filter(|slot| slot.id != worker && slot.state != ThreadState::Done) {
+            slot.state = ThreadState::SleepingForever;
+        }
+        // A thread that stands still takes no lock, so none is handed to it.
+        for (_, lock) in &mut vm.locks.0 {
+            lock.waiters.retain(|waiter| waiter.thread == worker);
+            lock.waiting.retain(|waiter| waiter.thread == worker);
+        }
+        self.exit_finalizers = ExitFinalizers::Running { worker, limit: ExitLimit { one: ExitLimit::ONE, all: ExitLimit::ALL } };
+        Ok(true)
+    }
+
+    /// Whether the destructors at the end of the program have all run, or have had their time. Each question counts as a
+    /// turn.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    fn exit_is_over(&mut self) -> bool {
+        let ExitFinalizers::Running { worker, limit } = &mut self.exit_finalizers else { return false };
+        let worker = *worker;
+        limit.spend(ExitLimit::TURN);
+        limit.left() == 0 || self.live_slot(worker).is_none()
+    }
+
     /// Run finalizers in order on one background thread. Its slot is idle between
     /// batches. Only the last return wakes callers of WaitForPendingFinalizers.
     #[cfg(feature = "finalizers")]
@@ -3779,13 +3994,24 @@ impl Threads {
         id: u32,
         status: Result<ThreadStatus, Trap>,
     ) -> Result<ThreadStatus, Trap> {
+        if matches!(status, Err(Trap::ProgramExit(_))) {
+            return status;
+        }
         let Some(worker) = vm.finalizer_id else { return status };
         // A fault ends just that finalizer, as in a stand-alone session.
         let status = if id == worker { status.unwrap_or(ThreadStatus::Done(None)) } else { status? };
+        let finished = id == worker && matches!(status, ThreadStatus::Done(_));
+        // At the end of the program an object that a destructor has made or registered again has its own to run.
+        #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+        if let (true, ExitFinalizers::Running { limit, .. }) = (finished, &mut self.exit_finalizers) {
+            if vm.pending_finalizers.is_empty() {
+                vm.heap.queue_exit_finalizers(&mut vm.pending_finalizers);
+            }
+            limit.one = ExitLimit::ONE;
+        }
         if vm.pending_finalizers.is_empty() {
             return Ok(status);
         }
-        let finished = id == worker && matches!(status, ThreadStatus::Done(_));
         let index = self.slots.iter().position(|s| s.id == worker);
         if !finished && index.is_some_and(|i| self.slots[i].state != ThreadState::Done) {
             return Ok(status);
@@ -3795,7 +4021,7 @@ impl Threads {
             session.breakpoints = self.slots[0].session.breakpoints.clone();
         }
         let ready = ThreadSlot {
-            id: worker, task_worker: false, owner: None, session, state: ThreadState::Ready, timed_out: false, result: None, background: true,
+            id: worker, task_worker: false, pooled: false, owner: None, session, state: ThreadState::Ready, timed_out: false, result: None, background: true,
         };
         if let Some(i) = index {
             self.slots[i] = ready;
@@ -3840,6 +4066,29 @@ impl Threads {
         self.slots[index].session = session;
         #[cfg(feature = "finalizers")]
         reset?;
+        #[cfg(all(feature = "exceptions", feature = "csharp-1-and-2-rules"))]
+        let status = if matches!(status, Err(Trap::UnhandledException(_)))
+            && self.slots[index].session.frames.is_empty()
+            && self.slots[index].started_by_program(vm)
+            && module.uses_csharp_1_library()
+        {
+            let _ = vm.take_unhandled();
+            #[cfg(feature = "bcl")]
+            if let Err(trap) = status {
+                vm.worker_exceptions.push(trap);
+                // The service can run managed code. The collector sees the other threads' frames.
+                core::mem::swap(&mut vm.resting, &mut self.slots);
+                let continuing = service(vm);
+                core::mem::swap(&mut vm.resting, &mut self.slots);
+                if !continuing {
+                    return Ok(ThreadStatus::Interrupted);
+                }
+            }
+            // Normal completion updates `IsAlive` and wakes the threads waiting in `Join`.
+            Ok(ThreadStatus::Done(None))
+        } else {
+            status
+        };
         #[cfg(feature = "finalizers")]
         let status = self.schedule_finalizer::<DEBUG>(module, vm, self.slots[index].id, status);
         status
@@ -3861,6 +4110,10 @@ impl Threads {
         watching: &mut Watching,
     ) -> Result<Ran, Trap> {
         loop {
+            #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+            if self.exit_is_over() {
+                break;
+            }
             let resumed = if DEBUG { self.suspended.take() } else { None };
             let (index, mut quantum) = if let Some(quantum) = resumed {
                 (self.cursor, quantum)
@@ -3870,7 +4123,12 @@ impl Threads {
                     .iter()
                     .all(|slot| slot.state == ThreadState::Done || slot.is_background(module, vm.heap()))
                 {
+                    #[cfg(not(all(feature = "csharp-1-and-2-rules", feature = "finalizers")))]
                     break;
+                    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                    if !self.finalize_at_exit::<DEBUG>(module, vm)? {
+                        break;
+                    }
                 }
                 self.call_back::<DEBUG>(module, vm)?;
                 self.wake_waiting(vm);
@@ -3883,6 +4141,13 @@ impl Threads {
                         return Ok(Ran::Interrupted);
                     }
                     let mut until = if DEBUG { watching.until } else { None };
+                    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                    let began = vm.now_millis();
+                    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                    if let (ExitFinalizers::Running { limit, .. }, Some(now)) = (&self.exit_finalizers, began) {
+                        let end = now.saturating_add(limit.left().div_ceil(1_000));
+                        until = Some(until.map_or(end, |until| until.min(end)));
+                    }
                     if vm.hears_pins()
                         && let Some(now) = vm.now_millis()
                     {
@@ -3894,6 +4159,12 @@ impl Threads {
                         until = Some(until.map_or(kept, |until| until.min(kept)));
                     }
                     if idle_wait(&mut self.slots, vm, until) {
+                        #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                        if let (ExitFinalizers::Running { limit, .. }, Some(began), Some(now)) =
+                            (&mut self.exit_finalizers, began, vm.now_millis())
+                        {
+                            limit.spend(now.saturating_sub(began).saturating_mul(1_000));
+                        }
                         if !service(vm) {
                             return Ok(Ran::Interrupted);
                         }
@@ -3901,6 +4172,11 @@ impl Threads {
                             return Ok(watching.end(Ended::Running));
                         }
                         continue;
+                    }
+                    // The destructor waits for another thread, and none of them runs here.
+                    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                    if matches!(self.exit_finalizers, ExitFinalizers::Running { .. }) {
+                        break;
                     }
                     // No time helps the threads that are left, but a callback that waits for a thread may.
                     #[cfg(feature = "bcl")]
@@ -3945,13 +4221,33 @@ impl Threads {
             };
             let id = self.slots[index].id;
             vm.set_current_thread(id);
-            vm.set_live_thread_count(self.live);
+            vm.yield_after_quantum = self.live > 1;
+            // At the end of the program the time of a destructor is looked at after each quantum.
+            #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+            if matches!(self.exit_finalizers, ExitFinalizers::Running { .. }) {
+                vm.yield_after_quantum = true;
+            }
             if DEBUG {
                 watching.watched = watching.step == Some(id) && !watching.stepped;
                 watching.stepping_off = self.stepping_off == Some(id);
             }
             self.called_back = vm.callback_thread == Some(id);
-            let status = self.turn::<DEBUG>(index, module, vm, service, &mut quantum, watching)?;
+            // An explicit exit ends all threads before the ordinary return path
+            // can start finalizers or resume a thread waiting in Join.
+            let status = match self.turn::<DEBUG>(index, module, vm, service, &mut quantum, watching) {
+                Err(Trap::ProgramExit(code)) => {
+                    let result = Some(Value::Int32(code));
+                    // A program for C# 1 or 2 ends here with its destructors too. The thread that asked for the end
+                    // stands still with the others.
+                    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+                    if vm.finalizer_id != Some(id) && self.finalize_at_exit::<DEBUG>(module, vm)? {
+                        self.slots[0].result = Some(result);
+                        continue;
+                    }
+                    return Ok(Ran::Finished(result));
+                }
+                other => other?,
+            };
             if DEBUG && self.stepping_off == Some(id) && !watching.stepping_off {
                 self.stepping_off = None;
             }
@@ -3976,7 +4272,7 @@ impl Threads {
                     // A runtime thread can finish a batch and wake its waiters
                     // without ending the thread itself (ECMA-335 IV.5.3, Thread.Join).
                     if finished != 0 {
-                        if !vm.is_runtime_thread(finished) && !self.slots[index].task_worker {
+                        if self.slots[index].started_by_program(vm) {
                             self.slots[index].owner = None;
                             vm.mark_thread_finished(finished);
                         } else if let (Some(thread), Some(slot)) = (self.slots[index].owner, module.thread_background_slot()) {
@@ -4005,6 +4301,7 @@ impl Threads {
                         self.slots.push(ThreadSlot {
                             id,
                             task_worker: false,
+                            pooled: false,
                             owner,
                             session,
                             state: ThreadState::Ready,
@@ -4018,6 +4315,11 @@ impl Threads {
                         self.cursor = index + 1;
                         #[cfg(feature = "bcl")]
                         self.run_deferred::<DEBUG>(index, module, vm)?;
+                    }
+                    #[cfg(feature = "bcl")]
+                    Some(ThreadOp::CallbacksTakenOver { worker }) => {
+                        self.runs_batch::<DEBUG>(index, worker);
+                        self.cursor = worker;
                     }
                     #[cfg(feature = "finalizers")]
                     Some(ThreadOp::Finalizers) => self.cursor = index + 1,
@@ -4526,7 +4828,7 @@ impl Session {
                     return Ok(ThreadStatus::Interrupted);
                 }
                 let _ = vm.now_millis();
-                if vm.live_thread_count() > 1 || (vm.hears_pins() && vm.pin_event_waits()) {
+                if vm.yield_after_quantum || (vm.hears_pins() && vm.pin_event_waits()) {
                     return Ok(ThreadStatus::Yielded);
                 }
                 *quantum = TIME_SLICE_QUANTUM;
@@ -4970,7 +5272,7 @@ impl Session {
                         return Err(Trap::CallStackOverflow);
                     }
                     #[cfg(feature = "bcl")]
-                    let args = task_callbacks::limit_nesting(frames, module, vm, method, args);
+                    let args = task_callbacks::answer_task(frames, module, vm, method, args);
                     let frame = prepared_frame(vm, module, method, args);
                     enter_managed(frames, module, vm, frame)
                 }
@@ -6150,10 +6452,10 @@ fn store_into_declared_slot(
     let stored = stack_stored_bytes(opcode, value.clone()).map(u64::from_le_bytes);
     let merged = if displacement == 0 && width == declared {
         match stored {
-            // `stind.i` stores a native int into a native int or pointer variable as it is (ECMA-335 6th
-            // ed III.3.62 and I.12.1.1.1): a pointer, which has no bytes here, a null reference, which is
-            // the null pointer there, or a native int, which four bytes on a 4-byte target could not give
-            // back in the form it was stored in ([`stack_loaded_value_at`]).
+            // A pointer occupies a native integer slot (ECMA-335 6th ed I.12.1.1.1,
+            // Unmanaged pointers as type native unsigned int). A whole store keeps a
+            // pointer's location or an integer's sign or zero extension. A null
+            // reference becomes the same native zero as in a direct assignment.
             _ if kind == SlotKind::Native && opcode == Opcode::StindI => stored_at_slot_kind(Some(kind), value.clone()),
             // Any other full-width store puts the instruction's bytes there, which the variable holds as
             // its declared kind: `*(long*)&p = 0L` leaves a pointer variable the native int 0.
@@ -6174,16 +6476,18 @@ fn store_into_declared_slot(
     Ok(true)
 }
 
-/// Reads with the `ldind.<type>` `opcode` through a pointer to a local or an argument whose declared
-/// kind is a number ([`declared_slot_width`]), at the pointer's displacement inside the variable: the
-/// instruction loads a value of its type from the address (ECMA-335 6th ed III.3.42), so it reads that
-/// many of the variable's declared bytes, which [`store_into_declared_slot`] and the stores of a local
-/// or an argument keep at the variable's declared kind. `((byte*)&negative)[1]` of an `int` holding -1
-/// reads 255, and `*(uint*)&d` of a `double` its low four bytes (ECMA-334 2nd ed 25.4, 25.5.3 and
-/// 25.5.6; the target's byte order, little-endian here, ECMA-335 6th ed I.12.6.3). A read that would run past the
-/// variable is refused. `None` where the variable has no such kind, or holds a value that is not its
-/// kind's (a managed pointer in a pointer variable), for [`load_from_slot`]'s read.
-fn load_from_declared_slot(frames: &[Frame], module: &Module, location: &Location, opcode: Opcode) -> Result<Option<Value>, Trap> {
+/// Reads the bytes selected by `ldind.<type>` inside a numeric or pointer local or argument.
+/// The instruction sets the read width (ECMA-335 6th ed III.3.42, `ldind.<type>` -
+/// load value indirect onto the stack). The declared width bounds the read. The bytes
+/// are little-endian, so `*(uint*)&d` reads the low four bytes of a `double`. Other
+/// kinds of storage fall back to [`load_from_slot`].
+///
+/// A pointer has the same representation across pointer types (ECMA-334 2nd ed 25.2,
+/// Pointer types, and 25.4, Pointer conversions). A numeric read uses the same address
+/// as a cast to an integer. A whole native load keeps the location for dereferencing.
+fn load_from_declared_slot(
+    frames: &[Frame], vm: &mut Vm, module: &Module, location: &Location, opcode: Opcode,
+) -> Result<Option<Value>, Trap> {
     let (frame, slot, argument, displacement) = match *location {
         Location::Local { frame, slot } => (frame, slot, false, 0),
         Location::Arg { frame, slot } => (frame, slot, true, 0),
@@ -6204,18 +6508,25 @@ fn load_from_declared_slot(frames: &[Frame], module: &Module, location: &Locatio
         return Ok(None);
     };
     let current = if argument { owner.args.get(slot) } else { owner.locals.get(slot) };
-    let Some((current, bits)) = current.and_then(|current| Some((current, declared_slot_bits(kind, current)?))) else {
+    let Some(current) = current else {
         return Ok(None);
     };
     if displacement.checked_add(width).is_none_or(|end| end > declared) {
         return Err(Trap::Unsupported(opcode));
     }
-    // A native int variable read whole as a native int is its own value: `ldind.i` loads the native int
-    // at the address (ECMA-335 6th ed III.3.42 and I.12.1.1), whatever form it was stored in
-    // ([`load_from_slot_at`]).
-    if kind == SlotKind::Native && opcode == Opcode::LdindI && displacement == 0 {
-        return Ok(Some(current.clone()));
-    }
+    let bits = match (kind, current) {
+        (SlotKind::Native, Value::NativeInt(_) | Value::ByRef(_)) if opcode == Opcode::LdindI => {
+            return Ok(Some(current.clone()));
+        }
+        (SlotKind::Native, Value::ByRef(pointer)) => {
+            let (running, callers) = frames.split_last().ok_or(Trap::StackUnderflow)?;
+            pointer_image(vm, Some(module), running, callers.len(), callers, pointer)? as u64
+        }
+        _ => match declared_slot_bits(kind, current) {
+            Some(bits) => bits,
+            None => return Ok(None),
+        },
+    };
     stack_loaded_value_at(opcode, (bits >> (displacement * 8)).to_le_bytes(), native).map(Some)
 }
 
@@ -7199,8 +7510,8 @@ fn builtin_storage(module: &Module, id: TypeId) -> Option<crate::module::FieldSt
 /// ([`load_from_packed_element`]), of a struct variable ([`load_from_struct_variable`]), of an object's or
 /// a static's field or an array of structs ([`load_from_object_fields`]) or of a pinned string ([`load_from_string_chars`]), and
 /// anywhere else from the value the slot holds ([`load_from_slot`]).
-fn typed_load(frames: &[Frame], vm: &Vm, module: &Module, location: Location, opcode: Opcode) -> Result<Value, Trap> {
-    if let Some(value) = load_from_declared_slot(frames, module, &location, opcode)? {
+fn typed_load(frames: &[Frame], vm: &mut Vm, module: &Module, location: Location, opcode: Opcode) -> Result<Value, Trap> {
+    if let Some(value) = load_from_declared_slot(frames, vm, module, &location, opcode)? {
         return Ok(value);
     }
     if let Some(value) = load_from_packed_element(vm, &location, opcode)? {
@@ -7228,7 +7539,7 @@ fn typed_load(frames: &[Frame], vm: &Vm, module: &Module, location: Location, op
 /// through a managed pointer, and III.3.42). No static method of a built-in value type takes a
 /// managed pointer first, so a pointer there is the receiver; read at its own type, a receiver whose
 /// storage is that type reads as it did.
-fn read_builtin_receiver(frames: &[Frame], vm: &Vm, module: &Module, method: MethodId, args: &mut [Value]) -> Result<(), Trap> {
+fn read_builtin_receiver(frames: &[Frame], vm: &mut Vm, module: &Module, method: MethodId, args: &mut [Value]) -> Result<(), Trap> {
     let Some(Value::ByRef(location)) = args.first() else {
         return Ok(());
     };
@@ -8025,6 +8336,31 @@ fn unresolved_call(module: &Module, asm: u8, token: Token) -> Trap {
         ),
     };
     Trap::Refused(crate::trap::RefusedWith::MissingMethod, Cow::Owned(message))
+}
+
+/// The slot of a field of a structure whose static constructor runs before the first use of such a field, in a program
+/// for C# 1 or 2 (ECMA-334, second and fourth editions, 18.3.10, Static constructors), or what the thread does before it
+/// uses the field.
+///
+/// # Errors
+/// The field is not known ([`unresolved_field`]), or the constructor has failed.
+#[cfg(feature = "csharp-1-and-2-rules")]
+#[cold]
+#[inline(never)]
+fn initializing_field_slot(
+    vm: &mut Vm,
+    module: &Module,
+    asm: u8,
+    token: Token,
+) -> Result<Result<u32, PendingCctor>, Trap> {
+    let unknown = || unresolved_field(module, asm, token);
+    let handle = asm_key(asm, token.0) | crate::module::INITIALIZING_FIELD;
+    let slot = module.direct_field_slot(handle).ok_or_else(unknown)?;
+    let owner = module.field_type(asm, token).ok_or_else(unknown)?;
+    Ok(match vm.take_pending_cctor(module, owner) {
+        PendingCctor::None => Ok(slot),
+        pending => Err(pending.or_fault()?),
+    })
 }
 
 /// The trap for a field instruction whose token resolves to no field.
@@ -9025,6 +9361,22 @@ fn step(
         core::mem::take(&mut frame.pending_readonly)
     };
     let asm = frame.context.asm;
+    // The slot is asked for before an operand is popped: where a static constructor has to run first, the instruction is
+    // run again with its operands in place.
+    macro_rules! instance_slot {
+        ($module:ident, $token:ident) => {
+            match $module.direct_field_slot(asm_key(asm, $token.0)) {
+                Some(slot) => slot,
+                #[cfg(not(feature = "csharp-1-and-2-rules"))]
+                None => return Err(unresolved_field($module, asm, $token)),
+                #[cfg(feature = "csharp-1-and-2-rules")]
+                None => match initializing_field_slot(vm, $module, asm, $token)? {
+                    Ok(slot) => slot,
+                    Err(pending) => return Ok(Flow::EnsureCctor(pending)),
+                },
+            }
+        };
+    }
     match opcode {
         Opcode::Nop => {}
         Opcode::Break => {}
@@ -9777,9 +10129,7 @@ fn step(
         Opcode::Ldfld => {
             let module = module.ok_or(Trap::Unsupported(Opcode::Ldfld))?;
             let token = token_operand(instruction)?;
-            let slot = module
-                .field_slot(asm, token)
-                .ok_or_else(|| unresolved_field(module, asm, token))?;
+            let slot = instance_slot!(module, token);
             match pop_address(frame, vm, Some(module), frame_index)? {
                 Value::Object(object) => {
                     let value = vm
@@ -9809,9 +10159,7 @@ fn step(
         Opcode::Stfld => {
             let module = module.ok_or(Trap::Unsupported(Opcode::Stfld))?;
             let token = token_operand(instruction)?;
-            let slot = module
-                .field_slot(asm, token)
-                .ok_or_else(|| unresolved_field(module, asm, token))?;
+            let slot = instance_slot!(module, token);
             let value = frame.pop()?;
             let value = if depends_on_slot_kind(&value) {
                 let storage = module.field_type(asm, token).and_then(|owner| module.type_field_storage(owner, slot as usize));
@@ -9840,9 +10188,7 @@ fn step(
         Opcode::Ldflda => {
             let module = module.ok_or(Trap::Unsupported(Opcode::Ldflda))?;
             let token = token_operand(instruction)?;
-            let slot = module
-                .field_slot(asm, token)
-                .ok_or_else(|| unresolved_field(module, asm, token))?;
+            let slot = instance_slot!(module, token);
             match pop_address(frame, vm, Some(module), frame_index)? {
                 Value::Object(object) => {
                     frame
@@ -10325,11 +10671,14 @@ fn step(
         | Opcode::StelemR8
         | Opcode::StelemRef
         | Opcode::Stelem => {
-            let value = frame.pop()?;
+            let mut value = frame.pop()?;
             let index = array_index(frame.pop()?, instruction.opcode)?;
             let array = object_ref(frame.pop()?, instruction.opcode)?;
             let len = vm.heap().array_len(array).ok_or(Trap::NullReference)?;
             let index = bounded_index(index, len)?;
+            if instruction.opcode == Opcode::StelemI {
+                value = stored_at_slot_kind(Some(SlotKind::Native), value);
+            }
             if matches!(instruction.opcode, Opcode::StelemRef | Opcode::Stelem) {
                 if let (Value::Object(_) | Value::NativeInt(_), Some(element_type)) =
                     (&value, vm.heap().array_element_type(array))
@@ -10342,13 +10691,7 @@ fn step(
                     let number = matches!(value, Value::NativeInt(_))
                         && !module.is_some_and(|module| holds_references(module, element_type));
                     if element_type != 0 && !exact_element && !number {
-                        let element_asm = (element_type >> 32) as u8;
-                        let element_token = Token((element_type & 0xFFFF_FFFF) as u32);
-                        let matches = module.is_some_and(|module| {
-                            module.is_object_type_token(element_asm, element_token)
-                                || matches!(module.cast_elem(element_type), Some(CastElem::Object))
-                                || cast_matches(module, element_asm, vm, &value, element_token)
-                        });
+                        let matches = module.is_some_and(|module| element_takes(module, vm, &value, element_type));
                         if !matches {
                             return Err(Trap::ArrayTypeMismatch);
                         }
@@ -12623,7 +12966,7 @@ fn reflection_value_matches(module: &Module, handle: u64, asm: u8, token: Token)
 fn is_type_token(module: &Module, handle: u64) -> bool {
     matches!(Token(handle as u32).table(), 0x01 | 0x02 | 0x1B)
         || module.type_id_by_handle(handle).is_some()
-        || module.cast_elem(handle).is_some()
+        || crate::intrinsics::type_shape(module, handle).is_some()
 }
 
 /// The handle of the class a `System.Type` value is an instance of, `System.RuntimeType`, as .NET
@@ -12959,6 +13302,40 @@ pub(crate) fn cast_matches(module: &Module, asm: u8, vm: &Vm, value: &Value, tok
     true
 }
 
+/// Whether an array whose recorded element type is `element` (asm-folded) can hold `value`, an object
+/// reference or a reflection value: the test that `stelem.ref`, `Array.SetValue` and `Array.Copy` make
+/// (ECMA-335 6th ed III.4.27).
+pub(crate) fn element_takes(module: &Module, vm: &Vm, value: &Value, element: u64) -> bool {
+    // An array of arrays that was made from the type of an array has an element type without a token.
+    if crate::intrinsics::has_no_token(element) {
+        return crate::intrinsics::type_shape(module, element)
+            .is_some_and(|element| reference_matches_element(module, vm, value, &element));
+    }
+    let (asm, token) = ((element >> 32) as u8, Token(element as u32));
+    module.is_object_type_token(asm, token)
+        || matches!(module.cast_elem(element), Some(CastElem::Object))
+        || cast_matches(module, asm, vm, value, token)
+}
+
+/// Whether an array of the type `source` can be assigned to the type `target`, as a cast of the array
+/// decides it (both asm-folded handles). `None` where `source` is no array type.
+pub(crate) fn array_assignable(module: &Module, target: u64, source: u64) -> Option<bool> {
+    use crate::intrinsics::type_shape;
+    let held = type_shape(module, source)?;
+    let (element, rank) = match &held {
+        CastElem::Array(element) => (element, None),
+        CastElem::MdArray { element, rank } => (element, Some(*rank)),
+        _ => return None,
+    };
+    Some(match type_shape(module, target) {
+        Some(wanted @ (CastElem::Array(_) | CastElem::MdArray { .. })) => {
+            elem_compatible(module, &held, &wanted, ElemRule::Array)
+        }
+        Some(CastElem::Pointer(_) | CastElem::Void) => false,
+        _ => array_cast_matches(module, (target >> 32) as u8, Some(element), rank, Token(target as u32)),
+    })
+}
+
 /// Whether `value`, an object reference or a reflection value, can be stored in an array element
 /// described by `target`. Declared elements use the ordinary cast relation; array elements retain their
 /// rank and covariance rules. Shapes without a resolved element identity remain unverified.
@@ -13022,6 +13399,9 @@ fn is_value_type_operand(module: &Module, asm: u8, token: Token) -> Option<bool>
 /// Whether the element type `element` (asm-folded) is known to be a reference type. A native int in an
 /// array of references is a reflection value's token, and in any other array it is a number.
 pub(crate) fn holds_references(module: &Module, element: u64) -> bool {
+    if crate::intrinsics::has_no_token(element) {
+        return matches!(crate::intrinsics::type_shape(module, element), Some(CastElem::Array(_) | CastElem::MdArray { .. }));
+    }
     is_value_type_operand(module, (element >> 32) as u8, Token(element as u32)) == Some(false)
 }
 
@@ -13049,7 +13429,7 @@ fn array_element_is(module: &Module, element: u64, asm: u8, token: Token) -> boo
     if let (Some(held), Some(wanted)) = (module.type_id_by_handle(element), module.type_id_of(asm, token)) {
         return held == wanted;
     }
-    match (module.cast_elem(element), module.cast_elem(handle)) {
+    match (crate::intrinsics::type_shape(module, element), crate::intrinsics::type_shape(module, handle)) {
         (Some(held), Some(wanted)) => held == wanted && held != CastElem::Lenient,
         _ => false,
     }
@@ -13150,7 +13530,7 @@ enum ElemRule {
 /// classification when present, else derived from the runtime type maps. An unresolvable
 /// handle is [`CastElem::Lenient`] (unverified).
 fn classify_elem_handle(module: &Module, handle: u64) -> CastElem {
-    if let Some(elem) = module.cast_elem(handle) {
+    if let Some(elem) = crate::intrinsics::type_shape(module, handle) {
         if matches!(elem, CastElem::VectorInterface(_)) {
             return CastElem::Named(handle);
         }
@@ -13248,9 +13628,6 @@ impl Module {
 /// A named type the module cannot resolve remains unverified.
 fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: ElemRule) -> bool {
     let normalize = |elem: &CastElem| -> CastElem {
-        if matches!(elem, CastElem::Pointer(_) | CastElem::Void) {
-            return CastElem::Lenient;
-        }
         if let CastElem::Named(handle) = elem {
             if rule != ElemRule::Identity {
                 if let Some(prim) = module.enum_underlying_prim_by_handle(*handle) {
@@ -13283,6 +13660,11 @@ fn elem_compatible(module: &Module, op: &CastElem, target: &CastElem, rule: Elem
                     ))
         }
         (CastElem::String, CastElem::String) | (CastElem::Object, CastElem::Object) => true,
+        // A pointer element matches the same pointer type and nothing else.
+        (CastElem::Pointer(op_elem), CastElem::Pointer(target_elem)) => {
+            elem_compatible(module, op_elem, target_elem, ElemRule::Identity)
+        }
+        (CastElem::Void, CastElem::Void) => true,
         (CastElem::String, CastElem::Object) => rule == ElemRule::Array,
         (CastElem::String, CastElem::Named(target_handle)) => {
             rule == ElemRule::Array
@@ -13607,6 +13989,10 @@ fn run_collection(vm: &mut Vm, module: &Module, roots: &mut dyn FnMut(&mut dyn F
     };
     let finalizable = heap.collect_in(space, |visit| {
         roots(&mut *visit);
+        #[cfg(feature = "host-environment")]
+        for argument in &mut vm.command_line_args {
+            visit(argument);
+        }
         #[cfg(feature = "finalizers")]
         visit_optional_ref(finalizer_thread, visit);
         #[cfg(feature = "finalizers")]
@@ -13981,6 +14367,346 @@ mod tests {
         assert_eq!(monitor_exit(&mut vm, &module, &[second]), Ok(None));
         vm.set_current_thread(0);
         assert_eq!(monitor_exit(&mut vm, &module, &[first]), Ok(None));
+    }
+
+    #[cfg(feature = "csharp-1-and-2-rules")]
+    #[test]
+    fn csharp_1_and_2_struct_field_triggers_initialization_once_before_access() {
+        for access in [Opcode::Ldfld, Opcode::Ldflda, Opcode::Stfld] {
+            let mut module = Module::new();
+            let owner = module.add_type(vec![Value::Int32(0)]);
+            module.set_type_is_value_type(owner, true);
+            let field = Token(0x0400_0001);
+            let count = Token(0x0400_0002);
+            module.bind_field(1, field, 0);
+            module.bind_field_type(1, field, owner);
+            module.bind_static_field(1, count, Value::Int32(0));
+            let cctor = module.add_method_image(1, method(vec![
+                Instruction::new(Opcode::Ldsfld, Operand::Token(count)),
+                Instruction::simple(Opcode::LdcI41),
+                Instruction::simple(Opcode::Add),
+                Instruction::new(Opcode::Stsfld, Operand::Token(count)),
+                ret(),
+            ]), 0);
+            module.set_method_type(cctor, owner);
+            module.add_static_ctor(cctor);
+            let mut code = Vec::new();
+            for _ in 0..2 {
+                code.push(Instruction::new(Opcode::LdargaS, Operand::Variable(0)));
+                if access == Opcode::Stfld {
+                    code.push(Instruction::simple(Opcode::LdcI41));
+                }
+                code.push(Instruction::new(access, Operand::Token(field)));
+                if access != Opcode::Stfld {
+                    code.push(Instruction::simple(Opcode::Pop));
+                }
+            }
+            code.push(Instruction::new(Opcode::Ldsfld, Operand::Token(count)));
+            code.push(ret());
+            let entry = module.add_method_image(1, method(code), 1);
+            let run = |module: &Module| {
+                let arg = Value::Struct(Box::new([Value::Int32(0)]));
+                super::run(module, &mut Vm::new(), entry, vec![arg]).unwrap()
+            };
+            assert_eq!(run(&module), Some(Value::Int32(0)), "{access:?}");
+            module.set_csharp_1_and_2_rules(entry, false);
+            module.freeze();
+            assert_eq!(run(&module), Some(Value::Int32(1)), "{access:?}");
+        }
+    }
+
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn csharp_1_and_2_exit_finalizes_unsuppressed_roots_and_preserves_the_return_value() {
+        let mut module = Module::new();
+        let ty = module.add_type(Vec::new());
+        let count = Token(0x0400_0001);
+        module.bind_static_field(0, count, Value::Int32(0));
+        let finalizer = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::Ldsfld, Operand::Token(count)),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Add),
+            Instruction::new(Opcode::Stsfld, Operand::Token(count)),
+            ret(),
+        ]), 1);
+        module.set_finalizer(ty, finalizer);
+        let main = module.add_method_image(0, method(vec![Instruction::simple(Opcode::LdcI42), ret()]), 0);
+        let helper = module.add_method_image(0, method(vec![ret()]), 0);
+        module.set_csharp_1_and_2_rules(main, true);
+        let mut vm = Vm::new();
+        vm.init_statics(&[Value::Int32(0), Value::Null, Value::Null]);
+        for slot in 1..=2 {
+            let root = vm.heap_mut().alloc_instance(ty, Vec::new());
+            vm.heap_mut().register_finalizer(root);
+            if slot == 2 {
+                vm.heap_mut().suppress_finalizer(root);
+            }
+            vm.set_static_field(slot, Value::Object(root));
+        }
+        super::run(&module, &mut vm, helper, Vec::new()).unwrap();
+        assert_eq!(vm.static_field(0), Some(Value::Int32(0)));
+        for _ in 0..2 {
+            let result = super::run(&module, &mut vm, main, Vec::new()).unwrap();
+            assert_eq!(result, Some(Value::Int32(2)));
+            assert_eq!(vm.static_field(0), Some(Value::Int32(1)));
+        }
+    }
+
+    /// Where a collection finds two objects, and the destructor that runs first closes the other object, the other one's
+    /// destructor does not run.
+    #[cfg(feature = "finalizers")]
+    #[test]
+    fn suppression_reaches_an_object_whose_destructor_waits_for_its_turn() {
+        let mut module = Module::new();
+        let ty = module.add_type(Vec::new());
+        let mut vm = Vm::new();
+        let first = vm.heap_mut().alloc_instance(ty, Vec::new());
+        let second = vm.heap_mut().alloc_instance(ty, Vec::new());
+        vm.pending_finalizers.extend([first, second]);
+        crate::intrinsics::suppress_finalize(&mut vm, &module, &[Value::Object(second)]).unwrap();
+        assert_eq!(vm.pending_finalizers.pop_front(), Some(first));
+        assert!(vm.pending_finalizers.is_empty());
+    }
+
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn csharp_1_and_2_exit_bounds_a_loop_even_without_a_clock() {
+        let mut module = Module::new();
+        let ty = module.add_type(Vec::new());
+        let spin = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::Br, Operand::Target(0)),
+        ]), 1);
+        module.set_finalizer(ty, spin);
+        let main = module.add_method_image(0, method(vec![Instruction::simple(Opcode::LdcI41), ret()]), 0);
+        module.set_csharp_1_and_2_rules(main, false);
+        let mut vm = Vm::new();
+        let root = vm.heap_mut().alloc_instance(ty, Vec::new());
+        vm.heap_mut().register_finalizer(root);
+        let mut turns = 0;
+        let result = super::run_interruptible(&module, &mut vm, main, Vec::new(), &mut |_| {
+            turns += 1;
+            turns < 1_000_000
+        });
+        assert!(turns > 0);
+        assert!(matches!(result, Ok(super::Ran::Finished(Some(Value::Int32(1))))));
+    }
+
+    /// A program for the fourth edition whose `Main` returns 2 while `objects` objects are alive that have the destructor
+    /// `body`, each numbered from 1 in its first field. Its static fields 0 to 3 are zero, and `body` calls
+    /// `Thread.Sleep` and `GC.ReRegisterForFinalize` by the rows 1 and 2.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    fn at_the_end(objects: i32, body: Vec<Instruction>) -> (Module, Vm, MethodId) {
+        let mut module = Module::new();
+        let ty = module.add_type(vec![Value::Int32(0)]);
+        module.bind_field(0, NUMBER, 0);
+        for slot in 0..4 {
+            module.bind_static_field(0, Token(COUNT.0 + slot), Value::Int32(0));
+        }
+        let calls: [(crate::module::IntrinsicFn, &str); 2] =
+            [(crate::intrinsics::thread_sleep, "test_sleep"), (crate::intrinsics::reregister_finalize, "test_register_again")];
+        for (row, (func, name)) in (1..).zip(calls) {
+            let id = module.add_intrinsic(0, func, crate::intrinsic_registry::intrinsic_id(name), 1);
+            module.bind_token(0, Token::new(0x0A, row), id);
+        }
+        let destructor = module.add_method_image(0, method(body), 1);
+        module.set_finalizer(ty, destructor);
+        let main = module.add_method_image(0, method(vec![Instruction::simple(Opcode::LdcI42), ret()]), 0);
+        module.set_csharp_1_and_2_rules(main, false);
+        let mut vm = Vm::new();
+        vm.init_statics(module.static_field_defaults());
+        for number in 1..=objects {
+            let object = vm.heap_mut().alloc_instance(ty, vec![Value::Int32(number)]);
+            vm.heap_mut().register_finalizer(object);
+        }
+        (module, vm, main)
+    }
+
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    const NUMBER: Token = Token(0x0400_0010);
+    /// The first of the four static fields of [`at_the_end`].
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    const COUNT: Token = Token(0x0400_0001);
+
+    /// `COUNT++;`, and the end of the destructor.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    fn counts_and_ends() -> Vec<Instruction> {
+        vec![
+            Instruction::new(Opcode::Ldsfld, Operand::Token(COUNT)),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Add),
+            Instruction::new(Opcode::Stsfld, Operand::Token(COUNT)),
+            ret(),
+        ]
+    }
+
+    /// `Thread.Sleep(millis);`
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    fn sleeps(millis: i32) -> Vec<Instruction> {
+        vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(millis)),
+            Instruction::new(Opcode::Call, Operand::Token(Token::new(0x0A, 1))),
+        ]
+    }
+
+    /// A program can keep many objects with short destructors, and one destructor can compute for long. The time that
+    /// they take counts, and not the number of their turns.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_runs_each_of_many_destructors() {
+        fn stands_still() -> u64 {
+            0
+        }
+        for (objects, rounds) in [(3000, 250), (1, 500_000)] {
+            let mut body = vec![
+                Instruction::new(Opcode::LdcI4, Operand::Int32(rounds)),
+                Instruction::simple(Opcode::LdcI41),
+                Instruction::simple(Opcode::Sub),
+                Instruction::simple(Opcode::Dup),
+                Instruction::new(Opcode::Brtrue, Operand::Target(1)),
+                Instruction::simple(Opcode::Pop),
+            ];
+            body.extend(counts_and_ends());
+            let (module, mut vm, main) = at_the_end(objects, body);
+            vm.set_clock(stands_still, |_| {});
+            assert_eq!(super::run(&module, &mut vm, main, Vec::new()).unwrap(), Some(Value::Int32(2)));
+            assert_eq!(vm.static_field(0), Some(Value::Int32(objects)), "{rounds} rounds in each");
+        }
+    }
+
+    /// .NET Framework gives each destructor two seconds and all of them together forty. One that takes longer than its two
+    /// seconds ends the program, and the ones behind it do not run.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_waits_two_seconds_for_each_destructor() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(1000);
+        for (objects, millis, run) in [(6, 500, 6), (20, 1900, 20), (3, 2500, 0), (100, 1000, 39)] {
+            let mut body = sleeps(millis);
+            body.extend(counts_and_ends());
+            let (module, mut vm, main) = at_the_end(objects, body);
+            vm.set_clock(|| NOW.load(Ordering::Relaxed), |millis| {
+                NOW.fetch_add(millis, Ordering::Relaxed);
+            });
+            assert_eq!(super::run(&module, &mut vm, main, Vec::new()).unwrap(), Some(Value::Int32(2)));
+            assert_eq!(vm.static_field(0), Some(Value::Int32(run)), "{objects} destructors of {millis} ms");
+        }
+    }
+
+    /// A machine that other programs keep busy cuts no destructor off that computes: what the interpreter does not get to
+    /// run is not the destructor's time.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_on_a_busy_machine_runs_each_destructor() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(1000);
+        let mut body = vec![
+            Instruction::new(Opcode::LdcI4, Operand::Int32(1000)),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Sub),
+            Instruction::simple(Opcode::Dup),
+            Instruction::new(Opcode::Brtrue, Operand::Target(1)),
+            Instruction::simple(Opcode::Pop),
+        ];
+        body.extend(counts_and_ends());
+        let (module, mut vm, main) = at_the_end(3, body);
+        vm.set_clock(|| NOW.fetch_add(700, Ordering::Relaxed), |_| {});
+        super::run(&module, &mut vm, main, Vec::new()).unwrap();
+        assert_eq!(vm.static_field(0), Some(Value::Int32(3)));
+    }
+
+    /// A background thread stands still while the destructors run, as on .NET Framework: it cannot meet what they have
+    /// closed, end the program with an exception, or take their time.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_stops_the_background_threads() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(1000);
+        let (seen, before, after) = (Token(COUNT.0 + 1), Token(COUNT.0 + 2), Token(COUNT.0 + 3));
+        let copy = |to: Token| [Instruction::new(Opcode::Ldsfld, Operand::Token(seen)), Instruction::new(Opcode::Stsfld, Operand::Token(to))];
+        let mut body = copy(before).to_vec();
+        body.extend(sleeps(300));
+        body.extend(copy(after));
+        body.extend(counts_and_ends());
+        let (mut module, mut vm, main) = at_the_end(2, body);
+        let busy = module.add_method_image(0, method(vec![
+            Instruction::new(Opcode::Ldsfld, Operand::Token(seen)),
+            Instruction::simple(Opcode::LdcI41),
+            Instruction::simple(Opcode::Add),
+            Instruction::new(Opcode::Stsfld, Operand::Token(seen)),
+            Instruction::new(Opcode::Br, Operand::Target(0)),
+        ]), 0);
+        vm.set_clock(|| NOW.load(Ordering::Relaxed), |millis| {
+            NOW.fetch_add(millis, Ordering::Relaxed);
+        });
+        let mut threads = Threads::new(&module, main, Vec::new()).unwrap();
+        let session = Session::new(&module, busy, Vec::new()).unwrap();
+        threads.slots.push(ThreadSlot {
+            id: 7, task_worker: false, pooled: false, owner: None, session, state: ThreadState::Ready, timed_out: false, result: None, background: true,
+        });
+        threads.live += 1;
+        let ran = threads.schedule::<false>(&module, &mut vm, &mut |_| true, &mut Watching::default());
+        assert!(matches!(ran, Ok(Ran::Finished(Some(Value::Int32(2))))));
+        assert_eq!(vm.static_field(0), Some(Value::Int32(2)), "both destructors have run");
+        assert_eq!(vm.static_field(2), vm.static_field(3), "the thread went on while a destructor slept");
+    }
+
+    /// An object that its destructor registers again has another one to run, as has an object that a destructor makes.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_runs_what_a_destructor_registers_again() {
+        let mut body = vec![
+            Instruction::new(Opcode::Ldsfld, Operand::Token(COUNT)),
+            Instruction::simple(Opcode::LdcI43),
+            Instruction::new(Opcode::Bge, Operand::Target(5)),
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Call, Operand::Token(Token::new(0x0A, 2))),
+        ];
+        body.extend(counts_and_ends());
+        let (module, mut vm, main) = at_the_end(1, body);
+        super::run(&module, &mut vm, main, Vec::new()).unwrap();
+        assert_eq!(vm.static_field(0), Some(Value::Int32(4)));
+    }
+
+    /// A debugger can stop at a destructor at the end of the program for as long as it likes: that time is not the
+    /// destructor's.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_waits_for_its_debugger() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(1000);
+        let (module, mut vm, main) = at_the_end(2, counts_and_ends());
+        vm.set_clock(|| NOW.load(Ordering::Relaxed), |_| {});
+        let mut threads = Threads::new(&module, main, Vec::new()).unwrap();
+        let destructor = module.finalizer_of(0).unwrap();
+        threads.set_breakpoints(&[(destructor, 0)]);
+        let watch = Watch { step: None, budget: 10_000, until: None };
+        for _ in 0..2 {
+            let slice = threads.debug_run(&module, &mut vm, &watch).unwrap();
+            let Slice::Breakpoint(id) = slice else { panic!("no destructor begins: {slice:?}") };
+            NOW.fetch_add(60_000, Ordering::Relaxed);
+            threads.step_off(id);
+        }
+        assert_eq!(threads.debug_run(&module, &mut vm, &watch).unwrap(), Slice::Finished(Some(Value::Int32(2))));
+        assert_eq!(vm.static_field(0), Some(Value::Int32(2)));
+    }
+
+    /// The standard leaves the order open. .NET Framework begins with the object that was made last.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    #[test]
+    fn the_end_of_a_csharp_1_or_2_program_begins_with_the_newest_object() {
+        let body = vec![
+            Instruction::new(Opcode::Ldsfld, Operand::Token(COUNT)),
+            Instruction::new(Opcode::LdcI4, Operand::Int32(10)),
+            Instruction::simple(Opcode::Mul),
+            Instruction::simple(Opcode::Ldarg0),
+            Instruction::new(Opcode::Ldfld, Operand::Token(NUMBER)),
+            Instruction::simple(Opcode::Add),
+            Instruction::new(Opcode::Stsfld, Operand::Token(COUNT)),
+            ret(),
+        ];
+        let (module, mut vm, main) = at_the_end(3, body);
+        super::run(&module, &mut vm, main, Vec::new()).unwrap();
+        assert_eq!(vm.static_field(0), Some(Value::Int32(321)));
     }
 
     fn method(code: Vec<Instruction>) -> MethodBodyImage {
@@ -16080,6 +16806,32 @@ mod tests {
     }
 
     #[test]
+    fn a_null_store_preserves_the_array_element_kind() {
+        let pointer = CastElem::Pointer(Box::new(CastElem::Prim(CastPrim::I4)));
+        for (element, zero, store, load) in [
+            (CastElem::String, Value::Null, Opcode::StelemRef, Opcode::LdelemRef),
+            (pointer, Value::NativeInt(0), Opcode::StelemI, Opcode::LdelemI),
+        ] {
+            let mut module = Module::new();
+            let token = Token::new(0x1b, 1);
+            module.bind_cast_elem(0, token, element);
+            module.bind_array_default(0, token, zero.clone());
+            let main = module.add_method_image(0, method(vec![
+                Instruction::simple(Opcode::LdcI41),
+                Instruction::new(Opcode::Newarr, Operand::Token(token)),
+                Instruction::simple(Opcode::Dup),
+                Instruction::simple(Opcode::LdcI40),
+                Instruction::simple(Opcode::Ldnull),
+                Instruction::simple(store),
+                Instruction::simple(Opcode::LdcI40),
+                Instruction::simple(load),
+                ret(),
+            ]), 0);
+            assert_eq!(super::run(&module, &mut Vm::new(), main, Vec::new()), Ok(Some(zero)), "{store:?}");
+        }
+    }
+
+    #[test]
     fn resolved_array_targets_without_cast_records_enforce_named_store_checks() {
         for frozen in [false, true] {
             let mut module = Module::new();
@@ -17131,6 +17883,49 @@ mod tests {
         }
         assert_eq!(load_inside_local(i4, int(1), 0, Opcode::LdindI8), Err(Trap::Unsupported(Opcode::LdindI8)));
         assert_eq!(load_inside_local(i4, int(1), 4, Opcode::LdindU1), Err(Trap::Unsupported(Opcode::LdindU1)));
+    }
+
+    #[test]
+    fn pointer_bytes_match_the_integer_conversion_at_every_native_offset() {
+        let local = |slot| Instruction::new(Opcode::LdlocaS, Operand::Variable(slot));
+        let int = |n| Instruction::new(Opcode::LdcI4, Operand::Int32(n));
+        let width = crate::native_pointer_size() as i32;
+        let read = |offset, load| {
+            let mut code = vec![
+                local(0),
+                int(1),
+                Instruction::simple(Opcode::Add),
+                Instruction::simple(Opcode::Stloc1),
+                local(1),
+                int(offset),
+                Instruction::simple(Opcode::Add),
+                Instruction::simple(load),
+            ];
+            if load == Opcode::LdindU1 {
+                code.extend([
+                    Instruction::simple(Opcode::Ldloc1),
+                    Instruction::simple(Opcode::ConvU8),
+                    int(offset * 8),
+                    Instruction::simple(Opcode::ShrUn),
+                    Instruction::simple(Opcode::ConvU1),
+                    Instruction::simple(Opcode::Ceq),
+                ]);
+            }
+            code.push(ret());
+            run_with_slot_kinds(code, &[], &[SlotKind::Primitive(PrimKind::I4), SlotKind::Native], Vec::new())
+        };
+        for offset in 0..width {
+            assert_eq!(read(offset, Opcode::LdindU1), Ok(Some(Value::Int32(1))), "byte {offset}");
+            assert_eq!(
+                load_inside_local(SlotKind::Native, Instruction::simple(Opcode::Ldnull), offset, Opcode::LdindU1),
+                Ok(Some(Value::Int32(0)))
+            );
+        }
+        assert_eq!(read(width, Opcode::LdindU1), Err(Trap::Unsupported(Opcode::LdindU1)));
+        assert_eq!(read(width - 1, Opcode::LdindU2), Err(Trap::Unsupported(Opcode::LdindU2)));
+        assert_eq!(read(0, Opcode::LdindI), Ok(Some(Value::ByRef(Location::LocalBytes {
+            frame: 0, slot: 0, byte_offset: 1,
+        }))));
     }
 
     #[test]

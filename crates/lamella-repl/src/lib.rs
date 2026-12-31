@@ -11,11 +11,12 @@
 //!   migrated into the newly loaded type by stable slot order.
 //!
 //! ```no_run
-//! assert_eq!(lamella_repl::eval("1 + 2 * 3").unwrap(), "7\n");
+//! let end = if cfg!(windows) { "\r\n" } else { "\n" };
+//! assert_eq!(lamella_repl::eval("1 + 2 * 3").unwrap(), format!("7{end}"));
 //!
 //! let mut s = lamella_repl::ReplSession::new().unwrap();
 //! assert_eq!(s.submit("int x = 5;").unwrap(), "");
-//! assert_eq!(s.submit("x * 2").unwrap(), "10\n");
+//! assert_eq!(s.submit("x * 2").unwrap(), format!("10{end}"));
 //! ```
 
 use lamella_load::monomorphize::SessionInstantiations;
@@ -90,7 +91,7 @@ fn host_sleep_millis(millis: u64) {
     std::thread::sleep(std::time::Duration::from_millis(millis));
 }
 
-/// A `Vm` with the host clock installed -- the only way this crate makes one.
+/// A `Vm` with the host clock and process environment.
 ///
 /// A `Vm` without a clock is not a slower `Vm`, it is one that answers differently, and every
 /// difference is silent: `Thread.Sleep` returns at once, `Environment.TickCount` stays at 0, and
@@ -103,6 +104,7 @@ fn host_sleep_millis(millis: u64) {
 fn host_vm() -> Vm {
     let mut vm = Vm::new();
     vm.set_clock(host_now_millis, host_sleep_millis);
+    lamella_environment_host::install(&mut vm);
     vm
 }
 
@@ -704,7 +706,8 @@ enum Submission {
 /// ```no_run
 /// let mut session = lamella_repl::ReplSession::new().unwrap();
 /// assert_eq!(session.submit("int x = 5;").unwrap(), "");
-/// assert_eq!(session.submit("x * 2").unwrap(), "10\n");
+/// let end = if cfg!(windows) { "\r\n" } else { "\n" };
+/// assert_eq!(session.submit("x * 2").unwrap(), format!("10{end}"));
 /// ```
 pub struct ReplSession {
     tools: Toolchain,

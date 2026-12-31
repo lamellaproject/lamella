@@ -85,7 +85,9 @@ namespace System
         public string AbsolutePath { get { return _path; } }
         public string Query { get { return _query; } }
         public string PathAndQuery { get { return _path + _query; } }
+#if LAMELLA_SURFACE_NETFX_2_0
         public string OriginalString { get { return _original; } }
+#endif
 
         public bool IsDefaultPort { get { return _port == DefaultPort(_scheme); } }
 

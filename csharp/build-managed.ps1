@@ -77,6 +77,12 @@ $DefaultSurface = @(
     # below it.
     'LAMELLA_SURFACE_NET_7_0',
     'LAMELLA_SURFACE_NET_8_0',
+    # What .NET 9 introduced, such as TimeSpan.FromSeconds of a whole number; .NET 10, such as
+    # TimeSpan.FromMilliseconds of one and AsyncHelpers; and .NET 11, such as Utf8JsonWriter.Reset
+    # with new options.
+    'LAMELLA_SURFACE_NET_9_0',
+    'LAMELLA_SURFACE_NET_10_0',
+    'LAMELLA_SURFACE_NET_11_0',
     'LAMELLA_SURFACE_FILE_IO',
     'LAMELLA_SURFACE_SERIAL',
     'LAMELLA_SURFACE_STRING_COMPARISON',
@@ -135,7 +141,8 @@ $SurfaceRequires = [ordered]@{
     'LAMELLA_SURFACE_NETFX_3_5' = @('LAMELLA_SURFACE_NETFX_2_0')
     'LAMELLA_SURFACE_NETFX_4_0' = @('LAMELLA_SURFACE_NETFX_3_5')
     'LAMELLA_SURFACE_NETFX_4_5' = @('LAMELLA_SURFACE_NETFX_4_0')
-    'LAMELLA_SURFACE_RUNTIME_ASYNC' = @('LAMELLA_SURFACE_NETFX_4_5')
+    # The methods that a suspended method calls, AsyncHelpers, are .NET 10's.
+    'LAMELLA_SURFACE_RUNTIME_ASYNC' = @('LAMELLA_SURFACE_NET_10_0')
     'LAMELLA_SURFACE_SERIAL'    = @('LAMELLA_SURFACE_NETFX_2_0')
     'LAMELLA_SURFACE_SPAN'      = @('LAMELLA_SURFACE_GENERICS')
     'LAMELLA_SURFACE_TUPLES'    = @('LAMELLA_SURFACE_GENERICS')
@@ -151,6 +158,9 @@ $SurfaceRequires = [ordered]@{
     # And .NET 7 without .NET 5.0 describes none.
     'LAMELLA_SURFACE_NET_7_0' = @('LAMELLA_SURFACE_NET_5_0')
     'LAMELLA_SURFACE_NET_8_0' = @('LAMELLA_SURFACE_NET_7_0')
+    'LAMELLA_SURFACE_NET_9_0' = @('LAMELLA_SURFACE_NET_8_0')
+    'LAMELLA_SURFACE_NET_10_0' = @('LAMELLA_SURFACE_NET_9_0')
+    'LAMELLA_SURFACE_NET_11_0' = @('LAMELLA_SURFACE_NET_10_0')
 }
 foreach ($symbol in $SurfaceRequires.Keys) {
     if ($Define -notcontains $symbol) { continue }

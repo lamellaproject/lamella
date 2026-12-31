@@ -479,6 +479,7 @@ namespace System.IO
             return sb.ToString();
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool EndOfStream
         {
             get
@@ -488,6 +489,7 @@ namespace System.IO
                 return FillCharBuffer() == 0;
             }
         }
+#endif
 
         public override void Close()
         {

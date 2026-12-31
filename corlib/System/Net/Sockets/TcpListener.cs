@@ -21,7 +21,11 @@ namespace System.Net.Sockets
 
         public void Start() { Start(16); }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public void Start(int backlog)
+#else
+        private void Start(int backlog)
+#endif
         {
             _socket.Bind(_endpoint);
             _socket.Listen(backlog);

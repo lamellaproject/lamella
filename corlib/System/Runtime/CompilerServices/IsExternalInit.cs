@@ -1,4 +1,5 @@
 // Lamella managed corlib (from scratch). -- System.Runtime.CompilerServices.IsExternalInit
+#if LAMELLA_SURFACE_NET_5_0
 #if LAMELLA_SURFACE_NETFX_2_0
 namespace System.Runtime.CompilerServices
 {
@@ -7,4 +8,5 @@ namespace System.Runtime.CompilerServices
     {
     }
 }
+#endif
 #endif

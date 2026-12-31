@@ -12,9 +12,9 @@
 # colors -- while the prose beside both gets the colors wrong and the polarity wrong. A later
 # reader of UM2033 5.16 should take its tables and verify its sentences.
 #
-# The user button reads the same way and the manual is right about it: "when the button is
-# depressed the logic state is 1, otherwise, the logic state is 0". So every control line on this
-# board is active high.
+# LD1, LD2 and the user button B1 are active high (UM2033 Rev 5 p. 21 and MB1225 B03 sheet 13).
+# Reset is active low. B2 pulls NRST to ground through SB10 (UM2033 p. 19 and sheets 4 and 13).
+# The USB switch U21 also signals a fault low on OTG_HS_OverCurrent (sheets 4 and 9).
 
 [table]
 kind = "board"
@@ -33,7 +33,7 @@ sources = [
 ]
 notes = [
     "UM2033 CONTRADICTS ITSELF ABOUT THE LED COLORS INSIDE ONE SECTION. Its prose says the four LEDs are 'LD1, LD2, LD3, and LD4 with respectively green, orange, red, and blue colors'; Table 4, eight lines below, gives LD1 RED, LD2 GREEN, LD3 GREEN and LD4 RED, and names no orange or blue LED at all. The assignment table is taken, because it is the table that also carries the port assignments this file depends on and because the same manual family has been wrong in its prose and right in its table before. The MB1225 schematic settles it and agrees with the table: LD1 is red and LD2 is green. No color reaches an artifact -- what the disagreement changes is which document a later reader should trust, and the answer measured twice now is the tables and the schematic, never the prose.",
-    "LD3 and LD4 are deliberately not device rows. LD3 is the ARDUINO signal LED on PA12 rather than a user LED, and LD4 on PD4 indicates an OTG overcurrent condition -- neither is a general-purpose indicator a program should be told it owns.",
+    "LD3 and LD4 are deliberately not device rows, because neither is an indicator that a program owns. LD3 follows PA12, which is also the ARDUINO header's D13. LD4 lights when the USB power switch U21 pulls its FAULT output low, and PD4 reads that same line through R129, so PD4 stays an input (MB1225 B03 sheets 4, 8 and 9, UM2033 Rev 5 sections 5.9 and 5.16).",
     "The user button is on PA0, which is also the part's wake-up pin. UM2033 describes B1 as usable 'as a digital input or as a wake-up alternate function' -- this row states the digital-input reading, which is the one a program polls; the wake-up path is a power-management fact nothing here models.",
 ]
 

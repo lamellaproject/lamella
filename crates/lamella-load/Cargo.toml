@@ -24,7 +24,8 @@ lamella-generics = { path = "../lamella-generics" }
 # gates out the same bindings the interpreter does. The DEFAULT is the full desktop profile (the
 # differential's run-with-corlib runner = full ECMA-335 1st-ed compliance, incl. typed references);
 # a constrained target builds --no-default-features + an explicit subset.
-default = ["NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "typed-references", "varargs", "real-memory", "debug-names", "generics", "wifi", "board-buses", "runtime-async"]
+default = ["NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "typed-references", "varargs", "real-memory", "debug-names", "generics", "wifi", "board-buses", "runtime-async", "csharp-1-and-2-rules"]
+csharp-1-and-2-rules = ["lamella-cil-runtime/csharp-1-and-2-rules"]
 runtime-async = ["generics", "exceptions", "bcl", "lamella-cil-runtime/runtime-async"]
 # Bake-time monomorphization: a closed generic instantiation becomes its own type identity, so a
 # program naming `Pair<int,string>` runs instead of being refused. OFF turns the whole pass into the

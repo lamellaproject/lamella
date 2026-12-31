@@ -109,7 +109,7 @@ fn room<T>(values: &mut Vec<T>, capacity: usize) -> Result<(), Trap> {
 }
 
 // The space for the levels that never have to ask for more
-// (task_callbacks::limit_nesting). The outermost level calls the task setter,
+// (task_callbacks::answer_task). The outermost level calls the task setter,
 // Dispatch, RunAll, Invoke and Signal, a nested one the same without RunAll
 // and Invoke. Each then restores the marked call and its helper. The producer,
 // lock and result checks share the remaining space. All waits reuse the same

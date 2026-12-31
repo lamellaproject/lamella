@@ -8,7 +8,7 @@ use lamella_bsp_gen::fit::{fit, fit_program_store};
 use lamella_wire_host::OutputChunk;
 use lamella_wire_host::debug::{output, reason};
 use lamella_wire_host::engine::{
-    LcscCompiler, LoopbackLink, ReplError, install_host_clock,
+    LcscCompiler, LoopbackLink, ReplError, install_host_machine,
 };
 use lamella_js_frontend::interpreter::{Completion, Interpreter};
 use std::io::Write;
@@ -382,7 +382,7 @@ fn run_csharp_on_target(_path: &Path, _target: &str, _folders: &Folders) -> Ende
 /// declares no `--unsafe` at all.
 fn run_csharp(path: &Path, source: &str, program_args: &[String], folders: &Folders) -> Ended {
     match compile_csharp_assembly_with_corlib(path, source, false, &[], None, "run", folders) {
-        Ok((assembly, corlib)) => report(corlib, &assembly, program_args),
+        Ok((assembly, corlib)) => report(corlib, &assembly, path, program_args),
         Err(text) => refuse_diagnostics(&text),
     }
 }
@@ -401,12 +401,14 @@ fn run_csharp(path: &Path, source: &str, program_args: &[String], folders: &Fold
 pub(crate) fn run_here(
     corlib: Vec<u8>,
     assembly: &[u8],
+    path: &Path,
     program_args: &[String],
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Ended, ReplError> {
-    let mut link =
-        LoopbackLink::new(corlib, install_host_clock).with_program_args(program_args.to_vec());
+    let mut link = LoopbackLink::new(corlib, install_host_machine)
+        .with_program_path(path)
+        .with_program_args(program_args.to_vec());
     let mut open_error_line = false;
     let run = link
         .run_shown(1, assembly, &mut |chunk| {
@@ -472,7 +474,7 @@ fn refuse_diagnostics(text: &str) -> Ended {
 /// nothing to resolve to -- a failure that would point at the program rather than at this verb.
 fn run_project(path: &Path, program_args: &[String], folders: &Folders) -> Ended {
     match project_assembly(path, folders) {
-        Ok((assembly, corlib)) => report(corlib, &assembly, program_args),
+        Ok((assembly, corlib)) => report(corlib, &assembly, path, program_args),
         Err(refusal) => {
             crate::own_lines::full_failure(&mut std::io::stderr(), &refusal);
             Ended::Failed
@@ -554,9 +556,9 @@ pub(crate) fn program_project(
 /// Nothing of this tool's is added to a program's own ending, whatever its code, as `dotnet run`,
 /// `python` and `node` add nothing: the code itself is the answer, and an exception's report is
 /// already on standard error.
-pub(crate) fn report(corlib: Vec<u8>, assembly: &[u8], program_args: &[String]) -> Ended {
+pub(crate) fn report(corlib: Vec<u8>, assembly: &[u8], path: &Path, program_args: &[String]) -> Ended {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    match run_here(corlib, assembly, program_args, &mut out, &mut err) {
+    match run_here(corlib, assembly, path, program_args, &mut out, &mut err) {
         Ok(ended) => say_a_lost_ending(ended, &mut err),
         Err(error) => {
             crate::own_lines::full_failure(&mut err, &error.to_string());
@@ -998,12 +1000,7 @@ pub fn build_command(args: &[String]) -> ExitCode {
             build_csharp(&path, &source, parsed.flag("--unsafe"), parsed.value("--board"), &folders)
         }
         Language::Python => build_python(&path, &source, None, parsed.value("--board")),
-        Language::JavaScript => Err(format!(
-            "{}: lamella build writes no file for a JavaScript program, which is precompiled as it is \
-             sent to a board.
-Run it here with lamella run, or on a board with lamella run --device <device> or lamella deploy --device <device>.",
-            path.display()
-        )),
+        Language::JavaScript => Err(no_file_of_javascript(&path)),
     };
     let built = match built {
         Ok(built) => built,
@@ -1141,6 +1138,30 @@ Details:
     )
 }
 
+/// Why `lamella build --format` makes no image of the Python program at `path`, and what runs it.
+fn no_image_of_python(path: &Path) -> String {
+    let file = command_path(path);
+    format!(
+        "{}: --format writes an image of a C# program only. A Python program runs on a board whose Lamella \
+         firmware runs Python.\n\
+         Run it here with lamella run {file}, or on such a board with lamella run {file} --device <device>.\n\
+         Without --format, lamella build writes the .lpyc bundle that lamella deploy sends to such a board.",
+        path.display()
+    )
+}
+
+/// Why `lamella build` makes no file of the JavaScript program at `path`, and what runs it.
+fn no_file_of_javascript(path: &Path) -> String {
+    let file = command_path(path);
+    format!(
+        "{}: lamella build writes no file for a JavaScript program, which is precompiled as it is sent to a \
+         board.\n\
+         Run it here with lamella run {file}, or on a board whose Lamella firmware runs JavaScript with \
+         lamella run {file} --device <device>.",
+        path.display()
+    )
+}
+
 /// `lamella build <file> --board <id> --format <f>`: the image a chip takes, written to a file and
 /// nowhere else.
 ///
@@ -1161,6 +1182,15 @@ fn build_flashable(
     folders: &Folders,
     kind: lamella_aot::BuildKind,
 ) -> ExitCode {
+    let refusal = match language {
+        Language::CSharp => None,
+        Language::Python => Some(no_image_of_python(path)),
+        Language::JavaScript => Some(no_file_of_javascript(path)),
+    };
+    if let Some(refusal) = refusal {
+        eprintln!("lamella build: {refusal}");
+        return ExitCode::FAILURE;
+    }
     let output = match lamella_flash_routes::artifact::Output::parse(format_name) {
         Ok(output) => output,
         Err(error) => {
@@ -1177,13 +1207,6 @@ fn build_flashable(
         );
         return ExitCode::FAILURE;
     };
-    if language != Language::CSharp {
-        eprintln!(
-            "lamella build: --format builds an ahead-of-time C# image; the Python tier \
-             reaches a\nbare-metal image through a separate lowering."
-        );
-        return ExitCode::FAILURE;
-    }
     let format = match output {
         lamella_flash_routes::artifact::Output::Image(format) => format,
         lamella_flash_routes::artifact::Output::Elf => {

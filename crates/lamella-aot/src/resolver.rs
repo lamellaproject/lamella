@@ -3652,7 +3652,10 @@ impl<'a> MetadataResolver<'a> {
                 continue;
             };
             let is_generic = decodable_signature(&method).is_none_or(|signature| signature.generic_param_count > 0);
-            let body = if is_generic && slot.at.is_empty() || method.body().is_none() {
+            // A delegate type declares `Invoke` without CIL, because the runtime supplies the method (ECMA-335 6th ed II.14.6).
+            // The plan of this build has a body for it, as for a method with CIL.
+            let has_body = method.body().is_some() || method.is_runtime_impl();
+            let body = if is_generic && slot.at.is_empty() || !has_body {
                 None
             } else if depth == 0 {
                 match head {
@@ -4264,8 +4267,13 @@ impl<'a> MetadataResolver<'a> {
         Some(tagged.collect())
     }
 
-    /// Check the declaration in MethodImpl (ECMA-335 II.22.27), allowing
-    /// every choice of type arguments and overload of that member.
+    /// Whether the program itself calls, through a generic interface such as
+    /// `IList<int>`, a member that this library method implements explicitly.
+    /// The MethodImpl rows of the method's class name that member (ECMA-335,
+    /// II.22.27). The interface and the member's name are compared, not the
+    /// type arguments and not the overload, so the answer can also be `true`
+    /// for a method that the program does not call. The dispatch table below
+    /// has no entry for such a method, so the linker cannot tell from it.
     #[cfg(feature = "riscv32")]
     pub(crate) fn references_constructed_override(&self, body: &crate::generics::MonoBody) -> bool {
         let crate::generics::BodyOwner::Reference(ordinal) = body.owner else { return false };

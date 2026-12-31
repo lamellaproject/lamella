@@ -35,6 +35,7 @@ namespace System.Threading
 #endif
         }
 
+#if LAMELLA_SURFACE_NETFX_4_0
         // The lock statement starts with a clear flag (ECMA-334 §13.13).
         // Check it before the object and leave it unchanged if entry fails.
         public static void Enter(object obj, ref bool lockTaken)
@@ -44,6 +45,7 @@ namespace System.Threading
             if (!TryEnterLock(obj)) WaitForLock(obj);
             lockTaken = true;
         }
+#endif
 
         public static void Exit(object obj) { RequireObject(obj); ExitLock(obj); }
 

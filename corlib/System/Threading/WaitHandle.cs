@@ -77,11 +77,15 @@ namespace System.Threading
             {
                 const string name = "Microsoft.Win32.SafeHandles.SafeWaitHandle";
                 throw new ObjectDisposedException(name,
-                    "Cannot access a disposed object.\r\nObject name: '" + name + "'.");
+                    "Cannot access a disposed object." + Environment.NewLine + "Object name: '" + name + "'.");
             }
         }
 
+#if LAMELLA_SURFACE_NETFX_4_0
         public void Dispose()
+#else
+        void IDisposable.Dispose()
+#endif
         {
             Close();
         }

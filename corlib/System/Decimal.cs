@@ -283,6 +283,11 @@ namespace System
 
         public static Decimal operator -(Decimal d)
         {
+#if LAMELLA_CSHARP_1_AND_2_RULES && !LAMELLA_SURFACE_NETFX_2_0
+            // ECMA-334, second edition, 11.1.6, The decimal type. Negating
+            // zero also produces an arithmetic zero.
+            if (d.IsZero) return new Decimal();
+#endif
             d.flags = d.flags ^ unchecked((int)0x80000000);
             return d;
         }
@@ -298,7 +303,11 @@ namespace System
         public static bool operator <=(Decimal d1, Decimal d2) { return Compare(d1, d2) <= 0; }
         public static bool operator >=(Decimal d1, Decimal d2) { return Compare(d1, d2) >= 0; }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(Decimal value) { return Compare(this, value); }
+#else
+        private int CompareTo(Decimal value) { return Compare(this, value); }
+#endif
 
         public int CompareTo(object value)
         {
@@ -307,7 +316,11 @@ namespace System
             return Compare(this, (Decimal)value);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(Decimal value) { return Compare(this, value) == 0; }
+#else
+        private bool Equals(Decimal value) { return Compare(this, value) == 0; }
+#endif
 
         public override bool Equals(object value)
         {

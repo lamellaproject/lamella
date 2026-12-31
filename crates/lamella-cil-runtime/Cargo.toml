@@ -52,7 +52,17 @@ lamella-wire = { path = "../lamella-wire" }
 libm = { version = "0.2.16", optional = true }
 
 [features]
-default = ["bcl", "NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "generics", "board-buses", "runtime-async"]
+# An embedder can supply a process environment. Firmware omits the provider slot.
+host-environment = []
+default = ["bcl", "NETMFv4_4", "exceptions", "float", "gc", "finalizers", "math-transcendental", "generics", "board-buses", "runtime-async", "csharp-1-and-2-rules"]
+
+# Four rules that only the first versions of C# have (ECMA-334, 2nd and 4th editions). With a class library
+# that was built for C# 1 or 2, destructors that have not run yet run when the program ends, and a
+# structure's static constructor also runs at the first use of a field of such a structure. With one that was
+# built for C# 1, a `decimal` calculation that gives zero gives a zero without scale and sign, and an
+# exception that nobody catches on a thread that the program started ends that thread and not the program.
+# With any other class library a program behaves as if the feature were off.
+csharp-1-and-2-rules = []
 # Keep a marked call across suspension and complete its task on return or
 # exception (runtime async draft I.8.4.5). Pair this with the class library's
 # `LAMELLA_SURFACE_RUNTIME_ASYNC`. Without it, use classic async methods.

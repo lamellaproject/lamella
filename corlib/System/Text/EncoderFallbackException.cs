@@ -1,4 +1,5 @@
 // Lamella managed corlib (from scratch). -- System.Text.EncoderFallbackException
+#if LAMELLA_SURFACE_NETFX_2_0
 namespace System.Text
 {
 
@@ -74,3 +75,4 @@ namespace System.Text
         }
     }
 }
+#endif

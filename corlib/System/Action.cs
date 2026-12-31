@@ -2,8 +2,10 @@
 #if LAMELLA_SURFACE_NETFX_2_0
 namespace System
 {
+#if LAMELLA_SURFACE_NETFX_3_5
     /// <summary>A method that takes no arguments and returns no value.</summary>
     public delegate void Action();
+#endif
 
     /// <summary>A method that takes one argument and returns no value.</summary>
     /// <typeparam name="T">The type of the argument.</typeparam>

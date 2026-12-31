@@ -3529,6 +3529,30 @@ mod tests {
         refused_by_the_rung(board, surface::NET_8_0, "LAMELLA_SURFACE_NET_8_0");
     }
 
+    /// The .NET 9, 10 and 11 rungs are a bit each: a board that stops at one of them, or at 8.0, refuses a
+    /// program built against the next by naming that rung alone.
+    #[test]
+    fn a_program_past_the_boards_net_8_rung_is_refused_by_the_next_rung() {
+        let mut board = surface::NETFX_MASK
+            | surface::GENERICS
+            | surface::SPAN
+            | surface::NETCORE_2_0
+            | surface::NETCORE_2_1
+            | surface::NETCORE_3_0
+            | surface::NET_5_0
+            | surface::NET_7_0
+            | surface::NET_8_0;
+        for (rung, bit, symbol) in [
+            (surface::NET_9_0, 29, "LAMELLA_SURFACE_NET_9_0"),
+            (surface::NET_10_0, 30, "LAMELLA_SURFACE_NET_10_0"),
+            (surface::NET_11_0, 31, "LAMELLA_SURFACE_NET_11_0"),
+        ] {
+            assert_eq!(rung, 1 << bit, "{symbol} keeps its place on the wire");
+            refused_by_the_rung(board, rung, symbol);
+            board |= rung;
+        }
+    }
+
     #[test]
     fn version_ranges_negotiate_to_the_highest_common() {
         assert_eq!(negotiate(ProtocolRange { min: 1, max: 3 }, ProtocolRange { min: 2, max: 5 }), Some(3));

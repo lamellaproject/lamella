@@ -1070,6 +1070,15 @@ name = "lamella-elf"
 version = "0.6.0"
 
 [[package]]
+name = "lamella-environment-host"
+version = "0.6.0"
+dependencies = [
+ "lamella-cil-runtime",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lamella-esp-chip"
 version = "0.6.0"
 
@@ -1409,6 +1418,7 @@ dependencies = [
  "lamella-assemble",
  "lamella-cil-runtime",
  "lamella-clock-host",
+ "lamella-environment-host",
  "lamella-load",
  "lamella-metadata",
  "lamella-syntax",
@@ -1791,6 +1801,7 @@ dependencies = [
  "lamella-cil-runtime",
  "lamella-clock-host",
  "lamella-debug-backend",
+ "lamella-environment-host",
  "lamella-flash-backend",
  "lamella-flash-format",
  "lamella-load",

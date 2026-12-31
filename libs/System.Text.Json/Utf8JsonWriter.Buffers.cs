@@ -42,7 +42,12 @@ namespace System.Text.Json
         /// <param name="options">The settings to use for the new message.</param>
         /// <exception cref="ObjectDisposedException">The writer is disposed.</exception>
         /// <exception cref="ArgumentNullException">The buffer writer is null.</exception>
-        public void Reset(IBufferWriter<byte> bufferWriter, JsonWriterOptions options)
+#if LAMELLA_SURFACE_NET_11_0
+        public
+#else
+        private
+#endif
+        void Reset(IBufferWriter<byte> bufferWriter, JsonWriterOptions options)
         {
             RequireOpen();
             SetOutput(bufferWriter, options);

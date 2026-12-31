@@ -24,9 +24,9 @@
 # switch". Same arrangement as the plain board and different resistors: 3k3 here where that board
 # fits 10k, which is why this row is read off this board's schematic rather than shared with it.
 #
-# ALSO NOT MODELLED: the RM2's Bluetooth enable (B6_BTON) and its VDDBAT rail. The module's
-# control lines below are the four a host must drive to bring the radio up; BTON selects a function
-# of the module rather than describing how this board is wired, which is what a board row states.
+# Sheet 1 ties the RM2's Bluetooth and Wi-Fi enables to the same host pin.
+# GP23 drives B5_WLON and B6_BTON together. The board has no separate
+# host pin for Bluetooth enable.
 
 [table]
 kind = "board"
@@ -218,7 +218,7 @@ kind = "gpio-out"
 pin = "GP24"
 active = "none"
 reserved = true
-source = "Schematic sheet 1: the net WL_D leaves GPIO24 (ball 25) and lands on BOTH the RM2 module's A5_DI and its B3_IRQ -- one wire carrying host-to-module data, module-to-host data and the interrupt. A half-duplex line that changes direction has no asserted level, so none is stated."
+source = "Schematic sheet 1 shows three paths from GPIO24 (pin 25) on WL_D. The line reaches RM2 A5_DI directly, A6_DO through R10 (470 ohms) and B3_IRQ through R11 (10 kohms). It carries data in both directions and the interrupt."
 
 [[devices]]
 name = "rm2-cs"

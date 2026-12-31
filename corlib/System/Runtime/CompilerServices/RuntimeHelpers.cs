@@ -19,6 +19,7 @@ namespace System.Runtime.CompilerServices
             [Lamella.Runtime.RuntimeProvided] get { throw new NotSupportedException(); }
         }
 
+#if LAMELLA_SURFACE_NETFX_4_0
         /// <summary>Ensures the remaining stack is large enough for the average .NET function.</summary>
         /// <remarks>
         /// IMPORTANT: this runtime bounds the call stack by FRAME COUNT and raises a reported
@@ -28,6 +29,7 @@ namespace System.Runtime.CompilerServices
         public static void EnsureSufficientExecutionStack()
         {
         }
+#endif
 
 #if LAMELLA_SURFACE_NETCORE_3_0
         /// <summary>The elements of <paramref name="array"/> that <paramref name="range"/> names, in an array of their own.

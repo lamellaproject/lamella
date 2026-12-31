@@ -111,7 +111,11 @@ namespace System
             return text;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(Version value)
+#else
+        private int CompareTo(Version value)
+#endif
         {
             if ((object)value == null) return 1;
             if (_major != value._major) return _major > value._major ? 1 : -1;
@@ -129,7 +133,11 @@ namespace System
             return CompareTo(other);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(Version obj)
+#else
+        private bool Equals(Version obj)
+#endif
         {
             if ((object)obj == null) return false;
             return _major == obj._major && _minor == obj._minor

@@ -22,7 +22,8 @@ use lamella_token::Token;
 
 #[cfg(feature = "reflection")]
 use super::super::{
-    bind_reflect_fields, record_reflect_field, record_reflect_method, sigtype_to_type_handle,
+    bind_reflect_fields, in_vectors, record_reflect_field, record_reflect_method, sigtype_to_type_handle, vector_type,
+    MemberSignatures,
 };
 use super::super::record_target_attributes;
 #[cfg(feature = "reflection")]
@@ -60,6 +61,17 @@ impl ReflectedTypes<'_, '_> {
     ///
     /// A type that nothing names has no handle, and no program can ask for its record.
     pub(super) fn record(mut self, module: &mut Module) -> u32 {
+        // An attribute may be the only place that names a base type. Its handle
+        // must be known before a derived type records that base.
+        #[cfg(feature = "reflection")]
+        for (index, entry) in self.emitted {
+            super::super::attribute_types::bind_instantiation(
+                module,
+                &self.instantiations[*index].name,
+                self.sources[entry.source].asm,
+                entry.type_id,
+            );
+        }
         for position in 0..self.emitted.len() {
             if module.type_handle_of(self.emitted[position].1.type_id).is_some() {
                 self.record_type(module, position);
@@ -177,6 +189,10 @@ impl ReflectedTypes<'_, '_> {
 
         let mut instance_slots = entry.own_field_slots.iter();
         let mut static_slots = entry.own_static_slots.iter();
+        let arguments = want.arguments.iter()
+            .map(|sig| lamella_generics::sig_to_type_arg(&sources[want.world].assembly, sig))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default();
         let mut fields = Vec::new();
         for field in type_def.fields() {
             let token = self.next_token(FIELD | CONSTRUCTED_MEMBER);
@@ -192,9 +208,12 @@ impl ReflectedTypes<'_, '_> {
             }
             module.bind_field_type(asm, token, entry.type_id);
             record_target_attributes(&source.assembly, module, source.asm, member, field.token());
-            fields.extend(record_reflect_field(module, handle, member, &field, &mut |module, signature| {
-                self.handle_of_signature(module, position, signature)
-            }));
+            let mut types = MemberSignatures {
+                assembly: &source.assembly,
+                arguments: &arguments,
+                resolve: &mut |module, signature| self.handle_of_signature(module, position, signature),
+            };
+            fields.extend(record_reflect_field(module, handle, member, &field, &mut types));
         }
         bind_reflect_fields(module, handle, fields);
 
@@ -222,14 +241,13 @@ impl ReflectedTypes<'_, '_> {
                 bind_explicit_bodies(module, asm, token, entry, row, self.explicit);
             }
             record_target_attributes(&source.assembly, module, source.asm, member, method.token());
+            let mut types = MemberSignatures {
+                assembly: &source.assembly,
+                arguments: &arguments,
+                resolve: &mut |module, signature| self.handle_of_signature(module, position, signature),
+            };
             methods.extend(record_reflect_method(
-                &source.assembly,
-                module,
-                source.asm,
-                handle,
-                member,
-                &method,
-                &mut |module, signature| self.handle_of_signature(module, position, signature),
+                &source.assembly, module, source.asm, handle, member, &method, &mut types,
             ));
         }
         module.bind_type_methods(handle, methods);
@@ -251,8 +269,11 @@ impl ReflectedTypes<'_, '_> {
     }
 
     /// The handle of the type that `signature`, of a member of the type at `position`, names once the type
-    /// arguments are in place; nothing for an array, a pointer and a type that the lowering did not make.
+    /// arguments are in place; nothing for a rectangular array, a pointer and a type that the lowering did not make.
     fn handle_of_signature(&mut self, module: &mut Module, position: usize, signature: &SigType) -> Option<u64> {
+        if let SigType::SzArray(element) = signature {
+            return self.handle_of_signature(module, position, element).and_then(vector_type);
+        }
         let (emitted, sources) = (self.emitted, self.sources);
         let (index, entry) = &emitted[position];
         let want = &self.instantiations[*index];
@@ -306,18 +327,23 @@ impl ReflectedTypes<'_, '_> {
                 },
                 _ => continue,
             };
-            let mut constructed = |module: &mut Module, signature: &SigType| {
-                matches!(signature, SigType::GenericInst { .. })
-                    .then(|| self.handle_of_constructed(module, written_in, written_in, signature, &[]))
-                    .flatten()
+            let mut constructed = |module: &mut Module, signature: &SigType, sequence: u16| {
+                let (element, vectors) = in_vectors(signature);
+                if !matches!(element, SigType::GenericInst { .. }) {
+                    return None;
+                }
+                let handle = self.handle_of_constructed(module, written_in, written_in, element, &[])?;
+                let handle = (0..vectors).try_fold(handle, |handle, _| vector_type(handle))?;
+                module.forget_signature_type(member, sequence);
+                Some(handle)
             };
-            if let Some(handle) = result.and_then(|signature| constructed(module, &signature)) {
+            if let Some(handle) = result.and_then(|signature| constructed(module, &signature, 0)) {
                 module.bind_member_type(member, handle);
             }
             let mut recorded = module.method_params(member);
             let mut found = false;
-            for (parameter, signature) in recorded.iter_mut().zip(&parameters) {
-                if let Some(handle) = constructed(module, signature) {
+            for (sequence, (parameter, signature)) in (1..).zip(recorded.iter_mut().zip(&parameters)) {
+                if let Some(handle) = constructed(module, signature, sequence) {
                     parameter.type_handle = handle;
                     found = true;
                 }

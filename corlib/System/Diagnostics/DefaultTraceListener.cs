@@ -21,7 +21,7 @@ namespace System.Diagnostics
         {
             if (NeedIndent) WriteIndent();
             DebugWrite(message);
-            DebugWrite("\n");
+            DebugWrite(Environment.ConsoleNewLine);
             NeedIndent = true;
         }
     }

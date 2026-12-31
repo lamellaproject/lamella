@@ -18,8 +18,12 @@ namespace System
         Parameter = 0x0800,
         Delegate = 0x1000,
         ReturnValue = 0x2000,
+#if LAMELLA_SURFACE_NETFX_2_0
         GenericParameter = 0x4000,
-        All = 32767
+        All = 0x7FFF
+#else
+        All = 0x3FFF
+#endif
     }
     [AttributeUsage(AttributeTargets.All, Inherited = true, AllowMultiple = false)]
     public class Attribute

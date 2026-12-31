@@ -95,6 +95,7 @@ namespace System.Text.Json
             return Count(false);
         }
 
+#if LAMELLA_SURFACE_NET_9_0
         /// <summary>Counts every property in this object, including repeated names.</summary>
         /// <exception cref="InvalidOperationException">This element is not an object.</exception>
         /// <exception cref="ObjectDisposedException">The containing document is disposed.</exception>
@@ -103,6 +104,7 @@ namespace System.Text.Json
             Require(JsonValueKind.Object);
             return Count(true);
         }
+#endif
 
         private int Count(bool property)
         {

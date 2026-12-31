@@ -30,7 +30,11 @@ namespace System
         public string ToString(IFormatProvider provider) { NumberFormatter.Ask(false, null, provider); return ToString(); }
         public string ToString(string format, IFormatProvider provider) { NumberFormatter.Ask(false, format, provider); return NumberFormatter.FormatUnsigned(this, format); }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(ulong obj) { return this == obj; }
+#else
+        private bool Equals(ulong obj) { return this == obj; }
+#endif
 
         public override bool Equals(object obj)
         {
@@ -44,7 +48,11 @@ namespace System
             return (int)value ^ (int)(value >> 32);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(ulong value)
+#else
+        private int CompareTo(ulong value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;

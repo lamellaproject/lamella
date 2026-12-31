@@ -55,7 +55,9 @@ namespace System.Reflection
             [Lamella.Runtime.RuntimeProvided] get { return false; }
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         [Lamella.Runtime.RuntimeProvided] public object GetRawConstantValue() { return null; }
+#endif
 
 #if LAMELLA_SURFACE_NETFX_4_0
         /// <summary>Whether two references are to the same field, or both are null.</summary>

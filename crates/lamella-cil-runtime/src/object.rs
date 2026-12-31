@@ -2547,6 +2547,24 @@ impl Heap {
         }
     }
 
+    /// Puts every object whose destructor has still to run behind those in `pending`, the newest one first, also where
+    /// the program can reach it. Where the memory for all of them cannot be had, it takes as many as there is room for, and
+    /// the others stay registered.
+    #[cfg(all(feature = "csharp-1-and-2-rules", feature = "finalizers"))]
+    pub(crate) fn queue_exit_finalizers(
+        &mut self,
+        pending: &mut alloc::collections::VecDeque<ObjectRef>,
+    ) {
+        let count = self.finalize_registered.iter().filter(|&&registered| registered).count();
+        let _ = pending.try_reserve_exact(count);
+        let room = pending.capacity() - pending.len();
+        let registered = self.finalize_registered.iter_mut().enumerate().rev().filter(|(_, registered)| **registered);
+        for (index, registered) in registered.take(room) {
+            *registered = false;
+            pending.push_back(ObjectRef(index as u32));
+        }
+    }
+
     /// Reclaims every object unreachable from the roots and compacts the survivors,
     /// returning the objects promoted for finalization (the f-reachable set) at their new
     /// positions -- always empty without the `finalizers` feature. When the memory a collection

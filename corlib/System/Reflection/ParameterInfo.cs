@@ -20,6 +20,12 @@ namespace System.Reflection
         public int Position { get { return _position; } }
         public Type ParameterType { get { return _parameterType; } }
         public string Name { get { return _name; } }
+
+        public override string ToString()
+        {
+            string type = _member.SignatureTypeName(_position);
+            return _position < 0 ? type : type + " " + _name;
+        }
         public MemberInfo Member { get { return _member; } }
 
         public virtual object[] GetCustomAttributes(bool inherit)

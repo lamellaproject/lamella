@@ -133,10 +133,13 @@ namespace System
 
         public static TimeSpan FromTicks(long value) { return new TimeSpan(value); }
 
+#if LAMELLA_SURFACE_NET_10_0
         /// <summary>A span of <paramref name="value"/> whole milliseconds.</summary>
         /// <exception cref="OverflowException">The result is outside the tick range.</exception>
         public static TimeSpan FromMilliseconds(long value) { return new TimeSpan(ScaleTicks(value, TicksPerMillisecond)); }
+#endif
 
+#if LAMELLA_SURFACE_NET_9_0
         /// <summary>A span of <paramref name="value"/> whole seconds.</summary>
         /// <exception cref="OverflowException">The result is outside the tick range.</exception>
         public static TimeSpan FromSeconds(long value) { return new TimeSpan(ScaleTicks(value, TicksPerSecond)); }
@@ -144,6 +147,7 @@ namespace System
         /// <summary>A span of <paramref name="value"/> whole minutes.</summary>
         /// <exception cref="OverflowException">The result is outside the tick range.</exception>
         public static TimeSpan FromMinutes(long value) { return new TimeSpan(ScaleTicks(value, TicksPerMinute)); }
+#endif
 
         private static long ScaleTicks(long value, long scale)
         {
@@ -198,7 +202,11 @@ namespace System
         public static bool operator <=(TimeSpan left, TimeSpan right) { return left._ticks <= right._ticks; }
         public static bool operator >=(TimeSpan left, TimeSpan right) { return left._ticks >= right._ticks; }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(TimeSpan value)
+#else
+        private int CompareTo(TimeSpan value)
+#endif
         {
             if (_ticks < value._ticks) return -1;
             if (_ticks > value._ticks) return 1;
@@ -212,7 +220,11 @@ namespace System
             return CompareTo((TimeSpan)obj);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(TimeSpan value) { return _ticks == value._ticks; }
+#else
+        private bool Equals(TimeSpan value) { return _ticks == value._ticks; }
+#endif
 
         public override bool Equals(object obj)
         {

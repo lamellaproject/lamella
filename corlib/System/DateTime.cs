@@ -292,7 +292,11 @@ namespace System
             return days[month] - days[month - 1];
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(DateTime value)
+#else
+        private int CompareTo(DateTime value)
+#endif
         {
             if (InternalTicks < value.InternalTicks) return -1;
             if (InternalTicks > value.InternalTicks) return 1;
@@ -306,7 +310,11 @@ namespace System
             return CompareTo((DateTime)obj);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(DateTime value) { return InternalTicks == value.InternalTicks; }
+#else
+        private bool Equals(DateTime value) { return InternalTicks == value.InternalTicks; }
+#endif
 
         // Only another DateTime with the same ticks compares equal. Kind does not affect equality.
         public override bool Equals(object obj)

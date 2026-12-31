@@ -11,10 +11,12 @@ namespace System.Reflection
             [Lamella.Runtime.RuntimeProvided] get { return null; }
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public ParameterInfo ReturnParameter
         {
             get { return new ParameterInfo(this, -1, ReturnType, null); }
         }
+#endif
 
 #if LAMELLA_SURFACE_NETFX_4_0
         /// <summary>Whether two references are to the same method, or both are null.</summary>

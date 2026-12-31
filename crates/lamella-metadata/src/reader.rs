@@ -198,12 +198,9 @@ pub struct CustomAttribute<'a> {
     pub value: &'a [u8],
 }
 
-/// One decoded argument value of a custom attribute (II.23.3): a positional (fixed)
-/// constructor argument, or a named field/property value. The set covers the elem-types
-/// a `Elem` / `FieldOrPropType` can carry for the attribute surface the interpreter
-/// instantiates -- the primitives, `string`, a `System.Type` (`typeof(X)`), and an enum
-/// value (its underlying integer). Strings and the `typeof` type name are borrowed from the
-/// blob so the decoder allocates nothing; the caller materializes them.
+/// A positional or named argument of a custom attribute (ECMA-335, sixth edition,
+/// II.23.3, Custom attributes). Strings and serialized type names borrow their text
+/// from the attribute. Arrays and boxes own their decoded contents.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttrArg<'a> {
     /// A boolean.
@@ -230,24 +227,22 @@ pub enum AttrArg<'a> {
     /// A `System.Type` argument (`typeof(X)`): the borrowed type NAME the blob serializes
     /// (its reflection name, e.g. `"Program"`). The caller resolves it to a type handle.
     Type(&'a str),
+    /// A scalar passed as an object. Its tag distinguishes values with the same integer representation.
+    Boxed(AttrElement<'a>, Box<AttrArg<'a>>),
     /// A single-dimension array argument (`new int[]{...}` / `new string[]{...}`): the type its
     /// elements were written at, then the decoded elements in order. A NULL array (`NumElem ==
     /// 0xFFFF_FFFF`, ECMA-335 6th ed II.23.3) decodes as [`AttrArg::Null`], not as an empty `Array`.
     Array(AttrElement<'a>, Vec<AttrArg<'a>>),
 }
 
-/// The element type of an array argument (ECMA-335 6th ed II.23.3), as the constructor's parameter
-/// signature or the blob gives it, so the array the attribute holds can be created at that type.
+/// The type of an array element or a boxed value in a custom attribute.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttrElement<'a> {
     /// An element of this signature type: a primitive's or `string`'s own, `object`, a class (a
     /// `System.Type`, the one class an attribute argument may have besides those: ECMA-334 2nd ed
     /// 24.1.3, ECMA-335 6th ed II.23.3), or an enum as a constructor's signature names it.
     Sig(SigType),
-    /// An enum the blob names by its serialized type name (the elements of a named argument's array,
-    /// or of a boxed array), whose elements were read at the enum's underlying width (ECMA-335 6th ed
-    /// II.23.3: such an enum is the byte `0x55` and the name, and its value that of its underlying
-    /// integer type).
+    /// An enum named in the blob. Its value is read at the width of the underlying integer.
     Enum(&'a str),
 }
 
@@ -260,6 +255,8 @@ pub struct AttrNamed<'a> {
     pub is_field: bool,
     /// The member's name.
     pub name: &'a str,
+    /// The type its value is written at, for an enum its underlying type.
+    pub ty: SigType,
     /// The value to assign.
     pub value: AttrArg<'a>,
 }
@@ -437,7 +434,18 @@ fn read_tagged_value<'a>(
     enum_width: &dyn Fn(&str) -> u8,
 ) -> Option<AttrArg<'a>> {
     let value_type = read_field_or_prop_type(reader, enum_width)?;
-    read_field_or_prop_value(reader, &value_type, enum_width)
+    let value = read_field_or_prop_value(reader, &value_type, enum_width)?;
+    if matches!(
+        value,
+        AttrArg::Bool(_) | AttrArg::Char(_) | AttrArg::Int(_) | AttrArg::UInt(_) | AttrArg::R4(_) | AttrArg::R8(_)
+    ) {
+        let ty = match value_type {
+            (_, Some(name)) => AttrElement::Enum(name),
+            (sig, None) => AttrElement::Sig(sig),
+        };
+        return Some(AttrArg::Boxed(ty, Box::new(value)));
+    }
+    Some(value)
 }
 
 /// Decodes a custom-attribute value blob (II.23.3) against its constructor's parameter
@@ -476,6 +484,7 @@ pub fn decode_custom_attribute<'a>(
         named.push(AttrNamed {
             is_field,
             name,
+            ty: value_type.0,
             value,
         });
     }
@@ -3147,11 +3156,13 @@ mod tests {
                 AttrNamed {
                     is_field: true,
                     name: "Note",
+                    ty: SigType::String,
                     value: AttrArg::Str("hi"),
                 },
                 AttrNamed {
                     is_field: true,
                     name: "Shade",
+                    ty: SigType::I4,
                     value: AttrArg::Int(40),
                 },
             ]
@@ -3171,6 +3182,7 @@ mod tests {
             [AttrNamed {
                 is_field: true,
                 name: "Kind",
+                ty: SigType::Class(Token(0)),
                 value: AttrArg::Type("Program"),
             }]
         );
@@ -3227,6 +3239,20 @@ mod tests {
     }
 
     #[test]
+    fn decodes_boxed_byte_and_enum_with_the_same_value() {
+        let blob = [1, 0, element::U1, 250, 0x55, 1, b'E', 250, 0, 0];
+        let parameters = [SigType::Object, SigType::Object];
+        let decoded = decode_custom_attribute(&blob, &parameters, &|_| element::U1).unwrap();
+        assert_eq!(
+            decoded.fixed,
+            [
+                AttrArg::Boxed(AttrElement::Sig(SigType::U1), Box::new(AttrArg::UInt(250))),
+                AttrArg::Boxed(AttrElement::Enum("E"), Box::new(AttrArg::UInt(250))),
+            ]
+        );
+    }
+
+    #[test]
     fn decodes_named_array_arguments() {
         let numbers = [
             0x01, 0x00, 0x01, 0x00, 0x53, 0x1D, 0x08, 0x07, b'N', b'u', b'm', b'b', b'e', b'r', b's',
@@ -3238,6 +3264,7 @@ mod tests {
             [AttrNamed {
                 is_field: true,
                 name: "Numbers",
+                ty: SigType::SzArray(alloc::boxed::Box::new(SigType::I4)),
                 value: AttrArg::Array(AttrElement::Sig(SigType::I4), alloc::vec![AttrArg::Int(7), AttrArg::Int(12)]),
             }]
         );
@@ -3251,6 +3278,7 @@ mod tests {
             [AttrNamed {
                 is_field: false,
                 name: "Types",
+                ty: SigType::SzArray(alloc::boxed::Box::new(SigType::Class(Token(0)))),
                 value: AttrArg::Array(
                     AttrElement::Sig(SigType::Class(Token(0))),
                     alloc::vec![AttrArg::Type("A"), AttrArg::Null],

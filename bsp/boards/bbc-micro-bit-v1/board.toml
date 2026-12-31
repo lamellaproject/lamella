@@ -105,13 +105,15 @@ source = "micro:bit v1.5 schematic: sheet 5 wires the nRF51822's pins 42, 41 and
 # column lines SINK it (asserted low), the same electrical convention as the v2 -- and that is
 # where the resemblance ends.
 #
-# This display is not a smaller v2. The v2 is a plain 5x5: one pin per row, one per column, and
-# pixel (r,c) is lit by asserting row r and column c. This board drives the same 25 LEDs from a
-# 3x9 CHARLIEPLEXED grid, so a screen pixel does not correspond to a (row, column) pair by any
-# arithmetic -- the mapping is a 27-entry table (25 LEDs plus two unused grid positions) that can
-# only be transcribed. The table itself is NOT stated here: it is not a per-pin fact and the
-# device schema has no shape for it, so it lives in the hand-written board class WITH this same
-# citation.
+# The v2 is a plain 5x5: one pin per row, one per column. Here the same 25 LEDs sit in a matrix of
+# three rows and nine columns, so a screen pixel does not follow from its row and column by any
+# arithmetic. The v1.3B and v1.5 schematics show the same matrix: sheet 1 wires LED1 to LED25 between
+# ROW1 to ROW3 and COL1 to COL9, with a 220 ohm resistor in each column and no LED where row 2 meets
+# columns 8 and 9, and sheet 5 gives the twelve pins.
+#
+# Which position lights which screen pixel is a table of 27 entries. It is not a fact about one pin, so
+# this file has no row for it: the `pixel` function in swift/MicroBitV1.swift holds it, and gives -1 for
+# the two positions with no LED.
 #
 # Source for the whole matrix, pins and map alike: the micro:bit Foundation's own runtime,
 # lancaster-university/microbit-dal, inc/drivers/MicroBitMatrixMaps.h -- MICROBIT_DISPLAY_ROW1 =

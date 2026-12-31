@@ -44,12 +44,9 @@ bench-counters = []
 # on its own, and an image that never calls `eval` pays none of it.
 eval = []
 
-# Records which REALM objects a program ever writes, for the residency work's mutation census.
-#
-# It exists as a feature rather than a runtime flag because it puts a branch and a set insertion on
-# `object_mut`, which is the single hottest accessor in the engine -- a build being TIMED must not
-# carry it, for the same reason `bench-counters` is off by default. It answers one question: is the
-# set of realm objects a program mutates small enough that a copy-on-write realm is justified?
+# Records which of the language's built-in objects a program changes. It is a feature and not a setting
+# at run time, because it adds work to every change of an object (`object_mut`), and an ordinary build
+# does not carry that.
 mutation-census = []
 
 # THE COLLECTOR's STRESS BUILD, FOR TESTS ONLY: a place the object table frees is never given to another

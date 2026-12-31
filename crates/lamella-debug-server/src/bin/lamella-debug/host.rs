@@ -43,10 +43,12 @@ pub fn backend(plan: &Plan) -> Result<Box<dyn DebugBackend>, String> {
         None => InterpreterBackend::new(program.module, program.entry),
     };
     let args = plan.args.clone();
+    let program_path = lamella_wire_host::engine::program_path(&plan.image);
     Ok(Box::new(
         backend
             .configure_machine(move |module, vm| {
                 host_machine(module, vm);
+                vm.set_program_path(program_path);
                 vm.set_program_args(args);
             })
             .polled(),

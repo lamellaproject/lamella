@@ -95,6 +95,14 @@ pub enum TypeArg {
 }
 
 impl TypeArg {
+    /// The primitive represented by a full type name in reflection metadata.
+    #[must_use]
+    pub fn primitive(name: &str) -> Option<Self> {
+        (element::VOID..=element::OBJECT)
+            .find(|&byte| name != "?" && primitive_name(byte) == name)
+            .map(Self::Primitive)
+    }
+
     /// Whether this type mentions no type parameter anywhere inside it -- the property that makes an
     /// instantiation emittable.
     #[must_use]
@@ -4029,6 +4037,7 @@ mod tests {
             (element::TYPEDBYREF, "System.TypedReference"),
         ] {
             assert_eq!(TypeArg::Primitive(byte).name(), name);
+            assert_eq!(TypeArg::primitive(name), Some(TypeArg::Primitive(byte)));
         }
     }
 

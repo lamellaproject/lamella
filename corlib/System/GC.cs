@@ -1,4 +1,17 @@
 // Lamella managed corlib (from scratch). -- System.GC
+#if LAMELLA_CSHARP_1_AND_2_RULES
+namespace Lamella.Runtime
+{
+    // The loader reads the edition from the core library even when the program
+    // never mentions GC or Decimal. Only the libraries for C# 1 and 2 have one of these.
+#if LAMELLA_SURFACE_NETFX_2_0
+    internal sealed class CSharp2Rules { }
+#else
+    internal sealed class CSharp1Rules { }
+#endif
+}
+#endif
+
 #if LAMELLA_SURFACE_GC
 namespace System
 {

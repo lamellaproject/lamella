@@ -3,11 +3,13 @@ namespace System.IO
 {
     public abstract class TextWriter : MarshalByRefObject, IDisposable
     {
-        private string _coreNewLine = "\n";
+        private string _coreNewLine;
+
+        /// <summary>The terminator appended by WriteLine. Assigning null restores the default.</summary>
         public virtual string NewLine
         {
-            get { return _coreNewLine; }
-            set { _coreNewLine = (object)value == null ? "\n" : value; }
+            get { return (object)_coreNewLine == null ? Environment.ConsoleNewLine : _coreNewLine; }
+            set { _coreNewLine = value; }
         }
 
         public virtual void Write(char value) { }
@@ -58,7 +60,11 @@ namespace System.IO
             Dispose(true);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public void Dispose()
+#else
+        void IDisposable.Dispose()
+#endif
         {
             Dispose(true);
         }

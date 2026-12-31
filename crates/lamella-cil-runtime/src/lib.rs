@@ -27,6 +27,7 @@ pub const fn native_pointer_size() -> u32 {
 }
 
 pub mod block;
+pub mod environment;
 #[cfg(feature = "exceptions")]
 pub mod exception;
 pub mod fs;

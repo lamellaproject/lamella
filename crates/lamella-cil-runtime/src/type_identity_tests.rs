@@ -1,5 +1,5 @@
 use super::*;
-use crate::module::{MethodParam, ReflectType};
+use crate::module::{AttrValue, MethodParam, ReflectType};
 use alloc::{boxed::Box, vec};
 use lamella_token::Token;
 
@@ -181,12 +181,13 @@ fn type_identity_attribute_values_and_arrays_use_the_same_reference() {
             let module = stored(module, mode);
             let mut vm = Vm::new();
             let expected = type_from_handle(&mut vm, &module, &[Value::NativeInt(NAMED as i64)]).unwrap().unwrap();
-            assert_eq!(materialize_attr_value(&mut vm, &module, &AttrValue::Type(alias)), Ok(expected.clone()));
+            let mut read = |value: AttrValue| attribute_value(&mut vm, &module, &mut value.recorded(&mut Vec::new()));
+            assert_eq!(read(AttrValue::Type(alias)), Ok(expected.clone()));
             let array = AttrValue::Array {
                 element: CastElem::Lenient,
                 elements: vec![AttrValue::Type(alias), AttrValue::Null].into_boxed_slice(),
             };
-            let Value::Object(array) = materialize_attr_value(&mut vm, &module, &array).unwrap() else {
+            let Value::Object(array) = read(array).unwrap() else {
                 panic!("attribute Type array");
             };
             assert_eq!(vm.heap().array_get(array, 0), Some(expected));

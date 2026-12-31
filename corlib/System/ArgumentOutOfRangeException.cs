@@ -8,7 +8,9 @@ namespace System
         public ArgumentOutOfRangeException() : base("Specified argument was out of the range of valid values.") { }
         public ArgumentOutOfRangeException(string paramName) : base("Specified argument was out of the range of valid values.", paramName) { }
         public ArgumentOutOfRangeException(string paramName, string message) : base(message, paramName) { }
+#if LAMELLA_SURFACE_NETFX_2_0
         public ArgumentOutOfRangeException(string message, Exception innerException) : base(message, innerException) { }
+#endif
         public ArgumentOutOfRangeException(string paramName, object actualValue, string message) : base(message, paramName) { _actualValue = actualValue; }
 
         public virtual object ActualValue

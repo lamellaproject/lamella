@@ -40,7 +40,11 @@ namespace System
             return CompareTo((float)obj);
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(float value)
+#else
+        private int CompareTo(float value)
+#endif
         {
             if (this < value) return -1;
             if (this > value) return 1;
@@ -63,7 +67,11 @@ namespace System
             return false;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(float obj)
+#else
+        private bool Equals(float obj)
+#endif
         {
             if (this != this && obj != obj) return true;
             return this == obj;

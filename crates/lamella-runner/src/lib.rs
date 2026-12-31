@@ -760,7 +760,7 @@ fn run_program_reporting(
     publish_wall_clock(&loaded.module, &mut vm);
     let args = lamella_cil_runtime::entry_args(&loaded.module, &mut vm, loaded.entry);
     let outcome = run_interruptible(&loaded.module, &mut vm, loaded.entry, args, service);
-    let stdout = String::from_utf16_lossy(vm.output());
+    let stdout = collected_output(&mut vm);
     match outcome {
         Ok(Ran::Finished(value)) => {
             (RunResult { exit: process_exit_code(&loaded.module, &vm, value.as_ref()), stdout }, None)
@@ -768,9 +768,23 @@ fn run_program_reporting(
         Ok(Ran::Interrupted) => (RunResult { exit: INTERRUPTED_EXIT, stdout }, None),
         Err(trap) => (
             RunResult { exit: trap.exit_code(), stdout },
-            Some(Fault::Trapped(format!("TRAP: {trap}"))),
+            Some(Fault::Trapped(trap_report(&trap))),
         ),
     }
+}
+
+fn trap_report(trap: &lamella_cil_runtime::Trap) -> String {
+    format!("TRAP: {trap}")
+}
+
+/// A local run returns a single transcript. A streaming host has already
+/// delivered each worker report on its error stream during the run.
+fn collected_output(vm: &mut Vm) -> String {
+    let mut output = String::from_utf16_lossy(vm.output());
+    for trap in vm.take_worker_exceptions() {
+        push_line(&mut output, &trap_report(&trap));
+    }
+    output
 }
 
 /// Append `line` to `output` as a line of its own: after a newline when the output so far stops
@@ -1692,6 +1706,9 @@ fn stream_output(transport: &mut impl Transport, vm: &mut Vm) -> Result<(), Tran
     vm.discard_output(sent);
     let sent = stream_units(transport, debug::output::DEBUG, vm.debug_output())?;
     vm.discard_debug_output(sent);
+    for trap in vm.take_worker_exceptions() {
+        send_report(transport, &trap_report(&trap))?;
+    }
     Ok(())
 }
 
@@ -1759,14 +1776,12 @@ fn output_header(stream: u8, text: &[u8]) -> [u8; 2] {
 /// What ends a report of the runner's own on the error stream: nothing when `text` already ends its
 /// line, and a newline when it does not. A report is then a line of its own on the wire, as it is in
 /// the in-process result ([`push_line`]), and whatever a host prints next starts a line of its own.
-#[cfg(feature = "baked-image")]
 fn report_tail(text: &str) -> &'static str {
     if text.ends_with('\n') { "" } else { "\n" }
 }
 
 /// [`send_output`] of a report of the runner's own, on the error stream as a line of its own
 /// ([`report_tail`]).
-#[cfg(feature = "baked-image")]
 fn send_report(transport: &mut impl Transport, text: &str) -> Result<(), TransportError> {
     send_output(transport, debug::output::STDERR, &format!("{text}{}", report_tail(text)))
 }
@@ -1959,7 +1974,7 @@ fn run_until_stop(
             }
             Ok(Slice::Finished(value)) => return Ok(RunStop::Done(run_result_of(module, vm, &value))),
             Err(trap) => {
-                return Ok(RunStop::Trap(fault(transport, vm, &format!("TRAP: {trap}"), trap.exit_code())?));
+                return Ok(RunStop::Trap(fault(transport, vm, &trap_report(&trap), trap.exit_code())?));
             }
         }
         if let Some(stop) = service_wire(transport, program, caps)? {
@@ -2340,9 +2355,9 @@ fn run_image_reporting(
     let (exit, fault) = match outcome {
         Ok(lamella_cil_runtime::Ran::Finished(value)) => (process_exit_code(&module, &vm, value.as_ref()), None),
         Ok(lamella_cil_runtime::Ran::Interrupted) => (INTERRUPTED_EXIT, None),
-        Err(trap) => (trap.exit_code(), Some(format!("TRAP: {trap}"))),
+        Err(trap) => (trap.exit_code(), Some(trap_report(&trap))),
     };
-    (RunResult { exit, stdout: String::from_utf16_lossy(vm.output()) }, fault)
+    (RunResult { exit, stdout: collected_output(&mut vm) }, fault)
 }
 
 /// The exit code a run that was INTERRUPTED reports: the program produced no value, and the caller
@@ -3480,7 +3495,7 @@ pub fn run_deployed_with(
         }
         Ok(lamella_cil_runtime::Ran::Interrupted) => Ok(Deployed::Interrupted),
         Err(trap) => {
-            let result = fault(transport, &vm, &format!("TRAP: {trap}"), trap.exit_code())?;
+            let result = fault(transport, &vm, &trap_report(&trap), trap.exit_code())?;
             Ok(completed(transport, result, debug::reason::TRAP))
         }
     }

@@ -441,7 +441,11 @@ namespace System
         }
 #endif
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public bool Equals(Guid g)
+#else
+        private bool Equals(Guid g)
+#endif
         {
             return _a == g._a && _b == g._b && _c == g._c
                 && _d == g._d && _e == g._e && _f == g._f && _g == g._g
@@ -479,7 +483,11 @@ namespace System
             return 0;
         }
 
+#if LAMELLA_SURFACE_NETFX_2_0
         public int CompareTo(Guid value)
+#else
+        private int CompareTo(Guid value)
+#endif
         {
             int r = CompareUInt(_a, value._a);
             if (r != 0) return r;

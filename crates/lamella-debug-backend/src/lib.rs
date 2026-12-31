@@ -415,6 +415,13 @@ pub trait DebugBackend {
         None
     }
 
+    /// What a run of the program without a debugger writes to its error stream while the program runs on, produced
+    /// since the previous call: the report of an exception that ended one thread and not the program. The default is
+    /// `None`, for a target on which such an exception ends the program, which its [`Stop`] reports.
+    fn take_error_output(&mut self) -> Option<String> {
+        None
+    }
+
     /// The program's threads that have not finished, the main thread first while it runs, each with
     /// the id a client names it by and the name it shows.
     ///

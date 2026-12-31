@@ -6,6 +6,7 @@ namespace System
     {
         private readonly PlatformID _platform;
         private readonly Version _version;
+        private readonly string _servicePack;
         private string _versionString;
 
 #if LAMELLA_SURFACE_NET_5_0
@@ -22,6 +23,9 @@ namespace System
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="platform"/> is not a member of <see cref="PlatformID"/>.</exception>
         /// <exception cref="ArgumentNullException"><paramref name="version"/> is null.</exception>
         public OperatingSystem(PlatformID platform, Version version)
+            : this(platform, version, string.Empty) { }
+
+        internal OperatingSystem(PlatformID platform, Version version, string servicePack)
         {
             if (platform < PlatformID.Win32S || platform > HighestPlatform)
             {
@@ -30,6 +34,7 @@ namespace System
             if ((object)version == null) throw new ArgumentNullException("version");
             _platform = platform;
             _version = version;
+            _servicePack = servicePack;
         }
 
         /// <summary>The operating system's family.</summary>
@@ -39,15 +44,15 @@ namespace System
         public Version Version { get { return _version; } }
 
 #if LAMELLA_SURFACE_NETFX_2_0
-        /// <summary>The service pack's name; empty, since only the runtime can name one.</summary>
-        public string ServicePack { get { return string.Empty; } }
+        /// <summary>The service pack's name, or an empty string if there is none.</summary>
+        public string ServicePack { get { return _servicePack; } }
 
         /// <summary>The family's name and the version, such as <c>Unix 6.6</c> or <c>Other 1.0.0.0</c>.</summary>
         public string VersionString { get { return Text(); } }
 #endif
 
         /// <summary>A new <see cref="OperatingSystem"/> with the same family and version.</summary>
-        public object Clone() { return new OperatingSystem(_platform, _version); }
+        public object Clone() { return new OperatingSystem(_platform, _version, _servicePack); }
 
         /// <summary>The family's name and the version, as <c>VersionString</c> gives them.</summary>
         public override string ToString() { return Text(); }
@@ -77,7 +82,12 @@ namespace System
 #endif
                     default: family = string.Empty; break;
                 }
-                _versionString = family + _version.ToString();
+                if (_servicePack.Length == 0) _versionString = family + _version.ToString();
+                else
+                {
+                    Version release = new Version(_version.Major, _version.Minor, _version.Build);
+                    _versionString = family + release.ToString() + " " + _servicePack;
+                }
             }
             return _versionString;
         }

@@ -107,7 +107,7 @@ namespace System.Text.Json
         {
             if (_stream == null && !Buffered)
                 throw new ObjectDisposedException("Utf8JsonWriter",
-                    "Cannot access a disposed object.\r\nObject name: 'Utf8JsonWriter'.");
+                    "Cannot access a disposed object." + Environment.NewLine + "Object name: 'Utf8JsonWriter'.");
         }
 
         private void Clear()
@@ -146,7 +146,12 @@ namespace System.Text.Json
         /// <exception cref="ObjectDisposedException">The writer is disposed.</exception>
         /// <exception cref="ArgumentNullException">The stream is null.</exception>
         /// <exception cref="ArgumentException">The stream cannot be written.</exception>
-        public void Reset(Stream utf8Json, JsonWriterOptions options)
+#if LAMELLA_SURFACE_NET_11_0
+        public
+#else
+        private
+#endif
+        void Reset(Stream utf8Json, JsonWriterOptions options)
         {
             RequireOpen();
             SetStream(utf8Json, options);

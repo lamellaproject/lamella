@@ -1,0 +1,21 @@
+[package]
+name = "lamella-environment-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The desktop process environment for the Lamella interpreter."
+publish = false
+
+[dependencies]
+lamella-cil-runtime = { path = "../lamella-cil-runtime", default-features = false, features = ["host-environment"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_System_SystemInformation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
